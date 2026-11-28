@@ -235,7 +235,7 @@ async fn serve(
         });
     let interrupt = async {
         if let Err(error) = interrupt.await {
-            eprintln!("Signal listener failed: {error}");
+            tracing::warn!(%error, "Signal listener failed");
         }
     };
     tokio::pin!(interrupt);
@@ -262,7 +262,7 @@ async fn serve(
             Ok(0) => break,
             Ok(_) => (),
             Err(e) => {
-                eprintln!("Input error: {e}");
+                tracing::warn!(error = %e, "Input error");
                 break;
             }
         }

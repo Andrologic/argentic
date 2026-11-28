@@ -1164,25 +1164,30 @@ impl CodexExecutor030 {
             if !frozen["modelEffort"].is_null() {
                 params["effort"] = frozen["modelEffort"].clone();
             }
-            let response = if let Some(operator) = operator.as_mut().filter(|_| current_steer) {
+            let admission = if let Some(operator) = operator.as_mut().filter(|_| current_steer) {
                 let Some(admission) = operator.admit_turn().await? else {
                     let hold = operator.requested().await;
                     operator.park(hold).await?;
                     continue;
                 };
-                let request = tokio::time::timeout(
-                    std::time::Duration::from_secs(2),
-                    client.begin_request("turn/start", params),
+                Some(admission)
+            } else {
+                None
+            };
+            let request = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                client.begin_request("turn/start", params),
+            )
+            .await
+            .map_err(|_| {
+                failure(
+                    "NATIVE_UNCERTAIN",
+                    "turn",
+                    "The turn request may have been sent",
                 )
-                .await
-                .map_err(|_| {
-                    failure(
-                        "NATIVE_UNCERTAIN",
-                        "turn",
-                        "The turn request may have been sent",
-                    )
-                })??;
-                drop(admission);
+            })??;
+            drop(admission);
+            let response =
                 tokio::time::timeout(std::time::Duration::from_secs(30), client.response(request))
                     .await
                     .map_err(|_| {
@@ -1191,10 +1196,7 @@ impl CodexExecutor030 {
                             "turn",
                             "Codex did not confirm that the turn started",
                         )
-                    })??
-            } else {
-                client.request("turn/start", params).await?
-            };
+                    })??;
             let turn = required(&response["turn"], "id")?;
             *current_turn = Some(turn.clone());
             let mut final_item = None;
@@ -2112,6 +2114,9 @@ for line in sys.stdin:
   result={'turn':{'id':'turn'+str(count)}}
  else: raise Exception(method)
  print(json.dumps({'id':i,'result':result}),flush=True)
+ if method=='thread/start' and mode=='stall-turn-write':
+  open(sys.argv[4],'w').write(str(os.getpid()))
+  time.sleep(60)
  if method=='turn/start' and mode.startswith('approval-'):
   if mode.startswith('approval-rpc-'):
    open(sys.argv[4]+'.started','w').write('yes')
@@ -2780,6 +2785,15 @@ for line in sys.stdin:
     }
 
     #[cfg(unix)]
+    #[tokio::test]
+    async fn stalled_first_turn_fails_and_joins_app_server_without_work_timeout() {
+        tokio::join!(
+            supervised_session("stall-turn-write"),
+            supervised_session("stall-turn/start")
+        );
+    }
+
+    #[cfg(unix)]
     async fn supervised_session(mode: &str) {
         use crate::agsdl_host_flow030::FlowWorkAttempt030;
         use crate::tasks::StreamTasks;
@@ -2843,12 +2857,19 @@ for line in sys.stdin:
         let task_cancel = cancel.clone();
         let task_registry = tasks.clone();
         let task_parent = parent.clone();
+        let stall_write = mode == "stall-turn-write";
         let (send_result, result) = tokio::sync::oneshot::channel();
         tasks
             .start_agent030(parent, &attempt, async move {
                 let owned = task_registry.own_process(&task_parent, process).unwrap();
                 let sink: AdapterSink030 =
                     Arc::new(|_, _| Box::pin(async { panic!("unexpected event") }));
+                let mission = if stall_write {
+                    // The fake app-server stopped reading after thread/start.
+                    "a".repeat(1024 * 1024)
+                } else {
+                    "mission".into()
+                };
                 let result = executor
                     .drive(
                         owned,
@@ -2859,7 +2880,7 @@ for line in sys.stdin:
                         &frozen,
                         &key,
                         "instructions",
-                        "mission",
+                        &mission,
                         &BTreeMap::from([("note".into(), "data".into())]),
                         &sink,
                         &task_cancel,
@@ -2899,7 +2920,17 @@ for line in sys.stdin:
             .await
             .expect("Codex session remained blocked")
             .unwrap();
-        if mode.starts_with("stall-") {
+        if matches!(mode, "stall-turn/start" | "stall-turn-write") {
+            let failure = outcome.unwrap_err();
+            assert_eq!(failure.code, "NATIVE_UNCERTAIN");
+            let expected = if mode == "stall-turn-write" {
+                "The turn request may have been sent"
+            } else {
+                "Codex did not confirm that the turn started"
+            };
+            assert_eq!(failure.message, expected);
+            assert!(!pidfile.with_extension("pid.interrupted").exists());
+        } else if mode.starts_with("stall-") {
             assert_eq!(outcome.unwrap_err().code, "CODEX_START_FAILED");
         } else {
             outcome.unwrap();

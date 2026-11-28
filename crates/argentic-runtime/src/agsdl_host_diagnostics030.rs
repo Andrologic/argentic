@@ -2,6 +2,32 @@
 //! details, auth callback, account identifiers or arbitrary error codes.
 use crate::persistence::dto::EngineFailure;
 use serde_json::Value;
+use std::{
+    fmt,
+    io::{self, Write},
+    sync::{mpsc, OnceLock},
+};
+
+/// A blocked stderr reader must not hold up work, process cleanup or runtime
+/// shutdown. The detached writer may block; producers drop messages when full.
+pub(crate) fn report(message: impl fmt::Display) {
+    static STDERR: OnceLock<Option<mpsc::SyncSender<String>>> = OnceLock::new();
+    let writer = STDERR.get_or_init(|| {
+        let (sender, pending) = mpsc::sync_channel::<String>(64);
+        std::thread::Builder::new()
+            .name("argentic-host-stderr".into())
+            .spawn(move || {
+                while let Ok(message) = pending.recv() {
+                    let _ = writeln!(io::stderr().lock(), "{message}");
+                }
+            })
+            .ok()
+            .map(|_| sender)
+    });
+    if let Some(writer) = writer {
+        let _ = writer.try_send(message.to_string());
+    }
+}
 
 /// Native call sites select these stages; no model, event or error pointer can
 /// supply a stage. Several lines may describe the same propagated failure.
@@ -229,12 +255,7 @@ pub(crate) fn at<T>(
     result: crate::persistence::Result<T>,
 ) -> crate::persistence::Result<T> {
     if let Err(error) = &result {
-        use std::io::Write;
-        let _ = writeln!(
-            std::io::stderr().lock(),
-            "{}",
-            entry_at(attempt, stage, error)
-        );
+        report(entry_at(attempt, stage, error));
     }
     result
 }
@@ -242,6 +263,68 @@ pub(crate) fn at<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn diagnostic_returns_with_full_stderr() {
+        use std::{
+            io::{ErrorKind, Write},
+            os::{fd::OwnedFd, unix::net::UnixStream},
+            process::{Command, Stdio},
+            time::{Duration, Instant},
+        };
+
+        const CHILD: &str = "ARGENTIC_TEST_FULL_STDERR_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let attempt =
+                crate::agsdl_host_flow030::FlowWorkAttempt030::registry_fixture030("diagnostic");
+            let error = crate::persistence::failure("CODEX_START_FAILED", "engine", "");
+            for _ in 0..128 {
+                assert_eq!(
+                    at::<()>(&attempt, Stage::Session, Err(error.clone())).unwrap_err(),
+                    error
+                );
+            }
+            println!("diagnostic returned");
+            return;
+        }
+
+        // Keep a reader open without consuming anything. The socket must be
+        // full before the child inherits it as blocking stderr.
+        let (_reader, mut writer) = UnixStream::pair().unwrap();
+        writer.set_nonblocking(true).unwrap();
+        loop {
+            match writer.write(&[0; 8192]) {
+                Ok(n) if n > 0 => {}
+                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                other => panic!("unexpected fill result: {other:?}"),
+            }
+        }
+        writer.set_nonblocking(false).unwrap();
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg(format!("{module}::diagnostic_returns_with_full_stderr"))
+            .arg("--nocapture")
+            .env(CHILD, "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(OwnedFd::from(writer)))
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                child.wait().unwrap();
+                panic!("diagnostic blocked on full stderr");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains("diagnostic returned"));
+    }
+
     #[test]
     fn diagnostic_boundaries_preserve_the_error_and_reject_private_fields() {
         let attempt =
