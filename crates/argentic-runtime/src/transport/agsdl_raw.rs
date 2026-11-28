@@ -928,16 +928,8 @@ impl Session {
                 )
             }
             Wire::Stdio { .. } => {
-                control.check()?;
-                let deadline = handoff_deadline(budget_deadline)?;
-                // A partial stdio write may already have reached the process.
-                self.tool_in_flight = true;
-                tokio::select! {
-                    biased;
-                    error = control.cancelled() => return Err(error),
-                    _ = tokio::time::sleep_until(deadline) => return Err(handoff_timeout(budget_deadline)),
-                    sent = self.wire.send(&message) => sent?,
-                }
+                self.send_stdio_handoff(&message, control, budget_deadline)
+                    .await?;
                 None
             }
         };
@@ -1045,7 +1037,7 @@ impl Session {
 
     async fn send_human_reply(&mut self, message: String, control: &Control) -> Result<()> {
         let Wire::Http(http) = &mut self.wire else {
-            return self.send(&message, control).await;
+            return self.send_stdio_handoff(&message, control, None).await;
         };
         let delivery = HttpDelivery {
             admission: self.tool_admission.as_ref(),
@@ -1061,6 +1053,24 @@ impl Session {
             )
             .await?;
         http.receive_post(response, control).await
+    }
+
+    async fn send_stdio_handoff(
+        &mut self,
+        message: &str,
+        control: &Control,
+        budget_deadline: Option<Instant>,
+    ) -> Result<()> {
+        control.check()?;
+        let deadline = handoff_deadline(budget_deadline)?;
+        // A partial stdio write may already have reached the process.
+        self.tool_in_flight = true;
+        tokio::select! {
+            biased;
+            error = control.cancelled() => Err(error),
+            _ = tokio::time::sleep_until(deadline) => Err(handoff_timeout(budget_deadline)),
+            sent = self.wire.send(message) => sent,
+        }
     }
 
     async fn send(&mut self, message: &str, control: &Control) -> Result<()> {

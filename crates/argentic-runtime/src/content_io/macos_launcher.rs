@@ -204,7 +204,9 @@ impl Launch {
         #[cfg(all(feature = "agsdl-content-qa", debug_assertions))]
         if let Some(fd) = control_fd {
             let after = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-            eprintln!("content QA: closed control fd {fd}; fcntl after={after}");
+            crate::agsdl_host_diagnostics030::report(format_args!(
+                "content QA: closed control fd {fd}; fcntl after={after}"
+            ));
         }
     }
 
@@ -318,7 +320,7 @@ pub fn read_supervised(
         }
         if failure.is_some() && cancelled_at.is_none() {
             #[cfg(all(feature = "agsdl-content-qa", debug_assertions))]
-            eprintln!("content QA: requesting helper cancellation");
+            crate::agsdl_host_diagnostics030::report("content QA: requesting helper cancellation");
             launch.cancel();
             cancelled_at = Some(Instant::now());
         }
@@ -407,7 +409,9 @@ pub fn read_supervised(
         if cancelled_at.is_some_and(|at| at.elapsed() >= Duration::from_secs(5)) {
             if let Some(sender) = sender.take() {
                 #[cfg(all(feature = "agsdl-content-qa", debug_assertions))]
-                eprintln!("content QA: helper exit not observed after cancellation");
+                crate::agsdl_host_diagnostics030::report(
+                    "content QA: helper exit not observed after cancellation",
+                );
                 let _ = sender.send(Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "Content helper termination is uncertain",

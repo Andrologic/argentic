@@ -450,13 +450,15 @@ failure.
 Remote DNS resolution and HTTP connection establishment each have a
 five-second limit. Both HTTP and stdio have separate ten-second limits for
 initialization and tool discovery, including the initialized notification and
-all tool list pages respectively. A tool handoff has a separate five-second
-limit for both HTTP and stdio. A direct HTTP tool dispatch, continuation or form answer
-rechecks the live policy before handing its body to the transport. Stop and
-budget expiry interrupt acquisition of the policy leases. The leases are
-released at handoff, before waiting for the HTTP response. Handoff is the
-point where the transport has taken the body: a revocation that commits after
-it does not recall bytes the HTTP client is already writing. Waiting for the
+all tool list pages respectively. A tool handoff or form answer has a separate
+five-second delivery limit for both HTTP and stdio. If a stdio form answer
+times out, the host terminates the supervised process and reports uncertain
+termination if it cannot confirm cleanup. A direct HTTP tool dispatch,
+continuation or form answer rechecks the live policy before handing its body
+to the transport. Stop and budget expiry interrupt acquisition of the policy
+leases. The leases are released at handoff, before waiting for the HTTP
+response. Once the transport takes the body, a later revocation cannot
+recall bytes the HTTP client is already writing. Waiting for the
 leases does not count against the five-second handoff limit; it lasts only
 while a policy writer holds the lock, and the dispatch then uses the policy
 that writer committed.
@@ -763,9 +765,12 @@ authored `timeoutMs`. The deadline covers initialization, profile and account
 checks, and thread start or resume, including delivery of updated instructions.
 The shared budget allows several sequential RPCs, compared with the 10-second
 limits for each MCP initialization and discovery phase. If startup exceeds
-the deadline, the work fails with `AGENT_FAILED`, the host logs
-`CODEX_START_FAILED`, and the process supervisor terminates and joins the
-app-server.
+the deadline, the work fails with `AGENT_FAILED`, the host queues a best-effort
+`CODEX_START_FAILED` diagnostic, and the process supervisor terminates and
+joins the app-server. In both AgSDL 0.3.0 and 0.4.0, each
+`turn/start` has separate deadlines of two seconds for sending the request
+and 30 seconds for confirmation. Either expiry fails the work with
+`AGENT_FAILED` and a best-effort `NATIVE_UNCERTAIN` diagnostic.
 
 Argentic holds non-final agent text until the turn ends. A turn that queues
 more than 1,000 items or 4,000,000 encoded bytes fails with `NATIVE_UNCERTAIN`.

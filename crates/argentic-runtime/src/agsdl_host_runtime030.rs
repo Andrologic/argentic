@@ -357,8 +357,7 @@ pub(crate) async fn start_agent_work030(
                     if !work_cancel.is_cancelled() {
                         // A fixed diagnostic is independent of the work protocol's
                         // closed failure enum. No raw provider fields are emitted.
-                        use std::io::Write;
-                        let _ = writeln!(std::io::stderr().lock(), "{}", crate::agsdl_host_diagnostics030::entry(&events.attempt, error));
+                        diagnostics::report(diagnostics::entry(&events.attempt, error));
                         let reason = if error.code == "TIMEOUT" && error.pointer == "clock" {
                             "TIMEOUT"
                         } else {

@@ -14,6 +14,7 @@ pub(crate) struct TestHost {
     pub(crate) human_delivered: Arc<AtomicUsize>,
     pub(crate) human_delay: Duration,
     pub(crate) human_answer_ready: Option<Arc<tokio::sync::Notify>>,
+    pub(crate) legacy_human_answer: String,
 }
 impl TestHost {
     pub(crate) fn new(grant: impl Into<Option<LaunchGrant>>) -> Self {
@@ -30,6 +31,7 @@ impl TestHost {
             human_delivered: Arc::new(AtomicUsize::new(0)),
             human_delay: Duration::from_millis(30),
             human_answer_ready: None,
+            legacy_human_answer: r#"{"action":"decline"}"#.into(),
         }
     }
 }
@@ -79,11 +81,10 @@ impl HostPort for TestHost {
         let delivered = self.human_delivered.clone();
         Ok(HumanReply {
             body: if ticket == "modern" {
-                r#"{"ask":{"action":"decline"}}"#
+                r#"{"ask":{"action":"decline"}}"#.into()
             } else {
-                r#"{"action":"decline"}"#
-            }
-            .into(),
+                self.legacy_human_answer.clone()
+            },
             acknowledge: Box::pin(async move {
                 delivered.fetch_add(1, Ordering::SeqCst);
                 Ok(())

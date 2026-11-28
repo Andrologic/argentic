@@ -711,6 +711,80 @@ IFS= read -r shutdown
     tokio::join!(assert_deadline(false), assert_deadline(true));
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn stdio_mcp_times_out_human_answer_when_peer_stops_reading() {
+    use std::os::fd::AsRawFd;
+
+    let root = tempfile::tempdir().unwrap();
+    let script = r#"
+IFS= read -r initialize
+printf '%s\n' '{"jsonrpc":"2.0","id":"1","result":{"protocolVersion":"2025-11-25"}}'
+IFS= read -r initialized
+IFS= read -r call
+printf '%s\n' '{"jsonrpc":"2.0","id":"ask","method":"elicitation/create","params":{"message":"Continue?","requestedSchema":{"type":"object"}}}'
+exec /bin/sleep 60
+"#;
+    let server = CapturedServer {
+        document_name: "document-server".into(),
+        capture_digest: "capture".into(),
+        protocol: Protocol::Legacy,
+        transport: ServerTransport::Stdio(StdioServer {
+            program: "/bin/sh".into(),
+            arguments: vec!["-c".into(), script.into()],
+            secret_values: Vec::new(),
+            grant: CommandGrant {
+                workspace: root.path().canonicalize().unwrap(),
+                environment: Default::default(),
+                sandbox: crate::agsdl_host_confinement::SandboxPolicy::from_authorized_ceilings(
+                    "mcp-human-reply-fixture".into(),
+                    &[Default::default()],
+                )
+                .unwrap(),
+            },
+        }),
+    };
+    let mut session = start_test_stdio(server).unwrap();
+    let Wire::Stdio { stdin, .. } = &session.wire else {
+        panic!("expected a stdio session");
+    };
+    // Shrink the pipe so an ordinary-sized form answer stalls. The kernel
+    // rounds the capacity up to at least one page.
+    let capacity = unsafe { libc::fcntl(stdin.as_raw_fd(), libc::F_SETPIPE_SZ, 4096) };
+    assert!(capacity > 0);
+    let answer_size = (capacity as usize).max(60 * 1024);
+    let mut host = TestHost::new(None);
+    host.legacy_human_answer =
+        serde_json::json!({"action":"accept","content":{"text":"a".repeat(answer_size)}})
+            .to_string();
+    let host = Arc::new(host);
+    let result = tokio::time::timeout(
+        TOOL_HANDOFF_TIMEOUT + Duration::from_secs(3),
+        session.call("synthetic", "{}", host.clone(), &identity(), &host.control),
+    )
+    .await;
+    assert!(session.tool_in_flight());
+    let (evidence, cleanup) = session.shutdown(false).await;
+    assert!(cleanup.is_none(), "{cleanup:?}");
+    assert!(matches!(
+        evidence,
+        PhysicalEvidence::Local {
+            leader_reaped: true,
+            tree_termination_succeeded: true,
+            streams_joined: true,
+            ..
+        }
+    ));
+    assert_eq!(host.human_open.load(Ordering::SeqCst), 1);
+    let error = result
+        .expect("stdio human handoff remained blocked")
+        .unwrap_err();
+    assert_eq!(error.code, "TIMEOUT");
+    assert_eq!(error.detail, "MCP request delivery timed out");
+    assert_eq!(host.human_closed.load(Ordering::SeqCst), 1);
+    assert_eq!(host.human_delivered.load(Ordering::SeqCst), 0);
+}
+
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[tokio::test]
 #[ignore = "Real confined stdio MCP process; run outside the agent sandbox"]

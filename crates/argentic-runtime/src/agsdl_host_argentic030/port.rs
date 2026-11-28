@@ -148,8 +148,7 @@ impl WorkPort for Port {
         };
         entry["identity"] = json!(self.0.attempt.identity());
         entry["activationId"] = json!(self.0.attempt.work().activation_id);
-        use std::io::Write;
-        let _ = writeln!(std::io::stderr().lock(), "{entry}");
+        crate::agsdl_host_diagnostics030::report(entry);
         Ok(())
     }
 
