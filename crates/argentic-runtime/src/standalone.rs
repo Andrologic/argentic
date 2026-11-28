@@ -466,15 +466,25 @@ impl Host {
             )?;
         }
         let lock_path = data.join("engine.lock");
-        let lock = File::options()
+        let mut lock_options = File::options();
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+            lock_options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+            match std::fs::symlink_metadata(&lock_path) {
+                Ok(_) => windows_storage::require_private_file(&lock_path)?,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                Err(error) => return Err(io_error(error)),
+            }
+        }
+        let lock = lock_options
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .open(&lock_path)
             .map_err(io_error)?;
-        #[cfg(windows)]
-        windows_storage::require_private_file(&lock_path)?;
         loop {
             match lock.try_lock() {
                 Ok(()) => break,
@@ -495,6 +505,10 @@ impl Host {
             #[cfg(windows)]
             Some(data_directory),
         );
+        // Once checked under the host lock, existing directories only grant
+        // the host user access. New storage inherits those same private grants.
+        #[cfg(windows)]
+        windows_storage::require_private_contents(&data)?;
         let retained = opened.retain(&data)?;
         let inputs = Inputs {
             scope: scope(&workspace, &policy_value.owner, &retained)?,
@@ -1488,6 +1502,49 @@ mod tests {
                 std::fs::remove_file(&path).unwrap();
             }
         }
+        let reopened = f.open().await.unwrap();
+        reopened.shutdown(&[]).await.unwrap();
+        reopened.close().await.unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn standalone_rejects_shared_descendants_on_windows() {
+        let f = Fixture::new(WAIT);
+        let host = f.open().await.unwrap();
+        host.shutdown(&[]).await.unwrap();
+        host.close().await.unwrap();
+
+        for name in ["agsdl-snapshots", "native-engines", "native-contexts"] {
+            let shared = f.data.join(name);
+            windows_storage::create_shared_parent(&shared).unwrap();
+            let error = f.open().await.err().expect("shared directory was opened");
+            assert_eq!(error.code, "PERMISSION");
+            std::fs::remove_dir(shared).unwrap();
+        }
+
+        let project = f.data.join("agsdl-snapshots/snapshot/project");
+        std::fs::create_dir_all(&project).unwrap();
+        let external = f.data.with_file_name("external");
+        windows_storage::create_shared_parent(&external).unwrap();
+        let file = external.join("agsdl.json");
+        std::fs::write(&file, WAIT).unwrap();
+        // A same-volume move retains the source file's DACL.
+        std::fs::rename(file, project.join("agsdl.json")).unwrap();
+        let error = f
+            .open()
+            .await
+            .err()
+            .expect("shared snapshot file was opened");
+        assert_eq!(error.code, "PERMISSION");
+
+        let backup = f.data.with_file_name("backup");
+        std::fs::rename(&f.data, &backup).unwrap();
+        let host = f.open().await.unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("agsdl.json"), WAIT).unwrap();
+        host.shutdown(&[]).await.unwrap();
+        host.close().await.unwrap();
         let reopened = f.open().await.unwrap();
         reopened.shutdown(&[]).await.unwrap();
         reopened.close().await.unwrap();

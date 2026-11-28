@@ -2,9 +2,10 @@
 
 ## Unreleased
 
-- On Windows, the standalone `--data` directory must have a protected DACL
-  granting access only to the current user. Existing directories created with
-  inherited permissions are refused; HOST.md gives the `icacls` migration.
+- On Windows, the standalone `--data` root must have a protected DACL granting
+  access only to the current user. The host checks existing files and
+  subdirectories, including snapshots. HOST.md explains how to move an
+  incompatible tree aside and start with fresh private storage.
 - Native local stdio MCP call steps can launch verified project assets from
   a retained snapshot. `HostContext::with_mcp_secrets` supplies each server's
   declared environment variables at spawn.
@@ -32,12 +33,18 @@
   handing off the HTTP body. Expiry before handoff returns a tool error.
   Unconfirmed termination closes MCP admission immediately, interrupts the
   active Codex turn and reports `MCP_TERMINATION_UNCERTAIN` to the run.
-- Native MCP preflight reports direct call and Codex equipment usage per
-  server. Unsupported endpoints block only when a direct call or eligible
-  Codex equipment uses that server.
+- Native MCP qualification reports direct calls and eligible agent equipment
+  per server. Unsupported endpoints block when used by a direct call or
+  when an agent can discover the server. `api::qualify_product` uses the
+  default Codex registry. `api::qualify_product_with_harnesses` and standalone
+  preflight also consider Argentic agents when that harness is configured.
 - Native hosts can select a replacement model and effort per agent at Start.
   Inspection and replay read the frozen selection with the original source
   identity.
+- Codex work startup has a 30-second deadline through thread start or resume,
+  including account verification and updated instructions. On expiry the
+  work fails with `AGENT_FAILED` and the host terminates and joins the app-server,
+  even when the work has no authored `timeoutMs`.
 - Codex 0.171.0 is qualified on macOS ARM64 and Linux ARM64 for the
   read-only profile with private login. The adapter isolates runtime sockets
   and checks the platform's package layout, including the macOS exec-server

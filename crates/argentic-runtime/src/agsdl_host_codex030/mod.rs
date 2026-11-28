@@ -1031,6 +1031,74 @@ impl CodexExecutor030 {
     }
 
     #[allow(clippy::too_many_arguments)]
+    async fn prepare_thread(
+        &self,
+        client: &mut Client,
+        profile: &profile::Profile,
+        root: &str,
+        read_only: bool,
+        model: &str,
+        frozen: &Value,
+        key: &(String, String),
+        instructions: &str,
+        approval_policy: &str,
+    ) -> HostResult<String> {
+        let auth_source = self.config.codex_auth_file().map(Path::to_path_buf);
+        let external_auth = auth_source.is_some();
+        let expected_account = captured_account(frozen, profile, external_auth)?;
+        client.use_auth_source(auth_source, external_auth.then(|| expected_account.clone()));
+        client.initialize().await?;
+        client.preflight(profile, root, read_only).await?;
+        if !external_auth && client.current_account_digest().await? != expected_account {
+            return Err(failure(
+                "CODEX_ACCOUNT_UNQUALIFIED",
+                "authentication",
+                "The private Codex user, workspace or routing differs from the capture",
+            ));
+        }
+        let previous = self.threads.lock().await.get(key).cloned();
+        let method = if previous.is_some() {
+            "thread/resume"
+        } else {
+            "thread/start"
+        };
+        let mut params = json!({"model":model,"cwd":profile.bootstrap,"runtimeWorkspaceRoots":[profile.bootstrap],"approvalPolicy":approval_policy,"approvalsReviewer":"user","permissions":"macro-agsdl","developerInstructions":instructions});
+        if let Some(thread) = &previous {
+            params["threadId"] = json!(thread);
+        } else {
+            params["ephemeral"] = json!(false);
+            // Register on every fresh thread. A later work may select skills on
+            // that same instance; resume restores the native tool definition.
+            params["dynamicTools"] = json!([skill_tool030()]);
+        }
+        let response = client.request(method, params).await?;
+        let thread = required(&response["thread"], "id")?;
+        if previous.as_ref().is_some_and(|s| s != &thread)
+            || response["model"] != model
+            || response["approvalPolicy"] != approval_policy
+            || (approval_policy == "on-request" && response["approvalsReviewer"] != "user")
+            || response["activePermissionProfile"]["id"] != "macro-agsdl"
+            || response["cwd"] != json!(profile.bootstrap)
+            || response["runtimeWorkspaceRoots"] != json!([profile.bootstrap])
+            || response["instructionSources"] != json!([])
+        {
+            return Err(missing("thread"));
+        }
+        if previous.is_some() {
+            // Codex 0.167 restores the saved developer messages on resume;
+            // developerInstructions does not replace those history items.
+            // Append the current work's requirements at the same authority.
+            let current = format!("For this work, follow these developer instructions and result requirements. Result requirements from earlier works are no longer current.\n\n{instructions}");
+            client.request("thread/inject_items", json!({"threadId":thread,"items":[{"type":"message","role":"developer","content":[{"type":"input_text","text":current}]}]})).await?;
+        }
+        self.threads
+            .lock()
+            .await
+            .insert(key.clone(), thread.clone());
+        Ok(thread)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn session(
         &self,
         client: &mut Client,
@@ -1056,62 +1124,34 @@ impl CodexExecutor030 {
         if current_steer {
             client.enable_asynchronous_steer();
         }
-        let auth_source = self.config.codex_auth_file().map(Path::to_path_buf);
-        let external_auth = auth_source.is_some();
-        let expected_account = captured_account(frozen, profile, external_auth)?;
-        client.use_auth_source(auth_source, external_auth.then(|| expected_account.clone()));
-        client.initialize().await?;
-        client.preflight(profile, root, read_only).await?;
-        if !external_auth && client.current_account_digest().await? != expected_account {
-            return Err(failure(
-                "CODEX_ACCOUNT_UNQUALIFIED",
-                "authentication",
-                "The private Codex user, workspace or routing differs from the capture",
-            ));
-        }
-        let previous = self.threads.lock().await.get(key).cloned();
-        let method = if previous.is_some() {
-            "thread/resume"
-        } else {
-            "thread/start"
-        };
         let write_ask = steer
             .as_ref()
             .is_some_and(|s| approvals::enabled(&s.policy));
         let approval_policy = if write_ask { "on-request" } else { "never" };
-        let mut params = json!({"model":model,"cwd":profile.bootstrap,"runtimeWorkspaceRoots":[profile.bootstrap],"approvalPolicy":approval_policy,"approvalsReviewer":"user","permissions":"macro-agsdl","developerInstructions":instructions});
-        if let Some(thread) = &previous {
-            params["threadId"] = json!(thread);
-        } else {
-            params["ephemeral"] = json!(false);
-            // Register on every fresh thread. A later work may select skills on
-            // that same instance; resume restores the native tool definition.
-            params["dynamicTools"] = json!([skill_tool030()]);
-        }
-        let response = client.request(method, params).await?;
-        let thread = required(&response["thread"], "id")?;
-        if previous.as_ref().is_some_and(|s| s != &thread)
-            || response["model"] != model
-            || response["approvalPolicy"] != approval_policy
-            || (write_ask && response["approvalsReviewer"] != "user")
-            || response["activePermissionProfile"]["id"] != "macro-agsdl"
-            || response["cwd"] != json!(profile.bootstrap)
-            || response["runtimeWorkspaceRoots"] != json!([profile.bootstrap])
-            || response["instructionSources"] != json!([])
-        {
-            return Err(missing("thread"));
-        }
-        if previous.is_some() {
-            // Codex 0.167 restores the saved developer messages on resume;
-            // developerInstructions does not replace those history items.
-            // Append the current work's requirements at the same authority.
-            let current = format!("For this work, follow these developer instructions and result requirements. Result requirements from earlier works are no longer current.\n\n{instructions}");
-            client.request("thread/inject_items", json!({"threadId":thread,"items":[{"type":"message","role":"developer","content":[{"type":"input_text","text":current}]}]})).await?;
-        }
-        self.threads
-            .lock()
-            .await
-            .insert(key.clone(), thread.clone());
+        // This covers several sequential startup RPCs, including account
+        // attestation and thread confirmation. It does not run during a turn.
+        let thread = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            self.prepare_thread(
+                client,
+                profile,
+                root,
+                read_only,
+                model,
+                frozen,
+                key,
+                instructions,
+                approval_policy,
+            ),
+        )
+        .await
+        .map_err(|_| {
+            failure(
+                "CODEX_START_FAILED",
+                "engine",
+                "Codex app-server startup did not complete within 30 seconds",
+            )
+        })??;
         *current_thread = Some(thread.clone());
         let mut operator = steer.as_mut().and_then(|context| context.operator.take());
         let mut prompt = mission.to_owned();
@@ -1871,6 +1911,9 @@ if mode=='continuity':
 for line in sys.stdin:
  m=json.loads(line); method=m.get('method'); p=m.get('params',{}); i=m.get('id')
  if i is None: continue
+ if mode == 'stall-' + str(method):
+  open(sys.argv[4],'w').write(str(os.getpid()))
+  continue
  if method is None and external_auth and i=='refresh':
   credential=json.load(open(sys.argv[5]))['tokens']
   assert m['result']=={'accessToken':credential['access_token'],'chatgptAccountId':credential['account_id']}
@@ -2723,11 +2766,21 @@ for line in sys.stdin:
     #[cfg(unix)]
     #[tokio::test]
     async fn cancellation_interrupts_then_joins_real_descendant() {
-        cancellation_session("cancel").await;
-        cancellation_session("cancel-auth").await;
+        supervised_session("cancel").await;
+        supervised_session("cancel-auth").await;
     }
+
     #[cfg(unix)]
-    async fn cancellation_session(mode: &str) {
+    #[tokio::test]
+    async fn startup_stalls_fail_and_join_app_server_without_work_timeout() {
+        tokio::join!(
+            supervised_session("stall-account/read"),
+            supervised_session("stall-thread/resume")
+        );
+    }
+
+    #[cfg(unix)]
+    async fn supervised_session(mode: &str) {
         use crate::agsdl_host_flow030::FlowWorkAttempt030;
         use crate::tasks::StreamTasks;
         let temp = tempfile::tempdir().unwrap();
@@ -2771,6 +2824,14 @@ for line in sys.stdin:
         .unwrap();
         let (config, frozen) = auth_inputs(config, &root, mode.contains("-auth"));
         let executor = CodexExecutor030::new(config);
+        let key = ("run".into(), "instance".into());
+        if mode == "stall-thread/resume" {
+            executor
+                .threads
+                .lock()
+                .await
+                .insert(key.clone(), "thread".into());
+        }
         let tasks = StreamTasks::default();
         let attempt = FlowWorkAttempt030::registry_fixture030("codex-test");
         let parent = format!(
@@ -2782,12 +2843,13 @@ for line in sys.stdin:
         let task_cancel = cancel.clone();
         let task_registry = tasks.clone();
         let task_parent = parent.clone();
+        let (send_result, result) = tokio::sync::oneshot::channel();
         tasks
             .start_agent030(parent, &attempt, async move {
                 let owned = task_registry.own_process(&task_parent, process).unwrap();
                 let sink: AdapterSink030 =
                     Arc::new(|_, _| Box::pin(async { panic!("unexpected event") }));
-                executor
+                let result = executor
                     .drive(
                         owned,
                         &profile,
@@ -2795,7 +2857,7 @@ for line in sys.stdin:
                         true,
                         "fixture",
                         &frozen,
-                        &("run".into(), "instance".into()),
+                        &key,
                         "instructions",
                         "mission",
                         &BTreeMap::from([("note".into(), "data".into())]),
@@ -2803,8 +2865,8 @@ for line in sys.stdin:
                         &task_cancel,
                         None,
                     )
-                    .await
-                    .unwrap();
+                    .await;
+                let _ = send_result.send(result);
             })
             .unwrap();
         let pid: i32 = tokio::time::timeout(std::time::Duration::from_secs(10), async {
@@ -2829,8 +2891,20 @@ for line in sys.stdin:
             .await
             .unwrap();
         }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        cancel.cancel();
+        if !mode.starts_with("stall-") {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            cancel.cancel();
+        }
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(40), result)
+            .await
+            .expect("Codex session remained blocked")
+            .unwrap();
+        if mode.starts_with("stall-") {
+            assert_eq!(outcome.unwrap_err().code, "CODEX_START_FAILED");
+        } else {
+            outcome.unwrap();
+            assert!(pidfile.with_extension("pid.interrupted").exists());
+        }
         tokio::time::timeout(
             std::time::Duration::from_secs(15),
             tasks.join_agent030(&attempt, false),
@@ -2838,11 +2912,10 @@ for line in sys.stdin:
         .await
         .unwrap()
         .unwrap();
-        assert!(pidfile.with_extension("pid.interrupted").exists());
         assert_eq!(
             unsafe { libc::kill(pid, 0) },
             -1,
-            "descendant survived physical join"
+            "process survived physical join"
         );
     }
     async fn steer_test_pool(
