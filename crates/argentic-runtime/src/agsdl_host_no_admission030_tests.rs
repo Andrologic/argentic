@@ -360,7 +360,7 @@ async fn exercise(mode: u8) {
             .await
             .unwrap();
         assert!(control
-            .settle_joined_diagnostic(&runtime, &pool, &foreign, None)
+            .settle_joined_diagnostic(&runtime, &pool, &foreign, None, None)
             .await
             .is_err());
         let unchanged: String =
@@ -399,7 +399,7 @@ async fn exercise(mode: u8) {
             runtime.begin_event_commit(&event).unwrap();
             assert_eq!(
                 control
-                    .settle_joined_diagnostic(&runtime, &pool, &joined, None)
+                    .settle_joined_diagnostic(&runtime, &pool, &joined, None, None)
                     .await
                     .unwrap_err()
                     .code,
@@ -450,7 +450,7 @@ async fn exercise(mode: u8) {
         assert_eq!(diagnostics, 1);
         assert!(matches!(
             control
-                .settle_joined_diagnostic(&runtime, &pool, &joined, None)
+                .settle_joined_diagnostic(&runtime, &pool, &joined, None, None)
                 .await
                 .unwrap(),
             Apply030::Replayed(_)
@@ -478,7 +478,7 @@ async fn exercise(mode: u8) {
         };
         runtime.begin_event_commit(&contradictory).unwrap();
         assert!(control
-            .settle_joined_diagnostic(&runtime, &pool, &joined, None)
+            .settle_joined_diagnostic(&runtime, &pool, &joined, None, None)
             .await
             .is_err());
         assert!(runtime.available(&identity).is_err());
@@ -1087,7 +1087,7 @@ async fn claimed_group_stop_joins_exact_parent_and_replays_without_routing() {
         .unwrap();
     assert!(matches!(
         control
-            .settle_joined_diagnostic(runtime, &pool, &joined, Some(&claim))
+            .settle_joined_diagnostic(runtime, &pool, &joined, Some(&claim), None)
             .await
             .unwrap(),
         Apply030::Applied(_)
@@ -1107,7 +1107,7 @@ async fn claimed_group_stop_joins_exact_parent_and_replays_without_routing() {
     assert_eq!(status, "settled");
     assert!(matches!(
         control
-            .settle_joined_diagnostic(runtime, &pool, &joined, Some(&claim))
+            .settle_joined_diagnostic(runtime, &pool, &joined, Some(&claim), None)
             .await
             .unwrap(),
         Apply030::Replayed(_)

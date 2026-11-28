@@ -944,11 +944,26 @@ pub(super) async fn verify(
                 "Stopped timeout lacks its physical proof",
             )?;
         } else {
+            // A branch StopWork can win after the deadline committed. Its
+            // joined physical end settles the control without a work result.
+            let branch_stopped = joined == 1
+                && a.result.is_none()
+                && !a.physical
+                && a.stop_effect_id.as_ref().is_some_and(|stop| {
+                    state.events.values().any(|record| {
+                        serde_json::from_str::<ReadEvent>(&record.event_json).is_ok_and(
+                            |ReadEvent(event)| matches!(&event.kind, FlowEventKind030::PhysicalEnded {
+                                work, stop_effect_id: Some(effect), evidence,
+                            } if work.activation_id == id && effect == stop && evidence.descendants_joined),
+                        )
+                    })
+                });
             require(
                 (joined == 1
                     && matches!(&a.result, Some(WorkResultRecord030::Failed {error})
                         if error.code == "TIMEOUT"
                             || (error.code == "CALL_FAILED" && host_budget_calls.contains(id))))
+                    || branch_stopped
                     || (joined == 0 && a.physical && a.result.is_none()),
                 "Timeout terminal differs",
             )?;

@@ -758,6 +758,46 @@ async fn operator_schedule_stop_reads_durable_pause_after_ack_loss() {
 }
 
 #[tokio::test]
+async fn approval_clock_admission_failure_joins_the_owned_wait() {
+    let f = Fixture::with_document(document(
+        json!({"approval":{"type":"approval","next":{"yes":[],"no":[]}}}),
+        "approval",
+    ))
+    .await;
+    let tasks = StreamTasks::default();
+    let gap = arm(&f, "approval.admission");
+    start(&f, &tasks, Arc::new(ScheduledAgent::default())).await;
+    reached(&gap, "approval.admission").await;
+    let start = inspect(&f).await.state.activations[0]
+        .start_effect_id
+        .clone()
+        .unwrap();
+    let request_id = format!("flow030:{}:{start}", f.identity.system_start_id);
+    assert!(tasks.has_active_task(&request_id));
+    sqlx::query(
+        "CREATE TRIGGER reject_approval_clock_admission
+         BEFORE INSERT ON engine_flow030_clock_events
+         BEGIN SELECT RAISE(ABORT, 'test clock admission failure'); END",
+    )
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    gap.release();
+    let error = tokio::time::timeout(
+        WAIT,
+        f.host
+            .flow030()
+            .supervisors
+            .wait(&f.identity.system_start_id),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(error.code, "STORAGE");
+    assert!(!tasks.has_active_task(&request_id));
+}
+
+#[tokio::test]
 async fn operator_schedule_crash_during_approval_start() {
     let boundaries: &[_] = if exhaustive() {
         &[

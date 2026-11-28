@@ -607,6 +607,15 @@ impl StreamTasks {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_active_task(&self, request_id: &str) -> bool {
+        self.entries
+            .lock()
+            .unwrap()
+            .get(request_id)
+            .is_some_and(|entry| entry.abort.is_some())
+    }
+
     pub async fn cancel_owned(&self, request_id: &str) -> Result<bool, String> {
         let admitted = self
             .entries

@@ -666,7 +666,7 @@ async fn stop_before_launch_receipt(
     authority: &TestAuthority,
     attempt: &CallAttempt030,
 ) -> Result<CallReceipt030> {
-    match super::stop_before_launch030(pool, authority, attempt).await? {
+    match super::stop_before_launch030(pool, authority, attempt, None).await? {
         CallSettlement030::Terminal { receipt } => Ok(receipt),
         CallSettlement030::Diagnostic { diagnostic } => {
             panic!("Unexpected diagnostic: {:?}", diagnostic.value())
@@ -1536,7 +1536,7 @@ async fn shared_call_diagnostic_commits_once_without_normalizer_or_reducer_repla
     assert_eq!(prepared_diagnostic, diagnostic);
     let CallSettlement030::Diagnostic {
         diagnostic: stopped_diagnostic,
-    } = super::stop_before_launch030(&f.pool, &f.authority, joined.attempt())
+    } = super::stop_before_launch030(&f.pool, &f.authority, joined.attempt(), None)
         .await
         .unwrap()
     else {
