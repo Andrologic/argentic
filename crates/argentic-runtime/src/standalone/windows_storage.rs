@@ -159,39 +159,66 @@ pub(super) fn open_directory(path: &Path) -> super::Result<(PathBuf, File)> {
         }
         Err(error) => return Err(super::io_error(error)),
     };
-    let directory = check_path(&path, true)?;
+    let directory = check_path(&path, true, true)?;
     Ok((path, directory))
 }
 
 pub(crate) fn require_private_file(path: &Path) -> super::Result<()> {
-    check_path(path, false).map(drop)
+    check_path(path, false, false).map(drop)
 }
 
-fn check_path(path: &Path, directory: bool) -> super::Result<File> {
+pub(super) fn require_private_contents(root: &Path) -> super::Result<()> {
+    let mut directories = vec![root.to_owned()];
+    while let Some(directory) = directories.pop() {
+        for entry in std::fs::read_dir(directory).map_err(super::io_error)? {
+            let entry = entry.map_err(super::io_error)?;
+            let path = entry.path();
+            let is_directory = entry.file_type().map_err(super::io_error)?.is_dir();
+            check_path(&path, is_directory, false)?;
+            if is_directory {
+                directories.push(path);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn insecure_storage(path: &Path) -> crate::persistence::dto::EngineFailure {
+    super::failure(
+        "PERMISSION",
+        "data",
+        &format!("Standalone storage {path:?} requires a private Windows DACL granting access only to the current user. See the Windows storage migration in HOST.md"),
+    )
+}
+
+fn check_path(path: &Path, directory: bool, root: bool) -> super::Result<File> {
     let mut options = OpenOptions::new();
     options
         .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
-    if directory {
+    if root {
         // Keep the checked data directory open without sharing delete access.
         options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
     }
-    let file = options.open(path).map_err(super::io_error)?;
+    let check_error = |error: io::Error| {
+        if error.kind() == io::ErrorKind::PermissionDenied {
+            insecure_storage(path)
+        } else {
+            super::io_error(error)
+        }
+    };
+    let file = options.open(path).map_err(check_error)?;
     let metadata = file.metadata().map_err(super::io_error)?;
     if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
         || metadata.is_dir() != directory
-        || !with_user_sid(|sid| private_acl(&file, sid, directory)).map_err(super::io_error)?
+        || !with_user_sid(|sid| private_acl(&file, sid, directory, root)).map_err(check_error)?
     {
-        return Err(super::failure(
-            "PERMISSION",
-            "data",
-            &format!("Standalone storage {path:?} requires a protected Windows DACL granting access only to the current user. See the Windows storage migration in HOST.md"),
-        ));
+        return Err(insecure_storage(path));
     }
     Ok(file)
 }
 
-fn private_acl(file: &File, user: PSID, directory: bool) -> io::Result<bool> {
+fn private_acl(file: &File, user: PSID, directory: bool, root: bool) -> io::Result<bool> {
     let mut descriptor = null_mut();
     let mut owner = null_mut();
     let mut acl = null_mut();
@@ -215,14 +242,14 @@ fn private_acl(file: &File, user: PSID, directory: bool) -> io::Result<bool> {
         if acl.is_null() || owner.is_null() {
             return Ok(false);
         }
-        // Windows can assign Administrators as the default owner of files
+        // Windows can assign Administrators as the default owner of objects
         // created by an elevated token. The DACL still grants only the user.
         if EqualSid(owner, user) == 0
-            && (directory || IsWellKnownSid(owner, WinBuiltinAdministratorsSid) == 0)
+            && (root || IsWellKnownSid(owner, WinBuiltinAdministratorsSid) == 0)
         {
             return Ok(false);
         }
-        if directory {
+        if root {
             let mut control = 0;
             let mut revision = 0;
             if GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) == 0 {

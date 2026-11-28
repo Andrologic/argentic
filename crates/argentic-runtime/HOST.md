@@ -496,17 +496,20 @@ declares `issues` but gives it no usable tools under `read-only`, so Argentic
 starts the reviewer without an issues connection. A deny that covers every tool
 on a server, such as `issues/*`, skips consent and discovery for that server.
 
-A direct call qualifies the endpoint of its own server. Codex qualifies
-endpoints only for servers eligible for discovery under the agent permissions
-and approved host ceiling. An unsupported endpoint on a server with neither
-kind of use is reported without blocking launch.
+A direct call qualifies the endpoint of its own server. Harnesses that support
+MCP equipment qualify endpoints for servers eligible for discovery under the
+agent permissions and approved host ceiling. An unsupported endpoint on a
+server with neither kind of use is reported without blocking launch.
 
 Embeddings can call `api::qualify_product(document, compiled_plan_json, host_permissions)`
 with the assembled document, optional compiled plan and the approved
-`RequestedPermissions` ceiling. The `mcp_servers` map is keyed by server name.
+`RequestedPermissions` ceiling. This API uses the default Codex registry.
+`api::qualify_product_with_harnesses` and standalone preflight use the
+configured registry, which can also include Argentic. The `mcp_servers` map
+is keyed by server name.
 Each entry contains `direct_call_steps`, the authored JSON pointers to direct
 calls including calls in compositions, and `agent_equipment`, the names of
-eligible Codex agents. Two empty lists mean the server is unused. The optional
+eligible agents. Two empty lists mean the server is unused. The optional
 `diagnostic` reports a URL outside the native HTTP profile. Use
 `blocking_diagnostic()` to distinguish endpoint blockers from diagnostics on
 unused servers. `direct_call_steps` follows declaration order, flow steps
@@ -681,22 +684,31 @@ done
 ```
 
 On Windows, the host creates its data directory with a protected DACL granting
-access only to the current user. It refuses an existing directory without that
-protection or an existing database, journal, or lock file with access grants
-to other accounts. A directory created by an earlier release or with `mkdir`
-inherits its parent's grants and is refused with `PERMISSION`. To migrate it,
-stop all hosts using the directory, then run these commands as the data owner
-in `cmd.exe` before restarting. They make the current user the owner, remove
-inherited and other grants, and give the current user full control of the
-directory and everything in it.
+access only to the current user. At open, it checks the root and all existing
+files and subdirectories, including snapshots. Each subdirectory must pass
+private grants on to new files and subdirectories. The host refuses shared
+grants and reparse points within the tree with `PERMISSION`. New storage
+objects inherit the private grants of their parent.
+
+To migrate incompatible storage and keep its run history, stop every host
+using it, then run these commands in `cmd.exe` as the data owner. The first
+makes the current user the owner of the whole tree, the second replaces every
+existing grant below the root with grants inherited from it, and the last
+makes the root private. Run them in this order.
 
 ```bat
 set data=C:\absolute\private-host-data
-icacls "%data%" /setowner "%USERNAME%" /T
-icacls "%data%" /inheritance:r /grant:r "%USERNAME%:(OI)(CI)F" /T
+icacls "%data%" /setowner "%USERNAME%" /T /C
+icacls "%data%" /reset /T /C
+icacls "%data%" /inheritance:r /grant:r "%USERNAME%:(OI)(CI)F"
 ```
 
-Alternatively, move the old directory away and let the host create a new one.
+`icacls /inheritance:r /grant:r` alone, or with `/T`, leaves explicit grants
+for other accounts in place, and moving files into a new root can keep their
+old DACLs. If the host still refuses the directory, move it to a backup
+location kept under appropriate access controls and restart with the original
+`--data` path absent: the host creates a private root and a fresh database,
+which starts a new run history. [Microsoft's icacls reference](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/icacls)
 
 The official private Codex profile is rooted at the explicit `--data` directory:
 `native-engines/codex-v1`, with the isolated context in `native-contexts/codex-v1`.
@@ -727,6 +739,15 @@ identity reported by `account/read`.
 Argentic keeps only the digest in the capture. Missing identity or a change
 in the bound identity or routing blocks thread start and resume. Run Start
 again to recapture account evidence from earlier digest formats.
+
+Each work has a 30-second app-server startup deadline, even without an
+authored `timeoutMs`. The deadline covers initialization, profile and account
+checks, and thread start or resume, including delivery of updated instructions.
+The shared budget allows several sequential RPCs, compared with the 10-second
+limits for each MCP initialization and discovery phase. If startup exceeds
+the deadline, the work fails with `AGENT_FAILED`, the host logs
+`CODEX_START_FAILED`, and the process supervisor terminates and joins the
+app-server.
 
 Argentic holds non-final agent text until the turn ends. A turn that queues
 more than 1,000 items or 4,000,000 encoded bytes fails with `NATIVE_UNCERTAIN`.
@@ -982,7 +1003,12 @@ Local relative content URIs resolve from the source file's directory. The
 content reader supports Linux, Windows and macOS ARM64 14.4 or later. Files
 must be readable under the approved workspace and agent policies. On Windows,
 the reader is available to runtime embedders.
-Model reviewers, broader write grants and unsupported capabilities remain
-refused. An accepted version string, a synthetic scenario or a successful build
+The Codex profile refuses model reviewers and broader write grants. With
+Argentic, `permissions.reviewer: "model"` and a configured `reviewerModel`
+allow model review of file and delegation actions subject to `ask`. Shell, proxy network
+and MCP requests subject to `ask` require human approval.
+[Argentic reviewer configuration and limits](../../docs/argentic-harness.md)
+
+An accepted version string, a synthetic scenario or a successful build
 does not qualify a new provider version or platform. Use the bounded
 [requalification procedure](https://github.com/Andrologic/Macro/blob/develop/docs/agsdl-codex-native.md#bounded-requalification).
