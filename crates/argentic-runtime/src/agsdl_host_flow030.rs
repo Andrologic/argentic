@@ -2788,6 +2788,12 @@ impl DispatchLease030<'_> {
                 .await;
         }
         #[cfg(test)]
+        if matches!(self.effect.kind, FlowEffectKind030::StopWork { .. }) {
+            self.runtime
+                .operator_test_yield("stop_work.handoff.ack")
+                .await;
+        }
+        #[cfg(test)]
         self.runtime.operator_test_yield("effect.handoff.ack").await;
         // Revocation and release share one synchronous boundary. The owner
         // removes its no-admission witness only after life/ownership validation

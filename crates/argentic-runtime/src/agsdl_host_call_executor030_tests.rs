@@ -2432,6 +2432,101 @@ async fn stop_between_call_handoff_and_clock_admission_settles_not_started() {
     assert!(replay.ok, "{:?}", replay.divergence);
 }
 
+/// Starts every call and keeps it running until the call is stopped.
+#[cfg(unix)]
+struct RunsUntilStopped(Arc<tokio::sync::Notify>);
+
+#[cfg(unix)]
+impl crate::agsdl_host_call_executor030::CallTransport030 for RunsUntilStopped {
+    fn start(
+        &self,
+        _: crate::agsdl_host_calls::CommandGrant,
+        _: crate::agsdl_host_calls030::PreparedCall030,
+        _: StartCapture030,
+        _: crate::agsdl_host_calls030::CallAttempt030,
+        control: crate::agsdl_host_calls::Control,
+        _: crate::agsdl_host_calls::raw_mcp::ToolAdmission,
+    ) -> crate::agsdl_host_calls::Result<
+        BoxFuture<'static, Result<crate::persistence::call_protocol030::CallEnd030>>,
+    > {
+        let started = self.0.clone();
+        Ok(Box::pin(async move {
+            started.notify_one();
+            control.stop.cancelled().await;
+            Ok(crate::persistence::call_protocol030::CallEnd030::Stopped)
+        }))
+    }
+}
+
+/// Reconciliation finishes its admission-serialised settle loop before the
+/// supervisor claims the call StopWork, then reads the effects after that
+/// handoff committed but before its release. The live supervisor still owns
+/// the empty handoff and must release and join it, then stop the call.
+#[cfg(unix)]
+#[tokio::test]
+async fn reconcile_preserves_committed_call_stop_work_handoff() {
+    let f = scheduled_command(false).await;
+    let runtime = f.host.flow030();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let tasks = start_calls(
+        &f,
+        f.config.clone(),
+        Arc::new(RunsUntilStopped(started.clone())),
+    );
+    let deadline = std::time::Duration::from_secs(10);
+    tokio::time::timeout(deadline, started.notified())
+        .await
+        .unwrap();
+    let before_claim = runtime.install_operator_test_hook("call.before_stop_claim");
+    let handoff = runtime.install_operator_test_hook("stop_work.handoff.ack");
+    let settled = runtime.install_operator_test_hook("stop.reconcile.settled");
+    let reconciled = runtime.install_operator_test_hook("stop.reconciled");
+    let stop = flow::request_system_stop030(
+        runtime,
+        &f.pool,
+        &EngineStopRequest {
+            system_start_id: f.identity.system_start_id.clone(),
+            request_id: "stop-running-call".into(),
+            activation_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(deadline, async {
+        let mut reconcile = Box::pin(crate::agsdl_host_stop030::reconcile(
+            runtime,
+            &f.pool,
+            &tasks,
+            stop.control(),
+        ));
+        tokio::select! {
+            _ = settled.reached() => (),
+            result = &mut reconcile => panic!("Reconciliation returned early: {result:?}"),
+        }
+        before_claim.reached().await;
+        before_claim.release();
+        handoff.reached().await;
+        settled.release();
+        tokio::select! {
+            _ = reconciled.reached() => (),
+            result = &mut reconcile => panic!("Reconciliation returned early: {result:?}"),
+        }
+        handoff.release();
+        reconciled.release();
+        reconcile.await.unwrap();
+    })
+    .await
+    .unwrap();
+    assert_eq!(finish(&f).await.state.verdict.as_deref(), Some("cancelled"));
+    let replay = crate::persistence::replay_verify030::verify_path030(
+        &f._temp.path().join("run.db"),
+        &f.identity.system_start_id,
+        &f.identity.flow_invocation_id,
+    )
+    .await;
+    assert!(replay.ok, "{:?}", replay.divergence);
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn replay_after_crash_immediately_following_call_terminal_commit() {
