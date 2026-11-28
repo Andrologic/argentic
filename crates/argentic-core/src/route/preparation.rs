@@ -30,13 +30,9 @@ fn depth_limit<T>(what: &str) -> Result<T> {
         ),
     )
 }
-/// A prepared result must fit the host's route transport. The result is
-/// refused before it is built, and that target fails so the route's error
-/// handling applies: a fan-out with its fan-out limit, a fixed target with
-/// `OUTPUT_LIMIT` (its source output is too large to deliver).
-fn result_limit(ordinal: usize, fanout: bool) -> Result<Value> {
-    let message =
-        format!("Prepared route result exceeds the limit of {MAX_ROUTE_RESULT_BYTES} bytes.");
+/// Attribute a prepared result that exceeds a transport limit to its target
+/// so the target's error handling applies.
+fn result_limit(ordinal: usize, fanout: bool, message: String) -> Result<Value> {
     Ok(o([
         ("kind", s("failed")),
         ("targetOrdinal", number(ordinal)),
@@ -56,6 +52,13 @@ fn result_limit(ordinal: usize, fanout: bool) -> Result<Value> {
             ]),
         ),
     ]))
+}
+fn result_size_limit(ordinal: usize, fanout: bool) -> Result<Value> {
+    result_limit(
+        ordinal,
+        fanout,
+        format!("Prepared route result exceeds the limit of {MAX_ROUTE_RESULT_BYTES} bytes."),
+    )
 }
 fn get<'a>(v: &'a E, k: &str) -> Option<&'a E> {
     v.as_object().and_then(|o| o.get(k))
@@ -417,7 +420,7 @@ fn prepare(
                 ("items", a([])),
             ]));
         if total > MAX_ROUTE_RESULT_BYTES {
-            return result_limit(ordinal, fanout);
+            return result_size_limit(ordinal, fanout);
         }
         let target = match batch {
             TargetBatch::Fixed { target } | TargetBatch::Fanout { target, .. } => target,
@@ -570,7 +573,11 @@ fn prepare(
                 .as_ref()
                 .is_some_and(|r| json_depth(&r.message_json) >= MAX_SOURCE_JSON_DEPTH)
             {
-                return depth_limit("Prepared message");
+                return result_limit(
+                    ordinal,
+                    fanout,
+                    format!("Prepared message nests {MAX_SOURCE_JSON_DEPTH} or more levels."),
+                );
             }
             let prompt = if let Some(resolved) = &resolved {
                 decoder.parse(c::text(&serialize(&resolved.prompt_provenance))?)?
@@ -602,7 +609,7 @@ fn prepare(
                 + r#","producer":"#.len()
                 + producer_bytes;
             if total > MAX_ROUTE_RESULT_BYTES {
-                return result_limit(ordinal, fanout);
+                return result_size_limit(ordinal, fanout);
             }
             items.push(item_value);
             let mut proof = proof;

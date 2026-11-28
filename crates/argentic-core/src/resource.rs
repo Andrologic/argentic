@@ -30,8 +30,10 @@ pub const MAX_SOURCE_JSON_DEPTH: usize = 128;
 ///   output (`branches/<name>/[i]`), a fixed branch two;
 /// - [`COVERED_JOIN_NESTING`] fan-out joins in a row, then one message.
 ///
-/// So `depth + 3 * COVERED_JOIN_NESTING + 2` stays below the limit. Deeper
-/// chains of joins over such outputs remain refused when they are delivered.
+/// So `depth + 3 * COVERED_JOIN_NESTING + 2` stays below the limit for
+/// default messages. An authored resource with `from: []` wraps the whole
+/// output in three levels. A prepared message that reaches the depth limit
+/// fails at its route target.
 pub const MAX_WORK_OUTPUT_DEPTH: usize = MAX_SOURCE_JSON_DEPTH
     - 1
     - (JOIN_WRAPPING_DEPTH * COVERED_JOIN_NESTING + MESSAGE_WRAPPING_DEPTH);

@@ -633,6 +633,7 @@ mod tests {
         }
         assert!(stopped);
         let end = work.end();
+        assert!(end.get("kind").eq_str("finished"), "{}", end.stringify());
         assert!(
             end.get("code").eq_str("OUTPUT_LIMIT"),
             "{}",
@@ -657,6 +658,7 @@ mod tests {
             text.stringify()
         );
         let end = work.end();
+        assert!(end.get("kind").eq_str("finished"), "{}", end.stringify());
         assert!(
             end.get("code").eq_str("OUTPUT_LIMIT"),
             "{}",
