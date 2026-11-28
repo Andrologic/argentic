@@ -724,6 +724,53 @@ async fn stdio_mcp_times_out_ping_reply_when_peer_stops_reading() {
 }
 
 #[cfg(target_os = "linux")]
+#[tokio::test]
+async fn stdio_ping_during_initialization_does_not_mark_a_tool_in_flight() {
+    let root = tempfile::tempdir().unwrap();
+    let script = r#"
+IFS= read -r initialize
+printf '%s\n' '{"jsonrpc":"2.0","id":"ping","method":"ping"}'
+IFS= read -r pong
+printf '%s\n' '{"jsonrpc":"2.0","id":"1","result":{"protocolVersion":"2025-11-25"}}'
+IFS= read -r initialized
+exec /bin/sleep 60
+"#;
+    let server = CapturedServer {
+        document_name: "document-server".into(),
+        capture_digest: "capture".into(),
+        protocol: Protocol::Legacy,
+        transport: ServerTransport::Stdio(StdioServer {
+            program: "/bin/sh".into(),
+            arguments: vec!["-c".into(), script.into()],
+            secret_values: Vec::new(),
+            grant: CommandGrant {
+                workspace: root.path().canonicalize().unwrap(),
+                environment: Default::default(),
+                sandbox: crate::agsdl_host_confinement::SandboxPolicy::from_authorized_ceilings(
+                    "mcp-stdio-ping-fixture".into(),
+                    &[Default::default()],
+                )
+                .unwrap(),
+            },
+        }),
+    };
+    let mut session = start_test_stdio(server).unwrap();
+    let host = Arc::new(TestHost::new(None));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        session
+            .initialize(host.clone(), &identity(), &host.control)
+            .await
+    })
+    .await
+    .expect("initialization did not finish")
+    .unwrap();
+    // An automatic ping reply is not a tool dispatch.
+    assert!(!session.tool_in_flight());
+    let (_evidence, cleanup) = session.shutdown(false).await;
+    assert!(cleanup.is_none(), "{cleanup:?}");
+}
+
+#[cfg(target_os = "linux")]
 async fn stdio_mcp_times_out_reply_when_peer_stops_reading(human: bool) {
     use std::os::fd::AsRawFd;
 
