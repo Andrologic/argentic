@@ -79,6 +79,8 @@ pub(crate) async fn reconcile(
     tasks: &StreamTasks,
     control: &FlowControl030,
 ) -> Result<bool> {
+    #[cfg(test)]
+    runtime.operator_test_yield("stop.reconcile").await;
     let identity = control.identity();
     let view = control.read(pool).await?;
     if !view.state.stopping && view.state.verdict.is_none() {
@@ -124,6 +126,17 @@ pub(crate) async fn reconcile(
             // Aborting this parent would destroy the executor before physical cleanup.
             continue;
         }
+        if matches!(
+            effect.kind,
+            FlowEffectKind030::Failure { .. }
+                | FlowEffectKind030::Return { .. }
+                | FlowEffectKind030::RunEnded { .. }
+        ) && runtime.supervisors.has_task(&identity.system_start_id)?
+        {
+            // The live supervisor releases and joins the notification task,
+            // even when its handoff receipt is already settled.
+            continue;
+        }
         let request_id = format!("flow030:{}:{}", identity.system_start_id, effect.id);
         tasks
             .cancel_owned(&request_id)
@@ -131,5 +144,7 @@ pub(crate) async fn reconcile(
             .map_err(|_| failure("STOP_PENDING", "", "Native flow task did not join"))?;
     }
     let view = control.read(pool).await?;
+    #[cfg(test)]
+    runtime.operator_test_yield("stop.reconciled").await;
     Ok(view.state.activations.iter().any(|work| work.physical))
 }

@@ -1944,6 +1944,94 @@ mod tests {
         reopened.close().await.unwrap();
     }
     #[tokio::test]
+    async fn shutdown_preserves_committed_run_ended_handoff() {
+        retirement_during_run_ended_handoff(true).await;
+    }
+
+    #[tokio::test]
+    async fn stop_preserves_committed_run_ended_handoff() {
+        retirement_during_run_ended_handoff(false).await;
+    }
+
+    async fn retirement_during_run_ended_handoff(shutdown: bool) {
+        let f = Fixture::new(&WAIT.replace("agsdl-0.3.0", argentic_core::AGSDL_040));
+        let host = f.open().await.unwrap();
+        let runtime = host.engine.flow030();
+        let before_claim = runtime.install_operator_test_hook("run_ended.before_claim");
+        let handoff = runtime.install_operator_test_hook("run_ended.handoff.ack");
+        let started = host.start("start".into(), entry(), false).await.unwrap();
+        let id = started.receipt.identity.system_start_id;
+        let scope = persistence::public030::HumanScope030 {
+            system_start_id: id.clone(),
+            source: started.capture.source,
+        };
+        let deadline = std::time::Duration::from_secs(5);
+        tokio::time::timeout(deadline, async {
+            let request = loop {
+                let mut page = host.humans(scope.clone(), None).await.unwrap();
+                if let Some(request) = page.requests.pop() {
+                    break request;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            };
+            host.submit_person(HumanSubmission {
+                scope,
+                request_id: request.id,
+                expected_revision: request.revision,
+                answer: api::HumanAnswer030::Approval {
+                    choice: "yes".into(),
+                    comment: String::new(),
+                },
+            })
+            .await
+            .unwrap();
+            before_claim.reached().await;
+        })
+        .await
+        .unwrap();
+
+        tokio::time::timeout(deadline, async {
+            let reconcile = runtime.install_operator_test_hook("stop.reconcile");
+            let reconciled = runtime.install_operator_test_hook("stop.reconciled");
+            let mut retire = Box::pin(async {
+                if shutdown {
+                    host.shutdown(&[]).await
+                } else {
+                    host.stop(EngineStopRequest {
+                        system_start_id: id.clone(),
+                        request_id: "stop".into(),
+                        activation_id: None,
+                    })
+                    .await
+                    .map(|_| ())
+                }
+            });
+            // Retirement must pass native admission before the notification claims it.
+            tokio::select! {
+                _ = reconcile.reached() => (),
+                result = &mut retire => panic!("Retirement returned before reconciliation: {result:?}"),
+            }
+            before_claim.release();
+            handoff.reached().await;
+            reconcile.release();
+            tokio::select! {
+                _ = reconciled.reached() => (),
+                result = &mut retire => panic!("Retirement returned during reconciliation: {result:?}"),
+            }
+            handoff.release();
+            reconciled.release();
+            retire.await.unwrap();
+            if !shutdown {
+                runtime.supervisors.wait(&id).await.unwrap();
+                host.shutdown(&[]).await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        host.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn standalone_040_stop_waits_for_physical_end_and_reopens() {
         let f = Fixture::new(&WAIT.replace("agsdl-0.3.0", argentic_core::AGSDL_040));
         let host = f.open().await.unwrap();
