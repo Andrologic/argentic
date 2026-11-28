@@ -1155,6 +1155,11 @@ impl EffectDriver030 for NativeDriver030<'_> {
                     .await
                     .map_err(|_| failure("UNCERTAIN", "call", "Call stop handoff failed"))?;
                 cancel.cancel();
+                #[cfg(test)]
+                self.host
+                    .flow030()
+                    .operator_test_yield("call.stop_signalled")
+                    .await;
                 return Ok(());
             }
             if self.executors.humans.is_some() && work.agent_instance_id.is_none() {
@@ -1497,7 +1502,24 @@ pub(crate) async fn supervise_with_steer_port030(
             let joined = driver.ready.get(&key).unwrap().clone();
             let live = driver.active.get(&key).ok_or_else(|| failure("CORRELATION", "work", "Completed owner is absent"))?;
             if let Some((_, stop)) = &live.stop {
-                stop.control().settle_joined_diagnostic(host.flow030(), pool, &joined, Some(stop)).await?;
+                let clock = if executors.clock.as_ref().is_some_and(|clock| clock.tracks_humans()) {
+                    Some(host.flow030().humans.broker(host, pool, joined.attempt().identity()).await?)
+                } else {
+                    None
+                };
+                // Apply any earlier clock ticket first. The StopWork commit then
+                // reserves this work's retirement when the run continues.
+                let operation = match &clock {
+                    Some(clock) => Some(clock.lock_call_settlement(host, &CancellationToken::new()).await?),
+                    None => None,
+                };
+                stop.control().settle_joined_diagnostic(host.flow030(), pool, &joined, Some(stop), clock.as_deref()).await?;
+                #[cfg(test)]
+                host.flow030().operator_test_yield("supervisor.stop_retirement").await;
+                if let Some(clock) = &clock {
+                    clock.pump_reserved_retirement(host).await?;
+                }
+                drop(operation);
             } else {
                 #[cfg(test)]
                 host.flow030().operator_test_yield("supervisor.joined").await;
@@ -1584,7 +1606,7 @@ pub(crate) async fn supervise_with_steer_port030(
                     host.flow030().operator_test_yield("call.terminal").await;
                     if let Some(clock) = clock {
                         let _operation = clock.operation.lock().await;
-                        clock.pump_call_retirement(host).await?;
+                        clock.pump_reserved_retirement(host).await?;
                     }
                     driver.joined_calls.insert(key.clone(), joined);
                 }

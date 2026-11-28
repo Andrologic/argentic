@@ -1717,6 +1717,7 @@ pub(crate) async fn stop_before_launch_tx<A: CallAuthority030>(
     db: &mut SqliteConnection,
     authority: &A,
     attempt: &CallAttempt030,
+    clock: Option<&crate::agsdl_host_human030::HumanBroker030>,
 ) -> Result<CallSettlement030> {
     if let Some(diagnostic) =
         read_diagnostic_tx(db, authority, attempt.identity(), attempt.work()).await?
@@ -1758,7 +1759,14 @@ pub(crate) async fn stop_before_launch_tx<A: CallAuthority030>(
         return Ok(CallSettlement030::Diagnostic { diagnostic });
     }
     sqlx::query("UPDATE engine_flow030_calls SET status='terminal',received_json=?,receipt_json=? WHERE call_id=? AND status IN ('reserved','prepared')")
-        .bind(serde_json::to_string(&received)?).bind(serde_json::to_string(&receipt)?).bind(&attempt.call_id).execute(db).await?;
+        .bind(serde_json::to_string(&received)?).bind(serde_json::to_string(&receipt)?).bind(&attempt.call_id).execute(&mut *db).await?;
+    if let Some(clock) = clock.filter(|_| !state.stopping) {
+        // A branch Stop won before launch and the run continues. Retire the
+        // admitted clock with this terminal, as finish_tx does after a launch.
+        clock
+            .reserve_stopped_retirement_tx(db, &attempt.work().activation_id, "call")
+            .await?;
+    }
     Ok(CallSettlement030::Terminal { receipt })
 }
 

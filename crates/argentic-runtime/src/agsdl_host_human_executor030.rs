@@ -41,6 +41,7 @@ impl HostExecutor030 for HumanExecutor030 {
                     .ok_or_else(|| {
                         failure("STALE_REFERENCE", "approval", "Approval start changed")
                     })?;
+            let request_id = claim.request_id();
             claim.handoff_host(&tasks, std::future::pending()).await?;
             let admission = async {
                 let broker = host
@@ -62,15 +63,24 @@ impl HostExecutor030 for HumanExecutor030 {
                 // Stop may commit after the native task is registered but before
                 // the clock publishes the approval. Leave the task registered so
                 // StopWork can join it and persist the physical receipt.
-                if error.code != "CORRELATION"
-                    || error.pointer != "humanClock"
-                    || !flow::inspect_run(host.flow030(), &host, &pool, &inspection.owner)
-                        .await?
-                        .flow
-                        .state
-                        .stopping
-                {
-                    return Err(error);
+                let stopping = if error.code == "CORRELATION" && error.pointer == "humanClock" {
+                    flow::inspect_run(host.flow030(), &host, &pool, &inspection.owner)
+                        .await
+                        .map(|inspection| inspection.flow.state.stopping)
+                } else {
+                    Ok(false)
+                };
+                if !matches!(stopping, Ok(true)) {
+                    // No supervisor entry tracks an unpublished approval, so
+                    // cancel its owned wait here as the call executor does.
+                    if tasks.cancel_owned(&request_id).await.is_err() {
+                        return Err(failure(
+                            "UNCERTAIN",
+                            "approval",
+                            "Approval ownership cleanup did not complete",
+                        ));
+                    }
+                    return Err(stopping.err().unwrap_or(error));
                 }
             }
             Ok(None)

@@ -719,20 +719,51 @@ pub(crate) async fn finish_joined_call030<A: CallAuthority030>(
 
 /// Stop must already have been admitted by the native flow/control owner.
 /// No executor existed, so the only admissible proof here is NotStarted.
+/// With a clock, a branch Stop also retires the admitted call clock.
 pub(crate) async fn stop_before_launch030<A: CallAuthority030>(
     pool: &SqlitePool,
     authority: &A,
     attempt: &CallAttempt030,
+    clock: Option<(
+        &crate::agsdl_host::HostState,
+        &crate::agsdl_host_human030::HumanBroker030,
+    )>,
 ) -> Result<CallSettlement030> {
-    let _gate = authority.admission_lock().lock_owned().await;
-    authority.call_commits().require_clear(attempt.identity())?;
-    let mut db = pool.acquire().await?;
-    sqlx::query("PRAGMA synchronous=FULL")
-        .execute(&mut *db)
+    // Apply any earlier clock ticket before the terminal reserves retirement.
+    let operation = match clock {
+        Some((host, clock)) => Some(
+            clock
+                .lock_call_settlement(host, &CancellationToken::new())
+                .await?,
+        ),
+        None => None,
+    };
+    let receipt = {
+        let _gate = authority.admission_lock().lock_owned().await;
+        authority.call_commits().require_clear(attempt.identity())?;
+        let mut db = pool.acquire().await?;
+        sqlx::query("PRAGMA synchronous=FULL")
+            .execute(&mut *db)
+            .await?;
+        let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+        let receipt = protocol::stop_before_launch_tx(
+            &mut tx,
+            authority,
+            attempt,
+            clock.map(|(_, clock)| clock),
+        )
         .await?;
-    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
-    let receipt = protocol::stop_before_launch_tx(&mut tx, authority, attempt).await?;
-    commit_call_tx(tx, authority, attempt).await?;
+        commit_call_tx(tx, authority, attempt).await?;
+        receipt
+    };
+    if let Some((host, clock)) = clock {
+        #[cfg(test)]
+        host.flow030()
+            .operator_test_yield("call.stop_before_launch")
+            .await;
+        clock.pump_reserved_retirement(host).await?;
+    }
+    drop(operation);
     Ok(receipt)
 }
 

@@ -1099,10 +1099,28 @@ impl HumanBroker030 {
                     .bind(clock["snapshot"].to_string()).bind(&self.identity.system_start_id).bind(&self.identity.flow_invocation_id).bind(clock["workId"].as_str()).execute(&mut *db).await?;
             }
         }
+        let raw_state: String = sqlx::query_scalar(
+            "SELECT state_json FROM engine_flow030_runs WHERE system_id=? AND invocation_id=?",
+        )
+        .bind(&self.identity.system_start_id)
+        .bind(&self.identity.flow_invocation_id)
+        .fetch_one(&mut *db)
+        .await?;
+        let state: FlowState030 = serde_json::from_str(&raw_state)?;
         for work_id in receipt["expiredWorkIds"]
             .as_array()
             .ok_or_else(|| failure("CORRELATION", "clock", "Missing expirations"))?
         {
+            // A deadline only controls a work that can still run. A branch Stop
+            // may have joined it before its clock retirement was applied, as in
+            // journals written before StopWork reserved that retirement.
+            if !state
+                .activations
+                .iter()
+                .any(|a| work_id.as_str() == Some(a.id.as_str()) && a.physical)
+            {
+                continue;
+            }
             if contract == argentic_core::AGSDL_040 {
                 // A committed acceptance ends the agent's work budget. The
                 // registry may still be joining its process and reading proof
@@ -1508,7 +1526,7 @@ impl HumanBroker030 {
         result
     }
 
-    pub(crate) async fn pump_call_retirement(&self, host: &HostState) -> Result<()> {
+    pub(crate) async fn pump_reserved_retirement(&self, host: &HostState) -> Result<()> {
         self.ignore_if_stopping(self.settle_pending_flow_clock(host).await)
             .await
     }
@@ -1564,6 +1582,17 @@ impl HumanBroker030 {
             ));
         }
         self.reserve_finished_retirement_tx(db, id, "agent").await
+    }
+
+    /// A branch StopWork joined this work while the run continues. Reserve
+    /// its retirement in the same commit as the physical end.
+    pub(crate) async fn reserve_stopped_retirement_tx(
+        &self,
+        db: &mut SqliteConnection,
+        id: &str,
+        kind: &str,
+    ) -> Result<()> {
+        self.reserve_finished_retirement_tx(db, id, kind).await
     }
 
     async fn reserve_finished_retirement_tx(

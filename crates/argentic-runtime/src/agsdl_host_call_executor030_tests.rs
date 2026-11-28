@@ -32,6 +32,30 @@ fn start_calls(
     config: crate::host::HostContext,
     transport: Arc<dyn crate::agsdl_host_call_executor030::CallTransport030>,
 ) -> crate::tasks::StreamTasks {
+    start_calls_with_agents(
+        f,
+        config,
+        transport,
+        "codex",
+        Arc::new(Executor {
+            whole_stop: Default::default(),
+            steer_script: Default::default(),
+            deferred: Default::default(),
+            plans: Default::default(),
+            running: Arc::new(Mutex::new(Vec::new())),
+            wake: watch::channel(0).0,
+        }),
+    )
+}
+
+#[cfg(unix)]
+fn start_calls_with_agents(
+    f: &Fixture,
+    config: crate::host::HostContext,
+    transport: Arc<dyn crate::agsdl_host_call_executor030::CallTransport030>,
+    harness: &str,
+    agents: Arc<dyn AgentExecutor030>,
+) -> crate::tasks::StreamTasks {
     let tasks = crate::tasks::StreamTasks::default();
     let host = &f.host;
     host.flow030()
@@ -45,17 +69,7 @@ fn start_calls(
         tasks.clone(),
         f.owner.clone(),
         Executors030 {
-            agents: std::collections::BTreeMap::from([(
-                "codex".into(),
-                Arc::new(Executor {
-                    whole_stop: Default::default(),
-                    steer_script: Default::default(),
-                    deferred: Default::default(),
-                    plans: Default::default(),
-                    running: Arc::new(Mutex::new(Vec::new())),
-                    wake: watch::channel(0).0,
-                }) as Arc<dyn AgentExecutor030>,
-            )]),
+            agents: std::collections::BTreeMap::from([(harness.into(), agents)]),
             calls: Some(Arc::new(
                 crate::agsdl_host_call_executor030::CallExecutor030 {
                     config,
@@ -2274,6 +2288,264 @@ async fn replay_after_crash_immediately_following_call_terminal_commit() {
             .unwrap();
         let replay = crate::persistence::replay_verify030::verify_path030(
             &path,
+            &f.identity.system_start_id,
+            &f.identity.flow_invocation_id,
+        )
+        .await;
+        assert!(replay.ok, "{:?}", replay.divergence);
+    }
+}
+
+#[cfg(unix)]
+#[derive(Default)]
+struct BranchCalls {
+    fast_started: tokio::sync::Notify,
+    release_fast: tokio::sync::Notify,
+    after_started: tokio::sync::Notify,
+    release_after: tokio::sync::Notify,
+    slow_launches: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(unix)]
+struct BranchTransport(Arc<BranchCalls>);
+
+#[cfg(unix)]
+impl crate::agsdl_host_call_executor030::CallTransport030 for BranchTransport {
+    fn start(
+        &self,
+        _: crate::agsdl_host_calls::CommandGrant,
+        prepared: crate::agsdl_host_calls030::PreparedCall030,
+        _: StartCapture030,
+        _: crate::agsdl_host_calls030::CallAttempt030,
+        _: crate::agsdl_host_calls::Control,
+        _: crate::agsdl_host_calls::raw_mcp::ToolAdmission,
+    ) -> crate::agsdl_host_calls::Result<
+        BoxFuture<'static, Result<crate::persistence::call_protocol030::CallEnd030>>,
+    > {
+        let crate::agsdl_host_calls030::PreparedCall030::Command { command, .. } = prepared else {
+            unreachable!();
+        };
+        let calls = self.0.clone();
+        Ok(Box::pin(async move {
+            match command.as_str() {
+                // The slow branch starts only after the winner agent runs.
+                "printf pre" => calls.fast_started.notified().await,
+                "printf slow" => {
+                    calls
+                        .slow_launches
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                "printf after" => {
+                    calls.after_started.notify_one();
+                    calls.release_after.notified().await;
+                }
+                _ => (),
+            }
+            Ok(crate::persistence::call_protocol030::CallEnd030::Returned {
+                event: crate::agsdl_host_calls030::CallEvent030::CommandReceipt {
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    exit_code: 0,
+                },
+            })
+        }))
+    }
+}
+
+/// The quorum winner: an agent that submits once the test releases it.
+#[cfg(unix)]
+struct BranchWinner(Arc<BranchCalls>);
+
+#[cfg(unix)]
+impl AgentExecutor030 for BranchWinner {
+    fn prepare(&self, work: PreparedEffectiveAgentWork030) -> Result<AttestedWorkPolicy030> {
+        AttestedWorkPolicy030::from_codex(work)
+    }
+    fn run(
+        &self,
+        _: AgentWork030,
+        events: WorkEventSink030,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'static, Result<()>> {
+        let calls = self.0.clone();
+        Box::pin(async move {
+            calls.fast_started.notify_one();
+            tokio::select! {
+                _ = cancel.cancelled() => return Ok(()),
+                _ = calls.release_fast.notified() => (),
+            }
+            events
+                .emit(
+                    json!({"kind":"submit","callId":"winner","argumentsJson":"{\"choice\":\"passed\"}"}),
+                    &cancel,
+                )
+                .await?;
+            Ok(())
+        })
+    }
+}
+
+/// A quorum StopWork reaches the losing call between clock admission and
+/// launch. The worker settles NotStarted while the run continues; that commit
+/// must retire the call clock so its later deadline writes no TIMEOUT.
+#[cfg(unix)]
+#[tokio::test]
+async fn branch_stop_before_launch_retires_the_call_deadline_and_replays() {
+    use std::time::Duration;
+    // (deadline committed before the branch Stop, crash after the NotStarted commit)
+    for (deadline_first, crash) in [(false, false), (false, true), (true, false)] {
+        let doc = json!({"contract":argentic_core::AGSDL_040,"id":"branch-stop",
+        "agents":{"winner":{"harness":"codex","permissions":"read-only"}},
+        "flow":{"entry":"lead","steps":{
+            "lead":{"type":"call","command":"printf lead","next":["pre","fast"]},
+            "pre":{"type":"call","command":"printf pre","next":"slow"},
+            "slow":{"type":"call","command":"printf slow","timeoutMs":1000,"next":{"passed":"join","failed":"join"}},
+            "fast":{"type":"agent","agent":"winner","next":{"passed":"join"}},
+            "join":{"type":"join","quorum":{"count":1,"accept":["passed"]},"remaining":"stop",
+                "next":{"reached":"after","missed":[]}},
+            "after":{"type":"call","command":"printf after","next":[]}
+        }}});
+        let f = Fixture::new(
+            &json!({"document":doc,"entry":{},"timeline":[],"hostCalls":true}).to_string(),
+        )
+        .await;
+        let clock = f
+            .host
+            .flow030()
+            .human_runtime()
+            .virtual_clock()
+            .await
+            .unwrap();
+        let runtime = f.host.flow030();
+        // lead and pre launch first; pre waits for the winner agent to start.
+        let gap = runtime.install_nth_operator_test_hook("call.before_launch", 3);
+        let ack = crash.then(|| runtime.install_operator_test_hook("call.stop_before_launch"));
+        let calls = Arc::new(BranchCalls::default());
+        let _tasks = start_calls_with_agents(
+            &f,
+            f.config.clone(),
+            Arc::new(BranchTransport(calls.clone())),
+            "codex",
+            Arc::new(BranchWinner(calls.clone())),
+        );
+        tokio::time::timeout(Duration::from_secs(10), gap.reached())
+            .await
+            .unwrap();
+        let slow: String = sqlx::query_scalar(
+            "SELECT activation_id FROM engine_flow030_clock_works WHERE kind='call' AND timeout_json='1000' AND retired=0",
+        )
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        let broker = f
+            .host
+            .flow030()
+            .humans
+            .broker(&f.host, &f.pool, &f.identity)
+            .await
+            .unwrap();
+        let tick = || async {
+            let _operation = broker.operation.lock().await;
+            broker.tick(&f.host).await.unwrap();
+            broker
+                .pump(&f.host, &CancellationToken::new())
+                .await
+                .unwrap();
+        };
+        if deadline_first {
+            clock.advance_to(1001).unwrap();
+            tick().await;
+            assert_eq!(broker.timeout_controls().await.unwrap().len(), 1);
+        }
+        // Release the slow worker only once the supervisor has signalled its Stop.
+        let signalled = runtime.install_operator_test_hook("call.stop_signalled");
+        calls.release_fast.notify_one();
+        tokio::time::timeout(Duration::from_secs(10), signalled.reached())
+            .await
+            .expect("quorum did not stop the slow call");
+        assert!(flow::inspect_run(runtime, &f.host, &f.pool, &f.owner)
+            .await
+            .unwrap()
+            .flow
+            .state
+            .activations
+            .iter()
+            .any(|a| a.id == slow && a.stop_effect_id.is_some()));
+        signalled.release();
+        gap.release();
+        if let Some(ack) = ack {
+            tokio::time::timeout(Duration::from_secs(10), ack.reached())
+                .await
+                .unwrap();
+            let pending: String = sqlx::query_scalar(
+                "SELECT json_extract(ticket_json ->> '$.eventJson','$.event.workId')
+                 FROM engine_flow030_clock_events
+                 WHERE output_json IS NULL
+                   AND json_extract(ticket_json ->> '$.eventJson','$.event.kind')='retire'",
+            )
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+            assert_eq!(pending, slow);
+            runtime
+                .supervisors
+                .crash_operator_fixture(&f.identity.system_start_id)
+                .await;
+            let path = f._temp.path().join("run.db");
+            let reopened = crate::sqlite::open_file(&path).await.unwrap();
+            crate::api::interrupt_previous_runs(&reopened)
+                .await
+                .unwrap();
+            reopened.close().await;
+            let replay = crate::persistence::replay_verify030::verify_path030(
+                &path,
+                &f.identity.system_start_id,
+                &f.identity.flow_invocation_id,
+            )
+            .await;
+            assert!(replay.ok, "{:?}", replay.divergence);
+            continue;
+        }
+        tokio::time::timeout(Duration::from_secs(10), calls.after_started.notified())
+            .await
+            .expect("the flow did not continue after the quorum");
+        // The slow deadline passes while the run is still live.
+        clock.advance_to(2001).unwrap();
+        tick().await;
+        let retired: i64 = sqlx::query_scalar(
+            "SELECT retired FROM engine_flow030_clock_works WHERE activation_id=?",
+        )
+        .bind(&slow)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        assert_eq!(retired, 1);
+        let controls: Vec<i64> =
+            sqlx::query_scalar("SELECT joined FROM engine_flow030_clock_controls")
+                .fetch_all(&f.pool)
+                .await
+                .unwrap();
+        assert_eq!(controls, if deadline_first { vec![1] } else { vec![] });
+        calls.release_after.notify_one();
+        f.host
+            .flow030()
+            .supervisors
+            .wake(&f.identity.system_start_id);
+        let view = finish(&f).await;
+        assert_eq!(view.state.verdict.as_deref(), Some("succeeded"));
+        assert!(view
+            .state
+            .activations
+            .iter()
+            .any(|a| a.id == slow && a.result.is_none() && a.stop_effect_id.is_some()));
+        assert_eq!(
+            calls
+                .slow_launches
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        let replay = crate::persistence::replay_verify030::verify_path030(
+            &f._temp.path().join("run.db"),
             &f.identity.system_start_id,
             &f.identity.flow_invocation_id,
         )

@@ -99,7 +99,7 @@ pub(crate) async fn reconcile(
                 {
                     if let Some(joined) = runtime.diagnostic_join(identity, &work.activation_id)? {
                         control
-                            .settle_joined_diagnostic(runtime, pool, &joined, None)
+                            .settle_joined_diagnostic(runtime, pool, &joined, None, None)
                             .await?;
                     }
                 }

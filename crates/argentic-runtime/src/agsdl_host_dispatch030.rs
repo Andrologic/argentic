@@ -223,6 +223,6 @@ pub(crate) async fn dispatch_stop_work030(
     let joined = cancel_and_join_owned_agent030(tasks, attempt).await?;
     claim
         .control()
-        .settle_joined_diagnostic(host.flow030(), pool, &joined, Some(&claim))
+        .settle_joined_diagnostic(host.flow030(), pool, &joined, Some(&claim), None)
         .await
 }

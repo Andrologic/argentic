@@ -268,7 +268,13 @@ impl Fixture {
                 &observed,
             )
             .unwrap();
-            json!({"format":"macro-agsdl-registry/030","version":"fixture","modules":[{"harness":"codex","moduleJson":crate::agsdl_host_codex030::approvals::module030()}],"harnesses":[harness],"agents":agents,"hostCapabilities":[]})
+            // A fixture may also qualify native calls next to its codex agents.
+            let host_capabilities = if fixture.get("hostCalls") == Some(&json!(true)) {
+                json!([{"name":"call.command","support":"native","evidenceJson":"{\"transport\":\"native-call-test\"}"}])
+            } else {
+                json!([])
+            };
+            json!({"format":"macro-agsdl-registry/030","version":"fixture","modules":[{"harness":"codex","moduleJson":crate::agsdl_host_codex030::approvals::module030()}],"harnesses":[harness],"agents":agents,"hostCapabilities":host_capabilities})
         } else {
             crate::agsdl_host_example030::ExampleAdapter030::observe()
                 .registry(

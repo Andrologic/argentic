@@ -375,6 +375,62 @@ async fn operator_schedule_stop_after_deadline() {
     }
 }
 
+/// The global Stop must name a deadline committed before it. A copy that
+/// drops that attribution must not pass as a branch-stopped timeout.
+#[tokio::test]
+async fn operator_schedule_stop_after_deadline_requires_its_attribution() {
+    let f = stop_before_clock_retirement(true, StopPath::Internal).await;
+    let forged = f._temp.path().join("forged.db");
+    sqlx::query("VACUUM INTO ?")
+        .bind(forged.to_str().unwrap())
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let pool = crate::sqlite::open_file(&forged).await.unwrap();
+    let triggers: Vec<(String, String)> = sqlx::query_as(
+        "SELECT name,sql FROM sqlite_master WHERE type='trigger' AND tbl_name='engine_flow030_system_stop_requests'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    for (name, _) in &triggers {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP TRIGGER \"{name}\"")))
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let changed = sqlx::query(
+        "UPDATE engine_flow030_system_stop_requests
+         SET receipt_json=json_remove(receipt_json,'$.supersededTimeoutControls')
+         WHERE event_id IS NOT NULL
+           AND json_type(receipt_json,'$.supersededTimeoutControls') IS NOT NULL",
+    )
+    .execute(&pool)
+    .await
+    .unwrap()
+    .rows_affected();
+    assert_eq!(changed, 1);
+    for (_, sql) in &triggers {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql.as_str()))
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    pool.close().await;
+    let result = crate::persistence::replay_verify030::verify_path030(
+        &forged,
+        &f.identity.system_start_id,
+        &f.identity.flow_invocation_id,
+    )
+    .await;
+    assert!(!result.ok, "unattributed timeout replayed");
+    let divergence = format!("{:?}", result.divergence);
+    assert!(
+        divergence.contains("Timeout terminal differs"),
+        "{divergence}"
+    );
+}
+
 #[tokio::test]
 async fn operator_schedule_stop_after_failure() {
     for stop_path in STOP_PATHS {
@@ -382,7 +438,7 @@ async fn operator_schedule_stop_after_failure() {
     }
 }
 
-async fn stop_before_clock_retirement(timeout: bool, stop_path: StopPath) {
+async fn stop_before_clock_retirement(timeout: bool, stop_path: StopPath) -> Fixture {
     let f = Fixture::with_document(document(
         json!({
             "work":{"type":"agent","agent":"worker","timeoutMs":10000,"onError":"handler"},
@@ -429,6 +485,7 @@ async fn stop_before_clock_retirement(timeout: bool, stop_path: StopPath) {
     stop(&f, &tasks, stop_path).await;
     gap.release();
     stopped(&f).await;
+    f
 }
 
 #[tokio::test]
@@ -755,6 +812,46 @@ async fn operator_schedule_stop_reads_durable_pause_after_ack_loss() {
         dispatch.release();
         stopped(&f).await;
     }
+}
+
+#[tokio::test]
+async fn approval_clock_admission_failure_joins_the_owned_wait() {
+    let f = Fixture::with_document(document(
+        json!({"approval":{"type":"approval","next":{"yes":[],"no":[]}}}),
+        "approval",
+    ))
+    .await;
+    let tasks = StreamTasks::default();
+    let gap = arm(&f, "approval.admission");
+    start(&f, &tasks, Arc::new(ScheduledAgent::default())).await;
+    reached(&gap, "approval.admission").await;
+    let start = inspect(&f).await.state.activations[0]
+        .start_effect_id
+        .clone()
+        .unwrap();
+    let request_id = format!("flow030:{}:{start}", f.identity.system_start_id);
+    assert!(tasks.has_active_task(&request_id));
+    sqlx::query(
+        "CREATE TRIGGER reject_approval_clock_admission
+         BEFORE INSERT ON engine_flow030_clock_events
+         BEGIN SELECT RAISE(ABORT, 'test clock admission failure'); END",
+    )
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    gap.release();
+    let error = tokio::time::timeout(
+        WAIT,
+        f.host
+            .flow030()
+            .supervisors
+            .wait(&f.identity.system_start_id),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(error.code, "STORAGE");
+    assert!(!tasks.has_active_task(&request_id));
 }
 
 #[tokio::test]
