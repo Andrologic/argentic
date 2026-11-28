@@ -688,13 +688,25 @@ private grants on to new files and subdirectories. The host refuses shared
 grants and reparse points within the tree with `PERMISSION`. New storage
 objects inherit the private grants of their parent.
 
-To migrate incompatible storage, stop every host using it and move the old
-directory to a backup location. Keep the backup under access controls
-appropriate for its contents. Restart the host with the original `--data`
-path absent and let it create the private root and a fresh database. This
-starts a new run history. Moving old files into the new root can retain their
-old DACLs, and `icacls /inheritance:r /grant:r` leaves explicit grants for other
-accounts in place. [Microsoft's icacls reference](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/icacls)
+To migrate incompatible storage and keep its run history, stop every host
+using it, then run these commands in `cmd.exe` as the data owner. The first
+makes the current user the owner of the whole tree, the second replaces every
+existing grant below the root with grants inherited from it, and the last
+makes the root private. Run them in this order.
+
+```bat
+set data=C:\absolute\private-host-data
+icacls "%data%" /setowner "%USERNAME%" /T /C
+icacls "%data%" /reset /T /C
+icacls "%data%" /inheritance:r /grant:r "%USERNAME%:(OI)(CI)F"
+```
+
+`icacls /inheritance:r /grant:r` alone, or with `/T`, leaves explicit grants
+for other accounts in place, and moving files into a new root can keep their
+old DACLs. If the host still refuses the directory, move it to a backup
+location kept under appropriate access controls and restart with the original
+`--data` path absent: the host creates a private root and a fresh database,
+which starts a new run history. [Microsoft's icacls reference](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/icacls)
 
 The official private Codex profile is rooted at the explicit `--data` directory:
 `native-engines/codex-v1`, with the isolated context in `native-contexts/codex-v1`.
@@ -991,7 +1003,7 @@ must be readable under the approved workspace and agent policies. On Windows,
 the reader is available to runtime embedders.
 The Codex profile refuses model reviewers and broader write grants. With
 Argentic, `permissions.reviewer: "model"` and a configured `reviewerModel`
-allow model review of file actions subject to `ask`. Shell, proxy network
+allow model review of file and delegation actions subject to `ask`. Shell, proxy network
 and MCP requests subject to `ask` require human approval.
 [Argentic reviewer configuration and limits](../../docs/argentic-harness.md)
 

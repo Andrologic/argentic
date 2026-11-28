@@ -4,8 +4,9 @@
 
 - On Windows, the standalone `--data` root must have a protected DACL granting
   access only to the current user. The host checks existing files and
-  subdirectories, including snapshots. HOST.md explains how to move an
-  incompatible tree aside and start with fresh private storage.
+  subdirectories, including snapshots. HOST.md gives the `icacls` steps that
+  make an existing tree private and keep its history, and the fallback of
+  starting with fresh private storage.
 - Native local stdio MCP call steps can launch verified project assets from
   a retained snapshot. `HostContext::with_mcp_secrets` supplies each server's
   declared environment variables at spawn.
