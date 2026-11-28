@@ -3,8 +3,12 @@
 `argentic-host` is a local JSON-lines operator over the production runtime. It
 uses no Tauri, Macro source checkout or Bun. Opening it does not observe a
 provider. Codex preflight and Start require both `--codex` and an explicit command.
-It offers no HTTP fallback, automatically approved action or fabricated native
-receipt. Default tests use synthetic inputs only.
+The host offers no HTTP fallback, automatically approved action or fabricated
+native receipt. Default tests use synthetic inputs only.
+
+For documents with `harness: "argentic"`, pass `--argentic-config FILE` to
+register the Argentic harness with a provider configuration and opt into it
+for preflight and Start. Follow the [Argentic configuration recipe](../argentic-harness/README.md#try-it).
 
 The host accepts documents marked `agsdl-0.4.0` and `agsdl-0.3.0`.
 The compiled plan and persisted capture keep the authored marker. The
@@ -125,7 +129,12 @@ If a network filesystem stops responding, for example on a hard-mounted NFS
 share, a read and Stop for that work can block until the filesystem responds.
 Hosts should keep workspaces and content sources on local filesystems.
 
-The Argentic `skill` tool returns each text or JSON companion in full up to
+The Argentic `skill` tool returns the selected skill catalogue as complete JSON
+up to 50 KiB (51,200 UTF-8 bytes). Larger catalogues return `INPUT_LIMIT`
+without an overflow artifact. The agent can still activate a skill by its key
+from the tool description.
+
+The tool returns each text or JSON companion in full up to
 50 KiB (51,200 UTF-8 bytes) and 2,000 lines. The tool returns `INPUT_LIMIT`
 if the text exceeds either limit or the file exceeds the native reader's
 10 MiB cap. It creates no overflow artifact in these cases.
@@ -846,8 +855,9 @@ checks, correlation, idempotency barrier and post-commit readback.
 Codex supports 0.167.x on macOS ARM64 and Linux ARM64. The exact 0.171.0
 release also supports the read-only profile with private login on both
 platforms. Documents combining Codex and approval steps require macOS
-ARM64. The standalone JSON-lines operator keeps direct host calls, other
-harnesses and network content fetches unavailable. The Rust `Host` builder accepts
+ARM64. The standalone JSON-lines operator supports the Codex and Argentic
+harnesses with their respective opt-ins. Direct host calls and network content
+fetches are unavailable. The Rust `Host` builder accepts
 `with_mcp_http` and `with_mcp_secrets` for Codex agent equipment.
 Local relative content URIs resolve from the source file's directory. The
 content reader supports Linux, Windows and macOS ARM64 14.4 or later. Files
