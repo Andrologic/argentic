@@ -527,7 +527,7 @@ fn prepare(
                 if let Some(e) = resolver.and_then(CapturedReceipts::take_exception) {
                     return Err(e);
                 }
-                Ok(Some(resolved?))
+                Ok(Some((resolved?, recipient_type == "approval")))
             })();
             let resolved = match resolved {
                 Ok(v) => v,
@@ -569,17 +569,25 @@ fn prepare(
                     return Err(e);
                 }
             };
-            if resolved
-                .as_ref()
-                .is_some_and(|r| json_depth(&r.message_json) >= MAX_SOURCE_JSON_DEPTH)
-            {
-                return result_limit(
-                    ordinal,
-                    fanout,
-                    format!("Prepared message nests {MAX_SOURCE_JSON_DEPTH} or more levels."),
-                );
+            if let Some((resolved, approval)) = &resolved {
+                let depth = json_depth(&resolved.message_json);
+                let too_deep = if depth >= MAX_SOURCE_JSON_DEPTH {
+                    Some("Prepared message")
+                } else if *approval && depth + 1 >= MAX_SOURCE_JSON_DEPTH {
+                    // The durable approval request stores the message inside an object.
+                    Some("Approval request payload")
+                } else {
+                    None
+                };
+                if let Some(what) = too_deep {
+                    return result_limit(
+                        ordinal,
+                        fanout,
+                        format!("{what} nests {MAX_SOURCE_JSON_DEPTH} or more levels."),
+                    );
+                }
             }
-            let prompt = if let Some(resolved) = &resolved {
+            let prompt = if let Some((resolved, _)) = &resolved {
                 decoder.parse(c::text(&serialize(&resolved.prompt_provenance))?)?
             } else {
                 o([("kind", s("none"))])
@@ -587,7 +595,9 @@ fn prepare(
             let item_value = o([
                 (
                     "messageJson",
-                    resolved.map(|r| s(r.message_json)).unwrap_or(Value::Null),
+                    resolved
+                        .map(|(r, _)| s(r.message_json))
+                        .unwrap_or(Value::Null),
                 ),
                 (
                     "itemJson",

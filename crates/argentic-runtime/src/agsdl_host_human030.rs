@@ -527,9 +527,17 @@ impl HumanBroker030 {
         deadline: Value,
         now: &str,
     ) -> Result<String> {
+        let payload_json = payload.to_string();
+        if argentic_core::json_depth(&payload_json) >= argentic_core::MAX_SOURCE_JSON_DEPTH {
+            return Err(failure(
+                "OUTPUT_LIMIT",
+                "/payloadJson",
+                "Human request payload exceeds the JSON nesting limit",
+            ));
+        }
         let id = uuid();
         sqlx::query("INSERT INTO engine_flow030_human_requests(system_id,invocation_id,request_id,kind,work_ids_json,payload_json,opened_ms,deadline_json) VALUES(?,?,?,?,?,?,?,?)")
-            .bind(&self.identity.system_start_id).bind(&self.identity.flow_invocation_id).bind(&id).bind(kind).bind(json!(works).to_string()).bind(payload.to_string()).bind(now).bind(deadline.to_string()).execute(db).await?;
+            .bind(&self.identity.system_start_id).bind(&self.identity.flow_invocation_id).bind(&id).bind(kind).bind(json!(works).to_string()).bind(payload_json).bind(now).bind(deadline.to_string()).execute(db).await?;
         Ok(id)
     }
     /// The owned executor supplies an attested payload (planId/text or native

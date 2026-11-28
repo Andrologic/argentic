@@ -44,7 +44,11 @@ pub(crate) async fn read(
     for row in rows {
         let id: String = row.try_get("request_id")?;
         let kind: &str = row.try_get("kind")?;
-        let payload: Value = serde_json::from_str(row.try_get("payload_json")?)?;
+        let Ok(payload) = serde_json::from_str::<Value>(row.try_get("payload_json")?) else {
+            // A legacy request can exceed the parser's depth limit.
+            tracing::warn!(request_id = %id, "Skipping unreadable human request payload");
+            continue;
+        };
         let work_ids: Vec<String> = serde_json::from_str(row.try_get("work_ids_json")?)?;
         let resolution: Option<Value> = row
             .try_get::<Option<String>, _>("resolution_json")?

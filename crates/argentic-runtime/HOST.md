@@ -267,10 +267,11 @@ output copies. Either way the work fails with `OUTPUT_LIMIT` and its step's
 error handling applies. Replay recomputes the journal sizes, so it reproduces
 the controller's decision. If a provider event reaches the operation registry
 above its 2,000,000-byte limit, the work fails with `AGENT_FAILED`. The registry
-releases each attachment after its transition commits. The per-attempt limits
-of 1,000 attachments and 8,000,000 bytes of encoded attribution apply to
-attachments still in the registry. The journal size limits apply to the full
-attempt.
+releases an attachment when its transition returns successfully after commit.
+If an error or cancellation prevents that release, the attachment stays
+registered until the parent ends. The per-attempt limits of 1,000 attachments and
+8,000,000 bytes of encoded attribution apply to attachments still in the
+registry. The journal size limits apply to the full attempt.
 
 An accepted output nests at most `argentic_core::MAX_WORK_OUTPUT_DEPTH`
 (119) levels, which leaves room for a default message and two nested
@@ -280,9 +281,10 @@ whose parsed stdout, or an MCP call whose structured content, makes the
 output deeper fails with `OUTPUT_INVALID`. An authored resource with `from: []`
 wraps the entire source output in three levels (`resources/<name>/value`).
 A prepared message with 128 or more levels fails its target with
-`OUTPUT_LIMIT` for a fixed route or `FANOUT_LIMIT` for a fan-out. The target's
-`onError` applies. A source output or fan-out item with 128 or more levels
-fails preparation with `INPUT_LIMIT`.
+`OUTPUT_LIMIT` for a fixed route or `FANOUT_LIMIT` for a fan-out. For an
+approval, the limit starts at 127 levels because the stored request wraps
+the message in an object. The target's `onError` applies. A source output or
+fan-out item with 128 or more levels fails preparation with `INPUT_LIMIT`.
 
 Each flow invocation keeps one human-clock journal. Every agent, call and
 approval work is admitted to it and retired from it, and every receipt

@@ -2146,8 +2146,11 @@ impl crate::agsdl_host_call_executor030::CallTransport030 for PrintedStdout {
 }
 
 #[cfg(unix)]
-#[tokio::test]
-async fn whole_join_output_that_is_too_deep_for_a_message_fails_its_target() {
+async fn nested_fanout_output(
+    next: Value,
+    after: Value,
+    recover: Value,
+) -> (Fixture, crate::tasks::StreamTasks) {
     let mut doc = document(json!({
         "type":"call","command":"true","parse":"json",
         "next":{"step":"outer","each":["data","value"],"max":1}
@@ -2161,23 +2164,20 @@ async fn whole_join_output_that_is_too_deep_for_a_message_fails_its_target() {
     });
     steps["leaf"] = json!({"type":"agent","agent":"worker","instance":"new","next":"innerJoin"});
     steps["innerJoin"] = json!({"type":"join","next":"outerJoin"});
-    steps["outerJoin"] = json!({"type":"join","next":{
-        "step":"after","message":{"resources":{"whole":{"from":[]}}}
-    }});
-    steps["after"] = json!({"type":"agent","agent":"worker","onError":"recover"});
-    steps["recover"] = json!({"type":"call","command":"true"});
+    steps["outerJoin"] = json!({"type":"join","next":next});
+    steps["after"] = after;
+    steps["recover"] = recover;
     let f = Fixture::new(
         &json!({"document":doc,"entry":{},"timeline":[],"nativeCalls":true}).to_string(),
     )
     .await;
-    // Agent output adds two levels, the fan-out joins add six, and the
-    // authored resource wraps the entire output in three more.
+    // Agent output adds two levels and the fan-out joins add six more.
     let arguments = format!(
         r#"{{"results":{{"items":[0],"data":{}0{}}}}}"#,
         "[".repeat(117),
         "]".repeat(117)
     );
-    let _tasks = start_calls_with_agents(
+    let tasks = start_calls_with_agents(
         &f,
         f.config.clone(),
         Arc::new(ReturnedStdout(Some("[0]".to_owned()).into())),
@@ -2186,6 +2186,19 @@ async fn whole_join_output_that_is_too_deep_for_a_message_fails_its_target() {
             "kind":"submit","callId":"result","argumentsJson":arguments
         })])),
     );
+    (f, tasks)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn whole_join_output_that_is_too_deep_for_a_message_fails_its_target() {
+    // The authored resource wraps the entire 125-level join output in three more.
+    let (f, _tasks) = nested_fanout_output(
+        json!({"step":"after","message":{"resources":{"whole":{"from":[]}}}}),
+        json!({"type":"agent","agent":"worker","onError":"recover"}),
+        json!({"type":"call","command":"true"}),
+    )
+    .await;
     let view = finish(&f).await;
     assert_eq!(view.state.verdict.as_deref(), Some("succeeded"));
     assert!(view.effects.iter().any(|row| matches!(
@@ -2204,6 +2217,102 @@ async fn whole_join_output_that_is_too_deep_for_a_message_fails_its_target() {
     )
     .await;
     assert!(replay.ok, "{:?}", replay.divergence);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn approval_payload_at_the_json_depth_limit_fails_its_target() {
+    // Selecting all branches adds two levels to the 125-level join output.
+    // The approval request would wrap the 127-level message in one more object.
+    let (f, _tasks) = nested_fanout_output(
+        json!({"step":"after","message":{"resources":{"whole":{"from":["branches"]}}}}),
+        json!({"type":"approval","next":{"accept":[]},"onError":"recover"}),
+        json!({"type":"approval","title":"Recovery","next":{"accept":[]}}),
+    )
+    .await;
+    let scope = crate::persistence::public030::HumanScope030 {
+        system_start_id: f.identity.system_start_id.clone(),
+        source: serde_json::from_value(f.plan.source.clone()).unwrap(),
+    };
+    let page = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let page = f
+                .host
+                .human_page(&f.pool, scope.clone(), None)
+                .await
+                .unwrap();
+            if !page.requests.is_empty() {
+                break page;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let [request] = page.requests.as_slice() else {
+        panic!(
+            "Expected only the recovery approval, got {:?}",
+            page.requests
+        );
+    };
+    assert!(matches!(
+        &request.content,
+        crate::persistence::public030::HumanContent030::Approval { title, .. }
+            if title == "Recovery"
+    ));
+    f.host
+        .submit_person(
+            &f.pool,
+            crate::api::HumanSubmission {
+                scope: scope.clone(),
+                request_id: request.id.clone(),
+                expected_revision: request.revision.clone(),
+                answer: crate::agsdl_host_human030::HumanAnswer030::Approval {
+                    choice: "accept".into(),
+                    comment: String::new(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let view = finish(&f).await;
+    assert_eq!(view.state.verdict.as_deref(), Some("succeeded"));
+    assert!(view.effects.iter().any(|row| matches!(
+        serde_json::from_value::<FlowEffect030>(row["effect"].clone()).unwrap().kind,
+        FlowEffectKind030::Failure { step: Some(step), error, .. }
+            if step == ["after"] && error.code == "OUTPUT_LIMIT"
+    )));
+    let replay = crate::persistence::replay_verify030::verify_path030(
+        &f._temp.path().join("run.db"),
+        &f.identity.system_start_id,
+        &f.identity.flow_invocation_id,
+    )
+    .await;
+    assert!(replay.ok, "{:?}", replay.divergence);
+
+    // Older runtimes let SQLite retain a payload that serde cannot read.
+    let pool = crate::sqlite::open_file(&f._temp.path().join("run.db"))
+        .await
+        .unwrap();
+    let payload = format!(r#"{{"message":{}0{}}}"#, "[".repeat(127), "]".repeat(127));
+    let inserted = sqlx::query(
+        "INSERT INTO engine_flow030_human_requests
+            (system_id,invocation_id,request_id,kind,work_ids_json,payload_json,opened_ms,deadline_json)
+         SELECT system_id,invocation_id,'legacy-deep-approval',kind,work_ids_json,?,opened_ms,deadline_json
+         FROM engine_flow030_human_requests WHERE system_id=? AND invocation_id=? AND request_id=?",
+    )
+    .bind(payload)
+    .bind(&f.identity.system_start_id)
+    .bind(&f.identity.flow_invocation_id)
+    .bind(&request.id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(inserted.rows_affected(), 1);
+    let page = f.host.human_page(&pool, scope, None).await.unwrap();
+    assert_eq!(page.requests.len(), 1);
+    assert_eq!(page.requests[0].id, request.id);
+    pool.close().await;
 }
 
 /// Two fixed branches each produce an output every step accepts, but the

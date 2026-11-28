@@ -32,8 +32,9 @@ pub const MAX_SOURCE_JSON_DEPTH: usize = 128;
 ///
 /// So `depth + 3 * COVERED_JOIN_NESTING + 2` stays below the limit for
 /// default messages. An authored resource with `from: []` wraps the whole
-/// output in three levels. A prepared message that reaches the depth limit
-/// fails at its route target.
+/// output in three levels. An approval request adds one level around its
+/// message. A prepared message that reaches the depth limit, including this
+/// wrapper for approvals, fails at its route target.
 pub const MAX_WORK_OUTPUT_DEPTH: usize = MAX_SOURCE_JSON_DEPTH
     - 1
     - (JOIN_WRAPPING_DEPTH * COVERED_JOIN_NESTING + MESSAGE_WRAPPING_DEPTH);
@@ -213,7 +214,7 @@ impl SourceBudget {
 
 /// Container nesting depth of JSON text, without parsing it. Brackets inside
 /// strings do not count. Invalid text yields a meaningless but finite depth.
-pub(crate) fn json_depth(text: &str) -> usize {
+pub fn json_depth(text: &str) -> usize {
     let (mut depth, mut deepest) = (0usize, 0usize);
     let (mut string, mut escape) = (false, false);
     for byte in text.bytes() {
