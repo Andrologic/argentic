@@ -818,6 +818,96 @@ async fn remaining_stop_retires_the_loser_deadline_and_replays() {
     }
 }
 
+/// When the stopped loser is the last physical work, its StopWork commit also
+/// records the verdict. A crash before its clock retirement applies must still
+/// leave a run that replays from that work's physical end.
+#[tokio::test]
+async fn remaining_stop_final_loser_crash_before_retirement_replays() {
+    let mut server = Server::start().await;
+    let mut doc = document();
+    doc["agents"]["winner"] = doc["agents"]["worker"].clone();
+    doc["flow"] = json!({"entry":"lead","steps":{
+        "lead":{"type":"agent","agent":"winner","instance":"new","prompt":"Lead","next":["slow","fast"]},
+        "slow":{"type":"agent","agent":"worker","instance":"new","prompt":"Stopped mission",
+            "timeoutMs":2500,"next":{"approve":"join"}},
+        "fast":{"type":"agent","agent":"winner","instance":"new","prompt":"Winning mission","next":{"approve":"join"}},
+        "join":{"type":"join","quorum":{"count":1,"accept":["approve"]},"remaining":"stop",
+            "next":{"reached":[],"missed":[]}}
+    }});
+    let f = Fixture::new(&doc.to_string());
+    let host = open(&f, false)
+        .await
+        .with_argentic(server.config(None))
+        .unwrap();
+    let gap = host
+        .engine
+        .flow030()
+        .install_operator_test_hook("supervisor.stop_retirement");
+    let run = start(&host).await;
+    let id = run.receipt.identity.clone();
+    let result = json!({"results":{"report":{"body":"done"}}});
+    server
+        .next()
+        .await
+        .tool("agsdl_submit_result", result.clone());
+    let a = server.next().await;
+    let b = server.next().await;
+    let (_slow, fast) = if a.body["messages"].to_string().contains("Stopped mission") {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    let slow_id: String = sqlx::query_scalar(
+        "SELECT a.value ->> '$.id' FROM engine_flow030_runs r, json_each(r.state_json,'$.activations') a
+         WHERE r.system_id=? AND a.value ->> '$.step[0]'='slow'",
+    )
+    .bind(&id.system_start_id)
+    .fetch_one(&host.pool)
+    .await
+    .unwrap();
+    let mut winning = result.clone();
+    winning["choice"] = json!("approve");
+    fast.tool("agsdl_submit_result", winning);
+    tokio::time::timeout(WAIT_FOR, gap.reached()).await.unwrap();
+    let verdict: Option<String> = sqlx::query_scalar(
+        "SELECT state_json ->> '$.verdict' FROM engine_flow030_runs WHERE system_id=?",
+    )
+    .bind(&id.system_start_id)
+    .fetch_one(&host.pool)
+    .await
+    .unwrap();
+    assert_eq!(verdict.as_deref(), Some("succeeded"));
+    let pending: Option<String> = sqlx::query_scalar(
+        "SELECT json_extract(ticket_json ->> '$.eventJson','$.event.workId')
+         FROM engine_flow030_clock_events
+         WHERE system_id=? AND output_json IS NULL
+           AND json_extract(ticket_json ->> '$.eventJson','$.event.kind')='retire'",
+    )
+    .bind(&id.system_start_id)
+    .fetch_optional(&host.pool)
+    .await
+    .unwrap();
+    assert_eq!(pending.as_deref(), Some(slow_id.as_str()));
+    host.engine
+        .flow030()
+        .supervisors
+        .crash_operator_fixture(&id.system_start_id)
+        .await;
+    let path = f.data.join("engine.sqlite");
+    let reopened = crate::sqlite::open_file(&path).await.unwrap();
+    crate::api::interrupt_previous_runs(&reopened)
+        .await
+        .unwrap();
+    reopened.close().await;
+    let replay = persistence::replay_verify030::verify_path030(
+        &path,
+        &id.system_start_id,
+        &id.flow_invocation_id,
+    )
+    .await;
+    assert!(replay.ok, "{:?}", replay.divergence);
+}
+
 #[tokio::test]
 async fn a_host_restart_interrupts_argentic_runs_and_new_runs_start_fresh() {
     const ROOT: &str = "ARGENTIC_INSTANCE_CRASH_ROOT";

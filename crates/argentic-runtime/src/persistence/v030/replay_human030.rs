@@ -226,6 +226,31 @@ pub(super) async fn verify(
         "Clock owner differs",
     )?;
     let owner = json!({"systemStartId":id.system_start_id,"ownerEpoch":clock.try_get::<&str,_>("owner_epoch")?});
+    // A branch StopWork joins one work while the run continues. Its proof is
+    // the PhysicalEnded of that StopWork applied before any global Stop: once
+    // the run is stopping, the global Stop receipt attributes the control.
+    let parsed_events = state
+        .events
+        .values()
+        .filter_map(|record| serde_json::from_str::<ReadEvent>(&record.event_json).ok())
+        .map(|ReadEvent(event)| event)
+        .collect::<Vec<_>>();
+    let global_stop = parsed_events
+        .iter()
+        .find(|event| matches!(event.kind, FlowEventKind030::Stop))
+        .map(|event| event.expected_revision.clone());
+    let branch_stop_ended = |activation_id: &str, stop_effect: Option<&String>| {
+        stop_effect.is_some_and(|stop| {
+            parsed_events.iter().any(|event| {
+                matches!(&event.kind, FlowEventKind030::PhysicalEnded {
+                    work, stop_effect_id: Some(effect), evidence,
+                } if work.activation_id == activation_id && effect == stop && evidence.descendants_joined)
+                    && global_stop.as_ref().is_none_or(|stop| {
+                        argentic_core::flow::number::cmp(&event.expected_revision, stop).is_lt()
+                    })
+            })
+        })
+    };
     let mut works = Vec::<Work>::new();
     let mut requests = Vec::<Request>::new();
     let mut closed_asks = std::collections::BTreeSet::new();
@@ -589,6 +614,22 @@ pub(super) async fn verify(
                     }
                 }
             }
+            // The same holds for a branch StopWork whose physical end was the
+            // run's last work: that commit reserved its retirement with the verdict.
+            let branch_stop_retirement = kind == "retire"
+                && state.verdict.is_some()
+                && !state.stopping
+                && native_owner.try_get::<&str, _>("status")? == "revoked"
+                && works
+                    .iter()
+                    .any(|work| !work.retired && event["workId"] == work.id)
+                && state.activations.iter().any(|a| {
+                    event["workId"] == a.id
+                        && !a.physical
+                        && a.result.is_none()
+                        && branch_stop_ended(&a.id, a.stop_effect_id.as_ref())
+                });
+            let terminal_call_retirement = terminal_call_retirement || branch_stop_retirement;
             if kind == "retire"
                 && (observed_supersession || observed_interruption || terminal_call_retirement)
             {
@@ -946,18 +987,12 @@ pub(super) async fn verify(
         } else {
             // A branch StopWork can win after the deadline committed. Its
             // joined physical end settles the control without a work result.
+            // The global Stop's own end does not count: that Stop must name
+            // the control in supersededTimeoutControls.
             let branch_stopped = joined == 1
                 && a.result.is_none()
                 && !a.physical
-                && a.stop_effect_id.as_ref().is_some_and(|stop| {
-                    state.events.values().any(|record| {
-                        serde_json::from_str::<ReadEvent>(&record.event_json).is_ok_and(
-                            |ReadEvent(event)| matches!(&event.kind, FlowEventKind030::PhysicalEnded {
-                                work, stop_effect_id: Some(effect), evidence,
-                            } if work.activation_id == id && effect == stop && evidence.descendants_joined),
-                        )
-                    })
-                });
+                && branch_stop_ended(id, a.stop_effect_id.as_ref());
             require(
                 (joined == 1
                     && matches!(&a.result, Some(WorkResultRecord030::Failed {error})

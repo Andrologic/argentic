@@ -375,6 +375,62 @@ async fn operator_schedule_stop_after_deadline() {
     }
 }
 
+/// The global Stop must name a deadline committed before it. A copy that
+/// drops that attribution must not pass as a branch-stopped timeout.
+#[tokio::test]
+async fn operator_schedule_stop_after_deadline_requires_its_attribution() {
+    let f = stop_before_clock_retirement(true, StopPath::Internal).await;
+    let forged = f._temp.path().join("forged.db");
+    sqlx::query("VACUUM INTO ?")
+        .bind(forged.to_str().unwrap())
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let pool = crate::sqlite::open_file(&forged).await.unwrap();
+    let triggers: Vec<(String, String)> = sqlx::query_as(
+        "SELECT name,sql FROM sqlite_master WHERE type='trigger' AND tbl_name='engine_flow030_system_stop_requests'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    for (name, _) in &triggers {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP TRIGGER \"{name}\"")))
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let changed = sqlx::query(
+        "UPDATE engine_flow030_system_stop_requests
+         SET receipt_json=json_remove(receipt_json,'$.supersededTimeoutControls')
+         WHERE event_id IS NOT NULL
+           AND json_type(receipt_json,'$.supersededTimeoutControls') IS NOT NULL",
+    )
+    .execute(&pool)
+    .await
+    .unwrap()
+    .rows_affected();
+    assert_eq!(changed, 1);
+    for (_, sql) in &triggers {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql.as_str()))
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    pool.close().await;
+    let result = crate::persistence::replay_verify030::verify_path030(
+        &forged,
+        &f.identity.system_start_id,
+        &f.identity.flow_invocation_id,
+    )
+    .await;
+    assert!(!result.ok, "unattributed timeout replayed");
+    let divergence = format!("{:?}", result.divergence);
+    assert!(
+        divergence.contains("Timeout terminal differs"),
+        "{divergence}"
+    );
+}
+
 #[tokio::test]
 async fn operator_schedule_stop_after_failure() {
     for stop_path in STOP_PATHS {
@@ -382,7 +438,7 @@ async fn operator_schedule_stop_after_failure() {
     }
 }
 
-async fn stop_before_clock_retirement(timeout: bool, stop_path: StopPath) {
+async fn stop_before_clock_retirement(timeout: bool, stop_path: StopPath) -> Fixture {
     let f = Fixture::with_document(document(
         json!({
             "work":{"type":"agent","agent":"worker","timeoutMs":10000,"onError":"handler"},
@@ -429,6 +485,7 @@ async fn stop_before_clock_retirement(timeout: bool, stop_path: StopPath) {
     stop(&f, &tasks, stop_path).await;
     gap.release();
     stopped(&f).await;
+    f
 }
 
 #[tokio::test]
