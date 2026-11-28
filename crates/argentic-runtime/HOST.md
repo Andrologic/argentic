@@ -691,24 +691,30 @@ grants and reparse points within the tree with `PERMISSION`. New storage
 objects inherit the private grants of their parent.
 
 To migrate incompatible storage and keep its run history, stop every host
-using it, then run these commands in `cmd.exe` as the data owner. The first
-makes the current user the owner of the whole tree, the second replaces every
-existing grant below the root with grants inherited from it, and the last
-makes the root private. Run them in this order.
+using it and copy the data into a new root that is private before it holds
+any data. Run these commands in `cmd.exe` as the data owner. The new
+directory is empty while it still has its parent's grants; `icacls` then
+removes them and grants only the current user. `robocopy /COPY:DAT` copies
+data, attributes and timestamps but not security, so every copied file and
+directory inherits the private grants of the new root.
 
 ```bat
-set data=C:\absolute\private-host-data
-icacls "%data%" /setowner "%USERNAME%" /T /C
-icacls "%data%" /reset /T /C
-icacls "%data%" /inheritance:r /grant:r "%USERNAME%:(OI)(CI)F"
+set old=C:\absolute\private-host-data
+set new=C:\absolute\private-host-data-migrated
+mkdir "%new%"
+icacls "%new%" /inheritance:r /grant:r "%USERNAME%:(OI)(CI)F"
+robocopy "%old%" "%new%" /E /COPY:DAT /DCOPY:DAT /XJ /R:0 /W:0
 ```
 
-`icacls /inheritance:r /grant:r` alone, or with `/T`, leaves explicit grants
-for other accounts in place, and moving files into a new root can keep their
-old DACLs. If the host still refuses the directory, move it to a backup
-location kept under appropriate access controls and restart with the original
-`--data` path absent: the host creates a private root and a fresh database,
-which starts a new run history. [Microsoft's icacls reference](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/icacls)
+`robocopy` exit codes below 8 mean success. Start the host with
+`--data "%new%"`. Keep the old directory only under access controls
+appropriate for its contents, then delete it. Do not repair the old tree in
+place: `icacls /reset` first restores the parent's grants on every file, and
+`icacls /inheritance:r /grant:r` leaves explicit grants for other accounts.
+Moving files instead of copying them keeps their old DACLs. To start a new
+run history instead, move the old directory away and start the host with the
+original `--data` path absent; it creates a private root and a fresh
+database. [Microsoft's icacls reference](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/icacls)
 
 The official private Codex profile is rooted at the explicit `--data` directory:
 `native-engines/codex-v1`, with the isolated context in `native-contexts/codex-v1`.
@@ -998,7 +1004,8 @@ platforms. Documents combining Codex and approval steps require macOS
 ARM64. The standalone JSON-lines operator supports the Codex and Argentic
 harnesses with their respective opt-ins. Direct host calls and network content
 fetches are unavailable. The Rust `Host` builder accepts
-`with_mcp_http` and `with_mcp_secrets` for Codex agent equipment.
+`with_mcp_http` and `with_mcp_secrets`; Codex agent equipment and Argentic MCP
+discovery both use these callbacks for endpoint consent and secrets.
 Local relative content URIs resolve from the source file's directory. The
 content reader supports Linux, Windows and macOS ARM64 14.4 or later. Files
 must be readable under the approved workspace and agent policies. On Windows,
