@@ -3,8 +3,12 @@
 `argentic-host` is a local JSON-lines operator over the production runtime. It
 uses no Tauri, Macro source checkout or Bun. Opening it does not observe a
 provider. Codex preflight and Start require both `--codex` and an explicit command.
-It offers no HTTP fallback, automatically approved action or fabricated native
-receipt. Default tests use synthetic inputs only.
+The host offers no HTTP fallback, automatically approved action or fabricated
+native receipt. Default tests use synthetic inputs only.
+
+For documents with `harness: "argentic"`, pass `--argentic-config FILE` to
+register the Argentic harness with a provider configuration and opt into it
+for preflight and Start. Follow the [Argentic configuration recipe](../argentic-harness/README.md#try-it).
 
 The host accepts documents marked `agsdl-0.4.0` and `agsdl-0.3.0`.
 The compiled plan and persisted capture keep the authored marker. The
@@ -125,7 +129,12 @@ If a network filesystem stops responding, for example on a hard-mounted NFS
 share, a read and Stop for that work can block until the filesystem responds.
 Hosts should keep workspaces and content sources on local filesystems.
 
-The Argentic `skill` tool returns each text or JSON companion in full up to
+The Argentic `skill` tool returns the selected skill catalogue as complete JSON
+up to 50 KiB (51,200 UTF-8 bytes). Larger catalogues return `INPUT_LIMIT`
+without an overflow artifact. The agent can still activate a skill by its key
+from the tool description.
+
+The tool returns each text or JSON companion in full up to
 50 KiB (51,200 UTF-8 bytes) and 2,000 lines. The tool returns `INPUT_LIMIT`
 if the text exceeds either limit or the file exceeds the native reader's
 10 MiB cap. It creates no overflow artifact in these cases.
@@ -184,11 +193,91 @@ result therefore grows with the item count times the source output's size.
 Preparation stops once the result would exceed
 `argentic_core::MAX_ROUTE_RESULT_BYTES` (8,000,000 bytes). A fan-out then
 fails at that target with `FANOUT_LIMIT`, as when it exceeds `max`, and the
-route's error handling applies. A single delivery fails with `INPUT_LIMIT`.
+route's error handling applies. A single delivery fails at that target with
+`OUTPUT_LIMIT`, and its error handling applies the same way.
 In measurements, 300 items selected from a 4 KB agent output prepared 4.3 MB,
 and 1,000 items from a 13 KB output reached the limit. Set `max` or select a
-smaller list to stay below it. A source output, fan-out item or prepared
-message nested more than 128 levels deep fails with `INPUT_LIMIT`.
+smaller list to stay below it.
+
+The effective ceiling of one work output follows from these limits. A single
+delivery to an agent or approval carries the output three times (in its
+default message, the route source and the producer), so an output of about
+2.6 MB is the largest one such a target can receive. A call target receives
+no message, so about 4 MB. Every route preparation input carries the output
+twice, with the compiled plan, within 8,000,000 bytes. Outputs that each fit
+can exceed it together: a join's output aggregates its branch outputs, so two
+branches of 2.1 MB give a 4.2 MB output and a route input above the limit.
+A route whose preparation input would exceed 8,000,000 bytes fails at its
+first declared target with `OUTPUT_LIMIT`, before any target is admitted, and
+that target's error handling applies. If that target opens a join, the join
+fails and applies its own error handling. The host measures the input
+natively when it captures the preparation, starting with a lower bound (the
+producer's output twice and the compiled plan), so a large join is refused
+without building its input. The commit accepts this refusal only for an
+input measured above the limit, and refuses any other result for such an
+input. The flow replay (`verify_path030`) replays the committed `Prepared`
+event like an engine result and does not measure the input again: like call
+receipts, native route preparations are verified at commit and readback, not
+by that replay.
+
+A command or MCP output is limited when it is normalized:
+an output (`outputJson`) larger than `argentic_core::MAX_CALL_OUTPUT_BYTES`
+(3,500,000 bytes counted as a JSON string) fails the call with
+`OUTPUT_INVALID`. So does a receipt whose normalization input exceeds the
+8,000,000-byte route transport, without reaching the engine. Without `parse`
+this is a stdout and stderr of about 3.5 MB of plain text together. With
+`parse: "lines"` or `"json"` the output repeats stdout, so about half that.
+Quotes and backslashes count twice and control characters up to six times.
+MCP structured content that is not durable JSON (nested 128 levels or more,
+or with duplicate keys) also fails the call with `OUTPUT_INVALID`; the
+receipt keeps it as raw text.
+
+An agent result is limited when it is submitted. The work broker carries each
+transition of a work within 8,000,000 bytes
+(`argentic_core::MAX_WORK_TRANSITION_BYTES`), and a transition carries the
+work's whole journal: every event, including corrected submissions, and every
+receipt. The largest one, the physical end, carries the accepted output in
+the submit event, the accepted and the finished receipts, and once more in its
+response, and twice more with a completion check. A submission that would
+make it exceed the limit, less a margin of
+`argentic_core::WORK_TRANSITION_MARGIN_BYTES` (1,000,000 bytes) for later
+events and receipt fields and less the work envelope, is a submission
+correction (`SIZE` at `/results`) for the model. The work envelope
+(`argentic_core::work_envelope_bytes`) is what every transition input carries
+besides the journal and the event: the work context, the submission contract
+(which holds the agent's description, for example) and the controller
+options. With an empty journal, no completion check and no envelope, this
+admits 1,749,850 bytes of plain-text results; about 1.15 MB with a completion
+check. The envelope, corrected submissions and visible text already
+journaled reduce it. The journal nests results three times in JSON strings,
+so each quote or backslash counts up to eight times. The host refuses to
+admit a work whose envelope exceeds `argentic_core::MAX_WORK_ENVELOPE_BYTES`
+(6,999,000 bytes) with `INPUT_LIMIT`, so the envelope and the margin always
+leave room for the work's first event, or the stop that replaces it, and its
+physical end.
+
+Past that bound the work fails rather than the run. The host does not give
+the controller a provider event that the journal cannot hold with that margin
+and the work envelope (`argentic_core::work_event_fits`), for example a
+submission after corrected ones filled the journal: it stops the work with `OUTPUT_LIMIT` instead,
+journaled as a stop event like a timeout. The controller stops the work with
+`OUTPUT_LIMIT` itself when a transition would leave a later one beyond the
+transport, for example visible text after an acceptance, which the final
+output copies. Either way the work fails with `OUTPUT_LIMIT` and its step's
+error handling applies. Replay recomputes the journal sizes, so it reproduces
+the controller's decision. Each provider event is also limited to 2,000,000
+bytes, and the events of one provider attempt to 8,000,000 bytes together;
+past those the work fails with `AGENT_FAILED`.
+
+An accepted output nests at most `argentic_core::MAX_WORK_OUTPUT_DEPTH`
+(119) levels, which leaves room for the levels added by a default message
+and two nested fan-out joins below the 128 levels every engine parse
+accepts. An agent result nested more than 117 levels is a submission
+correction (`DEPTH`) for the model. A command whose parsed stdout, or an MCP
+call whose structured content, makes the output deeper fails with
+`OUTPUT_INVALID`. A source output, fan-out item or prepared message that
+still nests 128 levels or more, for example after more nested joins, fails
+with `INPUT_LIMIT`.
 
 Each flow invocation keeps one human-clock journal. Every agent, call and
 approval work is admitted to it and retired from it, and every receipt
@@ -845,6 +934,18 @@ the former owner's Call. The standalone host has no transport for reconnecting
 to a lost external executor. Run history and projections remain available for
 0.3.0 databases.
 
+Upgrade note for work journals. Each transition replays the work's journal
+and requires every recorded receipt to be the one the current engine gives.
+A work still running across the upgrade whose journal recorded a receipt the
+current engine decides differently (a result nested more than 117 levels or
+beyond the `SIZE` bound above, or a transition the current engine stops with
+`OUTPUT_LIMIT`) no longer verifies: its next transition is refused by the
+work broker, which interrupts the run. No version in the journal proves which
+engine wrote it, so replay does not admit it. The previous engine could
+accept and close such results, for example about 1.8 MB of plain text, so a
+work in progress across the upgrade with such a result is interrupted. The
+standalone host already interrupts unfinished runs when it restarts.
+
 Upgrade note for journals written by `629f525`. If the process crashed after
 committing a Call's terminal result and before reserving its clock retirement,
 replay still reports divergence after upgrade. Current Call settlement writes
@@ -866,8 +967,9 @@ checks, correlation, idempotency barrier and post-commit readback.
 Codex supports 0.167.x on macOS ARM64 and Linux ARM64. The exact 0.171.0
 release also supports the read-only profile with private login on both
 platforms. Documents combining Codex and approval steps require macOS
-ARM64. The standalone JSON-lines operator keeps direct host calls, other
-harnesses and network content fetches unavailable. The Rust `Host` builder accepts
+ARM64. The standalone JSON-lines operator supports the Codex and Argentic
+harnesses with their respective opt-ins. Direct host calls and network content
+fetches are unavailable. The Rust `Host` builder accepts
 `with_mcp_http` and `with_mcp_secrets` for Codex agent equipment.
 Local relative content URIs resolve from the source file's directory. The
 content reader supports Linux, Windows and macOS ARM64 14.4 or later. Files

@@ -1198,23 +1198,116 @@ pub(crate) fn validate_event(prepared: &PreparedCall030, event: &CallEvent030) -
             PreparedCall030::Command { .. },
             CallEvent030::CommandReceipt { .. } | CallEvent030::OutputInvalid,
         ) => Ok(()),
-        (
-            PreparedCall030::Mcp { .. },
-            CallEvent030::ToolReturned {
-                structured_content_json,
-                ..
-            },
-        ) => {
-            if let Some(raw) = structured_content_json {
-                validate_json(raw)?;
-            }
-            Ok(())
-        }
+        // Structured content that durable JSON refuses (too deep, duplicate
+        // keys) is external output: normalization fails the call with
+        // `OUTPUT_INVALID` (see `structured_content_invalid`), the receipt
+        // keeps it as raw text.
+        (PreparedCall030::Mcp { .. }, CallEvent030::ToolReturned { .. }) => Ok(()),
         _ => Err(denied(
             "Transport receipt kind differs from its captured call",
         )),
     }
 }
+/// Whether an MCP receipt's structured content is not durable JSON, for
+/// example nested 128 levels or more. The transport keeps such content as raw
+/// bytes; it is an invalid call output, never an engine input.
+pub(crate) fn structured_content_invalid(event: &CallEvent030) -> bool {
+    matches!(event, CallEvent030::ToolReturned {
+        structured_content_json: Some(raw),
+        ..
+    } if validate_json(raw).is_err())
+}
+
+/// Bytes the route mailbox accepts as one normalization input.
+const MAX_NORMALIZE_INPUT_BYTES: usize = 8_000_000;
+
+/// The pure normalization input for a complete typed receipt.
+pub(crate) fn normalize_input(
+    attempt: &CallAttempt030,
+    prepared: &PreparedCall030,
+    event: &CallEvent030,
+) -> Result<String> {
+    let receipt = match event {
+        CallEvent030::CommandReceipt {
+            stdout,
+            stderr,
+            exit_code,
+        } => serde_json::json!({
+            "stdout":stdout,"stderr":stderr,"output":format!("{stdout}{stderr}"),
+            "exitCodeJson":exit_code.to_string(),"complete":true}),
+        CallEvent030::ToolReturned {
+            is_error,
+            text,
+            structured_content_json,
+        } => {
+            let mut value = serde_json::json!({"isError":is_error,"text":text});
+            if let Some(raw) = structured_content_json {
+                value["structuredContentJson"] = raw.clone().into();
+            }
+            value
+        }
+        CallEvent030::StartFailed | CallEvent030::OutputInvalid => {
+            return Err(denied("Receipt has no output to normalize"))
+        }
+    };
+    Ok(serde_json::json!({"operation":"normalize","call":attempt,
+        "prepared":prepared,"receipt":receipt})
+    .to_string())
+}
+
+/// Whether a normalization input is too large for the engine. Such a
+/// receipt fails the call with `OUTPUT_INVALID` without reaching the engine:
+/// its output would exceed `argentic_core::MAX_CALL_OUTPUT_BYTES` anyway.
+pub(crate) fn normalize_input_exceeds_limit(input: &str) -> bool {
+    input.len() > MAX_NORMALIZE_INPUT_BYTES
+}
+
+/// Whether the engine refuses this complete receipt as `OUTPUT_INVALID`:
+/// stdout is not the JSON it must parse, MCP structured content is not
+/// durable JSON, or the normalized output would nest
+/// or weigh more than later route steps can carry
+/// (`argentic_core::MAX_WORK_OUTPUT_DEPTH`, `MAX_CALL_OUTPUT_BYTES`). Too
+/// large an input is refused here; otherwise the pure normalization is
+/// recomputed natively, so an engine reply cannot invent the refusal.
+pub(crate) fn output_refused(
+    attempt: &CallAttempt030,
+    prepared: &PreparedCall030,
+    event: &CallEvent030,
+) -> Result<bool> {
+    if let (
+        PreparedCall030::Command {
+            parse: Some(parse), ..
+        },
+        CallEvent030::CommandReceipt { stdout, .. },
+    ) = (prepared, event)
+    {
+        if parse == "json" && validate_json(stdout).is_err() {
+            return Ok(true);
+        }
+    }
+    if structured_content_invalid(event) {
+        return Ok(true);
+    }
+    let input = normalize_input(attempt, prepared, event)?;
+    if normalize_input_exceeds_limit(&input) {
+        return Ok(true);
+    }
+    let reply: Value = serde_json::from_str(
+        &crate::calculation::route(&input)
+            .map_err(|_| denied("Call normalization could not be recomputed"))?,
+    )?;
+    let Some(result) = reply
+        .get("resultJson")
+        .and_then(Value::as_str)
+        .filter(|_| reply.get("kind").and_then(Value::as_str) == Some("ready"))
+    else {
+        return Ok(false);
+    };
+    let result: Value = serde_json::from_str(result)?;
+    Ok(result.get("kind").and_then(Value::as_str) == Some("failed")
+        && result.get("code").and_then(Value::as_str) == Some("OUTPUT_INVALID"))
+}
+
 /// Check that a ticketed pure output cannot replace the raw receipt, outcome,
 /// stdout parser, or MCP structured result with model-authored strings.
 pub(crate) fn validate_output(
@@ -1363,13 +1456,12 @@ async fn validate_result_tx(
         (
             CallResult030::Failed { code },
             CallEnd030::Returned {
-                event: CallEvent030::CommandReceipt { stdout, .. },
+                event:
+                    event @ (CallEvent030::CommandReceipt { .. } | CallEvent030::ToolReturned { .. }),
             },
         ) => {
             require(
-                code == "OUTPUT_INVALID"
-                    && matches!(prepared, PreparedCall030::Command { parse: Some(p), .. } if p == "json")
-                    && validate_json(stdout).is_err(),
+                code == "OUTPUT_INVALID" && output_refused(attempt, prepared, event)?,
                 "Call parse failure differs",
             )?;
         }

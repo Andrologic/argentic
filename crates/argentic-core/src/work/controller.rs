@@ -1,5 +1,11 @@
 use super::*;
-use crate::argentic_core::{contract, exact::BigInteger, integers, native::a};
+use crate::argentic_core::{
+    contract,
+    exact::BigInteger,
+    integers,
+    native::a,
+    resource::{encoded_len, MAX_WORK_TRANSITION_BYTES, WORK_TRANSITION_MARGIN_BYTES},
+};
 use std::collections::HashMap;
 
 struct Entry {
@@ -25,6 +31,14 @@ pub(crate) struct Controller {
     entries: Vec<Entry>,
     events: HashMap<Text, usize>,
     operations: HashMap<Text, usize>,
+    /// Bytes the journal before this event takes in a work-broker
+    /// completion. Set by `evaluate_journal` from the journal it replays, so
+    /// replay reproduces each decision.
+    pub(super) journal_bytes: usize,
+    /// Bytes of the work envelope every transition input carries
+    /// (`work_envelope_bytes`). Fixed when the work is admitted, so replay
+    /// measures the same value.
+    pub(super) envelope_bytes: usize,
 }
 fn decision(kind: &str) -> Value {
     o([("kind", s(kind))])
@@ -123,6 +137,8 @@ impl Controller {
             entries: vec![],
             events: HashMap::new(),
             operations: HashMap::new(),
+            journal_bytes: 0,
+            envelope_bytes: 0,
         })
     }
     #[cfg(test)]
@@ -189,7 +205,10 @@ impl Controller {
             self.events.insert(id, p);
             return Ok(self.entries[p].receipt.clone());
         }
-        let result = self.apply(&event)?;
+        let mut result = self.apply(&event)?;
+        if !self.fits(&event, &result) {
+            result = self.stop(s("OUTPUT_LIMIT"));
+        }
         let receipt = self.receipt(result);
         self.remember(id, key, signature, &receipt);
         Ok(receipt)
@@ -248,6 +267,76 @@ impl Controller {
         ]);
         self.state = "accepted";
         o([("kind", s("accepted")), ("output", self.accepted.clone())])
+    }
+    /// The output an acceptance of `candidate` would deliver.
+    fn output(&self, candidate: &Value) -> Value {
+        o([
+            ("text", s(assemble_visible_text(&self.visible))),
+            ("resultsJson", candidate.get("resultsJson").clone()),
+            ("choice", candidate.get("choice").clone()),
+            ("instructions", candidate.get("instructions").clone()),
+        ])
+    }
+    /// Bytes this transition and the rest of the work take in the work
+    /// transport, when `event` is journaled with `decision` and `extra` more
+    /// journaled bytes. Once a result is accepted (`output`), the physical end
+    /// journals and returns it again in the finished receipt, so that is the
+    /// largest later transition. Every other later event must fit the margin.
+    /// Every transition input also carries the work envelope.
+    fn transport_bytes(
+        &self,
+        event: &Value,
+        decision: &Value,
+        output: Option<&Value>,
+        extra: usize,
+    ) -> usize {
+        let decision = decision.stringify();
+        let journal = self.journal_bytes
+            + encoded_len(&event.stringify(), 2)
+            + encoded_len(&decision, 2)
+            + extra;
+        let returned = encoded_len(&decision, 1);
+        let end = output.map_or(0, |output| {
+            let finished = o([
+                ("kind", s("finished")),
+                ("outcome", s("success")),
+                ("output", output.clone()),
+            ])
+            .stringify();
+            encoded_len(&finished, 2) + encoded_len(&finished, 1)
+        });
+        journal + returned.max(end) + self.envelope_bytes + WORK_TRANSITION_MARGIN_BYTES
+    }
+    /// Whether accepting this candidate would make a later transition of this
+    /// work exceed the runtime's work transport. Refusing here lets the model
+    /// correct the submission; past this point the work fails instead (see
+    /// [`Self::fits`]).
+    fn exceeds_work_transport(&self, event: &Value, candidate: &Value) -> bool {
+        let output = self.output(candidate);
+        let accepted = o([("kind", s("accepted")), ("output", output.clone())]);
+        // With a completion check, the check request is journaled first, and
+        // its candidate holds the submission and the results.
+        let extra = if candidate.get("checkRequired").truthy() {
+            2 * encoded_len(&output.stringify(), 2)
+        } else {
+            0
+        };
+        self.transport_bytes(event, &accepted, Some(&output), extra) > MAX_WORK_TRANSITION_BYTES
+    }
+    /// Whether the transition that journals `event` with `decision` leaves
+    /// every later transition of this work within the work transport. When it
+    /// does not (a submission journaled after others filled the journal,
+    /// visible text the accepted output would copy), the work stops with
+    /// `OUTPUT_LIMIT`: it fails and its step's error handling applies, rather
+    /// than a transition the work broker refuses, which interrupts the run.
+    /// Replay recomputes the same sizes, so it reproduces this decision.
+    fn fits(&self, event: &Value, decision: &Value) -> bool {
+        if !matches!(self.stop_code, Value::Null) || !matches!(self.terminal, Value::Null) {
+            // Stopping and ending journal only small decisions.
+            return true;
+        }
+        let output = (self.state == "accepted").then_some(&self.accepted);
+        self.transport_bytes(event, decision, output, 0) <= MAX_WORK_TRANSITION_BYTES
     }
     fn apply(&mut self, event: &Value) -> Result<Value> {
         if !matches!(self.terminal, Value::Null) {
@@ -487,6 +576,13 @@ impl Controller {
             return self.correction(validation.get("diagnostics").clone());
         }
         let candidate = validation.get("candidate");
+        if self.exceeds_work_transport(event, candidate) {
+            return self.correction(a([diagnostic(
+                "/results",
+                "SIZE",
+                "Results are too large for this work to deliver. Submit smaller results.",
+            )]));
+        }
         if !candidate.get("checkRequired").truthy() {
             return Ok(self.accept(candidate));
         }

@@ -28,7 +28,7 @@ use sha2::{Digest, Sha256};
 use sqlx::{Connection, Row, SqliteConnection, SqlitePool};
 use tokio_util::sync::CancellationToken;
 
-const EMPTY_JOURNAL: &str = r#"{"format":"macro-agsdl-work-journal/1","events":[]}"#;
+pub(crate) const EMPTY_JOURNAL: &str = r#"{"format":"macro-agsdl-work-journal/1","events":[]}"#;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -920,6 +920,7 @@ fn accepted_terminal030(
                             | "AGENT_FAILED"
                             | "HARNESS_REFUSED"
                             | "INTERRUPTED"
+                            | "OUTPUT_LIMIT"
                     )
                 })
                 .ok_or_else(|| denied("Work failure code is invalid"))?;

@@ -3,9 +3,12 @@
 `argentic-harness` sera le harnais par défaut d’Argentic : le logiciel qui fait
 tourner la boucle d’un agent. Il doit appliquer AgSDL `agsdl-0.4.0` exactement,
 déclarer `native` chaque propriété et appliquer chaque permission sans
-approximation. Il doit aussi rester très configurable et rapide. Aujourd’hui,
-Argentic n’exécute que Codex. Les modules Claude Code, opencode et pi y sont
-seulement descriptifs.
+approximation. Il doit aussi rester très configurable et rapide. L’hôte
+autonome accepte Codex et le harnais Argentic. Pour ce dernier,
+`--argentic-config FILE` charge la configuration des fournisseurs et
+autorise le harnais pour `preflight` et `start`. Les modules Claude Code,
+opencode et pi restent descriptifs.
+[Recette de configuration](../crates/argentic-harness/README.md#try-it)
 
 ## Origine
 
@@ -169,7 +172,7 @@ bubblewrap vendu est sous LGPL : utiliser le `bwrap` du système.
 seul prompt, détection de commandes dangereuses par regex, absence de sandbox
 OS (jcode, pi).
 
-## Codage en dur sur Codex à lever (lot 0)
+## Dépendances à Codex relevées avant le lot 0
 
 1. Un seul exécutant : `agsdl_host_runtime030.rs:557`, construit par `api.rs:340-357`. Router par `agent.harness`.
 2. `standalone.rs:388-441` : refus des autres harnais, opt-in, observation et registre limités à Codex.
@@ -207,9 +210,11 @@ de référence distinct de la mission. Le message indique leur origine et leur
 absence d’autorité. Le résolveur commun ouvre les URI locales sous les permissions
 de lecture du destinataire. L’adaptateur accepte le texte et le JSON.
 
-L’outil `skill` présente les noms et descriptions des skills sélectionnés. Il
-active le corps d’un skill sur demande et donne accès à ses fichiers texte ou
-JSON, sous les mêmes permissions de lecture. Un fichier compagnon est renvoyé
+L’outil `skill` renvoie le catalogue JSON complet des skills sélectionnés
+jusqu’à 50 Kio (51 200 octets UTF-8). Au-delà, il renvoie `INPUT_LIMIT` sans
+créer de copie temporaire. L’agent peut activer un skill avec sa clé, indiquée
+dans la description de l’outil, puis lire ses fichiers texte ou JSON sous les
+mêmes permissions de lecture. Un fichier compagnon est renvoyé
 en entier si le texte obtenu tient dans 50 Kio (51 200 octets UTF-8) et 2 000
 lignes. Si le texte dépasse l’une de ces limites ou si le fichier dépasse le
 plafond de 10 Mio du lecteur natif, `skill` renvoie `INPUT_LIMIT` sans créer

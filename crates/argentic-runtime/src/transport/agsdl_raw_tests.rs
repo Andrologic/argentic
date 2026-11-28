@@ -11,6 +11,16 @@ use std::sync::{
     Arc,
 };
 
+/// The transport keeps structured content as raw bytes, nested deeper than
+/// durable JSON accepts. The call protocol classifies it (`OUTPUT_INVALID`).
+#[test]
+fn raw_results_keep_structured_content_deeper_than_durable_json() {
+    let nested = format!("{}0{}", "[".repeat(128), "]".repeat(128));
+    let r = receipt(format!(r#"{{"structuredContent":{nested}}}"#)).unwrap();
+    assert_eq!(r.structured_content_json.as_deref(), Some(nested.as_str()));
+    assert!(crate::persistence::validate_json(&nested).is_err());
+}
+
 #[test]
 fn raw_results_preserve_numeric_lexemes_null_and_original_error_marker() {
     let raw = r#"{"content":[{"type":"text","text":"plain"},{"type":"image","data":"ignored"}],"isError":false,"structuredContent":{"large":9007199254740993,"exp":1e999999,"zero":-0}}"#;

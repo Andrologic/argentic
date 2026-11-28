@@ -29,7 +29,21 @@ fn human_clock_rejects_non_object_closed_asks() {
 
 /// One agent route fanning out over `results.items` of the producer output.
 fn fanout_input(output: &Value) -> String {
+    route_input(output, true)
+}
+
+/// One agent route from `lead` to `worker`, fanning out over `results.items`
+/// or delivering the whole output once.
+fn route_input(output: &Value, fanout: bool) -> String {
     let output_json = output.to_string();
+    let (declaration, each) = if fanout {
+        (
+            r#"{"step":"worker","each":["results","items"]}"#,
+            json!(r#"["results","items"]"#),
+        )
+    } else {
+        (r#"{"step":"worker"}"#, Value::Null)
+    };
     let step = |name: &str| {
         json!({
             "address": [name], "type": "agent", "agent": name, "scope": [],
@@ -45,10 +59,10 @@ fn fanout_input(output: &Value) -> String {
         "scopes": [{"address": [], "outputs": [], "entry": ["lead"]}],
         "routes": [{
             "source": ["lead"], "kind": "normal", "key": null,
-            "declarationJson": r#"{"step":"worker","each":["results","items"]}"#,
+            "declarationJson": declaration,
             "targets": [{
                 "kind": "step", "address": ["worker"], "messageJson": null,
-                "eachPathJson": r#"["results","items"]"#,
+                "eachPathJson": each,
                 "concurrencyJson": null, "maxJson": null,
             }],
         }],
@@ -145,6 +159,30 @@ fn fanout_preparation_stops_at_the_route_result_limit() {
     assert_eq!(report["kind"], "ready", "{report}");
     let failed: Value = serde_json::from_str(result.as_ref().unwrap()).unwrap();
     assert_eq!(failed["error"]["code"], "FANOUT_LIMIT");
+}
+
+#[test]
+fn fixed_route_too_large_to_deliver_fails_its_target() {
+    // A fixed delivery carries the output three times: in the default
+    // message, the route source and the producer. A 2.6 MB output fits.
+    let output = |bytes: usize| json!({"text": "", "results": {"items": ["x".repeat(bytes)]}});
+    let prepare = |output: &Value| -> Value {
+        let report: Value =
+            serde_json::from_str(&calculation::route(&route_input(output, false), number).unwrap())
+                .unwrap();
+        // The calculation itself succeeds; the route source is never refused
+        // as an engine limit, which would interrupt the whole run.
+        assert_eq!(report["kind"], "ready", "{report}");
+        serde_json::from_str(report["resultJson"].as_str().unwrap()).unwrap()
+    };
+    let ready = prepare(&output(2_600_000));
+    assert_eq!(ready["kind"], "ready");
+    assert_eq!(ready["batches"][0]["items"].as_array().unwrap().len(), 1);
+    // At 2.7 MB the target fails, so the route's error handling applies.
+    let failed = prepare(&output(2_700_000));
+    assert_eq!(failed["kind"], "failed", "{failed}");
+    assert_eq!(failed["targetOrdinal"], 0);
+    assert_eq!(failed["error"]["code"], "OUTPUT_LIMIT");
 }
 
 fn nested(depth: usize) -> Value {

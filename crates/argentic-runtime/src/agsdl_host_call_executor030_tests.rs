@@ -100,9 +100,23 @@ fn start_calls_with_agents(
 }
 #[cfg(unix)]
 async fn finish(f: &Fixture) -> crate::persistence::flow_store030::FlowView030 {
+    finish_within(f, std::time::Duration::from_secs(25)).await
+}
+/// Time allowed for a run that moves multi-megabyte outputs. Each engine
+/// transition parses and validates them several times; in debug builds on a
+/// macOS CI runner, a fixed route of a 2.8 MB output took longer than the
+/// 25 seconds `finish` allows. This only bounds a hung run.
+#[cfg(unix)]
+const LARGE_OUTPUT_RUN: std::time::Duration = std::time::Duration::from_secs(240);
+/// Like `finish`, with a longer bound for multi-megabyte outputs.
+#[cfg(unix)]
+async fn finish_within(
+    f: &Fixture,
+    within: std::time::Duration,
+) -> crate::persistence::flow_store030::FlowView030 {
     let host = &f.host;
     let result = tokio::time::timeout(
-        std::time::Duration::from_secs(25),
+        within,
         host.flow030().supervisors.wait(&f.owner.system_start_id),
     )
     .await;
@@ -1860,6 +1874,339 @@ impl crate::agsdl_host_call_executor030::CallTransport030 for ScheduledCommand {
     }
 }
 
+/// Returns a complete command receipt with the given stdout, then empty ones.
+#[cfg(unix)]
+struct ReturnedStdout(std::sync::Mutex<Option<String>>);
+
+#[cfg(unix)]
+impl crate::agsdl_host_call_executor030::CallTransport030 for ReturnedStdout {
+    fn start(
+        &self,
+        _: crate::agsdl_host_calls::CommandGrant,
+        _: crate::agsdl_host_calls030::PreparedCall030,
+        _: StartCapture030,
+        _: crate::agsdl_host_calls030::CallAttempt030,
+        _: crate::agsdl_host_calls::Control,
+        _: crate::agsdl_host_calls::raw_mcp::ToolAdmission,
+    ) -> crate::agsdl_host_calls::Result<
+        BoxFuture<'static, Result<crate::persistence::call_protocol030::CallEnd030>>,
+    > {
+        let stdout = self.0.lock().unwrap().take().unwrap_or_default();
+        Ok(Box::pin(async move {
+            Ok(crate::persistence::call_protocol030::CallEnd030::Returned {
+                event: crate::agsdl_host_calls030::CallEvent030::CommandReceipt {
+                    stdout,
+                    stderr: String::new(),
+                    exit_code: 0,
+                },
+            })
+        }))
+    }
+}
+
+/// A command output too deep or too large for later route steps fails the
+/// call with OUTPUT_INVALID, so `onError` applies. It used to be refused only
+/// as an engine error, which interrupted the run and recurred on resume.
+#[cfg(unix)]
+#[tokio::test]
+async fn command_output_too_deep_or_large_to_deliver_fails_the_call_not_the_run() {
+    let nested = |depth: usize| format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
+    let deepest = argentic_core::MAX_WORK_OUTPUT_DEPTH - 2;
+    for (parse, stdout, refused) in [
+        (Some("json"), nested(deepest), false),
+        (Some("json"), nested(126), true),
+        (Some("json"), nested(127), true),
+        // The engine refuses the normalized output by size: each quote is
+        // escaped twice once the output is carried as a JSON string.
+        (None, "\"".repeat(900_000), true),
+        // The receipt is refused before it reaches the engine.
+        (None, "x".repeat(4_500_000), true),
+    ] {
+        let mut step = json!({"type":"call","command":"true","onError":"recover"});
+        if let Some(parse) = parse {
+            step["parse"] = json!(parse);
+        }
+        let mut doc = document(step);
+        doc["flow"]["steps"]["recover"] = json!({"type":"call","command":"true"});
+        let f = Fixture::new(&json!({"document":doc,"entry":{},"timeline":[]}).to_string()).await;
+        let _tasks = start_calls(
+            &f,
+            f.config.clone(),
+            Arc::new(ReturnedStdout(Some(stdout).into())),
+        );
+        let view = finish_within(&f, LARGE_OUTPUT_RUN).await;
+        assert_eq!(
+            view.state.verdict.as_deref(),
+            Some("succeeded"),
+            "{parse:?}"
+        );
+        let first = &view.state.activations[0].result;
+        if refused {
+            assert!(
+                matches!(first, Some(WorkResultRecord030::Failed { error }) if error.code == "OUTPUT_INVALID"),
+                "{parse:?}: {first:?}"
+            );
+            assert_eq!(view.state.activations.len(), 2);
+        } else {
+            assert!(
+                matches!(first, Some(WorkResultRecord030::Completed { .. })),
+                "{parse:?}"
+            );
+        }
+        let replay = crate::persistence::replay_verify030::verify_path030(
+            &f._temp.path().join("run.db"),
+            &f.identity.system_start_id,
+            &f.identity.flow_invocation_id,
+        )
+        .await;
+        assert!(replay.ok, "{parse:?}: {:?}", replay.divergence);
+    }
+}
+
+/// Returns a complete MCP receipt with the given structured content, and
+/// empty command receipts.
+#[cfg(unix)]
+struct ReturnedStructured(std::sync::Mutex<Option<String>>);
+
+#[cfg(unix)]
+impl crate::agsdl_host_call_executor030::CallTransport030 for ReturnedStructured {
+    fn start(
+        &self,
+        _: crate::agsdl_host_calls::CommandGrant,
+        prepared: crate::agsdl_host_calls030::PreparedCall030,
+        _: StartCapture030,
+        _: crate::agsdl_host_calls030::CallAttempt030,
+        _: crate::agsdl_host_calls::Control,
+        _: crate::agsdl_host_calls::raw_mcp::ToolAdmission,
+    ) -> crate::agsdl_host_calls::Result<
+        BoxFuture<'static, Result<crate::persistence::call_protocol030::CallEnd030>>,
+    > {
+        use crate::agsdl_host_calls030::{CallEvent030, PreparedCall030};
+        let event = match prepared {
+            PreparedCall030::Mcp { .. } => CallEvent030::ToolReturned {
+                is_error: false,
+                text: String::new(),
+                structured_content_json: self.0.lock().unwrap().take(),
+            },
+            PreparedCall030::Command { .. } => CallEvent030::CommandReceipt {
+                stdout: String::new(),
+                stderr: String::new(),
+                exit_code: 0,
+            },
+        };
+        Ok(Box::pin(async move {
+            Ok(crate::persistence::call_protocol030::CallEnd030::Returned { event })
+        }))
+    }
+}
+
+/// MCP structured content too deep for later route steps, or for durable
+/// JSON at all, fails the call with OUTPUT_INVALID so `onError` applies. At
+/// 128 levels the transport keeps the raw bytes, and validating them when
+/// the receipt was received used to interrupt the run.
+#[cfg(unix)]
+#[tokio::test]
+async fn mcp_structured_content_too_deep_fails_the_call_not_the_run() {
+    let nested = |depth: usize| format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
+    // The output nests structured content one level deeper (`data`).
+    let deepest = argentic_core::MAX_WORK_OUTPUT_DEPTH - 1;
+    for (depth, refused) in [
+        (deepest, false),
+        (deepest + 1, true),
+        (127, true),
+        (128, true),
+    ] {
+        let mut doc = document(
+            json!({"type":"call","mcp":{"server":"local","tool":"check"},"onError":"recover"}),
+        );
+        doc["mcpServers"] = json!({"local":{"command":["/bin/true"]}});
+        doc["flow"]["steps"]["recover"] = json!({"type":"call","command":"true"});
+        let f = Fixture::new(&json!({"document":doc,"entry":{},"timeline":[]}).to_string()).await;
+        let _tasks = start_calls(
+            &f,
+            f.config.clone(),
+            Arc::new(ReturnedStructured(Some(nested(depth)).into())),
+        );
+        let view = finish(&f).await;
+        assert_eq!(view.state.verdict.as_deref(), Some("succeeded"), "{depth}");
+        let first = &view.state.activations[0].result;
+        if refused {
+            assert!(
+                matches!(first, Some(WorkResultRecord030::Failed { error }) if error.code == "OUTPUT_INVALID"),
+                "{depth}: {first:?}"
+            );
+            assert_eq!(view.state.activations.len(), 2, "{depth}");
+        } else {
+            assert!(
+                matches!(first, Some(WorkResultRecord030::Completed { .. })),
+                "{depth}"
+            );
+        }
+        let replay = crate::persistence::replay_verify030::verify_path030(
+            &f._temp.path().join("run.db"),
+            &f.identity.system_start_id,
+            &f.identity.flow_invocation_id,
+        )
+        .await;
+        assert!(replay.ok, "{depth}: {:?}", replay.divergence);
+    }
+}
+
+/// A fixed delivery repeats its source output in the message, the route
+/// source and the producer. When that exceeds the route transport, the target
+/// fails with OUTPUT_LIMIT and its `onError` applies. It used to be refused
+/// as an engine INPUT_LIMIT, which interrupted the run.
+#[cfg(unix)]
+#[tokio::test]
+async fn fixed_route_too_large_to_deliver_fails_its_target_not_the_run() {
+    let mut doc = document(json!({"type":"call","command":"true","next":"worker"}));
+    doc["agents"] = json!({"worker":{"harness":"codex","permissions":"read-only"}});
+    doc["flow"]["steps"]["worker"] = json!({"type":"agent","agent":"worker","onError":"recover"});
+    doc["flow"]["steps"]["recover"] = json!({"type":"call","command":"true"});
+    let f = Fixture::new(
+        &json!({"document":doc,"entry":{},"timeline":[],"nativeCalls":true}).to_string(),
+    )
+    .await;
+    // Below the call output limit, but three copies exceed the route result.
+    let stdout = "x".repeat(2_800_000);
+    let _tasks = start_calls(
+        &f,
+        f.config.clone(),
+        Arc::new(ReturnedStdout(Some(stdout).into())),
+    );
+    let view = finish_within(&f, LARGE_OUTPUT_RUN).await;
+    assert_eq!(view.state.verdict.as_deref(), Some("succeeded"));
+    let results = view
+        .state
+        .activations
+        .iter()
+        .map(|a| {
+            let step = a.step.clone().unwrap_or_default().join("/");
+            match &a.result {
+                Some(WorkResultRecord030::Completed { .. }) => (step, "completed".to_owned()),
+                Some(WorkResultRecord030::Failed { error }) => (step, error.code.clone()),
+                None => (step, "none".to_owned()),
+            }
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        results,
+        [
+            ("check".to_owned(), "completed".to_owned()),
+            // The target never started: its failure is an effect.
+            ("worker".to_owned(), "none".to_owned()),
+            ("recover".to_owned(), "completed".to_owned()),
+        ]
+    );
+    assert!(view.effects.iter().any(|row| matches!(
+        serde_json::from_value::<FlowEffect030>(row["effect"].clone()).unwrap().kind,
+        FlowEffectKind030::Failure { step: Some(step), error, .. }
+            if step == ["worker"] && error.code == "OUTPUT_LIMIT"
+    )));
+    let replay = crate::persistence::replay_verify030::verify_path030(
+        &f._temp.path().join("run.db"),
+        &f.identity.system_start_id,
+        &f.identity.flow_invocation_id,
+    )
+    .await;
+    assert!(replay.ok, "{:?}", replay.divergence);
+}
+
+/// Returns a complete receipt for every command: the given stdout for those
+/// that print it (`printf big`), an empty one otherwise.
+#[cfg(unix)]
+struct PrintedStdout(String);
+
+#[cfg(unix)]
+impl crate::agsdl_host_call_executor030::CallTransport030 for PrintedStdout {
+    fn start(
+        &self,
+        _: crate::agsdl_host_calls::CommandGrant,
+        prepared: crate::agsdl_host_calls030::PreparedCall030,
+        _: StartCapture030,
+        _: crate::agsdl_host_calls030::CallAttempt030,
+        _: crate::agsdl_host_calls::Control,
+        _: crate::agsdl_host_calls::raw_mcp::ToolAdmission,
+    ) -> crate::agsdl_host_calls::Result<
+        BoxFuture<'static, Result<crate::persistence::call_protocol030::CallEnd030>>,
+    > {
+        let big = matches!(&prepared,
+            crate::agsdl_host_calls030::PreparedCall030::Command { command, .. } if command == "printf big");
+        let stdout = if big { self.0.clone() } else { String::new() };
+        Ok(Box::pin(async move {
+            Ok(crate::persistence::call_protocol030::CallEnd030::Returned {
+                event: crate::agsdl_host_calls030::CallEvent030::CommandReceipt {
+                    stdout,
+                    stderr: String::new(),
+                    exit_code: 0,
+                },
+            })
+        }))
+    }
+}
+
+/// Two fixed branches each produce an output every step accepts, but the
+/// join aggregates both, and the next route's preparation input carries that
+/// aggregate twice: beyond the route transport. The route's target fails with
+/// OUTPUT_LIMIT and its `onError` applies. It used to be refused as an
+/// engine INPUT_LIMIT before preparation, which interrupted the run.
+#[cfg(unix)]
+#[tokio::test]
+async fn route_input_too_large_to_prepare_fails_its_target_not_the_run() {
+    let mut doc = document(json!({"type":"call","command":"true","next":["left","right"]}));
+    doc["flow"]["steps"]["left"] = json!({"type":"call","command":"printf big","next":"join"});
+    doc["flow"]["steps"]["right"] = json!({"type":"call","command":"printf big","next":"join"});
+    doc["flow"]["steps"]["join"] = json!({"type":"join","next":"after"});
+    doc["flow"]["steps"]["after"] = json!({"type":"call","command":"true","onError":"recover"});
+    doc["flow"]["steps"]["recover"] = json!({"type":"call","command":"true"});
+    let f = Fixture::new(&json!({"document":doc,"entry":{},"timeline":[]}).to_string()).await;
+    // Each output is below the call output limit; the aggregate is 4.2 MB.
+    let _tasks = start_calls(
+        &f,
+        f.config.clone(),
+        Arc::new(PrintedStdout("x".repeat(2_100_000))),
+    );
+    let view = finish_within(&f, LARGE_OUTPUT_RUN).await;
+    assert_eq!(view.state.verdict.as_deref(), Some("succeeded"));
+    let results = view
+        .state
+        .activations
+        .iter()
+        .map(|a| {
+            let step = a.step.clone().unwrap_or_default().join("/");
+            match &a.result {
+                Some(WorkResultRecord030::Completed { .. }) => (step, "completed".to_owned()),
+                Some(WorkResultRecord030::Failed { error }) => (step, error.code.clone()),
+                None => (step, "none".to_owned()),
+            }
+        })
+        .filter(|(step, _)| step != "join")
+        .collect::<Vec<_>>();
+    assert_eq!(
+        results,
+        [
+            ("check".to_owned(), "completed".to_owned()),
+            ("left".to_owned(), "completed".to_owned()),
+            ("right".to_owned(), "completed".to_owned()),
+            // The target never started: its failure is an effect.
+            ("after".to_owned(), "none".to_owned()),
+            ("recover".to_owned(), "completed".to_owned()),
+        ]
+    );
+    assert!(view.effects.iter().any(|row| matches!(
+        serde_json::from_value::<FlowEffect030>(row["effect"].clone()).unwrap().kind,
+        FlowEffectKind030::Failure { step: Some(step), error, .. }
+            if step == ["after"] && error.code == "OUTPUT_LIMIT"
+    )));
+    let replay = crate::persistence::replay_verify030::verify_path030(
+        &f._temp.path().join("run.db"),
+        &f.identity.system_start_id,
+        &f.identity.flow_invocation_id,
+    )
+    .await;
+    assert!(replay.ok, "{:?}", replay.divergence);
+}
+
 #[cfg(unix)]
 async fn scheduled_command(with_recovery: bool) -> Fixture {
     let mut doc = document(json!({"type":"call","command":"printf done","timeoutMs":60000}));
@@ -2237,4 +2584,122 @@ async fn branch_stop_before_launch_retires_the_call_deadline_and_replays() {
         .await;
         assert!(replay.ok, "{:?}", replay.divergence);
     }
+}
+
+/// An agent that emits the given events in order, then ends.
+#[cfg(unix)]
+struct EmittingAgent(Vec<Value>);
+
+#[cfg(unix)]
+impl AgentExecutor030 for EmittingAgent {
+    fn prepare(&self, work: PreparedEffectiveAgentWork030) -> Result<AttestedWorkPolicy030> {
+        AttestedWorkPolicy030::from_codex(work)
+    }
+    fn run(
+        &self,
+        _: AgentWork030,
+        events: WorkEventSink030,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'static, Result<()>> {
+        let script = self.0.clone();
+        Box::pin(async move {
+            for event in script {
+                events.emit(event, &cancel).await?;
+            }
+            Ok(())
+        })
+    }
+}
+
+/// Runs one agent step emitting `script`, with `onError: recover`, and
+/// returns each step's result code.
+#[cfg(unix)]
+async fn run_emitting_agent(script: Vec<Value>) -> Vec<(String, String)> {
+    let mut doc = document(json!({"type":"agent","agent":"worker","onError":"recover"}));
+    doc["agents"] = json!({"worker":{"harness":"codex","permissions":"read-only",
+        "maxCorrections":5,"results":{"data":{"required":true}}}});
+    doc["flow"]["steps"]["recover"] = json!({"type":"call","command":"true"});
+    let f = Fixture::new(
+        &json!({"document":doc,"entry":{},"timeline":[],"nativeCalls":true}).to_string(),
+    )
+    .await;
+    let _tasks = start_calls_with_agents(
+        &f,
+        f.config.clone(),
+        Arc::new(ReturnedStdout(Some(String::new()).into())),
+        "codex",
+        Arc::new(EmittingAgent(script)),
+    );
+    let view = finish_within(&f, LARGE_OUTPUT_RUN).await;
+    assert_eq!(view.state.verdict.as_deref(), Some("succeeded"));
+    let replay = crate::persistence::replay_verify030::verify_path030(
+        &f._temp.path().join("run.db"),
+        &f.identity.system_start_id,
+        &f.identity.flow_invocation_id,
+    )
+    .await;
+    assert!(replay.ok, "{:?}", replay.divergence);
+    view.state
+        .activations
+        .iter()
+        .map(|a| {
+            let step = a.step.clone().unwrap_or_default().join("/");
+            match &a.result {
+                Some(WorkResultRecord030::Completed { .. }) => (step, "completed".to_owned()),
+                Some(WorkResultRecord030::Failed { error }) => (step, error.code.clone()),
+                None => (step, "none".to_owned()),
+            }
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+fn work_failed_with_output_limit() -> Vec<(String, String)> {
+    vec![
+        ("check".to_owned(), "OUTPUT_LIMIT".to_owned()),
+        ("recover".to_owned(), "completed".to_owned()),
+    ]
+}
+
+/// Submissions corrected with SIZE stay in the work journal. Two of them
+/// filled it until the next transition exceeded the work transport, which
+/// the broker refused, interrupting the run. Now the work fails with
+/// OUTPUT_LIMIT and its step's `onError` applies.
+#[cfg(unix)]
+#[tokio::test]
+async fn corrected_submissions_that_fill_the_work_journal_fail_the_work_not_the_run() {
+    // Quotes are escaped at each level of nesting: each submission is 1 MB
+    // as a provider event (below an owned operation's 2 MB) and about 4 MB
+    // in the journal a work transition carries.
+    let submit = |id: &str, quotes: usize| {
+        json!({"kind":"submit","callId":id,
+            "argumentsJson":json!({"results":{"data":"\"".repeat(quotes)}}).to_string()})
+    };
+    let script = vec![
+        submit("first", 250_000),
+        submit("second", 250_000),
+        submit("small", 1_000),
+    ];
+    assert_eq!(
+        run_emitting_agent(script).await,
+        work_failed_with_output_limit()
+    );
+}
+
+/// Visible text after an acceptance is copied into the final output. It used
+/// to grow the physical end's transition past the work transport, which the
+/// broker refused, interrupting the run. Now the work fails with
+/// OUTPUT_LIMIT and its step's `onError` applies.
+#[cfg(unix)]
+#[tokio::test]
+async fn visible_text_that_overflows_the_final_output_fails_the_work_not_the_run() {
+    let script = vec![
+        json!({"kind":"submit","callId":"result",
+            "argumentsJson":json!({"results":{"data":"x".repeat(1_740_000)}}).to_string()}),
+        json!({"kind":"visibleText","messageId":"late","textParts":["y".repeat(400_000)]}),
+    ];
+    assert_eq!(
+        run_emitting_agent(script).await,
+        work_failed_with_output_limit()
+    );
 }

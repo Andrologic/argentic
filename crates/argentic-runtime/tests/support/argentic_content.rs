@@ -78,6 +78,50 @@ async fn finish(host: &Host, run: &RetainedStart030) {
 pub async fn run() {
     reference_data_keeps_its_origin_and_uses_confined_file_reads().await;
     skill_activates_on_demand_and_survives_compaction().await;
+    oversized_skill_catalogue_returns_input_limit().await;
+}
+
+async fn oversized_skill_catalogue_returns_input_limit() {
+    let mut server = Server::start().await;
+    let mut doc = document();
+    let names: Vec<_> = (0..32).map(|index| format!("skill-{index}")).collect();
+    doc["agents"]["worker"]["skills"] = json!(names);
+    doc["skills"] = json!({});
+    for name in &names {
+        doc["skills"][name] = json!({"uri": format!("workspace/{name}/SKILL.md")});
+    }
+    let f = Fixture::new(&doc.to_string());
+    let description = "漢".repeat(550);
+    for name in &names {
+        let folder = f.workspace.join(name);
+        fs::create_dir(&folder).unwrap();
+        fs::write(
+            folder.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: {description}\n---\nRead the memo.\n"),
+        )
+        .unwrap();
+    }
+    let host = f.open(server.config(None)).await;
+    let run = start(&host, json!({})).await;
+    server.next().await.tool("skill", json!({}));
+
+    let request = server.next().await;
+    let message = request.body["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(message["role"], "tool");
+    let reply: Value = serde_json::from_str(message["content"].as_str().unwrap()).unwrap();
+    assert!(
+        reply["error"]
+            .as_str()
+            .is_some_and(|error| error.starts_with("INPUT_LIMIT:")),
+        "expected INPUT_LIMIT, got {} bytes of catalogue text",
+        reply["text"].as_str().map_or(0, str::len),
+    );
+    assert!(reply.get("text").is_none());
+    request.tool(
+        "agsdl_submit_result",
+        json!({"results":{"report":{"body":"done"}}}),
+    );
+    finish(&host, &run).await;
 }
 
 async fn reference_data_keeps_its_origin_and_uses_confined_file_reads() {
@@ -167,9 +211,15 @@ async fn skill_activates_on_demand_and_survives_compaction() {
     assert!(!request.body.to_string().contains("Exact skill body"));
     request.tool("skill", json!({}));
     let request = server.next().await;
-    assert!(request.body["messages"]
-        .to_string()
-        .contains("Inspect a patch"));
+    let message = request.body["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(message["role"], "tool");
+    let reply: Value = serde_json::from_str(message["content"].as_str().unwrap()).unwrap();
+    let catalogue: Value = serde_json::from_str(reply["text"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        catalogue,
+        json!([{"key":"review","name":"review","description":"Inspect a patch"}])
+    );
+    assert!(reply["next_cursor"].is_null());
     assert!(!request.body.to_string().contains("Exact skill body"));
     request.tool("skill", json!({"name":"review"}));
     let request = server.next().await;

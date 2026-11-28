@@ -351,13 +351,29 @@ pub(crate) async fn admit_agent_work_tx(
         scope_json: scope.into(),
         registry_version: capture.versions.registry.clone(),
     };
+    let context_json = serde_json::to_string(&context)?;
+    // Every transition of the work carries these inputs. Past this bound,
+    // even the work's first event, or the OUTPUT_LIMIT stop that replaces
+    // it, could exceed the work transport.
+    if argentic_core::work_envelope_bytes(
+        &context_json,
+        &prepared.inputs.contract_json,
+        &policy.options_json,
+    ) > argentic_core::MAX_WORK_ENVELOPE_BYTES
+    {
+        return Err(failure(
+            "INPUT_LIMIT",
+            "contract",
+            "Work contract, context and options exceed the work transport",
+        ));
+    }
     let evidence = serde_json::json!({"effectivePolicy": &policy.prepared.policy,
         "policyDigest": policy.prepared.policy.fingerprint(), "hostCeilingDigest": prepared.leases.ceiling_fingerprint()});
     lease.ensure_live()?;
     sqlx::query("INSERT INTO engine_flow030_work_admissions(system_id,invocation_id,activation_id,start_effect_id,owner_epoch,generation,capture_sha256,context_json,contract_json,options_json,policy_evidence_json) VALUES (?,?,?,?,?,?,?,?,?,?,?)")
         .bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(&attempt.work().activation_id)
         .bind(attempt.start_effect_id()).bind(&attempt.owner().owner_epoch).bind(attempt.generation())
-        .bind(&prepared.capture_sha256).bind(serde_json::to_string(&context)?)
+        .bind(&prepared.capture_sha256).bind(&context_json)
         .bind(&prepared.inputs.contract_json).bind(&policy.options_json).bind(serde_json::to_string(&evidence)?)
         .execute(&mut *db).await?;
     Ok(())

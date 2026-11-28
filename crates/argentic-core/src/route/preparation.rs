@@ -30,22 +30,27 @@ fn depth_limit<T>(what: &str) -> Result<T> {
         ),
     )
 }
-/// A prepared result must fit the host's route transport. A fan-out that
-/// would exceed it fails as that target's fan-out limit, a fixed target as an
-/// input limit. Either way the result is refused before it is built.
+/// A prepared result must fit the host's route transport. The result is
+/// refused before it is built, and that target fails so the route's error
+/// handling applies: a fan-out with its fan-out limit, a fixed target with
+/// `OUTPUT_LIMIT` (its source output is too large to deliver).
 fn result_limit(ordinal: usize, fanout: bool) -> Result<Value> {
     let message =
         format!("Prepared route result exceeds the limit of {MAX_ROUTE_RESULT_BYTES} bytes.");
-    if !fanout {
-        return c::fail("INPUT_LIMIT", "", &message);
-    }
     Ok(o([
         ("kind", s("failed")),
         ("targetOrdinal", number(ordinal)),
         (
             "error",
             o([
-                ("code", s("FANOUT_LIMIT")),
+                (
+                    "code",
+                    s(if fanout {
+                        "FANOUT_LIMIT"
+                    } else {
+                        "OUTPUT_LIMIT"
+                    }),
+                ),
                 ("message", s(message)),
                 ("details", a([])),
             ]),

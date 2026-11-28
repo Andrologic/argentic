@@ -11,6 +11,91 @@ pub const MAX_SOURCE_WORK: usize = 8_000_000;
 pub const MAX_SOURCE_BYTES: usize = 256 * 1024 * 1024;
 /// Maximum JSON container depth checked before allocating the parsed tree.
 pub const MAX_SOURCE_JSON_DEPTH: usize = 128;
+/// Deepest container nesting of an accepted work output (`outputJson`).
+///
+/// The engine parses an accepted output again after wrapping it, and every
+/// such parse refuses JSON nested `MAX_SOURCE_JSON_DEPTH` levels or more (the
+/// runtime's durable JSON and serde reads, the route source and message
+/// checks). An output is therefore refused when it is accepted, while the
+/// model can still correct it or the step can fail, rather than when it is
+/// delivered, where the refusal is an engine error that stops the whole run.
+///
+/// The margin is the deepest wrapping the engine adds to an output:
+/// - a default message nests at most two levels deeper than its source
+///   output: a call message holds the output's `data`, one level below the
+///   output, three levels down (`resources/result/value`); an agent message
+///   holds each result, two levels below the output, three levels down
+///   (`resources/<name>/value`);
+/// - a fan-out join nests each branch output three levels deeper in its own
+///   output (`branches/<name>/[i]`), a fixed branch two;
+/// - [`COVERED_JOIN_NESTING`] fan-out joins in a row, then one message.
+///
+/// So `depth + 3 * COVERED_JOIN_NESTING + 2` stays below the limit. Deeper
+/// chains of joins over such outputs remain refused when they are delivered.
+pub const MAX_WORK_OUTPUT_DEPTH: usize = MAX_SOURCE_JSON_DEPTH
+    - 1
+    - (JOIN_WRAPPING_DEPTH * COVERED_JOIN_NESTING + MESSAGE_WRAPPING_DEPTH);
+/// Levels a default route message adds above its source output (see
+/// [`MAX_WORK_OUTPUT_DEPTH`]).
+const MESSAGE_WRAPPING_DEPTH: usize = 2;
+/// Levels a fan-out join output adds above a branch output.
+const JOIN_WRAPPING_DEPTH: usize = 3;
+/// Nested fan-out joins whose wrapping [`MAX_WORK_OUTPUT_DEPTH`] leaves room for.
+const COVERED_JOIN_NESTING: usize = 2;
+/// Maximum size of an accepted call output (`outputJson`), counted as the
+/// JSON string that carries it. Route preparation receives the output twice
+/// (as the producer's and the source's `outputJson`) within its
+/// 8,000,000-byte input; this limit leaves 1,000,000 bytes for the compiled
+/// plan and the other fields. A larger normalized command or MCP output fails
+/// the call with `OUTPUT_INVALID`, so the route's error handling applies.
+pub const MAX_CALL_OUTPUT_BYTES: usize = 3_500_000;
+/// Bytes of one work-broker transition: its input and its completion
+/// (`stateJson` and `receiptJson` as JSON strings, with the ticket fields).
+/// It matches the runtime's 8,000,000-byte work transport limit.
+pub const MAX_WORK_TRANSITION_BYTES: usize = 8_000_000;
+/// Part of [`MAX_WORK_TRANSITION_BYTES`] a submission may not use when it is
+/// accepted, besides the work envelope ([`work_envelope_bytes`]). It covers
+/// what the acceptance cannot measure yet: the ticket and receipt fields,
+/// later journal events (visible text, a completion check's bounded output,
+/// the physical end) and the visible text they add to the final receipt.
+pub const WORK_TRANSITION_MARGIN_BYTES: usize = 1_000_000;
+/// Largest work envelope ([`work_envelope_bytes`]) a host may admit. With an
+/// empty journal and [`WORK_TRANSITION_MARGIN_BYTES`], it stays within
+/// [`MAX_WORK_TRANSITION_BYTES`], so the first event of the work, or the
+/// `OUTPUT_LIMIT` stop that replaces it, and the physical end always fit the
+/// work transport.
+pub const MAX_WORK_ENVELOPE_BYTES: usize = 6_999_000;
+/// Bytes every transition input of a work carries besides its journal and
+/// event: the work context as JSON (`context_json`), and the submission
+/// contract and the controller options as JSON strings (`contractJson`,
+/// `optionsJson`). The agent's description, for example, is part of the
+/// contract. These fields are fixed when the work is admitted, so every
+/// transition and every replay of the work measure the same envelope.
+pub fn work_envelope_bytes(context_json: &str, contract_json: &str, options_json: &str) -> usize {
+    context_json.len() + encoded_len(contract_json, 1) + encoded_len(options_json, 1)
+}
+/// Whether `event_json` can enter the work journal `state_json` while every
+/// later transition of that work stays within [`MAX_WORK_TRANSITION_BYTES`].
+/// The journal carries the event once more nested (as `eventJson` in the
+/// journal, itself a string in the transition); every transition input also
+/// carries the work's `envelope_bytes` ([`work_envelope_bytes`]), and
+/// [`WORK_TRANSITION_MARGIN_BYTES`] covers this event's receipt and the small
+/// events that end the work. An event that does not fit is not given to the
+/// work controller: the host stops the work with `OUTPUT_LIMIT` instead, so
+/// the work fails and its step's error handling applies, rather than a
+/// transition the work broker refuses, which interrupts the run.
+pub fn work_event_fits(state_json: &str, event_json: &str, envelope_bytes: usize) -> bool {
+    encoded_len(state_json, 1)
+        + encoded_len(event_json, 2)
+        + envelope_bytes
+        + WORK_TRANSITION_MARGIN_BYTES
+        <= MAX_WORK_TRANSITION_BYTES
+}
+/// Bytes of `text` as a JSON string, with its delimiters and escapes, as
+/// `serde_json` writes it.
+pub fn json_string_bytes(text: &str) -> usize {
+    quoted_bytes(text)
+}
 /// Maximum bytes of a prepared route result (`resultJson`). It matches the
 /// runtime's 8,000,000-byte route transport limit, so preparation fails while
 /// building instead of producing a result the host would refuse.
@@ -178,6 +263,36 @@ pub(crate) fn quoted_bytes(text: &str) -> usize {
                 _ => 0,
             })
             .sum::<usize>()
+}
+
+/// Size of `text` once it is embedded `levels` times as a JSON string, as
+/// the work journal nests an event in its entry and the journal in a
+/// completion. Each level adds the delimiters and escapes every quote and
+/// backslash, including those the previous levels added.
+pub(crate) fn encoded_len(text: &str, levels: usize) -> usize {
+    if levels == 0 {
+        return text.len();
+    }
+    let (mut quotes, mut backslashes, mut short, mut long) = (0usize, 0usize, 0usize, 0usize);
+    for b in text.bytes() {
+        match b {
+            b'"' => quotes += 1,
+            b'\\' => backslashes += 1,
+            8 | 9 | 10 | 12 | 13 => short += 1,
+            0..=31 => long += 1,
+            _ => {}
+        }
+    }
+    // The first level also escapes control characters (`\n`, `\u0001`).
+    let mut len = text.len() + 2 + quotes + backslashes + short + 5 * long;
+    backslashes = 2 * backslashes + quotes + short + long;
+    quotes += 2;
+    for _ in 1..levels {
+        len += 2 + quotes + backslashes;
+        backslashes = 2 * backslashes + quotes;
+        quotes += 2;
+    }
+    len
 }
 
 pub(crate) const DIAGNOSTIC_LIMIT_MESSAGE: &str =

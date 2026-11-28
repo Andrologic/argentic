@@ -9,6 +9,7 @@ use super::{
     },
     messages,
     native::{self, o, s, Text, Value},
+    resource::{json_depth, quoted_bytes, MAX_CALL_OUTPUT_BYTES, MAX_WORK_OUTPUT_DEPTH},
 };
 #[derive(Clone, Debug)]
 pub(crate) enum Error {
@@ -173,14 +174,34 @@ pub(crate) fn command_output(prepared: &Value, receipt: &Value) -> Result<Value>
         data.push_str(&format!(",\"value\":{}", exact::encode(&value)));
     }
     data.push('}');
-    Ok(s(format!(
+    accepted_output(format!(
         "{{\"outcome\":\"{}\",\"data\":{data}}}",
         if decimal.digits == "0" {
             "passed"
         } else {
             "failed"
         }
-    )))
+    ))
+}
+/// Refuse a normalized call output that later route steps could not carry,
+/// so the call fails with `OUTPUT_INVALID` and its route error handling
+/// applies, instead of the delivery failing as an engine error.
+fn accepted_output(output: String) -> Result<Value> {
+    if json_depth(&output) > MAX_WORK_OUTPUT_DEPTH {
+        return fail(
+            "OUTPUT_INVALID",
+            "",
+            &format!("Call output nests more than {MAX_WORK_OUTPUT_DEPTH} levels."),
+        );
+    }
+    if quoted_bytes(&output) > MAX_CALL_OUTPUT_BYTES {
+        return fail(
+            "OUTPUT_INVALID",
+            "",
+            &format!("Call output exceeds {MAX_CALL_OUTPUT_BYTES} bytes."),
+        );
+    }
+    Ok(s(output))
 }
 pub(crate) fn mcp_output(receipt: &Value) -> Result<Value> {
     let data = if receipt.has("structuredContentJson") {
@@ -188,14 +209,14 @@ pub(crate) fn mcp_output(receipt: &Value) -> Result<Value> {
     } else {
         receipt.get("text").stringify()
     };
-    Ok(s(format!(
+    accepted_output(format!(
         "{{\"outcome\":\"{}\",\"data\":{data}}}",
         if receipt.get("isError").truthy() {
             "failed"
         } else {
             "passed"
         }
-    )))
+    ))
 }
 pub(crate) fn evaluate_call_data(input: &Value) -> Result<Value> {
     let result = (|| {
@@ -222,5 +243,92 @@ pub(crate) fn evaluate_call_data(input: &Value) -> Result<Value> {
         )),
         Ok(v) => Ok(s(v.stringify())),
         Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::argentic_core::{durable_json, native::JsonDecoder, native_json::Decoder};
+
+    fn parse(raw: &str) -> Value {
+        Decoder(|raw| Ok(raw.to_owned()))
+            .parse(&Text::from(raw))
+            .unwrap()
+    }
+
+    fn nested(depth: usize) -> String {
+        format!("{}0{}", "[".repeat(depth), "]".repeat(depth))
+    }
+
+    /// Normalize a successful command receipt; `Ok` holds the output.
+    fn command(parse_as: Option<&str>, stdout: &str) -> std::result::Result<String, String> {
+        let mut prepared = serde_json::json!({"kind": "command", "command": "x"});
+        if let Some(p) = parse_as {
+            prepared["parse"] = p.into();
+        }
+        let receipt = serde_json::json!({"stdout": stdout, "stderr": "", "output": stdout,
+            "exitCodeJson": "0", "complete": true});
+        match command_output(&parse(&prepared.to_string()), &parse(&receipt.to_string())) {
+            Ok(output) => Ok(output.text().unwrap().lossy()),
+            Err(Error::Failure(e)) => Err(e.code.to_owned()),
+            Err(_) => panic!("unexpected exception"),
+        }
+    }
+
+    #[test]
+    fn command_json_too_deep_to_deliver_is_invalid_output() {
+        // The output nests stdout two levels deeper (`data/value`).
+        let deepest = MAX_WORK_OUTPUT_DEPTH - 2;
+        let output = command(Some("json"), &nested(deepest)).unwrap();
+        assert_eq!(json_depth(&output), MAX_WORK_OUTPUT_DEPTH);
+        durable_json::validate(&output).unwrap();
+        // 126 and 127 are valid stdout whose output used to be refused only by
+        // the runtime, as an engine error that interrupted the run.
+        for depth in [deepest + 1, 126, 127, 128, 200, 100_000] {
+            assert_eq!(
+                command(Some("json"), &nested(depth)).err().as_deref(),
+                Some("OUTPUT_INVALID"),
+                "{depth}"
+            );
+        }
+        // Unparsed stdout is a string at any depth.
+        assert!(command(None, &nested(200)).is_ok());
+    }
+
+    #[test]
+    fn mcp_structured_content_too_deep_to_deliver_is_invalid_output() {
+        let mcp = |depth: usize| {
+            let receipt = serde_json::json!({"isError": false, "text": "",
+                "structuredContentJson": nested(depth)});
+            mcp_output(&parse(&receipt.to_string())).map_err(|e| match e {
+                Error::Failure(e) => e.code,
+                Error::Exception { .. } => panic!("unexpected exception"),
+            })
+        };
+        assert!(mcp(MAX_WORK_OUTPUT_DEPTH - 1).is_ok());
+        for depth in [MAX_WORK_OUTPUT_DEPTH, 127] {
+            assert_eq!(mcp(depth).err(), Some("OUTPUT_INVALID"));
+        }
+    }
+
+    #[test]
+    fn call_output_too_large_to_route_is_invalid_output() {
+        // `{"outcome":"passed","data":{"exitCode":0,"output":"…"}}` quoted.
+        let envelope = quoted_bytes(r#"{"outcome":"passed","data":{"exitCode":0,"output":""}}"#);
+        let fits = "x".repeat(MAX_CALL_OUTPUT_BYTES - envelope);
+        let output = command(None, &fits).unwrap();
+        assert_eq!(quoted_bytes(&output), MAX_CALL_OUTPUT_BYTES);
+        let larger = format!("{fits}x");
+        assert_eq!(
+            command(None, &larger).err().as_deref(),
+            Some("OUTPUT_INVALID")
+        );
+        // Parsing repeats stdout in the output, so half of it is enough.
+        let lines = "x\n".repeat(MAX_CALL_OUTPUT_BYTES / 4);
+        assert_eq!(
+            command(Some("lines"), &lines).err().as_deref(),
+            Some("OUTPUT_INVALID")
+        );
     }
 }
