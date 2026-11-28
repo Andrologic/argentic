@@ -2782,6 +2782,12 @@ impl DispatchLease030<'_> {
         #[cfg(test)]
         self.runtime.pause_after_handoff_commit(&self.effect).await;
         #[cfg(test)]
+        if matches!(self.effect.kind, FlowEffectKind030::RunEnded { .. }) {
+            self.runtime
+                .operator_test_yield("run_ended.handoff.ack")
+                .await;
+        }
+        #[cfg(test)]
         self.runtime.operator_test_yield("effect.handoff.ack").await;
         // Revocation and release share one synchronous boundary. The owner
         // removes its no-admission witness only after life/ownership validation
