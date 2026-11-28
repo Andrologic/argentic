@@ -2627,33 +2627,42 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
-    #[test]
-    fn terminal_tree_retains_identity_after_marker_inspection_failure() {
-        use std::io::BufRead;
-        use std::os::unix::process::CommandExt;
+    #[tokio::test]
+    async fn terminal_tree_retains_identity_after_marker_inspection_failure() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::time::Duration;
+
+        const CHILD_ENV: &str = "MACRO_TEST_TERMINAL_MARKER_FAILURE_CHILD";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            return;
+        }
+
         let mut tree = super::TerminalProcessTree::new().unwrap();
-        let mut child = std::process::Command::new("/bin/sh")
-            .args(["-c", "echo ready; exec /bin/sleep 30"])
+        // macOS can hide the environment of system binaries such as /bin/sleep
+        // from ps. Re-exec this test so the environment tag can be inspected.
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "process::tests::terminal_tree_retains_identity_after_marker_inspection_failure",
+            ])
+            .env(CHILD_ENV, "1")
             .env(super::CONTAINMENT_ID_ENV, &tree.containment_id)
-            .stdout(std::process::Stdio::piped())
             .process_group(0)
+            .kill_on_drop(true)
             .spawn()
             .unwrap();
-        let mut ready = String::new();
-        std::io::BufReader::new(child.stdout.take().unwrap())
-            .read_line(&mut ready)
-            .unwrap();
-        assert_eq!(ready, "ready\n");
-        tree.process_group_id = Some(child.id());
+        let group = child.id().unwrap();
+        tree.process_group_id = Some(group);
         fs::remove_file(&tree.marker.path).unwrap();
         let error = tree.try_terminate().unwrap_err();
-        assert!(error.to_string().contains("inspection"), "{error}");
-        assert_eq!(tree.process_group_id, Some(child.id()));
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while child.try_wait().unwrap().is_none() {
-            assert!(std::time::Instant::now() < deadline);
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        assert!(error.to_string().contains("Marker"), "{error}");
+        assert_eq!(tree.process_group_id, Some(group));
+        let status = tokio::time::timeout(Duration::from_secs(2), child.wait())
+            .await
+            .expect("the environment-tagged child survived cleanup")
+            .unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
         // Restore the marker that this fixture removed, then verify retry.
         tree.marker = super::UnixContainmentMarker::create(&tree.containment_id).unwrap();
         tree.try_terminate().unwrap();
