@@ -185,7 +185,7 @@ fn check_path(path: &Path, directory: bool) -> super::Result<File> {
         return Err(super::failure(
             "PERMISSION",
             "data",
-            &format!("Standalone storage {path:?} requires a Windows DACL granting access only to the current user"),
+            &format!("Standalone storage {path:?} requires a protected Windows DACL granting access only to the current user. See the Windows storage migration in HOST.md"),
         ));
     }
     Ok(file)

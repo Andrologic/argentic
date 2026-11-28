@@ -587,7 +587,20 @@ done
 On Windows, the host creates its data directory with a protected DACL granting
 access only to the current user. It refuses an existing directory without that
 protection or an existing database, journal, or lock file with access grants
-to other accounts.
+to other accounts. A directory created by an earlier release or with `mkdir`
+inherits its parent's grants and is refused with `PERMISSION`. To migrate it,
+stop all hosts using the directory, then run these commands as the data owner
+in `cmd.exe` before restarting. They make the current user the owner, remove
+inherited and other grants, and give the current user full control of the
+directory and everything in it.
+
+```bat
+set data=C:\absolute\private-host-data
+icacls "%data%" /setowner "%USERNAME%" /T
+icacls "%data%" /inheritance:r /grant:r "%USERNAME%:(OI)(CI)F" /T
+```
+
+Alternatively, move the old directory away and let the host create a new one.
 
 The official private Codex profile is rooted at the explicit `--data` directory:
 `native-engines/codex-v1`, with the isolated context in `native-contexts/codex-v1`.
