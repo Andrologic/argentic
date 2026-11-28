@@ -172,8 +172,18 @@ impl HostExecutor030 for CallExecutor030 {
                                         .state
                                         .stopping
                                 {
-                                    calls::stop_before_launch030(&pool, &authority, &owned_attempt)
+                                    let clock = host
+                                        .flow030()
+                                        .humans
+                                        .broker(&host, &pool, owned_attempt.identity())
                                         .await?;
+                                    calls::stop_before_launch030(
+                                        &pool,
+                                        &authority,
+                                        &owned_attempt,
+                                        Some((&host, &clock)),
+                                    )
+                                    .await?;
                                     return Ok(None);
                                 }
                                 return Err(error);
@@ -222,7 +232,9 @@ impl HostExecutor030 for CallExecutor030 {
                     .stopping
                 {
                     let authority = NativeCallAuthority030::capture(&host, &clock_owner).await?;
-                    match calls::stop_before_launch030(&clock_pool, &authority, &attempt).await? {
+                    match calls::stop_before_launch030(&clock_pool, &authority, &attempt, None)
+                        .await?
+                    {
                         calls::CallSettlement030::Terminal { .. } => return Ok(None),
                         _ => {
                             return Err(failure(

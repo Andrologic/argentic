@@ -3551,6 +3551,7 @@ impl FlowControl030 {
         pool: &SqlitePool,
         joined: &JoinedOwnedAgent030,
         claim: Option<&ClaimedStopWork030>,
+        clock: Option<&crate::agsdl_host_human030::HumanBroker030>,
     ) -> Result<Apply030> {
         let attempt = joined.attempt();
         if attempt.identity() != &self.identity
@@ -3866,6 +3867,19 @@ impl FlowControl030 {
         }
         if view.state.stopping {
             settle_stopped_timeout_tx(&mut tx, &self.identity, &attempt.work().activation_id)
+                .await?;
+        } else {
+            // A deadline committed before this branch Stop won. The physical
+            // end now settles that control; the work keeps no TIMEOUT result.
+            sqlx::query("UPDATE engine_flow030_clock_controls SET joined=1 WHERE system_id=? AND invocation_id=? AND activation_id=? AND joined=0")
+                .bind(&self.identity.system_start_id).bind(&self.identity.flow_invocation_id)
+                .bind(&attempt.work().activation_id).execute(&mut *tx).await?;
+        }
+        if let Some(clock) = clock.filter(|_| !view.state.stopping) {
+            // The run continues past this branch Stop. Retire the work clock in
+            // the same commit so a later deadline cannot time out joined work.
+            clock
+                .reserve_stopped_retirement_tx(&mut tx, &attempt.work().activation_id, "agent")
                 .await?;
         }
         runtime.begin_event_commit(&event)?;
