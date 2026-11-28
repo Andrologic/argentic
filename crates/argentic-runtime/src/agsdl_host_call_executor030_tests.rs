@@ -2424,6 +2424,8 @@ async fn branch_stop_before_launch_retires_the_call_deadline_and_replays() {
         // lead and pre launch first; pre waits for the winner agent to start.
         let gap = runtime.install_nth_operator_test_hook("call.before_launch", 3);
         let ack = crash.then(|| runtime.install_operator_test_hook("call.stop_before_launch"));
+        let worker =
+            (!crash).then(|| runtime.install_nth_operator_test_hook("call.worker_finished", 3));
         let calls = Arc::new(BranchCalls::default());
         let _tasks = start_calls_with_agents(
             &f,
@@ -2461,10 +2463,15 @@ async fn branch_stop_before_launch_retires_the_call_deadline_and_replays() {
             tick().await;
             assert_eq!(broker.timeout_controls().await.unwrap().len(), 1);
         }
-        // Release the slow worker only once the supervisor has signalled its Stop.
-        let signalled = runtime.install_operator_test_hook("call.stop_signalled");
+        // With no earlier deadline, hold the supervisor before it can claim or
+        // signal the committed StopWork. Keep the signalled case for TIMEOUT.
+        let stop = runtime.install_operator_test_hook(if deadline_first {
+            "call.stop_signalled"
+        } else {
+            "call.before_stop_claim"
+        });
         calls.release_fast.notify_one();
-        tokio::time::timeout(Duration::from_secs(10), signalled.reached())
+        tokio::time::timeout(Duration::from_secs(10), stop.reached())
             .await
             .expect("quorum did not stop the slow call");
         assert!(flow::inspect_run(runtime, &f.host, &f.pool, &f.owner)
@@ -2475,7 +2482,6 @@ async fn branch_stop_before_launch_retires_the_call_deadline_and_replays() {
             .activations
             .iter()
             .any(|a| a.id == slow && a.stop_effect_id.is_some()));
-        signalled.release();
         gap.release();
         if let Some(ack) = ack {
             tokio::time::timeout(Duration::from_secs(10), ack.reached())
@@ -2510,9 +2516,23 @@ async fn branch_stop_before_launch_retires_the_call_deadline_and_replays() {
             assert!(replay.ok, "{:?}", replay.divergence);
             continue;
         }
-        tokio::time::timeout(Duration::from_secs(10), calls.after_started.notified())
-            .await
-            .expect("the flow did not continue after the quorum");
+        if let Some(worker) = worker {
+            tokio::time::timeout(Duration::from_secs(10), worker.reached())
+                .await
+                .expect("the slow worker did not finish while StopWork was pending");
+            worker.release();
+        }
+        stop.release();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::select! {
+                _ = calls.after_started.notified() => (),
+                outcome = runtime.supervisors.wait(&f.owner.system_start_id) => {
+                    panic!("the supervisor exited before continuing after the quorum: {outcome:?}");
+                }
+            }
+        })
+        .await
+        .expect("the flow did not continue after the quorum");
         // The slow deadline passes while the run is still live.
         clock.advance_to(2001).unwrap();
         tick().await;
@@ -2523,13 +2543,19 @@ async fn branch_stop_before_launch_retires_the_call_deadline_and_replays() {
         .fetch_one(&f.pool)
         .await
         .unwrap();
-        assert_eq!(retired, 1);
         let controls: Vec<i64> =
             sqlx::query_scalar("SELECT joined FROM engine_flow030_clock_controls")
                 .fetch_all(&f.pool)
                 .await
                 .unwrap();
         assert_eq!(controls, if deadline_first { vec![1] } else { vec![] });
+        let physical: String = sqlx::query_scalar(
+            "SELECT receipt_json ->> '$.received.physical.kind' FROM engine_flow030_calls WHERE activation_id=?",
+        )
+        .bind(&slow)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
         calls.release_after.notify_one();
         f.host
             .flow030()
@@ -2537,6 +2563,8 @@ async fn branch_stop_before_launch_retires_the_call_deadline_and_replays() {
             .wake(&f.identity.system_start_id);
         let view = finish(&f).await;
         assert_eq!(view.state.verdict.as_deref(), Some("succeeded"));
+        assert_eq!(retired, 1);
+        assert_eq!(physical, "notStarted");
         assert!(view
             .state
             .activations
