@@ -47,6 +47,23 @@ impl Page {
         }
         .one_shot(text, scope)
     }
+
+    fn note_artifact_loss(&mut self, error: &io::Error) {
+        let note = if error
+            .get_ref()
+            .is_some_and(|source| source.is::<ArtifactBudgetExceeded>())
+        {
+            "\n[Full output not retained: artifact byte budget exhausted.]"
+        } else {
+            "\n[Full output not retained: could not store the artifact.]"
+        };
+        let end = preview_end(&self.text, MAX_LINES - 1, MAX_BYTES - note.len());
+        self.text.truncate(end);
+        if self.text.ends_with('\n') {
+            self.text.pop();
+        }
+        self.text.push_str(note);
+    }
 }
 
 /// Temporary overflow file and its reservation, if created with a work's output.
@@ -119,7 +136,20 @@ impl ToolOutput {
         result
     }
 
-    pub(crate) fn accept(&self, overflow: OverflowFile) -> io::Result<NamedTempFile> {
+    pub(crate) fn accept(&self, page: &mut Page) -> io::Result<Option<NamedTempFile>> {
+        let Some(overflow) = page.overflow.take() else {
+            return Ok(None);
+        };
+        match self.accept_file(overflow) {
+            Err(error) if page.next_cursor.is_none() => {
+                page.note_artifact_loss(&error);
+                Ok(None)
+            }
+            result => result.map(Some),
+        }
+    }
+
+    fn accept_file(&self, overflow: OverflowFile) -> io::Result<NamedTempFile> {
         let size = usize::try_from(overflow.file.as_file().metadata()?.len()).unwrap_or(usize::MAX);
         let reserved = overflow
             .reserved
@@ -178,32 +208,17 @@ impl ToolOutput {
         let overflow = (truncated && start == 0)
             .then(|| self.retain(text))
             .transpose();
-        let overflow = match overflow {
-            Ok(overflow) => overflow,
-            Err(error) if one_shot => {
-                let note = if error
-                    .get_ref()
-                    .is_some_and(|source| source.is::<ArtifactBudgetExceeded>())
-                {
-                    "\n[Full output not retained: artifact byte budget exhausted.]"
-                } else {
-                    "\n[Full output not retained: could not store the artifact.]"
-                };
-                let end = preview_end(suffix, MAX_LINES - 1, MAX_BYTES - note.len());
-                let preview = &suffix[..end];
-                return Ok(Page {
-                    text: format!("{}{note}", preview.strip_suffix('\n').unwrap_or(preview)),
-                    next_cursor: None,
-                    overflow: None,
-                });
-            }
-            Err(error) => return Err(error),
-        };
-        Ok(Page {
+        let mut page = Page {
             text: suffix[..end].into(),
             next_cursor: (truncated && !one_shot).then(|| format!("{prefix}{next}")),
-            overflow,
-        })
+            overflow: None,
+        };
+        match overflow {
+            Ok(overflow) => page.overflow = overflow,
+            Err(error) if one_shot => page.note_artifact_loss(&error),
+            Err(error) => return Err(error),
+        }
+        Ok(page)
     }
 }
 

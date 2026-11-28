@@ -16,6 +16,7 @@ pub use output::{OverflowFile, Page, ToolOutput};
 
 use std::{
     io::{self, Read},
+    panic::AssertUnwindSafe,
     path::{Component, Path, PathBuf},
     sync::Arc,
 };
@@ -24,6 +25,7 @@ use cap_std::{
     ambient_authority,
     fs::{Dir, File, OpenOptions},
 };
+use futures::FutureExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
@@ -280,7 +282,10 @@ pub trait Authorizer: Send + Sync {
 /// Per-work tools supplied by the embedding host.
 #[async_trait::async_trait]
 pub trait Extensions: Send + Sync {
-    async fn prepare(&self) -> Result<(), String> {
+    /// Prepare this work's tools before the provider sees their definitions.
+    /// Stop signals `cancel` and drops the future when the grace period
+    /// expires. Yield while waiting for I/O and release resources on drop.
+    async fn prepare(&self, _cancel: &CancellationToken) -> Result<(), String> {
         Ok(())
     }
 
@@ -288,7 +293,7 @@ pub trait Extensions: Send + Sync {
         Vec::new()
     }
 
-    /// Use `output` to paginate responses and charge overflow files to this work.
+    /// Use `output` to bound responses and charge overflow files to this work.
     async fn execute(
         &self,
         call: &ToolCall,
@@ -579,13 +584,15 @@ impl Registry {
         &self.toolbox.definitions
     }
 
-    pub(crate) async fn prepare_extensions(&self, tracker: &TaskTracker) -> Result<(), String> {
+    pub(crate) async fn prepare_extensions(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<(), String> {
         if let Some(tools) = &self.extensions {
-            let tools = tools.clone();
-            tracker
-                .spawn(async move { tools.prepare().await })
+            AssertUnwindSafe(async { tools.prepare(cancel).await })
+                .catch_unwind()
                 .await
-                .map_err(|error| error.to_string())??;
+                .map_err(|_| "Extension preparation panicked".to_owned())??;
         }
         Ok(())
     }

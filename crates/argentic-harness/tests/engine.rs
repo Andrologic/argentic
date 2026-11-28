@@ -14,6 +14,7 @@ use argentic_harness::{
     tools::{Approval, Authorizer, Extensions, Page, Registry, ToolOutput},
 };
 use async_trait::async_trait;
+use futures::FutureExt;
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot, Notify};
 use tokio_util::sync::CancellationToken;
@@ -734,6 +735,154 @@ async fn cancellation_during_tool_call_physically_ends_before_return() {
 }
 
 #[tokio::test]
+async fn stop_returns_when_extension_preparation_is_pending() {
+    struct PendingPreparation {
+        entered: Notify,
+        cancelled: Notify,
+        dropped: Notify,
+    }
+
+    #[async_trait]
+    impl Extensions for PendingPreparation {
+        async fn prepare(&self, cancel: &CancellationToken) -> Result<(), String> {
+            struct OnDrop<'a>(&'a Notify);
+            impl Drop for OnDrop<'_> {
+                fn drop(&mut self) {
+                    self.0.notify_one();
+                }
+            }
+            let _cleanup = OnDrop(&self.dropped);
+            self.entered.notify_one();
+            cancel.cancelled().await;
+            self.cancelled.notify_one();
+            std::future::pending().await
+        }
+
+        async fn execute(
+            &self,
+            _: &ToolCall,
+            _: &CancellationToken,
+            _: &ToolOutput,
+        ) -> Result<Page, String> {
+            panic!("tool dispatched during preparation")
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let policy = ReadPolicy::compile(&root, None, Some(Preset::ReadOnly), None, &[]).unwrap();
+    let extensions = Arc::new(PendingPreparation {
+        entered: Notify::new(),
+        cancelled: Notify::new(),
+        dropped: Notify::new(),
+    });
+    let registry = Registry::new(&[root], policy, json!(true))
+        .unwrap()
+        .with_extensions(vec![], extensions.clone())
+        .unwrap();
+    let harness = Harness::new(
+        Arc::new(scripted(vec![])),
+        Arc::new(registry),
+        Settings::resolve(&json!({}), &json!({}), &json!({"cancelGraceMs": 1})).unwrap(),
+    );
+    let (_, steer) = mpsc::channel(1);
+    let parent = CancellationToken::new();
+    let stop = async {
+        extensions.entered.notified().await;
+        parent.cancel();
+    };
+    let (report, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(harness.run(work(false), &(), steer, parent.clone()), stop)
+    })
+    .await
+    .expect("Stop must return even when preparation never completes");
+    assert!(matches!(report.outcome, Err(Failure::Cancelled)));
+    assert!(report.physical_end.forced());
+    assert!(report.physical_end.workers_joined());
+    assert!(extensions.cancelled.notified().now_or_never().is_some());
+    assert!(extensions.dropped.notified().now_or_never().is_some());
+}
+
+#[tokio::test]
+async fn stop_reports_a_blocking_worker_that_outlasts_the_grace_period() {
+    struct HeldRead {
+        entered: Arc<Notify>,
+        release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    struct HeldReadGuard(Arc<Notify>, std::sync::mpsc::Receiver<()>);
+
+    impl Drop for HeldReadGuard {
+        fn drop(&mut self) {
+            self.0.notify_one();
+            let _ = self.1.recv_timeout(Duration::from_secs(5));
+        }
+    }
+
+    #[async_trait]
+    impl Authorizer for HeldRead {
+        async fn approve(
+            &self,
+            _: &ToolCall,
+            _: Approval<'_>,
+            _: &CancellationToken,
+        ) -> Result<bool, String> {
+            Ok(true)
+        }
+
+        async fn revalidate_files(
+            &self,
+            _: &ToolCall,
+            _: &[Approval<'_>],
+        ) -> Result<Box<dyn Send + Sync>, String> {
+            let release = self.release.lock().unwrap().take().unwrap();
+            Ok(Box::new(Mutex::new(HeldReadGuard(
+                self.entered.clone(),
+                release,
+            ))))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::write(root.join("notes.txt"), "fixture").unwrap();
+    let policy = ReadPolicy::compile(&root, None, Some(Preset::ReadOnly), None, &[]).unwrap();
+    let entered = Arc::new(Notify::new());
+    let (release, held) = std::sync::mpsc::channel();
+    let registry = Registry::new(&[root], policy, json!(true))
+        .unwrap()
+        .with_authorizer(Arc::new(HeldRead {
+            entered: entered.clone(),
+            release: Mutex::new(Some(held)),
+        }));
+    let harness = Harness::new(
+        Arc::new(scripted(vec![vec![
+            call("read", "read", json!({"path":"notes.txt"})),
+            end(Finish::ToolCalls),
+        ]])),
+        Arc::new(registry),
+        Settings::resolve(&json!({}), &json!({}), &json!({"cancelGraceMs": 1})).unwrap(),
+    );
+    let (_, steer) = mpsc::channel(1);
+    let parent = CancellationToken::new();
+    let stop = async {
+        entered.notified().await;
+        parent.cancel();
+    };
+    let (report, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(harness.run(work(false), &(), steer, parent.clone()), stop)
+    })
+    .await
+    .expect("Stop must return while a blocking worker is still running");
+    assert!(matches!(report.outcome, Err(Failure::Cancelled)));
+    assert!(report.physical_end.forced());
+    assert!(!report.physical_end.workers_joined());
+    release.send(()).unwrap();
+    report.physical_end.wait_for_workers().await;
+    assert!(report.physical_end.workers_joined());
+}
+
+#[tokio::test]
 async fn max_turns_stops_even_if_provider_can_continue() {
     let (_dir, harness) = fixture(
         vec![
@@ -999,7 +1148,8 @@ async fn standalone_extension_pages_share_the_work_artifact_budget() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let policy = ReadPolicy::compile(&root, None, Some(Preset::ReadOnly), None, &[]).unwrap();
-    let data = "x".repeat(8 * 1024 * 1024);
+    let status = "Export completed\n";
+    let data = format!("{status}{}", "x".repeat(8 * 1024 * 1024 - status.len()));
     std::fs::write(root.join("export.txt"), &data).unwrap();
     let registry = Registry::new(&[root], policy, json!(true))
         .unwrap()
@@ -1028,9 +1178,23 @@ async fn standalone_extension_pages_share_the_work_artifact_budget() {
         .await;
     assert!(report.outcome.is_ok());
     assert_eq!(report.artifacts.len(), 8);
-    assert!(trace.0.lock().unwrap().iter().any(|event| {
-        event.starts_with("export-7 ") && event.contains("Artifact byte budget exceeded")
-    }));
+    assert!(report
+        .artifacts
+        .iter()
+        .all(|artifact| artifact.call_id != "export-7"));
+    let events = trace.0.lock().unwrap();
+    let preview: Value = events
+        .iter()
+        .find_map(|event| event.strip_prefix("export-7 "))
+        .map(|event| serde_json::from_str(event).unwrap())
+        .unwrap();
+    let text = preview["text"]
+        .as_str()
+        .expect("the export preview must survive");
+    assert!(text.starts_with(status));
+    assert!(text.ends_with("[Full output not retained: artifact byte budget exhausted.]"));
+    assert!(text.len() <= 50 * 1024);
+    assert!(preview["next_cursor"].is_null());
 }
 
 #[tokio::test]
