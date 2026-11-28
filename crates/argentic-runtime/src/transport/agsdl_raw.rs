@@ -3,7 +3,9 @@
 //! Raw JSON tokens never pass through a floating-point representation.
 pub(crate) const MAX_MCP_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const HTTP_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
+const MCP_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const INITIALIZATION_TIMEOUT_MESSAGE: &str = "MCP initialization timed out";
+pub(crate) const DISCOVERY_TIMEOUT_MESSAGE: &str = "MCP tool discovery timed out";
 const TOOL_HANDOFF_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_SSE_RESUMES_WITHOUT_PROGRESS: usize = 3;
 pub(crate) const TOOL_BUDGET_EXPIRED: &str = "MCP_TOOL_BUDGET_EXPIRED";
@@ -648,16 +650,12 @@ pub(crate) fn can_set_header(name: &reqwest::header::HeaderName) -> bool {
 }
 
 async fn discovery<T>(
-    remote: bool,
     operation: impl std::future::Future<Output = Result<T>>,
+    timeout_message: &'static str,
 ) -> Result<T> {
-    if remote {
-        tokio::time::timeout(HTTP_DISCOVERY_TIMEOUT, operation)
-            .await
-            .map_err(|_| CallError::new("TIMEOUT", "MCP discovery timed out"))?
-    } else {
-        operation.await
-    }
+    tokio::time::timeout(MCP_DISCOVERY_TIMEOUT, operation)
+        .await
+        .map_err(|_| CallError::new("TIMEOUT", timeout_message))?
 }
 
 impl Session {
@@ -667,8 +665,11 @@ impl Session {
         identity: &CallIdentity,
         control: &Control,
     ) -> Result<()> {
-        let remote = self.is_remote();
-        discovery(remote, self.initialize_session(host, identity, control)).await
+        discovery(
+            self.initialize_session(host, identity, control),
+            INITIALIZATION_TIMEOUT_MESSAGE,
+        )
+        .await
     }
 
     async fn initialize_session(
@@ -798,8 +799,11 @@ impl Session {
         identity: &CallIdentity,
         control: &Control,
     ) -> Result<Vec<serde_json::Value>> {
-        let remote = self.is_remote();
-        discovery(remote, self.list_tool_pages(host, identity, control)).await
+        discovery(
+            self.list_tool_pages(host, identity, control),
+            DISCOVERY_TIMEOUT_MESSAGE,
+        )
+        .await
     }
 
     async fn list_tool_pages(
@@ -1611,11 +1615,9 @@ impl HttpWire {
                 }
                 cursor = match body.next_resume() {
                     Ok(Some(id)) => Some(id),
-                    Ok(None) => break,
-                    Err(error) => {
-                        tx.send_replace(Some(error));
-                        return;
-                    }
+                    // The independent GET only delivers notifications. A
+                    // live POST retains its own resumption limit and result.
+                    Ok(None) | Err(_) => break,
                 };
                 delay = body.retry_ms;
                 resume_attempts = body.resume_attempts;

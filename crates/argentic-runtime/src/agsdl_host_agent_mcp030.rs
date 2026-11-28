@@ -727,10 +727,18 @@ async fn handle(
 fn transport_error(
     error: crate::agsdl_host_calls::CallError,
 ) -> crate::persistence::dto::EngineFailure {
-    mcp_error(
-        &error.code,
-        "Cannot connect or discover tools for the admitted MCP server",
-    )
+    // Only the transport's fixed deadline messages are safe to publish.
+    let detail = error.detail.as_str();
+    let message = if error.code == "TIMEOUT"
+        && matches!(
+            detail,
+            raw_mcp::INITIALIZATION_TIMEOUT_MESSAGE | raw_mcp::DISCOVERY_TIMEOUT_MESSAGE
+        ) {
+        detail
+    } else {
+        "Cannot connect or discover tools for the admitted MCP server"
+    };
+    mcp_error(&error.code, message)
 }
 
 fn mcp_error(code: &str, message: &str) -> crate::persistence::dto::EngineFailure {

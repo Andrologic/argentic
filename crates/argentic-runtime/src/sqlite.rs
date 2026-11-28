@@ -116,6 +116,8 @@ pub(crate) async fn open_standalone(path: &Path) -> crate::persistence::Result<S
                 }
                 #[cfg(unix)]
                 require_private(&candidate, &metadata, 0o600)?;
+                #[cfg(windows)]
+                crate::standalone::windows_storage::require_private_file(&candidate)?;
                 exists |= candidate == path;
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),

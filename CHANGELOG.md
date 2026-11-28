@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- On Windows, the standalone `--data` directory must have a protected DACL
+  granting access only to the current user. Existing directories created with
+  inherited permissions are refused; HOST.md gives the `icacls` migration.
 - Native local stdio MCP call steps can launch verified project assets from
   a retained snapshot. `HostContext::with_mcp_secrets` supplies each server's
   declared environment variables at spawn.
@@ -20,7 +23,9 @@
   Session DELETE uses the protocol version when known.
 - `HostContext::with_remote_mcp_tool_budget_ms` configures the remote MCP
   tool budget for direct call steps and Codex tools. It defaults to 60
-  seconds. Local stdio MCP has no default tool budget. An authored
+  seconds. Local stdio MCP has no default tool budget, but its `initialize`
+  (including process start) and tool discovery each have a ten-second limit,
+  as for remote MCP. An authored
   `timeoutMs` replaces the default and can grant more time. On host budget
   expiry, a direct call with confirmed termination reports `CALL_FAILED`
   and may follow `onError`. The Codex bridge checks the deadline before
