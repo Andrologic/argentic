@@ -232,8 +232,9 @@ impl Fixture {
                 .bind_scope(&mut scope)
                 .unwrap();
         }
+        let native_capabilities = json!([{"name":"call.command","support":"native","evidenceJson":"{\"transport\":\"native-call-test\"}"},{"name":"call.mcp","support":"native","evidenceJson":"{\"transport\":\"native-call-test\"}"},{"name":"approval","support":"native","evidenceJson":"{\"transport\":\"native-human-test\"}"}]);
         let mut registry = if document["agents"].as_object().unwrap().is_empty() {
-            json!({"format":"macro-agsdl-registry/030", "version":"fixture", "modules":[], "harnesses":[], "agents":[], "hostCapabilities":[{"name":"call.command","support":"native","evidenceJson":"{\"transport\":\"native-call-test\"}"},{"name":"call.mcp","support":"native","evidenceJson":"{\"transport\":\"native-call-test\"}"},{"name":"approval","support":"native","evidenceJson":"{\"transport\":\"native-human-test\"}"}]})
+            json!({"format":"macro-agsdl-registry/030", "version":"fixture", "modules":[], "harnesses":[], "agents":[], "hostCapabilities":native_capabilities})
         } else if document["agents"]
             .as_object()
             .unwrap()
@@ -285,6 +286,10 @@ impl Fixture {
                 .unwrap()
         };
         registry["format"] = "macro-agsdl-registry/030".into();
+        // Codex fixtures that also run native calls opt into their capabilities.
+        if fixture.get("nativeCalls") == Some(&json!(true)) {
+            registry["hostCapabilities"] = native_capabilities;
+        }
         if let Some(models) = fixture.get("modelOverrides") {
             crate::capture::apply_model_overrides(
                 &mut registry,

@@ -1705,6 +1705,21 @@ process.stdout.write(JSON.stringify({...result,check:null}));
     }
 
     async fn controller_receipt(contract: String, events: Vec<Value>) -> ProtocolDecision030 {
+        controller_receipt_with(contract, events, Oracle::Compare).await
+    }
+    /// Whether a controller fixture is compared with the editor oracle.
+    #[derive(PartialEq)]
+    enum Oracle {
+        Compare,
+        /// The Rust controller intentionally differs from the editor oracle,
+        /// which predates the bound under test.
+        Diverges,
+    }
+    async fn controller_receipt_with(
+        contract: String,
+        events: Vec<Value>,
+        oracle: Oracle,
+    ) -> ProtocolDecision030 {
         let owner = json!({"systemStartId":"test","activationId":"work","agentInstanceId":"instance","ownerEpoch":"epoch"});
         let context = json!({"owner":{"systemStartId":"test","ownerEpoch":"epoch"},"work":{"systemStartId":"test","flowInvocationId":"flow","activationId":"work","step":null,"agentInstanceId":"instance"},"permissionsJson":"{}","scopeJson":"{}","registryVersion":"fixture"});
         let mut state = json!({"format":"macro-agsdl-work-journal/1","events":[]}).to_string();
@@ -1728,11 +1743,13 @@ process.stdout.write(JSON.stringify({...result,check:null}));
         }
         let actual = receipt.expect("fixture event");
         #[cfg(feature = "editor-parity")]
-        {
+        if oracle == Oracle::Compare {
             let oracle = controller_oracle(contract, events).await;
             assert_eq!(actual.state_json, oracle.state_json);
             assert_eq!(actual.receipt_json, oracle.receipt_json);
         }
+        #[cfg(not(feature = "editor-parity"))]
+        let _ = oracle;
         actual
     }
     #[tokio::test]
@@ -1763,6 +1780,48 @@ process.stdout.write(JSON.stringify({...result,check:null}));
         assert_eq!(decisions[0]["kind"], "correction");
         assert_eq!(decisions[0]["category"], "submission");
         assert_eq!(decisions[1]["kind"], "accepted");
+    }
+
+    /// A result nested too deeply to be delivered is a submission correction
+    /// for the model. It used to be accepted, then refused when the output
+    /// was verified, reduced or routed, which interrupted the run. The editor
+    /// oracle predates this bound, so only its comparison is skipped.
+    #[tokio::test]
+    async fn result_too_deep_to_deliver_is_a_submission_correction() {
+        let contract = json!({"version":"macro-agsdl-agent-work/030",
+            "agentJson":json!({"results":{"data":{"required":true,"mediaType":"application/json"}},"maxCorrections":2}).to_string(),
+            "choices":null,"instructionsByChoice":{},"defaultInstructions":"none",
+            "maxCorrections":"2","completionCheck":null,"timeoutMs":null,"answerTimeoutMs":null,"planFirst":null}).to_string();
+        let submit = |id: &str, depth: usize| {
+            let value = format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
+            json!({"kind":"submit","callId":id,"argumentsJson":format!(r#"{{"results":{{"data":{value}}}}}"#)})
+        };
+        let deepest = argentic_core::MAX_WORK_OUTPUT_DEPTH - 2;
+        let receipt = controller_receipt_with(
+            contract,
+            vec![submit("deep", 124), submit("fits", deepest)],
+            Oracle::Diverges,
+        )
+        .await;
+        let journal: Value = serde_json::from_str(&receipt.state_json).unwrap();
+        let decisions: Vec<Value> = journal["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| {
+                serde_json::from_str::<Value>(entry["receiptJson"].as_str().unwrap()).unwrap()
+                    ["decision"]
+                    .clone()
+            })
+            .collect();
+        assert_eq!(decisions[0]["kind"], "correction", "{}", decisions[0]);
+        assert_eq!(decisions[0]["category"], "submission");
+        assert!(
+            decisions[0].to_string().contains("DEPTH"),
+            "{}",
+            decisions[0]
+        );
+        assert_eq!(decisions[1]["kind"], "accepted", "{}", decisions[1]);
     }
 
     #[test]

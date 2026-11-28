@@ -1726,17 +1726,36 @@ pub(crate) async fn emit_work_event030(
         .map_err(|_| failure("AUTHORITY", "work", "Owned agent parent is unavailable"))?;
     let mut db = pool.acquire().await?;
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
-    let raw_context: String = sqlx::query_scalar("SELECT context_json FROM engine_flow030_work_admissions WHERE system_id=? AND invocation_id=? AND activation_id=?")
+    let (raw_context, contract_json, options_json): (String, String, String) = sqlx::query_as("SELECT context_json,contract_json,options_json FROM engine_flow030_work_admissions WHERE system_id=? AND invocation_id=? AND activation_id=?")
         .bind(&attempt.identity().system_start_id).bind(&attempt.identity().flow_invocation_id)
         .bind(&attempt.work().activation_id).fetch_one(&mut *tx).await?;
     let context: EngineContext = serde_json::from_str(&raw_context)?;
-    let revision: Option<String> = sqlx::query_scalar("SELECT revision FROM engine_flow030_work_state WHERE system_id=? AND invocation_id=? AND activation_id=?")
+    let current: Option<(String, String)> = sqlx::query_as("SELECT revision,state_json FROM engine_flow030_work_state WHERE system_id=? AND invocation_id=? AND activation_id=?")
         .bind(&attempt.identity().system_start_id).bind(&attempt.identity().flow_invocation_id)
         .bind(&attempt.work().activation_id).fetch_optional(&mut *tx).await?;
+    let (revision, state_json) = current.unzip();
     let event_id = format!("work:{}:{}", attempt.provider_attempt_id(), label);
-    let event_json = serde_json::json!({"eventId":event_id,"owner":{
+    let envelope = |body: &serde_json::Value| {
+        serde_json::json!({"eventId":event_id,"owner":{
         "systemStartId":attempt.work().system_start_id,"activationId":attempt.work().activation_id,
-        "agentInstanceId":attempt.work().agent_instance_id,"ownerEpoch":attempt.owner().owner_epoch},"event":body}).to_string();
+        "agentInstanceId":attempt.work().agent_instance_id,"ownerEpoch":attempt.owner().owner_epoch},"event":body}).to_string()
+    };
+    let mut event_json = envelope(&body);
+    // An event the work journal cannot hold without a later transition
+    // exceeding the work transport (a large submission after others filled
+    // the journal) is not given to the controller. The work stops with
+    // OUTPUT_LIMIT instead and fails, so its step's error handling applies.
+    // Every transition input also carries the admitted context, contract and
+    // options.
+    if !argentic_core::work_event_fits(
+        state_json
+            .as_deref()
+            .unwrap_or(flow_work_protocol030::EMPTY_JOURNAL),
+        &event_json,
+        argentic_core::work_envelope_bytes(&raw_context, &contract_json, &options_json),
+    ) {
+        event_json = envelope(&serde_json::json!({"kind":"stop","reason":"OUTPUT_LIMIT"}));
+    }
     let input = ProtocolEvent030 {
         context: context.clone(),
         event_id: event_id.clone(),

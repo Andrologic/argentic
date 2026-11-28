@@ -4,6 +4,7 @@ use crate::argentic_core::{
     exact::{Object, Value as E},
     is_json_media,
     native::a,
+    resource::{json_depth, MAX_WORK_OUTPUT_DEPTH},
     valueschema::port,
 };
 fn agent(contract: &Value) -> Result<E> {
@@ -123,6 +124,20 @@ pub(crate) fn validate_submission(contract: &Value, raw: &Value) -> Result<Value
                 .get("mediaType")
                 .and_then(E::as_str)
                 .unwrap_or("application/json");
+            // The output nests each result two levels deeper
+            // (`results/<name>`). Refuse here, where the model can correct it,
+            // rather than when the output is delivered.
+            if json_depth(&exact::encode(value)) + 2 > MAX_WORK_OUTPUT_DEPTH {
+                diagnostics.push(diagnostic(
+                    &p,
+                    "DEPTH",
+                    &format!(
+                        "A result may nest at most {} levels.",
+                        MAX_WORK_OUTPUT_DEPTH - 2
+                    ),
+                ));
+                continue;
+            }
             if is_json_media(media) {
                 if let Some(schema) = rule.get("schema") {
                     let issues =
@@ -275,4 +290,61 @@ fn absolute_uri(raw: &str) -> bool {
             && (b.get(i + 1).is_none_or(|c| !c.is_ascii_hexdigit())
                 || b.get(i + 2).is_none_or(|c| !c.is_ascii_hexdigit()))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::argentic_core::{native::JsonDecoder, native_json::Decoder};
+
+    fn nested(depth: usize) -> String {
+        format!("{}0{}", "[".repeat(depth), "]".repeat(depth))
+    }
+
+    /// Validate `{"results":{"data":<value>}}` for an agent declaring one JSON result.
+    fn submit(value: &str) -> Value {
+        let decoder = Decoder(|raw| Ok(raw.to_owned()));
+        let contract = decoder
+            .parse(&Text::from(
+                r#"{"agentJson":"{\"results\":{\"data\":{\"required\":true,\"mediaType\":\"application/json\"}}}","choices":null,"instructionsByChoice":{},"defaultInstructions":"none","completionCheck":null}"#,
+            ))
+            .unwrap();
+        let arguments = format!(r#"{{"results":{{"data":{value}}}}}"#);
+        validate_submission(&contract, &s(arguments)).unwrap()
+    }
+
+    #[test]
+    fn a_result_too_deep_to_deliver_is_corrected_by_the_model() {
+        // The output nests the result two levels deeper (`results/data`).
+        let deepest = MAX_WORK_OUTPUT_DEPTH - 2;
+        let accepted = submit(&nested(deepest));
+        assert!(
+            accepted.get("kind").eq_str("candidate"),
+            "{}",
+            accepted.stringify()
+        );
+        let output = format!(
+            r#"{{"text":"","results":{}}}"#,
+            accepted
+                .get("candidate")
+                .get("resultsJson")
+                .text()
+                .unwrap()
+                .lossy()
+        );
+        assert_eq!(json_depth(&output), MAX_WORK_OUTPUT_DEPTH);
+        // Results the runtime and flow reducer used to refuse only once the
+        // output was delivered (from about 124 levels) are now diagnosed.
+        for depth in [deepest + 1, 124, 126, 200, 100_000] {
+            let refused = submit(&nested(depth));
+            assert!(refused.get("kind").eq_str("invalid"), "{depth}");
+            let diagnostics = refused.get("diagnostics").array().unwrap();
+            assert_eq!(diagnostics.len(), 1, "{depth}");
+            assert!(diagnostics[0].get("rule").eq_str("DEPTH"), "{depth}");
+            assert!(
+                diagnostics[0].get("pointer").eq_str("/results/data"),
+                "{depth}"
+            );
+        }
+    }
 }

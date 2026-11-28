@@ -369,3 +369,86 @@ async fn operand_failure_requires_an_actual_unreadable_native_operand() {
             .is_none()
     );
 }
+
+/// Commit and native readback both re-validate a terminal result with
+/// `validate_result_tx` (offline replay does not check call receipts). An
+/// `OUTPUT_INVALID` is admitted only when the native recomputation refuses
+/// the receipt too, so a forged normalization cannot fail a valid call.
+#[tokio::test]
+async fn terminal_validation_refuses_a_forged_output_invalid_normalization() {
+    let nested = |depth: usize| format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
+    let check = |attempt: CallAttempt030, prepared: PreparedCall030, event: CallEvent030| async move {
+        let f = Fixture::new(r#"{"type":"call","command":"never execute"}"#).await;
+        let received = ReceivedCall030 {
+            end: CallEnd030::Returned { event },
+            physical: CallPhysical030::Joined {
+                receipt_id: "joined".into(),
+            },
+        };
+        let mut db = f.pool.acquire().await.unwrap();
+        validate_result_tx(
+            &mut db,
+            &attempt,
+            &prepared,
+            &received,
+            &CallResult030::failure("OUTPUT_INVALID"),
+        )
+        .await
+        .is_ok()
+    };
+    let command = Fixture::new(r#"{"type":"call","command":"never execute","parse":"json"}"#).await;
+    let attempt = command.reserve().await;
+    let prepared = |parse: Option<&str>| PreparedCall030::Command {
+        command: "never execute".into(),
+        parse: parse.map(Into::into),
+    };
+    for (parse, stdout, refused) in [
+        (None, "done".to_owned(), false),
+        (Some("json"), r#"{"n":1}"#.to_owned(), false),
+        (Some("json"), "not json".to_owned(), true),
+        (
+            Some("json"),
+            nested(argentic_core::MAX_WORK_OUTPUT_DEPTH - 2),
+            false,
+        ),
+        (Some("json"), nested(126), true),
+    ] {
+        assert_eq!(
+            check(
+                attempt.clone(),
+                prepared(parse),
+                fixtures::command(0, &stdout)
+            )
+            .await,
+            refused,
+            "{parse:?} {}",
+            stdout.len()
+        );
+    }
+    let mcp = Fixture::new(r#"{"type":"call","mcp":{"server":"server","tool":"tool"}}"#).await;
+    let attempt = mcp.reserve().await;
+    let prepared = PreparedCall030::Mcp {
+        server: "server".into(),
+        tool: "tool".into(),
+        arguments_json: "{}".into(),
+    };
+    for (structured, refused) in [
+        (r#"{"ok":true}"#.to_owned(), false),
+        (nested(argentic_core::MAX_WORK_OUTPUT_DEPTH - 1), false),
+        (nested(argentic_core::MAX_WORK_OUTPUT_DEPTH), true),
+        (nested(128), true),
+        (r#"{"a":1,"a":2}"#.to_owned(), true),
+    ] {
+        let event = CallEvent030::ToolReturned {
+            is_error: false,
+            text: String::new(),
+            structured_content_json: Some(structured.clone()),
+        };
+        assert_eq!(
+            check(attempt.clone(), prepared.clone(), event).await,
+            refused,
+            "{}",
+            structured.len()
+        );
+    }
+}
