@@ -1198,23 +1198,26 @@ pub(crate) fn validate_event(prepared: &PreparedCall030, event: &CallEvent030) -
             PreparedCall030::Command { .. },
             CallEvent030::CommandReceipt { .. } | CallEvent030::OutputInvalid,
         ) => Ok(()),
-        (
-            PreparedCall030::Mcp { .. },
-            CallEvent030::ToolReturned {
-                structured_content_json,
-                ..
-            },
-        ) => {
-            if let Some(raw) = structured_content_json {
-                validate_json(raw)?;
-            }
-            Ok(())
-        }
+        // Structured content that durable JSON refuses (too deep, duplicate
+        // keys) is external output: normalization fails the call with
+        // `OUTPUT_INVALID` (see `structured_content_invalid`), the receipt
+        // keeps it as raw text.
+        (PreparedCall030::Mcp { .. }, CallEvent030::ToolReturned { .. }) => Ok(()),
         _ => Err(denied(
             "Transport receipt kind differs from its captured call",
         )),
     }
 }
+/// Whether an MCP receipt's structured content is not durable JSON, for
+/// example nested 128 levels or more. The transport keeps such content as raw
+/// bytes; it is an invalid call output, never an engine input.
+pub(crate) fn structured_content_invalid(event: &CallEvent030) -> bool {
+    matches!(event, CallEvent030::ToolReturned {
+        structured_content_json: Some(raw),
+        ..
+    } if validate_json(raw).is_err())
+}
+
 /// Bytes the route mailbox accepts as one normalization input.
 const MAX_NORMALIZE_INPUT_BYTES: usize = 8_000_000;
 
@@ -1260,7 +1263,8 @@ pub(crate) fn normalize_input_exceeds_limit(input: &str) -> bool {
 }
 
 /// Whether the engine refuses this complete receipt as `OUTPUT_INVALID`:
-/// stdout is not the JSON it must parse, or the normalized output would nest
+/// stdout is not the JSON it must parse, MCP structured content is not
+/// durable JSON, or the normalized output would nest
 /// or weigh more than later route steps can carry
 /// (`argentic_core::MAX_WORK_OUTPUT_DEPTH`, `MAX_CALL_OUTPUT_BYTES`). Too
 /// large an input is refused here; otherwise the pure normalization is
@@ -1280,6 +1284,9 @@ pub(crate) fn output_refused(
         if parse == "json" && validate_json(stdout).is_err() {
             return Ok(true);
         }
+    }
+    if structured_content_invalid(event) {
+        return Ok(true);
     }
     let input = normalize_input(attempt, prepared, event)?;
     if normalize_input_exceeds_limit(&input) {

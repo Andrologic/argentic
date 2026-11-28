@@ -314,6 +314,13 @@ impl CallDataBroker030 {
                 "CALL_FAILED",
             )));
         }
+        if protocol::structured_content_invalid(event) {
+            // External content that durable JSON refuses fails the call, not
+            // the run. The engine never receives it.
+            return Ok(NormalizedData030(protocol::CallResult030::failure(
+                "OUTPUT_INVALID",
+            )));
+        }
         let input = protocol::normalize_input(attempt, prepared, event)?;
         if protocol::normalize_input_exceeds_limit(&input) {
             // The engine could not receive this receipt. It carries its

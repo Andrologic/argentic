@@ -1762,14 +1762,9 @@ fn route_material_source(
     material: &NativeRouteMaterial030,
     producer: &Producer030,
 ) -> Result<Value> {
+    // No size limit here: a source too large for the route transport fails
+    // its route's target in `prepare_route`, after this check.
     for raw in [&material.source_json, &material.content_receipts_json] {
-        if raw.len() > 8_000_000 {
-            return Err(failure(
-                "INPUT_LIMIT",
-                "route",
-                "Route capture exceeds the transport limit",
-            ));
-        }
         repository::validate_json(raw)?;
     }
     let source: Value = serde_json::from_str(&material.source_json)?;
@@ -1892,7 +1887,12 @@ pub(crate) async fn prepare_route<V: RouteMaterialVerifier030>(
     if lease.generation() != job.generation {
         return Err(refused());
     }
-    let result = lease.prepare_route030(job.input_json()?, cancelled).await?;
+    let input = job.input_json()?;
+    let result = if input.len() > MAX_ROUTE_INPUT_BYTES {
+        route_input_limit()
+    } else {
+        lease.prepare_route030(input, cancelled).await?
+    };
     lease.ensure_live()?;
     // Do not recursively acquire a lifecycle read lease behind a queued writer.
     drop(lease);
@@ -1904,6 +1904,32 @@ pub(crate) async fn prepare_route<V: RouteMaterialVerifier030>(
         ));
     }
     apply_route_preparation(runtime, host, pool, &job, &result, verifier).await
+}
+
+/// Bytes the route transport accepts as one preparation input.
+const MAX_ROUTE_INPUT_BYTES: usize = 8_000_000;
+
+/// The preparation result of a route whose input exceeds the transport. The
+/// input carries the source output twice (as the route source and the
+/// producer), so outputs every earlier step accepted can still exceed it in
+/// combination, as a join aggregating several large branch outputs. Like a
+/// prepared result too large for the transport (`MAX_ROUTE_RESULT_BYTES`),
+/// the route fails at its first target with `OUTPUT_LIMIT` and that target's
+/// error handling applies; no target is admitted. The result is committed and
+/// replayed like an engine result.
+fn route_input_limit() -> String {
+    json!({
+        "kind": "failed",
+        "targetOrdinal": 0,
+        "error": {
+            "code": "OUTPUT_LIMIT",
+            "message": format!(
+                "Route preparation input exceeds the limit of {MAX_ROUTE_INPUT_BYTES} bytes."
+            ),
+            "details": [],
+        },
+    })
+    .to_string()
 }
 
 fn route_prepared_result(

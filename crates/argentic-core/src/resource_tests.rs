@@ -291,3 +291,19 @@ fn large_permission_match_spends_work_before_building_match_rows() {
     assert_eq!(error.path, "/agents/a/completionCheck/command");
     assert!(work < 100_000 && bytes < 4 * 1024 * 1024, "{work}, {bytes}");
 }
+
+#[test]
+fn encoded_len_matches_nested_json_strings() {
+    for text in [
+        "",
+        "plain",
+        r#"{"a":"b\"c","d":[1,"\\"]}"#,
+        "line\nfeed\ttab\u{1}\u{1f}é\r",
+    ] {
+        let mut nested = text.to_owned();
+        for levels in 0..5 {
+            assert_eq!(super::encoded_len(text, levels), nested.len(), "{text:?} {levels}");
+            nested = serde_json::to_string(&nested).unwrap();
+        }
+    }
+}

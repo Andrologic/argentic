@@ -1,14 +1,18 @@
 use super::*;
-use crate::argentic_core::{contract, exact::BigInteger, integers, native::a};
+use crate::argentic_core::{
+    contract,
+    exact::BigInteger,
+    integers,
+    native::a,
+    resource::{encoded_len, MAX_WORK_TRANSITION_BYTES, WORK_TRANSITION_MARGIN_BYTES},
+};
 use std::collections::HashMap;
 
-#[derive(Clone)]
 struct Entry {
     signature: String,
     receipt: Value,
 }
 /// In-process controller only. Receipts do not authorize or execute effects.
-#[derive(Clone)]
 pub(crate) struct Controller {
     owner: Value,
     contract: Value,
@@ -27,9 +31,10 @@ pub(crate) struct Controller {
     entries: Vec<Entry>,
     events: HashMap<Text, usize>,
     operations: HashMap<Text, usize>,
-    /// Validate submissions as engines before the result depth bound did, to
-    /// reproduce a receipt they journaled (see `evaluate_journal`).
-    pub(super) replaying: bool,
+    /// Bytes the journal before this event takes in a work-broker
+    /// completion. Set by `evaluate_journal` from the journal it replays, so
+    /// replay reproduces each decision.
+    pub(super) journal_bytes: usize,
 }
 fn decision(kind: &str) -> Value {
     o([("kind", s(kind))])
@@ -127,8 +132,8 @@ impl Controller {
             terminal: Value::Null,
             entries: vec![],
             events: HashMap::new(),
-            replaying: false,
             operations: HashMap::new(),
+            journal_bytes: 0,
         })
     }
     #[cfg(test)]
@@ -254,6 +259,35 @@ impl Controller {
         ]);
         self.state = "accepted";
         o([("kind", s("accepted")), ("output", self.accepted.clone())])
+    }
+    /// Whether accepting this candidate would make a later transition of this
+    /// work exceed the runtime's work transport. The largest one is the
+    /// physical end: its completion carries the journal (with this event and
+    /// every receipt holding the output) and the finished receipt again.
+    /// Refusing here lets the model correct the submission, instead of the
+    /// work broker refusing a transition, which interrupts the run.
+    fn exceeds_work_transport(&self, event: &Value, candidate: &Value) -> bool {
+        let output = o([
+            ("text", s(assemble_visible_text(&self.visible))),
+            ("resultsJson", candidate.get("resultsJson").clone()),
+            ("choice", candidate.get("choice").clone()),
+            ("instructions", candidate.get("instructions").clone()),
+        ])
+        .stringify();
+        // Journaled receipts holding the output: accepted and finished, and
+        // with a completion check the request, whose candidate holds the
+        // submission and the results.
+        let journaled = if candidate.get("checkRequired").truthy() {
+            4
+        } else {
+            2
+        };
+        let required = self.journal_bytes
+            + encoded_len(&event.stringify(), 2)
+            + journaled * encoded_len(&output, 2)
+            + encoded_len(&output, 1)
+            + WORK_TRANSITION_MARGIN_BYTES;
+        required > MAX_WORK_TRANSITION_BYTES
     }
     fn apply(&mut self, event: &Value) -> Result<Value> {
         if !matches!(self.terminal, Value::Null) {
@@ -389,11 +423,7 @@ impl Controller {
         }
         if self.state == "checking" {
             if kind.eq_str("submit") {
-                let validation = validate_submission(
-                    &self.contract,
-                    event.get("argumentsJson"),
-                    !self.replaying,
-                )?;
+                let validation = validate_submission(&self.contract, event.get("argumentsJson"))?;
                 if validation.get("kind").eq_str("invalid") {
                     return self.correction(validation.get("diagnostics").clone());
                 }
@@ -492,12 +522,18 @@ impl Controller {
                 ("instructions", Value::Null),
             ])));
         }
-        let validation =
-            validate_submission(&self.contract, event.get("argumentsJson"), !self.replaying)?;
+        let validation = validate_submission(&self.contract, event.get("argumentsJson"))?;
         if validation.get("kind").eq_str("invalid") {
             return self.correction(validation.get("diagnostics").clone());
         }
         let candidate = validation.get("candidate");
+        if self.exceeds_work_transport(event, candidate) {
+            return self.correction(a([diagnostic(
+                "/results",
+                "SIZE",
+                "Results are too large for this work to deliver. Submit smaller results.",
+            )]));
+        }
         if !candidate.get("checkRequired").truthy() {
             return Ok(self.accept(candidate));
         }

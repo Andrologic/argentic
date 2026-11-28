@@ -49,6 +49,16 @@ const COVERED_JOIN_NESTING: usize = 2;
 /// plan and the other fields. A larger normalized command or MCP output fails
 /// the call with `OUTPUT_INVALID`, so the route's error handling applies.
 pub const MAX_CALL_OUTPUT_BYTES: usize = 3_500_000;
+/// Bytes of one work-broker transition: its input and its completion
+/// (`stateJson` and `receiptJson` as JSON strings, with the ticket fields).
+/// It matches the runtime's 8,000,000-byte work transport limit.
+pub const MAX_WORK_TRANSITION_BYTES: usize = 8_000_000;
+/// Part of [`MAX_WORK_TRANSITION_BYTES`] a submission may not use when it is
+/// accepted. It covers what the acceptance cannot measure yet: the ticket and
+/// receipt fields, the contract in the input, later journal events (visible
+/// text, a completion check's bounded output, the physical end) and the
+/// visible text they add to the final receipt.
+pub const WORK_TRANSITION_MARGIN_BYTES: usize = 1_000_000;
 /// Maximum bytes of a prepared route result (`resultJson`). It matches the
 /// runtime's 8,000,000-byte route transport limit, so preparation fails while
 /// building instead of producing a result the host would refuse.
@@ -216,6 +226,36 @@ pub(crate) fn quoted_bytes(text: &str) -> usize {
                 _ => 0,
             })
             .sum::<usize>()
+}
+
+/// Size of `text` once it is embedded `levels` times as a JSON string, as
+/// the work journal nests an event in its entry and the journal in a
+/// completion. Each level adds the delimiters and escapes every quote and
+/// backslash, including those the previous levels added.
+pub(crate) fn encoded_len(text: &str, levels: usize) -> usize {
+    if levels == 0 {
+        return text.len();
+    }
+    let (mut quotes, mut backslashes, mut short, mut long) = (0usize, 0usize, 0usize, 0usize);
+    for b in text.bytes() {
+        match b {
+            b'"' => quotes += 1,
+            b'\\' => backslashes += 1,
+            8 | 9 | 10 | 12 | 13 => short += 1,
+            0..=31 => long += 1,
+            _ => {}
+        }
+    }
+    // The first level also escapes control characters (`\n`, `\u0001`).
+    let mut len = text.len() + 2 + quotes + backslashes + short + 5 * long;
+    backslashes = 2 * backslashes + quotes + short + long;
+    quotes += 2;
+    for _ in 1..levels {
+        len += 2 + quotes + backslashes;
+        backslashes = 2 * backslashes + quotes;
+        quotes += 2;
+    }
+    len
 }
 
 pub(crate) const DIAGNOSTIC_LIMIT_MESSAGE: &str =

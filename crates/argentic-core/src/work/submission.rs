@@ -46,14 +46,7 @@ pub(crate) fn requires_submission(contract: &Value) -> Result<bool> {
             required
         })
 }
-/// `bound_depth` refuses results too deep to deliver
-/// ([`MAX_WORK_OUTPUT_DEPTH`]). Journal replay disables it so that a
-/// submission an earlier engine accepted still reproduces its receipt.
-pub(crate) fn validate_submission(
-    contract: &Value,
-    raw: &Value,
-    bound_depth: bool,
-) -> Result<Value> {
+pub(crate) fn validate_submission(contract: &Value, raw: &Value) -> Result<Value> {
     let mut diagnostics = vec![];
     let argument_text = if matches!(raw, Value::Undefined) {
         Text::default()
@@ -134,7 +127,7 @@ pub(crate) fn validate_submission(
             // The output nests each result two levels deeper
             // (`results/<name>`). Refuse here, where the model can correct it,
             // rather than when the output is delivered.
-            if bound_depth && json_depth(&exact::encode(value)) + 2 > MAX_WORK_OUTPUT_DEPTH {
+            if json_depth(&exact::encode(value)) + 2 > MAX_WORK_OUTPUT_DEPTH {
                 diagnostics.push(diagnostic(
                     &p,
                     "DEPTH",
@@ -317,7 +310,7 @@ mod tests {
             ))
             .unwrap();
         let arguments = format!(r#"{{"results":{{"data":{value}}}}}"#);
-        validate_submission(&contract, &s(arguments), true).unwrap()
+        validate_submission(&contract, &s(arguments)).unwrap()
     }
 
     #[test]
