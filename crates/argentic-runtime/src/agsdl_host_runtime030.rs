@@ -1139,7 +1139,12 @@ impl EffectDriver030 for NativeDriver030<'_> {
                 unreachable!()
             };
             if let Some((cancel, _, _)) = self.calls.get(&work.activation_id) {
-                let claim = flow::claim_expected(
+                #[cfg(test)]
+                self.host
+                    .flow030()
+                    .operator_test_yield("call.before_stop_claim")
+                    .await;
+                let Some(claim) = flow::claim_expected(
                     self.host.flow030(),
                     self.host,
                     self.pool,
@@ -1147,7 +1152,22 @@ impl EffectDriver030 for NativeDriver030<'_> {
                     &effect.id,
                 )
                 .await?
-                .ok_or_else(|| failure("STALE_REFERENCE", "call", "Call stop changed"))?;
+                else {
+                    // The worker can publish NotStarted before we claim its StopWork.
+                    let inspection =
+                        flow::inspect_run(self.host.flow030(), self.host, self.pool, self.owner)
+                            .await?;
+                    if inspection.flow.state.activations.iter().any(|a| {
+                        a.id == work.activation_id
+                            && a.start_effect_id.as_ref() == Some(&work.start_effect_id)
+                            && a.instance_id == work.agent_instance_id
+                            && a.stop_effect_id.as_ref() == Some(&effect.id)
+                            && !a.physical
+                    }) {
+                        return Ok(());
+                    }
+                    return Err(failure("STALE_REFERENCE", "call", "Call stop changed"));
+                };
                 let request = claim.request_id();
                 claim.handoff_host(self.tasks, async {}).await?;
                 self.tasks
