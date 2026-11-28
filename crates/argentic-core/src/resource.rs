@@ -59,6 +59,24 @@ pub const MAX_WORK_TRANSITION_BYTES: usize = 8_000_000;
 /// text, a completion check's bounded output, the physical end) and the
 /// visible text they add to the final receipt.
 pub const WORK_TRANSITION_MARGIN_BYTES: usize = 1_000_000;
+/// Whether `event_json` can enter the work journal `state_json` while every
+/// later transition of that work stays within [`MAX_WORK_TRANSITION_BYTES`].
+/// The journal carries the event once more nested (as `eventJson` in the
+/// journal, itself a string in the transition); [`WORK_TRANSITION_MARGIN_BYTES`]
+/// covers this event's receipt and the small events that end the work. An
+/// event that does not fit is not given to the work controller: the host
+/// stops the work with `OUTPUT_LIMIT` instead, so the work fails and its
+/// step's error handling applies, rather than a transition the work broker
+/// refuses, which interrupts the run.
+pub fn work_event_fits(state_json: &str, event_json: &str) -> bool {
+    encoded_len(state_json, 1) + encoded_len(event_json, 2) + WORK_TRANSITION_MARGIN_BYTES
+        <= MAX_WORK_TRANSITION_BYTES
+}
+/// Bytes of `text` as a JSON string, with its delimiters and escapes, as
+/// `serde_json` writes it.
+pub fn json_string_bytes(text: &str) -> usize {
+    quoted_bytes(text)
+}
 /// Maximum bytes of a prepared route result (`resultJson`). It matches the
 /// runtime's 8,000,000-byte route transport limit, so preparation fails while
 /// building instead of producing a result the host would refuse.

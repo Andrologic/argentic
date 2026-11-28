@@ -199,9 +199,17 @@ twice, with the compiled plan, within 8,000,000 bytes. Outputs that each fit
 can exceed it together: a join's output aggregates its branch outputs, so two
 branches of 2.1 MB give a 4.2 MB output and a route input above the limit.
 A route whose preparation input would exceed 8,000,000 bytes fails at its
-first target with `OUTPUT_LIMIT`, before any target is admitted, and that
-target's error handling applies. The failure is committed and replayed like
-a prepared one.
+first declared target with `OUTPUT_LIMIT`, before any target is admitted, and
+that target's error handling applies. If that target opens a join, the join
+fails and applies its own error handling. The host measures the input
+natively when it captures the preparation, starting with a lower bound (the
+producer's output twice and the compiled plan), so a large join is refused
+without building its input. The commit accepts this refusal only for an
+input measured above the limit, and refuses any other result for such an
+input. The flow replay (`verify_path030`) replays the committed `Prepared`
+event like an engine result and does not measure the input again: like call
+receipts, native route preparations are verified at commit and readback, not
+by that replay.
 
 A command or MCP output is limited when it is normalized:
 an output (`outputJson`) larger than `argentic_core::MAX_CALL_OUTPUT_BYTES`
@@ -229,9 +237,20 @@ for the model. With an empty journal and no completion check, this admits
 1,749,850 bytes of plain-text results; about 1.15 MB with a completion check.
 Corrected submissions and visible text already journaled reduce it. The
 journal nests results three times in JSON strings, so each quote or
-backslash counts up to eight times. A submission whose own journal entry
-cannot fit the work transport (about 7 MB of plain text, much less when it is
-mostly quotes) is still refused by the work broker, which interrupts the run.
+backslash counts up to eight times.
+
+Past that bound the work fails rather than the run. The host does not give
+the controller a provider event that the journal cannot hold with that margin
+(`argentic_core::work_event_fits`), for example a submission after corrected
+ones filled the journal: it stops the work with `OUTPUT_LIMIT` instead,
+journaled as a stop event like a timeout. The controller stops the work with
+`OUTPUT_LIMIT` itself when a transition would leave a later one beyond the
+transport, for example visible text after an acceptance, which the final
+output copies. Either way the work fails with `OUTPUT_LIMIT` and its step's
+error handling applies. Replay recomputes the journal sizes, so it reproduces
+the controller's decision. Each provider event is also limited to 2,000,000
+bytes, and the events of one provider attempt to 8,000,000 bytes together;
+past those the work fails with `AGENT_FAILED`.
 
 An accepted output nests at most `argentic_core::MAX_WORK_OUTPUT_DEPTH`
 (119) levels, which leaves room for the levels added by a default message
@@ -880,13 +899,15 @@ to a lost external executor. Run history and projections remain available for
 
 Upgrade note for work journals. Each transition replays the work's journal
 and requires every recorded receipt to be the one the current engine gives.
-A work still running across the upgrade whose journal accepted a result that
-the current engine corrects (nested more than 117 levels, or beyond the
-`SIZE` bound above) no longer verifies: its next transition is refused by the
-work broker, which interrupts the run. No
-version in the journal proves which engine accepted it, so replay does not
-admit it. Such a result was already within a few levels of the delivery
-depth limit or used most of the work transport, where later steps refused it.
+A work still running across the upgrade whose journal recorded a receipt the
+current engine decides differently (a result nested more than 117 levels or
+beyond the `SIZE` bound above, or a transition the current engine stops with
+`OUTPUT_LIMIT`) no longer verifies: its next transition is refused by the
+work broker, which interrupts the run. No version in the journal proves which
+engine wrote it, so replay does not admit it. The previous engine could
+accept and close such results, for example about 1.8 MB of plain text, so a
+work in progress across the upgrade with such a result is interrupted. The
+standalone host already interrupts unfinished runs when it restarts.
 
 Upgrade note for journals written by `629f525`. If the process crashed after
 committing a Call's terminal result and before reserving its clock retirement,

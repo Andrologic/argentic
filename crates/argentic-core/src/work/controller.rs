@@ -200,7 +200,10 @@ impl Controller {
             self.events.insert(id, p);
             return Ok(self.entries[p].receipt.clone());
         }
-        let result = self.apply(&event)?;
+        let mut result = self.apply(&event)?;
+        if !self.fits(&event, &result) {
+            result = self.stop(s("OUTPUT_LIMIT"));
+        }
         let receipt = self.receipt(result);
         self.remember(id, key, signature, &receipt);
         Ok(receipt)
@@ -260,34 +263,74 @@ impl Controller {
         self.state = "accepted";
         o([("kind", s("accepted")), ("output", self.accepted.clone())])
     }
-    /// Whether accepting this candidate would make a later transition of this
-    /// work exceed the runtime's work transport. The largest one is the
-    /// physical end: its completion carries the journal (with this event and
-    /// every receipt holding the output) and the finished receipt again.
-    /// Refusing here lets the model correct the submission, instead of the
-    /// work broker refusing a transition, which interrupts the run.
-    fn exceeds_work_transport(&self, event: &Value, candidate: &Value) -> bool {
-        let output = o([
+    /// The output an acceptance of `candidate` would deliver.
+    fn output(&self, candidate: &Value) -> Value {
+        o([
             ("text", s(assemble_visible_text(&self.visible))),
             ("resultsJson", candidate.get("resultsJson").clone()),
             ("choice", candidate.get("choice").clone()),
             ("instructions", candidate.get("instructions").clone()),
         ])
-        .stringify();
-        // Journaled receipts holding the output: accepted and finished, and
-        // with a completion check the request, whose candidate holds the
-        // submission and the results.
-        let journaled = if candidate.get("checkRequired").truthy() {
-            4
-        } else {
-            2
-        };
-        let required = self.journal_bytes
+    }
+    /// Bytes this transition and the rest of the work take in the work
+    /// transport, when `event` is journaled with `decision` and `extra` more
+    /// journaled bytes. Once a result is accepted (`output`), the physical end
+    /// journals and returns it again in the finished receipt, so that is the
+    /// largest later transition. Every other later event must fit the margin.
+    fn transport_bytes(
+        &self,
+        event: &Value,
+        decision: &Value,
+        output: Option<&Value>,
+        extra: usize,
+    ) -> usize {
+        let decision = decision.stringify();
+        let journal = self.journal_bytes
             + encoded_len(&event.stringify(), 2)
-            + journaled * encoded_len(&output, 2)
-            + encoded_len(&output, 1)
-            + WORK_TRANSITION_MARGIN_BYTES;
-        required > MAX_WORK_TRANSITION_BYTES
+            + encoded_len(&decision, 2)
+            + extra;
+        let returned = encoded_len(&decision, 1);
+        let end = output.map_or(0, |output| {
+            let finished = o([
+                ("kind", s("finished")),
+                ("outcome", s("success")),
+                ("output", output.clone()),
+            ])
+            .stringify();
+            encoded_len(&finished, 2) + encoded_len(&finished, 1)
+        });
+        journal + returned.max(end) + WORK_TRANSITION_MARGIN_BYTES
+    }
+    /// Whether accepting this candidate would make a later transition of this
+    /// work exceed the runtime's work transport. Refusing here lets the model
+    /// correct the submission; past this point the work fails instead (see
+    /// [`Self::fits`]).
+    fn exceeds_work_transport(&self, event: &Value, candidate: &Value) -> bool {
+        let output = self.output(candidate);
+        let accepted = o([("kind", s("accepted")), ("output", output.clone())]);
+        // With a completion check, the check request is journaled first, and
+        // its candidate holds the submission and the results.
+        let extra = if candidate.get("checkRequired").truthy() {
+            2 * encoded_len(&output.stringify(), 2)
+        } else {
+            0
+        };
+        self.transport_bytes(event, &accepted, Some(&output), extra) > MAX_WORK_TRANSITION_BYTES
+    }
+    /// Whether the transition that journals `event` with `decision` leaves
+    /// every later transition of this work within the work transport. When it
+    /// does not (a submission journaled after others filled the journal,
+    /// visible text the accepted output would copy), the work stops with
+    /// `OUTPUT_LIMIT`: it fails and its step's error handling applies, rather
+    /// than a transition the work broker refuses, which interrupts the run.
+    /// Replay recomputes the same sizes, so it reproduces this decision.
+    fn fits(&self, event: &Value, decision: &Value) -> bool {
+        if !matches!(self.stop_code, Value::Null) || !matches!(self.terminal, Value::Null) {
+            // Stopping and ending journal only small decisions.
+            return true;
+        }
+        let output = (self.state == "accepted").then_some(&self.accepted);
+        self.transport_bytes(event, decision, output, 0) <= MAX_WORK_TRANSITION_BYTES
     }
     fn apply(&mut self, event: &Value) -> Result<Value> {
         if !matches!(self.terminal, Value::Null) {

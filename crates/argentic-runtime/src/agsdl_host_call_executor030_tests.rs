@@ -2557,3 +2557,121 @@ async fn branch_stop_before_launch_retires_the_call_deadline_and_replays() {
         assert!(replay.ok, "{:?}", replay.divergence);
     }
 }
+
+/// An agent that emits the given events in order, then ends.
+#[cfg(unix)]
+struct EmittingAgent(Vec<Value>);
+
+#[cfg(unix)]
+impl AgentExecutor030 for EmittingAgent {
+    fn prepare(&self, work: PreparedEffectiveAgentWork030) -> Result<AttestedWorkPolicy030> {
+        AttestedWorkPolicy030::from_codex(work)
+    }
+    fn run(
+        &self,
+        _: AgentWork030,
+        events: WorkEventSink030,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'static, Result<()>> {
+        let script = self.0.clone();
+        Box::pin(async move {
+            for event in script {
+                events.emit(event, &cancel).await?;
+            }
+            Ok(())
+        })
+    }
+}
+
+/// Runs one agent step emitting `script`, with `onError: recover`, and
+/// returns each step's result code.
+#[cfg(unix)]
+async fn run_emitting_agent(script: Vec<Value>) -> Vec<(String, String)> {
+    let mut doc = document(json!({"type":"agent","agent":"worker","onError":"recover"}));
+    doc["agents"] = json!({"worker":{"harness":"codex","permissions":"read-only",
+        "maxCorrections":5,"results":{"data":{"required":true}}}});
+    doc["flow"]["steps"]["recover"] = json!({"type":"call","command":"true"});
+    let f = Fixture::new(
+        &json!({"document":doc,"entry":{},"timeline":[],"nativeCalls":true}).to_string(),
+    )
+    .await;
+    let _tasks = start_calls_with_agents(
+        &f,
+        f.config.clone(),
+        Arc::new(ReturnedStdout(Some(String::new()).into())),
+        "codex",
+        Arc::new(EmittingAgent(script)),
+    );
+    let view = finish_within(&f, LARGE_OUTPUT_RUN).await;
+    assert_eq!(view.state.verdict.as_deref(), Some("succeeded"));
+    let replay = crate::persistence::replay_verify030::verify_path030(
+        &f._temp.path().join("run.db"),
+        &f.identity.system_start_id,
+        &f.identity.flow_invocation_id,
+    )
+    .await;
+    assert!(replay.ok, "{:?}", replay.divergence);
+    view.state
+        .activations
+        .iter()
+        .map(|a| {
+            let step = a.step.clone().unwrap_or_default().join("/");
+            match &a.result {
+                Some(WorkResultRecord030::Completed { .. }) => (step, "completed".to_owned()),
+                Some(WorkResultRecord030::Failed { error }) => (step, error.code.clone()),
+                None => (step, "none".to_owned()),
+            }
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+fn work_failed_with_output_limit() -> Vec<(String, String)> {
+    vec![
+        ("check".to_owned(), "OUTPUT_LIMIT".to_owned()),
+        ("recover".to_owned(), "completed".to_owned()),
+    ]
+}
+
+/// Submissions corrected with SIZE stay in the work journal. Two of them
+/// filled it until the next transition exceeded the work transport, which
+/// the broker refused, interrupting the run. Now the work fails with
+/// OUTPUT_LIMIT and its step's `onError` applies.
+#[cfg(unix)]
+#[tokio::test]
+async fn corrected_submissions_that_fill_the_work_journal_fail_the_work_not_the_run() {
+    // Quotes are escaped at each level of nesting: each submission is 1 MB
+    // as a provider event (below an owned operation's 2 MB) and about 4 MB
+    // in the journal a work transition carries.
+    let submit = |id: &str, quotes: usize| {
+        json!({"kind":"submit","callId":id,
+            "argumentsJson":json!({"results":{"data":"\"".repeat(quotes)}}).to_string()})
+    };
+    let script = vec![
+        submit("first", 250_000),
+        submit("second", 250_000),
+        submit("small", 1_000),
+    ];
+    assert_eq!(
+        run_emitting_agent(script).await,
+        work_failed_with_output_limit()
+    );
+}
+
+/// Visible text after an acceptance is copied into the final output. It used
+/// to grow the physical end's transition past the work transport, which the
+/// broker refused, interrupting the run. Now the work fails with
+/// OUTPUT_LIMIT and its step's `onError` applies.
+#[cfg(unix)]
+#[tokio::test]
+async fn visible_text_that_overflows_the_final_output_fails_the_work_not_the_run() {
+    let script = vec![
+        json!({"kind":"submit","callId":"result",
+            "argumentsJson":json!({"results":{"data":"x".repeat(1_740_000)}}).to_string()}),
+        json!({"kind":"visibleText","messageId":"late","textParts":["y".repeat(400_000)]}),
+    ];
+    assert_eq!(
+        run_emitting_agent(script).await,
+        work_failed_with_output_limit()
+    );
+}

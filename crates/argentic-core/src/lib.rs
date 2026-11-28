@@ -51,9 +51,10 @@ pub use reader::{
     validate_document_json, validate_document_json_with_budget, validate_source,
 };
 pub use resource::{
-    SourceBudget, MAX_CALL_OUTPUT_BYTES, MAX_HUMAN_CLOCK_JOURNAL_BYTES, MAX_ROUTE_RESULT_BYTES,
-    MAX_SOURCE_BYTES, MAX_SOURCE_JSON_DEPTH, MAX_SOURCE_WORK, MAX_WORK_OUTPUT_DEPTH,
-    MAX_WORK_TRANSITION_BYTES, WORK_TRANSITION_MARGIN_BYTES,
+    json_string_bytes, work_event_fits, SourceBudget, MAX_CALL_OUTPUT_BYTES,
+    MAX_HUMAN_CLOCK_JOURNAL_BYTES, MAX_ROUTE_RESULT_BYTES, MAX_SOURCE_BYTES, MAX_SOURCE_JSON_DEPTH,
+    MAX_SOURCE_WORK, MAX_WORK_OUTPUT_DEPTH, MAX_WORK_TRANSITION_BYTES,
+    WORK_TRANSITION_MARGIN_BYTES,
 };
 
 /// Optional local version probe for a bundled descriptive harness.

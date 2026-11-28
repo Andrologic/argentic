@@ -1689,9 +1689,38 @@ pub(crate) struct CapturedRoutePreparation030 {
     producer: Producer030,
     material: NativeRouteMaterial030,
     receipt_id: String,
+    /// The pure helper's input, measured natively when the preparation is
+    /// captured. `None` when it exceeds the route transport: the route then
+    /// fails with [`route_input_limit`], and the commit accepts that refusal
+    /// for this preparation only (see [`route_prepared_result`]).
+    input: Option<String>,
 }
 impl CapturedRoutePreparation030 {
-    pub(crate) fn input_json(&self) -> Result<String> {
+    fn new(
+        owner: EngineOwner,
+        generation: String,
+        capture: StartCapture030,
+        reference: PrepareRef030,
+        producer: Producer030,
+        material: NativeRouteMaterial030,
+    ) -> Result<Self> {
+        let mut job = Self {
+            owner,
+            generation,
+            capture,
+            reference,
+            producer,
+            material,
+            receipt_id: uuid::Uuid::new_v4().to_string(),
+            input: None,
+        };
+        if route_input_floor(&job.capture, &job.producer) <= MAX_ROUTE_INPUT_BYTES {
+            let input = job.input_json()?;
+            job.input = (input.len() <= MAX_ROUTE_INPUT_BYTES).then_some(input);
+        }
+        Ok(job)
+    }
+    fn input_json(&self) -> Result<String> {
         Ok(serde_json::to_string(&json!({
             "planJson": self.capture.compiled_plan_json,
             "reference": self.reference,
@@ -1702,6 +1731,17 @@ impl CapturedRoutePreparation030 {
             "deferPromptUris":true,
         }))?)
     }
+}
+
+/// Bytes the preparation input takes at least, known before the native
+/// material is validated, copied or serialized: the input carries the
+/// producer's output twice (in the producer and as the attested source's
+/// `outputJson`, which must equal it) and the compiled plan once. A join's
+/// output is the sum of its branch outputs with their envelopes, so a large
+/// join is refused here without building its input.
+fn route_input_floor(capture: &StartCapture030, producer: &Producer030) -> usize {
+    2 * argentic_core::json_string_bytes(&producer.output_json)
+        + argentic_core::json_string_bytes(&capture.compiled_plan_json)
 }
 
 #[derive(Deserialize, Serialize)]
@@ -1847,22 +1887,26 @@ pub(crate) async fn capture_route_preparation<V: RouteMaterialVerifier030>(
         .find(|p| p.reference == *reference && p.status == "pending")
         .ok_or_else(refused)?;
     let producer = preparation.producer.clone();
-    route_material_source(&material, &producer)?;
+    // An input already too large from the producer's output is refused
+    // without the material's own checks: no input is built from it. The
+    // native verifier still attests that material, here and at commit.
+    if route_input_floor(&capture, &producer) <= MAX_ROUTE_INPUT_BYTES {
+        route_material_source(&material, &producer)?;
+    }
     verifier
         .attest_tx(&mut tx, &capture, reference, &producer, &material)
         .await
         .map_err(store_error)?;
     tx.commit().await?;
     lease.ensure_live()?;
-    Ok(CapturedRoutePreparation030 {
-        owner: owner.clone(),
-        generation: lease.generation().into(),
+    CapturedRoutePreparation030::new(
+        owner.clone(),
+        lease.generation().into(),
         capture,
-        reference: reference.clone(),
+        reference.clone(),
         producer,
         material,
-        receipt_id: uuid::Uuid::new_v4().to_string(),
-    })
+    )
 }
 
 /// Native end-to-end path through the resident pure helper. This evaluates no
@@ -1887,11 +1931,9 @@ pub(crate) async fn prepare_route<V: RouteMaterialVerifier030>(
     if lease.generation() != job.generation {
         return Err(refused());
     }
-    let input = job.input_json()?;
-    let result = if input.len() > MAX_ROUTE_INPUT_BYTES {
-        route_input_limit()
-    } else {
-        lease.prepare_route030(input, cancelled).await?
+    let result = match &job.input {
+        None => route_input_limit(),
+        Some(input) => lease.prepare_route030(input.clone(), cancelled).await?,
     };
     lease.ensure_live()?;
     // Do not recursively acquire a lifecycle read lease behind a queued writer.
@@ -1915,8 +1957,13 @@ const MAX_ROUTE_INPUT_BYTES: usize = 8_000_000;
 /// combination, as a join aggregating several large branch outputs. Like a
 /// prepared result too large for the transport (`MAX_ROUTE_RESULT_BYTES`),
 /// the route fails at its first target with `OUTPUT_LIMIT` and that target's
-/// error handling applies; no target is admitted. The result is committed and
-/// replayed like an engine result.
+/// error handling applies; no target is admitted. If that target opens a
+/// join, the join fails and applies its own error handling. The commit
+/// accepts this result only for an input measured natively above the limit,
+/// and refuses any other result for such an input. The flow replay
+/// (`verify_path030`) replays the committed `Prepared` event like an engine
+/// result; like call receipts, native preparations are verified at commit
+/// and readback, not by that replay.
 fn route_input_limit() -> String {
     json!({
         "kind": "failed",
@@ -1942,6 +1989,11 @@ fn route_prepared_result(
             "route",
             "Route preparation exceeds the transport limit",
         ));
+    }
+    // The input-limit refusal is native: bind it to the input measured when
+    // this preparation was captured, in both directions.
+    if job.input.is_none() != (result_json == route_input_limit()) {
+        return Err(refused());
     }
     repository::validate_json(result_json)?;
     match serde_json::from_str::<RoutePreparationOutput030>(result_json)? {
@@ -1996,6 +2048,84 @@ fn route_prepared_result(
             }
             Ok((PreparedResult030::Ready { batches }, provenance))
         }
+    }
+}
+
+#[cfg(test)]
+mod route_input_limit_tests {
+    use super::*;
+
+    fn job(output_json: String) -> CapturedRoutePreparation030 {
+        let capture: StartCapture030 = serde_json::from_value(json!({
+            "identity":{"systemStartId":"system","flowInvocationId":"run","snapshotId":"snapshot","epoch":"epoch"},
+            "source":{"owner":{"projectId":"project","planId":"plan","branch":"main"},"revision":"1","sourceSha256":"source"},
+            "versions":{"snapshot":"snapshot","contract":"contract","compiler":"compiler","runtime":"runtime","registry":"registry","profile":"profile"},
+            "authoredSource":"{}","compiledPlanJson":"{}","registryJson":"{}","privateCaptureJson":"{}"
+        }))
+        .unwrap();
+        let reference: PrepareRef030 = serde_json::from_value(json!({"identity":capture.identity,
+            "prepareId":"prepare","activationId":"producer","revision":"1",
+            "route":{"source":["origin"],"kind":"normal","key":null},"context":[]}))
+        .unwrap();
+        let producer = Producer030 {
+            activation_id: "producer".into(),
+            step: Some(vec!["origin".into()]),
+            kind: "join".into(),
+            input_json: "{}".into(),
+            message_json: None,
+            item_json: None,
+            output_json,
+        };
+        let material = NativeRouteMaterial030 {
+            source_json: json!({"terminalId":"producer","producerStep":["origin"],
+                "kind":"join","outputJson":producer.output_json})
+            .to_string(),
+            content_receipts_json: json!({"format":"macro-agsdl-route-content/1","occurrences":[]})
+                .to_string(),
+        };
+        CapturedRoutePreparation030::new(
+            EngineOwner {
+                system_start_id: "system".into(),
+                owner_epoch: "owner".into(),
+            },
+            "generation".into(),
+            capture,
+            reference,
+            producer,
+            material,
+        )
+        .unwrap()
+    }
+
+    /// The input-limit refusal is accepted at commit exactly when the input
+    /// measured natively exceeds the route transport. A small route cannot
+    /// carry it, and an oversized one carries nothing else.
+    #[test]
+    fn the_input_limit_refusal_is_bound_to_the_measured_input() {
+        let small = job(r#"{"text":"ok"}"#.into());
+        assert!(route_prepared_result(&small, &route_input_limit()).is_err());
+        let failed = json!({"kind":"failed","targetOrdinal":0,"error":{"code":"OUTPUT_LIMIT",
+            "message":"Prepared route result exceeds the limit of 8000000 bytes.","details":[]}})
+        .to_string();
+        assert!(route_prepared_result(&small, &failed).is_ok());
+
+        // Twice this output alone exceeds the transport: no input is built.
+        let large = job(json!({"text":"x".repeat(4_000_000)}).to_string());
+        assert!(route_input_floor(&large.capture, &large.producer) > MAX_ROUTE_INPUT_BYTES);
+        assert!(large.input.is_none());
+        assert!(route_prepared_result(&large, &route_input_limit()).is_ok());
+        assert!(route_prepared_result(&large, &failed).is_err());
+        // Just below that bound, the exact input decides.
+        let near = job(json!({"text":"x".repeat(3_999_800)}).to_string());
+        assert!(route_input_floor(&near.capture, &near.producer) <= MAX_ROUTE_INPUT_BYTES);
+        assert!(near.input.is_none());
+        assert!(route_prepared_result(&near, &route_input_limit()).is_ok());
+        let fits = job(json!({"text":"x".repeat(3_000_000)}).to_string());
+        assert!(fits
+            .input
+            .as_ref()
+            .is_some_and(|input| input.len() <= MAX_ROUTE_INPUT_BYTES));
+        assert!(route_prepared_result(&fits, &route_input_limit()).is_err());
     }
 }
 
@@ -3781,6 +3911,7 @@ impl FlowControl030 {
                                     | "AGENT_FAILED"
                                     | "HARNESS_REFUSED"
                                     | "INTERRUPTED"
+                                    | "OUTPUT_LIMIT"
                             )
                         })
                         .ok_or_else(refused)?;

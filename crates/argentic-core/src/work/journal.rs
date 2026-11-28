@@ -350,4 +350,208 @@ mod tests {
         assert!(decision.get("kind").eq_str("finished"));
         assert!(bytes < MAX_WORK_TRANSITION_BYTES, "{bytes}");
     }
+
+    /// The work transitions one host submits, with the host's journal guard:
+    /// an event that cannot enter the journal is replaced by a stop with
+    /// `OUTPUT_LIMIT` (see `work_event_fits`).
+    struct Work {
+        owner: Value,
+        contract: Value,
+        options: Value,
+        state: String,
+        revision: usize,
+        /// Largest transition input and result, as the work broker measures
+        /// them (`stateJson` with `eventJson`, `stateJson` with `receiptJson`).
+        largest: usize,
+        /// Whether the host guard applies (`work_event_fits`).
+        guard: bool,
+    }
+    impl Work {
+        fn new() -> Self {
+            let decoder = Decoder(|raw| Ok(raw.to_owned()));
+            let parse = |raw: &str| decoder.parse(&Text::from(raw)).unwrap();
+            Self {
+                owner: parse(
+                    r#"{"systemStartId":"test","activationId":"work","agentInstanceId":"instance","ownerEpoch":"epoch"}"#,
+                ),
+                contract: parse(
+                    r#"{"version":"macro-agsdl-agent-work/030","agentJson":"{\"results\":{\"data\":{\"required\":true,\"mediaType\":\"application/json\"}}}","choices":null,"instructionsByChoice":{},"defaultInstructions":"none","maxCorrections":"2","completionCheck":null,"timeoutMs":null,"answerTimeoutMs":null,"planFirst":null}"#,
+                ),
+                options: parse(
+                    r#"{"checkTimeoutMs":"1000","maxCheckOutputBytes":4096,"enforcedPlanLock":false}"#,
+                ),
+                state: r#"{"format":"macro-agsdl-work-journal/1","events":[]}"#.into(),
+                revision: 0,
+                largest: 0,
+                guard: true,
+            }
+        }
+        /// Submit `event` as the host does and return the decision.
+        fn emit(&mut self, id: &str, event: Value) -> Value {
+            use crate::argentic_core::resource::{encoded_len, work_event_fits};
+            let decoder = Decoder(|raw| Ok(raw.to_owned()));
+            let envelope = |event: Value| {
+                o([
+                    ("owner", self.owner.clone()),
+                    ("eventId", s(id)),
+                    ("event", event),
+                ])
+                .stringify()
+            };
+            let mut event_json = envelope(event);
+            if self.guard && !work_event_fits(&self.state, &event_json) {
+                event_json = envelope(o([("kind", s("stop")), ("reason", s("OUTPUT_LIMIT"))]));
+            }
+            let input = encoded_len(&self.state, 1) + encoded_len(&event_json, 1);
+            let next = evaluate_journal(
+                &s(self.state.clone()),
+                &s(self.revision.to_string()),
+                &s(event_json),
+                &self.owner,
+                &self.contract,
+                &self.options,
+                &decoder,
+            )
+            .unwrap();
+            self.state = next.get("stateJson").text().unwrap().lossy();
+            self.revision += 1;
+            let receipt = next.get("receiptJson").text().unwrap().lossy();
+            let result = encoded_len(&self.state, 1) + encoded_len(&receipt, 1);
+            self.largest = self.largest.max(input).max(result);
+            decoder
+                .parse(&Text::from(receipt.as_str()))
+                .unwrap()
+                .get("decision")
+                .clone()
+        }
+        fn submit(&mut self, id: &str, bytes: usize) -> Value {
+            self.emit(
+                id,
+                o([
+                    ("kind", s("submit")),
+                    ("callId", s(id)),
+                    (
+                        "argumentsJson",
+                        s(format!(
+                            r#"{{"results":{{"data":"{}"}}}}"#,
+                            "x".repeat(bytes)
+                        )),
+                    ),
+                ]),
+            )
+        }
+        fn text(&mut self, id: &str, bytes: usize) -> Value {
+            self.emit(
+                id,
+                o([
+                    ("kind", s("visibleText")),
+                    ("messageId", s(id)),
+                    ("textParts", a([s("y".repeat(bytes))])),
+                ]),
+            )
+        }
+        fn end(&mut self) -> Value {
+            self.emit(
+                "ended",
+                o([
+                    ("kind", s("physicalEnded")),
+                    ("providerEnded", Value::Bool(true)),
+                    ("effectsEnded", Value::Bool(true)),
+                ]),
+            )
+        }
+    }
+
+    fn rule(decision: &Value) -> String {
+        decision
+            .get("diagnostics")
+            .array()
+            .and_then(|d| d.first().map(|d| d.get("rule").stringify()))
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn corrected_submissions_that_fill_the_journal_fail_the_work() {
+        use crate::argentic_core::resource::MAX_WORK_TRANSITION_BYTES;
+        // Two submissions too large to accept, each corrected with SIZE when
+        // it is the only one in the journal, then a small one. The second
+        // used to be journaled too, and the third transition exceeded the
+        // work transport: the broker refused it and the run was interrupted.
+        let mut work = Work::new();
+        let first = work.submit("first", 4_000_000);
+        assert_eq!(rule(&first), r#""SIZE""#, "{}", first.stringify());
+        let second = work.submit("second", 3_980_000);
+        assert!(
+            second.get("kind").eq_str("stopping"),
+            "{}",
+            second.stringify()
+        );
+        assert!(second.get("code").eq_str("OUTPUT_LIMIT"));
+        let third = work.submit("third", 100_000);
+        assert!(
+            third.get("kind").eq_str("stopping"),
+            "{}",
+            third.stringify()
+        );
+        let end = work.end();
+        assert!(end.get("kind").eq_str("finished"), "{}", end.stringify());
+        assert!(end.get("outcome").eq_str("failure"));
+        assert!(end.get("code").eq_str("OUTPUT_LIMIT"));
+        assert!(work.largest < MAX_WORK_TRANSITION_BYTES, "{}", work.largest);
+
+        // The controller decides the same when the host gives it the second
+        // submission anyway, and replay reproduces that decision.
+        let mut work = Work::new();
+        work.guard = false;
+        assert_eq!(rule(&work.submit("first", 4_000_000)), r#""SIZE""#);
+        let second = work.submit("second", 3_980_000);
+        assert!(
+            second.get("code").eq_str("OUTPUT_LIMIT"),
+            "{}",
+            second.stringify()
+        );
+        assert!(work.end().get("code").eq_str("OUTPUT_LIMIT"));
+
+        // A single SIZE correction still lets the model submit a smaller result.
+        let mut work = Work::new();
+        assert_eq!(rule(&work.submit("first", 3_000_000)), r#""SIZE""#);
+        assert!(work
+            .submit("second", 100_000)
+            .get("kind")
+            .eq_str("accepted"));
+        assert!(work.end().get("outcome").eq_str("success"));
+        assert!(work.largest < MAX_WORK_TRANSITION_BYTES, "{}", work.largest);
+    }
+
+    #[test]
+    fn visible_text_that_would_overflow_the_final_output_fails_the_work() {
+        use crate::argentic_core::resource::MAX_WORK_TRANSITION_BYTES;
+        // An accepted result near the bound, then visible text the final
+        // output copies: the physical end used to exceed the work transport.
+        let mut work = Work::new();
+        let accepted = work.submit("result", 1_740_000);
+        assert!(
+            accepted.get("kind").eq_str("accepted"),
+            "{}",
+            rule(&accepted)
+        );
+        let text = work.text("late", 400_000);
+        assert!(text.get("kind").eq_str("stopping"), "{}", text.stringify());
+        assert!(text.get("code").eq_str("OUTPUT_LIMIT"));
+        let end = work.end();
+        assert!(end.get("outcome").eq_str("failure"), "{}", end.stringify());
+        assert!(end.get("code").eq_str("OUTPUT_LIMIT"));
+        assert!(work.largest < MAX_WORK_TRANSITION_BYTES, "{}", work.largest);
+
+        // Smaller text after the same result is still delivered.
+        let mut work = Work::new();
+        assert!(work
+            .submit("result", 1_740_000)
+            .get("kind")
+            .eq_str("accepted"));
+        assert!(work.text("late", 1_000).get("kind").eq_str("waiting"));
+        let end = work.end();
+        assert!(end.get("outcome").eq_str("success"), "{}", end.stringify());
+        assert!(work.largest < MAX_WORK_TRANSITION_BYTES, "{}", work.largest);
+    }
 }
