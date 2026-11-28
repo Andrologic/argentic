@@ -778,9 +778,9 @@ pub(crate) async fn transition_agent(
     .await
 }
 
-/// Consume an exact operation attached to this native parent before reserving
+/// Use the exact operation attached to this native parent before reserving
 /// the corresponding controller event. Policy leases are released before the
-/// controller mailbox is awaited.
+/// controller mailbox is awaited. The attachment is released after commit.
 pub(crate) async fn transition_owned_agent030(
     host: &HostState,
     pool: &SqlitePool,
@@ -791,9 +791,9 @@ pub(crate) async fn transition_owned_agent030(
     cancelled: &CancellationToken,
 ) -> Result<ProtocolDecision030> {
     let operation = permit
-        .into_operation()
+        .operation()
         .map_err(|_| denied("Owned operation is unavailable"))?;
-    transition_inner(
+    let decision = transition_inner(
         host,
         pool,
         attempt.identity(),
@@ -803,7 +803,9 @@ pub(crate) async fn transition_owned_agent030(
         input,
         cancelled,
     )
-    .await
+    .await?;
+    permit.release_committed();
+    Ok(decision)
 }
 
 /// Only the supervisor holding the actual join witness may submit the final
@@ -953,7 +955,7 @@ async fn transition_inner(
     attempt: Option<&crate::agsdl_host_flow030::FlowWorkAttempt030>,
     joined: Option<&crate::agsdl_host_dispatch030::JoinedOwnedAgent030>,
     owned: Option<(
-        crate::tasks::OwnedOperation030,
+        &crate::tasks::OwnedOperation030,
         crate::agsdl_host_work_admission030::PolicyLeases030,
     )>,
     input: &ProtocolEvent030,

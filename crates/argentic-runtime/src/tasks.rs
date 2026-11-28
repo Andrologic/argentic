@@ -31,10 +31,11 @@ pub(crate) struct OwnedOperation030 {
     pub request_json: String,
 }
 
-/// Single-use attachment, not a durable authorization. The transport must
-/// consume the attached operation itself rather than reconstructing its bytes.
+/// In-flight attachment, not a durable authorization. The transport must
+/// use the attached operation itself rather than reconstructing its bytes.
 pub(crate) struct OwnedOperationPermit030 {
     operation: OwnedOperation030,
+    encoded_bytes: usize,
     #[cfg(test)]
     digest: String,
     registry: std::sync::Weak<Mutex<HashMap<String, Entry>>>,
@@ -69,7 +70,7 @@ impl OwnedOperationPermit030 {
     pub(crate) fn digest(&self) -> &str {
         &self.digest
     }
-    pub(crate) fn into_operation(self) -> Result<OwnedOperation030, String> {
+    pub(crate) fn operation(&self) -> Result<&OwnedOperation030, String> {
         let entries = self.registry.upgrade().ok_or("Owned registry is gone.")?;
         let in_parent = OWNED_STREAM_SCOPE
             .try_with(|(registry, scoped_id)| {
@@ -95,7 +96,27 @@ impl OwnedOperationPermit030 {
         {
             return Err("Owned operation is no longer active.".into());
         }
-        Ok(self.operation)
+        Ok(&self.operation)
+    }
+
+    /// The committed input and decision now provide the durable evidence.
+    pub(crate) fn release_committed(self) {
+        let Some(entries) = self.registry.upgrade() else {
+            return;
+        };
+        let Ok(mut entries) = entries.lock() else {
+            return;
+        };
+        let Some(parent) = entries.get_mut(&self.parent_request_id) else {
+            return;
+        };
+        if parent
+            .operations030
+            .remove(&self.operation.operation_id)
+            .is_some()
+        {
+            parent.operations030_bytes -= self.encoded_bytes;
+        }
     }
 }
 
@@ -441,6 +462,7 @@ impl StreamTasks {
         parent.operations030_bytes = total;
         Ok(OwnedOperationPermit030 {
             operation,
+            encoded_bytes: encoded.len(),
             #[cfg(test)]
             digest,
             registry: Arc::downgrade(&self.entries),
@@ -836,12 +858,12 @@ mod tests {
                         .attach_operation030("parent", operation.clone())
                         .unwrap();
                     assert_eq!(permit.digest().len(), 64);
-                    assert_eq!(permit.into_operation().unwrap(), operation);
+                    assert_eq!(permit.operation().unwrap(), &operation);
                     let mut detached = operation.clone();
                     detached.operation_id = "detached".into();
                     let permit = inside.attach_operation030("parent", detached).unwrap();
                     assert!(
-                        tokio::spawn(async move { permit.into_operation().is_err() })
+                        tokio::spawn(async move { permit.operation().is_err() })
                             .await
                             .unwrap()
                     );
@@ -893,7 +915,7 @@ mod tests {
                         inside
                             .attach_operation030("parent", operation.clone())
                             .unwrap()
-                            .into_operation()
+                            .operation()
                             .unwrap();
                     }
                     attached.send(()).unwrap();
@@ -937,6 +959,41 @@ mod tests {
         assert!(registry
             .attach_operation030("parent", operation030())
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn committed_operations_release_count_and_byte_capacity() {
+        let registry = StreamTasks::default();
+        let inside = registry.clone();
+        let (done, observed) = oneshot::channel();
+        let mut operation = operation030();
+        operation.request_json = format!(r#"{{"text":"{}"}}"#, "x".repeat(8192));
+        registry
+            .start_work_fixture030(
+                "parent".into(),
+                operation.identity.clone(),
+                operation.context.clone(),
+                operation.generation.clone(),
+                operation.agent.clone(),
+                operation.provider_attempt_id.clone(),
+                async move {
+                    // These attachments together exceed both registry limits.
+                    for id in 0..1_001 {
+                        operation.operation_id = id.to_string();
+                        let permit = inside
+                            .attach_operation030("parent", operation.clone())
+                            .unwrap();
+                        assert_eq!(permit.operation().unwrap(), &operation);
+                        permit.release_committed();
+                    }
+                    let entries = inside.entries.lock().unwrap();
+                    assert!(entries["parent"].operations030.is_empty());
+                    assert_eq!(entries["parent"].operations030_bytes, 0);
+                    done.send(()).unwrap();
+                },
+            )
+            .unwrap();
+        observed.await.unwrap();
     }
 
     #[tokio::test]

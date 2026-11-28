@@ -598,7 +598,7 @@ async fn exercise_handoff(mode: u8) {
             foreign.context.work.activation_id = "foreign".into();
             assert!(lease.attach_owned_operation030(&tasks_for_work, &request_for_work, foreign).is_err());
             let permit = lease.attach_owned_operation030(&tasks_for_work, &request_for_work, operation.clone()).unwrap();
-            assert_eq!(permit.into_operation().unwrap(), operation);
+            assert_eq!(permit.operation().unwrap(), &operation);
             drop(admission);
             drop(lease);
             let _ = first_poll.send(attempt);

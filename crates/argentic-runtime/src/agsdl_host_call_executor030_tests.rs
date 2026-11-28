@@ -2145,6 +2145,67 @@ impl crate::agsdl_host_call_executor030::CallTransport030 for PrintedStdout {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn whole_join_output_that_is_too_deep_for_a_message_fails_its_target() {
+    let mut doc = document(json!({
+        "type":"call","command":"true","parse":"json",
+        "next":{"step":"outer","each":["data","value"],"max":1}
+    }));
+    doc["agents"] = json!({"worker":{"harness":"codex","permissions":"read-only",
+        "results":{"items":{"required":true},"data":{"required":true}}}});
+    let steps = &mut doc["flow"]["steps"];
+    steps["outer"] = json!({
+        "type":"agent","agent":"worker","instance":"new",
+        "next":{"step":"leaf","each":["results","items"],"max":1}
+    });
+    steps["leaf"] = json!({"type":"agent","agent":"worker","instance":"new","next":"innerJoin"});
+    steps["innerJoin"] = json!({"type":"join","next":"outerJoin"});
+    steps["outerJoin"] = json!({"type":"join","next":{
+        "step":"after","message":{"resources":{"whole":{"from":[]}}}
+    }});
+    steps["after"] = json!({"type":"agent","agent":"worker","onError":"recover"});
+    steps["recover"] = json!({"type":"call","command":"true"});
+    let f = Fixture::new(
+        &json!({"document":doc,"entry":{},"timeline":[],"nativeCalls":true}).to_string(),
+    )
+    .await;
+    // Agent output adds two levels, the fan-out joins add six, and the
+    // authored resource wraps the entire output in three more.
+    let arguments = format!(
+        r#"{{"results":{{"items":[0],"data":{}0{}}}}}"#,
+        "[".repeat(117),
+        "]".repeat(117)
+    );
+    let _tasks = start_calls_with_agents(
+        &f,
+        f.config.clone(),
+        Arc::new(ReturnedStdout(Some("[0]".to_owned()).into())),
+        "codex",
+        Arc::new(EmittingAgent(vec![json!({
+            "kind":"submit","callId":"result","argumentsJson":arguments
+        })])),
+    );
+    let view = finish(&f).await;
+    assert_eq!(view.state.verdict.as_deref(), Some("succeeded"));
+    assert!(view.effects.iter().any(|row| matches!(
+        serde_json::from_value::<FlowEffect030>(row["effect"].clone()).unwrap().kind,
+        FlowEffectKind030::Failure { step: Some(step), error, .. }
+            if step == ["after"] && error.code == "OUTPUT_LIMIT"
+    )));
+    assert!(view.state.activations.iter().any(|a| {
+        a.step.as_deref().is_some_and(|step| step == ["recover"])
+            && matches!(a.result, Some(WorkResultRecord030::Completed { .. }))
+    }));
+    let replay = crate::persistence::replay_verify030::verify_path030(
+        &f._temp.path().join("run.db"),
+        &f.identity.system_start_id,
+        &f.identity.flow_invocation_id,
+    )
+    .await;
+    assert!(replay.ok, "{:?}", replay.divergence);
+}
+
 /// Two fixed branches each produce an output every step accepts, but the
 /// join aggregates both, and the next route's preparation input carries that
 /// aggregate twice: beyond the route transport. The route's target fails with
@@ -2614,7 +2675,10 @@ impl AgentExecutor030 for EmittingAgent {
 /// Runs one agent step emitting `script`, with `onError: recover`, and
 /// returns each step's result code.
 #[cfg(unix)]
-async fn run_emitting_agent(script: Vec<Value>) -> Vec<(String, String)> {
+async fn run_emitting_agent(
+    script: Vec<Value>,
+    within: std::time::Duration,
+) -> Vec<(String, String)> {
     let mut doc = document(json!({"type":"agent","agent":"worker","onError":"recover"}));
     doc["agents"] = json!({"worker":{"harness":"codex","permissions":"read-only",
         "maxCorrections":5,"results":{"data":{"required":true}}}});
@@ -2630,7 +2694,7 @@ async fn run_emitting_agent(script: Vec<Value>) -> Vec<(String, String)> {
         "codex",
         Arc::new(EmittingAgent(script)),
     );
-    let view = finish_within(&f, LARGE_OUTPUT_RUN).await;
+    let view = finish_within(&f, within).await;
     assert_eq!(view.state.verdict.as_deref(), Some("succeeded"));
     let replay = crate::persistence::replay_verify030::verify_path030(
         &f._temp.path().join("run.db"),
@@ -2661,6 +2725,24 @@ fn work_failed_with_output_limit() -> Vec<(String, String)> {
     ]
 }
 
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "the work controller rereads the entire journal for each of 1,001 events"]
+async fn more_than_a_thousand_work_events_can_complete_and_replay() {
+    let mut script = (0..1_001)
+        .map(|event| {
+            json!({"kind":"visibleText","messageId":event.to_string(),"textParts":["Working"]})
+        })
+        .collect::<Vec<_>>();
+    script.push(
+        json!({"kind":"submit","callId":"result","argumentsJson":"{\"results\":{\"data\":true}}"}),
+    );
+    assert_eq!(
+        run_emitting_agent(script, std::time::Duration::from_secs(900)).await,
+        [("check".to_owned(), "completed".to_owned())]
+    );
+}
+
 /// Submissions corrected with SIZE stay in the work journal. Two of them
 /// filled it until the next transition exceeded the work transport, which
 /// the broker refused, interrupting the run. Now the work fails with
@@ -2681,7 +2763,7 @@ async fn corrected_submissions_that_fill_the_work_journal_fail_the_work_not_the_
         submit("small", 1_000),
     ];
     assert_eq!(
-        run_emitting_agent(script).await,
+        run_emitting_agent(script, LARGE_OUTPUT_RUN).await,
         work_failed_with_output_limit()
     );
 }
@@ -2699,7 +2781,7 @@ async fn visible_text_that_overflows_the_final_output_fails_the_work_not_the_run
         json!({"kind":"visibleText","messageId":"late","textParts":["y".repeat(400_000)]}),
     ];
     assert_eq!(
-        run_emitting_agent(script).await,
+        run_emitting_agent(script, LARGE_OUTPUT_RUN).await,
         work_failed_with_output_limit()
     );
 }

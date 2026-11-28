@@ -193,23 +193,29 @@ fn nested(depth: usize) -> Value {
     value
 }
 
-fn depth_failure(output: &Value) -> Value {
-    let (report, _) = prepare(output);
-    report
-}
-
 #[test]
-fn fanout_preparation_applies_the_source_depth_limit() {
+fn fanout_preparation_applies_the_source_and_message_depth_limits() {
     // JSON parsers downstream accept at most 127 nested levels. At 123 the
     // output nests 126 levels and the default message, which puts the
     // selected list one level deeper than the output does, 127.
     let ready = json!({"text": "", "results": {"items": [nested(123)]}});
-    assert_eq!(depth_failure(&ready)["kind"], "ready");
-    // At 124 the output still fits but its message would nest 128 levels;
-    // beyond, neither fits.
-    for item_depth in [124, 125, 126, 1000] {
+    let (report, result) = prepare(&ready);
+    assert_eq!(report["kind"], "ready", "{report}");
+    let ready: Value = serde_json::from_str(&result.unwrap()).unwrap();
+    assert_eq!(ready["kind"], "ready");
+
+    // At 124 only the message exceeds the depth limit, so the target fails.
+    let deep_message = json!({"text": "", "results": {"items": [nested(124)]}});
+    let (report, result) = prepare(&deep_message);
+    assert_eq!(report["kind"], "ready", "{report}");
+    let failed: Value = serde_json::from_str(&result.unwrap()).unwrap();
+    assert_eq!(failed["kind"], "failed");
+    assert_eq!(failed["targetOrdinal"], 0);
+    assert_eq!(failed["error"]["code"], "FANOUT_LIMIT");
+
+    for item_depth in [125, 126, 1000] {
         let output = json!({"text": "", "results": {"items": [nested(item_depth)]}});
-        let report = depth_failure(&output);
+        let (report, _) = prepare(&output);
         assert_eq!(report["kind"], "failed", "{item_depth}: {report}");
         assert_eq!(report["code"], "INPUT_LIMIT", "{item_depth}: {report}");
     }
