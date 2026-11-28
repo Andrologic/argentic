@@ -2631,9 +2631,11 @@ mod tests {
     async fn terminal_tree_retains_identity_after_marker_inspection_failure() {
         use std::os::unix::process::ExitStatusExt;
         use std::time::Duration;
+        use tokio::io::AsyncBufReadExt;
 
         const CHILD_ENV: &str = "MACRO_TEST_TERMINAL_MARKER_FAILURE_CHILD";
         if std::env::var_os(CHILD_ENV).is_some() {
+            println!("ready");
             tokio::time::sleep(Duration::from_secs(30)).await;
             return;
         }
@@ -2644,14 +2646,29 @@ mod tests {
         let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
+                "--nocapture",
                 "process::tests::terminal_tree_retains_identity_after_marker_inspection_failure",
             ])
             .env(CHILD_ENV, "1")
             .env(super::CONTAINMENT_ID_ENV, &tree.containment_id)
+            .stdout(std::process::Stdio::piped())
             .process_group(0)
             .kill_on_drop(true)
             .spawn()
             .unwrap();
+        // Inspect only after exec: before it, ps reports the parent's
+        // environment, which does not carry the containment tag.
+        let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(line) = lines.next_line().await.unwrap() {
+                if line == "ready" {
+                    return;
+                }
+            }
+            panic!("the tagged child exited before it was ready");
+        })
+        .await
+        .expect("the tagged child did not become ready");
         let group = child.id().unwrap();
         tree.process_group_id = Some(group);
         fs::remove_file(&tree.marker.path).unwrap();
