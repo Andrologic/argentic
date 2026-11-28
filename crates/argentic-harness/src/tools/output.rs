@@ -15,6 +15,10 @@ const MAX_LINES: usize = 2000;
 const MAX_BYTES: usize = 50 * 1024;
 const MAX_ARTIFACT_BYTES_PER_WORK: usize = 64 * 1024 * 1024;
 
+#[derive(Debug, thiserror::Error)]
+#[error("Artifact byte budget exceeded for this work")]
+struct ArtifactBudgetExceeded;
+
 #[derive(Debug, Serialize)]
 pub struct Page {
     pub text: String,
@@ -85,9 +89,7 @@ impl ToolOutput {
 
     /// Bound a tool response without a cursor that would repeat the action.
     pub fn one_shot(&self, text: &str, scope: &str) -> io::Result<Page> {
-        let mut page = self.paginate(text, scope, None, None)?;
-        page.next_cursor = None;
-        Ok(page)
+        self.page(text, scope, None, None, true)
     }
 
     fn reserve(&self, bytes: usize) -> io::Result<()> {
@@ -96,7 +98,7 @@ impl ToolOutput {
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
                     remaining.checked_sub(bytes)
                 })
-                .map_err(|_| io::Error::other("Artifact byte budget exceeded for this work"))?;
+                .map_err(|_| io::Error::other(ArtifactBudgetExceeded))?;
         }
         Ok(())
     }
@@ -138,6 +140,17 @@ impl ToolOutput {
         cursor: Option<&str>,
         limit: Option<usize>,
     ) -> io::Result<Page> {
+        self.page(text, scope, cursor, limit, false)
+    }
+
+    fn page(
+        &self,
+        text: &str,
+        scope: &str,
+        cursor: Option<&str>,
+        limit: Option<usize>,
+        one_shot: bool,
+    ) -> io::Result<Page> {
         let screened = self
             .credential
             .as_deref()
@@ -159,26 +172,72 @@ impl ToolOutput {
 
         let limit = limit.unwrap_or(MAX_LINES).clamp(1, MAX_LINES);
         let suffix = &text[start..];
-        let end = suffix.floor_char_boundary(suffix.len().min(MAX_BYTES));
-        let end = suffix[..end]
-            .match_indices('\n')
-            .nth(limit - 1)
-            .map_or(end, |(index, _)| index + 1);
+        let end = preview_end(suffix, limit, MAX_BYTES);
         let next = start + end;
         let truncated = next < text.len();
         let overflow = (truncated && start == 0)
             .then(|| self.retain(text))
-            .transpose()?;
+            .transpose();
+        let overflow = match overflow {
+            Ok(overflow) => overflow,
+            Err(error) if one_shot => {
+                let note = if error
+                    .get_ref()
+                    .is_some_and(|source| source.is::<ArtifactBudgetExceeded>())
+                {
+                    "\n[Full output not retained: artifact byte budget exhausted.]"
+                } else {
+                    "\n[Full output not retained: could not store the artifact.]"
+                };
+                let end = preview_end(suffix, MAX_LINES - 1, MAX_BYTES - note.len());
+                let preview = &suffix[..end];
+                return Ok(Page {
+                    text: format!("{}{note}", preview.strip_suffix('\n').unwrap_or(preview)),
+                    next_cursor: None,
+                    overflow: None,
+                });
+            }
+            Err(error) => return Err(error),
+        };
         Ok(Page {
             text: suffix[..end].into(),
-            next_cursor: truncated.then(|| format!("{prefix}{next}")),
+            next_cursor: (truncated && !one_shot).then(|| format!("{prefix}{next}")),
             overflow,
         })
     }
+}
+
+fn preview_end(text: &str, lines: usize, bytes: usize) -> usize {
+    let end = text.floor_char_boundary(text.len().min(bytes));
+    text[..end]
+        .match_indices('\n')
+        .nth(lines - 1)
+        .map_or(end, |(index, _)| index + 1)
 }
 
 fn fingerprint(scope: &str) -> u64 {
     scope.bytes().fold(0xcbf29ce484222325, |hash, byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_shot_preserves_status_and_preview_when_artifact_budget_is_exhausted() -> io::Result<()> {
+        let output = ToolOutput::for_work(None);
+        output.reserve(MAX_ARTIFACT_BYTES_PER_WORK)?;
+        let text = format!("Exit code: 7\n{}", "é".repeat(MAX_BYTES));
+
+        let page = output.one_shot(&text, "completed-action")?;
+        assert!(page.text.starts_with("Exit code: 7\né"));
+        assert!(page.text.contains("artifact byte budget"));
+        assert!(page.text.len() <= MAX_BYTES);
+        assert!(page.next_cursor.is_none());
+        assert!(page.overflow.is_none());
+        assert!(output.paginate(&text, "read", None, None).is_err());
+        Ok(())
+    }
 }
