@@ -347,13 +347,15 @@ Argentic relies on the tool's terminal response to confirm that a dispatched
 remote call ended. A legacy SSE stream can resume with a GET from the last
 complete event ID. Each stream allows up to three consecutive resumes without
 a new event or an advancing cursor. Heartbeats and incomplete events do not
-reset this limit. Argentic reports a transport failure if the limit is exhausted.
+reset this limit. Exhaustion closes the independent GET notification listener.
+If the POST response stream exhausts its own limit, the call reports a transport
+failure.
 
 Remote DNS resolution and HTTP connection establishment each have a
-five-second limit. Remote initialization and tool discovery each have a
-ten-second limit, including the initialized notification and all tool list
-pages respectively. A tool handoff has a separate five-second limit for both
-HTTP and stdio. A direct HTTP tool dispatch, continuation or form answer
+five-second limit. Both HTTP and stdio have separate ten-second limits for
+initialization and tool discovery, including the initialized notification and
+all tool list pages respectively. A tool handoff has a separate five-second
+limit for both HTTP and stdio. A direct HTTP tool dispatch, continuation or form answer
 rechecks the live policy before handing its body to the transport. Stop and
 budget expiry interrupt acquisition of the policy leases. The leases are
 released at handoff, before waiting for the HTTP response. Handoff is the
@@ -581,6 +583,11 @@ for file in "$data"/engine.sqlite "$data"/engine.sqlite-wal "$data"/engine.sqlit
     if [ -f "$file" ]; then chmod 600 "$file"; fi
 done
 ```
+
+On Windows, the host creates its data directory with a protected DACL granting
+access only to the current user. It refuses an existing directory without that
+protection or an existing database, journal, or lock file with access grants
+to other accounts.
 
 The official private Codex profile is rooted at the explicit `--data` directory:
 `native-engines/codex-v1`, with the isolated context in `native-contexts/codex-v1`.

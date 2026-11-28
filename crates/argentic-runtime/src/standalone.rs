@@ -32,6 +32,9 @@ use std::{
 };
 use tokio::sync::{oneshot, OwnedRwLockReadGuard, RwLock};
 
+#[cfg(windows)]
+pub(crate) mod windows_storage;
+
 /// The exact policy file is approved by its SHA-256 at construction. It cannot
 /// change during this process. Agent requests are still intersected with it.
 #[derive(Clone, Serialize, Deserialize)]
@@ -332,13 +335,17 @@ impl ActionPolicySource for Policies {
 
 // flock follows the open file description on Unix. Unlock explicitly when
 // ownership ends so a descriptor inherited by a concurrent fork cannot keep it.
-struct DatabaseLock(Option<File>);
+struct DatabaseLock(Option<File>, #[cfg(windows)] Option<File>);
 
 impl DatabaseLock {
     fn release(&mut self) -> io::Result<()> {
         if let Some(file) = &self.0 {
             file.unlock()?;
             self.0 = None;
+        }
+        #[cfg(windows)]
+        {
+            self.1 = None;
         }
         Ok(())
     }
@@ -400,17 +407,27 @@ impl Host {
         approved_sha256: &str,
     ) -> Result<Self> {
         let workspace = workspace.canonicalize().map_err(io_error)?;
-        let mut directory = std::fs::DirBuilder::new();
-        directory.recursive(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            directory.mode(0o700);
-        }
-        directory.create(data).map_err(io_error)?;
-        let data = data.canonicalize().map_err(io_error)?;
-        #[cfg(unix)]
-        crate::sqlite::require_private(&data, &std::fs::metadata(&data).map_err(io_error)?, 0o700)?;
+        #[cfg(windows)]
+        let (data, data_directory) = windows_storage::open_directory(data)?;
+        #[cfg(not(windows))]
+        let data = {
+            let mut directory = std::fs::DirBuilder::new();
+            directory.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                directory.mode(0o700);
+            }
+            directory.create(data).map_err(io_error)?;
+            let data = data.canonicalize().map_err(io_error)?;
+            #[cfg(unix)]
+            crate::sqlite::require_private(
+                &data,
+                &std::fs::metadata(&data).map_err(io_error)?,
+                0o700,
+            )?;
+            data
+        };
         if data.starts_with(&workspace) || workspace.starts_with(&data) {
             return Err(failure(
                 "PERMISSION",
@@ -448,13 +465,16 @@ impl Host {
                 "policy.permissions",
             )?;
         }
+        let lock_path = data.join("engine.lock");
         let lock = File::options()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(data.join("engine.lock"))
+            .open(&lock_path)
             .map_err(io_error)?;
+        #[cfg(windows)]
+        windows_storage::require_private_file(&lock_path)?;
         loop {
             match lock.try_lock() {
                 Ok(()) => break,
@@ -470,7 +490,11 @@ impl Host {
                 Err(std::fs::TryLockError::Error(error)) => return Err(io_error(error)),
             }
         }
-        let lock = DatabaseLock(Some(lock));
+        let lock = DatabaseLock(
+            Some(lock),
+            #[cfg(windows)]
+            Some(data_directory),
+        );
         let retained = opened.retain(&data)?;
         let inputs = Inputs {
             scope: scope(&workspace, &policy_value.owner, &retained)?,
@@ -1385,15 +1409,19 @@ mod tests {
     async fn opens_storage_after_first_schema_transaction_rolls_back() {
         use sqlx::Connection;
         let f = Fixture::new(WAIT);
-        let mut builder = std::fs::DirBuilder::new();
         let mut file = std::fs::OpenOptions::new();
+        #[cfg(not(windows))]
+        let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
             builder.mode(0o700);
             file.mode(0o600);
         }
+        #[cfg(not(windows))]
         builder.create(&f.data).unwrap();
+        #[cfg(windows)]
+        let _directory = windows_storage::open_directory(&f.data).unwrap();
         let db = f.data.join("engine.sqlite");
         file.write(true).create_new(true).open(&db).unwrap();
         let mut connection =
@@ -1460,6 +1488,45 @@ mod tests {
                 std::fs::remove_file(&path).unwrap();
             }
         }
+        let reopened = f.open().await.unwrap();
+        reopened.shutdown(&[]).await.unwrap();
+        reopened.close().await.unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn standalone_storage_is_owner_only_on_windows() {
+        let mut f = Fixture::new(WAIT);
+        let parent = f.data.with_file_name("shared");
+        windows_storage::create_shared_parent(&parent).unwrap();
+        // A directory created without an explicit DACL inherits the shared grant.
+        f.data = parent.join("inherited");
+        std::fs::create_dir(&f.data).unwrap();
+        let error = f.open().await.err().expect("shared storage was opened");
+        assert_eq!(error.code, "PERMISSION");
+        assert!(!f.data.join("engine.sqlite").exists());
+
+        f.data = parent.join("private");
+        let host = f.open().await.unwrap();
+        for path in [
+            "engine.lock",
+            "engine.sqlite",
+            "engine.sqlite-wal",
+            "engine.sqlite-shm",
+        ] {
+            windows_storage::require_private_file(&f.data.join(path)).unwrap();
+        }
+        host.shutdown(&[]).await.unwrap();
+        host.close().await.unwrap();
+        let shared_file = parent.join("journal");
+        std::fs::write(&shared_file, []).unwrap();
+        let journal = f.data.join("engine.sqlite-journal");
+        // A same-volume move retains the file's shared DACL.
+        std::fs::rename(shared_file, &journal).unwrap();
+        let error = f.open().await.err().expect("shared journal was opened");
+        assert_eq!(error.code, "PERMISSION");
+        std::fs::remove_file(journal).unwrap();
+
         let reopened = f.open().await.unwrap();
         reopened.shutdown(&[]).await.unwrap();
         reopened.close().await.unwrap();

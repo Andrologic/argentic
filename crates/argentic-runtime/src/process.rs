@@ -1003,6 +1003,8 @@ struct UnixProcessRecord {
     process_id: u32,
     parent_id: u32,
     process_group_id: u32,
+    #[cfg(target_os = "macos")]
+    is_zombie: bool,
 }
 
 #[cfg(unix)]
@@ -1018,6 +1020,8 @@ fn parse_unix_process_table(output: &str) -> Vec<UnixProcessRecord> {
                 process_id,
                 parent_id,
                 process_group_id,
+                #[cfg(target_os = "macos")]
+                is_zombie: fields.next().is_some_and(|state| state.starts_with('Z')),
             })
         })
         .collect()
@@ -1297,8 +1301,12 @@ fn read_unix_process_table(deadline: std::time::Instant) -> io::Result<Vec<UnixP
     if FAIL_PROCESS_TABLE_INSPECTION.get() {
         return Err(io::Error::from(io::ErrorKind::NotFound));
     }
+    #[cfg(target_os = "macos")]
+    let columns = "pid=,ppid=,pgid=,stat=";
+    #[cfg(not(target_os = "macos"))]
+    let columns = "pid=,ppid=,pgid=";
     let output = bounded_process_inspection(
-        std::process::Command::new("/bin/ps").args(["-axo", "pid=,ppid=,pgid="]),
+        std::process::Command::new("/bin/ps").args(["-axo", columns]),
         deadline,
     )?;
     if !output.status.success() {
@@ -1549,8 +1557,15 @@ impl TerminalProcessTree {
         if self.process_group_id.is_none() {
             return Ok(());
         }
+        // The embedder owns the PTY child and can reap it independently.
+        // On macOS only the marker, environment and descendants of those
+        // proven processes can select targets. A bare PGID is not ownership.
+        #[cfg(target_os = "macos")]
+        let signal_group = None;
+        #[cfg(not(target_os = "macos"))]
+        let signal_group = self.process_group_id;
         let (_targets, error) = terminate_unix_process_tree(
-            self.process_group_id,
+            signal_group,
             &self.containment_id,
             Some(&self.marker.path),
             None,
@@ -1562,6 +1577,20 @@ impl TerminalProcessTree {
         }
         #[cfg(target_os = "linux")]
         wait_for_terminal_targets(&_targets)?;
+        #[cfg(target_os = "macos")]
+        {
+            let deadline = std::time::Instant::now() + PROCESS_INSPECTION_TIMEOUT;
+            let table = read_unix_process_table(deadline)?;
+            if table.iter().any(|record| {
+                Some(record.process_group_id) == self.process_group_id
+                    && !record.is_zombie
+                    && !_targets.contains(&record.process_id)
+            }) {
+                return Err(io::Error::other(
+                    "terminal process group ownership could not be verified",
+                ));
+            }
+        }
         self.process_group_id = None;
         Ok(())
     }
@@ -2568,15 +2597,53 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn terminal_tree_stops_tagged_work_after_reaping_the_pty_leader() {
+        use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+        use std::io::BufRead;
+
+        let pair = native_pty_system().openpty(PtySize::default()).unwrap();
+        let mut tree = super::TerminalProcessTree::new().unwrap();
+        let mut command = CommandBuilder::new("/bin/sh");
+        command.args(["-c", "trap '' HUP; /bin/sleep 30 & echo $!"]);
+        tree.prepare_command(&mut command);
+        let mut child = pair.slave.spawn_command(command).unwrap();
+        tree.process_group_id = child.process_id();
+        drop(pair.slave);
+
+        let mut pid = String::new();
+        std::io::BufReader::new(pair.master.try_clone_reader().unwrap())
+            .read_line(&mut pid)
+            .unwrap();
+        let pid: u32 = pid.trim().parse().unwrap();
+        assert!(child.wait().unwrap().success());
+        assert_eq!(unsafe { libc::kill(pid as i32, 0) }, 0);
+        tree.try_terminate().unwrap();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        super::wait_for_processes_exit(&[pid], deadline)
+            .await
+            .unwrap();
+        assert!(tree.process_group_id.is_none());
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
     fn terminal_tree_retains_identity_after_marker_inspection_failure() {
+        use std::io::BufRead;
         use std::os::unix::process::CommandExt;
         let mut tree = super::TerminalProcessTree::new().unwrap();
-        let mut child = std::process::Command::new("/bin/sleep")
-            .arg("30")
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "echo ready; exec /bin/sleep 30"])
+            .env(super::CONTAINMENT_ID_ENV, &tree.containment_id)
+            .stdout(std::process::Stdio::piped())
             .process_group(0)
             .spawn()
             .unwrap();
+        let mut ready = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut ready)
+            .unwrap();
+        assert_eq!(ready, "ready\n");
         tree.process_group_id = Some(child.id());
         fs::remove_file(&tree.marker.path).unwrap();
         let error = tree.try_terminate().unwrap_err();

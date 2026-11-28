@@ -99,6 +99,10 @@ async fn http_handler(
                 state.release_response.notified().await;
             }
             assert!(body.contains("9007199254740993"));
+            if state.mode == "get-resume-stall" {
+                let stream = format!("data: {{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"complete\"}}]}}}}\n\n");
+                return ([("content-type", "text/event-stream")], stream).into_response();
+            }
             if state.mode == "get-blocking"
                 && tokio::time::timeout(std::time::Duration::from_secs(2), state.answer_seen.notified()).await.is_err() {
                     return axum::http::StatusCode::GATEWAY_TIMEOUT.into_response();
@@ -584,7 +588,7 @@ async fn http_mcp_discovery_bounds_initialize_and_tools_list() {
         let (server, fixture, task) = http_fixture(mode).await;
         let mut session = start(server).unwrap();
         let host = dummy_host();
-        let error = tokio::time::timeout(HTTP_DISCOVERY_TIMEOUT + Duration::from_secs(3), async {
+        let error = tokio::time::timeout(MCP_DISCOVERY_TIMEOUT + Duration::from_secs(3), async {
             session
                 .initialize(host.clone(), &identity(), &host.control)
                 .await?;
@@ -612,6 +616,89 @@ async fn http_mcp_discovery_bounds_initialize_and_tools_list() {
         assert_deadline("initialize-stall"),
         assert_deadline("list-stall")
     );
+}
+
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+#[tokio::test]
+async fn stdio_mcp_bounds_initialize_and_tools_list() {
+    async fn assert_deadline(respond_to_initialize: bool) {
+        let root = tempfile::tempdir().unwrap();
+        let script = r#"
+IFS= read -r initialize
+if [ "$1" = list ]; then
+    printf '%s\n' '{"jsonrpc":"2.0","id":"1","result":{"protocolVersion":"2025-11-25"}}'
+    IFS= read -r initialized
+    IFS= read -r list
+fi
+# Keep stdout open until the host closes stdin.
+IFS= read -r shutdown
+"#;
+        let server = CapturedServer {
+            document_name: "document-server".into(),
+            capture_digest: "capture".into(),
+            protocol: Protocol::Legacy,
+            transport: ServerTransport::Stdio(StdioServer {
+                secret_values: Vec::new(),
+                program: "/bin/sh".into(),
+                arguments: vec![
+                    "-c".into(),
+                    script.into(),
+                    "mcp-test".into(),
+                    if respond_to_initialize {
+                        "list"
+                    } else {
+                        "initialize"
+                    }
+                    .into(),
+                ],
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                grant: grant(root.path()),
+                #[cfg(target_os = "linux")]
+                grant: crate::agsdl_host_calls::CommandGrant {
+                    workspace: root.path().canonicalize().unwrap(),
+                    environment: Default::default(),
+                    sandbox:
+                        crate::agsdl_host_confinement::SandboxPolicy::from_authorized_ceilings(
+                            "mcp-timeout-fixture".into(),
+                            &[Default::default()],
+                        )
+                        .unwrap(),
+                },
+            }),
+        };
+        let mut session = start_test_stdio(server).unwrap();
+        let host = dummy_host();
+        let identity = identity();
+        let result = tokio::time::timeout(MCP_DISCOVERY_TIMEOUT + Duration::from_secs(3), async {
+            session
+                .initialize(host.clone(), &identity, &host.control)
+                .await?;
+            session
+                .list_tools(host.as_ref(), &identity, &host.control)
+                .await
+        })
+        .await;
+        let (evidence, cleanup) = session.shutdown(false).await;
+        assert!(cleanup.is_none(), "{cleanup:?}");
+        assert!(matches!(
+            evidence,
+            PhysicalEvidence::Local {
+                leader_reaped: true,
+                tree_termination_succeeded: true,
+                streams_joined: true,
+                ..
+            }
+        ));
+        let error = result.expect("stdio deadline elapsed").unwrap_err();
+        assert_eq!(error.code, "TIMEOUT");
+        let expected = if respond_to_initialize {
+            "MCP tool discovery timed out"
+        } else {
+            "MCP initialization timed out"
+        };
+        assert_eq!(error.detail, expected);
+    }
+    tokio::join!(assert_deadline(false), assert_deadline(true));
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -913,28 +1000,60 @@ async fn policy_lease_is_released_before_http_response_headers() {
 }
 
 #[tokio::test]
-async fn sse_resume_stops_after_three_attempts_without_progress() {
-    for mode in ["resume-stall", "get-resume-stall"] {
-        let (server, fixture, task) = http_fixture(mode).await;
-        let (result, _) =
-            tokio::time::timeout(Duration::from_secs(1), isolated(&dummy_host(), server))
-                .await
-                .expect("resumption must end before the call budget");
-        assert_eq!(result.unwrap_err().code, "UNCERTAIN", "{mode}");
-        assert_eq!(fixture.calls.load(Ordering::SeqCst), 1, "{mode}");
-        assert_eq!(
-            fixture
-                .requests
-                .lock()
-                .await
-                .iter()
-                .filter(|r| *r == "GET resume")
-                .count(),
-            3,
-            "{mode}"
-        );
-        task.abort();
-    }
+async fn post_sse_resume_stops_after_three_attempts_without_progress() {
+    let (server, fixture, task) = http_fixture("resume-stall").await;
+    let (result, _) = tokio::time::timeout(Duration::from_secs(5), isolated(&dummy_host(), server))
+        .await
+        .expect("POST resumption must end before the call budget");
+    assert_eq!(result.unwrap_err().code, "UNCERTAIN");
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(resume_count(&fixture).await, 3);
+    task.abort();
+}
+
+#[tokio::test]
+async fn exhausted_get_listener_leaves_the_post_result_available() {
+    let (server, fixture, task) = http_fixture("get-resume-stall").await;
+    let mut session = start(server).unwrap();
+    let host = dummy_host();
+    let identity = identity();
+    let control = &host.control;
+    session
+        .initialize(host.clone(), &identity, control)
+        .await
+        .unwrap();
+    let Wire::Http(http) = &mut session.wire else {
+        unreachable!("HTTP fixture");
+    };
+    let listener = http.listener.take().unwrap();
+    let pending = session
+        .dispatch_tool("synthetic", r#"{"n":9007199254740993}"#, control, None)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), listener)
+        .await
+        .expect("GET resumption must end before the POST result")
+        .unwrap();
+    assert_eq!(resume_count(&fixture).await, 3);
+    fixture.release_response.notify_one();
+    let result = session
+        .finish_tool_call(pending, host.as_ref(), &identity, control)
+        .await;
+    let (_, cleanup) = session.shutdown(result.is_ok()).await;
+    task.abort();
+    assert!(cleanup.is_none(), "{cleanup:?}");
+    assert_eq!(result.unwrap().text, "complete");
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
+}
+
+async fn resume_count(fixture: &HttpFixture) -> usize {
+    fixture
+        .requests
+        .lock()
+        .await
+        .iter()
+        .filter(|r| *r == "GET resume")
+        .count()
 }
 
 #[tokio::test]
