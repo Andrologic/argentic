@@ -1172,6 +1172,8 @@ impl Session {
                             );
                             if human.is_some() {
                                 self.send_human_reply(message, control).await
+                            } else if matches!(self.wire, Wire::Stdio { .. }) {
+                                self.send_stdio_handoff(&message, control, None).await
                             } else {
                                 self.send(&message, control).await
                             }

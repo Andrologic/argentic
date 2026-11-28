@@ -69,7 +69,18 @@ impl ReplySender030 {
                 "Invalid native request id",
             ));
         }
-        self.send(&json!({"id":id,"result":result()})).await
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            self.send(&json!({"id":id,"result":result()})),
+        )
+        .await
+        .map_err(|_| {
+            failure(
+                "NATIVE_UNCERTAIN",
+                "operation",
+                "Codex request delivery timed out",
+            )
+        })?
     }
 }
 
@@ -808,4 +819,51 @@ mod catalogue030_tests {
             .push(response["data"][0].clone());
         assert!(model_observations030(&duplicate).is_err());
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test]
+async fn skill_reply_times_out_when_app_server_stops_reading() {
+    use crate::process::ContainedBackgroundProcess;
+    use std::{os::fd::AsRawFd, process::Stdio, time::Duration};
+
+    let mut command = tokio::process::Command::new("/bin/sh");
+    command
+        .args([
+            "-c",
+            r#"
+IFS= read -r turn
+printf '%s\n' '{"id":1,"result":{"turn":{"id":"turn"}}}'
+printf '%s\n' '{"id":"skill","method":"item/tool/call","params":{"tool":"agsdl_load_skill"}}'
+exec /bin/sleep 60
+"#,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+    let mut process = ContainedBackgroundProcess::spawn(command).unwrap();
+    let stdin = process.take_stdin().unwrap();
+    let capacity = unsafe { libc::fcntl(stdin.as_raw_fd(), libc::F_SETPIPE_SZ, 4096) };
+    assert!(capacity > 0 && capacity < 256 * 1024);
+    let mut client = Client::new(stdin, process.take_stdout().unwrap());
+    let outcome = tokio::time::timeout(Duration::from_secs(5), async {
+        let turn = client.request("turn/start", json!({})).await?;
+        assert_eq!(turn["turn"]["id"], "turn");
+        let request = client.notification().await?;
+        assert_eq!(request["params"]["tool"], "agsdl_load_skill");
+        let text = "a".repeat(256 * 1024);
+        client
+            .answer_request030(
+                request["id"].clone(),
+                json!({"success":true,"contentItems":[{"type":"inputText","text":text}]}),
+            )
+            .await
+    })
+    .await;
+    // Keep stdin open during termination so EOF cannot end the fixture.
+    process.terminate_bounded().await.unwrap();
+    let error = outcome
+        .expect("Codex skill reply remained blocked")
+        .unwrap_err();
+    assert_eq!(error.code, "NATIVE_UNCERTAIN");
+    assert_eq!(error.message, "Codex request delivery timed out");
 }

@@ -1284,13 +1284,12 @@ impl CodexExecutor030 {
                             Err(error) => return Err(error),
                         };
                         pending_steer.write_started = true;
-                        let send = client.begin_request("turn/steer", params);
-                        let written = if current_steer {
-                            tokio::time::timeout(std::time::Duration::from_secs(2), send).await
-                                .map_err(|_| failure("NATIVE_UNCERTAIN", "steer", "The steer request may have been sent"))?
-                        } else {
-                            send.await
-                        };
+                        let written = tokio::time::timeout(
+                            std::time::Duration::from_secs(2),
+                            client.begin_request("turn/steer", params),
+                        )
+                        .await
+                        .map_err(|_| failure("NATIVE_UNCERTAIN", "steer", "The steer request may have been sent"))?;
                         let request_id = match written {
                             Ok(id) => id,
                             Err(error) if current_steer && error.code == "UNSUPPORTED" => {
