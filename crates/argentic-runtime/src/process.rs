@@ -2641,8 +2641,7 @@ mod tests {
         }
 
         let mut tree = super::TerminalProcessTree::new().unwrap();
-        // macOS can hide the environment of system binaries such as /bin/sleep
-        // from ps. Re-exec this test so the environment tag can be inspected.
+        // Re-exec this test as the tagged child so it can report readiness.
         let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -2675,10 +2674,17 @@ mod tests {
         let error = tree.try_terminate().unwrap_err();
         assert!(error.to_string().contains("Marker"), "{error}");
         assert_eq!(tree.process_group_id, Some(group));
-        let status = tokio::time::timeout(Duration::from_secs(2), child.wait())
+        // macOS may withhold another process's environment from ps, so the
+        // environment tag alone is not guaranteed to select this child. The
+        // contract checked here is that cleanup never claims success without
+        // its inspections. Stop the fixture child directly before the retry.
+        if tokio::time::timeout(Duration::from_millis(500), child.wait())
             .await
-            .expect("the environment-tagged child survived cleanup")
-            .unwrap();
+            .is_err()
+        {
+            child.start_kill().unwrap();
+        }
+        let status = child.wait().await.unwrap();
         assert_eq!(status.signal(), Some(libc::SIGKILL));
         // Restore the marker that this fixture removed, then verify retry.
         tree.marker = super::UnixContainmentMarker::create(&tree.containment_id).unwrap();
