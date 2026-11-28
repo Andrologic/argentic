@@ -157,20 +157,24 @@ pub(crate) fn parse_apply_patch(patch_text: &str) -> Result<Vec<ParsedPatchOpera
     Ok(operations)
 }
 
-fn split_text_lines(content: &str) -> Vec<(&str, &str)> {
+fn split_text_lines<'a>(
+    content: &'a str,
+    cancel: &CancellationToken,
+) -> Result<Vec<(&'a str, &'static str)>, String> {
     if content.is_empty() {
-        return vec![("", "")];
+        return Ok(vec![("", "")]);
     }
     content
         .split_inclusive('\n')
         .map(|line| {
-            if let Some(text) = line.strip_suffix("\r\n") {
+            super::check_cancel(cancel).map_err(|error| error.to_string())?;
+            Ok(if let Some(text) = line.strip_suffix("\r\n") {
                 (text, "\r\n")
             } else if let Some(text) = line.strip_suffix('\n') {
                 (text, "\n")
             } else {
                 (line, "")
-            }
+            })
         })
         .collect()
 }
@@ -186,6 +190,18 @@ pub(crate) fn join_text_lines(lines: &[String], trailing_newline: bool) -> Strin
 // Bound total bytes examined across all files and hunks.
 pub(super) const MAX_CONTEXT_SEARCH: usize = 64 * 1024 * 1024;
 
+fn charge_patch_line(
+    line: &str,
+    remaining: &mut usize,
+    cancel: &CancellationToken,
+) -> Result<(), String> {
+    super::check_cancel(cancel).map_err(|error| error.to_string())?;
+    *remaining = remaining
+        .checked_sub(line.len() + 1)
+        .ok_or("Patch context search budget exceeded")?;
+    Ok(())
+}
+
 fn find_line_sequence(
     lines: &[(&str, &str)],
     needle: &[&str],
@@ -200,20 +216,12 @@ fn find_line_sequence(
         return Ok(None);
     }
 
-    let mut charge = |line: &str| {
-        super::check_cancel(cancel).map_err(|error| error.to_string())?;
-        *remaining = remaining
-            .checked_sub(line.len() + 1)
-            .ok_or("Patch context search budget exceeded")?;
-        Ok::<_, String>(())
-    };
-
     // Intern the pattern's lines so each scanned line is hashed once and
     // KMP fallback only compares integers. The map checks exact line equality.
     let mut ids = HashMap::new();
     let mut pattern = Vec::with_capacity(needle.len());
     for (index, &line) in needle.iter().enumerate() {
-        charge(line)?;
+        charge_patch_line(line, remaining, cancel)?;
         pattern.push(*ids.entry(line).or_insert(index));
     }
     let mut prefix = vec![0; pattern.len()];
@@ -223,7 +231,7 @@ fn find_line_sequence(
 
     let mut matched = 0;
     for (index, (line, _)) in lines.iter().enumerate().skip(start_index) {
-        charge(line)?;
+        charge_patch_line(line, remaining, cancel)?;
         matched = ids
             .get(line)
             .map_or(0, |&id| advance_match(&pattern, &prefix, matched, id));
@@ -248,47 +256,66 @@ pub(crate) fn apply_patch_hunks_to_content(
     remaining: &mut usize,
     cancel: &CancellationToken,
 ) -> Result<String, String> {
-    let mut lines = split_text_lines(current_content);
+    let lines = split_text_lines(current_content, cancel)?;
     let newline = lines
         .iter()
         .map(|(_, ending)| *ending)
         .find(|ending| !ending.is_empty())
         .unwrap_or("\n");
-    let mut search_start = 0usize;
+    let mut source_start = 0;
+    let mut output = String::with_capacity(current_content.len());
+    let mut previous_ending = "";
+    // Delay each separator to preserve the source file's final-newline convention.
+    let mut push_line = |(text, ending): (&str, &'static str)| {
+        output.push_str(previous_ending);
+        output.push_str(text);
+        previous_ending = if ending.is_empty() { newline } else { ending };
+    };
 
     for hunk in hunks {
-        let old_lines = hunk
-            .lines
-            .iter()
-            .filter(|line| line.kind != '+')
-            .map(|line| line.content.as_str())
-            .collect::<Vec<_>>();
+        let mut old_lines = Vec::new();
+        for line in &hunk.lines {
+            super::check_cancel(cancel).map_err(|error| error.to_string())?;
+            if line.kind != '+' {
+                old_lines.push(line.content.as_str());
+            }
+        }
 
         let replace_at =
-            find_line_sequence(&lines, &old_lines, search_start, remaining, cancel)?
+            find_line_sequence(&lines, &old_lines, source_start, remaining, cancel)?
                 .ok_or_else(|| format!("Patch hunk could not be applied cleanly to {}.", path))?;
+        for &line in &lines[source_start..replace_at] {
+            super::check_cancel(cancel).map_err(|error| error.to_string())?;
+            push_line(line);
+        }
         let replace_end = replace_at + old_lines.len();
         let mut old = lines[replace_at..replace_end].iter().copied();
-        let mut replacement = Vec::new();
         for line in &hunk.lines {
+            super::check_cancel(cancel).map_err(|error| error.to_string())?;
             match line.kind {
-                '+' => replacement.push((line.content.as_str(), newline)),
+                '+' => {
+                    charge_patch_line(&line.content, remaining, cancel)?;
+                    push_line((line.content.as_str(), newline));
+                }
                 '-' => {
                     old.next();
                 }
-                _ => replacement.extend(old.next()),
+                _ => {
+                    if let Some(line) = old.next() {
+                        push_line(line);
+                    }
+                }
             }
         }
-        search_start = replace_at + replacement.len();
-        lines.splice(replace_at..replace_end, replacement);
+        source_start = replace_end;
     }
 
-    let mut output = String::new();
-    for (index, (text, ending)) in lines.iter().enumerate() {
-        output.push_str(text);
-        if index + 1 < lines.len() || current_content.ends_with('\n') {
-            output.push_str(if ending.is_empty() { newline } else { ending });
-        }
+    for &line in &lines[source_start..] {
+        super::check_cancel(cancel).map_err(|error| error.to_string())?;
+        push_line(line);
+    }
+    if current_content.ends_with('\n') {
+        output.push_str(previous_ending);
     }
     Ok(output)
 }
@@ -296,6 +323,39 @@ pub(crate) fn apply_patch_hunks_to_content(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn insertion_only_patch_respects_cancellation() {
+        let hunks = [PatchHunk {
+            lines: vec![PatchHunkLine {
+                kind: '+',
+                content: "inserted".into(),
+            }],
+        }];
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let mut remaining = MAX_CONTEXT_SEARCH;
+        let result =
+            apply_patch_hunks_to_content("file", "original\n", &hunks, &mut remaining, &cancel);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn successive_insertions_preserve_order_and_charge_the_budget() {
+        let hunks = ["first", "second"].map(|content| PatchHunk {
+            lines: vec![PatchHunkLine {
+                kind: '+',
+                content: content.into(),
+            }],
+        });
+        let cancel = CancellationToken::new();
+        let mut remaining = 13;
+        let result =
+            apply_patch_hunks_to_content("file", "a\r\nb", &hunks, &mut remaining, &cancel);
+        assert_eq!(result.as_deref(), Ok("first\r\nsecond\r\na\r\nb"));
+        assert_eq!(remaining, 0);
+        assert!(apply_patch_hunks_to_content("file", "a\r\nb", &hunks, &mut 12, &cancel).is_err());
+    }
 
     #[test]
     fn context_search_keeps_its_byte_budget_on_repetitive_lines() {
