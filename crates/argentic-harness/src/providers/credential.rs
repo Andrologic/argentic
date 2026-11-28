@@ -5,14 +5,43 @@ use serde_json::Value;
 /// Short authentication placeholders do not participate in echo screening.
 pub const MIN_SCREENED_CREDENTIAL_BYTES: usize = 16;
 
-/// Check decoded JSON strings (values and member names), or literal text when
-/// the input is not JSON.
+/// Check literal text and every decoded JSON string, including member names.
 pub fn contains_credential(raw: &str, key: &str) -> bool {
-    key.len() >= MIN_SCREENED_CREDENTIAL_BYTES
-        && serde_json::from_str(raw).map_or_else(
-            |_| raw.contains(key),
-            |value| value_contains_credential(&value, key),
-        )
+    if key.len() < MIN_SCREENED_CREDENTIAL_BYTES {
+        return false;
+    }
+    if raw.contains(key) {
+        return true;
+    }
+
+    // Inspect strings in source order so repeated members cannot discard a value.
+    // Only escaped strings need decoding after the literal check.
+    let mut start = None;
+    let mut escaped = false;
+    let mut bytes = raw.bytes().enumerate();
+    while let Some((index, byte)) = bytes.next() {
+        match (start, byte) {
+            (None, b'"') => {
+                start = Some(index);
+                escaped = false;
+            }
+            (Some(_), b'\\') => {
+                escaped = true;
+                bytes.next();
+            }
+            (Some(open), b'"') => {
+                if escaped
+                    && serde_json::from_str::<String>(&raw[open..=index])
+                        .is_ok_and(|text| text.contains(key))
+                {
+                    return true;
+                }
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 pub(super) fn value_contains_credential(value: &Value, key: &str) -> bool {
@@ -149,6 +178,8 @@ mod tests {
         const KEY: &str = "sk-test-0123456789abcdef";
         let arguments = serde_json::json!({"headers": {KEY: "x"}}).to_string();
         assert!(contains_credential(&arguments, KEY));
+        let escaped = r#"{"headers":{"\u0073k-test-0123456789abcdef":"x"}}"#;
+        assert!(contains_credential(escaped, KEY));
 
         let mut result = serde_json::json!({"map": {KEY: 1, "[redacted]": 2}, "ok": "value"});
         redact_credential_values(&mut result, KEY);
