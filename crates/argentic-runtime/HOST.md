@@ -119,6 +119,18 @@ document. A relative URI in a message resolves against the document location,
 which for a project is the retained copy, so it reaches only inventory
 members. Attach workspace files to a project run with absolute `file:` URIs.
 
+The native file reader has a 30-second timeout. Path resolution and the
+metadata checks that precede the supervised reader run outside that timeout.
+If a network filesystem stops responding, for example on a hard-mounted NFS
+share, a read and Stop for that work can block until the filesystem responds.
+Hosts should keep workspaces and content sources on local filesystems.
+
+The Argentic `skill` tool returns each text or JSON companion in full up to
+50 KiB (51,200 UTF-8 bytes) and 2,000 lines. The tool returns `INPUT_LIMIT`
+if the text exceeds either limit or the file exceeds the native reader's
+10 MiB cap. It creates no overflow artifact in these cases.
+The regular `read` tool supports pagination within its own approved directories.
+
 A folder and its archive select the same project files. Both apply the
 archive name rules, including the refusal of `.git`, `.env` and `.env.*`
 in skill trees. Opening a folder or its `agsdl.json` pins the root directory
@@ -358,13 +370,24 @@ Subsequent HTTP requests carry the negotiated version. On shutdown Argentic
 gives a stateful server up to two seconds to accept a session DELETE at the
 same pinned endpoint. The DELETE carries the protocol version when known.
 Argentic relies on the tool's terminal response to confirm that a dispatched
-remote call ended.
+remote call ended. A legacy SSE stream can resume with a GET from the last
+complete event ID. Each stream allows up to three consecutive resumes without
+a new event or an advancing cursor. Heartbeats and incomplete events do not
+reset this limit. Argentic reports a transport failure if the limit is exhausted.
 
 Remote DNS resolution and HTTP connection establishment each have a
 five-second limit. Remote initialization and tool discovery each have a
 ten-second limit, including the initialized notification and all tool list
 pages respectively. A tool handoff has a separate five-second limit for both
-HTTP and stdio.
+HTTP and stdio. A direct HTTP tool dispatch, continuation or form answer
+rechecks the live policy before handing its body to the transport. Stop and
+budget expiry interrupt acquisition of the policy leases. The leases are
+released at handoff, before waiting for the HTTP response. Handoff is the
+point where the transport has taken the body: a revocation that commits after
+it does not recall bytes the HTTP client is already writing. Waiting for the
+leases does not count against the five-second handoff limit; it lasts only
+while a policy writer holds the lock, and the dispatch then uses the policy
+that writer committed.
 
 `HostContext::with_remote_mcp_tool_budget_ms(NonZeroU64)` sets the host's
 default budget for remote MCP tools. It defaults to 60 seconds. A direct call
