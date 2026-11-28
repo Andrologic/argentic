@@ -692,29 +692,41 @@ objects inherit the private grants of their parent.
 
 To migrate incompatible storage and keep its run history, stop every host
 using it and copy the data into a new root that is private before it holds
-any data. Run these commands in `cmd.exe` as the data owner. The new
-directory is empty while it still has its parent's grants; `icacls` then
-removes them and grants only the current user. `robocopy /COPY:DAT` copies
-data, attributes and timestamps but not security, so every copied file and
-directory inherits the private grants of the new root.
+any data. Before copying, verify that the old root and its contents contain no
+reparse points, including junctions and symbolic links. Save these commands
+as a `.bat` file and run it from a non-elevated Command Prompt under the same
+Windows account that will run the host. Choose a destination that does not
+exist yet, under an existing NTFS directory that other accounts cannot modify.
+The script stops at the first failure.
 
 ```bat
-set old=C:\absolute\private-host-data
-set new=C:\absolute\private-host-data-migrated
-mkdir "%new%"
-icacls "%new%" /inheritance:r /grant:r "%USERNAME%:(OI)(CI)F"
+@echo off
+set "old=C:\absolute\private-host-data"
+set "new=C:\absolute\private-host-data-migrated"
+for /f "tokens=2 delims=," %%s in ('whoami /user /fo csv /nh') do set "sid=%%~s"
+if not defined sid exit /b 1
+mkdir "%new%" || exit /b 1
+icacls "%new%" /inheritance:r /grant:r "*%sid%:(OI)(CI)F" || exit /b 1
+icacls "%new%" /setowner "*%sid%" || exit /b 1
 robocopy "%old%" "%new%" /E /COPY:DAT /DCOPY:DAT /XJ /R:0 /W:0
+if errorlevel 8 exit /b 1
 ```
 
-`robocopy` exit codes below 8 mean success. Start the host with
-`--data "%new%"`. Keep the old directory only under access controls
-appropriate for its contents, then delete it. Do not repair the old tree in
-place: `icacls /reset` first restores the parent's grants on every file, and
+The new directory is empty while it still has its parent's grants; `icacls`
+then removes them, grants only the current account's SID and makes that
+account the owner, which the host requires for the root. `robocopy /COPY:DAT`
+copies data, attributes and timestamps but not security, so every copied
+file and directory inherits the private grants of the new root. A `robocopy`
+exit code of 8 or greater means at least one copy failed; review any extra or
+mismatched entries it reports before starting the host with `--data` set to
+the new path. Keep the old directory only under access controls appropriate
+for its contents, then delete it. Do not repair the old tree in place:
+`icacls /reset` first restores the parent's grants on every file, and
 `icacls /inheritance:r /grant:r` leaves explicit grants for other accounts.
-Moving files instead of copying them keeps their old DACLs. To start a new
-run history instead, move the old directory away and start the host with the
-original `--data` path absent; it creates a private root and a fresh
-database. [Microsoft's icacls reference](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/icacls)
+Moving files within the same NTFS volume can preserve their old DACLs. To
+start a new run history instead, move the old directory away and start the
+host with the original `--data` path absent; it creates a private root and a
+fresh database. [Microsoft's icacls reference](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/icacls)
 
 The official private Codex profile is rooted at the explicit `--data` directory:
 `native-engines/codex-v1`, with the isolated context in `native-contexts/codex-v1`.
