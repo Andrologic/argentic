@@ -165,28 +165,48 @@ impl HostExecutor030 for CallExecutor030 {
                                 }
                             }
                             Err(error) => {
-                                if control.stop.is_cancelled()
-                                    || flow::inspect_run(host.flow030(), &host, &pool, &owner)
-                                        .await?
-                                        .flow
-                                        .state
-                                        .stopping
-                                {
-                                    let clock = host
-                                        .flow030()
-                                        .humans
-                                        .broker(&host, &pool, owned_attempt.identity())
-                                        .await?;
-                                    calls::stop_before_launch030(
-                                        &pool,
-                                        &authority,
-                                        &owned_attempt,
-                                        Some((&host, &clock)),
-                                    )
-                                    .await?;
-                                    return Ok(None);
+                                if !control.stop.is_cancelled() {
+                                    let state =
+                                        flow::inspect_run(host.flow030(), &host, &pool, &owner)
+                                            .await?
+                                            .flow
+                                            .state;
+                                    let work = owned_attempt.work();
+                                    // A branch Stop takes effect before the supervisor signals it.
+                                    if !state.stopping
+                                        && !state.activations.iter().any(|a| {
+                                            a.id == work.activation_id
+                                                && a.start_effect_id.as_ref()
+                                                    == Some(&work.start_effect_id)
+                                                && a.instance_id == work.agent_instance_id
+                                                && a.stop_effect_id.is_some()
+                                        })
+                                    {
+                                        return Err(error);
+                                    }
                                 }
-                                return Err(error);
+                                let clock = host
+                                    .flow030()
+                                    .humans
+                                    .broker(&host, &pool, owned_attempt.identity())
+                                    .await?;
+                                match calls::stop_before_launch030(
+                                    &pool,
+                                    &authority,
+                                    &owned_attempt,
+                                    Some((&host, &clock)),
+                                )
+                                .await?
+                                {
+                                    calls::CallSettlement030::Terminal { .. } => return Ok(None),
+                                    calls::CallSettlement030::Diagnostic { .. } => {
+                                        return Err(failure(
+                                            "UNCERTAIN",
+                                            "call",
+                                            "Call completion has a diagnostic",
+                                        ));
+                                    }
+                                }
                             }
                         };
                         let joined = JoinedCall030::from_native(owned_attempt, end, control);
@@ -195,6 +215,10 @@ impl HostExecutor030 for CallExecutor030 {
                     .await;
                     host.flow030().supervisors.wake(&owner.system_start_id);
                     let _ = send.send(result);
+                    #[cfg(test)]
+                    host.flow030()
+                        .operator_test_yield("call.worker_finished")
+                        .await;
                 })
                 .await?;
             #[cfg(test)]
