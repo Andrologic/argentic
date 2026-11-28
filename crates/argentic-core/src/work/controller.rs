@@ -35,6 +35,10 @@ pub(crate) struct Controller {
     /// completion. Set by `evaluate_journal` from the journal it replays, so
     /// replay reproduces each decision.
     pub(super) journal_bytes: usize,
+    /// Bytes of the work envelope every transition input carries
+    /// (`work_envelope_bytes`). Fixed when the work is admitted, so replay
+    /// measures the same value.
+    pub(super) envelope_bytes: usize,
 }
 fn decision(kind: &str) -> Value {
     o([("kind", s(kind))])
@@ -134,6 +138,7 @@ impl Controller {
             events: HashMap::new(),
             operations: HashMap::new(),
             journal_bytes: 0,
+            envelope_bytes: 0,
         })
     }
     #[cfg(test)]
@@ -277,6 +282,7 @@ impl Controller {
     /// journaled bytes. Once a result is accepted (`output`), the physical end
     /// journals and returns it again in the finished receipt, so that is the
     /// largest later transition. Every other later event must fit the margin.
+    /// Every transition input also carries the work envelope.
     fn transport_bytes(
         &self,
         event: &Value,
@@ -299,7 +305,7 @@ impl Controller {
             .stringify();
             encoded_len(&finished, 2) + encoded_len(&finished, 1)
         });
-        journal + returned.max(end) + WORK_TRANSITION_MARGIN_BYTES
+        journal + returned.max(end) + self.envelope_bytes + WORK_TRANSITION_MARGIN_BYTES
     }
     /// Whether accepting this candidate would make a later transition of this
     /// work exceed the runtime's work transport. Refusing here lets the model

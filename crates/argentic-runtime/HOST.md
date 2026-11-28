@@ -232,17 +232,25 @@ the submit event, the accepted and the finished receipts, and once more in its
 response, and twice more with a completion check. A submission that would
 make it exceed the limit, less a margin of
 `argentic_core::WORK_TRANSITION_MARGIN_BYTES` (1,000,000 bytes) for later
-events and receipt fields, is a submission correction (`SIZE` at `/results`)
-for the model. With an empty journal and no completion check, this admits
-1,749,850 bytes of plain-text results; about 1.15 MB with a completion check.
-Corrected submissions and visible text already journaled reduce it. The
-journal nests results three times in JSON strings, so each quote or
-backslash counts up to eight times.
+events and receipt fields and less the work envelope, is a submission
+correction (`SIZE` at `/results`) for the model. The work envelope
+(`argentic_core::work_envelope_bytes`) is what every transition input carries
+besides the journal and the event: the work context, the submission contract
+(which holds the agent's description, for example) and the controller
+options. With an empty journal, no completion check and no envelope, this
+admits 1,749,850 bytes of plain-text results; about 1.15 MB with a completion
+check. The envelope, corrected submissions and visible text already
+journaled reduce it. The journal nests results three times in JSON strings,
+so each quote or backslash counts up to eight times. The host refuses to
+admit a work whose envelope exceeds `argentic_core::MAX_WORK_ENVELOPE_BYTES`
+(6,999,000 bytes) with `INPUT_LIMIT`, so the envelope and the margin always
+leave room for the work's first event, or the stop that replaces it, and its
+physical end.
 
 Past that bound the work fails rather than the run. The host does not give
 the controller a provider event that the journal cannot hold with that margin
-(`argentic_core::work_event_fits`), for example a submission after corrected
-ones filled the journal: it stops the work with `OUTPUT_LIMIT` instead,
+and the work envelope (`argentic_core::work_event_fits`), for example a
+submission after corrected ones filled the journal: it stops the work with `OUTPUT_LIMIT` instead,
 journaled as a stop event like a timeout. The controller stops the work with
 `OUTPUT_LIMIT` itself when a transition would leave a later one beyond the
 transport, for example visible text after an acceptance, which the final

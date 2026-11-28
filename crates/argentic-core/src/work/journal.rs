@@ -3,8 +3,14 @@ use crate::argentic_core::{
     contract,
     exact::BigInteger,
     native::{a, JsonDecoder},
-    resource::encoded_len,
+    resource::{encoded_len, work_envelope_bytes},
 };
+/// `envelope_bytes` is the work envelope every transition input carries
+/// (`work_envelope_bytes`).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "A transition binds its journal, event, owner and the work's fixed inputs"
+)]
 pub(crate) fn evaluate_journal(
     state_json: &Value,
     expected_revision: &Value,
@@ -12,6 +18,7 @@ pub(crate) fn evaluate_journal(
     owner: &Value,
     contract: &Value,
     options: &Value,
+    envelope_bytes: usize,
     decoder: &impl JsonDecoder,
 ) -> Result<Value> {
     let revision = native_string(expected_revision);
@@ -41,6 +48,7 @@ pub(crate) fn evaluate_journal(
     }
     let mut entries = vec![];
     let mut controller = Controller::new(owner, contract, options)?;
+    controller.envelope_bytes = envelope_bytes;
     // What the journal so far takes in a work-broker completion, where it is
     // a JSON string. The controller bounds an accepted result by it.
     controller.journal_bytes =
@@ -137,6 +145,11 @@ pub(crate) fn evaluate_host(input: &Value, decoder: &impl JsonDecoder) -> Result
     }
     let contract = contract::copy(&parse(decoder, input.get("contractJson"))?)?;
     let options = parse(decoder, input.get("optionsJson"))?;
+    let envelope = work_envelope_bytes(
+        &context.stringify(),
+        &text(input.get("contractJson"))?.lossy(),
+        &text(input.get("optionsJson"))?.lossy(),
+    );
     evaluate_journal(
         input.get("stateJson"),
         input.get("expectedRevision"),
@@ -144,6 +157,7 @@ pub(crate) fn evaluate_host(input: &Value, decoder: &impl JsonDecoder) -> Result
         &owner,
         &contract,
         &options,
+        envelope,
         decoder,
     )
 }
@@ -206,6 +220,7 @@ mod tests {
                 &owner,
                 &contract,
                 &options,
+                0,
                 &decoder,
             )
         };
@@ -301,6 +316,7 @@ mod tests {
                 &owner,
                 &contract,
                 &options,
+                0,
                 &decoder,
             )
             .unwrap();
@@ -365,21 +381,48 @@ mod tests {
         largest: usize,
         /// Whether the host guard applies (`work_event_fits`).
         guard: bool,
+        /// The context, contract and options every transition input carries
+        /// (`work_envelope_bytes`).
+        envelope: usize,
     }
     impl Work {
         fn new() -> Self {
+            Self::with_description(0)
+        }
+        /// A work whose agent has a description of `bytes` bytes, which the
+        /// submission contract carries to every transition.
+        fn with_description(bytes: usize) -> Self {
+            use crate::argentic_core::resource::encoded_len;
             let decoder = Decoder(|raw| Ok(raw.to_owned()));
             let parse = |raw: &str| decoder.parse(&Text::from(raw)).unwrap();
+            let agent = format!(
+                r#"{{"description":"{}","results":{{"data":{{"required":true,"mediaType":"application/json"}}}}}}"#,
+                "d".repeat(bytes)
+            );
+            let contract = o([
+                ("version", s("macro-agsdl-agent-work/030")),
+                ("agentJson", s(agent)),
+                ("choices", Value::Null),
+                ("instructionsByChoice", o([])),
+                ("defaultInstructions", s("none")),
+                ("maxCorrections", s("2")),
+                ("completionCheck", Value::Null),
+                ("timeoutMs", Value::Null),
+                ("answerTimeoutMs", Value::Null),
+                ("planFirst", Value::Null),
+            ]);
+            let options =
+                r#"{"checkTimeoutMs":"1000","maxCheckOutputBytes":4096,"enforcedPlanLock":false}"#;
+            let context = r#"{"owner":{"systemStartId":"test","ownerEpoch":"epoch"},"work":{"systemStartId":"test","flowInvocationId":"flow","activationId":"work","step":["task"],"agentInstanceId":"instance"},"permissionsJson":"{}","scopeJson":"{}","registryVersion":"registry"}"#;
             Self {
                 owner: parse(
                     r#"{"systemStartId":"test","activationId":"work","agentInstanceId":"instance","ownerEpoch":"epoch"}"#,
                 ),
-                contract: parse(
-                    r#"{"version":"macro-agsdl-agent-work/030","agentJson":"{\"results\":{\"data\":{\"required\":true,\"mediaType\":\"application/json\"}}}","choices":null,"instructionsByChoice":{},"defaultInstructions":"none","maxCorrections":"2","completionCheck":null,"timeoutMs":null,"answerTimeoutMs":null,"planFirst":null}"#,
-                ),
-                options: parse(
-                    r#"{"checkTimeoutMs":"1000","maxCheckOutputBytes":4096,"enforcedPlanLock":false}"#,
-                ),
+                envelope: context.len()
+                    + encoded_len(&contract.stringify(), 1)
+                    + encoded_len(options, 1),
+                contract,
+                options: parse(options),
                 state: r#"{"format":"macro-agsdl-work-journal/1","events":[]}"#.into(),
                 revision: 0,
                 largest: 0,
@@ -399,10 +442,10 @@ mod tests {
                 .stringify()
             };
             let mut event_json = envelope(event);
-            if self.guard && !work_event_fits(&self.state, &event_json) {
+            if self.guard && !work_event_fits(&self.state, &event_json, self.envelope) {
                 event_json = envelope(o([("kind", s("stop")), ("reason", s("OUTPUT_LIMIT"))]));
             }
-            let input = encoded_len(&self.state, 1) + encoded_len(&event_json, 1);
+            let input = encoded_len(&self.state, 1) + encoded_len(&event_json, 1) + self.envelope;
             let next = evaluate_journal(
                 &s(self.state.clone()),
                 &s(self.revision.to_string()),
@@ -410,6 +453,7 @@ mod tests {
                 &self.owner,
                 &self.contract,
                 &self.options,
+                self.envelope,
                 &decoder,
             )
             .unwrap();
@@ -553,5 +597,75 @@ mod tests {
         let end = work.end();
         assert!(end.get("outcome").eq_str("success"), "{}", end.stringify());
         assert!(work.largest < MAX_WORK_TRANSITION_BYTES, "{}", work.largest);
+    }
+
+    #[test]
+    fn the_output_limit_stop_fits_beside_a_large_submission_contract() {
+        use crate::argentic_core::resource::MAX_WORK_TRANSITION_BYTES;
+        // Every transition input carries the submission contract, here with
+        // a 1,250,000-byte agent description. Two visible texts of quotes,
+        // which the journal nests once more than the event, fill it to about
+        // 6.9 MB, then a third does not fit: the stop that replaces it, and
+        // the physical end, must still fit with the contract. They used to
+        // exceed the transport, so the work broker refused them and the work
+        // could not fail with OUTPUT_LIMIT.
+        let mut work = Work::with_description(1_250_000);
+        let mut stopped = false;
+        for (id, text) in [
+            ("a", "\"".repeat(430_000)),
+            ("b", "\"".repeat(430_000)),
+            ("c", "y".repeat(200_000)),
+        ] {
+            let decision = work.emit(
+                id,
+                o([
+                    ("kind", s("visibleText")),
+                    ("messageId", s(id)),
+                    ("textParts", a([s(text)])),
+                ]),
+            );
+            stopped |= decision.get("kind").eq_str("stopping");
+            assert!(
+                work.largest <= MAX_WORK_TRANSITION_BYTES,
+                "{id}: {}",
+                work.largest
+            );
+        }
+        assert!(stopped);
+        let end = work.end();
+        assert!(
+            end.get("code").eq_str("OUTPUT_LIMIT"),
+            "{}",
+            end.stringify()
+        );
+        assert!(
+            work.largest <= MAX_WORK_TRANSITION_BYTES,
+            "{}",
+            work.largest
+        );
+
+        // At the largest envelope a host admits, the first event's stop and
+        // the physical end still fit.
+        use crate::argentic_core::resource::MAX_WORK_ENVELOPE_BYTES;
+        let base = Work::new().envelope;
+        let mut work = Work::with_description(MAX_WORK_ENVELOPE_BYTES - base);
+        assert_eq!(work.envelope, MAX_WORK_ENVELOPE_BYTES);
+        let text = work.text("first", 100_000);
+        assert!(
+            text.get("code").eq_str("OUTPUT_LIMIT"),
+            "{}",
+            text.stringify()
+        );
+        let end = work.end();
+        assert!(
+            end.get("code").eq_str("OUTPUT_LIMIT"),
+            "{}",
+            end.stringify()
+        );
+        assert!(
+            work.largest <= MAX_WORK_TRANSITION_BYTES,
+            "{}",
+            work.largest
+        );
     }
 }

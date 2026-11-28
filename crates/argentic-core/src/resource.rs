@@ -54,22 +54,41 @@ pub const MAX_CALL_OUTPUT_BYTES: usize = 3_500_000;
 /// It matches the runtime's 8,000,000-byte work transport limit.
 pub const MAX_WORK_TRANSITION_BYTES: usize = 8_000_000;
 /// Part of [`MAX_WORK_TRANSITION_BYTES`] a submission may not use when it is
-/// accepted. It covers what the acceptance cannot measure yet: the ticket and
-/// receipt fields, the contract in the input, later journal events (visible
-/// text, a completion check's bounded output, the physical end) and the
-/// visible text they add to the final receipt.
+/// accepted, besides the work envelope ([`work_envelope_bytes`]). It covers
+/// what the acceptance cannot measure yet: the ticket and receipt fields,
+/// later journal events (visible text, a completion check's bounded output,
+/// the physical end) and the visible text they add to the final receipt.
 pub const WORK_TRANSITION_MARGIN_BYTES: usize = 1_000_000;
+/// Largest work envelope ([`work_envelope_bytes`]) a host may admit. With an
+/// empty journal and [`WORK_TRANSITION_MARGIN_BYTES`], it stays within
+/// [`MAX_WORK_TRANSITION_BYTES`], so the first event of the work, or the
+/// `OUTPUT_LIMIT` stop that replaces it, and the physical end always fit the
+/// work transport.
+pub const MAX_WORK_ENVELOPE_BYTES: usize = 6_999_000;
+/// Bytes every transition input of a work carries besides its journal and
+/// event: the work context as JSON (`context_json`), and the submission
+/// contract and the controller options as JSON strings (`contractJson`,
+/// `optionsJson`). The agent's description, for example, is part of the
+/// contract. These fields are fixed when the work is admitted, so every
+/// transition and every replay of the work measure the same envelope.
+pub fn work_envelope_bytes(context_json: &str, contract_json: &str, options_json: &str) -> usize {
+    context_json.len() + encoded_len(contract_json, 1) + encoded_len(options_json, 1)
+}
 /// Whether `event_json` can enter the work journal `state_json` while every
 /// later transition of that work stays within [`MAX_WORK_TRANSITION_BYTES`].
 /// The journal carries the event once more nested (as `eventJson` in the
-/// journal, itself a string in the transition); [`WORK_TRANSITION_MARGIN_BYTES`]
-/// covers this event's receipt and the small events that end the work. An
-/// event that does not fit is not given to the work controller: the host
-/// stops the work with `OUTPUT_LIMIT` instead, so the work fails and its
-/// step's error handling applies, rather than a transition the work broker
-/// refuses, which interrupts the run.
-pub fn work_event_fits(state_json: &str, event_json: &str) -> bool {
-    encoded_len(state_json, 1) + encoded_len(event_json, 2) + WORK_TRANSITION_MARGIN_BYTES
+/// journal, itself a string in the transition); every transition input also
+/// carries the work's `envelope_bytes` ([`work_envelope_bytes`]), and
+/// [`WORK_TRANSITION_MARGIN_BYTES`] covers this event's receipt and the small
+/// events that end the work. An event that does not fit is not given to the
+/// work controller: the host stops the work with `OUTPUT_LIMIT` instead, so
+/// the work fails and its step's error handling applies, rather than a
+/// transition the work broker refuses, which interrupts the run.
+pub fn work_event_fits(state_json: &str, event_json: &str, envelope_bytes: usize) -> bool {
+    encoded_len(state_json, 1)
+        + encoded_len(event_json, 2)
+        + envelope_bytes
+        + WORK_TRANSITION_MARGIN_BYTES
         <= MAX_WORK_TRANSITION_BYTES
 }
 /// Bytes of `text` as a JSON string, with its delimiters and escapes, as
