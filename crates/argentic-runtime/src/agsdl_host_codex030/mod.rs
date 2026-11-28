@@ -2017,7 +2017,7 @@ for line in sys.stdin:
    print(json.dumps({'id':i,'result':result}),flush=True)
    if envelope is None: continue
    if '_mcp' in envelope:
-    import urllib.request
+    import http.client, urllib.request
     servers=settings.get('mcp_servers', {})
     mcp=envelope.pop('_mcp')
     assert sorted(servers)==sorted(mcp)
@@ -2040,7 +2040,10 @@ for line in sys.stdin:
       except urllib.error.HTTPError as error:
        assert error.code==503
       except urllib.error.URLError as error:
-       assert isinstance(error.reason, ConnectionRefusedError)
+       assert isinstance(error.reason, (ConnectionRefusedError, ConnectionResetError))
+      except (ConnectionResetError, http.client.RemoteDisconnected):
+       # Shutdown can close a connection accepted just before the listener stops.
+       pass
       else:
        raise AssertionError('MCP admission remained open after budget expiry')
    if envelope.pop('_waitForSteer', False):
