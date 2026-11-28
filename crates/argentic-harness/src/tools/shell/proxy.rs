@@ -1170,6 +1170,10 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), live.checking.notified())
             .await
             .unwrap();
+        // The refresh now waits on the held policy lock, so no timer matters
+        // any more. Paused time would auto-advance past the read timeout while
+        // the runtime idles on real socket I/O, so let it run in real time.
+        tokio::time::resume();
         for (mut client, mut upstream) in tunnels {
             upstream.write_u8(43).await.unwrap();
             assert_eq!(
