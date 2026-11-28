@@ -727,9 +727,10 @@ impl Executor {
                 work_cancel,
             )
             .await;
+        // The engine joins this owner before routing. Confirm any blocking
+        // tool workers have stopped even if they outlasted the harness's grace.
+        report.physical_end.wait_for_workers().await;
         drop(harness);
-        // RunReport is available only after the provider stream and all tool
-        // workers have ended. The engine joins this owner before routing.
         // Store the history before cleanup so a cleanup failure keeps it.
         if continuous {
             let idle = session::IdleHistory::sleep(report.messages.into_iter().skip(1).collect());

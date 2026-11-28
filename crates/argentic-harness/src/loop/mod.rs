@@ -88,16 +88,32 @@ pub struct RunReport {
     pub messages: Vec<Message>,
 }
 
-/// Local proof that the provider stream and all tracked tool workers have
-/// stopped. Only the host can turn this into a durable AgSDL join receipt.
+/// Local shutdown status. Only the host can turn confirmed shutdown into
+/// a durable AgSDL join receipt.
 #[derive(Debug)]
 pub struct PhysicalEnd {
     forced: bool,
+    pending_workers: Option<TaskTracker>,
 }
 
 impl PhysicalEnd {
     pub fn forced(&self) -> bool {
         self.forced
+    }
+
+    /// Whether the tracked tool workers have all stopped.
+    pub fn workers_joined(&self) -> bool {
+        self.pending_workers
+            .as_ref()
+            .is_none_or(TaskTracker::is_empty)
+    }
+
+    /// Wait for any workers that outlasted the grace period. Blocking calls
+    /// in the OS can delay this wait indefinitely.
+    pub async fn wait_for_workers(&self) {
+        if let Some(tracker) = &self.pending_workers {
+            tracker.wait().await;
+        }
     }
 }
 
@@ -352,8 +368,19 @@ impl Harness {
             ..Budget::default()
         }));
         let output = ToolOutput::for_work(self.provider_credential.as_deref());
-        self.run_with_budget(work, port, steer, parent, (budget, output), turns)
-            .await
+        self.run_with_budget(
+            work,
+            port,
+            steer,
+            parent,
+            RunResources {
+                budget,
+                output,
+                parent_tracker: None,
+            },
+            turns,
+        )
+        .await
     }
 
     fn run_with_budget<'a>(
@@ -362,20 +389,25 @@ impl Harness {
         port: &'a dyn WorkPort,
         steer: mpsc::Receiver<Steer>,
         parent: CancellationToken,
-        (budget, output): (Arc<Mutex<Budget>>, ToolOutput),
+        RunResources {
+            budget,
+            output,
+            parent_tracker,
+        }: RunResources<'a>,
         turn_limit: u32,
     ) -> futures::future::BoxFuture<'a, RunReport> {
         Box::pin(async move {
             let cancel = parent.child_token();
             let _cancel_on_drop = cancel.clone().drop_guard();
-            let tracker = TaskTracker::new();
+            let owned_tracker = TaskTracker::new();
+            let tracker = parent_tracker.unwrap_or(&owned_tracker);
             let tool_choice_rejected = AtomicU8::new(0);
             let mut instance = Instance {
                 harness: self,
                 port,
                 steer,
                 cancel: &cancel,
-                tracker: &tracker,
+                tracker,
                 text: String::new(),
                 artifacts: Vec::new(),
                 corrections: 0,
@@ -398,7 +430,7 @@ impl Harness {
                 turn_limit,
             };
             let grace = Duration::from_millis(u64::from(self.settings.limit("cancelGraceMs")));
-            let (outcome, deadline, mut forced) = {
+            let (outcome, mut deadline, mut forced) = {
                 let future = instance.execute(&mut work);
                 tokio::pin!(future);
                 tokio::select! {
@@ -418,7 +450,11 @@ impl Harness {
                     Some(deadline) => tokio::time::timeout_at(deadline, &mut settlement).await,
                     None => tokio::select! {
                         biased;
-                        _ = cancel.cancelled() => tokio::time::timeout(grace, &mut settlement).await,
+                        _ = cancel.cancelled() => {
+                            let stop_deadline = tokio::time::Instant::now() + grace;
+                            deadline = Some(stop_deadline);
+                            tokio::time::timeout_at(stop_deadline, &mut settlement).await
+                        },
                         result = &mut settlement => Ok(result),
                     },
                 };
@@ -446,8 +482,18 @@ impl Harness {
             cancel.cancel();
             instance.steer.close();
             while instance.steer.try_recv().is_ok() {}
-            tracker.close();
-            tracker.wait().await;
+            let mut pending_workers = None;
+            if parent_tracker.is_none() {
+                tracker.close();
+                let deadline = deadline.unwrap_or_else(|| tokio::time::Instant::now() + grace);
+                if tokio::time::timeout_at(deadline, tracker.wait())
+                    .await
+                    .is_err()
+                {
+                    forced = true;
+                    pending_workers = Some(tracker.clone());
+                }
+            }
             // Once a tool result is recorded, keep its batch paired in history.
             if matches!(outcome, Err(Failure::Cancelled))
                 || work.messages.len() > instance.history_end + 1
@@ -459,7 +505,10 @@ impl Harness {
             compaction::bound_history(&mut work.messages, instance.protected_prefix);
             RunReport {
                 outcome,
-                physical_end: PhysicalEnd { forced },
+                physical_end: PhysicalEnd {
+                    forced,
+                    pending_workers,
+                },
                 artifacts: instance.artifacts,
                 messages: work.messages,
             }
@@ -468,6 +517,12 @@ impl Harness {
 }
 
 const PLAN_REQUIRED: &str = r#"{"error":"Present a plan using the plan tool before proceeding."}"#;
+
+struct RunResources<'a> {
+    budget: Arc<Mutex<Budget>>,
+    output: ToolOutput,
+    parent_tracker: Option<&'a TaskTracker>,
+}
 
 #[derive(Default)]
 struct Budget {
@@ -643,7 +698,7 @@ impl Instance<'_> {
             if !self.plan_locked && !extensions_ready {
                 self.harness
                     .registry
-                    .prepare_extensions(self.tracker)
+                    .prepare_extensions(self.cancel)
                     .await
                     .map_err(Failure::Port)?;
                 let extensions = self.harness.registry.extension_definitions();
@@ -1159,8 +1214,7 @@ impl Instance<'_> {
             self.active()?;
             for (call, output) in batch.iter().zip(outputs) {
                 let content = match output.and_then(|mut page| {
-                    if let Some(overflow) = page.overflow.take() {
-                        let file = self.output.accept(overflow).map_err(|e| e.to_string())?;
+                    if let Some(file) = self.output.accept(&mut page).map_err(|e| e.to_string())? {
                         self.artifacts.push(Artifact {
                             turn,
                             call_id: call.id.clone(),

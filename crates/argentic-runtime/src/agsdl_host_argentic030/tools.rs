@@ -3,7 +3,7 @@ use argentic_harness::{
     tools::{Extensions, Page, ToolOutput, SKILL},
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use serde::Deserialize;
+use serde::{ser::SerializeMap, Deserialize, Serialize, Serializer};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, sync::Arc};
@@ -21,11 +21,16 @@ pub(super) struct Tools {
     sources: Arc<Mutex<Sources030>>,
     skills: Vec<SkillDescriptor>,
     loaded: Mutex<BTreeMap<String, LoadedSkill>>,
-    setup: Mutex<Option<futures::future::BoxFuture<'static, HostResult<Equipment>>>>,
+    setup: Mutex<Option<Setup>>,
     mcp: OnceCell<McpTools>,
     failure: std::sync::Mutex<Option<crate::persistence::dto::EngineFailure>>,
     cancel: CancellationToken,
     credential: Option<String>,
+}
+
+struct Setup {
+    started: bool,
+    future: futures::future::BoxFuture<'static, HostResult<McpTools>>,
 }
 
 struct McpTools {
@@ -86,6 +91,52 @@ fn mcp_aliases_distinguish_pairs_across_rediscovery() {
 
 const SKILL_OUTPUT_MAX_BYTES: usize = 50 * 1024;
 const SKILL_RESOURCE_MAX_LINES: usize = 2000;
+
+fn mcp_result_page(reply: &Value, output: &ToolOutput, scope: &str) -> Result<Page, String> {
+    struct StatusFirst<'a>(&'a Value);
+
+    impl Serialize for StatusFirst<'_> {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            if let Some((fields, status)) = self
+                .0
+                .as_object()
+                .and_then(|fields| fields.get("isError").map(|status| (fields, status)))
+            {
+                let mut map = serializer.serialize_map(Some(fields.len()))?;
+                map.serialize_entry("isError", status)?;
+                for (key, value) in fields.iter().filter(|(key, _)| key.as_str() != "isError") {
+                    map.serialize_entry(key, value)?;
+                }
+                map.end()
+            } else {
+                self.0.serialize(serializer)
+            }
+        }
+    }
+
+    // The preview can end mid-document. Keep the explicit status in its prefix.
+    let text = serde_json::to_string(&StatusFirst(reply)).map_err(|error| error.to_string())?;
+    output
+        .one_shot(&text, scope)
+        .map_err(|error| error.to_string())
+}
+
+#[test]
+fn mcp_preview_keeps_explicit_status_before_long_content() {
+    for is_error in [true, false] {
+        let reply = json!({
+            "content": [{"type": "text", "text": "é".repeat(30 * 1024)}],
+            "isError": is_error,
+        });
+        let page = mcp_result_page(&reply, &ToolOutput::default(), "mcp-call").unwrap();
+        assert!(page
+            .text
+            .starts_with(&format!(r#"{{"isError":{is_error},"content":["#)));
+        assert!(page.next_cursor.is_none());
+        let full = std::fs::read(page.overflow.unwrap().path()).unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&full).unwrap(), reply);
+    }
+}
 
 fn skill_resource_limit_error() -> String {
     format!(
@@ -165,11 +216,27 @@ impl Tools {
         cancel: CancellationToken,
         credential: Option<String>,
     ) -> Self {
+        let future = Box::pin(async move {
+            let equipment = setup.await?;
+            match Self::catalogue_mcp(&equipment) {
+                Ok(catalogue) => Ok(McpTools {
+                    equipment,
+                    catalogue,
+                }),
+                Err(error) => {
+                    equipment.close().await?;
+                    Err(error)
+                }
+            }
+        });
         Self {
             sources,
             skills,
             loaded: Mutex::new(BTreeMap::new()),
-            setup: Mutex::new(Some(setup)),
+            setup: Mutex::new(Some(Setup {
+                started: false,
+                future,
+            })),
             mcp: OnceCell::new(),
             failure: std::sync::Mutex::new(None),
             cancel,
@@ -178,6 +245,12 @@ impl Tools {
     }
 
     pub async fn close(self) -> HostResult<()> {
+        if let Some(setup) = self.setup.into_inner().filter(|setup| setup.started) {
+            // Stop dropped prepare before discovery completed. Resume the
+            // cancelled discovery so it can close and join any sessions it opened.
+            self.cancel.cancel();
+            return setup.future.await?.equipment.close().await;
+        }
         match self.mcp.into_inner() {
             Some(mcp) => mcp.equipment.close().await,
             None => self.failure.into_inner().unwrap().map_or(Ok(()), Err),
@@ -239,24 +312,16 @@ impl Tools {
 
 #[async_trait::async_trait]
 impl Extensions for Tools {
-    async fn prepare(&self) -> Result<(), String> {
-        let Some(setup) = self.setup.lock().await.take() else {
+    async fn prepare(&self, _cancel: &CancellationToken) -> Result<(), String> {
+        // Discovery already uses the runtime's work token, the parent of
+        // the harness token, so Stop also reaches the equipment during close.
+        let mut slot = self.setup.lock().await;
+        let Some(setup) = slot.as_mut() else {
             return Ok(());
         };
-        let result = async {
-            let equipment = setup.await?;
-            match Self::catalogue_mcp(&equipment) {
-                Ok(catalogue) => Ok(McpTools {
-                    equipment,
-                    catalogue,
-                }),
-                Err(error) => {
-                    equipment.close().await?;
-                    Err(error)
-                }
-            }
-        }
-        .await;
+        setup.started = true;
+        let result = setup.future.as_mut().await;
+        *slot = None;
         match result {
             Ok(tools) => self
                 .mcp
@@ -311,9 +376,7 @@ impl Extensions for Tools {
             if let Some(key) = &self.credential {
                 redact_credential_values(&mut reply, key);
             }
-            return output
-                .one_shot(&reply.to_string(), &call.id)
-                .map_err(|error| error.to_string());
+            return mcp_result_page(&reply, output, &call.id);
         }
         if self.skills.is_empty() {
             return Err("No skill is selected for this work".into());

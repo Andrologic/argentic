@@ -185,12 +185,18 @@ response data per provider turn, including error bodies and SSE comments.
    `max_corrections = 2` when the document omits it. Hooks added with
    `with_hook` run in registration order.
 
-The work uses a child cancellation token. The runner gives cooperative
-shutdown a grace period, then drops the provider or hook future and waits
-for tracked filesystem and shell jobs. `RunReport::physical_end` is returned after
-the workers exit. A blocked kernel filesystem call can outlast the grace
-period. Local HTTP cancellation closes the request and does not attest to
-the remote provider's process state.
+The work uses a child cancellation token. On Stop, the runner gives callbacks
+and tracked tool workers up to `cancelGraceMs` to finish. It drops remaining
+callback futures when that deadline expires. Blocking OS calls can outlast the
+deadline. Hosts that require a confirmed join can check
+`RunReport::physical_end.workers_joined()` or await `wait_for_workers()`. Local
+HTTP cancellation closes the request. The remote provider's process state
+remains unverified.
+
+`Extensions::prepare` receives the work's cancellation token. Use it to stop
+discovery and close any opened resources during the grace period. Yield while
+waiting for I/O and make the future safe to drop at any await point. Any cleanup
+that must continue after a drop belongs to the host, which must own and join it.
 
 `maxTurns` caps provider turns and `maxOutputTokens` caps requested output
 per turn. When supplied, `maxTotalTokens` also gates tool execution and
@@ -421,11 +427,15 @@ A preview contains up to 2,000 lines and 50 KiB of UTF-8 text. Use its
 page also saves the complete bounded output to a temporary file. The
 `RunReport` keeps that file available to the host for as long as it owns
 the artifact. Argentic reserves space before writing each file. A work and
-its delegated agents share a 64 MiB budget for these files. A response that
-would exceed the remaining budget returns an explicit tool error.
-Read and scan budgets bound the work behind a preview. Shell output also has
-a capture cap. Shell previews omit the cursor because rerunning a shell call
-could repeat its effects.
+its delegated agents share a 64 MiB budget for these files. A paginated read
+returns a tool error if it cannot save the first page's overflow artifact.
+One-shot responses keep their preview with a note when the full output cannot
+be saved, including when the harness rejects a standalone file from
+`Page::one_shot`. Extensions should use the supplied `ToolOutput::one_shot`
+to reserve space before writing. Put the action status at the start of the
+response so it survives truncation. One-shot previews omit the cursor because
+rerunning the action could repeat its effects. Read and scan budgets bound the
+work behind a preview. Shell output also has a capture cap.
 
 ## Mapping to AgentExecutor030
 
@@ -439,7 +449,7 @@ could repeat its effects.
 | Plan | Journal structured `planPresented` events. Plan-first ask uses the native plan lock and the human broker. |
 | Approvals | Review exact asks with the configured model or deliver one-shot decisions through the shared engine human broker. |
 | Delegation | Execute a read-only child in the same process under a narrower registry and the same work budget. |
-| Physical termination | After `RunReport::physical_end`, return from the owned executor future. The native registry and its join generate durable `physicalEnded` evidence. |
+| Physical termination | Await `report.physical_end.wait_for_workers()` and close MCP sessions before returning from the owned executor future. The native registry and its join generate durable `physicalEnded` evidence. |
 
 The standalone host registers the adapter when configured and requires explicit
 opt-in. Shared and named instances keep their conversation in memory for the run.

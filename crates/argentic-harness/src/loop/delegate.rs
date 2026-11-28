@@ -1,4 +1,4 @@
-use super::{Failure, Harness, Hook, Instance, Work};
+use super::{Failure, Harness, Hook, Instance, RunResources, Work};
 use crate::{
     providers::{Message, ToolCall, ToolDefinition},
     tools::Page,
@@ -86,13 +86,19 @@ impl Instance<'_> {
             max_corrections: 0,
         };
         let cancel = self.cancel.child_token();
-        let resources = (self.budget.clone(), self.output.clone());
-        // Track the child future itself. A forced drop of the parent's turn
-        // still waits for the child's provider and its blocking read workers.
+        let budget = self.budget.clone();
+        let output = self.output.clone();
+        let tracker = self.tracker.clone();
+        // Keep the child future and its blocking workers in the parent's tracker.
         let result = self
             .tracker
             .spawn(async move {
                 let (_send, inbox) = tokio::sync::mpsc::channel(1);
+                let resources = RunResources {
+                    budget,
+                    output,
+                    parent_tracker: Some(&tracker),
+                };
                 harness
                     .run_with_budget(child, &(), inbox, cancel, resources, MAX_CHILD_TURNS)
                     .await
