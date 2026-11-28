@@ -43,10 +43,8 @@ pub(crate) fn evaluate_journal(
     let mut controller = Controller::new(owner, contract, options)?;
     // What the journal so far takes in a work-broker completion, where it is
     // a JSON string. The controller bounds an accepted result by it.
-    controller.journal_bytes = encoded_len(
-        r#"{"format":"macro-agsdl-work-journal/1","events":[]}"#,
-        1,
-    );
+    controller.journal_bytes =
+        encoded_len(r#"{"format":"macro-agsdl-work-journal/1","events":[]}"#, 1);
     for raw in events.unwrap() {
         let Some(fields) = raw.object() else {
             return plain("Invalid work journal entry.");
@@ -232,10 +230,11 @@ mod tests {
             "{}",
             accepted.stringify()
         );
-        let accepted = parse(&accepted.stringify().replace(
-            r#"\"data\":0}"#,
-            &format!(r#"\"data\":{deep}}}"#),
-        ));
+        let accepted = parse(
+            &accepted
+                .stringify()
+                .replace(r#"\"data\":0}"#, &format!(r#"\"data\":{deep}}}"#)),
+        );
         assert!(accepted
             .get("decision")
             .get("output")
@@ -262,7 +261,11 @@ mod tests {
             r#"{"checkTimeoutMs":"1000","maxCheckOutputBytes":4096,"enforcedPlanLock":false}"#,
         );
         let event = |id: &str, event: Value| {
-            o([("owner", owner.clone()), ("eventId", s(id)), ("event", event)])
+            o([
+                ("owner", owner.clone()),
+                ("eventId", s(id)),
+                ("event", event),
+            ])
         };
         let submit = |id: &str, bytes: usize| {
             event(
@@ -272,7 +275,10 @@ mod tests {
                     ("callId", s(id)),
                     (
                         "argumentsJson",
-                        s(format!(r#"{{"results":{{"data":"{}"}}}}"#, "x".repeat(bytes))),
+                        s(format!(
+                            r#"{{"results":{{"data":"{}"}}}}"#,
+                            "x".repeat(bytes)
+                        )),
                     ),
                 ]),
             )
@@ -316,7 +322,11 @@ mod tests {
         // used to give a completion beyond the transport, which the work
         // broker refused before commit, interrupting the run.
         let (_, decision, _) = transition(empty, 0, &submit("large", 3_000_000));
-        assert!(size_correction(&decision), "{}", decision.get("kind").stringify());
+        assert!(
+            size_correction(&decision),
+            "{}",
+            decision.get("kind").stringify()
+        );
         // A result that fits is accepted, and its largest transition, the
         // physical end, stays within the transport.
         let (state, decision, _) = transition(empty, 0, &submit("fits", 1_500_000));
@@ -329,7 +339,11 @@ mod tests {
         let (state, decision, _) = transition(empty, 0, &submit("first", 3_000_000));
         assert!(size_correction(&decision));
         let (state, decision, _) = transition(&state, 1, &submit("second", 1_500_000));
-        assert!(size_correction(&decision), "{}", decision.get("kind").stringify());
+        assert!(
+            size_correction(&decision),
+            "{}",
+            decision.get("kind").stringify()
+        );
         let (state, decision, _) = transition(&state, 2, &submit("third", 300_000));
         assert!(decision.get("kind").eq_str("accepted"));
         let (_, decision, bytes) = transition(&state, 3, &ended);

@@ -302,7 +302,11 @@ fn encoded_len_matches_nested_json_strings() {
     ] {
         let mut nested = text.to_owned();
         for levels in 0..5 {
-            assert_eq!(super::encoded_len(text, levels), nested.len(), "{text:?} {levels}");
+            assert_eq!(
+                super::encoded_len(text, levels),
+                nested.len(),
+                "{text:?} {levels}"
+            );
             nested = serde_json::to_string(&nested).unwrap();
         }
     }

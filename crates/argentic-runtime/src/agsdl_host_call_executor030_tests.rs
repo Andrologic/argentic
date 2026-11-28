@@ -2010,7 +2010,12 @@ async fn mcp_structured_content_too_deep_fails_the_call_not_the_run() {
     let nested = |depth: usize| format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
     // The output nests structured content one level deeper (`data`).
     let deepest = argentic_core::MAX_WORK_OUTPUT_DEPTH - 1;
-    for (depth, refused) in [(deepest, false), (deepest + 1, true), (127, true), (128, true)] {
+    for (depth, refused) in [
+        (deepest, false),
+        (deepest + 1, true),
+        (127, true),
+        (128, true),
+    ] {
         let mut doc = document(
             json!({"type":"call","mcp":{"server":"local","tool":"check"},"onError":"recover"}),
         );
@@ -2152,8 +2157,7 @@ async fn route_input_too_large_to_prepare_fails_its_target_not_the_run() {
     doc["flow"]["steps"]["left"] = json!({"type":"call","command":"printf big","next":"join"});
     doc["flow"]["steps"]["right"] = json!({"type":"call","command":"printf big","next":"join"});
     doc["flow"]["steps"]["join"] = json!({"type":"join","next":"after"});
-    doc["flow"]["steps"]["after"] =
-        json!({"type":"call","command":"true","onError":"recover"});
+    doc["flow"]["steps"]["after"] = json!({"type":"call","command":"true","onError":"recover"});
     doc["flow"]["steps"]["recover"] = json!({"type":"call","command":"true"});
     let f = Fixture::new(&json!({"document":doc,"entry":{},"timeline":[]}).to_string()).await;
     // Each output is below the call output limit; the aggregate is 4.2 MB.

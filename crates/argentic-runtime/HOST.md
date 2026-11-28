@@ -195,9 +195,15 @@ delivery to an agent or approval carries the output three times (in its
 default message, the route source and the producer), so an output of about
 2.6 MB is the largest one such a target can receive. A call target receives
 no message, so about 4 MB. Every route preparation input carries the output
-twice, with the compiled plan, within 8,000,000 bytes. An agent output above
-about 4 MB still exceeds that input and stops the run with `INPUT_LIMIT`.
-A command or MCP output is therefore limited when it is normalized:
+twice, with the compiled plan, within 8,000,000 bytes. Outputs that each fit
+can exceed it together: a join's output aggregates its branch outputs, so two
+branches of 2.1 MB give a 4.2 MB output and a route input above the limit.
+A route whose preparation input would exceed 8,000,000 bytes fails at its
+first target with `OUTPUT_LIMIT`, before any target is admitted, and that
+target's error handling applies. The failure is committed and replayed like
+a prepared one.
+
+A command or MCP output is limited when it is normalized:
 an output (`outputJson`) larger than `argentic_core::MAX_CALL_OUTPUT_BYTES`
 (3,500,000 bytes counted as a JSON string) fails the call with
 `OUTPUT_INVALID`. So does a receipt whose normalization input exceeds the
@@ -205,6 +211,27 @@ an output (`outputJson`) larger than `argentic_core::MAX_CALL_OUTPUT_BYTES`
 this is a stdout and stderr of about 3.5 MB of plain text together. With
 `parse: "lines"` or `"json"` the output repeats stdout, so about half that.
 Quotes and backslashes count twice and control characters up to six times.
+MCP structured content that is not durable JSON (nested 128 levels or more,
+or with duplicate keys) also fails the call with `OUTPUT_INVALID`; the
+receipt keeps it as raw text.
+
+An agent result is limited when it is submitted. The work broker carries each
+transition of a work within 8,000,000 bytes
+(`argentic_core::MAX_WORK_TRANSITION_BYTES`), and a transition carries the
+work's whole journal: every event, including corrected submissions, and every
+receipt. The largest one, the physical end, carries the accepted output in
+the submit event, the accepted and the finished receipts, and once more in its
+response, and twice more with a completion check. A submission that would
+make it exceed the limit, less a margin of
+`argentic_core::WORK_TRANSITION_MARGIN_BYTES` (1,000,000 bytes) for later
+events and receipt fields, is a submission correction (`SIZE` at `/results`)
+for the model. With an empty journal and no completion check, this admits
+1,749,850 bytes of plain-text results; about 1.15 MB with a completion check.
+Corrected submissions and visible text already journaled reduce it. The
+journal nests results three times in JSON strings, so each quote or
+backslash counts up to eight times. A submission whose own journal entry
+cannot fit the work transport (about 7 MB of plain text, much less when it is
+mostly quotes) is still refused by the work broker, which interrupts the run.
 
 An accepted output nests at most `argentic_core::MAX_WORK_OUTPUT_DEPTH`
 (119) levels, which leaves room for the levels added by a default message
@@ -850,6 +877,16 @@ whose handoff was committed before the crash if the host did not persist its
 the former owner's Call. The standalone host has no transport for reconnecting
 to a lost external executor. Run history and projections remain available for
 0.3.0 databases.
+
+Upgrade note for work journals. Each transition replays the work's journal
+and requires every recorded receipt to be the one the current engine gives.
+A work still running across the upgrade whose journal accepted a result that
+the current engine corrects (nested more than 117 levels, or beyond the
+`SIZE` bound above) no longer verifies: its next transition is refused by the
+work broker, which interrupts the run. No
+version in the journal proves which engine accepted it, so replay does not
+admit it. Such a result was already within a few levels of the delivery
+depth limit or used most of the work transport, where later steps refused it.
 
 Upgrade note for journals written by `629f525`. If the process crashed after
 committing a Call's terminal result and before reserving its clock retirement,
