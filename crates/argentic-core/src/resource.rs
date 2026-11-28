@@ -11,6 +11,44 @@ pub const MAX_SOURCE_WORK: usize = 8_000_000;
 pub const MAX_SOURCE_BYTES: usize = 256 * 1024 * 1024;
 /// Maximum JSON container depth checked before allocating the parsed tree.
 pub const MAX_SOURCE_JSON_DEPTH: usize = 128;
+/// Deepest container nesting of an accepted work output (`outputJson`).
+///
+/// The engine parses an accepted output again after wrapping it, and every
+/// such parse refuses JSON nested `MAX_SOURCE_JSON_DEPTH` levels or more (the
+/// runtime's durable JSON and serde reads, the route source and message
+/// checks). An output is therefore refused when it is accepted, while the
+/// model can still correct it or the step can fail, rather than when it is
+/// delivered, where the refusal is an engine error that stops the whole run.
+///
+/// The margin is the deepest wrapping the engine adds to an output:
+/// - a default message nests at most two levels deeper than its source
+///   output: a call message holds the output's `data`, one level below the
+///   output, three levels down (`resources/result/value`); an agent message
+///   holds each result, two levels below the output, three levels down
+///   (`resources/<name>/value`);
+/// - a fan-out join nests each branch output three levels deeper in its own
+///   output (`branches/<name>/[i]`), a fixed branch two;
+/// - [`COVERED_JOIN_NESTING`] fan-out joins in a row, then one message.
+///
+/// So `depth + 3 * COVERED_JOIN_NESTING + 2` stays below the limit. Deeper
+/// chains of joins over such outputs remain refused when they are delivered.
+pub const MAX_WORK_OUTPUT_DEPTH: usize = MAX_SOURCE_JSON_DEPTH
+    - 1
+    - (JOIN_WRAPPING_DEPTH * COVERED_JOIN_NESTING + MESSAGE_WRAPPING_DEPTH);
+/// Levels a default route message adds above its source output (see
+/// [`MAX_WORK_OUTPUT_DEPTH`]).
+const MESSAGE_WRAPPING_DEPTH: usize = 2;
+/// Levels a fan-out join output adds above a branch output.
+const JOIN_WRAPPING_DEPTH: usize = 3;
+/// Nested fan-out joins whose wrapping [`MAX_WORK_OUTPUT_DEPTH`] leaves room for.
+const COVERED_JOIN_NESTING: usize = 2;
+/// Maximum size of an accepted call output (`outputJson`), counted as the
+/// JSON string that carries it. Route preparation receives the output twice
+/// (as the producer's and the source's `outputJson`) within its
+/// 8,000,000-byte input; this limit leaves 1,000,000 bytes for the compiled
+/// plan and the other fields. A larger normalized command or MCP output fails
+/// the call with `OUTPUT_INVALID`, so the route's error handling applies.
+pub const MAX_CALL_OUTPUT_BYTES: usize = 3_500_000;
 /// Maximum bytes of a prepared route result (`resultJson`). It matches the
 /// runtime's 8,000,000-byte route transport limit, so preparation fails while
 /// building instead of producing a result the host would refuse.

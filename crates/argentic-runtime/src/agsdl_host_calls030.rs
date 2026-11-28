@@ -314,30 +314,15 @@ impl CallDataBroker030 {
                 "CALL_FAILED",
             )));
         }
-        let receipt = match event {
-            CallEvent030::CommandReceipt {
-                stdout,
-                stderr,
-                exit_code,
-            } => serde_json::json!({
-                "stdout":stdout,"stderr":stderr,"output":format!("{stdout}{stderr}"),
-                "exitCodeJson":exit_code.to_string(),"complete":true}),
-            CallEvent030::ToolReturned {
-                is_error,
-                text,
-                structured_content_json,
-            } => {
-                let mut value = serde_json::json!({"isError":is_error,"text":text});
-                if let Some(raw) = structured_content_json {
-                    value["structuredContentJson"] = raw.clone().into();
-                }
-                value
-            }
-            CallEvent030::StartFailed | CallEvent030::OutputInvalid => unreachable!(),
-        };
-        let input = serde_json::json!({"operation":"normalize","call":attempt,
-            "prepared":prepared,"receipt":receipt})
-        .to_string();
+        let input = protocol::normalize_input(attempt, prepared, event)?;
+        if protocol::normalize_input_exceeds_limit(&input) {
+            // The engine could not receive this receipt. It carries its
+            // streams twice, so its output would be about the call output
+            // limit or larger: fail the call, not the run.
+            return Ok(NormalizedData030(protocol::CallResult030::failure(
+                "OUTPUT_INVALID",
+            )));
+        }
         let raw = self.evaluate(attempt.generation(), input, cancel).await?;
         #[derive(Deserialize)]
         #[serde(
@@ -356,16 +341,11 @@ impl CallDataBroker030 {
                 protocol::CallResult030::Completed { output_json }
             }
             Reply::Failed { code } if code == "OUTPUT_INVALID" => {
-                // Only command JSON parsing may fail for these complete typed
-                // receipts. Verify that the original stdout really is invalid.
-                match (prepared, event) {
-                    (
-                        PreparedCall030::Command {
-                            parse: Some(parse), ..
-                        },
-                        CallEvent030::CommandReceipt { stdout, .. },
-                    ) if parse == "json" && crate::persistence::validate_json(stdout).is_err() => {}
-                    _ => return Err(protocol::denied("Unexpected call normalization failure")),
+                // Complete typed receipts fail only when stdout is not the
+                // JSON it must parse, or when the output would be too deep or
+                // too large to deliver. Verify that natively.
+                if !protocol::output_refused(attempt, prepared, event)? {
+                    return Err(protocol::denied("Unexpected call normalization failure"));
                 }
                 protocol::CallResult030::failure(&code)
             }

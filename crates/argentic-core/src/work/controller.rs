@@ -2,11 +2,13 @@ use super::*;
 use crate::argentic_core::{contract, exact::BigInteger, integers, native::a};
 use std::collections::HashMap;
 
+#[derive(Clone)]
 struct Entry {
     signature: String,
     receipt: Value,
 }
 /// In-process controller only. Receipts do not authorize or execute effects.
+#[derive(Clone)]
 pub(crate) struct Controller {
     owner: Value,
     contract: Value,
@@ -25,6 +27,9 @@ pub(crate) struct Controller {
     entries: Vec<Entry>,
     events: HashMap<Text, usize>,
     operations: HashMap<Text, usize>,
+    /// Validate submissions as engines before the result depth bound did, to
+    /// reproduce a receipt they journaled (see `evaluate_journal`).
+    pub(super) replaying: bool,
 }
 fn decision(kind: &str) -> Value {
     o([("kind", s(kind))])
@@ -122,6 +127,7 @@ impl Controller {
             terminal: Value::Null,
             entries: vec![],
             events: HashMap::new(),
+            replaying: false,
             operations: HashMap::new(),
         })
     }
@@ -383,7 +389,11 @@ impl Controller {
         }
         if self.state == "checking" {
             if kind.eq_str("submit") {
-                let validation = validate_submission(&self.contract, event.get("argumentsJson"))?;
+                let validation = validate_submission(
+                    &self.contract,
+                    event.get("argumentsJson"),
+                    !self.replaying,
+                )?;
                 if validation.get("kind").eq_str("invalid") {
                     return self.correction(validation.get("diagnostics").clone());
                 }
@@ -482,7 +492,8 @@ impl Controller {
                 ("instructions", Value::Null),
             ])));
         }
-        let validation = validate_submission(&self.contract, event.get("argumentsJson"))?;
+        let validation =
+            validate_submission(&self.contract, event.get("argumentsJson"), !self.replaying)?;
         if validation.get("kind").eq_str("invalid") {
             return self.correction(validation.get("diagnostics").clone());
         }

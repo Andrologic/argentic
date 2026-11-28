@@ -1765,6 +1765,45 @@ process.stdout.write(JSON.stringify({...result,check:null}));
         assert_eq!(decisions[1]["kind"], "accepted");
     }
 
+    /// A result nested too deeply to be delivered is a submission correction
+    /// for the model. It used to be accepted, then refused when the output
+    /// was verified, reduced or routed, which interrupted the run. The editor
+    /// oracle predates this bound.
+    #[cfg(not(feature = "editor-parity"))]
+    #[tokio::test]
+    async fn result_too_deep_to_deliver_is_a_submission_correction() {
+        let contract = json!({"version":"macro-agsdl-agent-work/030",
+            "agentJson":json!({"results":{"data":{"required":true,"mediaType":"application/json"}},"maxCorrections":2}).to_string(),
+            "choices":null,"instructionsByChoice":{},"defaultInstructions":"none",
+            "maxCorrections":"2","completionCheck":null,"timeoutMs":null,"answerTimeoutMs":null,"planFirst":null}).to_string();
+        let submit = |id: &str, depth: usize| {
+            let value = format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
+            json!({"kind":"submit","callId":id,"argumentsJson":format!(r#"{{"results":{{"data":{value}}}}}"#)})
+        };
+        let deepest = argentic_core::MAX_WORK_OUTPUT_DEPTH - 2;
+        let receipt =
+            controller_receipt(contract, vec![submit("deep", 124), submit("fits", deepest)]).await;
+        let journal: Value = serde_json::from_str(&receipt.state_json).unwrap();
+        let decisions: Vec<Value> = journal["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| {
+                serde_json::from_str::<Value>(entry["receiptJson"].as_str().unwrap()).unwrap()
+                    ["decision"]
+                    .clone()
+            })
+            .collect();
+        assert_eq!(decisions[0]["kind"], "correction", "{}", decisions[0]);
+        assert_eq!(decisions[0]["category"], "submission");
+        assert!(
+            decisions[0].to_string().contains("DEPTH"),
+            "{}",
+            decisions[0]
+        );
+        assert_eq!(decisions[1]["kind"], "accepted", "{}", decisions[1]);
+    }
+
     #[test]
     fn resource_only_message_does_not_reuse_the_initial_prompt() {
         let input = json!({"prompt":"Initial mission"});

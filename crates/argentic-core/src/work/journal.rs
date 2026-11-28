@@ -3,6 +3,7 @@ use crate::argentic_core::{
     contract,
     exact::BigInteger,
     native::{a, JsonDecoder},
+    resource::{json_depth, MAX_WORK_OUTPUT_DEPTH},
 };
 pub(crate) fn evaluate_journal(
     state_json: &Value,
@@ -53,9 +54,25 @@ pub(crate) fn evaluate_journal(
             return plain("Invalid work journal entry.");
         }
         let event = parse(decoder, raw.get("eventJson"))?;
+        // An engine before the result depth bound accepted deeper results.
+        // Such a submission reproduces either receipt: the correction this
+        // engine gives, or the one journaled by that earlier engine.
+        let earlier = may_exceed_depth_bound(&event).then(|| {
+            let mut earlier = controller.clone();
+            earlier.replaying = true;
+            earlier
+        });
         let receipt = controller.dispatch(&event)?;
         if !raw.get("receiptJson").eq_str(&receipt.stringify()) {
-            return plain("Work journal receipt cannot be reproduced.");
+            let Some(mut earlier) = earlier else {
+                return plain("Work journal receipt cannot be reproduced.");
+            };
+            let receipt = earlier.dispatch(&event)?;
+            if !raw.get("receiptJson").eq_str(&receipt.stringify()) {
+                return plain("Work journal receipt cannot be reproduced.");
+            }
+            earlier.replaying = false;
+            controller = earlier;
         }
         entries.push(o([
             ("eventJson", raw.get("eventJson").clone()),
@@ -76,6 +93,15 @@ pub(crate) fn evaluate_journal(
         ("stateJson", s(journal.stringify())),
         ("receiptJson", s(receipt)),
     ]))
+}
+
+/// Whether a submission's arguments nest deeply enough that the result depth
+/// bound could refuse one of its results. Results nest two levels below the
+/// arguments (`results/<name>`), as below the output.
+fn may_exceed_depth_bound(event: &Value) -> bool {
+    let event = event.get("event");
+    event.get("kind").eq_str("submit")
+        && json_depth(&native_string(event.get("argumentsJson")).lossy()) > MAX_WORK_OUTPUT_DEPTH
 }
 
 /// The context is explicit native data, never an application-generated type.
@@ -135,4 +161,111 @@ pub(crate) fn evaluate_host(input: &Value, decoder: &impl JsonDecoder) -> Result
         &options,
         decoder,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::argentic_core::native_json::Decoder;
+
+    #[test]
+    fn journal_keeps_a_deep_result_accepted_before_the_depth_bound() {
+        let decoder = Decoder(|raw| Ok(raw.to_owned()));
+        let parse = |raw: &str| decoder.parse(&Text::from(raw)).unwrap();
+        let owner = parse(
+            r#"{"systemStartId":"test","activationId":"work","agentInstanceId":"instance","ownerEpoch":"epoch"}"#,
+        );
+        let contract = parse(
+            r#"{"version":"macro-agsdl-agent-work/030","agentJson":"{\"results\":{\"data\":{\"required\":true,\"mediaType\":\"application/json\"}}}","choices":null,"instructionsByChoice":{},"defaultInstructions":"none","maxCorrections":"2","completionCheck":null,"timeoutMs":null,"answerTimeoutMs":null,"planFirst":null}"#,
+        );
+        let options = parse(
+            r#"{"checkTimeoutMs":"1000","maxCheckOutputBytes":4096,"enforcedPlanLock":false}"#,
+        );
+        // Deeper than the bound, but deliverable through a single message.
+        let depth = MAX_WORK_OUTPUT_DEPTH;
+        let value = format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
+        let submit = |id: &str| {
+            o([
+                ("owner", owner.clone()),
+                ("eventId", s(id)),
+                (
+                    "event",
+                    o([
+                        ("kind", s("submit")),
+                        ("callId", s(id)),
+                        (
+                            "argumentsJson",
+                            s(format!(r#"{{"results":{{"data":{value}}}}}"#)),
+                        ),
+                    ]),
+                ),
+            ])
+        };
+        // Today the submission is corrected.
+        let mut current = Controller::new(&owner, &contract, &options).unwrap();
+        let corrected = current.dispatch(&submit("first")).unwrap();
+        assert!(
+            corrected.get("decision").get("kind").eq_str("correction"),
+            "{}",
+            corrected.stringify()
+        );
+        // An earlier engine accepted it and journaled that receipt.
+        let mut earlier = Controller::new(&owner, &contract, &options).unwrap();
+        earlier.replaying = true;
+        let accepted = earlier.dispatch(&submit("first")).unwrap();
+        assert!(
+            accepted.get("decision").get("kind").eq_str("accepted"),
+            "{}",
+            accepted.stringify()
+        );
+        let journal = o([
+            ("format", s("macro-agsdl-work-journal/1")),
+            (
+                "events",
+                a([o([
+                    ("eventJson", s(submit("first").stringify())),
+                    ("receiptJson", s(accepted.stringify())),
+                ])]),
+            ),
+        ]);
+        // The next transition replays that receipt exactly.
+        let next = evaluate_journal(
+            &s(journal.stringify()),
+            &s("1"),
+            &s(submit("second").stringify()),
+            &owner,
+            &contract,
+            &options,
+            &decoder,
+        )
+        .unwrap();
+        assert!(
+            next.get("stateJson").text().is_some(),
+            "{}",
+            next.stringify()
+        );
+        // A journal this engine wrote, with the correction, replays too.
+        let journal = o([
+            ("format", s("macro-agsdl-work-journal/1")),
+            (
+                "events",
+                a([o([
+                    ("eventJson", s(submit("first").stringify())),
+                    ("receiptJson", s(corrected.stringify())),
+                ])]),
+            ),
+        ]);
+        let next = evaluate_journal(
+            &s(journal.stringify()),
+            &s("1"),
+            &s(submit("second").stringify()),
+            &owner,
+            &contract,
+            &options,
+            &decoder,
+        )
+        .unwrap();
+        let receipt = next.get("receiptJson").text().unwrap().lossy();
+        assert!(receipt.contains(r#""rule":"DEPTH""#), "{receipt}");
+    }
 }

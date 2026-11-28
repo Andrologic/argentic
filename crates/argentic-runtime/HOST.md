@@ -172,11 +172,37 @@ result therefore grows with the item count times the source output's size.
 Preparation stops once the result would exceed
 `argentic_core::MAX_ROUTE_RESULT_BYTES` (8,000,000 bytes). A fan-out then
 fails at that target with `FANOUT_LIMIT`, as when it exceeds `max`, and the
-route's error handling applies. A single delivery fails with `INPUT_LIMIT`.
+route's error handling applies. A single delivery fails at that target with
+`OUTPUT_LIMIT`, and its error handling applies the same way.
 In measurements, 300 items selected from a 4 KB agent output prepared 4.3 MB,
 and 1,000 items from a 13 KB output reached the limit. Set `max` or select a
-smaller list to stay below it. A source output, fan-out item or prepared
-message nested more than 128 levels deep fails with `INPUT_LIMIT`.
+smaller list to stay below it.
+
+The effective ceiling of one work output follows from these limits. A single
+delivery to an agent or approval carries the output three times (in its
+default message, the route source and the producer), so an output of about
+2.6 MB is the largest one such a target can receive. A call target receives
+no message, so about 4 MB. Every route preparation input carries the output
+twice, with the compiled plan, within 8,000,000 bytes. An agent output above
+about 4 MB still exceeds that input and stops the run with `INPUT_LIMIT`.
+A command or MCP output is therefore limited when it is normalized:
+an output (`outputJson`) larger than `argentic_core::MAX_CALL_OUTPUT_BYTES`
+(3,500,000 bytes counted as a JSON string) fails the call with
+`OUTPUT_INVALID`. So does a receipt whose normalization input exceeds the
+8,000,000-byte route transport, without reaching the engine. Without `parse`
+this is a stdout and stderr of about 3.5 MB of plain text together. With
+`parse: "lines"` or `"json"` the output repeats stdout, so about half that.
+Quotes and backslashes count twice and control characters up to six times.
+
+An accepted output nests at most `argentic_core::MAX_WORK_OUTPUT_DEPTH`
+(119) levels, which leaves room for the levels added by a default message
+and two nested fan-out joins below the 128 levels every engine parse
+accepts. An agent result nested more than 117 levels is a submission
+correction (`DEPTH`) for the model. A command whose parsed stdout, or an MCP
+call whose structured content, makes the output deeper fails with
+`OUTPUT_INVALID`. A source output, fan-out item or prepared message that
+still nests 128 levels or more, for example after more nested joins, fails
+with `INPUT_LIMIT`.
 
 Each flow invocation keeps one human-clock journal. Every agent, call and
 approval work is admitted to it and retired from it, and every receipt
