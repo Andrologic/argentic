@@ -2209,28 +2209,31 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[test]
-    fn terminal_termination_ignores_a_recycled_group_id() {
-        use std::os::unix::process::CommandExt;
+    #[tokio::test]
+    async fn terminal_termination_ignores_a_recycled_group_id() {
+        use std::{process::Stdio, time::Duration};
 
         // A new child stands in for an unrelated process that acquired the
         // retired PTY leader's numeric PID and process group.
-        let mut replacement = std::process::Command::new("/bin/sleep")
-            .arg("30")
+        let mut replacement = tokio::process::Command::new("/bin/sh")
+            .args(["-c", "read value"])
+            .stdin(Stdio::piped())
             .process_group(0)
+            .kill_on_drop(true)
             .spawn()
             .unwrap();
-        let mut tree = super::TerminalProcessTree::new().unwrap();
-        tree.process_group_id = Some(replacement.id());
+        // Exercise group lookup alone. Other tests can fork while a real
+        // marker descriptor is open and briefly inherit it before exec.
         let (targets, error) = super::suspend_unix_process_tree(
-            tree.process_group_id,
-            &tree.containment_id,
-            Some(&tree.marker.path),
+            replacement.id(),
+            &super::next_containment_id(),
+            None,
             None,
         );
-        replacement.kill().unwrap();
-        replacement.wait().unwrap();
-        tree.process_group_id = None;
+        tokio::time::timeout(Duration::from_secs(5), replacement.kill())
+            .await
+            .expect("replacement process did not exit")
+            .unwrap();
         assert!(error.unwrap().to_string().contains("group ownership"));
         assert!(
             targets.is_empty(),
@@ -2305,34 +2308,97 @@ mod tests {
     #[tokio::test]
     async fn contained_stop_preserves_pidfd_open_failure_with_or_without_reap() {
         use super::{background_contained_tokio_command, ContainedBackgroundProcess};
-        use std::time::Duration;
+        use std::{io, process::Stdio, time::Duration};
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        use tokio::time::{sleep, timeout};
+
+        struct ResumeOnDrop(super::LinuxPidFd);
+
+        impl Drop for ResumeOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.signal(libc::SIGCONT);
+            }
+        }
+
+        const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
         for errno in [libc::ENOSYS, libc::EPERM] {
             for reaper_suspended in [false, true] {
-                let mut command = background_contained_tokio_command("/bin/sleep");
-                command.arg("30");
+                let mut command = background_contained_tokio_command("/bin/sh");
+                command
+                    .args(["-c", "echo ready; read value"])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped());
                 let mut process = ContainedBackgroundProcess::spawn(command).unwrap();
-                let supervisor = super::LinuxPidFd::open(process.id().unwrap()).unwrap();
-                if reaper_suspended {
-                    supervisor.signal(libc::SIGSTOP).unwrap();
-                }
+                let _stdin = process.take_stdin().unwrap();
+                let mut stdout = BufReader::new(process.take_stdout().unwrap());
+                let mut ready = String::new();
+                timeout(TEST_TIMEOUT, stdout.read_line(&mut ready))
+                    .await
+                    .expect("workload did not report readiness")
+                    .unwrap();
+                assert_eq!(ready, "ready\n");
+
+                let resume = if reaper_suspended {
+                    let pid = process.id().unwrap();
+                    let guard = ResumeOnDrop(super::LinuxPidFd::open(pid).unwrap());
+                    guard.0.signal(libc::SIGSTOP).unwrap();
+                    timeout(TEST_TIMEOUT, async {
+                        loop {
+                            // Observe the stop without reaping the supervisor.
+                            {
+                                let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                                if unsafe {
+                                    libc::waitid(
+                                        libc::P_PID,
+                                        pid,
+                                        &mut info,
+                                        libc::WSTOPPED
+                                            | libc::WEXITED
+                                            | libc::WNOHANG
+                                            | libc::WNOWAIT,
+                                    )
+                                } == -1
+                                {
+                                    assert_eq!(
+                                        io::Error::last_os_error().kind(),
+                                        io::ErrorKind::Interrupted
+                                    );
+                                } else if unsafe { info.si_pid() } != 0 {
+                                    assert_eq!(info.si_code, libc::CLD_STOPPED);
+                                    break;
+                                }
+                            }
+                            sleep(Duration::from_millis(5)).await;
+                        }
+                    })
+                    .await
+                    .expect("supervisor did not stop");
+                    Some(guard)
+                } else {
+                    None
+                };
                 let grace = if reaper_suspended {
                     Duration::from_millis(50)
                 } else {
-                    Duration::from_secs(2)
+                    Duration::ZERO
                 };
                 super::FAIL_PIDFD_OPEN.set(Some(errno));
-                let result = process.terminate_with_grace(grace).await;
+                let result = timeout(TEST_TIMEOUT, process.terminate_with_grace(grace)).await;
                 super::FAIL_PIDFD_OPEN.set(None);
+                drop(resume);
+                let error = result
+                    .expect("termination exceeded its deadline")
+                    .unwrap_err();
                 if reaper_suspended {
-                    supervisor.signal(libc::SIGCONT).unwrap();
-                    process.terminate_bounded().await.unwrap();
+                    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+                    assert!(process.unix_process_group_id().is_some());
+                    timeout(TEST_TIMEOUT, process.terminate_with_grace(Duration::ZERO))
+                        .await
+                        .expect("termination did not finish after SIGCONT")
+                        .unwrap();
                 }
 
-                let error = result.unwrap_err();
-                if reaper_suspended {
-                    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
-                }
                 let diagnostic = super::process_error_diagnostic(&error);
                 assert!(diagnostic.contains("ProcessHandle"), "{diagnostic}");
                 assert!(
