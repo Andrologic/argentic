@@ -378,12 +378,15 @@ impl Sources030 {
 
     pub async fn skills(&mut self) -> HostResult<Vec<SkillDescriptor>> {
         let _ceiling = self.lock_ceiling("skills").await?;
-        qualify_skill_folders(
-            &self.document,
+        let agent_name = self.context.binding().map_err(content_error)?.agent;
+        let agent = &self.document["agents"][&agent_name];
+        qualify_agent_skill_folders(
+            &self.document["skills"],
+            &agent_name,
+            agent,
             self.context.project_root().unwrap_or(&self.root),
             self.context.document_location(),
         )?;
-        let agent = &self.document["agents"][self.context.binding().map_err(content_error)?.agent];
         for key in agent["skills"].as_array().into_iter().flatten() {
             let name = key.as_str().ok_or_else(|| missing("skills"))?;
             self.allowed_file(&self.document["skills"][name], &format!("/skills/{name}"))?;
@@ -509,53 +512,69 @@ pub(crate) fn qualify_skill_folders(
     document_location: Option<&url::Url>,
 ) -> HostResult<()> {
     for (agent_name, agent) in document["agents"].as_object().into_iter().flatten() {
-        if agent["skills"]
-            .as_array()
-            .is_some_and(|skills| skills.len() > 32)
+        qualify_agent_skill_folders(
+            &document["skills"],
+            agent_name,
+            agent,
+            root,
+            document_location,
+        )?;
+    }
+    Ok(())
+}
+
+fn qualify_agent_skill_folders(
+    skills: &Value,
+    agent_name: &str,
+    agent: &Value,
+    root: &Path,
+    document_location: Option<&url::Url>,
+) -> HostResult<()> {
+    if agent["skills"]
+        .as_array()
+        .is_some_and(|skills| skills.len() > 32)
+    {
+        return Err(failure(
+            "INPUT_LIMIT",
+            &format!("/agents/{agent_name}/skills"),
+            "Too many selected skills for the native discovery bound",
+        ));
+    }
+    for name in agent["skills"].as_array().into_iter().flatten() {
+        let name = name.as_str().ok_or_else(|| missing("skills"))?;
+        let pointer = format!("/agents/{agent_name}/skills");
+        let uri = skills[name]["uri"]
+            .as_str()
+            .ok_or_else(|| missing("skills"))?;
+        let path = crate::content::local_file_path(uri, document_location)
+            .ok()
+            .and_then(|path| path.canonicalize().ok())
+            .ok_or_else(|| {
+                failure(
+                    "CONTENT_SOURCE_UNSUPPORTED",
+                    &pointer,
+                    "Selected skill requires an available local SKILL.md file",
+                )
+            })?;
+        if !path.starts_with(root)
+            || private_project_path(root, &path)
+            || path.file_name().is_none_or(|name| name != "SKILL.md")
         {
             return Err(failure(
-                "INPUT_LIMIT",
-                &format!("/agents/{agent_name}/skills"),
-                "Too many selected skills for the native discovery bound",
+                "PERMISSION",
+                &pointer,
+                "Selected skill is outside the approved project data scope",
             ));
         }
-        for name in agent["skills"].as_array().into_iter().flatten() {
-            let name = name.as_str().ok_or_else(|| missing("skills"))?;
-            let pointer = format!("/agents/{agent_name}/skills");
-            let uri = document["skills"][name]["uri"]
-                .as_str()
-                .ok_or_else(|| missing("skills"))?;
-            let path = crate::content::local_file_path(uri, document_location)
-                .ok()
-                .and_then(|path| path.canonicalize().ok())
-                .ok_or_else(|| {
-                    failure(
-                        "CONTENT_SOURCE_UNSUPPORTED",
-                        &pointer,
-                        "Selected skill requires an available local SKILL.md file",
-                    )
-                })?;
-            if !path.starts_with(root)
-                || private_project_path(root, &path)
-                || path.file_name().is_none_or(|name| name != "SKILL.md")
+        if agent["harness"] == "argentic" {
+            continue;
+        }
+        let directory = path.parent().ok_or_else(|| missing("skills"))?;
+        for entry in std::fs::read_dir(directory).map_err(|_| missing("skills"))? {
+            let entry = entry.map_err(|_| missing("skills"))?;
+            if entry.path() != path || !entry.file_type().map_err(|_| missing("skills"))?.is_file()
             {
-                return Err(failure(
-                    "PERMISSION",
-                    &pointer,
-                    "Selected skill is outside the approved project data scope",
-                ));
-            }
-            if agent["harness"] == "argentic" {
-                continue;
-            }
-            let directory = path.parent().ok_or_else(|| missing("skills"))?;
-            for entry in std::fs::read_dir(directory).map_err(|_| missing("skills"))? {
-                let entry = entry.map_err(|_| missing("skills"))?;
-                if entry.path() != path
-                    || !entry.file_type().map_err(|_| missing("skills"))?.is_file()
-                {
-                    return Err(failure("CONTENT_SOURCE_UNSUPPORTED",&pointer,"Only single-file skills are represented; folders with resources, scripts, other files or links are refused"));
-                }
+                return Err(failure("CONTENT_SOURCE_UNSUPPORTED",&pointer,"Only single-file skills are represented; folders with resources, scripts, other files or links are refused"));
             }
         }
     }
@@ -567,6 +586,48 @@ mod tests {
     use super::*;
     use crate::permissions::{EffectivePolicy, PathContext, RequestedPermissions};
     use sha2::{Digest, Sha256};
+
+    #[tokio::test]
+    async fn work_without_skills_ignores_another_agents_missing_skill() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let document = json!({
+            "agents": {
+                "worker": {"harness": "argentic"},
+                "other": {"harness": "argentic", "skills": ["missing"]}
+            },
+            "skills": {"missing": {"uri": "missing/SKILL.md"}}
+        });
+        let authored = document.to_string();
+        let origin = url::Url::from_file_path(root.join("document.json")).unwrap();
+        let policy = normalize_requested(
+            RequestedPermissions::Preset(crate::permissions::Preset::ReadOnly),
+            PathContext {
+                workspace: root.clone(),
+                home: root.clone(),
+            },
+        )
+        .unwrap();
+        let context = ContentContext::capture(
+            "capture".into(),
+            format!("{:x}", Sha256::digest(authored.as_bytes())),
+            authored,
+            Some(origin.as_str()),
+            "worker".into(),
+            EffectivePolicy::new(policy.clone(), policy.clone(), policy),
+            ExecutionPurpose::Agent,
+            CancellationToken::new(),
+            Arc::new(|_| Box::pin(async { panic!("unexpected content approval") })),
+        )
+        .unwrap();
+        let error = qualify_skill_folders(&document, &root, Some(&origin)).unwrap_err();
+        assert_eq!(error.pointer, "/agents/other/skills");
+
+        let mut sources =
+            Sources030::from_context(context, document, root.clone(), root.join("private"))
+                .unwrap();
+        assert!(sources.skills().await.unwrap().is_empty());
+    }
 
     #[tokio::test]
     async fn skill_activation_and_companion_resolution_hold_the_live_ceiling() {

@@ -84,18 +84,18 @@ fn mcp_aliases_distinguish_pairs_across_rediscovery() {
     assert_eq!(mcp_alias("first", "check"), "mcp__first__check");
 }
 
-const SKILL_RESOURCE_MAX_BYTES: usize = 50 * 1024;
+const SKILL_OUTPUT_MAX_BYTES: usize = 50 * 1024;
 const SKILL_RESOURCE_MAX_LINES: usize = 2000;
 
 fn skill_resource_limit_error() -> String {
     format!(
-        "INPUT_LIMIT: Skill resources must fit within {SKILL_RESOURCE_MAX_BYTES} bytes and {SKILL_RESOURCE_MAX_LINES} lines."
+        "INPUT_LIMIT: Skill resources must fit within {SKILL_OUTPUT_MAX_BYTES} bytes and {SKILL_RESOURCE_MAX_LINES} lines."
     )
 }
 
 fn skill_resource_page(text: String, credential: Option<&str>) -> Result<Page, String> {
     fn fits(text: &str) -> bool {
-        text.len() <= SKILL_RESOURCE_MAX_BYTES && text.lines().count() <= SKILL_RESOURCE_MAX_LINES
+        text.len() <= SKILL_OUTPUT_MAX_BYTES && text.lines().count() <= SKILL_RESOURCE_MAX_LINES
     }
     if !fits(&text) {
         return Err(skill_resource_limit_error());
@@ -130,7 +130,7 @@ fn skill_resources_that_do_not_fit_are_rejected() {
 
 #[test]
 fn skill_resources_fit_without_artifacts_and_keep_credential_screening() {
-    let text = "é".repeat(SKILL_RESOURCE_MAX_BYTES / 2);
+    let text = "é".repeat(SKILL_OUTPUT_MAX_BYTES / 2);
     let page = skill_resource_page(text.clone(), None).unwrap();
     assert_eq!(page.text, text);
     assert!(page.next_cursor.is_none());
@@ -226,7 +226,7 @@ impl Tools {
         vec![ToolDefinition {
             name: SKILL.into(),
             description: format!(
-                "List the selected AgSDL skills, activate one by its key, or read a relative file from an activated skill by providing its key and path (a literal relative file name such as notes#2.md, not URI-encoded). Companion files must fit within {SKILL_RESOURCE_MAX_BYTES} UTF-8 bytes and {SKILL_RESOURCE_MAX_LINES} lines. Skills grant no permissions. Selected skills: {}",
+                "List the selected AgSDL skills, activate one by its key, or read a relative file from an activated skill by providing its key and path (a literal relative file name such as notes#2.md, not URI-encoded). The catalogue and companion files must fit within {SKILL_OUTPUT_MAX_BYTES} UTF-8 bytes. Companion files must also fit within {SKILL_RESOURCE_MAX_LINES} lines. Skills grant no permissions. Selected skills: {}",
                 json!(self.catalogue())
             ),
             parameters: json!({
@@ -328,9 +328,17 @@ impl Extensions for Tools {
             if let Some(key) = &self.credential {
                 redact_credential_values(&mut catalogue, key);
             }
-            return output
-                .one_shot(&catalogue.to_string(), &call.id)
-                .map_err(|error| error.to_string());
+            let text = catalogue.to_string();
+            if text.len() > SKILL_OUTPUT_MAX_BYTES {
+                return Err(format!(
+                    "INPUT_LIMIT: The skill catalogue exceeds {SKILL_OUTPUT_MAX_BYTES} UTF-8 bytes. Activate a skill directly by its key from the tool description."
+                ));
+            }
+            return Ok(Page {
+                text,
+                next_cursor: None,
+                overflow: None,
+            });
         };
         let skill = self
             .skills
