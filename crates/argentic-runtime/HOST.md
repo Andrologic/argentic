@@ -344,7 +344,12 @@ pages respectively. A tool handoff has a separate five-second limit for both
 HTTP and stdio. A direct HTTP tool dispatch, continuation or form answer
 rechecks the live policy before handing its body to the transport. Stop and
 budget expiry interrupt acquisition of the policy leases. The leases are
-released at handoff, before waiting for the HTTP response.
+released at handoff, before waiting for the HTTP response. Handoff is the
+point where the transport has taken the body: a revocation that commits after
+it does not recall bytes the HTTP client is already writing. Waiting for the
+leases does not count against the five-second handoff limit; it lasts only
+while a policy writer holds the lock, and the dispatch then uses the policy
+that writer committed.
 
 `HostContext::with_remote_mcp_tool_budget_ms(NonZeroU64)` sets the host's
 default budget for remote MCP tools. It defaults to 60 seconds. A direct call
