@@ -6,6 +6,8 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sqlx::{Row, SqlitePool};
 
+const CONTENT_UNAVAILABLE: &str = "Content unavailable";
+
 pub(crate) async fn read(
     host: &crate::agsdl_host::HostState,
     pool: &SqlitePool,
@@ -44,11 +46,14 @@ pub(crate) async fn read(
     for row in rows {
         let id: String = row.try_get("request_id")?;
         let kind: &str = row.try_get("kind")?;
-        let Ok(payload) = serde_json::from_str::<Value>(row.try_get("payload_json")?) else {
-            // A legacy request can exceed the parser's depth limit.
-            tracing::warn!(request_id = %id, "Skipping unreadable human request payload");
-            continue;
-        };
+        let payload = serde_json::from_str::<Value>(row.try_get("payload_json")?)
+            .unwrap_or_else(|_| {
+                // A legacy request can exceed the parser's depth limit. Keep
+                // it visible, with its state and deadline, without content.
+                tracing::warn!(request_id = %id, "Unreadable human request payload");
+                json!({"title":CONTENT_UNAVAILABLE,"description":"The stored request content cannot be read.",
+                    "message":null,"choices":[],"plan":CONTENT_UNAVAILABLE,"question":CONTENT_UNAVAILABLE})
+            });
         let work_ids: Vec<String> = serde_json::from_str(row.try_get("work_ids_json")?)?;
         let resolution: Option<Value> = row
             .try_get::<Option<String>, _>("resolution_json")?

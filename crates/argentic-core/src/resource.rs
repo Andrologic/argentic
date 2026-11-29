@@ -241,6 +241,21 @@ pub fn json_depth(text: &str) -> usize {
     deepest
 }
 
+/// What makes a message too deep for its recipient, if anything: the message
+/// itself at the JSON depth limit, or, for an approval, the durable request
+/// payload, which stores the message inside an object and so reaches the
+/// limit one level earlier.
+pub fn message_depth_excess(message_json: &str, approval: bool) -> Option<&'static str> {
+    let depth = json_depth(message_json);
+    if depth >= MAX_SOURCE_JSON_DEPTH {
+        Some("Prepared message")
+    } else if approval && depth + 1 >= MAX_SOURCE_JSON_DEPTH {
+        Some("Approval request payload")
+    } else {
+        None
+    }
+}
+
 /// Counts encoded bytes without keeping them.
 #[derive(Default)]
 pub(crate) struct ByteCount(pub(crate) usize);

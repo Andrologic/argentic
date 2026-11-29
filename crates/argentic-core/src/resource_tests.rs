@@ -311,3 +311,24 @@ fn encoded_len_matches_nested_json_strings() {
         }
     }
 }
+
+#[test]
+fn approval_messages_reach_the_depth_limit_one_level_earlier() {
+    use super::message_depth_excess;
+    let nested = |levels: usize| format!("{}0{}", "[".repeat(levels), "]".repeat(levels));
+    assert_eq!(message_depth_excess(&nested(126), true), None);
+    assert_eq!(
+        message_depth_excess(&nested(127), true),
+        Some("Approval request payload")
+    );
+    assert_eq!(message_depth_excess(&nested(127), false), None);
+    for approval in [false, true] {
+        assert_eq!(
+            message_depth_excess(&nested(128), approval),
+            Some("Prepared message")
+        );
+    }
+    // Brackets inside strings do not nest.
+    let text = format!(r#"{{"text":"{}"}}"#, "[".repeat(200));
+    assert_eq!(message_depth_excess(&text, true), None);
+}

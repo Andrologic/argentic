@@ -1285,6 +1285,52 @@ mod tests {
         })
     }
     #[tokio::test]
+    async fn entry_message_too_deep_for_an_approval_request_is_refused_at_start() {
+        // The approval request stores the message inside an object, so a
+        // 127-level ENTRY message cannot be opened as one.
+        let f = Fixture::new(WAIT);
+        let host = f.open().await.unwrap();
+        let entry = |levels: usize| {
+            Some(EngineEntry {
+                delivery_id: "entry".into(),
+                message_json: format!(
+                    r#"{{"item":{}0{}}}"#,
+                    "[".repeat(levels - 1),
+                    "]".repeat(levels - 1)
+                ),
+            })
+        };
+        let error = host
+            .start("deep".into(), entry(127), false)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "INPUT_LIMIT", "{error:?}");
+        assert!(host.active_runs().await.unwrap().is_empty());
+        assert!(host.runs().await.unwrap().is_empty());
+
+        let started = host.start("fits".into(), entry(126), false).await.unwrap();
+        let id = started.receipt.identity.system_start_id.clone();
+        let scope = persistence::public030::HumanScope030 {
+            system_start_id: id.clone(),
+            source: started.capture.source.clone(),
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while host
+                .humans(scope.clone(), None)
+                .await
+                .unwrap()
+                .requests
+                .is_empty()
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the 126-level message opens its approval");
+        host.shutdown(&[id]).await.unwrap();
+        host.close().await.unwrap();
+    }
+    #[tokio::test]
     async fn concurrent_start_retry_keeps_the_creating_supervisor() {
         let f = Fixture::new(WAIT);
         let host = f.open().await.unwrap();

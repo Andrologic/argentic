@@ -177,6 +177,25 @@ pub fn validate_capture(
     Ok(plan)
 }
 
+/// ENTRY does not go through route preparation: apply its approval depth
+/// limit before the commit, so a new start is refused instead of the approval
+/// failing after it. Retries of a committed start do not repeat this check.
+fn validate_entry_depth(request: &EngineStartRequest, plan: &FlowPlan030) -> Result<()> {
+    if let (Some(entry), Some(address)) = (&request.entry, &plan.entry) {
+        let approval = plan
+            .message_recipient(address)
+            .is_some_and(|step| step.r#type == "approval");
+        if approval && argentic_core::message_depth_excess(&entry.message_json, true).is_some() {
+            return Err(failure(
+                "INPUT_LIMIT",
+                "/entry/messageJson",
+                "Entry message is too deep for the approval request payload",
+            ));
+        }
+    }
+    Ok(())
+}
+
 async fn lookup_tx<A: StartAuthority030, H: StartIntentHook + ?Sized>(
     db: &mut SqliteConnection,
     request: &EngineStartRequest,
@@ -311,6 +330,7 @@ async fn start_linked_with_outcome<A: StartAuthority030, H: StartIntentHook + ?S
     drop(connection);
     let capture = authority.capture(request).await?;
     let plan = validate_capture(request, &capture)?;
+    validate_entry_depth(request, &plan)?;
     let _guard = authority.lock_source(request).await?;
     let mut connection = pool.acquire().await?;
     sqlx::query("PRAGMA synchronous = FULL")

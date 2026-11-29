@@ -2310,8 +2310,14 @@ async fn approval_payload_at_the_json_depth_limit_fails_its_target() {
     .unwrap();
     assert_eq!(inserted.rows_affected(), 1);
     let page = f.host.human_page(&pool, scope, None).await.unwrap();
-    assert_eq!(page.requests.len(), 1);
+    assert_eq!(page.requests.len(), 2);
     assert_eq!(page.requests[0].id, request.id);
+    assert_eq!(page.requests[1].id, "legacy-deep-approval");
+    assert!(matches!(
+        &page.requests[1].content,
+        crate::persistence::public030::HumanContent030::Approval { title, choices, .. }
+            if title == "Content unavailable" && choices.is_empty()
+    ));
     pool.close().await;
 }
 
