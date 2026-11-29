@@ -39,7 +39,13 @@ pub(super) fn no_private_auth(profile: &Path) -> Result<()> {
 }
 
 pub(super) async fn check_no_private_auth(profile: &Path) -> Result<()> {
-    check_absent(tokio::fs::symlink_metadata(profile.join("codex/auth.json")).await)
+    let metadata = tokio::time::timeout(
+        TIMEOUT,
+        tokio::fs::symlink_metadata(profile.join("codex/auth.json")),
+    )
+    .await
+    .map_err(|_| error("CODEX_AUTH_TIMEOUT"))?;
+    check_absent(metadata)
 }
 
 fn check_absent(metadata: std::io::Result<std::fs::Metadata>) -> Result<()> {
@@ -108,7 +114,7 @@ pub(super) fn source_scope(source: &Path, profile: &Path, workspace: &Path) -> R
     if !source.is_absolute() || source.starts_with(profile) || source.starts_with(workspace) {
         return Err(error("CODEX_AUTH_SOURCE_UNSUPPORTED"));
     }
-    no_private_auth(profile)
+    Ok(())
 }
 
 pub(super) async fn read(source: &Path) -> Result<Credentials> {

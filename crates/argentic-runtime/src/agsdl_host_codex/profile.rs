@@ -518,6 +518,9 @@ impl Profile {
         auth_source: Option<&Path>,
     ) -> Result<tokio::process::Command> {
         let mut settings = self.settings_with_auth(root, read_only, auth_source)?;
+        if auth_source.is_some() {
+            super::auth::no_private_auth(&self.directory)?;
+        }
         if let Some(mcp) = &self.mcp {
             settings["mcp_servers"] = mcp.servers.clone();
         }
@@ -668,7 +671,7 @@ pub(crate) async fn status(manager: &HostContext) -> CodexStatus {
 /// Reject all active executable config outside the profile before starting a
 /// thread. Project layers must be disabled. Managed sources cannot be assumed
 /// empty merely because command-line flags were supplied.
-pub(crate) fn verify_layers(
+pub(crate) async fn verify_layers(
     value: &Value,
     profile: &Profile,
     root: &Path,
@@ -708,6 +711,9 @@ pub(crate) fn verify_layers(
     }
     let config = &value["config"];
     let expected = profile.settings_with_auth(root, read_only, auth_source)?;
+    if auth_source.is_some() {
+        super::auth::check_no_private_auth(&profile.directory).await?;
+    }
     fn contains(actual: &Value, expected: &Value) -> bool {
         if let Some(expected) = expected.as_object() {
             return expected.iter().all(|(key, value)| {
@@ -875,8 +881,8 @@ mod tests {
             assert!(!qualified_version(version));
         }
     }
-    #[test]
-    fn effective_layers_must_keep_temporary_roots_denied_and_network_disabled() {
+    #[tokio::test]
+    async fn effective_layers_must_keep_temporary_roots_denied_and_network_disabled() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let profile = Profile {
@@ -899,26 +905,38 @@ mod tests {
             "deny"
         );
         let config = json!({"layers":[{"name":{"type":"sessionFlags"},"config":settings}],"config":settings});
-        verify_layers(&config, &profile, &workspace, false, None).unwrap();
+        verify_layers(&config, &profile, &workspace, false, None)
+            .await
+            .unwrap();
         let mut serialized = config.clone();
         serialized["config"]
             .as_object_mut()
             .unwrap()
             .remove("tools");
-        verify_layers(&serialized, &profile, &workspace, false, None).unwrap();
+        verify_layers(&serialized, &profile, &workspace, false, None)
+            .await
+            .unwrap();
         serialized["layers"][0]["config"]["tools"]["update_plan"]["enabled"] = json!(false);
-        assert!(verify_layers(&serialized, &profile, &workspace, false, None).is_err());
+        assert!(
+            verify_layers(&serialized, &profile, &workspace, false, None)
+                .await
+                .is_err()
+        );
         for pointer in [
             "/config/permissions/macro-agsdl/filesystem/:tmpdir",
             "/config/permissions/macro-agsdl/filesystem/:slash_tmp",
         ] {
             let mut changed = config.clone();
             *changed.pointer_mut(pointer).unwrap() = json!("write");
-            assert!(verify_layers(&changed, &profile, &workspace, false, None).is_err());
+            assert!(verify_layers(&changed, &profile, &workspace, false, None)
+                .await
+                .is_err());
         }
         let mut network = config;
         network["config"]["permissions"]["macro-agsdl"]["network"]["enabled"] = json!(true);
-        assert!(verify_layers(&network, &profile, &workspace, false, None).is_err());
+        assert!(verify_layers(&network, &profile, &workspace, false, None)
+            .await
+            .is_err());
     }
     #[test]
     fn bootstrap_is_stable_and_changes_are_refused_without_deleting_data() {

@@ -54,7 +54,7 @@ fn wide(value: &OsStr) -> Vec<u16> {
     value.encode_wide().chain([0]).collect()
 }
 
-fn with_user_sid<T>(use_sid: impl FnOnce(PSID) -> io::Result<T>) -> io::Result<T> {
+fn with_user_sid<T>(use_sid: impl FnOnce(PSID) -> T) -> io::Result<T> {
     #[repr(C)]
     struct TokenUserBuffer {
         user: TOKEN_USER,
@@ -81,7 +81,7 @@ fn with_user_sid<T>(use_sid: impl FnOnce(PSID) -> io::Result<T>) -> io::Result<T
             return Err(io::Error::last_os_error());
         }
         // The SID points into the buffer. Keep it in place for the callback.
-        use_sid((*buffer.as_ptr()).user.User.Sid)
+        Ok(use_sid((*buffer.as_ptr()).user.User.Sid))
     }
 }
 
@@ -149,7 +149,8 @@ pub(super) fn open_directory(path: &Path) -> super::Result<(PathBuf, File)> {
             let created = with_user_sid(|sid| {
                 let sid = string_sid(sid)?;
                 create_directory(&path, &format!("O:{sid}D:P(A;OICI;FA;;;{sid})"))
-            });
+            })
+            .flatten();
             if let Err(error) = created {
                 if error.raw_os_error() != Some(ERROR_ALREADY_EXISTS as i32) {
                     return Err(super::io_error(error));
@@ -159,28 +160,33 @@ pub(super) fn open_directory(path: &Path) -> super::Result<(PathBuf, File)> {
         }
         Err(error) => return Err(super::io_error(error)),
     };
-    let directory = check_path(&path, true, true)?;
+    let directory = with_user_sid(|sid| check_path(&path, true, true, sid))
+        .map_err(|error| storage_check_error(&path, error))??;
     Ok((path, directory))
 }
 
 pub(crate) fn require_private_file(path: &Path) -> super::Result<()> {
-    check_path(path, false, false).map(drop)
+    with_user_sid(|sid| check_path(path, false, false, sid).map(drop))
+        .map_err(|error| storage_check_error(path, error))?
 }
 
 pub(super) fn require_private_contents(root: &Path) -> super::Result<()> {
-    let mut directories = vec![root.to_owned()];
-    while let Some(directory) = directories.pop() {
-        for entry in std::fs::read_dir(directory).map_err(super::io_error)? {
-            let entry = entry.map_err(super::io_error)?;
-            let path = entry.path();
-            let is_directory = entry.file_type().map_err(super::io_error)?.is_dir();
-            check_path(&path, is_directory, false)?;
-            if is_directory {
-                directories.push(path);
+    with_user_sid(|sid| {
+        let mut directories = vec![root.to_owned()];
+        while let Some(directory) = directories.pop() {
+            for entry in std::fs::read_dir(directory).map_err(super::io_error)? {
+                let entry = entry.map_err(super::io_error)?;
+                let path = entry.path();
+                let is_directory = entry.file_type().map_err(super::io_error)?.is_dir();
+                check_path(&path, is_directory, false, sid)?;
+                if is_directory {
+                    directories.push(path);
+                }
             }
         }
-    }
-    Ok(())
+        Ok(())
+    })
+    .map_err(|error| storage_check_error(root, error))?
 }
 
 fn insecure_storage(path: &Path) -> crate::persistence::dto::EngineFailure {
@@ -191,7 +197,15 @@ fn insecure_storage(path: &Path) -> crate::persistence::dto::EngineFailure {
     )
 }
 
-fn check_path(path: &Path, directory: bool, root: bool) -> super::Result<File> {
+fn storage_check_error(path: &Path, error: io::Error) -> crate::persistence::dto::EngineFailure {
+    if error.kind() == io::ErrorKind::PermissionDenied {
+        insecure_storage(path)
+    } else {
+        super::io_error(error)
+    }
+}
+
+fn check_path(path: &Path, directory: bool, root: bool, sid: PSID) -> super::Result<File> {
     let mut options = OpenOptions::new();
     options
         .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES)
@@ -200,18 +214,12 @@ fn check_path(path: &Path, directory: bool, root: bool) -> super::Result<File> {
         // Keep the checked data directory open without sharing delete access.
         options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
     }
-    let check_error = |error: io::Error| {
-        if error.kind() == io::ErrorKind::PermissionDenied {
-            insecure_storage(path)
-        } else {
-            super::io_error(error)
-        }
-    };
+    let check_error = |error| storage_check_error(path, error);
     let file = options.open(path).map_err(check_error)?;
     let metadata = file.metadata().map_err(super::io_error)?;
     if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
         || metadata.is_dir() != directory
-        || !with_user_sid(|sid| private_acl(&file, sid, directory, root)).map_err(check_error)?
+        || !private_acl(&file, sid, directory, root).map_err(check_error)?
     {
         return Err(insecure_storage(path));
     }

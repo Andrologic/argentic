@@ -1710,8 +1710,12 @@ impl TerminalProcessTree {
         command.env(CONTAINMENT_ID_ENV, &self.containment_id);
         // portable-pty closes inherited descriptors before exec. Open the marker
         // inside its child, then preserve the original command as separate argv.
+        // A failed redirection on exec itself can exit the shell before it logs our error.
         #[cfg(target_os = "linux")]
-        let open_marker = "exec 9>\"$1\" || exit; shift; exec \"$@\"";
+        let open_marker = r#"{ shift; exec "$@"; } 9>"$1" || {
+            echo 'Argentic: cannot create the PTY containment marker. Allow writes to its directory under TMPDIR.' >&2
+            exit 1
+        }"#;
         #[cfg(target_os = "macos")]
         let open_marker = "exec 9<\"$1\" || exit; shift; exec \"$@\"";
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -2329,6 +2333,23 @@ mod tests {
     };
     #[cfg(unix)]
     use std::fs;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn terminal_reports_when_containment_marker_cannot_be_created() {
+        let mut tree = super::TerminalProcessTree::new().unwrap();
+        tree.marker.path = tree.marker.path.join("missing-parent/marker");
+        let mut command = portable_pty::CommandBuilder::new("/bin/true");
+        tree.prepare_command(&mut command);
+        let (program, args) = command.get_argv().split_first().unwrap();
+        let output = std::process::Command::new(program)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("PTY containment marker"), "{error}");
+    }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]

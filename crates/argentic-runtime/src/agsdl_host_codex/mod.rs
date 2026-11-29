@@ -482,7 +482,7 @@ printf '%s' confined
                     json!({"includeLayers":true,"cwd":profile.bootstrap}),
                 )
                 .await?;
-            profile::verify_layers(&config, &profile, &workspace, false, None)?;
+            profile::verify_layers(&config, &profile, &workspace, false, None).await?;
             client.preflight(&profile,&workspace.to_string_lossy(),false).await?;
             let guard=profile.directory.join("private-guard");
             std::fs::write(&guard,"synthetic").unwrap();
