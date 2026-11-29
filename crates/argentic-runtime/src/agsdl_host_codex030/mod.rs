@@ -1969,6 +1969,7 @@ for line in sys.stdin:
   if auth_refreshed:
    open(sys.argv[5]+'.attested','w').write('yes')
    if mode in ('cancel-auth','approval-auth-stalled'): continue
+   if mode=='approval-auth-slow': time.sleep(2.5)
   email='other@example.invalid' if mode=='private-user-changed' else None if mode=='private-user-missing' else 'synthetic@example.invalid'
   result={'account':{'type':'chatgpt','email':email},'workspaceRouting':{'chatgptAccountId':'different-account' if mode=='private-account-changed' else 'synthetic-account','backendOrigin':'https://different.invalid' if mode=='private-routing-changed' else 'https://chatgpt.com','accountRoutingOverride':'NO_CONSTRAINT'}}
  elif method=='accountSession/list':
@@ -2368,6 +2369,7 @@ for line in sys.stdin:
         let mut approval_context = None;
         let mut approval_owner = None;
         let approval_calls = Arc::new(StdMutex::new(Vec::new()));
+        let admission = Arc::new(tokio::sync::Mutex::new(()));
         if mode.starts_with("approval-") {
             use crate::permissions::*;
             std::fs::write(workspace.join("sentinel"), "before").unwrap();
@@ -2442,6 +2444,7 @@ for line in sys.stdin:
                     stop: mode == "approval-stop",
                     file: workspace.join("sentinel"),
                     calls: approval_calls.clone(),
+                    admission: admission.clone(),
                     steer: (mode == "approval-steer").then_some(sender),
                     consumed,
                     wait_auth: mode
@@ -2503,6 +2506,10 @@ for line in sys.stdin:
         if let Some((tasks, parent)) = approval_owner {
             tasks.cancel_owned(&parent).await.unwrap();
         }
+        assert!(
+            admission.try_lock().is_ok(),
+            "approval admission is still held"
+        );
         let mut events = seen.lock().unwrap().clone();
         if mode.starts_with("approval-") {
             events.push(json!({"nativeAnswers":*approval_calls.lock().unwrap(),"file":std::fs::read_to_string(workspace.join("sentinel")).unwrap()}));
@@ -2515,6 +2522,7 @@ for line in sys.stdin:
         stop: bool,
         file: std::path::PathBuf,
         calls: Arc<StdMutex<Vec<bool>>>,
+        admission: Arc<tokio::sync::Mutex<()>>,
         steer: Option<crate::agsdl_host_steer030::SteerSender030>,
         consumed: Option<Arc<tokio::sync::Notify>>,
         wait_auth: Option<std::path::PathBuf>,
@@ -2583,6 +2591,7 @@ for line in sys.stdin:
                         "Stopped before native response",
                     ));
                 }
+                let _admission = self.admission.lock().await;
                 self.calls.lock().unwrap().push(self.accept);
                 respond(self.accept).await
             })
@@ -2594,11 +2603,12 @@ for line in sys.stdin:
     async fn external_auth_refresh_during_human_wait_preserves_the_real_approval() {
         for mode in [
             "approval-auth",
+            "approval-auth-slow",
             "approval-auth-foreign",
             "approval-auth-profile",
         ] {
             let (result, events) = fake_session(mode, true).await;
-            if mode == "approval-auth" {
+            if matches!(mode, "approval-auth" | "approval-auth-slow") {
                 result.unwrap();
                 assert_eq!(events.last().unwrap()["file"], "after");
                 assert_eq!(events.last().unwrap()["nativeAnswers"], json!([true]));
@@ -2622,11 +2632,11 @@ for line in sys.stdin:
     #[tokio::test]
     async fn stalled_external_auth_refresh_does_not_hold_approval_admission() {
         let (result, events) = tokio::time::timeout(
-            std::time::Duration::from_secs(4),
+            std::time::Duration::from_secs(14),
             fake_session("approval-auth-stalled", true),
         )
         .await
-        .expect("approval delivery must time out before the stalled refresh");
+        .expect("stalled refresh must release approval admission within the reply budget");
         assert_eq!(result.unwrap_err().code, "CODEX_AUTH_TIMEOUT");
         assert_eq!(events.last().unwrap()["file"], "before");
         assert_eq!(events.last().unwrap()["nativeAnswers"], json!([true]));

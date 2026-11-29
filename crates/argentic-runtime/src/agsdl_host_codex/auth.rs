@@ -258,15 +258,22 @@ impl Guard {
     /// account/routing attestation completes, including during human waits.
     pub async fn lock_current(&self) -> Result<OwnedMutexGuard<Session>> {
         let guard = self.0.clone().lock_owned().await;
-        if !guard.valid {
+        guard.check_current().await?;
+        Ok(guard)
+    }
+}
+
+impl Session {
+    pub(super) async fn check_current(&self) -> Result<()> {
+        if !self.valid {
             return Err(error("CODEX_AUTH_FAILED"));
         }
-        check_no_private_auth(&guard.profile.directory).await?;
-        let current = read(&guard.source).await?;
-        if current.account_id != guard.account_id {
+        check_no_private_auth(&self.profile.directory).await?;
+        let current = read(&self.source).await?;
+        if current.account_id != self.account_id {
             return Err(error("CODEX_AUTH_ACCOUNT_CHANGED"));
         }
-        Ok(guard)
+        Ok(())
     }
 }
 

@@ -10,9 +10,16 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
+    time::Duration,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, ChildStdout};
+
+const REPLY_TIMEOUT: Duration = Duration::from_secs(2);
+// Refresh holds the lock for the auth read, then delivery and attestation.
+const REPLY_AUTH_LOCK_TIMEOUT: Duration = auth::TIMEOUT
+    .saturating_mul(2)
+    .saturating_add(REPLY_TIMEOUT);
 
 /// A writer handle lets the owned session keep reading steer receipts while
 /// the human broker is waiting for admission to send its bounded response.
@@ -66,15 +73,20 @@ impl ReplySender030 {
                 "Invalid native request id",
             ));
         }
-        let reply_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
-        let _auth = match &self.1 {
+        let auth = match &self.1 {
             Some(auth) => Some(
-                tokio::time::timeout_at(reply_deadline, auth.lock_current())
+                tokio::time::timeout(REPLY_AUTH_LOCK_TIMEOUT, auth.0.lock())
                     .await
-                    .map_err(|_| auth::error("CODEX_AUTH_TIMEOUT"))??,
+                    .map_err(|_| auth::error("CODEX_AUTH_TIMEOUT"))?,
             ),
             None => None,
         };
+        let reply_deadline = tokio::time::Instant::now() + REPLY_TIMEOUT;
+        if let Some(auth) = &auth {
+            tokio::time::timeout_at(reply_deadline, auth.check_current())
+                .await
+                .map_err(|_| auth::error("CODEX_AUTH_TIMEOUT"))??;
+        }
         tokio::time::timeout_at(reply_deadline, async {
             self.send(&json!({"id":id,"result":result.await})).await
         })

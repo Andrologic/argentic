@@ -452,9 +452,10 @@ five-second limit. Both HTTP and stdio have separate ten-second limits for
 initialization and tool discovery, including the initialized notification and
 all tool list pages respectively. A tool handoff or form answer has a separate
 five-second delivery limit for both HTTP and stdio. Automatic stdio replies,
-including replies to ping, use the same delivery limit. If a stdio reply
-times out, the host terminates the supervised process and reports uncertain
-termination if it cannot confirm cleanup. A direct HTTP tool dispatch,
+including replies to ping, use the same delivery limit. If delivery of an
+agent's stdio tool call or an automatic stdio reply times out, the host
+retires the session and terminates the supervised process. It reports
+`MCP_TERMINATION_UNCERTAIN` if it cannot confirm cleanup. A direct HTTP tool dispatch,
 continuation or form answer rechecks the live policy before handing its body
 to the transport. Stop and budget expiry interrupt acquisition of the policy
 leases. The leases are released at handoff, before waiting for the HTTP
@@ -774,8 +775,12 @@ joins the app-server. In both AgSDL 0.3.0 and 0.4.0, each
 and 30 seconds for confirmation. Either expiry fails the work with
 `AGENT_FAILED` and a best-effort `NATIVE_UNCERTAIN` diagnostic.
 The same two-second send limit applies to `turn/steer` and replies to native
-skill and approval requests. If delivery times out, the supervisor terminates
-the app-server without resending the frame.
+skill and approval requests. With external authentication, replies can first
+wait up to 12 seconds for the auth lock. This allows for five seconds to read
+the auth file, five seconds to deliver and attest the refreshed credentials,
+and two seconds of margin. Once the lock is acquired, the two-second limit
+covers revalidation, the approval scope check, and delivery. If delivery
+times out, the supervisor terminates the app-server without resending the frame.
 
 Argentic holds non-final agent text until the turn ends. A turn that queues
 more than 1,000 items or 4,000,000 encoded bytes fails with `NATIVE_UNCERTAIN`.

@@ -87,6 +87,7 @@ struct Upstream {
 enum Dispatch {
     HandedOff(raw_mcp::PendingToolCall, Option<Instant>),
     BudgetExpired(Value),
+    StdioDeliveryTimedOut,
 }
 
 struct UpstreamSession {
@@ -95,6 +96,13 @@ struct UpstreamSession {
 }
 
 impl UpstreamSession {
+    fn retire_wire(&mut self) {
+        // Keep the shutdown join handle in the slot. If the agent drops this
+        // call, Equipment::close still checks its evidence.
+        let wire = self.wire.take().expect("active MCP session");
+        self.cleanup = Some(tokio::spawn(shutdown_wire(wire)));
+    }
+
     async fn shutdown(&mut self) -> bool {
         if let Some(task) = &mut self.cleanup {
             let uncertain = task.await.unwrap_or(true);
@@ -486,24 +494,29 @@ impl Bridge {
 
     async fn dispatch(
         &self,
-        session: &mut raw_mcp::Session,
+        session: &mut UpstreamSession,
         tool: &str,
         args: &str,
         control: &Control,
     ) -> Result<Dispatch> {
+        let wire = session.wire.as_mut().expect("active MCP session");
         let deadline = self
             .remote_tool_budget
-            .filter(|_| session.is_remote())
+            .filter(|_| wire.is_remote())
             .and_then(|budget| Instant::now().checked_add(budget));
         #[cfg(test)]
         self.admission.test_yield("mcp.dispatch.before").await;
-        let pending = match session.dispatch_tool(tool, args, control, deadline).await {
+        let pending = match wire.dispatch_tool(tool, args, control, deadline).await {
             Ok(pending) => pending,
             Err(error) if error.code == raw_mcp::TOOL_BUDGET_EXPIRED => {
-                return Ok(Dispatch::BudgetExpired(self.budget_expired(session)));
+                return Ok(Dispatch::BudgetExpired(self.budget_expired(wire)));
+            }
+            Err(error) if stdio_delivery_timed_out(wire, &error) => {
+                session.retire_wire();
+                return Ok(Dispatch::StdioDeliveryTimedOut);
             }
             Err(error) => {
-                self.stop_if_remote_uncertain(session);
+                self.stop_if_remote_uncertain(wire);
                 return Err(mcp_error(
                     &error.code,
                     "Cannot deliver the admitted MCP tool call",
@@ -588,8 +601,7 @@ impl Bridge {
                         // The broker holds the policy lease and Stop's gate
                         // while handing off the approved request.
                         if yes {
-                            let wire = session.wire.as_mut().expect("locked MCP session");
-                            let dispatch = self.dispatch(wire, tool, args, control).await?;
+                            let dispatch = self.dispatch(&mut session, tool, args, control).await?;
                             let _ = handed_off.send((session, dispatch));
                         }
                         Ok(())
@@ -618,7 +630,9 @@ impl Bridge {
         let admission = self.admit(&control).await.ok()?;
         #[cfg(test)]
         let admission = self.admission.track_mcp_gate(admission);
-        let sent = self.dispatch(wire, tool, &arguments_json, &control).await;
+        let sent = self
+            .dispatch(&mut session, tool, &arguments_json, &control)
+            .await;
         drop(admission);
         drop(policy);
         self.finish(&mut session, upstream, sent.ok()?, &control)
@@ -635,6 +649,7 @@ impl Bridge {
         let (pending, deadline) = match dispatch {
             Dispatch::HandedOff(pending, deadline) => (pending, deadline),
             Dispatch::BudgetExpired(error) => return Some(error),
+            Dispatch::StdioDeliveryTimedOut => return Some(self.retirement_result(session).await),
         };
         let wire = session.wire.as_mut().expect("dispatched MCP session");
         #[cfg(test)]
@@ -653,22 +668,9 @@ impl Bridge {
         };
         match receipt {
             Ok(receipt) => serde_json::from_str(&receipt.raw_result_json).ok(),
-            Err(error)
-                if !wire.is_remote()
-                    && error.code == "TIMEOUT"
-                    && error.detail == raw_mcp::DELIVERY_TIMEOUT_MESSAGE =>
-            {
-                // Keep the shutdown join handle in the slot. If the agent
-                // drops this call, Equipment::close still checks its evidence.
-                let wire = session.wire.take().expect("dispatched MCP session");
-                session.cleanup = Some(tokio::spawn(shutdown_wire(wire)));
-                let message = if session.shutdown().await {
-                    self.termination_uncertain.store(true, Ordering::Relaxed);
-                    "MCP_TERMINATION_UNCERTAIN: MCP server is unavailable and local cleanup could not be confirmed"
-                } else {
-                    "MCP server is unavailable"
-                };
-                Some(mcp_tool_error(message))
+            Err(error) if stdio_delivery_timed_out(wire, &error) => {
+                session.retire_wire();
+                Some(self.retirement_result(session).await)
             }
             Err(_) => {
                 self.stop_if_remote_uncertain(wire);
@@ -676,6 +678,25 @@ impl Bridge {
             }
         }
     }
+
+    async fn retirement_result(&self, session: &mut UpstreamSession) -> Value {
+        let message = if session.shutdown().await {
+            self.termination_uncertain.store(true, Ordering::Relaxed);
+            "MCP_TERMINATION_UNCERTAIN: MCP server is unavailable and local cleanup could not be confirmed"
+        } else {
+            "MCP server is unavailable"
+        };
+        mcp_tool_error(message)
+    }
+}
+
+fn stdio_delivery_timed_out(
+    wire: &raw_mcp::Session,
+    error: &crate::agsdl_host_calls::CallError,
+) -> bool {
+    !wire.is_remote()
+        && error.code == "TIMEOUT"
+        && error.detail == raw_mcp::DELIVERY_TIMEOUT_MESSAGE
 }
 
 fn mcp_tool_error(message: &str) -> Value {
@@ -802,6 +823,7 @@ pub(crate) async fn call_test_session(
     cancel: &CancellationToken,
     session: raw_mcp::Session,
     budget: Option<Duration>,
+    arguments: Value,
 ) -> Result<(Option<Value>, bool, Result<()>)> {
     let effect = if approvals.is_some() {
         Effect::Ask
@@ -837,9 +859,16 @@ pub(crate) async fn call_test_session(
         .map_err(transport_error)?;
     let result = equipment
         .state
-        .call(upstream, "issues", &json!({"name":"check"}))
+        .call(
+            upstream,
+            "issues",
+            &json!({"name":"check","arguments":arguments}),
+        )
         .await;
-    let retired = upstream.session.lock().await.wire.is_none();
+    let retired = {
+        let session = upstream.session.lock().await;
+        session.wire.is_none() && session.cleanup.is_none()
+    };
     Ok((result, retired, equipment.close().await))
 }
 
