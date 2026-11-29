@@ -377,10 +377,9 @@ async fn external_auth_wait_rechecks_stop_before_physical_approval() {
     let signal = cancel.clone();
     let send = tokio::spawn(async move {
         reply
-            .answer_request_checked030(
-                json!("approval"),
-                || json!({"decision":if signal.is_cancelled() {"decline"} else {"accept"}}),
-            )
+            .answer_request_checked030(json!("approval"), async {
+                json!({"decision":if signal.is_cancelled() {"decline"} else {"accept"}})
+            })
             .await
     });
     tokio::task::yield_now().await;

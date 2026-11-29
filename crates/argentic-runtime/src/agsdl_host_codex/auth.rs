@@ -35,7 +35,15 @@ pub(super) fn error(code: &str) -> EngineFailure {
 }
 
 pub(super) fn no_private_auth(profile: &Path) -> Result<()> {
-    match std::fs::symlink_metadata(profile.join("codex/auth.json")) {
+    check_absent(std::fs::symlink_metadata(profile.join("codex/auth.json")))
+}
+
+pub(super) async fn check_no_private_auth(profile: &Path) -> Result<()> {
+    check_absent(tokio::fs::symlink_metadata(profile.join("codex/auth.json")).await)
+}
+
+fn check_absent(metadata: std::io::Result<std::fs::Metadata>) -> Result<()> {
+    match metadata {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         _ => Err(error("CODEX_AUTH_PROFILE_CONFLICT")),
     }
@@ -208,7 +216,12 @@ async fn open_private_candidate(source: &Path) -> Result<(tokio::fs::File, std::
     use std::os::unix::fs::OpenOptionsExt;
 
     let unavailable = || error("CODEX_AUTH_SOURCE_UNAVAILABLE");
-    if !source.is_absolute() || source.canonicalize().map_err(|_| unavailable())? != source {
+    if !source.is_absolute()
+        || tokio::fs::canonicalize(source)
+            .await
+            .map_err(|_| unavailable())?
+            != source
+    {
         return Err(unavailable());
     }
     let mut options = std::fs::OpenOptions::new();
@@ -248,7 +261,7 @@ impl Guard {
         if !guard.valid {
             return Err(error("CODEX_AUTH_FAILED"));
         }
-        no_private_auth(&guard.profile.directory)?;
+        check_no_private_auth(&guard.profile.directory).await?;
         let current = read(&guard.source).await?;
         if current.account_id != guard.account_id {
             return Err(error("CODEX_AUTH_ACCOUNT_CHANGED"));
