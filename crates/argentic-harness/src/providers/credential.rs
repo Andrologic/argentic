@@ -32,7 +32,8 @@ pub fn contains_credential(raw: &str, key: &str) -> bool {
             (Some(open), b'"') => {
                 if escaped
                     && serde_json::from_str::<String>(&raw[open..=index])
-                        .is_ok_and(|text| text.contains(key))
+                        .unwrap_or_else(|_| decode_malformed_string(&raw[open + 1..index]))
+                        .contains(key)
                 {
                     return true;
                 }
@@ -41,7 +42,43 @@ pub fn contains_credential(raw: &str, key: &str) -> bool {
             _ => {}
         }
     }
-    false
+    escaped && start.is_some_and(|open| decode_malformed_string(&raw[open + 1..]).contains(key))
+}
+
+// This is only for screening. The real parser must still reject malformed JSON.
+fn decode_malformed_string(raw: &str) -> String {
+    let mut units = Vec::new();
+    let mut chars = raw.chars();
+    while let Some(mut ch) = chars.next() {
+        if ch == '\\' {
+            ch = match chars.next() {
+                Some('u') => {
+                    let rest = chars.as_str();
+                    if let Some(unit) = rest
+                        .get(..4)
+                        .filter(|hex| hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                        .and_then(|hex| u16::from_str_radix(hex, 16).ok())
+                    {
+                        units.push(unit);
+                        chars = rest[4..].chars();
+                        continue;
+                    }
+                    char::REPLACEMENT_CHARACTER
+                }
+                Some('b') => '\u{0008}',
+                Some('f') => '\u{000c}',
+                Some('n') => '\n',
+                Some('r') => '\r',
+                Some('t') => '\t',
+                Some(escaped) => escaped,
+                None => '\\',
+            };
+        }
+        units.extend_from_slice(ch.encode_utf16(&mut [0; 2]));
+    }
+    // Preserve valid pairs and replace lone surrogates without losing the
+    // surrounding text.
+    String::from_utf16_lossy(&units)
 }
 
 pub(super) fn value_contains_credential(value: &Value, key: &str) -> bool {
@@ -186,6 +223,21 @@ mod tests {
         assert!(!result.to_string().contains(KEY));
         assert_eq!(result["map"].as_object().map(serde_json::Map::len), Some(2));
         assert_eq!(result["ok"], "value");
+    }
+
+    #[test]
+    fn malformed_strings_are_screened() {
+        const KEY: &str = "credential-🔒-fixture";
+        for raw in [
+            r#"{"value":"\uD800\u0063redential-\uD83D\uDD12-fixture"}"#,
+            r#"{"value":"\u0063redential-\uD83D\uDD12-fixture\q"}"#,
+            "{\"value\":\"\n\\u0063redential-\\uD83D\\uDD12-fixture\"}",
+            r#"{"value":"\u0063redential-\uD83D\uDD12-fixture"#,
+        ] {
+            assert!(serde_json::from_str::<Value>(raw).is_err());
+            assert!(contains_credential(raw, KEY));
+            assert!(!contains_credential(raw, "credential-🔓-fixture"));
+        }
     }
 
     #[test]

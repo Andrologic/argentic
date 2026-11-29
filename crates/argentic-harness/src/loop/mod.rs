@@ -482,7 +482,9 @@ impl Harness {
             cancel.cancel();
             instance.steer.close();
             while instance.steer.try_recv().is_ok() {}
-            let mut pending_workers = None;
+            // Delegated work borrows the parent's tracker. The parent closes
+            // and joins it, including the child task itself.
+            let mut pending_workers = parent_tracker.cloned();
             if parent_tracker.is_none() {
                 tracker.close();
                 let deadline = deadline.unwrap_or_else(|| tokio::time::Instant::now() + grace);

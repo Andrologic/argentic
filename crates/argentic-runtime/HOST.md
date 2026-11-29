@@ -11,6 +11,7 @@ register the Argentic harness with a provider configuration and opt into it
 for preflight and Start. Follow the [Argentic configuration recipe](../argentic-harness/README.md#try-it).
 
 The host accepts documents marked `agsdl-0.4.0` and `agsdl-0.3.0`.
+The Argentic harness accepts only `agsdl-0.4.0`.
 The compiled plan and persisted capture keep the authored marker. The
 Argentic crate version and protocol DTO names are independent of that
 marker. The bundled harness descriptions come from AgSDL v0.4.0.

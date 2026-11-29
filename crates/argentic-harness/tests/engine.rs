@@ -1240,6 +1240,56 @@ async fn screened_tool_arguments_receive_same_work_corrections() {
 }
 
 #[tokio::test]
+async fn screened_duplicate_and_malformed_arguments_do_not_enter_history() {
+    const KEY: &str = "provider-fixture-key";
+    for arguments in [
+        r#"{"path":"\u0070rovider-fixture-key","path":"notes.txt"}"#,
+        r#"{"path":"\u0070rovider-fixture-key\ud800"}"#,
+    ] {
+        let work = work(false);
+        let tool_call = ToolCall {
+            id: "screened-read".into(),
+            name: "read".into(),
+            arguments: arguments.into(),
+        };
+        let replay = serde_json::from_value(json!({
+            "format": "Responses",
+            "model": work.model,
+            "items": [{"type":"function_call","call_id":tool_call.id,
+                       "name":tool_call.name,"arguments":arguments}]
+        }))
+        .unwrap();
+        let (dir, harness) = fixture(
+            vec![
+                vec![
+                    Chunk::ToolCall(tool_call),
+                    Chunk::Replay(replay),
+                    end(Finish::ToolCalls),
+                ],
+                vec![end(Finish::Stop)],
+            ],
+            json!({}),
+        );
+        std::fs::write(dir.path().join("notes.txt"), "fixture file was read").unwrap();
+        let (_, steer) = mpsc::channel(1);
+        let report = harness
+            .with_provider_credential(Some(KEY.into()))
+            .run(work, &(), steer, CancellationToken::new())
+            .await;
+        assert!(report.outcome.is_ok());
+        let messages = serde_json::to_string(&report.messages).unwrap();
+        assert!(messages.contains("configured provider credential"));
+        assert!(!messages.contains(&KEY[1..]));
+        assert!(!messages.contains("fixture file was read"));
+        let assistant = serde_json::to_value(&report.messages[1]).unwrap();
+        assert_eq!(
+            assistant["Assistant"]["replay"]["items"][0]["arguments"],
+            "{}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn tool_overflow_artifact_is_screened_before_pagination() {
     const KEY: &str = "provider-fixture-key";
     let (dir, harness) = fixture(

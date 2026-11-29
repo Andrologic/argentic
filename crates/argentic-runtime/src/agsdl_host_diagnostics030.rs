@@ -5,27 +5,75 @@ use serde_json::Value;
 use std::{
     fmt,
     io::{self, Write},
-    sync::{mpsc, OnceLock},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        OnceLock,
+    },
+    time::Duration,
 };
+use tokio::sync::{mpsc, oneshot};
 
-/// A blocked stderr reader must not hold up work, process cleanup or runtime
-/// shutdown. The detached writer may block; producers drop messages when full.
+enum Diagnostic {
+    Line(String),
+    Flush(oneshot::Sender<()>),
+}
+
+static STDERR: OnceLock<Option<mpsc::Sender<Diagnostic>>> = OnceLock::new();
+static DROPPED: AtomicUsize = AtomicUsize::new(0);
+
+/// The detached writer can block on stderr without holding up producers.
+/// Producers drop messages when the queue is full.
 pub(crate) fn report(message: impl fmt::Display) {
-    static STDERR: OnceLock<Option<mpsc::SyncSender<String>>> = OnceLock::new();
     let writer = STDERR.get_or_init(|| {
-        let (sender, pending) = mpsc::sync_channel::<String>(64);
+        let (sender, mut pending) = mpsc::channel(64);
         std::thread::Builder::new()
             .name("argentic-host-stderr".into())
             .spawn(move || {
-                while let Ok(message) = pending.recv() {
-                    let _ = writeln!(io::stderr().lock(), "{message}");
+                while let Some(entry) = pending.blocking_recv() {
+                    match entry {
+                        Diagnostic::Line(message) => {
+                            let _ = writeln!(io::stderr().lock(), "{message}");
+                        }
+                        Diagnostic::Flush(done) => {
+                            let dropped = DROPPED.swap(0, Ordering::Relaxed);
+                            let mut stderr = io::stderr().lock();
+                            if dropped != 0 {
+                                let _ = writeln!(
+                                    stderr,
+                                    r#"{{"kind":"argentic.diagnosticsDropped","count":{dropped}}}"#
+                                );
+                            }
+                            let _ = stderr.flush();
+                            let _ = done.send(());
+                        }
+                    }
                 }
             })
             .ok()
             .map(|_| sender)
     });
     if let Some(writer) = writer {
-        let _ = writer.try_send(message.to_string());
+        if writer
+            .try_send(Diagnostic::Line(message.to_string()))
+            .is_err()
+        {
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+        }
+    } else {
+        // If the writer thread could not start, emit the diagnostic directly.
+        let _ = writeln!(io::stderr().lock(), "{message}");
+    }
+}
+
+pub(crate) async fn flush() {
+    if let Some(Some(writer)) = STDERR.get() {
+        let (done, flushed) = oneshot::channel();
+        let _ = tokio::time::timeout(Duration::from_millis(100), async {
+            if writer.send(Diagnostic::Flush(done)).await.is_ok() {
+                let _ = flushed.await;
+            }
+        })
+        .await;
     }
 }
 
@@ -285,6 +333,12 @@ mod tests {
                     error
                 );
             }
+            assert!(DROPPED.load(Ordering::Relaxed) > 0);
+            tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap()
+                .block_on(flush());
             println!("diagnostic returned");
             return;
         }
