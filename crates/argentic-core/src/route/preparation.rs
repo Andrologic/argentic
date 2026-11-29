@@ -9,7 +9,9 @@ use crate::argentic_core::{
         CapturedContent,
     },
     native::{self, a, o, s, Value},
-    resource::{json_depth, ByteCount, MAX_ROUTE_RESULT_BYTES, MAX_SOURCE_JSON_DEPTH},
+    resource::{
+        json_depth, message_depth_excess, ByteCount, MAX_ROUTE_RESULT_BYTES, MAX_SOURCE_JSON_DEPTH,
+    },
     route::{
         self, Expansion, ItemContext, RouteSource, RouteTarget, Scope, ScopeStep, TargetBatch,
     },
@@ -570,16 +572,7 @@ fn prepare(
                 }
             };
             if let Some((resolved, approval)) = &resolved {
-                let depth = json_depth(&resolved.message_json);
-                let too_deep = if depth >= MAX_SOURCE_JSON_DEPTH {
-                    Some("Prepared message")
-                } else if *approval && depth + 1 >= MAX_SOURCE_JSON_DEPTH {
-                    // The durable approval request stores the message inside an object.
-                    Some("Approval request payload")
-                } else {
-                    None
-                };
-                if let Some(what) = too_deep {
+                if let Some(what) = message_depth_excess(&resolved.message_json, *approval) {
                     return result_limit(
                         ordinal,
                         fanout,

@@ -288,7 +288,13 @@ wraps the entire source output in three levels (`resources/<name>/value`).
 A prepared message with 128 or more levels fails its target with
 `OUTPUT_LIMIT` for a fixed route or `FANOUT_LIMIT` for a fan-out. For an
 approval, the limit starts at 127 levels because the stored request wraps
-the message in an object. The target's `onError` applies. A source output or
+the message in an object. The target's `onError` applies. An ENTRY message
+does not go through route preparation: when the entry step is an approval,
+Start refuses a message of 127 or more levels with `INPUT_LIMIT`
+(`/entry/messageJson`) before committing the run. The human projection lists
+a stored request whose payload it cannot parse (an older runtime could store
+one past the depth limit) with the title `Content unavailable` and no
+choices. A source output or
 fan-out item with 128 or more levels fails preparation with `INPUT_LIMIT`.
 
 Each flow invocation keeps one human-clock journal. Every agent, call and

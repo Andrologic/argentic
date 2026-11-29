@@ -1291,6 +1291,52 @@ mod tests {
         })
     }
     #[tokio::test]
+    async fn entry_message_too_deep_for_an_approval_request_is_refused_at_start() {
+        // The approval request stores the message inside an object, so a
+        // 127-level ENTRY message cannot be opened as one.
+        let f = Fixture::new(WAIT);
+        let host = f.open().await.unwrap();
+        let entry = |levels: usize| {
+            Some(EngineEntry {
+                delivery_id: "entry".into(),
+                message_json: format!(
+                    r#"{{"item":{}0{}}}"#,
+                    "[".repeat(levels - 1),
+                    "]".repeat(levels - 1)
+                ),
+            })
+        };
+        let error = host
+            .start("deep".into(), entry(127), false)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "INPUT_LIMIT", "{error:?}");
+        assert!(host.active_runs().await.unwrap().is_empty());
+        assert!(host.runs().await.unwrap().is_empty());
+
+        let started = host.start("fits".into(), entry(126), false).await.unwrap();
+        let id = started.receipt.identity.system_start_id.clone();
+        let scope = persistence::public030::HumanScope030 {
+            system_start_id: id.clone(),
+            source: started.capture.source.clone(),
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while host
+                .humans(scope.clone(), None)
+                .await
+                .unwrap()
+                .requests
+                .is_empty()
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the 126-level message opens its approval");
+        host.shutdown(&[id]).await.unwrap();
+        host.close().await.unwrap();
+    }
+    #[tokio::test]
     async fn concurrent_start_retry_keeps_the_creating_supervisor() {
         let f = Fixture::new(WAIT);
         let host = f.open().await.unwrap();
@@ -1951,20 +1997,36 @@ mod tests {
     }
     #[tokio::test]
     async fn shutdown_preserves_committed_run_ended_handoff() {
-        retirement_during_run_ended_handoff(true).await;
+        retirement_during_run_ended_handoff(true, false).await;
     }
 
     #[tokio::test]
     async fn stop_preserves_committed_run_ended_handoff() {
-        retirement_during_run_ended_handoff(false).await;
+        retirement_during_run_ended_handoff(false, false).await;
     }
 
-    async fn retirement_during_run_ended_handoff(shutdown: bool) {
+    #[tokio::test]
+    async fn stop_preserves_claimed_unadmitted_run_ended() {
+        retirement_during_run_ended_handoff(false, true).await;
+    }
+
+    /// The hook that parks the supervisor in the race window: after the
+    /// handoff commit (before its release), or with `claim`, after the claim
+    /// commit (before admission, which a cancel would refuse with CORRELATION).
+    /// Install it while the supervisor waits before that claim.
+    fn race_window(
+        runtime: &crate::agsdl_host_flow030::FlowHost030,
+        claim: bool,
+        handoff: &'static str,
+    ) -> std::sync::Arc<crate::agsdl_host_flow030::CommitTestHook030> {
+        runtime.install_operator_test_hook(if claim { "effect.claim.ack" } else { handoff })
+    }
+
+    async fn retirement_during_run_ended_handoff(shutdown: bool, claim: bool) {
         let f = Fixture::new(&WAIT.replace("agsdl-0.3.0", argentic_core::AGSDL_040));
         let host = f.open().await.unwrap();
         let runtime = host.engine.flow030();
         let before_claim = runtime.install_operator_test_hook("run_ended.before_claim");
-        let handoff = runtime.install_operator_test_hook("run_ended.handoff.ack");
         let started = host.start("start".into(), entry(), false).await.unwrap();
         let id = started.receipt.identity.system_start_id;
         let scope = persistence::public030::HumanScope030 {
@@ -1995,7 +2057,56 @@ mod tests {
         })
         .await
         .unwrap();
+        let handoff = race_window(runtime, claim, "run_ended.handoff.ack");
+        retire_during_notification_handoff(&host, &id, &before_claim, &handoff, shutdown).await;
+    }
 
+    #[tokio::test]
+    async fn stop_preserves_committed_failure_handoff() {
+        retirement_during_failure_handoff(false, false).await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_preserves_committed_failure_handoff() {
+        retirement_during_failure_handoff(true, false).await;
+    }
+
+    #[tokio::test]
+    async fn stop_preserves_claimed_unadmitted_failure() {
+        retirement_during_failure_handoff(false, true).await;
+    }
+
+    /// Same race as the RunEnded handoff, for the Failure notification of an
+    /// approval that times out while Stop or shutdown reconciles.
+    async fn retirement_during_failure_handoff(shutdown: bool, claim: bool) {
+        let source = WAIT
+            .replace("agsdl-0.3.0", argentic_core::AGSDL_040)
+            .replace("86400000", "1");
+        let f = Fixture::new(&source);
+        let host = f.open().await.unwrap();
+        let runtime = host.engine.flow030();
+        let before_claim = runtime.install_operator_test_hook("failure.before_claim");
+        let started = host.start("start".into(), entry(), false).await.unwrap();
+        let id = started.receipt.identity.system_start_id;
+        tokio::time::timeout(std::time::Duration::from_secs(5), before_claim.reached())
+            .await
+            .unwrap();
+        let handoff = race_window(runtime, claim, "failure.handoff.ack");
+        retire_during_notification_handoff(&host, &id, &before_claim, &handoff, shutdown).await;
+    }
+
+    /// Stop or shut down while a notification (RunEnded, Failure) waits
+    /// before its claim, then let its handoff commit during reconciliation:
+    /// the live supervisor, not reconciliation, releases and joins it.
+    async fn retire_during_notification_handoff(
+        host: &Host,
+        id: &str,
+        before_claim: &crate::agsdl_host_flow030::CommitTestHook030,
+        handoff: &crate::agsdl_host_flow030::CommitTestHook030,
+        shutdown: bool,
+    ) {
+        let runtime = host.engine.flow030();
+        let deadline = std::time::Duration::from_secs(5);
         tokio::time::timeout(deadline, async {
             let reconcile = runtime.install_operator_test_hook("stop.reconcile");
             let reconciled = runtime.install_operator_test_hook("stop.reconciled");
@@ -2004,7 +2115,7 @@ mod tests {
                     host.shutdown(&[]).await
                 } else {
                     host.stop(EngineStopRequest {
-                        system_start_id: id.clone(),
+                        system_start_id: id.into(),
                         request_id: "stop".into(),
                         activation_id: None,
                     })
@@ -2028,7 +2139,7 @@ mod tests {
             reconciled.release();
             retire.await.unwrap();
             if !shutdown {
-                runtime.supervisors.wait(&id).await.unwrap();
+                runtime.supervisors.wait(id).await.unwrap();
                 host.shutdown(&[]).await.unwrap();
             }
         })
@@ -2039,19 +2150,24 @@ mod tests {
 
     #[tokio::test]
     async fn stop_preserves_committed_approval_stop_work_handoff() {
-        retirement_during_approval_stop_work_handoff(false).await;
+        retirement_during_approval_stop_work_handoff(false, false).await;
     }
 
     #[tokio::test]
     async fn shutdown_preserves_committed_approval_stop_work_handoff() {
-        retirement_during_approval_stop_work_handoff(true).await;
+        retirement_during_approval_stop_work_handoff(true, false).await;
+    }
+
+    #[tokio::test]
+    async fn stop_preserves_claimed_unadmitted_approval_stop_work() {
+        retirement_during_approval_stop_work_handoff(false, true).await;
     }
 
     /// Reconciliation finishes its admission-serialised settle loop before the
     /// supervisor claims the approval StopWork, then reads the effects after
     /// that handoff committed but before its release. The live supervisor
     /// still owns the empty handoff and must be able to release and join it.
-    async fn retirement_during_approval_stop_work_handoff(shutdown: bool) {
+    async fn retirement_during_approval_stop_work_handoff(shutdown: bool, claim: bool) {
         let f = Fixture::new(&WAIT.replace("agsdl-0.3.0", argentic_core::AGSDL_040));
         let host = f.open().await.unwrap();
         let runtime = host.engine.flow030();
@@ -2079,7 +2195,6 @@ mod tests {
 
         tokio::time::timeout(deadline, async {
             let before_claim = runtime.install_operator_test_hook("approval.before_stop_claim");
-            let handoff = runtime.install_operator_test_hook("stop_work.handoff.ack");
             let settled = runtime.install_operator_test_hook("stop.reconcile.settled");
             let reconciled = runtime.install_operator_test_hook("stop.reconciled");
             let mut retire = Box::pin(async {
@@ -2100,6 +2215,7 @@ mod tests {
                 result = &mut retire => panic!("Retirement returned before reconciliation: {result:?}"),
             }
             before_claim.reached().await;
+            let handoff = race_window(runtime, claim, "stop_work.handoff.ack");
             before_claim.release();
             handoff.reached().await;
             settled.release();

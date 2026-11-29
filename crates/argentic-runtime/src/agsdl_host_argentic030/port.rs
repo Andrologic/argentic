@@ -248,13 +248,27 @@ impl WorkPort for Port {
         text: &str,
         cancel: &CancellationToken,
     ) -> std::result::Result<(), Failure> {
-        if !text.is_empty() {
-            self.0.events.emit(
+        if text.is_empty() {
+            return Ok(());
+        }
+        let receipt = self
+            .0
+            .events
+            .emit(
                 json!({"kind":"visibleText","messageId":format!("turn-{turn}"),"textParts":[text]}),
                 cancel,
-            ).await.map_err(port_error)?;
+            )
+            .await
+            .map_err(port_error)?;
+        let receipt: Value = serde_json::from_str(&receipt.receipt_json)
+            .map_err(|_| port_error(missing("receipt")))?;
+        // A stop recorded for this event (the host's OUTPUT_LIMIT guard, the
+        // controller's own limit) ends the attempt before the message's
+        // tool calls run.
+        match receipt["decision"]["kind"].as_str() {
+            Some("stopping" | "finished") => Err(Failure::Cancelled),
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     async fn take_steer(

@@ -1363,6 +1363,51 @@ async fn workspace_edits_and_denied_writes_go_through_the_host() {
     close(&host).await;
 }
 
+#[tokio::test]
+async fn output_limit_stop_on_visible_text_cancels_the_turns_tool_calls() {
+    // Visible text the work journal cannot hold makes the host replace the
+    // event with stop(OUTPUT_LIMIT). The tool calls of the same response
+    // must not run: the port fails the attempt on that `stopping` receipt.
+    let mut server = Server::start().await;
+    let mut doc = document();
+    doc["agents"]["worker"]["permissions"] = json!({"preset":"workspace","rules":[forbid_shell()]});
+    let f = Fixture::new(&doc.to_string());
+    let host = f
+        .open()
+        .await
+        .unwrap()
+        .with_argentic(server.config(None))
+        .unwrap();
+    let run = start(&host).await;
+    // Quotes are escaped once in the event and twice in the journal: 1.5 M
+    // quotes need more than the 8 MB work transport. SSE events stay under
+    // the provider's 1 MiB event bound.
+    let mut body = String::new();
+    for _ in 0..6 {
+        let chunk = json!({"choices":[{"index":0,"delta":{"content":"\"".repeat(250_000)}}]});
+        body.push_str(&format!("data: {chunk}\n\n"));
+    }
+    let chunk = json!({"choices":[{"index":0,"delta":{
+        "tool_calls":[{"index":0,"id":"late-write","function":{"name":"write",
+            "arguments":json!({"path":"late.txt","content":"written"}).to_string()}}]
+    },"finish_reason":"tool_calls"}]});
+    body.push_str(&format!("data: {chunk}\n\ndata: [DONE]\n\n"));
+    server
+        .next()
+        .await
+        .send(StatusCode::OK, body, "text/event-stream");
+    let state = finish(&host, &run).await;
+    assert!(!f.workspace.join("late.txt").exists());
+    let result = &state["activations"][0]["result"];
+    assert_eq!(result["kind"], "failed", "{result}");
+    assert!(result.to_string().contains("OUTPUT_LIMIT"), "{result}");
+    assert!(decisions(&host)
+        .await
+        .iter()
+        .any(|decision| decision.contains("OUTPUT_LIMIT")));
+    close(&host).await;
+}
+
 async fn pending_ask(
     host: &Host,
     scope: &persistence::public030::HumanScope030,

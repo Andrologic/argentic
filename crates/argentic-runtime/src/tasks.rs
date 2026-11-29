@@ -166,6 +166,17 @@ struct Entry {
 }
 
 impl StreamTasks {
+    /// Native operations still attached across all parents.
+    #[cfg(test)]
+    pub(crate) fn attached_operations030(&self) -> usize {
+        self.entries
+            .lock()
+            .unwrap()
+            .values()
+            .map(|entry| entry.operations030.len())
+            .sum()
+    }
+
     /// Establish that this caller is the currently running native parent. This
     /// is attribution only and does not itself authorize an operation.
     pub(crate) fn verify_agent_scope030(

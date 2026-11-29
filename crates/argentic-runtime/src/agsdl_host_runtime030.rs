@@ -564,10 +564,18 @@ pub(crate) async fn drain_effects030(
             | FlowEffectKind030::Return { .. }
             | FlowEffectKind030::RunEnded { .. } => {
                 #[cfg(test)]
-                if matches!(effect.kind, FlowEffectKind030::RunEnded { .. }) {
-                    host.flow030()
-                        .operator_test_yield("run_ended.before_claim")
-                        .await;
+                match effect.kind {
+                    FlowEffectKind030::RunEnded { .. } => {
+                        host.flow030()
+                            .operator_test_yield("run_ended.before_claim")
+                            .await;
+                    }
+                    FlowEffectKind030::Failure { .. } => {
+                        host.flow030()
+                            .operator_test_yield("failure.before_claim")
+                            .await;
+                    }
+                    _ => {}
                 }
                 let claim =
                     flow::claim_expected(host.flow030(), host, pool, &effect.identity, &effect.id)
