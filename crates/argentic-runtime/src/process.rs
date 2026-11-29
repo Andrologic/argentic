@@ -3,7 +3,10 @@ use std::io;
 use std::process::ExitStatus;
 use std::time::Duration;
 
-#[cfg(unix)]
+#[cfg(any(
+    target_os = "linux",
+    all(target_os = "macos", any(test, feature = "dev-support"))
+))]
 use std::path::Path;
 #[cfg(unix)]
 use std::path::PathBuf;
@@ -147,33 +150,60 @@ type JobObjectHandle = OwnedHandle;
 #[cfg(unix)]
 #[derive(Debug)]
 struct UnixContainmentMarker {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     _directory: tempfile::TempDir,
-    // Hold the marker descriptor open for the lifetime of the containment marker.
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    witness: std::fs::File,
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     _file: std::fs::File,
     path: PathBuf,
 }
 
 #[cfg(unix)]
 impl UnixContainmentMarker {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn create() -> io::Result<Self> {
         use std::os::unix::fs::PermissionsExt;
 
         // Reserve a private path without opening a marker in the host. Even a
         // close-on-exec descriptor would be visible in a concurrent fork.
-        let directory = tempfile::Builder::new()
-            .prefix("macro-pty-")
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir()?;
-        Ok(Self {
-            path: directory.path().join("marker"),
-            _directory: directory,
-        })
+        let mut builder = tempfile::Builder::new();
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+        #[cfg(target_os = "linux")]
+        {
+            let directory = builder.prefix("macro-pty-").tempdir()?;
+            Ok(Self {
+                path: directory.path().join("marker"),
+                _directory: directory,
+            })
+        }
+        // The directory itself is the marker on macOS. Its path exists even
+        // before the child opens it, and the host never needs to open it.
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
+            let root = std::path::absolute(std::env::temp_dir())?;
+            let directory = builder.prefix("macro-process-").tempdir_in(root)?;
+            let path = directory.path().join("marker");
+            std::fs::DirBuilder::new().mode(0o700).create(&path)?;
+            // Rust opens File descriptors with CLOEXEC. A fork can still
+            // inherit the witness, but holding it never identifies a target.
+            let witness = std::fs::File::options()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(directory.path().join("witness"))?;
+            Ok(Self {
+                path,
+                witness,
+                _directory: directory,
+            })
+        }
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     fn create(containment_id: &str) -> io::Result<Self> {
         use std::os::fd::AsRawFd;
 
@@ -198,7 +228,7 @@ impl UnixContainmentMarker {
     }
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 impl Drop for UnixContainmentMarker {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
@@ -248,14 +278,16 @@ impl ContainedBackgroundProcess {
         command.env(CONTAINMENT_ID_ENV, &containment_id);
         #[cfg(target_os = "macos")]
         let containment_marker = {
-            use std::os::fd::AsRawFd;
-            use std::os::unix::process::CommandExt;
+            use std::ffi::CString;
+            use std::os::unix::{ffi::OsStrExt, process::CommandExt};
 
-            let marker = UnixContainmentMarker::create(&containment_id)?;
-            let marker_descriptor = marker._file.as_raw_fd();
+            let marker = UnixContainmentMarker::create()?;
+            let path = CString::new(marker.path.as_os_str().as_bytes())?;
             unsafe {
                 command.as_std_mut().pre_exec(move || {
-                    if libc::fcntl(marker_descriptor, libc::F_SETFD, 0) == -1 {
+                    // Open only after fork. This descriptor must survive exec
+                    // so the workload and its descendants carry the marker.
+                    if libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY) == -1 {
                         return Err(io::Error::last_os_error());
                     }
                     Ok(())
@@ -368,10 +400,10 @@ impl ContainedBackgroundProcess {
     }
 
     #[cfg(unix)]
-    fn containment_marker_path(&self) -> Option<&Path> {
+    fn containment_marker(&self) -> Option<&UnixContainmentMarker> {
         #[cfg(target_os = "macos")]
         {
-            Some(&self.containment_marker.path)
+            Some(&self.containment_marker)
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -501,7 +533,7 @@ impl ContainedBackgroundProcess {
         terminate_unix_process_tree(
             self.process_group_id,
             &self.containment_id,
-            self.containment_marker_path(),
+            self.containment_marker(),
             supervisor,
         )
     }
@@ -1082,6 +1114,8 @@ pub fn process_error_diagnostic(error: &io::Error) -> String {
         "missing inspection stdout" => "missing inspection stdout",
         "ps failed while reading process descendants" => "process table command failed",
         "process containment inspection failed" => "containment command failed",
+        "process inspection wrote to stderr" => "inspection command wrote to stderr",
+        "process containment witness was not observed" => "containment witness was not observed",
         "process marker inspection panicked" => "marker inspection panicked",
         "terminal process group ownership could not be verified" => {
             "terminal process group ownership could not be verified"
@@ -1203,11 +1237,12 @@ impl std::fmt::Display for IncompleteProcessTreeInspection {
 impl std::error::Error for IncompleteProcessTreeInspection {}
 
 // This helper must not use ContainedBackgroundProcess: its teardown calls these
-// inspections itself. Drain a nonblocking pipe and reap only with try_wait.
+// inspections itself. Use nonblocking pipes and reap only with try_wait.
 #[cfg(unix)]
 fn bounded_process_inspection(
     command: &mut std::process::Command,
     deadline: std::time::Instant,
+    require_empty_stderr: bool,
 ) -> io::Result<std::process::Output> {
     use std::io::Read;
     use std::os::fd::AsRawFd;
@@ -1225,7 +1260,11 @@ fn bounded_process_inspection(
         .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(if require_empty_stderr {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .spawn()?;
     let process_group = child.id();
     let result = (|| {
@@ -1233,12 +1272,27 @@ fn bounded_process_inspection(
             .stdout
             .take()
             .ok_or_else(|| io::Error::other("missing inspection stdout"))?;
-        let descriptor = stdout.as_raw_fd();
-        let flags = unsafe { libc::fcntl(descriptor, libc::F_GETFL) };
-        if flags < 0
-            || unsafe { libc::fcntl(descriptor, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
-        {
-            return Err(io::Error::last_os_error());
+        let mut stderr = child.stderr.take();
+        let stderr_descriptor = stderr.as_ref().map_or(-1, AsRawFd::as_raw_fd);
+        let mut ready = [
+            libc::pollfd {
+                fd: stdout.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: stderr_descriptor,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        for descriptor in ready.iter().map(|pipe| pipe.fd).filter(|&fd| fd >= 0) {
+            let flags = unsafe { libc::fcntl(descriptor, libc::F_GETFL) };
+            if flags < 0
+                || unsafe { libc::fcntl(descriptor, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+            {
+                return Err(io::Error::last_os_error());
+            }
         }
         let mut output = Vec::new();
         let mut buffer = [0_u8; 8192];
@@ -1254,8 +1308,23 @@ fn bounded_process_inspection(
                     },
                 ));
             }
+            if let Some(pipe) = &mut stderr {
+                match pipe.read(&mut buffer[..1]) {
+                    Ok(0) => {
+                        stderr = None;
+                        ready[1].fd = -1;
+                    }
+                    Ok(_) => return Err(io::Error::other("process inspection wrote to stderr")),
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(error),
+                }
+            }
             match stdout.read(&mut buffer) {
-                Ok(0) => eof = true,
+                Ok(0) => {
+                    eof = true;
+                    ready[0].fd = -1;
+                }
                 Ok(count) => {
                     if output.len() + count > MAX_PROCESS_INSPECTION_BYTES {
                         return Err(io::Error::other(
@@ -1271,9 +1340,10 @@ fn bounded_process_inspection(
             }
             // On Linux, keep the helper PID reserved while a descendant
             // might still own the pipe and require group cleanup.
-            if eof || cfg!(not(target_os = "linux")) {
+            let pipes_closed = eof && stderr.is_none();
+            if pipes_closed || cfg!(not(target_os = "linux")) {
                 if let Some(status) = child.try_wait()? {
-                    if eof {
+                    if pipes_closed {
                         return Ok(std::process::Output {
                             status,
                             stdout: output,
@@ -1282,18 +1352,13 @@ fn bounded_process_inspection(
                     }
                 }
             }
-            if eof {
+            if pipes_closed {
                 std::thread::sleep(Duration::from_millis(1));
             } else {
-                let mut ready = libc::pollfd {
-                    fd: descriptor,
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
                 // poll wakes as soon as more output arrives; a fixed sleep per
                 // pipe buffer would make a valid large inventory miss its budget.
                 unsafe {
-                    libc::poll(&mut ready, 1, 5);
+                    libc::poll(ready.as_mut_ptr(), ready.len() as libc::nfds_t, 5);
                 }
             }
         }
@@ -1328,6 +1393,7 @@ fn read_unix_process_table(deadline: std::time::Instant) -> io::Result<Vec<UnixP
     let output = bounded_process_inspection(
         std::process::Command::new("/bin/ps").args(["-axo", columns]),
         deadline,
+        false,
     )?;
     if !output.status.success() {
         return Err(io::Error::other(
@@ -1412,44 +1478,132 @@ fn processes_with_containment_id(
 
 #[cfg(target_os = "macos")]
 fn processes_with_containment_marker(
-    marker_path: Option<&Path>,
+    marker: Option<&UnixContainmentMarker>,
     deadline: std::time::Instant,
 ) -> io::Result<HashSet<u32>> {
-    let Some(marker_path) = marker_path else {
+    use std::os::unix::fs::MetadataExt;
+
+    let Some(marker) = marker else {
         return Ok(HashSet::new());
     };
-    let own_process_id = std::process::id();
+    let marker_metadata = std::fs::metadata(&marker.path)?;
+    let witness_metadata = marker.witness.metadata()?;
+    // Pass absolute paths: lsof also matches UNIX socket names against its
+    // file arguments by string, and a relative name such as "witness" could
+    // be bound by any same-user process to break every inspection.
+    let marker_name = marker
+        .path
+        .to_str()
+        .ok_or_else(|| io::Error::other("process containment path is not UTF-8"))?;
+    let witness_path = marker._directory.path().join("witness");
     let output = bounded_process_inspection(
         std::process::Command::new("/usr/sbin/lsof")
-            .args(["-n", "-P", "-F", "p", "--"])
-            .arg(marker_path),
+            .args([
+                "-n",
+                "-P",
+                "-a",
+                "-d",
+                "0-2147483647",
+                "-V",
+                "-F",
+                "pfDi",
+                "-f",
+                "--",
+            ])
+            .arg(&marker.path)
+            .arg(&witness_path),
         deadline,
+        true,
     )?;
-    // Macro itself holds the marker open throughout inspection. Even when
-    // no child holds it, lsof must report Macro; a nonzero exit is an error.
-    if !output.status.success() {
-        return Err(io::Error::other("process containment inspection failed"));
+    // Darwin's dev_t is 32-bit and lsof prints it as an unsigned value.
+    parse_macos_containment_inspection(
+        &output,
+        marker_name,
+        (marker_metadata.dev() as u32, marker_metadata.ino()),
+        (witness_metadata.dev() as u32, witness_metadata.ino()),
+        deadline,
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn parse_macos_containment_inspection(
+    output: &std::process::Output,
+    marker_name: &str,
+    marker: (u32, u64),
+    witness: (u32, u64),
+    deadline: std::time::Instant,
+) -> io::Result<HashSet<u32>> {
+    let failed = || io::Error::other("process containment inspection failed");
+    let stdout = std::str::from_utf8(&output.stdout).map_err(|_| failed())?;
+    // Apple's lsof -V appends a diagnostic with the original argument for
+    // each unmatched file and exits 1, even if it found the other file.
+    let (fields, marker_unused) = match output.status.code() {
+        Some(0) => (stdout, false),
+        Some(1) => (
+            stdout
+                .strip_suffix(&format!("lsof: no file use located: {marker_name}\n"))
+                .ok_or_else(failed)?,
+            true,
+        ),
+        _ => return Err(failed()),
+    };
+    let own_process_id = std::process::id();
+    let mut process_id = None;
+    let mut saw_witness = false;
+    let mut processes = HashSet::new();
+    let mut lines = fields.lines();
+    while let Some(line) = lines.next() {
+        check_process_inspection_deadline(deadline)?;
+        if let Some(pid) = line.strip_prefix('p') {
+            process_id = Some(
+                pid.parse::<u32>()
+                    .ok()
+                    .filter(|&pid| pid > 0)
+                    .ok_or_else(failed)?,
+            );
+            continue;
+        }
+        let pid = process_id.ok_or_else(failed)?;
+        if !line.starts_with('f') {
+            return Err(failed());
+        }
+        let device = lines
+            .next()
+            .and_then(|line| line.strip_prefix("D0x"))
+            .and_then(|device| u32::from_str_radix(device, 16).ok())
+            .ok_or_else(failed)?;
+        let inode = lines
+            .next()
+            .and_then(|line| line.strip_prefix('i'))
+            .and_then(|inode| inode.parse::<u64>().ok())
+            .ok_or_else(failed)?;
+        let file = (device, inode);
+        if file == witness {
+            saw_witness |= pid == own_process_id;
+        } else if file == marker && pid != own_process_id {
+            processes.insert(pid);
+        } else {
+            return Err(failed());
+        }
     }
-    let processes = String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter_map(|line| line.strip_prefix('p')?.parse::<u32>().ok())
-        .filter(|process_id| *process_id != own_process_id)
-        .collect();
-    if std::time::Instant::now() >= deadline {
-        return Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "process inspection timed out",
+    if !saw_witness {
+        return Err(io::Error::other(
+            "process containment witness was not observed",
         ));
     }
+    if marker_unused != processes.is_empty() {
+        return Err(failed());
+    }
+    check_process_inspection_deadline(deadline)?;
     Ok(processes)
 }
 
 #[cfg(target_os = "linux")]
 fn processes_with_containment_marker(
-    marker_path: Option<&Path>,
+    marker: Option<&UnixContainmentMarker>,
     deadline: std::time::Instant,
 ) -> io::Result<HashSet<u32>> {
-    let Some(marker) = marker_path.and_then(|path| std::fs::metadata(path).ok()) else {
+    let Some(marker) = marker.and_then(|marker| std::fs::metadata(&marker.path).ok()) else {
         return Ok(HashSet::new());
     };
     let processes = std::fs::read_dir("/proc")
@@ -1476,7 +1630,7 @@ fn processes_with_containment_marker(
 
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
 fn processes_with_containment_marker(
-    _marker_path: Option<&Path>,
+    _marker: Option<&UnixContainmentMarker>,
     _deadline: std::time::Instant,
 ) -> io::Result<HashSet<u32>> {
     Ok(HashSet::new())
@@ -1499,6 +1653,7 @@ fn processes_with_containment_id(
     let output = bounded_process_inspection(
         std::process::Command::new("/bin/ps").args(["-axeww", "-o", "pid=,command="]),
         deadline,
+        false,
     )?;
     if !output.status.success() {
         return Err(io::Error::other("process containment inspection failed"));
@@ -1537,9 +1692,9 @@ impl TerminalProcessTree {
         #[cfg(target_os = "linux")]
         LinuxPidFd::require_support()?;
         let containment_id = next_containment_id();
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let marker = UnixContainmentMarker::create()?;
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let marker = UnixContainmentMarker::create(&containment_id)?;
         Ok(Self {
             containment_id,
@@ -1554,7 +1709,9 @@ impl TerminalProcessTree {
         // inside its child, then preserve the original command as separate argv.
         #[cfg(target_os = "linux")]
         let open_marker = "exec 9>\"$1\" || exit; shift; exec \"$@\"";
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        let open_marker = "exec 9<\"$1\" || exit; shift; exec \"$@\"";
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let open_marker = "exec 9<\"$1\"; shift; exec \"$@\"";
         let prefix: Vec<std::ffi::OsString> = vec![
             "/bin/sh".into(),
@@ -1594,7 +1751,7 @@ impl TerminalProcessTree {
         let (_targets, error) = terminate_unix_process_tree(
             signal_group,
             &self.containment_id,
-            Some(&self.marker.path),
+            Some(&self.marker),
             None,
         );
         if let Some(error) = error {
@@ -1640,11 +1797,10 @@ type UnixProcessTarget = LinuxPidFd;
 fn terminate_unix_process_tree(
     root_id: Option<u32>,
     containment_id: &str,
-    marker_path: Option<&Path>,
+    marker: Option<&UnixContainmentMarker>,
     supervisor: Option<u32>,
 ) -> (Vec<UnixProcessTarget>, Option<io::Error>) {
-    let (targets, error) =
-        suspend_unix_process_tree(root_id, containment_id, marker_path, supervisor);
+    let (targets, error) = suspend_unix_process_tree(root_id, containment_id, marker, supervisor);
     #[cfg(target_os = "linux")]
     let mut error = error;
     for target in &targets {
@@ -1925,7 +2081,7 @@ fn signalable_unix_group(root_id: Option<u32>, _supervisor: Option<u32>) -> Opti
 fn suspend_unix_process_tree(
     root_id: Option<u32>,
     containment_id: &str,
-    containment_marker_path: Option<&Path>,
+    marker: Option<&UnixContainmentMarker>,
     supervisor: Option<u32>,
 ) -> (Vec<UnixProcessTarget>, Option<io::Error>) {
     if let Some(group) = signalable_unix_group(root_id, supervisor) {
@@ -1947,7 +2103,7 @@ fn suspend_unix_process_tree(
             &mut process_ids,
             root_id,
             containment_id,
-            containment_marker_path,
+            marker,
             supervisor,
             deadline,
         );
@@ -1960,7 +2116,7 @@ fn suspend_unix_process_tree(
                 root_id,
                 supervisor,
                 containment_id,
-                containment_marker_path,
+                marker.map(|marker| marker.path.as_path()),
                 deadline,
             ) {
                 Ok(changed) => changed,
@@ -1997,7 +2153,7 @@ fn discover_unix_process_tree(
     process_ids: &mut HashSet<u32>,
     root_id: Option<u32>,
     containment_id: &str,
-    containment_marker_path: Option<&Path>,
+    marker: Option<&UnixContainmentMarker>,
     supervisor: Option<u32>,
     deadline: std::time::Instant,
 ) -> ProcessInspectionFailures {
@@ -2009,7 +2165,7 @@ fn discover_unix_process_tree(
         let marker = std::thread::Builder::new()
             .name("containment-marker".into())
             .spawn_scoped(scope, || {
-                processes_with_containment_marker(containment_marker_path, deadline)
+                processes_with_containment_marker(marker, deadline)
             });
         let environment = processes_with_containment_id(containment_id, deadline);
         let marker = match marker {
@@ -2023,7 +2179,7 @@ fn discover_unix_process_tree(
     #[cfg(not(target_os = "macos"))]
     let discoveries = [
         processes_with_containment_id(containment_id, deadline),
-        processes_with_containment_marker(containment_marker_path, deadline),
+        processes_with_containment_marker(marker, deadline),
     ];
     for (inspector, discovered) in [ProcessInspector::Environment, ProcessInspector::Marker]
         .into_iter()
@@ -2171,12 +2327,11 @@ mod tests {
     #[cfg(unix)]
     use std::fs;
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn terminal_termination_leaves_unrelated_child_between_fork_and_exec() {
         use portable_pty::{native_pty_system, CommandBuilder, PtySize};
-        use std::io::{BufRead, BufReader, Write};
-        use std::os::{fd::AsRawFd, unix::net::UnixStream};
+        use std::io::{BufRead, BufReader};
 
         let pair = native_pty_system().openpty(PtySize::default()).unwrap();
         let mut tree = super::TerminalProcessTree::new().unwrap();
@@ -2192,27 +2347,55 @@ mod tests {
             .unwrap();
         assert_eq!(ready.trim(), "ready");
 
-        // Keep an unrelated child in the fork/exec window during cleanup.
-        let (mut release, gate) = UnixStream::pair().unwrap();
-        let unrelated = unsafe { libc::fork() };
-        assert!(unrelated >= 0, "fork unrelated process");
-        if unrelated == 0 {
-            let mut byte = 0u8;
-            let count = unsafe { libc::read(gate.as_raw_fd(), (&mut byte as *mut u8).cast(), 1) };
-            unsafe { libc::_exit(i32::from(count != 1)) };
-        }
+        let (release, unrelated) = fork_unrelated_child();
         let result = tree.try_terminate();
-        let _ = release.write_all(&[1]);
-        let mut status = 0;
-        let waited = unsafe { libc::waitpid(unrelated, &mut status, 0) };
         if result.is_err() {
             let _ = terminal.kill();
         }
         let terminal_status = terminal.wait().unwrap();
-        assert_eq!(waited, unrelated);
-        assert_eq!(status, 0, "PTY cleanup signalled the unrelated child");
+        assert_unrelated_child_survived(release, unrelated);
         result.unwrap();
         assert!(!terminal_status.success(), "PTY child survived cleanup");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn fork_unrelated_child() -> (std::os::unix::net::UnixStream, libc::pid_t) {
+        use std::os::{fd::AsRawFd, unix::net::UnixStream};
+
+        // Keep an unrelated child in the fork/exec window during cleanup.
+        let (release, gate) = UnixStream::pair().unwrap();
+        let unrelated = unsafe { libc::fork() };
+        assert!(unrelated >= 0, "fork unrelated process");
+        if unrelated == 0 {
+            let mut byte = 0u8;
+            unsafe {
+                libc::close(release.as_raw_fd());
+                let count = libc::read(gate.as_raw_fd(), (&mut byte as *mut u8).cast(), 1);
+                libc::_exit(i32::from(count != 1));
+            }
+        }
+        (release, unrelated)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn assert_unrelated_child_survived(
+        mut release: std::os::unix::net::UnixStream,
+        unrelated: libc::pid_t,
+    ) {
+        use std::io::Write;
+
+        let _ = release.write_all(&[1]);
+        drop(release);
+        let mut status = 0;
+        let waited = unsafe { libc::waitpid(unrelated, &mut status, libc::WUNTRACED) };
+        assert_eq!(waited, unrelated);
+        if libc::WIFSTOPPED(status) {
+            unsafe {
+                libc::kill(unrelated, libc::SIGKILL);
+                libc::waitpid(unrelated, std::ptr::null_mut(), 0);
+            }
+        }
+        assert_eq!(status, 0, "cleanup signalled the unrelated child");
     }
 
     #[cfg(target_os = "linux")]
@@ -2310,7 +2493,7 @@ mod tests {
         let (targets, error) = super::suspend_unix_process_tree(
             replacement.id(),
             &tree.containment_id,
-            Some(&tree.marker.path),
+            Some(&tree.marker),
             None,
         );
         tokio::time::timeout(Duration::from_secs(5), replacement.kill())
@@ -2655,7 +2838,7 @@ mod tests {
         command.arg("30");
         let mut child = super::ContainedBackgroundProcess::spawn(command).unwrap();
         let group = child.process_group_id;
-        fs::remove_file(&child.containment_marker.path).unwrap();
+        fs::remove_dir(&child.containment_marker.path).unwrap();
         assert!(child
             .terminate_with_grace(std::time::Duration::ZERO)
             .await
@@ -2665,15 +2848,14 @@ mod tests {
             "failed inspection must remain retryable"
         );
 
-        child.containment_marker =
-            super::UnixContainmentMarker::create(&child.containment_id).unwrap();
+        child.containment_marker = super::UnixContainmentMarker::create().unwrap();
         let status = child
             .terminate_with_grace(std::time::Duration::ZERO)
             .await
             .unwrap();
         assert!(child.process_group_id.is_none());
         // A second call and Drop must not re-inventory a verified, reaped tree.
-        fs::remove_file(&child.containment_marker.path).unwrap();
+        fs::remove_dir(&child.containment_marker.path).unwrap();
         assert_eq!(
             child
                 .terminate_with_grace(std::time::Duration::ZERO)
@@ -2684,22 +2866,83 @@ mod tests {
         drop(child);
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_marker_inspection_accepts_no_holder_but_rejects_a_missing_path() {
+        use std::time::{Duration, Instant};
+
+        let marker = super::UnixContainmentMarker::create().unwrap();
+        let inspect = || {
+            super::processes_with_containment_marker(
+                Some(&marker),
+                Instant::now() + Duration::from_secs(2),
+            )
+        };
+        assert!(inspect().unwrap().is_empty());
+        fs::remove_dir(&marker.path).unwrap();
+        assert!(inspect().is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_marker_inspection_requires_the_host_witness() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::time::{Duration, Instant};
+
+        let host_pid = std::process::id();
+        let inherited_witness_pid = if host_pid == 1 { 2 } else { 1 };
+        let output = std::process::Output {
+            status: std::process::ExitStatus::from_raw(1 << 8),
+            stdout: format!(
+                "p{inherited_witness_pid}\nf9\nD0x1\ni2\nlsof: no file use located: marker\n"
+            )
+            .into_bytes(),
+            stderr: Vec::new(),
+        };
+        let error = super::parse_macos_containment_inspection(
+            &output,
+            "marker",
+            (1, 1),
+            (1, 2),
+            Instant::now() + Duration::from_secs(2),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "process containment witness was not observed"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_marker_drop_removes_files_created_inside_it() {
+        let marker = super::UnixContainmentMarker::create().unwrap();
+        let directory = marker._directory.path().to_owned();
+        fs::write(marker.path.join("fixture"), b"").unwrap();
+        drop(marker);
+        assert!(!directory.exists());
+    }
+
     #[cfg(unix)]
     #[test]
     fn bounded_inspection_handles_success_failure_and_output_limit() {
         use std::time::{Duration, Instant};
-        let run = |script: &str| {
+        let run = |script: &str, require_empty_stderr| {
             super::bounded_process_inspection(
                 std::process::Command::new("/bin/sh").args(["-c", script]),
                 Instant::now() + Duration::from_secs(2),
+                require_empty_stderr,
             )
         };
-        let output = run("printf 'fixture'; exit 0").unwrap();
+        let output = run("printf 'fixture'; exit 0", false).unwrap();
         assert!(output.status.success());
         assert_eq!(output.stdout, b"fixture");
-        assert_eq!(run("exit 7").unwrap().status.code(), Some(7));
-        let error = run("printf '%017000000d' 0").unwrap_err();
+        assert_eq!(run("exit 7", false).unwrap().status.code(), Some(7));
+        let error = run("printf '%017000000d' 0", false).unwrap_err();
         assert!(error.to_string().contains("output exceeded"), "{error}");
+        assert!(run("printf ' ' >&2", false).unwrap().status.success());
+        let error = run("printf ' ' >&2", true).unwrap_err();
+        assert_eq!(error.to_string(), "process inspection wrote to stderr");
     }
 
     #[cfg(unix)]
@@ -2717,6 +2960,7 @@ mod tests {
                     .args(["-c", script])
                     .current_dir(temp.path()),
                 started + Duration::from_millis(150),
+                false,
             )
             .unwrap_err();
             assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
@@ -2819,7 +3063,7 @@ mod tests {
         .expect("the tagged child did not become ready");
         let group = child.id().unwrap();
         tree.process_group_id = Some(group);
-        fs::remove_file(&tree.marker.path).unwrap();
+        fs::remove_dir(&tree.marker.path).unwrap();
         let error = tree.try_terminate().unwrap_err();
         assert!(error.to_string().contains("Marker"), "{error}");
         assert_eq!(tree.process_group_id, Some(group));
@@ -2836,7 +3080,7 @@ mod tests {
         let status = child.wait().await.unwrap();
         assert_eq!(status.signal(), Some(libc::SIGKILL));
         // Restore the marker that this fixture removed, then verify retry.
-        tree.marker = super::UnixContainmentMarker::create(&tree.containment_id).unwrap();
+        tree.marker = super::UnixContainmentMarker::create().unwrap();
         tree.try_terminate().unwrap();
         assert!(tree.process_group_id.is_none());
     }
@@ -3303,10 +3547,10 @@ mod tests {
             Some(leader),
             "cleanup must still own the leader PID"
         );
-        process
-            .terminate_with_grace(Duration::ZERO)
-            .await
-            .expect("terminate macOS double-forked process tree");
+        let (release, unrelated) = fork_unrelated_child();
+        let termination = process.terminate_with_grace(Duration::ZERO).await;
+        assert_unrelated_child_survived(release, unrelated);
+        termination.expect("terminate macOS double-forked process tree");
         assert_eq!(process.id(), None, "cleanup must reap the leader");
         tokio::time::sleep(Duration::from_millis(1_200)).await;
 

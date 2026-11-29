@@ -785,6 +785,21 @@ system calls: Linux 5.3 or later, with any seccomp or container syscall filter
 allowing both. Argentic checks them before launch and waits for the background
 process supervisor to reap its adopted children before confirming Stop.
 
+On Linux, a PTY child prepared with `TerminalProcessTree::prepare_command`
+must be able to create the marker file inside the private directory the host
+creates under its `$TMPDIR` (or the system temporary directory). On macOS,
+both the PTY child and a `ContainedBackgroundProcess` child must be able to
+open the private marker directory under the host's temporary directory for
+reading. Embedders that sandbox these children must make the host's marker
+path visible and allow the corresponding access.
+On macOS, Stop requires `/usr/sbin/lsof` to inspect the host and workload file
+descriptors. The host keeps a separate witness file open. Stop reports an
+incomplete inspection if `lsof` cannot see the host holding the witness or
+writes to standard error. `lsof` also warns on standard error about a mount
+point it cannot read, such as another user's macFUSE mount or a disconnected
+network share; while such a mount exists, every Stop on that machine reports
+an incomplete inspection and keeps the process tree for a retry.
+
 For Codex 0.171.0 on macOS ARM64 or Linux ARM64, use the read-only host
 profile and the private login. On Linux, provision the login outside
 `/tmp`. The app-server gets a private temporary runtime directory for its
