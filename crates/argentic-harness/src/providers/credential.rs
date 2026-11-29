@@ -42,7 +42,13 @@ pub fn contains_credential(raw: &str, key: &str) -> bool {
             _ => {}
         }
     }
-    escaped && start.is_some_and(|open| decode_malformed_string(&raw[open + 1..]).contains(key))
+    if escaped && start.is_some_and(|open| decode_malformed_string(&raw[open + 1..]).contains(key))
+    {
+        return true;
+    }
+    // A stray unescaped quote can shift the string boundaries found above, so
+    // also decode the whole text when it holds any escape.
+    raw.contains('\\') && decode_malformed_string(raw).contains(key)
 }
 
 // This is only for screening. The real parser must still reject malformed JSON.
@@ -233,6 +239,8 @@ mod tests {
             r#"{"value":"\u0063redential-\uD83D\uDD12-fixture\q"}"#,
             "{\"value\":\"\n\\u0063redential-\\uD83D\\uDD12-fixture\"}",
             r#"{"value":"\u0063redential-\uD83D\uDD12-fixture"#,
+            r#"{"cmd":"echo "\u0063redential-\uD83D\uDD12-fixture""}"#,
+            r#"{"a":"say "\u0063redential-\uD83D\uDD12-fixture"}"#,
         ] {
             assert!(serde_json::from_str::<Value>(raw).is_err());
             assert!(contains_credential(raw, KEY));

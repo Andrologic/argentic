@@ -504,8 +504,8 @@ impl Sources030 {
     }
 }
 
-/// Only inspect selected folders within the native project scope. Other skill
-/// shapes remain explicit refusals before launch as well as at work admission.
+/// Preflight the skill folders of every agent of `harness` against the same
+/// root the work admission resolves (project snapshot or workspace).
 pub(crate) fn qualify_harness_skill_folders(
     document: &Value,
     scope: &Value,
@@ -543,6 +543,8 @@ pub(crate) fn qualify_harness_skill_folders(
     Ok(())
 }
 
+/// Only inspect selected folders within the native project scope. Other skill
+/// shapes remain explicit refusals before launch as well as at work admission.
 pub(crate) fn qualify_skill_folders(
     document: &Value,
     root: &Path,

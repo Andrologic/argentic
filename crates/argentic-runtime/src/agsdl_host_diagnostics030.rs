@@ -7,7 +7,7 @@ use std::{
     io::{self, Write},
     sync::{
         atomic::{AtomicUsize, Ordering},
-        OnceLock,
+        Mutex,
     },
     time::Duration,
 };
@@ -18,55 +18,65 @@ enum Diagnostic {
     Flush(oneshot::Sender<()>),
 }
 
-static STDERR: OnceLock<Option<mpsc::Sender<Diagnostic>>> = OnceLock::new();
+static STDERR: Mutex<Option<mpsc::Sender<Diagnostic>>> = Mutex::new(None);
 static DROPPED: AtomicUsize = AtomicUsize::new(0);
 
-/// The detached writer can block on stderr without holding up producers.
-/// Producers drop messages when the queue is full.
-pub(crate) fn report(message: impl fmt::Display) {
-    let writer = STDERR.get_or_init(|| {
-        let (sender, mut pending) = mpsc::channel(64);
-        std::thread::Builder::new()
-            .name("argentic-host-stderr".into())
-            .spawn(move || {
-                while let Some(entry) = pending.blocking_recv() {
-                    match entry {
-                        Diagnostic::Line(message) => {
-                            let _ = writeln!(io::stderr().lock(), "{message}");
+fn start_writer() -> Option<mpsc::Sender<Diagnostic>> {
+    let (sender, mut pending) = mpsc::channel(64);
+    std::thread::Builder::new()
+        .name("argentic-host-stderr".into())
+        .spawn(move || {
+            while let Some(entry) = pending.blocking_recv() {
+                match entry {
+                    Diagnostic::Line(message) => {
+                        let _ = writeln!(io::stderr().lock(), "{message}");
+                    }
+                    Diagnostic::Flush(done) => {
+                        let dropped = DROPPED.swap(0, Ordering::Relaxed);
+                        let mut stderr = io::stderr().lock();
+                        if dropped != 0 {
+                            let _ = writeln!(
+                                stderr,
+                                r#"{{"kind":"argentic.diagnosticsDropped","count":{dropped}}}"#
+                            );
                         }
-                        Diagnostic::Flush(done) => {
-                            let dropped = DROPPED.swap(0, Ordering::Relaxed);
-                            let mut stderr = io::stderr().lock();
-                            if dropped != 0 {
-                                let _ = writeln!(
-                                    stderr,
-                                    r#"{{"kind":"argentic.diagnosticsDropped","count":{dropped}}}"#
-                                );
-                            }
-                            let _ = stderr.flush();
-                            let _ = done.send(());
-                        }
+                        let _ = stderr.flush();
+                        let _ = done.send(());
                     }
                 }
-            })
-            .ok()
-            .map(|_| sender)
-    });
-    if let Some(writer) = writer {
-        if writer
+            }
+        })
+        .ok()
+        .map(|_| sender)
+}
+
+/// The detached writer can block on stderr without holding up producers.
+/// Producers never write to stderr themselves: they drop and count messages
+/// when the queue is full or the writer thread cannot start (a later report
+/// retries the start).
+pub(crate) fn report(message: impl fmt::Display) {
+    let mut writer = STDERR
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if writer.is_none() {
+        *writer = start_writer();
+    }
+    let sent = writer.as_ref().is_some_and(|writer| {
+        writer
             .try_send(Diagnostic::Line(message.to_string()))
-            .is_err()
-        {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
-        }
-    } else {
-        // If the writer thread could not start, emit the diagnostic directly.
-        let _ = writeln!(io::stderr().lock(), "{message}");
+            .is_ok()
+    });
+    if !sent {
+        DROPPED.fetch_add(1, Ordering::Relaxed);
     }
 }
 
 pub(crate) async fn flush() {
-    if let Some(Some(writer)) = STDERR.get() {
+    let writer = STDERR
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    if let Some(writer) = writer {
         let (done, flushed) = oneshot::channel();
         let _ = tokio::time::timeout(Duration::from_millis(100), async {
             if writer.send(Diagnostic::Flush(done)).await.is_ok() {
