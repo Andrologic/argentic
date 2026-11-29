@@ -2032,6 +2032,109 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stop_preserves_committed_approval_stop_work_handoff() {
+        retirement_during_approval_stop_work_handoff(false).await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_preserves_committed_approval_stop_work_handoff() {
+        retirement_during_approval_stop_work_handoff(true).await;
+    }
+
+    /// Reconciliation finishes its admission-serialised settle loop before the
+    /// supervisor claims the approval StopWork, then reads the effects after
+    /// that handoff committed but before its release. The live supervisor
+    /// still owns the empty handoff and must be able to release and join it.
+    async fn retirement_during_approval_stop_work_handoff(shutdown: bool) {
+        let f = Fixture::new(&WAIT.replace("agsdl-0.3.0", argentic_core::AGSDL_040));
+        let host = f.open().await.unwrap();
+        let runtime = host.engine.flow030();
+        let started = host.start("start".into(), entry(), false).await.unwrap();
+        let id = started.receipt.identity.system_start_id;
+        let source = started.capture.source;
+        let scope = persistence::public030::HumanScope030 {
+            system_start_id: id.clone(),
+            source: source.clone(),
+        };
+        let deadline = std::time::Duration::from_secs(5);
+        tokio::time::timeout(deadline, async {
+            while host
+                .humans(scope.clone(), None)
+                .await
+                .unwrap()
+                .requests
+                .is_empty()
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        tokio::time::timeout(deadline, async {
+            let before_claim = runtime.install_operator_test_hook("approval.before_stop_claim");
+            let handoff = runtime.install_operator_test_hook("stop_work.handoff.ack");
+            let settled = runtime.install_operator_test_hook("stop.reconcile.settled");
+            let reconciled = runtime.install_operator_test_hook("stop.reconciled");
+            let mut retire = Box::pin(async {
+                if shutdown {
+                    host.shutdown(std::slice::from_ref(&id)).await
+                } else {
+                    host.stop(EngineStopRequest {
+                        system_start_id: id.clone(),
+                        request_id: "stop".into(),
+                        activation_id: None,
+                    })
+                    .await
+                    .map(|_| ())
+                }
+            });
+            tokio::select! {
+                _ = settled.reached() => (),
+                result = &mut retire => panic!("Retirement returned before reconciliation: {result:?}"),
+            }
+            before_claim.reached().await;
+            before_claim.release();
+            handoff.reached().await;
+            settled.release();
+            tokio::select! {
+                _ = reconciled.reached() => (),
+                result = &mut retire => panic!("Retirement returned during reconciliation: {result:?}"),
+            }
+            handoff.release();
+            reconciled.release();
+            retire.await.unwrap();
+            if !shutdown {
+                runtime.supervisors.wait(&id).await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        let query = api::RuntimeProjectionQuery030 {
+            system_start_id: id,
+            source,
+            snapshot_id: None,
+        };
+        let expected = if shutdown { "interrupted" } else { "cancelled" };
+        let page = host.projection(query.clone(), None).await.unwrap();
+        assert_eq!(page.verdict.as_deref(), Some(expected));
+        host.shutdown(&[]).await.unwrap();
+        host.close().await.unwrap();
+        drop(host);
+        let host = f.open().await.unwrap();
+        assert_eq!(
+            host.projection(query, None)
+                .await
+                .unwrap()
+                .verdict
+                .as_deref(),
+            Some(expected)
+        );
+        host.shutdown(&[]).await.unwrap();
+        host.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn standalone_040_stop_waits_for_physical_end_and_reopens() {
         let f = Fixture::new(&WAIT.replace("agsdl-0.3.0", argentic_core::AGSDL_040));
         let host = f.open().await.unwrap();

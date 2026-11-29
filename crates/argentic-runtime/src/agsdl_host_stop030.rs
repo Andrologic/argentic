@@ -108,6 +108,8 @@ pub(crate) async fn reconcile(
             }
         }
     }
+    #[cfg(test)]
+    runtime.operator_test_yield("stop.reconcile.settled").await;
     let view = control.read(pool).await?;
     for row in view.effects {
         if !matches!(
@@ -126,15 +128,20 @@ pub(crate) async fn reconcile(
             // Aborting this parent would destroy the executor before physical cleanup.
             continue;
         }
-        if matches!(
-            effect.kind,
-            FlowEffectKind030::Failure { .. }
-                | FlowEffectKind030::Return { .. }
-                | FlowEffectKind030::RunEnded { .. }
-        ) && runtime.supervisors.has_task(&identity.system_start_id)?
+        if !matches!(effect.kind, FlowEffectKind030::Start { .. })
+            && runtime.supervisors.has_task(&identity.system_start_id)?
         {
-            // The live supervisor releases and joins the notification task,
-            // even when its handoff receipt is already settled.
+            // Only a Start owns physical work under its effect request id.
+            // Every other owned handoff (StopWork of a call or an approval,
+            // Failure, Return, RunEnded) is empty and claimed, committed,
+            // released and joined by the live supervisor itself. Its claim
+            // commits before admission and its handoff commits before release,
+            // and this read is not serialised with either, so a cancel here
+            // could leave a tombstone that refuses admission or abort the
+            // committed future before its release: the supervisor would fail
+            // UNCERTAIN and the run could not finish in this process. Effects
+            // without an owned task have nothing to cancel. Once the
+            // supervisor task is gone, the cleanup below still runs.
             continue;
         }
         let request_id = format!("flow030:{}:{}", identity.system_start_id, effect.id);

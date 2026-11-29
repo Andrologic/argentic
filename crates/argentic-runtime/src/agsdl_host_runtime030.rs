@@ -1205,6 +1205,11 @@ impl EffectDriver030 for NativeDriver030<'_> {
                 {
                     return Ok(());
                 }
+                #[cfg(test)]
+                self.host
+                    .flow030()
+                    .operator_test_yield("approval.before_stop_claim")
+                    .await;
                 let Some(claim) = flow::claim_expected(
                     self.host.flow030(),
                     self.host,
