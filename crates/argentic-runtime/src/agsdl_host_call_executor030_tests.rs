@@ -2438,6 +2438,47 @@ async fn stop_between_call_handoff_and_clock_admission_settles_not_started() {
     assert!(replay.ok, "{:?}", replay.divergence);
 }
 
+/// A refused launch settles NotStarted only for a StopWork of this call or a
+/// global Stop; any other refusal fails the supervisor. A pause is the other
+/// eligibility change a run can see, and it cannot reach an admitted call:
+/// the operator refuses it, so the call still launches and the run succeeds.
+#[cfg(unix)]
+#[tokio::test]
+async fn pause_cannot_refuse_the_launch_of_an_admitted_call() {
+    let f = scheduled_command(false).await;
+    let runtime = f.host.flow030();
+    let gap = runtime.install_operator_test_hook("call.before_launch");
+    let transport = Arc::new(ScheduledCommand(0.into()));
+    let _tasks = start_calls(&f, f.config.clone(), transport.clone());
+    let deadline = std::time::Duration::from_secs(10);
+    tokio::time::timeout(deadline, gap.reached()).await.unwrap();
+    let capture = flow::inspect_run(runtime, &f.host, &f.pool, &f.owner)
+        .await
+        .unwrap()
+        .capture;
+    let error = f
+        .host
+        .control_run(
+            &f.pool,
+            crate::api::OperatorRequest {
+                scope: crate::api::RuntimeProjectionScope030 {
+                    system_start_id: f.owner.system_start_id.clone(),
+                    source: capture.source,
+                    snapshot_id: f.identity.snapshot_id.clone(),
+                },
+                request_id: "pause".into(),
+                action: crate::api::OperatorAction::PauseRun,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "HOST_CAPABILITY", "{error:?}");
+    gap.release();
+    let view = finish(&f).await;
+    assert!(!view.state.paused);
+    assert_eq!(transport.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
 /// Starts every call and keeps it running until the call is stopped.
 #[cfg(unix)]
 struct RunsUntilStopped(Arc<tokio::sync::Notify>);
@@ -2677,6 +2718,109 @@ impl AgentExecutor030 for BranchWinner {
             Ok(())
         })
     }
+}
+
+/// A global Stop commits after the quorum's branch StopWork for the losing
+/// call but before its worker settles. The worker's refused launch then sees
+/// both; it settles NotStarted once, the supervisor still claims or skips the
+/// branch StopWork, and the run ends cancelled and replays.
+#[cfg(unix)]
+#[tokio::test]
+async fn global_stop_between_branch_stop_work_and_worker_settlement() {
+    use std::time::Duration;
+    let doc = json!({"contract":argentic_core::AGSDL_040,"id":"branch-stop",
+    "agents":{"winner":{"harness":"codex","permissions":"read-only"}},
+    "flow":{"entry":"lead","steps":{
+        "lead":{"type":"call","command":"printf lead","next":["pre","fast"]},
+        "pre":{"type":"call","command":"printf pre","next":"slow"},
+        "slow":{"type":"call","command":"printf slow","timeoutMs":1000,"next":{"passed":"join","failed":"join"}},
+        "fast":{"type":"agent","agent":"winner","next":{"passed":"join"}},
+        "join":{"type":"join","quorum":{"count":1,"accept":["passed"]},"remaining":"stop",
+            "next":{"reached":"after","missed":[]}},
+        "after":{"type":"call","command":"printf after","next":[]}
+    }}});
+    let f = Fixture::new(
+        &json!({"document":doc,"entry":{},"timeline":[],"hostCalls":true}).to_string(),
+    )
+    .await;
+    let runtime = f.host.flow030();
+    // lead and pre launch first; pre waits for the winner agent to start.
+    let gap = runtime.install_nth_operator_test_hook("call.before_launch", 3);
+    let worker = runtime.install_nth_operator_test_hook("call.worker_finished", 3);
+    let calls = Arc::new(BranchCalls::default());
+    let _tasks = start_calls_with_agents(
+        &f,
+        f.config.clone(),
+        Arc::new(BranchTransport(calls.clone())),
+        "codex",
+        Arc::new(BranchWinner(calls.clone())),
+    );
+    let deadline = Duration::from_secs(10);
+    tokio::time::timeout(deadline, gap.reached()).await.unwrap();
+    let slow: String = sqlx::query_scalar(
+        "SELECT activation_id FROM engine_flow030_clock_works WHERE kind='call' AND timeout_json='1000' AND retired=0",
+    )
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    let stop = runtime.install_operator_test_hook("call.before_stop_claim");
+    calls.release_fast.notify_one();
+    tokio::time::timeout(deadline, stop.reached())
+        .await
+        .expect("quorum did not stop the slow call");
+    flow::request_system_stop030(
+        runtime,
+        &f.pool,
+        &EngineStopRequest {
+            system_start_id: f.identity.system_start_id.clone(),
+            request_id: "global-stop".into(),
+            activation_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    let state = flow::inspect_run(runtime, &f.host, &f.pool, &f.owner)
+        .await
+        .unwrap()
+        .flow
+        .state;
+    assert!(state.stopping);
+    assert!(state
+        .activations
+        .iter()
+        .any(|a| a.id == slow && a.stop_effect_id.is_some()));
+    gap.release();
+    tokio::time::timeout(deadline, worker.reached())
+        .await
+        .expect("the slow worker did not settle");
+    worker.release();
+    stop.release();
+    let view = finish(&f).await;
+    assert_eq!(view.state.verdict.as_deref(), Some("cancelled"));
+    assert_eq!(
+        calls
+            .slow_launches
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+    let path = f._temp.path().join("run.db");
+    let reopened = crate::sqlite::open_file(&path).await.unwrap();
+    let physical: String = sqlx::query_scalar(
+        "SELECT receipt_json ->> '$.received.physical.kind' FROM engine_flow030_calls WHERE activation_id=?",
+    )
+    .bind(&slow)
+    .fetch_one(&reopened)
+    .await
+    .unwrap();
+    reopened.close().await;
+    assert_eq!(physical, "notStarted");
+    let replay = crate::persistence::replay_verify030::verify_path030(
+        &path,
+        &f.identity.system_start_id,
+        &f.identity.flow_invocation_id,
+    )
+    .await;
+    assert!(replay.ok, "{:?}", replay.divergence);
 }
 
 /// A quorum StopWork reaches the losing call between clock admission and
