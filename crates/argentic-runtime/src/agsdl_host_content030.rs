@@ -504,6 +504,45 @@ impl Sources030 {
     }
 }
 
+/// Preflight the skill folders of every agent of `harness` against the same
+/// root the work admission resolves (project snapshot or workspace).
+pub(crate) fn qualify_harness_skill_folders(
+    document: &Value,
+    scope: &Value,
+    harness: &str,
+) -> HostResult<()> {
+    let mut agents = document["agents"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, agent)| {
+            agent["harness"] == harness
+                && agent["skills"]
+                    .as_array()
+                    .is_some_and(|skills| !skills.is_empty())
+        })
+        .peekable();
+    if agents.peek().is_none() {
+        return Ok(());
+    }
+    let location = crate::capture::document_location(scope)?;
+    let workspace = scope["root"]
+        .as_str()
+        .ok_or_else(|| failure("CORRELATION", "skills", "Native project scope is absent"))?;
+    let snapshot_root = if scope.get("projectSnapshot").is_some() {
+        Some(crate::capture::captured_project_root(location.as_ref())?)
+    } else {
+        None
+    };
+    let root = snapshot_root
+        .as_deref()
+        .unwrap_or_else(|| Path::new(workspace));
+    for (name, agent) in agents {
+        qualify_agent_skill_folders(&document["skills"], name, agent, root, location.as_ref())?;
+    }
+    Ok(())
+}
+
 /// Only inspect selected folders within the native project scope. Other skill
 /// shapes remain explicit refusals before launch as well as at work admission.
 pub(crate) fn qualify_skill_folders(
@@ -567,6 +606,13 @@ fn qualify_agent_skill_folders(
             ));
         }
         if agent["harness"] == "argentic" {
+            if !path.is_file() {
+                return Err(failure(
+                    "CONTENT_SOURCE_UNSUPPORTED",
+                    &pointer,
+                    "Selected skill requires an available local SKILL.md file",
+                ));
+            }
             continue;
         }
         let directory = path.parent().ok_or_else(|| missing("skills"))?;

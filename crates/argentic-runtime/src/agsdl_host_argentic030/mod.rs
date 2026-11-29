@@ -182,6 +182,15 @@ impl HarnessAdapter030 for ArgenticAdapter030 {
         admission::validate_document(document, location)
     }
 
+    fn validate_observation(
+        &self,
+        document: &Value,
+        scope: &Value,
+        _: &HarnessObservation030,
+    ) -> Result<()> {
+        crate::agsdl_host_content030::qualify_harness_skill_folders(document, scope, self.id())
+    }
+
     fn observe<'a>(
         &'a self,
         _: &'a HostContext,

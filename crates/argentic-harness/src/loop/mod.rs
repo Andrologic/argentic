@@ -101,7 +101,10 @@ impl PhysicalEnd {
         self.forced
     }
 
-    /// Whether the tracked tool workers have all stopped.
+    /// Whether the tracked tool workers have all stopped. A delegated run
+    /// borrows its parent's tracker, which also holds the delegate's own task:
+    /// its report says "not joined" until the parent run ends, and only the
+    /// parent may wait for those workers.
     pub fn workers_joined(&self) -> bool {
         self.pending_workers
             .as_ref()
@@ -109,7 +112,8 @@ impl PhysicalEnd {
     }
 
     /// Wait for any workers that outlasted the grace period. Blocking calls
-    /// in the OS can delay this wait indefinitely.
+    /// in the OS can delay this wait indefinitely. Never call it from inside
+    /// the parent run on a delegated run's report: it would wait for itself.
     pub async fn wait_for_workers(&self) {
         if let Some(tracker) = &self.pending_workers {
             tracker.wait().await;
@@ -482,7 +486,9 @@ impl Harness {
             cancel.cancel();
             instance.steer.close();
             while instance.steer.try_recv().is_ok() {}
-            let mut pending_workers = None;
+            // Delegated work borrows the parent's tracker. The parent closes
+            // and joins it, including the child task itself.
+            let mut pending_workers = parent_tracker.cloned();
             if parent_tracker.is_none() {
                 tracker.close();
                 let deadline = deadline.unwrap_or_else(|| tokio::time::Instant::now() + grace);

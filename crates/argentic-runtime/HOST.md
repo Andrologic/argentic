@@ -11,6 +11,7 @@ register the Argentic harness with a provider configuration and opt into it
 for preflight and Start. Follow the [Argentic configuration recipe](../argentic-harness/README.md#try-it).
 
 The host accepts documents marked `agsdl-0.4.0` and `agsdl-0.3.0`.
+The Argentic harness accepts only `agsdl-0.4.0`.
 The compiled plan and persisted capture keep the authored marker. The
 Argentic crate version and protocol DTO names are independent of that
 marker. The bundled harness descriptions come from AgSDL v0.4.0.
@@ -887,6 +888,18 @@ retirement. Once shutdown starts, admissions stay closed; the operator never
 resumes work or releases storage before successful drainage. EOF drainage retries
 errors while retaining owners. Fix the reported storage/resource issue instead
 of interpreting a timeout or forced process exit as success.
+
+A command line over 8 MiB, an unreadable stdin or a failed signal listener
+closes input and drains owned runs; the host first writes an `error` record
+with `INPUT_LIMIT`, `INPUT_ERROR` or `SIGNAL_LISTENER_FAILED`.
+
+Native diagnostics go to stderr through a bounded queue and a detached writer,
+so a stalled stderr reader never holds up work, cleanup or shutdown. Lines
+that do not fit the queue are dropped and counted. The example host calls
+`standalone::flush_diagnostics()` after drainage, which waits up to 100 ms and
+writes `{"kind":"argentic.diagnosticsDropped","count":N}` when lines were lost.
+Other embedders get that flush and count only if they call it before shutting
+down their Tokio runtime.
 
 ## AgSDL 0.4.0 delivery and cancellation
 
