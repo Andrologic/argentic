@@ -795,7 +795,10 @@ path visible and allow the corresponding access.
 On macOS, Stop requires `/usr/sbin/lsof` to inspect the host and workload file
 descriptors. The host keeps a separate witness file open. Stop reports an
 incomplete inspection if `lsof` cannot see the host holding the witness or
-writes to standard error.
+writes to standard error. `lsof` also warns on standard error about a mount
+point it cannot read, such as another user's macFUSE mount or a disconnected
+network share; while such a mount exists, every Stop on that machine reports
+an incomplete inspection and keeps the process tree for a retry.
 
 For Codex 0.171.0 on macOS ARM64 or Linux ARM64, use the read-only host
 profile and the private login. On Linux, provision the login outside

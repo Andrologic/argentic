@@ -1488,9 +1488,16 @@ fn processes_with_containment_marker(
     };
     let marker_metadata = std::fs::metadata(&marker.path)?;
     let witness_metadata = marker.witness.metadata()?;
+    // Pass absolute paths: lsof also matches UNIX socket names against its
+    // file arguments by string, and a relative name such as "witness" could
+    // be bound by any same-user process to break every inspection.
+    let marker_name = marker
+        .path
+        .to_str()
+        .ok_or_else(|| io::Error::other("process containment path is not UTF-8"))?;
+    let witness_path = marker._directory.path().join("witness");
     let output = bounded_process_inspection(
         std::process::Command::new("/usr/sbin/lsof")
-            .current_dir(marker._directory.path())
             .args([
                 "-n",
                 "-P",
@@ -1502,15 +1509,16 @@ fn processes_with_containment_marker(
                 "pfDi",
                 "-f",
                 "--",
-                "marker",
-                "witness",
-            ]),
+            ])
+            .arg(&marker.path)
+            .arg(&witness_path),
         deadline,
         true,
     )?;
     // Darwin's dev_t is 32-bit and lsof prints it as an unsigned value.
     parse_macos_containment_inspection(
         &output,
+        marker_name,
         (marker_metadata.dev() as u32, marker_metadata.ino()),
         (witness_metadata.dev() as u32, witness_metadata.ino()),
         deadline,
@@ -1520,6 +1528,7 @@ fn processes_with_containment_marker(
 #[cfg(target_os = "macos")]
 fn parse_macos_containment_inspection(
     output: &std::process::Output,
+    marker_name: &str,
     marker: (u32, u64),
     witness: (u32, u64),
     deadline: std::time::Instant,
@@ -1532,7 +1541,7 @@ fn parse_macos_containment_inspection(
         Some(0) => (stdout, false),
         Some(1) => (
             stdout
-                .strip_suffix("lsof: no file use located: marker\n")
+                .strip_suffix(&format!("lsof: no file use located: {marker_name}\n"))
                 .ok_or_else(failed)?,
             true,
         ),
@@ -2892,6 +2901,7 @@ mod tests {
         };
         let error = super::parse_macos_containment_inspection(
             &output,
+            "marker",
             (1, 1),
             (1, 2),
             Instant::now() + Duration::from_secs(2),
