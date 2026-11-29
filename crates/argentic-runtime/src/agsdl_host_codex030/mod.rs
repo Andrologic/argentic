@@ -1386,32 +1386,46 @@ impl CodexExecutor030 {
                             let reply = client.reply_sender030();
                             let answer = port.answer(&attempt, json!({"nativeRequest":event}), cancel,
                                 Box::new(move |accepted| Box::pin(async move {
-                                    reply.answer_request_checked030(request["id"].clone(), || {
-                                        let accepted = accepted && !cancel.is_cancelled() && approvals::bounded_file(&request, &native_thread, &native_turn, Path::new(&root), &policy).is_some();
-                                        json!({"decision":if accepted {"accept"} else {"decline"}})
+                                    reply.answer_request_checked030(request["id"].clone(), async move {
+                                        let in_scope = accepted && !cancel.is_cancelled()
+                                            && tokio::task::spawn_blocking(move || {
+                                                approvals::bounded_file(&request, &native_thread, &native_turn, Path::new(&root), &policy).is_some()
+                                            }).await.unwrap_or(false);
+                                        json!({"decision":if in_scope && !cancel.is_cancelled() {"accept"} else {"decline"}})
                                     }).await
                                 })));
                             tokio::pin!(answer);
-                            loop {
+                            let result = loop {
                                 tokio::select! {
                                     biased;
-                                    result = &mut answer => {
-                                        if result.as_ref().is_err_and(|err| err.code == "OPERATOR_HOLD") {
-                                            hold_id = Some(operator_request(&mut operator).await);
-                                            break 'turn_events;
-                                        }
-                                        diagnostics::at(&attempt, Stage::Ask, result)?;
-                                        break;
-                                    }
+                                    result = &mut answer => break result,
                                     id = operator_request(&mut operator) => {
                                         hold_id = Some(id);
                                         break 'turn_events;
                                     }
                                     event = client.notification() => {
                                         let event = event?;
-                                        if client.handle_auth_request(&event).await? { continue; }
-                                        if !pending_steer.receive(client, &event, &thread, &turn, &mut steer).await? {
-                                            defer_native030(&mut deferred_native, &mut deferred_bytes, event)?;
+                                        let handle = async {
+                                            if !client.handle_auth_request(&event).await?
+                                                && !pending_steer.receive(client, &event, &thread, &turn, &mut steer).await?
+                                            {
+                                                defer_native030(&mut deferred_native, &mut deferred_bytes, event)?;
+                                            }
+                                            HostResult::Ok(())
+                                        };
+                                        tokio::pin!(handle);
+                                        // Refresh may wait for the auth lock held by the reply.
+                                        // Keep driving the reply and its deadline under admission.
+                                        tokio::select! {
+                                            biased;
+                                            handled = &mut handle => handled?,
+                                            result = &mut answer => {
+                                                // Finish attestation before reusing this session.
+                                                if result.is_ok() || result.as_ref().is_err_and(|err| err.code == "OPERATOR_HOLD") {
+                                                    handle.await?;
+                                                }
+                                                break result;
+                                            }
                                         }
                                     }
                                     Some(delivery) = async { match steer.as_mut() { Some(context) => context.inbox.receive().await, None => std::future::pending().await } }, if !current_steer => {
@@ -1422,7 +1436,15 @@ impl CodexExecutor030 {
                                         delivery.not_sent(&context.tasks, &context.attempt)?;
                                     }
                                 }
+                            };
+                            if result
+                                .as_ref()
+                                .is_err_and(|err| err.code == "OPERATOR_HOLD")
+                            {
+                                hold_id = Some(operator_request(&mut operator).await);
+                                break 'turn_events;
                             }
+                            diagnostics::at(&attempt, Stage::Ask, result)?;
                             continue;
                         }
                         let result = match event["method"].as_str() {
@@ -1946,7 +1968,8 @@ for line in sys.stdin:
  elif method=='account/read':
   if auth_refreshed:
    open(sys.argv[5]+'.attested','w').write('yes')
-   if mode=='cancel-auth': continue
+   if mode in ('cancel-auth','approval-auth-stalled'): continue
+   if mode=='approval-auth-slow': time.sleep(2.5)
   email='other@example.invalid' if mode=='private-user-changed' else None if mode=='private-user-missing' else 'synthetic@example.invalid'
   result={'account':{'type':'chatgpt','email':email},'workspaceRouting':{'chatgptAccountId':'different-account' if mode=='private-account-changed' else 'synthetic-account','backendOrigin':'https://different.invalid' if mode=='private-routing-changed' else 'https://chatgpt.com','accountRoutingOverride':'NO_CONSTRAINT'}}
  elif method=='accountSession/list':
@@ -2346,6 +2369,7 @@ for line in sys.stdin:
         let mut approval_context = None;
         let mut approval_owner = None;
         let approval_calls = Arc::new(StdMutex::new(Vec::new()));
+        let admission = Arc::new(tokio::sync::Mutex::new(()));
         if mode.starts_with("approval-") {
             use crate::permissions::*;
             std::fs::write(workspace.join("sentinel"), "before").unwrap();
@@ -2420,6 +2444,7 @@ for line in sys.stdin:
                     stop: mode == "approval-stop",
                     file: workspace.join("sentinel"),
                     calls: approval_calls.clone(),
+                    admission: admission.clone(),
                     steer: (mode == "approval-steer").then_some(sender),
                     consumed,
                     wait_auth: mode
@@ -2481,6 +2506,10 @@ for line in sys.stdin:
         if let Some((tasks, parent)) = approval_owner {
             tasks.cancel_owned(&parent).await.unwrap();
         }
+        assert!(
+            admission.try_lock().is_ok(),
+            "approval admission is still held"
+        );
         let mut events = seen.lock().unwrap().clone();
         if mode.starts_with("approval-") {
             events.push(json!({"nativeAnswers":*approval_calls.lock().unwrap(),"file":std::fs::read_to_string(workspace.join("sentinel")).unwrap()}));
@@ -2493,6 +2522,7 @@ for line in sys.stdin:
         stop: bool,
         file: std::path::PathBuf,
         calls: Arc<StdMutex<Vec<bool>>>,
+        admission: Arc<tokio::sync::Mutex<()>>,
         steer: Option<crate::agsdl_host_steer030::SteerSender030>,
         consumed: Option<Arc<tokio::sync::Notify>>,
         wait_auth: Option<std::path::PathBuf>,
@@ -2561,6 +2591,7 @@ for line in sys.stdin:
                         "Stopped before native response",
                     ));
                 }
+                let _admission = self.admission.lock().await;
                 self.calls.lock().unwrap().push(self.accept);
                 respond(self.accept).await
             })
@@ -2572,11 +2603,12 @@ for line in sys.stdin:
     async fn external_auth_refresh_during_human_wait_preserves_the_real_approval() {
         for mode in [
             "approval-auth",
+            "approval-auth-slow",
             "approval-auth-foreign",
             "approval-auth-profile",
         ] {
             let (result, events) = fake_session(mode, true).await;
-            if mode == "approval-auth" {
+            if matches!(mode, "approval-auth" | "approval-auth-slow") {
                 result.unwrap();
                 assert_eq!(events.last().unwrap()["file"], "after");
                 assert_eq!(events.last().unwrap()["nativeAnswers"], json!([true]));
@@ -2596,6 +2628,20 @@ for line in sys.stdin:
             assert!(!public.contains("accessToken") && !public.contains("SYNTHETIC_REFRESH"));
         }
     }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stalled_external_auth_refresh_does_not_hold_approval_admission() {
+        let (result, events) = tokio::time::timeout(
+            std::time::Duration::from_secs(14),
+            fake_session("approval-auth-stalled", true),
+        )
+        .await
+        .expect("stalled refresh must release approval admission within the reply budget");
+        assert_eq!(result.unwrap_err().code, "CODEX_AUTH_TIMEOUT");
+        assert_eq!(events.last().unwrap()["file"], "before");
+        assert_eq!(events.last().unwrap()["nativeAnswers"], json!([true]));
+    }
+
     #[tokio::test]
     async fn native_command_callback_waits_for_the_person_and_never_approves_an_unknown_scope() {
         for mode in [

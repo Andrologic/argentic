@@ -10,9 +10,16 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
+    time::Duration,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, ChildStdout};
+
+const REPLY_TIMEOUT: Duration = Duration::from_secs(2);
+// Refresh holds the lock for the auth read, then delivery and attestation.
+const REPLY_AUTH_LOCK_TIMEOUT: Duration = auth::TIMEOUT
+    .saturating_mul(2)
+    .saturating_add(REPLY_TIMEOUT);
 
 /// A writer handle lets the owned session keep reading steer receipts while
 /// the human broker is waiting for admission to send its bounded response.
@@ -49,19 +56,16 @@ impl ReplySender030 {
         })
     }
     pub(crate) async fn answer_request030(&self, id: Value, result: Value) -> Result<()> {
-        self.answer_request_checked030(id, || result).await
+        self.answer_request_checked030(id, std::future::ready(result))
+            .await
     }
     /// Re-evaluate cancellation and the grant after waiting for auth refresh.
     /// The existing approval broker still owns admission through physical send.
     pub(crate) async fn answer_request_checked030(
         &self,
         id: Value,
-        result: impl FnOnce() -> Value + Send,
+        result: impl std::future::Future<Output = Value> + Send,
     ) -> Result<()> {
-        let _auth = match &self.1 {
-            Some(auth) => Some(auth.lock_current().await?),
-            None => None,
-        };
         if !id.is_string() && !id.is_u64() {
             return Err(failure(
                 "CORRELATION",
@@ -69,10 +73,23 @@ impl ReplySender030 {
                 "Invalid native request id",
             ));
         }
-        tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            self.send(&json!({"id":id,"result":result()})),
-        )
+        let auth = match &self.1 {
+            Some(auth) => Some(
+                tokio::time::timeout(REPLY_AUTH_LOCK_TIMEOUT, auth.0.lock())
+                    .await
+                    .map_err(|_| auth::error("CODEX_AUTH_TIMEOUT"))?,
+            ),
+            None => None,
+        };
+        let reply_deadline = tokio::time::Instant::now() + REPLY_TIMEOUT;
+        if let Some(auth) = &auth {
+            tokio::time::timeout_at(reply_deadline, auth.check_current())
+                .await
+                .map_err(|_| auth::error("CODEX_AUTH_TIMEOUT"))??;
+        }
+        tokio::time::timeout_at(reply_deadline, async {
+            self.send(&json!({"id":id,"result":result.await})).await
+        })
         .await
         .map_err(|_| {
             failure(
@@ -619,7 +636,7 @@ impl Client {
                 "The native Codex tool sandbox could not start inside the isolated host profile",
             ));
         }
-        auth::no_private_auth(&profile.directory)?;
+        auth::check_no_private_auth(&profile.directory).await?;
         if auth::read(&state.source).await?.account_id != state.account_id {
             return Err(auth::error("CODEX_AUTH_ACCOUNT_CHANGED"));
         }

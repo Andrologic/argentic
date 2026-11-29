@@ -144,6 +144,7 @@ struct Agent {
     approvals: Option<Arc<AgentActionHumans030>>,
     budget: Option<std::time::Duration>,
     session: StdMutex<Option<raw_mcp::Session>>,
+    arguments: Value,
     expected_reply: Option<ExpectedReply>,
 }
 
@@ -152,6 +153,7 @@ enum ExpectedReply {
     Success,
     Refused,
     BudgetExpired,
+    StdioUnavailable,
 }
 
 impl AgentExecutor030 for Agent {
@@ -172,13 +174,15 @@ impl AgentExecutor030 for Agent {
         let session = self.session.lock().unwrap().take().unwrap();
         let expected_reply = self.expected_reply;
         let budget = self.budget;
+        let arguments = self.arguments.clone();
         Box::pin(async move {
-            let (reply, closed) = crate::agsdl_host_codex030::mcp::call_test_session(
+            let (reply, retired, closed) = crate::agsdl_host_codex030::mcp::call_test_session(
                 &work,
                 approvals.map(|port| port as _),
                 &cancel,
                 session,
                 budget,
+                arguments,
             )
             .await?;
             closed?;
@@ -186,6 +190,12 @@ impl AgentExecutor030 for Agent {
                 match expected_reply {
                     ExpectedReply::Success => assert_eq!(reply, Some(json!({"content":[]}))),
                     ExpectedReply::Refused => assert!(reply.is_none(), "{reply:?}"),
+                    ExpectedReply::StdioUnavailable => {
+                        assert!(retired, "bridge must retire the stdio session and join its shutdown before close");
+                        let reply = reply.expect("Codex receives a tool error");
+                        assert_eq!(reply["isError"], true);
+                        assert_eq!(reply["content"][0]["text"], "MCP server is unavailable");
+                    }
                     ExpectedReply::BudgetExpired => {
                         let reply = reply.expect("Codex receives a tool error");
                         assert_eq!(reply["isError"], true);
@@ -289,6 +299,86 @@ async fn handoff_schedules(transport: Transport, ask: bool) {
 }
 
 #[tokio::test]
+async fn stdio_ping_delivery_timeout_retires_the_upstream() {
+    stdio_delivery_timeout_retires_the_upstream(true).await;
+}
+
+#[tokio::test]
+async fn stdio_tool_dispatch_timeout_retires_the_upstream() {
+    stdio_delivery_timeout_retires_the_upstream(false).await;
+}
+
+async fn stdio_delivery_timeout_retires_the_upstream(ping: bool) {
+    let f = Fixture::with_document(document(
+        json!({"work":{"type":"agent","agent":"worker"}}),
+        "work",
+    ))
+    .await;
+    let workspace = f._temp.path().join("workspace").canonicalize().unwrap();
+    let peer = Peer {
+        sent: workspace.join("mcp-sent"),
+        reply: workspace.join("mcp-reply"),
+    };
+    let raw_mcp::ServerTransport::Stdio(mut stdio) = peer.stdio() else {
+        unreachable!()
+    };
+    stdio.arguments = vec![
+        "-c".into(),
+        r#"
+IFS= read -r initialize
+printf '%s\n' '{"jsonrpc":"2.0","id":"1","result":{"protocolVersion":"2025-11-25"}}'
+IFS= read -r initialized
+if [ "$1" = ping ]; then
+    IFS= read -r call
+    printf '{"jsonrpc":"2.0","id":"%0256000d","method":"ping"}\n' 0
+fi
+exec /bin/sleep 60
+"#
+        .into(),
+        "mcp-fixture".into(),
+        if ping { "ping" } else { "dispatch" }.into(),
+    ];
+    let session = raw_mcp::start_test_stdio(raw_mcp::CapturedServer {
+        document_name: "issues".into(),
+        capture_digest: "test".into(),
+        protocol: raw_mcp::Protocol::Legacy,
+        transport: raw_mcp::ServerTransport::Stdio(stdio),
+    })
+    .unwrap();
+    let tasks = StreamTasks::default();
+    start(
+        &f,
+        &tasks,
+        Arc::new(Agent {
+            approvals: None,
+            budget: None,
+            session: StdMutex::new(Some(session)),
+            arguments: if ping {
+                json!({})
+            } else {
+                json!({"text":"x".repeat(256_000)})
+            },
+            expected_reply: Some(ExpectedReply::StdioUnavailable),
+        }),
+    )
+    .await;
+    tokio::time::timeout(
+        WAIT,
+        f.host
+            .flow030()
+            .supervisors
+            .wait(&f.identity.system_start_id),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        inspect(&f).await.state.verdict.as_deref(),
+        Some("succeeded")
+    );
+}
+
+#[tokio::test]
 async fn operator_schedule_mcp_http_budget_expires_before_handoff() {
     budget_before_handoff(Transport::Http).await;
 }
@@ -320,6 +410,7 @@ async fn budget_before_handoff(transport: Transport) {
             approvals: None,
             budget: Some(std::time::Duration::from_millis(5)),
             session: StdMutex::new(Some(session)),
+            arguments: json!({}),
             expected_reply: Some(if remote {
                 ExpectedReply::BudgetExpired
             } else {
@@ -549,6 +640,7 @@ async fn schedule(transport: Transport, contender: Contender, point: &'static st
             approvals: ask.then_some(approval),
             budget: matches!(transport, Transport::Stdio).then_some(std::time::Duration::ZERO),
             session: StdMutex::new(Some(session)),
+            arguments: json!({}),
             expected_reply: matches!(contender, Contender::Revocation).then_some(if will_send {
                 ExpectedReply::Success
             } else {
