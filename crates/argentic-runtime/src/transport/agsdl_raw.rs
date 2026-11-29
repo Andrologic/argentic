@@ -6,6 +6,7 @@ pub(crate) const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const MCP_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const INITIALIZATION_TIMEOUT_MESSAGE: &str = "MCP initialization timed out";
 pub(crate) const DISCOVERY_TIMEOUT_MESSAGE: &str = "MCP tool discovery timed out";
+pub(crate) const DELIVERY_TIMEOUT_MESSAGE: &str = "MCP request delivery timed out";
 const TOOL_HANDOFF_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_SSE_RESUMES_WITHOUT_PROGRESS: usize = 3;
 pub(crate) const TOOL_BUDGET_EXPIRED: &str = "MCP_TOOL_BUDGET_EXPIRED";
@@ -1737,7 +1738,7 @@ fn handoff_timeout(budget_deadline: Option<Instant>) -> CallError {
     if budget_deadline.is_some_and(|deadline| deadline <= Instant::now()) {
         tool_budget_expired()
     } else {
-        CallError::new("TIMEOUT", "MCP request delivery timed out")
+        CallError::new("TIMEOUT", DELIVERY_TIMEOUT_MESSAGE)
     }
 }
 

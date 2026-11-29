@@ -152,6 +152,7 @@ enum ExpectedReply {
     Success,
     Refused,
     BudgetExpired,
+    StdioUnavailable,
 }
 
 impl AgentExecutor030 for Agent {
@@ -173,7 +174,7 @@ impl AgentExecutor030 for Agent {
         let expected_reply = self.expected_reply;
         let budget = self.budget;
         Box::pin(async move {
-            let (reply, closed) = crate::agsdl_host_codex030::mcp::call_test_session(
+            let (reply, retired, closed) = crate::agsdl_host_codex030::mcp::call_test_session(
                 &work,
                 approvals.map(|port| port as _),
                 &cancel,
@@ -186,6 +187,12 @@ impl AgentExecutor030 for Agent {
                 match expected_reply {
                     ExpectedReply::Success => assert_eq!(reply, Some(json!({"content":[]}))),
                     ExpectedReply::Refused => assert!(reply.is_none(), "{reply:?}"),
+                    ExpectedReply::StdioUnavailable => {
+                        assert!(retired, "bridge must retire the stdio session before close");
+                        let reply = reply.expect("Codex receives a tool error");
+                        assert_eq!(reply["isError"], true);
+                        assert_eq!(reply["content"][0]["text"], "MCP server is unavailable");
+                    }
                     ExpectedReply::BudgetExpired => {
                         let reply = reply.expect("Codex receives a tool error");
                         assert_eq!(reply["isError"], true);
@@ -286,6 +293,68 @@ async fn handoff_schedules(transport: Transport, ask: bool) {
             schedule(transport, contender, point, ask).await;
         }
     }
+}
+
+#[tokio::test]
+async fn stdio_ping_delivery_timeout_retires_the_upstream() {
+    let f = Fixture::with_document(document(
+        json!({"work":{"type":"agent","agent":"worker"}}),
+        "work",
+    ))
+    .await;
+    let workspace = f._temp.path().join("workspace").canonicalize().unwrap();
+    let peer = Peer {
+        sent: workspace.join("mcp-sent"),
+        reply: workspace.join("mcp-reply"),
+    };
+    let raw_mcp::ServerTransport::Stdio(mut stdio) = peer.stdio() else {
+        unreachable!()
+    };
+    stdio.arguments = vec![
+        "-c".into(),
+        r#"
+IFS= read -r initialize
+printf '%s\n' '{"jsonrpc":"2.0","id":"1","result":{"protocolVersion":"2025-11-25"}}'
+IFS= read -r initialized
+IFS= read -r call
+printf '{"jsonrpc":"2.0","id":"%0256000d","method":"ping"}\n' 0
+exec /bin/sleep 60
+"#
+        .into(),
+    ];
+    let session = raw_mcp::start_test_stdio(raw_mcp::CapturedServer {
+        document_name: "issues".into(),
+        capture_digest: "test".into(),
+        protocol: raw_mcp::Protocol::Legacy,
+        transport: raw_mcp::ServerTransport::Stdio(stdio),
+    })
+    .unwrap();
+    let tasks = StreamTasks::default();
+    start(
+        &f,
+        &tasks,
+        Arc::new(Agent {
+            approvals: None,
+            budget: None,
+            session: StdMutex::new(Some(session)),
+            expected_reply: Some(ExpectedReply::StdioUnavailable),
+        }),
+    )
+    .await;
+    tokio::time::timeout(
+        WAIT,
+        f.host
+            .flow030()
+            .supervisors
+            .wait(&f.identity.system_start_id),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        inspect(&f).await.state.verdict.as_deref(),
+        Some("succeeded")
+    );
 }
 
 #[tokio::test]
