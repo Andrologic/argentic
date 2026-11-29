@@ -1172,6 +1172,16 @@ impl Session {
                             );
                             if human.is_some() {
                                 self.send_human_reply(message, control).await
+                            } else if matches!(self.wire, Wire::Stdio { .. }) {
+                                // An automatic reply is not a tool dispatch. Keep
+                                // the dispatch state unless the write failed and
+                                // may have reached the process only in part.
+                                let in_flight = self.tool_in_flight;
+                                let sent = self.send_stdio_handoff(&message, control, None).await;
+                                if sent.is_ok() {
+                                    self.tool_in_flight = in_flight;
+                                }
+                                sent
                             } else {
                                 self.send(&message, control).await
                             }

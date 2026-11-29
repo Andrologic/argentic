@@ -451,7 +451,8 @@ Remote DNS resolution and HTTP connection establishment each have a
 five-second limit. Both HTTP and stdio have separate ten-second limits for
 initialization and tool discovery, including the initialized notification and
 all tool list pages respectively. A tool handoff or form answer has a separate
-five-second delivery limit for both HTTP and stdio. If a stdio form answer
+five-second delivery limit for both HTTP and stdio. Automatic stdio replies,
+including replies to ping, use the same delivery limit. If a stdio reply
 times out, the host terminates the supervised process and reports uncertain
 termination if it cannot confirm cleanup. A direct HTTP tool dispatch,
 continuation or form answer rechecks the live policy before handing its body
@@ -712,6 +713,7 @@ icacls "%new%" /inheritance:r /grant:r "*%sid%:(OI)(CI)F" || exit /b 1
 icacls "%new%" /setowner "*%sid%" || exit /b 1
 robocopy "%old%" "%new%" /E /COPY:DAT /DCOPY:DAT /XJ /R:0 /W:0
 if errorlevel 8 exit /b 1
+exit /b 0
 ```
 
 The new directory is empty while it still has its parent's grants; `icacls`
@@ -771,6 +773,9 @@ joins the app-server. In both AgSDL 0.3.0 and 0.4.0, each
 `turn/start` has separate deadlines of two seconds for sending the request
 and 30 seconds for confirmation. Either expiry fails the work with
 `AGENT_FAILED` and a best-effort `NATIVE_UNCERTAIN` diagnostic.
+The same two-second send limit applies to `turn/steer` and replies to native
+skill and approval requests. If delivery times out, the supervisor terminates
+the app-server without resending the frame.
 
 Argentic holds non-final agent text until the turn ends. A turn that queues
 more than 1,000 items or 4,000,000 encoded bytes fails with `NATIVE_UNCERTAIN`.

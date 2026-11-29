@@ -714,15 +714,25 @@ IFS= read -r shutdown
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn stdio_mcp_times_out_human_answer_when_peer_stops_reading() {
-    use std::os::fd::AsRawFd;
+    stdio_mcp_times_out_reply_when_peer_stops_reading(true).await;
+}
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn stdio_mcp_times_out_ping_reply_when_peer_stops_reading() {
+    stdio_mcp_times_out_reply_when_peer_stops_reading(false).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn stdio_ping_during_initialization_does_not_mark_a_tool_in_flight() {
     let root = tempfile::tempdir().unwrap();
     let script = r#"
 IFS= read -r initialize
+printf '%s\n' '{"jsonrpc":"2.0","id":"ping","method":"ping"}'
+IFS= read -r pong
 printf '%s\n' '{"jsonrpc":"2.0","id":"1","result":{"protocolVersion":"2025-11-25"}}'
 IFS= read -r initialized
-IFS= read -r call
-printf '%s\n' '{"jsonrpc":"2.0","id":"ask","method":"elicitation/create","params":{"message":"Continue?","requestedSchema":{"type":"object"}}}'
 exec /bin/sleep 60
 "#;
     let server = CapturedServer {
@@ -737,7 +747,66 @@ exec /bin/sleep 60
                 workspace: root.path().canonicalize().unwrap(),
                 environment: Default::default(),
                 sandbox: crate::agsdl_host_confinement::SandboxPolicy::from_authorized_ceilings(
-                    "mcp-human-reply-fixture".into(),
+                    "mcp-stdio-ping-fixture".into(),
+                    &[Default::default()],
+                )
+                .unwrap(),
+            },
+        }),
+    };
+    let mut session = start_test_stdio(server).unwrap();
+    let host = Arc::new(TestHost::new(None));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        session
+            .initialize(host.clone(), &identity(), &host.control)
+            .await
+    })
+    .await
+    .expect("initialization did not finish")
+    .unwrap();
+    // An automatic ping reply is not a tool dispatch.
+    assert!(!session.tool_in_flight());
+    let (_evidence, cleanup) = session.shutdown(false).await;
+    assert!(cleanup.is_none(), "{cleanup:?}");
+}
+
+#[cfg(target_os = "linux")]
+async fn stdio_mcp_times_out_reply_when_peer_stops_reading(human: bool) {
+    use std::os::fd::AsRawFd;
+
+    let root = tempfile::tempdir().unwrap();
+    let script = r#"
+IFS= read -r initialize
+printf '%s\n' '{"jsonrpc":"2.0","id":"1","result":{"protocolVersion":"2025-11-25"}}'
+IFS= read -r initialized
+IFS= read -r call
+if [ "$1" = human ]; then
+    printf '%s\n' '{"jsonrpc":"2.0","id":"ask","method":"elicitation/create","params":{"message":"Continue?","requestedSchema":{"type":"object"}}}'
+else
+    printf '%s\n' '{"jsonrpc":"2.0","method":"ready"}'
+    printf '%s\n' '{"jsonrpc":"2.0","id":"ping","method":"ping"}'
+    printf '%s\n' '{"jsonrpc":"2.0","id":"2","result":{"content":[]}}'
+fi
+exec /bin/sleep 60
+"#;
+    let server = CapturedServer {
+        document_name: "document-server".into(),
+        capture_digest: "capture".into(),
+        protocol: Protocol::Legacy,
+        transport: ServerTransport::Stdio(StdioServer {
+            program: "/bin/sh".into(),
+            arguments: vec![
+                "-c".into(),
+                script.into(),
+                "mcp-test".into(),
+                if human { "human" } else { "ping" }.into(),
+            ],
+            secret_values: Vec::new(),
+            grant: CommandGrant {
+                workspace: root.path().canonicalize().unwrap(),
+                environment: Default::default(),
+                sandbox: crate::agsdl_host_confinement::SandboxPolicy::from_authorized_ceilings(
+                    "mcp-stdio-reply-fixture".into(),
                     &[Default::default()],
                 )
                 .unwrap(),
@@ -748,8 +817,8 @@ exec /bin/sleep 60
     let Wire::Stdio { stdin, .. } = &session.wire else {
         panic!("expected a stdio session");
     };
-    // Shrink the pipe so an ordinary-sized form answer stalls. The kernel
-    // rounds the capacity up to at least one page.
+    // Shrink the pipe so a form answer stalls and a short ping reply stalls
+    // once the test fills the pipe. Linux rounds up to at least one page.
     let capacity = unsafe { libc::fcntl(stdin.as_raw_fd(), libc::F_SETPIPE_SZ, 4096) };
     assert!(capacity > 0);
     let answer_size = (capacity as usize).max(60 * 1024);
@@ -758,10 +827,33 @@ exec /bin/sleep 60
         serde_json::json!({"action":"accept","content":{"text":"a".repeat(answer_size)}})
             .to_string();
     let host = Arc::new(host);
-    let result = tokio::time::timeout(
-        TOOL_HANDOFF_TIMEOUT + Duration::from_secs(3),
-        session.call("synthetic", "{}", host.clone(), &identity(), &host.control),
-    )
+    let result = tokio::time::timeout(TOOL_HANDOFF_TIMEOUT + Duration::from_secs(3), async {
+        let identity = identity();
+        session
+            .initialize(host.clone(), &identity, &host.control)
+            .await?;
+        let pending = session
+            .dispatch_tool("synthetic", "{}", &host.control, None)
+            .await?;
+        if !human {
+            // The ready frame proves the peer consumed tools/call and will
+            // leave stdin untouched while receive_rpc handles the ping.
+            assert_eq!(
+                session.wire.receive().await?.trim_end(),
+                r#"{"jsonrpc":"2.0","method":"ready"}"#
+            );
+            let Wire::Stdio { stdin, .. } = &mut session.wire else {
+                unreachable!();
+            };
+            stdin
+                .write_all(&vec![b' '; capacity as usize])
+                .await
+                .unwrap();
+        }
+        session
+            .finish_tool_call(pending, host.as_ref(), &identity, &host.control)
+            .await
+    })
     .await;
     assert!(session.tool_in_flight());
     let (evidence, cleanup) = session.shutdown(false).await;
@@ -775,13 +867,11 @@ exec /bin/sleep 60
             ..
         }
     ));
-    assert_eq!(host.human_open.load(Ordering::SeqCst), 1);
-    let error = result
-        .expect("stdio human handoff remained blocked")
-        .unwrap_err();
+    assert_eq!(host.human_open.load(Ordering::SeqCst), usize::from(human));
+    let error = result.expect("stdio reply remained blocked").unwrap_err();
     assert_eq!(error.code, "TIMEOUT");
     assert_eq!(error.detail, "MCP request delivery timed out");
-    assert_eq!(host.human_closed.load(Ordering::SeqCst), 1);
+    assert_eq!(host.human_closed.load(Ordering::SeqCst), usize::from(human));
     assert_eq!(host.human_delivered.load(Ordering::SeqCst), 0);
 }
 

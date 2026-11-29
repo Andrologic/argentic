@@ -147,13 +147,33 @@ type JobObjectHandle = OwnedHandle;
 #[cfg(unix)]
 #[derive(Debug)]
 struct UnixContainmentMarker {
+    #[cfg(target_os = "linux")]
+    _directory: tempfile::TempDir,
     // Hold the marker descriptor open for the lifetime of the containment marker.
+    #[cfg(not(target_os = "linux"))]
     _file: std::fs::File,
     path: PathBuf,
 }
 
 #[cfg(unix)]
 impl UnixContainmentMarker {
+    #[cfg(target_os = "linux")]
+    fn create() -> io::Result<Self> {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Reserve a private path without opening a marker in the host. Even a
+        // close-on-exec descriptor would be visible in a concurrent fork.
+        let directory = tempfile::Builder::new()
+            .prefix("macro-pty-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        Ok(Self {
+            path: directory.path().join("marker"),
+            _directory: directory,
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
     fn create(containment_id: &str) -> io::Result<Self> {
         use std::os::fd::AsRawFd;
 
@@ -178,7 +198,7 @@ impl UnixContainmentMarker {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "linux")))]
 impl Drop for UnixContainmentMarker {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
@@ -1517,6 +1537,9 @@ impl TerminalProcessTree {
         #[cfg(target_os = "linux")]
         LinuxPidFd::require_support()?;
         let containment_id = next_containment_id();
+        #[cfg(target_os = "linux")]
+        let marker = UnixContainmentMarker::create()?;
+        #[cfg(not(target_os = "linux"))]
         let marker = UnixContainmentMarker::create(&containment_id)?;
         Ok(Self {
             containment_id,
@@ -1529,10 +1552,14 @@ impl TerminalProcessTree {
         command.env(CONTAINMENT_ID_ENV, &self.containment_id);
         // portable-pty closes inherited descriptors before exec. Open the marker
         // inside its child, then preserve the original command as separate argv.
+        #[cfg(target_os = "linux")]
+        let open_marker = "exec 9>\"$1\" || exit; shift; exec \"$@\"";
+        #[cfg(not(target_os = "linux"))]
+        let open_marker = "exec 9<\"$1\"; shift; exec \"$@\"";
         let prefix: Vec<std::ffi::OsString> = vec![
             "/bin/sh".into(),
             "-c".into(),
-            "exec 9<\"$1\"; shift; exec \"$@\"".into(),
+            open_marker.into(),
             "macro-pty".into(),
             self.marker.path.as_os_str().to_owned(),
         ];
@@ -2145,6 +2172,50 @@ mod tests {
     use std::fs;
 
     #[cfg(target_os = "linux")]
+    #[test]
+    fn terminal_termination_leaves_unrelated_child_between_fork_and_exec() {
+        use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::{fd::AsRawFd, unix::net::UnixStream};
+
+        let pair = native_pty_system().openpty(PtySize::default()).unwrap();
+        let mut tree = super::TerminalProcessTree::new().unwrap();
+        let mut command = CommandBuilder::new("/usr/bin/env");
+        command.args(["-i", "/bin/sh", "-c", "echo ready; exec /bin/sleep 30"]);
+        tree.prepare_command(&mut command);
+        let mut terminal = pair.slave.spawn_command(command).unwrap();
+        tree.process_group_id = terminal.process_id();
+        drop(pair.slave);
+        let mut ready = String::new();
+        BufReader::new(pair.master.try_clone_reader().unwrap())
+            .read_line(&mut ready)
+            .unwrap();
+        assert_eq!(ready.trim(), "ready");
+
+        // Keep an unrelated child in the fork/exec window during cleanup.
+        let (mut release, gate) = UnixStream::pair().unwrap();
+        let unrelated = unsafe { libc::fork() };
+        assert!(unrelated >= 0, "fork unrelated process");
+        if unrelated == 0 {
+            let mut byte = 0u8;
+            let count = unsafe { libc::read(gate.as_raw_fd(), (&mut byte as *mut u8).cast(), 1) };
+            unsafe { libc::_exit(i32::from(count != 1)) };
+        }
+        let result = tree.try_terminate();
+        let _ = release.write_all(&[1]);
+        let mut status = 0;
+        let waited = unsafe { libc::waitpid(unrelated, &mut status, 0) };
+        if result.is_err() {
+            let _ = terminal.kill();
+        }
+        let terminal_status = terminal.wait().unwrap();
+        assert_eq!(waited, unrelated);
+        assert_eq!(status, 0, "PTY cleanup signalled the unrelated child");
+        result.unwrap();
+        assert!(!terminal_status.success(), "PTY child survived cleanup");
+    }
+
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn linux_spawn_reports_setup_failure_after_descriptor_sweep() {
         super::FAIL_LINUX_SETUP_AFTER_SWEEP.set(true);
@@ -2211,7 +2282,21 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn terminal_termination_ignores_a_recycled_group_id() {
+        use portable_pty::{native_pty_system, CommandBuilder, PtySize};
         use std::{process::Stdio, time::Duration};
+
+        let tree = super::TerminalProcessTree::new().unwrap();
+        let pair = native_pty_system().openpty(PtySize::default()).unwrap();
+        let mut command = CommandBuilder::new("/bin/true");
+        tree.prepare_command(&mut command);
+        assert!(pair
+            .slave
+            .spawn_command(command)
+            .unwrap()
+            .wait()
+            .unwrap()
+            .success());
+        assert!(tree.marker.path.is_file());
 
         // A new child stands in for an unrelated process that acquired the
         // retired PTY leader's numeric PID and process group.
@@ -2222,12 +2307,10 @@ mod tests {
             .kill_on_drop(true)
             .spawn()
             .unwrap();
-        // Exercise group lookup alone. Other tests can fork while a real
-        // marker descriptor is open and briefly inherit it before exec.
         let (targets, error) = super::suspend_unix_process_tree(
             replacement.id(),
-            &super::next_containment_id(),
-            None,
+            &tree.containment_id,
+            Some(&tree.marker.path),
             None,
         );
         tokio::time::timeout(Duration::from_secs(5), replacement.kill())
