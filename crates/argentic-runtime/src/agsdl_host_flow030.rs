@@ -2782,10 +2782,18 @@ impl DispatchLease030<'_> {
         #[cfg(test)]
         self.runtime.pause_after_handoff_commit(&self.effect).await;
         #[cfg(test)]
-        if matches!(self.effect.kind, FlowEffectKind030::RunEnded { .. }) {
-            self.runtime
-                .operator_test_yield("run_ended.handoff.ack")
-                .await;
+        match self.effect.kind {
+            FlowEffectKind030::RunEnded { .. } => {
+                self.runtime
+                    .operator_test_yield("run_ended.handoff.ack")
+                    .await;
+            }
+            FlowEffectKind030::Failure { .. } => {
+                self.runtime
+                    .operator_test_yield("failure.handoff.ack")
+                    .await;
+            }
+            _ => {}
         }
         #[cfg(test)]
         if matches!(self.effect.kind, FlowEffectKind030::StopWork { .. }) {

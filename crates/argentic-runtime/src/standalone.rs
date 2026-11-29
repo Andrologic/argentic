@@ -2035,7 +2035,50 @@ mod tests {
         })
         .await
         .unwrap();
+        retire_during_notification_handoff(&host, &id, &before_claim, &handoff, shutdown).await;
+    }
 
+    #[tokio::test]
+    async fn stop_preserves_committed_failure_handoff() {
+        retirement_during_failure_handoff(false).await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_preserves_committed_failure_handoff() {
+        retirement_during_failure_handoff(true).await;
+    }
+
+    /// Same race as the RunEnded handoff, for the Failure notification of an
+    /// approval that times out while Stop or shutdown reconciles.
+    async fn retirement_during_failure_handoff(shutdown: bool) {
+        let source = WAIT
+            .replace("agsdl-0.3.0", argentic_core::AGSDL_040)
+            .replace("86400000", "1");
+        let f = Fixture::new(&source);
+        let host = f.open().await.unwrap();
+        let runtime = host.engine.flow030();
+        let before_claim = runtime.install_operator_test_hook("failure.before_claim");
+        let handoff = runtime.install_operator_test_hook("failure.handoff.ack");
+        let started = host.start("start".into(), entry(), false).await.unwrap();
+        let id = started.receipt.identity.system_start_id;
+        tokio::time::timeout(std::time::Duration::from_secs(5), before_claim.reached())
+            .await
+            .unwrap();
+        retire_during_notification_handoff(&host, &id, &before_claim, &handoff, shutdown).await;
+    }
+
+    /// Stop or shut down while a notification (RunEnded, Failure) waits
+    /// before its claim, then let its handoff commit during reconciliation:
+    /// the live supervisor, not reconciliation, releases and joins it.
+    async fn retire_during_notification_handoff(
+        host: &Host,
+        id: &str,
+        before_claim: &crate::agsdl_host_flow030::CommitTestHook030,
+        handoff: &crate::agsdl_host_flow030::CommitTestHook030,
+        shutdown: bool,
+    ) {
+        let runtime = host.engine.flow030();
+        let deadline = std::time::Duration::from_secs(5);
         tokio::time::timeout(deadline, async {
             let reconcile = runtime.install_operator_test_hook("stop.reconcile");
             let reconciled = runtime.install_operator_test_hook("stop.reconciled");
@@ -2044,7 +2087,7 @@ mod tests {
                     host.shutdown(&[]).await
                 } else {
                     host.stop(EngineStopRequest {
-                        system_start_id: id.clone(),
+                        system_start_id: id.into(),
                         request_id: "stop".into(),
                         activation_id: None,
                     })
@@ -2068,7 +2111,7 @@ mod tests {
             reconciled.release();
             retire.await.unwrap();
             if !shutdown {
-                runtime.supervisors.wait(&id).await.unwrap();
+                runtime.supervisors.wait(id).await.unwrap();
                 host.shutdown(&[]).await.unwrap();
             }
         })
