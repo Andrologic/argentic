@@ -297,4 +297,5 @@ pub(super) fn create_shared_parent(path: &Path) -> io::Result<()> {
         let sid = string_sid(sid)?;
         create_directory(path, &format!("D:P(A;OICI;FA;;;{sid})(A;OICI;GRGX;;;WD)"))
     })
+    .flatten()
 }

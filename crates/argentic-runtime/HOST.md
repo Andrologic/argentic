@@ -454,7 +454,7 @@ failure.
 Remote DNS resolution and HTTP connection establishment each have a
 five-second limit. Both HTTP and stdio have separate ten-second limits for
 initialization and tool discovery, including the initialized notification and
-all tool list pages respectively. The stdio limits are fixed.
+all tool list pages respectively. These limits are fixed and not configurable.
 A tool handoff or form answer has a separate
 five-second delivery limit for both HTTP and stdio. Automatic stdio replies,
 including replies to ping, use the same delivery limit. If delivery of an

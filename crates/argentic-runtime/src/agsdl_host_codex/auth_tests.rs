@@ -287,6 +287,31 @@ fn external_auth_config_attestation_yields_while_profile_io_is_queued() {
         });
 }
 
+#[test]
+fn external_auth_profile_check_times_out_while_profile_io_stalls() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let profile = tempfile::tempdir().unwrap();
+            let (started, running) = tokio::sync::oneshot::channel();
+            let (release, blocked) = std::sync::mpsc::channel::<()>();
+            let worker = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                let _ = blocked.recv();
+            });
+            running.await.unwrap();
+            let check = auth::check_no_private_auth(profile.path());
+            tokio::pin!(check);
+            assert!(futures::poll!(&mut check).is_pending());
+            assert_eq!(check.await.unwrap_err().code, "CODEX_AUTH_TIMEOUT");
+            release.send(()).unwrap();
+            worker.await.unwrap();
+        });
+}
+
 #[tokio::test]
 async fn external_auth_rejects_foreign_captured_accounts_and_missing_native_routing() {
     let mut f = Fixture::new("ok");
