@@ -1491,10 +1491,6 @@ fn processes_with_containment_marker(
     // Pass absolute paths: lsof also matches UNIX socket names against its
     // file arguments by string, and a relative name such as "witness" could
     // be bound by any same-user process to break every inspection.
-    let marker_name = marker
-        .path
-        .to_str()
-        .ok_or_else(|| io::Error::other("process containment path is not UTF-8"))?;
     let witness_path = marker._directory.path().join("witness");
     let output = bounded_process_inspection(
         std::process::Command::new("/usr/sbin/lsof")
@@ -1518,7 +1514,6 @@ fn processes_with_containment_marker(
     // Darwin's dev_t is 32-bit and lsof prints it as an unsigned value.
     parse_macos_containment_inspection(
         &output,
-        marker_name,
         (marker_metadata.dev() as u32, marker_metadata.ino()),
         (witness_metadata.dev() as u32, witness_metadata.ino()),
         deadline,
@@ -1528,25 +1523,33 @@ fn processes_with_containment_marker(
 #[cfg(target_os = "macos")]
 fn parse_macos_containment_inspection(
     output: &std::process::Output,
-    marker_name: &str,
     marker: (u32, u64),
     witness: (u32, u64),
     deadline: std::time::Instant,
 ) -> io::Result<HashSet<u32>> {
     let failed = || io::Error::other("process containment inspection failed");
-    let stdout = std::str::from_utf8(&output.stdout).map_err(|_| failed())?;
-    // Apple's lsof -V appends a diagnostic with the original argument for
-    // each unmatched file and exits 1, even if it found the other file.
+    // Apple's lsof -V reports each unmatched file after the inventory, using
+    // safestrprt to render its path. The host's witness identifies which file
+    // matched, so only the shape of the single trailing diagnostic matters.
     let (fields, marker_unused) = match output.status.code() {
-        Some(0) => (stdout, false),
-        Some(1) => (
-            stdout
-                .strip_suffix(&format!("lsof: no file use located: {marker_name}\n"))
-                .ok_or_else(failed)?,
-            true,
-        ),
+        Some(0) => (output.stdout.as_slice(), false),
+        Some(1) => {
+            let stdout = output.stdout.strip_suffix(b"\n").ok_or_else(failed)?;
+            let split = stdout
+                .iter()
+                .rposition(|&byte| byte == b'\n')
+                .ok_or_else(failed)?
+                + 1;
+            let (fields, diagnostic) = stdout.split_at(split);
+            diagnostic
+                .strip_prefix(b"lsof: no file use located: ")
+                .filter(|path| !path.is_empty())
+                .ok_or_else(failed)?;
+            (fields, true)
+        }
         _ => return Err(failed()),
     };
+    let fields = std::str::from_utf8(fields).map_err(|_| failed())?;
     let own_process_id = std::process::id();
     let mut process_id = None;
     let mut saw_witness = false;
@@ -2901,7 +2904,6 @@ mod tests {
         };
         let error = super::parse_macos_containment_inspection(
             &output,
-            "marker",
             (1, 1),
             (1, 2),
             Instant::now() + Duration::from_secs(2),
@@ -2911,6 +2913,34 @@ mod tests {
             error.to_string(),
             "process containment witness was not observed"
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_marker_inspection_accepts_an_escaped_unused_path() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::time::{Duration, Instant};
+
+        let host_pid = std::process::id();
+        let fields = format!("p{host_pid}\nf9\nD0x1\ni2\n");
+        let diagnostic = "lsof: no file use located: /tmp/donn\\xc3\\xa9es/marker\n";
+        let inspect = |stdout: String| {
+            super::parse_macos_containment_inspection(
+                &std::process::Output {
+                    status: std::process::ExitStatus::from_raw(1 << 8),
+                    stdout: stdout.into_bytes(),
+                    stderr: Vec::new(),
+                },
+                (1, 1),
+                (1, 2),
+                Instant::now() + Duration::from_secs(2),
+            )
+        };
+        assert!(inspect(format!("{fields}{diagnostic}")).unwrap().is_empty());
+        assert!(inspect(format!("{fields}{diagnostic}{diagnostic}")).is_err());
+        assert!(inspect(format!("{fields}\n{diagnostic}")).is_err());
+        let marker_pid = if host_pid == 1 { 2 } else { 1 };
+        assert!(inspect(format!("{fields}p{marker_pid}\nf9\nD0x1\ni1\n{diagnostic}")).is_err());
     }
 
     #[cfg(target_os = "macos")]
