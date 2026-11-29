@@ -2471,6 +2471,20 @@ impl crate::agsdl_host_call_executor030::CallTransport030 for RunsUntilStopped {
 #[cfg(unix)]
 #[tokio::test]
 async fn reconcile_preserves_committed_call_stop_work_handoff() {
+    reconcile_during_call_stop_work(false).await;
+}
+
+/// The same race one step earlier: reconciliation reads the effects after
+/// the StopWork claim committed but before its admission. A cancel there
+/// would leave a tombstone that refuses admission with CORRELATION.
+#[cfg(unix)]
+#[tokio::test]
+async fn reconcile_preserves_claimed_unadmitted_call_stop_work() {
+    reconcile_during_call_stop_work(true).await;
+}
+
+#[cfg(unix)]
+async fn reconcile_during_call_stop_work(claim: bool) {
     let f = scheduled_command(false).await;
     let runtime = f.host.flow030();
     let started = Arc::new(tokio::sync::Notify::new());
@@ -2484,7 +2498,6 @@ async fn reconcile_preserves_committed_call_stop_work_handoff() {
         .await
         .unwrap();
     let before_claim = runtime.install_operator_test_hook("call.before_stop_claim");
-    let handoff = runtime.install_operator_test_hook("stop_work.handoff.ack");
     let settled = runtime.install_operator_test_hook("stop.reconcile.settled");
     let reconciled = runtime.install_operator_test_hook("stop.reconciled");
     let stop = flow::request_system_stop030(
@@ -2510,6 +2523,12 @@ async fn reconcile_preserves_committed_call_stop_work_handoff() {
             result = &mut reconcile => panic!("Reconciliation returned early: {result:?}"),
         }
         before_claim.reached().await;
+        // Installed while the supervisor waits before the StopWork claim.
+        let handoff = runtime.install_operator_test_hook(if claim {
+            "effect.claim.ack"
+        } else {
+            "stop_work.handoff.ack"
+        });
         before_claim.release();
         handoff.reached().await;
         settled.release();
