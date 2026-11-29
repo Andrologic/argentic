@@ -11,6 +11,7 @@ register the Argentic harness with a provider configuration and opt into it
 for preflight and Start. Follow the [Argentic configuration recipe](../argentic-harness/README.md#try-it).
 
 The host accepts documents marked `agsdl-0.4.0` and `agsdl-0.3.0`.
+The Argentic harness accepts only `agsdl-0.4.0`.
 The compiled plan and persisted capture keep the authored marker. The
 Argentic crate version and protocol DTO names are independent of that
 marker. The bundled harness descriptions come from AgSDL v0.4.0.
@@ -127,10 +128,11 @@ The native file reader has a 30-second timeout. Path resolution and the
 metadata checks that precede the supervised reader run outside that timeout.
 If a network filesystem stops responding, for example on a hard-mounted NFS
 share, a read and Stop for that work can block until the filesystem responds.
-The same applies to the `--data` directory and the native profiles under it:
-a Codex authentication refresh checks the profile synchronously, so a hung
-mount there can hold a pending approval reply and Stop. Hosts should keep
-workspaces, content sources and the data directory on local filesystems.
+Hosts should keep workspaces, content sources and `--data` on local
+filesystems. During a Codex authentication refresh, the host checks the
+profile under `--data` on a blocking worker and bounds the wait for the
+result. Approval reply deadlines and Stop can still proceed if this check
+stalls.
 
 The Argentic `skill` tool returns the selected skill catalogue as complete JSON
 up to 50 KiB (51,200 UTF-8 bytes). Larger catalogues return `INPUT_LIMIT`
@@ -459,7 +461,8 @@ failure.
 Remote DNS resolution and HTTP connection establishment each have a
 five-second limit. Both HTTP and stdio have separate ten-second limits for
 initialization and tool discovery, including the initialized notification and
-all tool list pages respectively. A tool handoff or form answer has a separate
+all tool list pages respectively. These limits are fixed and not configurable.
+A tool handoff or form answer has a separate
 five-second delivery limit for both HTTP and stdio. Automatic stdio replies,
 including replies to ping, use the same delivery limit. If delivery of an
 agent's stdio tool call or an automatic stdio reply times out, the host
@@ -799,13 +802,15 @@ system calls: Linux 5.3 or later, with any seccomp or container syscall filter
 allowing both. Argentic checks them before launch and waits for the background
 process supervisor to reap its adopted children before confirming Stop.
 
-On Linux, a PTY child prepared with `TerminalProcessTree::prepare_command`
-must be able to create the marker file inside the private directory the host
-creates under its `$TMPDIR` (or the system temporary directory). On macOS,
-both the PTY child and a `ContainedBackgroundProcess` child must be able to
-open the private marker directory under the host's temporary directory for
-reading. Embedders that sandbox these children must make the host's marker
-path visible and allow the corresponding access.
+On Linux, embedders that confine a PTY child prepared with
+`TerminalProcessTree::prepare_command` must allow writes to the private
+marker directory under the host's `$TMPDIR` (or the system temporary
+directory). If the child cannot create the marker, it prints an error to
+the PTY and exits. On macOS, both the PTY child and a
+`ContainedBackgroundProcess` child must be able to open the private marker
+directory under the host's temporary directory for reading. Embedders that
+sandbox these children must make the host's marker path visible and allow
+the corresponding access.
 On macOS, Stop requires `/usr/sbin/lsof` to inspect the host and workload file
 descriptors. The host keeps a separate witness file open. Stop reports an
 incomplete inspection if `lsof` cannot see the host holding the witness or
@@ -889,6 +894,18 @@ retirement. Once shutdown starts, admissions stay closed; the operator never
 resumes work or releases storage before successful drainage. EOF drainage retries
 errors while retaining owners. Fix the reported storage/resource issue instead
 of interpreting a timeout or forced process exit as success.
+
+A command line over 8 MiB, an unreadable stdin or a failed signal listener
+closes input and drains owned runs; the host first writes an `error` record
+with `INPUT_LIMIT`, `INPUT_ERROR` or `SIGNAL_LISTENER_FAILED`.
+
+Native diagnostics go to stderr through a bounded queue and a detached writer,
+so a stalled stderr reader never holds up work, cleanup or shutdown. Lines
+that do not fit the queue are dropped and counted. The example host calls
+`standalone::flush_diagnostics()` after drainage, which waits up to 100 ms and
+writes `{"kind":"argentic.diagnosticsDropped","count":N}` when lines were lost.
+Other embedders get that flush and count only if they call it before shutting
+down their Tokio runtime.
 
 ## AgSDL 0.4.0 delivery and cancellation
 

@@ -5,27 +5,85 @@ use serde_json::Value;
 use std::{
     fmt,
     io::{self, Write},
-    sync::{mpsc, OnceLock},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex,
+    },
+    time::Duration,
 };
+use tokio::sync::{mpsc, oneshot};
 
-/// A blocked stderr reader must not hold up work, process cleanup or runtime
-/// shutdown. The detached writer may block; producers drop messages when full.
-pub(crate) fn report(message: impl fmt::Display) {
-    static STDERR: OnceLock<Option<mpsc::SyncSender<String>>> = OnceLock::new();
-    let writer = STDERR.get_or_init(|| {
-        let (sender, pending) = mpsc::sync_channel::<String>(64);
-        std::thread::Builder::new()
-            .name("argentic-host-stderr".into())
-            .spawn(move || {
-                while let Ok(message) = pending.recv() {
-                    let _ = writeln!(io::stderr().lock(), "{message}");
+enum Diagnostic {
+    Line(String),
+    Flush(oneshot::Sender<()>),
+}
+
+static STDERR: Mutex<Option<mpsc::Sender<Diagnostic>>> = Mutex::new(None);
+static DROPPED: AtomicUsize = AtomicUsize::new(0);
+
+fn start_writer() -> Option<mpsc::Sender<Diagnostic>> {
+    let (sender, mut pending) = mpsc::channel(64);
+    std::thread::Builder::new()
+        .name("argentic-host-stderr".into())
+        .spawn(move || {
+            while let Some(entry) = pending.blocking_recv() {
+                match entry {
+                    Diagnostic::Line(message) => {
+                        let _ = writeln!(io::stderr().lock(), "{message}");
+                    }
+                    Diagnostic::Flush(done) => {
+                        let dropped = DROPPED.swap(0, Ordering::Relaxed);
+                        let mut stderr = io::stderr().lock();
+                        if dropped != 0 {
+                            let _ = writeln!(
+                                stderr,
+                                r#"{{"kind":"argentic.diagnosticsDropped","count":{dropped}}}"#
+                            );
+                        }
+                        let _ = stderr.flush();
+                        let _ = done.send(());
+                    }
                 }
-            })
-            .ok()
-            .map(|_| sender)
+            }
+        })
+        .ok()
+        .map(|_| sender)
+}
+
+/// The detached writer can block on stderr without holding up producers.
+/// Producers never write to stderr themselves: they drop and count messages
+/// when the queue is full or the writer thread cannot start (a later report
+/// retries the start).
+pub(crate) fn report(message: impl fmt::Display) {
+    let mut writer = STDERR
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if writer.is_none() {
+        *writer = start_writer();
+    }
+    let sent = writer.as_ref().is_some_and(|writer| {
+        writer
+            .try_send(Diagnostic::Line(message.to_string()))
+            .is_ok()
     });
+    if !sent {
+        DROPPED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+pub(crate) async fn flush() {
+    let writer = STDERR
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
     if let Some(writer) = writer {
-        let _ = writer.try_send(message.to_string());
+        let (done, flushed) = oneshot::channel();
+        let _ = tokio::time::timeout(Duration::from_millis(100), async {
+            if writer.send(Diagnostic::Flush(done)).await.is_ok() {
+                let _ = flushed.await;
+            }
+        })
+        .await;
     }
 }
 
@@ -285,6 +343,12 @@ mod tests {
                     error
                 );
             }
+            assert!(DROPPED.load(Ordering::Relaxed) > 0);
+            tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap()
+                .block_on(flush());
             println!("diagnostic returned");
             return;
         }

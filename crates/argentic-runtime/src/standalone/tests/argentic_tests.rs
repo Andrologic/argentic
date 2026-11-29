@@ -85,6 +85,43 @@ async fn decisions(host: &Host) -> Vec<String> {
         .fetch_all(&host.pool).await.unwrap()
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn missing_skill_in_later_agent_blocks_preflight_and_start() {
+    let mut doc = document();
+    doc["agents"]["later"] = doc["agents"]["worker"].clone();
+    doc["agents"]["later"]["skills"] = json!(["review"]);
+    doc["skills"] = json!({"review":{"uri":"workspace/review/SKILL.md"}});
+    doc["flow"]["steps"]["later"] = doc["flow"]["steps"]["read"].clone();
+    doc["flow"]["steps"]["later"]["agent"] = json!("later");
+    doc["flow"]["steps"]["read"]["next"] = json!(["later"]);
+    let f = Fixture::new(&doc.to_string());
+    let provider = config("https://example.test/v1", None);
+    let host = open(&f, false)
+        .await
+        .with_argentic(serde_json::from_value(provider).unwrap())
+        .unwrap();
+    let allowed = opt_in();
+    let entry = entry();
+    let Err(error) = host
+        .preflight_with_harnesses(entry.as_ref(), &allowed)
+        .await
+    else {
+        panic!("Preflight must refuse the missing skill");
+    };
+    assert_eq!(error.code, "CONTENT_SOURCE_UNSUPPORTED", "{error:?}");
+    assert_eq!(error.pointer, "/agents/later/skills");
+    let Err(error) = host
+        .start_with_harnesses("missing-skill".into(), entry, &allowed)
+        .await
+    else {
+        panic!("Start must refuse the missing skill");
+    };
+    assert_eq!(error.code, "CONTENT_SOURCE_UNSUPPORTED", "{error:?}");
+    assert!(host.runs().await.unwrap().is_empty());
+    close(&host).await;
+}
+
 #[tokio::test]
 async fn reads_and_submits_schema_valid_result() {
     for memory in [false, true] {

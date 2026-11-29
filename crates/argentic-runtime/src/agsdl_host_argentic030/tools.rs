@@ -3,10 +3,11 @@ use argentic_harness::{
     tools::{Extensions, Page, ToolOutput, SKILL},
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use futures::FutureExt;
 use serde::{ser::SerializeMap, Deserialize, Serialize, Serializer};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, panic::AssertUnwindSafe, sync::Arc};
 use tokio::sync::{Mutex, OnceCell};
 use tokio_util::sync::CancellationToken;
 
@@ -216,7 +217,7 @@ impl Tools {
         cancel: CancellationToken,
         credential: Option<String>,
     ) -> Self {
-        let future = Box::pin(async move {
+        let discovery = async move {
             let equipment = setup.await?;
             match Self::catalogue_mcp(&equipment) {
                 Ok(catalogue) => Ok(McpTools {
@@ -228,6 +229,20 @@ impl Tools {
                     Err(error)
                 }
             }
+        };
+        // Prepare and close can poll the same parked discovery. Catch a panic
+        // inside its future so the slot never retains a poisoned future.
+        let future = Box::pin(async move {
+            AssertUnwindSafe(discovery)
+                .catch_unwind()
+                .await
+                .unwrap_or_else(|_| {
+                    Err(failure(
+                        "MCP_TERMINATION_UNCERTAIN",
+                        "/mcpServers",
+                        "MCP discovery panicked before termination could be confirmed",
+                    ))
+                })
         });
         Self {
             sources,
@@ -445,5 +460,98 @@ impl Extensions for Tools {
             _ = cancel.cancelled() => Err("Skill call cancelled".into()),
             result = serve => result,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        content::ContentContext,
+        permissions::{
+            normalize_requested, EffectivePolicy, ExecutionPurpose, PathContext, Preset,
+            RequestedPermissions,
+        },
+    };
+    use std::time::Duration;
+
+    fn discovery_fixture(
+        root: &std::path::Path,
+        setup: futures::future::BoxFuture<'static, HostResult<Equipment>>,
+        cancel: CancellationToken,
+    ) -> Tools {
+        let document = json!({"agents":{"worker":{"harness":"argentic"}}});
+        let authored = document.to_string();
+        let root = root.canonicalize().unwrap();
+        let policy = normalize_requested(
+            RequestedPermissions::Preset(Preset::ReadOnly),
+            PathContext {
+                workspace: root.clone(),
+                home: root.clone(),
+            },
+        )
+        .unwrap();
+        let context = ContentContext::capture(
+            "capture".into(),
+            format!("{:x}", Sha256::digest(authored.as_bytes())),
+            authored,
+            None,
+            "worker".into(),
+            EffectivePolicy::new(policy.clone(), policy.clone(), policy),
+            ExecutionPurpose::Agent,
+            cancel.clone(),
+            Arc::new(|_| Box::pin(async { panic!("unexpected content approval") })),
+        )
+        .unwrap();
+        let private = root.join("private");
+        let sources = Sources030::from_context(context, document, root, private).unwrap();
+        Tools::new(Arc::new(Mutex::new(sources)), vec![], setup, cancel, None)
+    }
+
+    #[tokio::test]
+    async fn close_does_not_repoll_panicked_discovery() {
+        let temp = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+        let tools = discovery_fixture(
+            temp.path(),
+            Box::pin(async { panic!("fixture discovery panic") }),
+            cancel.clone(),
+        );
+        // Mirror the harness catching a panic from extension preparation.
+        let _ = AssertUnwindSafe(tools.prepare(&cancel))
+            .catch_unwind()
+            .await;
+        let error = tools.close().await.unwrap_err();
+        assert_eq!(error.code, "MCP_TERMINATION_UNCERTAIN");
+    }
+
+    #[tokio::test]
+    async fn close_resumes_discovery_after_short_stop_grace() {
+        let temp = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+        let discovery_cancel = cancel.clone();
+        let (release, released) = tokio::sync::oneshot::channel();
+        let tools = discovery_fixture(
+            temp.path(),
+            Box::pin(async move {
+                discovery_cancel.cancelled().await;
+                released.await.unwrap();
+                Err(failure(
+                    "CANCELLED",
+                    "/mcpServers",
+                    "Fixture cleanup finished",
+                ))
+            }),
+            cancel.clone(),
+        );
+        cancel.cancel();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), tools.prepare(&cancel))
+                .await
+                .is_err()
+        );
+        release.send(()).unwrap();
+        let error = tools.close().await.unwrap_err();
+        assert_eq!(error.code, "CANCELLED");
     }
 }

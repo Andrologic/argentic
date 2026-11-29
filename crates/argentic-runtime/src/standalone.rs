@@ -35,6 +35,12 @@ use tokio::sync::{oneshot, OwnedRwLockReadGuard, RwLock};
 #[cfg(windows)]
 pub(crate) mod windows_storage;
 
+/// Give queued diagnostics up to 100 ms to reach stderr. Call after draining
+/// the host and before shutting down its Tokio runtime.
+pub async fn flush_diagnostics() {
+    crate::agsdl_host_diagnostics030::flush().await;
+}
+
 /// The exact policy file is approved by its SHA-256 at construction. It cannot
 /// change during this process. Agent requests are still intersected with it.
 #[derive(Clone, Serialize, Deserialize)]

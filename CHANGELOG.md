@@ -9,6 +9,10 @@
   `INPUT_LIMIT` when the entry step is an approval, as route preparation
   already did. The human projection lists a stored request whose payload it
   cannot parse as `Content unavailable` instead of omitting it.
+- The standalone host reports `INPUT_ERROR` and `SIGNAL_LISTENER_FAILED` on
+  stdout before draining, counts dropped stderr diagnostics, and exposes
+  `standalone::flush_diagnostics()` for a bounded flush at exit. Argentic
+  agents with a missing `SKILL.md` are refused at preflight and Start.
 - On Windows, the standalone `--data` root must be owned by the current user
   and have a protected DACL granting access only to that user. The host
   checks existing files and subdirectories, including snapshots. HOST.md

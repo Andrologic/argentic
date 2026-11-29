@@ -299,7 +299,8 @@ impl Client {
             Path::new(cwd),
             read_only,
             self.auth_source.as_deref(),
-        )?;
+        )
+        .await?;
         let skills = self
             .request(
                 "skills/list",
@@ -620,7 +621,8 @@ impl Client {
             &state.workspace,
             state.read_only,
             Some(&state.source),
-        )?;
+        )
+        .await?;
         let skills = self
             .auth_response(
                 "skills/list",

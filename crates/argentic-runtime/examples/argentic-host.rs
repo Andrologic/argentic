@@ -233,45 +233,39 @@ async fn serve(
                 }
             }
         });
-    let interrupt = async {
-        if let Err(error) = interrupt.await {
-            tracing::warn!(%error, "Signal listener failed");
-        }
-    };
     tokio::pin!(interrupt);
     let mut response = json!({
         "ready":true,"source":host.source().await,"runs":host.runs().await.map_err(|e|e.code)?
     });
-    loop {
+    let closing_notice = loop {
         let writable = tokio::select! {
             biased;
-            _ = &mut interrupt => break,
+            signal = &mut interrupt => break signal.err().map(|_| signal_listener_error()),
             written = write_output(&output, response) => written,
         };
         if !writable {
-            break;
+            break None;
         }
         let mut line = String::new();
         let mut bounded = (&mut input).take(8 * 1024 * 1024 + 1);
         let read = tokio::select! {
             biased;
-            _ = &mut interrupt => break,
+            signal = &mut interrupt => break signal.err().map(|_| signal_listener_error()),
             read = bounded.read_line(&mut line) => read,
         };
         match read {
-            Ok(0) => break,
+            Ok(0) => break None,
             Ok(_) => (),
-            Err(e) => {
-                tracing::warn!(error = %e, "Input error");
-                break;
+            Err(_) => {
+                break Some(
+                    json!({"error":{"code":"INPUT_ERROR","message":"Input error. Closing input and draining owned runs."}}),
+                )
             }
         }
         if line.len() > 8 * 1024 * 1024 {
-            let _ = output.try_send((
+            break Some(
                 json!({"error":{"code":"INPUT_LIMIT","message":"Command exceeds 8 MiB; closing input and draining owned runs."}}),
-                oneshot::channel().0,
-            ));
-            break;
+            );
         }
         response = match serde_json::from_str::<Command>(&line) {
             Err(e) => {
@@ -286,6 +280,9 @@ async fn serve(
                 Err(e) => json!({"error":e,"shutdownStarted":host.shutdown_started()}),
             },
         };
+    };
+    if let Some(notice) = closing_notice {
+        let _ = output.try_send((notice, oneshot::channel().0));
     }
     // EOF/Ctrl-C/output loss never abandons physical owners. The explicit startup
     // consent covers these runs. Retry the same retirement until it is joined.
@@ -311,6 +308,11 @@ async fn serve(
         }
     }
 }
+
+fn signal_listener_error() -> Value {
+    json!({"error":{"code":"SIGNAL_LISTENER_FAILED","message":"Signal listener failed. Closing input and draining owned runs."}})
+}
+
 fn main() {
     match argentic_runtime::content_io::file_helper::initialize() {
         Ok(Some(code)) => std::process::exit(code),
@@ -320,7 +322,12 @@ fn main() {
             std::process::exit(1);
         }
     }
-    if let Err(e) = run_on_runtime(run()) {
+    let result = run_on_runtime(async {
+        let result = run().await;
+        argentic_runtime::standalone::flush_diagnostics().await;
+        result
+    });
+    if let Err(e) = result {
         eprintln!("{e}");
         std::process::exit(1);
     }
@@ -409,15 +416,14 @@ mod tests {
 mod output_tests {
     use super::*;
     use sha2::{Digest, Sha256};
+    use std::path::Path;
     use tokio::io::AsyncWriteExt;
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn interrupt_drains_host_while_output_is_stalled() {
-        let dir = tempfile::tempdir().unwrap();
-        let workspace = dir.path().join("workspace");
-        let source = dir.path().join("source.json");
-        let policy = dir.path().join("policy.json");
-        let data = dir.path().join("data");
+    async fn waiting_host(dir: &Path) -> Host {
+        let workspace = dir.join("workspace");
+        let source = dir.join("source.json");
+        let policy = dir.join("policy.json");
+        let data = dir.join("data");
         std::fs::create_dir(&workspace).unwrap();
         std::fs::write(
             &source,
@@ -427,9 +433,41 @@ mod output_tests {
         let bytes = br#"{"owner":{"projectId":"project","planId":"plan","branch":"standalone"},"sourceRevision":"1","permissions":"workspace","readOnly":false}"#;
         std::fs::write(&policy, bytes).unwrap();
         let digest = format!("{:x}", Sha256::digest(bytes));
-        let host = Host::open(&data, &workspace, &source, &policy, &digest)
+        Host::open(&data, &workspace, &source, &policy, &digest)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn input_and_signal_errors_are_reported_before_drain() {
+        for (signal_error, expected) in [(false, "INPUT_ERROR"), (true, "SIGNAL_LISTENER_FAILED")] {
+            let dir = tempfile::tempdir().unwrap();
+            let host = waiting_host(dir.path()).await;
+            let (send, received) = std::sync::mpsc::channel();
+            serve(
+                &host,
+                &BTreeSet::new(),
+                tokio::io::BufReader::new(&[0xff, b'\n'][..]),
+                move |value| send.send(value).is_ok(),
+                async move {
+                    if signal_error {
+                        return Err(io::Error::other("signal fixture"));
+                    }
+                    std::future::pending().await
+                },
+            )
             .await
             .unwrap();
+            let output: Vec<_> = received.try_iter().collect();
+            assert_eq!(output[output.len() - 2]["error"]["code"], expected);
+            assert_eq!(output.last(), Some(&json!({"drained":true})));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn interrupt_drains_host_while_output_is_stalled() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = waiting_host(dir.path()).await;
         let (read, mut controller) = tokio::io::duplex(1024);
         controller
             .write_all(
@@ -472,9 +510,18 @@ mod output_tests {
             .expect("shutdown must finish while the writer is blocked")
             .unwrap()
             .unwrap();
-        let reopened = Host::open(&data, &workspace, &source, &policy, &digest)
-            .await
-            .unwrap();
+        let root = dir.path();
+        let policy = root.join("policy.json");
+        let digest = format!("{:x}", Sha256::digest(std::fs::read(&policy).unwrap()));
+        let reopened = Host::open(
+            &root.join("data"),
+            &root.join("workspace"),
+            &root.join("source.json"),
+            &policy,
+            &digest,
+        )
+        .await
+        .unwrap();
         assert!(reopened.active_runs().await.unwrap().is_empty());
         reopened.shutdown(&[]).await.unwrap();
         reopened.close().await.unwrap();

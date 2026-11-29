@@ -9,7 +9,7 @@ use crate::{
 };
 use futures::future::BoxFuture;
 use serde_json::{json, Value};
-use std::{path::Path, sync::Arc};
+use std::sync::Arc;
 
 pub(crate) struct CodexAdapter030(String);
 
@@ -113,39 +113,7 @@ fn validate_captured_observation(
     version: &str,
     models: &[Value],
 ) -> Result<()> {
-    let document_location = crate::capture::document_location(scope)?;
-    if document["agents"].as_object().is_some_and(|agents| {
-        agents
-            .values()
-            .filter(|agent| agent["harness"] == "codex")
-            .any(|agent| {
-                agent["skills"]
-                    .as_array()
-                    .is_some_and(|skills| !skills.is_empty())
-            })
-    }) {
-        let workspace = scope["root"]
-            .as_str()
-            .ok_or_else(|| failure("CORRELATION", "skills", "Native project scope is absent"))?;
-        let snapshot_root = if scope.get("projectSnapshot").is_some() {
-            Some(crate::capture::captured_project_root(
-                document_location.as_ref(),
-            )?)
-        } else {
-            None
-        };
-        let mut codex_document = document.clone();
-        if let Some(agents) = codex_document["agents"].as_object_mut() {
-            agents.retain(|_, agent| agent["harness"] == "codex");
-        }
-        crate::agsdl_host_content030::qualify_skill_folders(
-            &codex_document,
-            snapshot_root
-                .as_deref()
-                .unwrap_or_else(|| Path::new(workspace)),
-            document_location.as_ref(),
-        )?;
-    }
+    crate::agsdl_host_content030::qualify_harness_skill_folders(document, scope, "codex")?;
     if !crate::api::qualified_codex_version(version) || models.is_empty() {
         return Err(failure(
             "CODEX_VERSION_UNQUALIFIED",
