@@ -2935,6 +2935,83 @@ fn work_failed_with_output_limit() -> Vec<(String, String)> {
     ]
 }
 
+/// Emits `events` visible texts and records, after each committed event, how
+/// many native operations the owned registry still holds.
+#[cfg(unix)]
+struct ReleaseCheckingAgent {
+    events: usize,
+    attached: Arc<std::sync::Mutex<Vec<usize>>>,
+}
+
+#[cfg(unix)]
+impl AgentExecutor030 for ReleaseCheckingAgent {
+    fn prepare(&self, work: PreparedEffectiveAgentWork030) -> Result<AttestedWorkPolicy030> {
+        AttestedWorkPolicy030::from_codex(work)
+    }
+    fn run(
+        &self,
+        work: AgentWork030,
+        events: WorkEventSink030,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'static, Result<()>> {
+        let (count, attached) = (self.events, self.attached.clone());
+        Box::pin(async move {
+            for event in 0..count {
+                events
+                    .emit(
+                        json!({"kind":"visibleText","messageId":event.to_string(),"textParts":["Working"]}),
+                        &cancel,
+                    )
+                    .await?;
+                attached
+                    .lock()
+                    .unwrap()
+                    .push(work.tasks.attached_operations030());
+            }
+            events
+                .emit(
+                    json!({"kind":"submit","callId":"result","argumentsJson":"{\"results\":{\"data\":true}}"}),
+                    &cancel,
+                )
+                .await?;
+            attached
+                .lock()
+                .unwrap()
+                .push(work.tasks.attached_operations030());
+            Ok(())
+        })
+    }
+}
+
+/// The cheap counterpart of the ignored test below: each committed work event
+/// releases its owned operation, so a long session never reaches the
+/// registry's 1,000-attachment bound.
+#[cfg(unix)]
+#[tokio::test]
+async fn committed_work_events_release_their_owned_operations() {
+    let mut doc = document(json!({"type":"agent","agent":"worker"}));
+    doc["agents"] = json!({"worker":{"harness":"codex","permissions":"read-only",
+        "results":{"data":{"required":true}}}});
+    let f = Fixture::new(
+        &json!({"document":doc,"entry":{},"timeline":[],"nativeCalls":true}).to_string(),
+    )
+    .await;
+    let attached = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let _tasks = start_calls_with_agents(
+        &f,
+        f.config.clone(),
+        Arc::new(ReturnedStdout(Some(String::new()).into())),
+        "codex",
+        Arc::new(ReleaseCheckingAgent {
+            events: 5,
+            attached: attached.clone(),
+        }),
+    );
+    let view = finish(&f).await;
+    assert_eq!(view.state.verdict.as_deref(), Some("succeeded"));
+    assert_eq!(*attached.lock().unwrap(), [0; 6]);
+}
+
 #[cfg(unix)]
 #[tokio::test]
 #[ignore = "the work controller rereads the entire journal for each of 1,001 events"]
