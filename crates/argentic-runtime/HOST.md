@@ -785,6 +785,14 @@ system calls: Linux 5.3 or later, with any seccomp or container syscall filter
 allowing both. Argentic checks them before launch and waits for the background
 process supervisor to reap its adopted children before confirming Stop.
 
+On Linux, a PTY child prepared with `TerminalProcessTree::prepare_command`
+must be able to create the marker file inside the private directory the host
+creates under its `$TMPDIR` (or the system temporary directory). On macOS,
+both the PTY child and a `ContainedBackgroundProcess` child must be able to
+open the private marker directory under the host's temporary directory for
+reading. Embedders that sandbox these children must make the host's marker
+path visible and allow the corresponding access.
+
 For Codex 0.171.0 on macOS ARM64 or Linux ARM64, use the read-only host
 profile and the private login. On Linux, provision the login outside
 `/tmp`. The app-server gets a private temporary runtime directory for its
