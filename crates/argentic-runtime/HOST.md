@@ -127,7 +127,10 @@ The native file reader has a 30-second timeout. Path resolution and the
 metadata checks that precede the supervised reader run outside that timeout.
 If a network filesystem stops responding, for example on a hard-mounted NFS
 share, a read and Stop for that work can block until the filesystem responds.
-Hosts should keep workspaces and content sources on local filesystems.
+The same applies to the `--data` directory and the native profiles under it:
+a Codex authentication refresh checks the profile synchronously, so a hung
+mount there can hold a pending approval reply and Stop. Hosts should keep
+workspaces, content sources and the data directory on local filesystems.
 
 The Argentic `skill` tool returns the selected skill catalogue as complete JSON
 up to 50 KiB (51,200 UTF-8 bytes). Larger catalogues return `INPUT_LIMIT`
