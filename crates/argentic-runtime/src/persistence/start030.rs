@@ -330,7 +330,6 @@ async fn start_linked_with_outcome<A: StartAuthority030, H: StartIntentHook + ?S
     drop(connection);
     let capture = authority.capture(request).await?;
     let plan = validate_capture(request, &capture)?;
-    validate_entry_depth(request, &plan)?;
     let _guard = authority.lock_source(request).await?;
     let mut connection = pool.acquire().await?;
     sqlx::query("PRAGMA synchronous = FULL")
@@ -343,6 +342,9 @@ async fn start_linked_with_outcome<A: StartAuthority030, H: StartIntentHook + ?S
         tx.commit().await?;
         return Ok(StartOutcome030::Replayed(retained));
     }
+    // After the second lookup, so a concurrent commit of the same request id
+    // reports its key conflict first; before the first write of a new run.
+    validate_entry_depth(request, &plan)?;
     authority
         .bind_capture_tx(&mut tx, request, &capture)
         .await?;

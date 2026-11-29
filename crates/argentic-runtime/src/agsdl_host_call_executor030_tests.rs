@@ -2445,7 +2445,10 @@ async fn stop_between_call_handoff_and_clock_admission_settles_not_started() {
 #[cfg(unix)]
 #[tokio::test]
 async fn pause_cannot_refuse_the_launch_of_an_admitted_call() {
-    let f = scheduled_command(false).await;
+    // The scripted transport reports StartFailed for every call, so a normal
+    // call failure routes to `recover` (a second launch) before the run
+    // fails; a supervisor failure of `check` would never launch `recover`.
+    let f = scheduled_command(true).await;
     let runtime = f.host.flow030();
     let gap = runtime.install_operator_test_hook("call.before_launch");
     let transport = Arc::new(ScheduledCommand(0.into()));
@@ -2476,7 +2479,8 @@ async fn pause_cannot_refuse_the_launch_of_an_admitted_call() {
     gap.release();
     let view = finish(&f).await;
     assert!(!view.state.paused);
-    assert_eq!(transport.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(view.state.verdict.as_deref(), Some("failed"));
+    assert_eq!(transport.0.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
 
 /// Starts every call and keeps it running until the call is stopped.

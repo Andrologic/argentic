@@ -46,7 +46,9 @@ pub(crate) async fn read(
     for row in rows {
         let id: String = row.try_get("request_id")?;
         let kind: &str = row.try_get("kind")?;
-        let payload = serde_json::from_str::<Value>(row.try_get("payload_json")?)
+        let parsed = serde_json::from_str::<Value>(row.try_get("payload_json")?);
+        let readable = parsed.is_ok();
+        let payload = parsed
             .unwrap_or_else(|_| {
                 // A legacy request can exceed the parser's depth limit. Keep
                 // it visible, with its state and deadline, without content.
@@ -71,7 +73,14 @@ pub(crate) async fn read(
             }
             "plan" => json!({"kind":"plan","plan":payload["plan"].as_str().unwrap_or("")}),
             "question" => {
-                json!({"kind":"question","question":payload["question"].as_str().unwrap_or(""),"expectedResponse":payload["expectedResponse"].as_str().unwrap_or(""),"answerContract":{"kind":"available","value":{"schemaJson":payload["schema"].to_string(),"protocol":"mcp"}}})
+                // An unreadable stored question cannot be answered: the broker
+                // parses the same payload again and would refuse the reply.
+                let contract = if readable {
+                    json!({"kind":"available","value":{"schemaJson":payload["schema"].to_string(),"protocol":"mcp"}})
+                } else {
+                    json!({"kind":"unavailable","gap":"human-request-content"})
+                };
+                json!({"kind":"question","question":payload["question"].as_str().unwrap_or(""),"expectedResponse":payload["expectedResponse"].as_str().unwrap_or(""),"answerContract":contract})
             }
             _ => return Err(failure("CORRELATION", "human", "Unknown request kind")),
         };
