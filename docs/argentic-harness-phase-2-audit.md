@@ -1260,6 +1260,83 @@ Le plafond couvre les messages externes en attente. La rétention
 du journal après traitement et les Starts issus d’une route interne
 restent à mesurer sur plusieurs cycles d’admission et de drainage.
 
+### Lecture du journal sur les runs longs
+
+Sur `9180df4`, le superviseur appelle `read_tx` pour choisir un
+effet et pour revérifier sa sélection sous le verrou d’admission.
+Chaque lecture charge et décode l’état, tous les événements et les
+effets historiques. Plus le run a traité de messages, plus il
+retravaille des entrées déjà réglées avant un nouveau travail.
+
+Le dispatch relit désormais l’état, les effets `pending` et
+`uncertain`, ainsi que les Starts réglés des travaux encore
+physiques. Ces Starts permettent de détecter une admission dont le
+propriétaire n’est plus présent. La lecture vérifie la référence
+exacte au travail physique et refuse une preuve absente ou
+incohérente. L’ordre SQLite des effets conservés est identique.
+Les chemins d’arrêt, de traitement d’un résultat et de routage qui
+consultent seulement l’état ne chargent plus les deux tables du
+journal. Les inspections complètes servent toujours à vérifier le
+rejeu et les preuves de retrait d’un Start dans une course avec Stop.
+
+Le test de persistance vérifie qu’un Start incertain, puis réglé
+mais encore physique, figure dans la lecture de dispatch. Après
+la fin physique, le journal complet conserve l’événement et le
+reçu. Le scénario de boîte aux lettres accepte 18 messages de
+12 Kio dans des instances distinctes sur un même run, arrête un
+19e flux et vérifie le journal après réouverture.
+
+Trois paires d’essais alternent une archive de `9180df4` avec le test
+recopié et la version livrée, compilées avec Rust 1.97.1. Une mesure de
+cycle va de la mise en file d’un nouveau message à sa première requête
+vers le fournisseur, après la fin physique de son prédécesseur. Les
+p50 et p95 du tableau sont les médianes de trois essais sur les six
+premiers et les six derniers cycles.
+
+| Mesure | `9180df4` | Lecture filtrée |
+| --- | ---: | ---: |
+| Premiers cycles, p50 / p95 | 721 / 793 ms | 560 / 656 ms |
+| Derniers cycles, p50 / p95 | 1 234 / 1 467 ms | 1 079 / 1 201 ms |
+| Stop et jonction, médiane | 792 ms | 502 ms |
+| Scénario complet, médiane | 19,97 s | 16,23 s |
+| Débit du scénario, réouverture et rejeu compris | 0,90 résultat/s | 1,11 résultat/s |
+| Pic RSS, min / max | 87 164–88 600 Kio | 85 136–87 056 Kio |
+
+Chaque essai termine 18 travaux. Avant Stop, il conserve 37 événements
+pour 264 510 octets de JSON. Les 19 requêtes envoyées au fournisseur
+simulé totalisent 307 287 octets dans chaque essai. Les trois valeurs
+du p95 en fin de run sont comprises entre 1 194 et 1 244 ms après la
+correction, et celles de Stop entre 479 et 547 ms. Sur ce runner, une
+médiane supérieure à 1 350 ms pour ce p95 ou à 650 ms pour Stop sur
+trois nouveaux essais déclenche un réexamen.
+
+```sh
+cargo +1.97.1 test --config 'profile.test.package.argentic-runtime.debug=0' \
+  --manifest-path crates/argentic-runtime/Cargo.toml --offline --locked --lib -- \
+  replay_conflict_claim_once_and_uncertain_settlement \
+  long_mailbox_run_keeps_completed_journal_replayable --test-threads=1 --nocapture
+```
+
+Codex `8727186a0a0e097f5e4496ba830f5d59c235b88c` propose une lecture
+bornée du journal dans `codex-rs/rollout/src/seekable_reader.rs`.
+Les tests `prefix_bounds_support_sized_unsized_and_concatenated_frames`
+et `read_snapshots_preserve_bytes_and_report_cancellation` du
+fichier `seekable_reader_tests.rs` couvrent respectivement les
+limites de lecture et les octets retenus lors de la compression.
+Le parallèle porte sur le coût et la fidélité des lectures.
+Argentic sélectionne ses effets sur l’état et les preuves SQLite.
+
+Sur Linux ARM64, 56 tests passent sur Bubblewrap, dont les 14 tests
+shell, les courses d’arrêt, le cas d’un effet revendiqué sans
+propriétaire et le rejeu après réouverture. Deux tests avec le
+faux Codex passent séparément sur l’hôte Linux avec Python.
+`fmt` et Clippy passent.
+
+L’état sérialisé contient encore l’historique nécessaire au
+réducteur. La croissance du journal sur disque et le coût restant
+de ses lectures, notamment à l’admission externe et à la
+réconciliation Stop, restent à quantifier sur plusieurs cycles longs.
+
 ### Ressources du superviseur après la fin
 
 Sur `e53bbf1`, le registre relâche le handle de la tâche à la fin du run

@@ -4,7 +4,7 @@ use crate::agsdl_host_diagnostics030::{self as diagnostics, Stage};
 use crate::{
     agsdl_host::HostState,
     agsdl_host_dispatch030::{self as dispatch, JoinedOwnedAgent030, SourceOwnership030},
-    agsdl_host_flow030::{self as flow, FlowWorkAttempt030, NativeFlowInspection030},
+    agsdl_host_flow030::{self as flow, FlowWorkAttempt030, NativeDispatchInspection030},
     agsdl_host_work_admission030::{
         prepare_effective_agent_work030, AttestedWorkPolicy030, PolicyLeases030,
         PreparedEffectiveAgentWork030,
@@ -14,7 +14,7 @@ use crate::{
         dto::{EngineContext, EngineOwner},
         failure,
         flow030::{FlowEffect030, FlowEffectKind030, PrepareRef030, Producer030},
-        flow_store030::FlowView030,
+        flow_store030::DispatchView030,
         flow_work_protocol030,
         start030::StartCapture030,
         work_dto030::{NativeCall030, ProtocolDecision030, ProtocolEvent030},
@@ -431,7 +431,7 @@ pub(crate) trait EffectDriver030: Send {
     fn start_agent(&mut self, effect: FlowEffect030) -> BoxFuture<'_, Result<()>>;
     fn start_host(
         &mut self,
-        inspection: NativeFlowInspection030,
+        inspection: NativeDispatchInspection030,
         effect: FlowEffect030,
     ) -> BoxFuture<'_, Result<()>>;
     fn steer(&mut self, effect: FlowEffect030) -> BoxFuture<'_, Result<()>>;
@@ -444,7 +444,7 @@ pub(crate) trait EffectDriver030: Send {
 }
 
 pub(crate) fn next_effect030(
-    inspection: &NativeFlowInspection030,
+    inspection: &NativeDispatchInspection030,
     owns: impl Fn(&str) -> bool,
     starts_allowed: bool,
 ) -> Result<Option<FlowEffect030>> {
@@ -495,7 +495,7 @@ pub(crate) async fn drain_effects030(
     owner: &EngineOwner,
     driver: &mut dyn EffectDriver030,
     cancel: &CancellationToken,
-) -> Result<Option<FlowView030>> {
+) -> Result<Option<DispatchView030>> {
     // Yield after a bounded batch; the supervisor immediately runs another
     // batch when effects remain, allowing Stop/completions between batches.
     let dispatcher = host
@@ -521,7 +521,7 @@ pub(crate) async fn drain_effects030(
             return Ok(None);
         }
         driver.before_pass().await?;
-        let inspection = flow::inspect_run(host.flow030(), host, pool, owner).await?;
+        let inspection = flow::inspect_dispatch_run(host.flow030(), host, pool, owner).await?;
         if !inspection.flow.state.stopping && driver.unpark_pending() {
             return Ok(Some(inspection.flow));
         }
@@ -615,7 +615,7 @@ pub(crate) async fn drain_effects030(
             }
         }
     }
-    flow::inspect_run(host.flow030(), host, pool, owner)
+    flow::inspect_dispatch_run(host.flow030(), host, pool, owner)
         .await
         .map(|value| Some(value.flow))
 }
@@ -626,7 +626,7 @@ pub(crate) trait HostExecutor030: Send + Sync {
     fn start(
         &self,
         app: HostState,
-        inspection: NativeFlowInspection030,
+        inspection: NativeDispatchInspection030,
         effect: FlowEffect030,
         cancel: CancellationToken,
     ) -> BoxFuture<'static, Result<Option<crate::agsdl_host_call_executor030::StartedCall030>>>;
@@ -955,7 +955,8 @@ impl EffectDriver030 for NativeDriver030<'_> {
     fn before_pass(&mut self) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             let view =
-                flow::inspect_run(self.host.flow030(), self.host, self.pool, self.owner).await?;
+                flow::inspect_dispatch_run(self.host.flow030(), self.host, self.pool, self.owner)
+                    .await?;
             if view.flow.state.stopping || view.flow.state.verdict.is_some() {
                 return Ok(());
             }
@@ -971,9 +972,13 @@ impl EffectDriver030 for NativeDriver030<'_> {
                     .flow030()
                     .operator_test_yield("supervisor.clock.return")
                     .await;
-                let fresh =
-                    flow::inspect_run(self.host.flow030(), self.host, self.pool, self.owner)
-                        .await?;
+                let fresh = flow::inspect_dispatch_run(
+                    self.host.flow030(),
+                    self.host,
+                    self.pool,
+                    self.owner,
+                )
+                .await?;
                 if fresh.flow.state.stopping || fresh.flow.state.verdict.is_some() {
                     return Ok(());
                 }
@@ -1056,7 +1061,8 @@ impl EffectDriver030 for NativeDriver030<'_> {
     fn start_agent(&mut self, effect: FlowEffect030) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             let inspection =
-                flow::inspect_run(self.host.flow030(), self.host, self.pool, self.owner).await?;
+                flow::inspect_dispatch_run(self.host.flow030(), self.host, self.pool, self.owner)
+                    .await?;
             let emitter = (self.emitter)(inspection.capture.source.owner.project_id);
             let tracks_humans = self
                 .executors
@@ -1107,9 +1113,13 @@ impl EffectDriver030 for NativeDriver030<'_> {
                 }
                 .await;
                 if let Err(error) = admitted {
-                    let fresh =
-                        flow::inspect_run(self.host.flow030(), self.host, self.pool, self.owner)
-                            .await?;
+                    let fresh = flow::inspect_dispatch_run(
+                        self.host.flow030(),
+                        self.host,
+                        self.pool,
+                        self.owner,
+                    )
+                    .await?;
                     if !fresh.flow.state.stopping {
                         return Err(error);
                     }
@@ -1142,7 +1152,7 @@ impl EffectDriver030 for NativeDriver030<'_> {
     }
     fn start_host(
         &mut self,
-        inspection: NativeFlowInspection030,
+        inspection: NativeDispatchInspection030,
         effect: FlowEffect030,
     ) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
@@ -1231,9 +1241,13 @@ impl EffectDriver030 for NativeDriver030<'_> {
                 .as_ref()
                 .is_none_or(|(_, sender)| sender.is_closed())
             {
-                let inspection =
-                    flow::inspect_run(self.host.flow030(), self.host, self.pool, self.owner)
-                        .await?;
+                let inspection = flow::inspect_dispatch_run(
+                    self.host.flow030(),
+                    self.host,
+                    self.pool,
+                    self.owner,
+                )
+                .await?;
                 if inspection.capture.versions.contract != argentic_core::AGSDL_040 {
                     if recipient.is_none() {
                         return Err(failure(
@@ -1277,9 +1291,13 @@ impl EffectDriver030 for NativeDriver030<'_> {
                 .await?
                 else {
                     // The worker can publish NotStarted before we claim its StopWork.
-                    let inspection =
-                        flow::inspect_run(self.host.flow030(), self.host, self.pool, self.owner)
-                            .await?;
+                    let inspection = flow::inspect_dispatch_run(
+                        self.host.flow030(),
+                        self.host,
+                        self.pool,
+                        self.owner,
+                    )
+                    .await?;
                     if inspection.flow.state.activations.iter().any(|a| {
                         a.id == work.activation_id
                             && a.start_effect_id.as_ref() == Some(&work.start_effect_id)
@@ -1340,9 +1358,13 @@ impl EffectDriver030 for NativeDriver030<'_> {
                 else {
                     // Retirement can settle a Start that never reached the
                     // approval executor between Stop selection and claim.
-                    let inspection =
-                        flow::inspect_run(self.host.flow030(), self.host, self.pool, self.owner)
-                            .await?;
+                    let inspection = flow::inspect_dispatch_run(
+                        self.host.flow030(),
+                        self.host,
+                        self.pool,
+                        self.owner,
+                    )
+                    .await?;
                     if inspection.flow.state.activations.iter().any(|activation| {
                         activation.id == work.activation_id
                             && activation.start_effect_id.as_ref() == Some(&work.start_effect_id)
@@ -1690,7 +1712,7 @@ pub(crate) async fn supervise_with_steer_port030(
                 #[cfg(test)]
                 host.flow030().operator_test_yield("supervisor.joined").await;
                 let result = flow_work_protocol030::finish_joined_agent030(host, pool, &joined, &CancellationToken::new()).await;
-                let fresh = flow::inspect_run(host.flow030(), host, pool, owner).await?;
+                let fresh = flow::inspect_dispatch_run(host.flow030(), host, pool, owner).await?;
                 let physical = fresh.flow.state.activations.iter().any(|a| a.id == key && a.physical);
                 if physical && fresh.flow.state.activations.iter().any(|a| a.id == key && a.stop_effect_id.is_some()) {
                     // Keep the exact join and owner. The next pass claims and
@@ -1706,7 +1728,7 @@ pub(crate) async fn supervise_with_steer_port030(
                 host.flow030().operator_test_yield("supervisor.retirement").await;
                 let broker = host.flow030().humans.broker(host, pool, joined.attempt().identity()).await?;
                 let _operation = broker.operation.lock().await;
-                let fresh=flow::inspect_run(host.flow030(),host,pool,owner).await?;
+                let fresh=flow::inspect_dispatch_run(host.flow030(),host,pool,owner).await?;
                 if !fresh.flow.state.stopping {broker.retire_finished(host, &key).await?;}
             }
             let live = driver.active.remove(&key).unwrap();
@@ -1788,7 +1810,7 @@ pub(crate) async fn supervise_with_steer_port030(
                     // it sees cancellation. Preserve the physical join for
                     // StopWork. Acquire admission only after selection, since
                     // the next dispatch pass also needs that gate.
-                    let fresh = flow::inspect_run(host.flow030(), host, pool, owner).await?;
+                    let fresh = flow::inspect_dispatch_run(host.flow030(), host, pool, owner).await?;
                     if !fresh.flow.state.activations.iter().any(|a| a.id == key && a.stop_effect_id.is_some()) {
                         return Err(error);
                     }

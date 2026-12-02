@@ -937,6 +937,127 @@ async fn check_delivery_backlog(limited: bool) {
     );
 }
 
+#[tokio::test]
+async fn long_mailbox_run_keeps_completed_journal_replayable() {
+    const ROUNDS: usize = 18;
+    let mut server = Server::start().await;
+    let mut doc = document();
+    doc.as_object_mut().unwrap().remove("flow");
+    let fixture = Fixture::new(&doc.to_string());
+    let host = open(&fixture, false)
+        .await
+        .with_argentic(server.config(None))
+        .unwrap()
+        .with_max_active_work_per_run(NonZeroU32::MIN);
+    let run = host
+        .start_with_harnesses("start".into(), None, &opt_in())
+        .await
+        .unwrap();
+    let identity = &run.receipt.identity;
+    let scope = api::RuntimeProjectionScope030 {
+        system_start_id: identity.system_start_id.clone(),
+        source: run.capture.source.clone(),
+        snapshot_id: identity.snapshot_id.clone(),
+    };
+    let deliver = |index: usize| {
+        let label = format!("round-{index:02}!");
+        host.deliver(api::DeliveryRequest030 {
+            scope: scope.clone(),
+            delivery_id: label.clone(),
+            agent_name: "worker".into(),
+            instance: Some(format!("round-{index:02}")),
+            delivery: "queue".into(),
+            message_json: json!({"prompt": format!("{label} {}", "x".repeat(12 * 1024))})
+                .to_string(),
+        })
+    };
+    let completed = || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM engine_flow030_events WHERE system_id=?
+             AND json_extract(event_json,'$.kind.WorkResult.physical.descendants_joined')=1
+             AND receipt_json IS NOT NULL",
+        )
+        .bind(&identity.system_start_id)
+    };
+    let mut latencies = Vec::new();
+    let mut provider_bytes = 0;
+    deliver(0).await.unwrap();
+    let mut request = server.next().await;
+    for index in 0..ROUNDS {
+        let started = tokio::time::Instant::now();
+        let body = request.body.to_string();
+        assert!(body.contains(&format!("round-{index:02}!")));
+        assert_eq!(body.matches("round-").count(), 1);
+        provider_bytes += body.len();
+        // The run ends when its mailbox drains. Keep its next delivery queued
+        // before letting this work reach physical completion.
+        deliver(index + 1).await.unwrap();
+        submit_done(request);
+        until(async || completed().fetch_one(&host.pool).await.unwrap() == index as i64 + 1).await;
+        request = server.next().await;
+        latencies.push(started.elapsed().as_millis());
+    }
+    let journal_size: (i64, i64) = sqlx::query_as(
+        "SELECT count(*), coalesce(sum(length(CAST(event_json AS BLOB))), 0)
+         FROM engine_flow030_events WHERE system_id=? AND receipt_json IS NOT NULL",
+    )
+    .bind(&identity.system_start_id)
+    .fetch_one(&host.pool)
+    .await
+    .unwrap();
+
+    provider_bytes += request.body.to_string().len();
+    let (drop_marker, stream_closed) = oneshot::channel::<()>();
+    let body = futures::stream::once(async move {
+        let _keep = drop_marker;
+        std::future::pending::<std::io::Result<String>>().await
+    });
+    request.send(StatusCode::OK, Body::from_stream(body), "text/event-stream");
+    let stop_started = tokio::time::Instant::now();
+    host.stop(EngineStopRequest {
+        request_id: "stop-long-mailbox".into(),
+        system_start_id: identity.system_start_id.clone(),
+        activation_id: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(finish(&host, &run).await["verdict"], "cancelled");
+    let stop_ms = stop_started.elapsed().as_millis();
+    assert!(tokio::time::timeout(WAIT_FOR, stream_closed)
+        .await
+        .unwrap()
+        .is_err());
+    close(&host).await;
+
+    let reopened = open(&fixture, false).await;
+    assert!(reopened.active_runs().await.unwrap().is_empty());
+    assert_eq!(
+        completed().fetch_one(&reopened.pool).await.unwrap(),
+        ROUNDS as i64
+    );
+    let replay = persistence::replay_verify030::verify_path030(
+        &fixture.data.join("engine.sqlite"),
+        &identity.system_start_id,
+        &identity.flow_invocation_id,
+    )
+    .await;
+    assert!(replay.ok, "{:?}", replay.divergence);
+    close(&reopened).await;
+    let percentile = |window: &[u128], percentile: usize| {
+        let mut samples = window.to_vec();
+        samples.sort_unstable();
+        samples[(samples.len() * percentile).div_ceil(100) - 1]
+    };
+    let first = &latencies[..6];
+    let last = &latencies[ROUNDS - 6..];
+    println!(
+        "long mailbox: completed={ROUNDS} events={} journalBytes={} firstP50Ms={} firstP95Ms={} lastP50Ms={} lastP95Ms={} stopMs={stop_ms} providerBytes={provider_bytes}",
+        journal_size.0, journal_size.1,
+        percentile(first, 50), percentile(first, 95),
+        percentile(last, 50), percentile(last, 95),
+    );
+}
+
 async fn check_stalled_argentic_streams(run_limit: Option<u32>) {
     const STALLED: usize = 8;
     const FAST: usize = 6;

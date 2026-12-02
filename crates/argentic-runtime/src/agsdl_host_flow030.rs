@@ -13,7 +13,9 @@ use crate::persistence::{
         FlowEventKind030, FlowIdentity030, FlowReceipt030, FlowState030, PhysicalEvidence030,
         PrepareRef030, PreparedBatch030, PreparedResult030, Producer030, WorkRef030,
     },
-    flow_store030::{self, Apply030, Authority030, CheckFuture, FlowView030, StoreError030},
+    flow_store030::{
+        self, Apply030, Authority030, CheckFuture, DispatchView030, FlowView030, StoreError030,
+    },
     flow_work_protocol030::AcceptedWorkTerminal030,
     start030::StartCapture030,
     Result,
@@ -1201,12 +1203,14 @@ impl FlowHost030 {
 
 /// Private input for 0.3 controllers and executors. The capture and state are
 /// read in one SQLite snapshot and never adapted into a historical State020.
-pub(crate) struct NativeFlowInspection030 {
+pub(crate) struct NativeFlowInspection030<V = FlowView030> {
     pub owner: EngineOwner,
     pub generation: String,
     pub capture: StartCapture030,
-    pub flow: FlowView030,
+    pub flow: V,
 }
+
+pub(crate) type NativeDispatchInspection030 = NativeFlowInspection030<DispatchView030>;
 
 impl NativeFlowInspection030 {
     pub(crate) fn start_withdrawn(&self, effect: &FlowEffect030) -> Result<bool> {
@@ -1276,23 +1280,7 @@ pub(crate) async fn inspect_run_with_lease(
     let _gate = host.admission_lock().lock_owned().await;
     let mut db = pool.acquire().await?;
     let mut tx = db.begin().await?;
-    let raw: String =
-        sqlx::query_scalar("SELECT capture_json FROM engine_start030_requests WHERE system_id=?")
-            .bind(&owner.system_start_id)
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or_else(|| {
-                failure(
-                    "NOT_FOUND",
-                    "systemStartId",
-                    "Native flow capture is absent",
-                )
-            })?;
-    let capture: StartCapture030 = serde_json::from_str(&raw)?;
-    authority
-        .owner(&mut tx, &capture.identity)
-        .await
-        .map_err(store_error)?;
+    let capture = inspection_capture(&mut tx, owner).await?;
     let flow = flow_store030::read_tx(&mut tx, &authority, &capture.identity)
         .await
         .map_err(store_error)?;
@@ -1304,6 +1292,57 @@ pub(crate) async fn inspect_run_with_lease(
         capture,
         flow,
     })
+}
+
+pub(crate) async fn inspect_dispatch_run(
+    runtime: &FlowHost030,
+    host: &HostState,
+    pool: &SqlitePool,
+    owner: &EngineOwner,
+) -> Result<NativeDispatchInspection030> {
+    let lease = host.start_lease().await?;
+    if lease.owner(&owner.system_start_id)? != *owner {
+        return Err(refused());
+    }
+    let authority = Authority {
+        runtime,
+        lease: &lease,
+        owner: owner.clone(),
+    };
+    let _gate = host.admission_lock().lock_owned().await;
+    let mut db = pool.acquire().await?;
+    let mut tx = db.begin().await?;
+    let capture = inspection_capture(&mut tx, owner).await?;
+    let flow = flow_store030::read_dispatch_tx(&mut tx, &authority, &capture.identity)
+        .await
+        .map_err(store_error)?;
+    tx.commit().await?;
+    lease.ensure_live()?;
+    Ok(NativeFlowInspection030 {
+        owner: owner.clone(),
+        generation: lease.generation().into(),
+        capture,
+        flow,
+    })
+}
+
+async fn inspection_capture(
+    db: &mut SqliteConnection,
+    owner: &EngineOwner,
+) -> Result<StartCapture030> {
+    let raw: String =
+        sqlx::query_scalar("SELECT capture_json FROM engine_start030_requests WHERE system_id=?")
+            .bind(&owner.system_start_id)
+            .fetch_optional(db)
+            .await?
+            .ok_or_else(|| {
+                failure(
+                    "NOT_FOUND",
+                    "systemStartId",
+                    "Native flow capture is absent",
+                )
+            })?;
+    Ok(serde_json::from_str(&raw)?)
 }
 
 /// Only native controllers, receipt resolvers and supervisors construct events.
@@ -1346,7 +1385,7 @@ pub(crate) async fn apply_work_terminal_tx(
         owner,
         lease,
     };
-    let view = flow_store030::read_tx(db, &authority, identity)
+    let state = flow_store030::read_state_tx(db, &authority, identity)
         .await
         .map_err(store_error)?;
     let event_id = work_terminal_event_id030(identity, terminal.protocol_event_id())?;
@@ -1364,7 +1403,7 @@ pub(crate) async fn apply_work_terminal_tx(
             .and_then(Value::as_str)
             .ok_or_else(refused)?
             .to_owned(),
-        None => view.state.revision,
+        None => state.revision,
     };
     let event = FlowEvent030 {
         identity: identity.clone(),
@@ -1873,14 +1912,13 @@ pub(crate) async fn capture_route_preparation<V: RouteMaterialVerifier030>(
     let mut db = pool.acquire().await?;
     let mut tx = db.begin().await?;
     let capture = route_capture_tx(&mut tx, &authority, &reference.identity).await?;
-    let view = flow_store030::read_tx(&mut tx, &authority, &reference.identity)
+    let state = flow_store030::read_state_tx(&mut tx, &authority, &reference.identity)
         .await
         .map_err(store_error)?;
-    if view.state.stopping || view.state.verdict.is_some() {
+    if state.stopping || state.verdict.is_some() {
         return Err(refused());
     }
-    let preparation = view
-        .state
+    let preparation = state
         .preparations
         .iter()
         .find(|p| p.reference == *reference && p.status == "pending")
@@ -2204,12 +2242,12 @@ pub(crate) async fn apply_route_preparation<V: RouteMaterialVerifier030>(
             .ok_or_else(refused)?
             .to_owned();
     } else {
-        let view = flow_store030::read_tx(&mut tx, &authority, id)
+        let state = flow_store030::read_state_tx(&mut tx, &authority, id)
             .await
             .map_err(store_error)?;
-        if view.state.stopping
-            || view.state.verdict.is_some()
-            || !view.state.preparations.iter().any(|p| {
+        if state.stopping
+            || state.verdict.is_some()
+            || !state.preparations.iter().any(|p| {
                 p.reference == job.reference && p.producer == job.producer && p.status == "pending"
             })
         {
@@ -2233,7 +2271,7 @@ pub(crate) async fn apply_route_preparation<V: RouteMaterialVerifier030>(
         {
             return Err(refused());
         }
-        expected_revision = view.state.revision;
+        expected_revision = state.revision;
         sqlx::query("INSERT INTO engine_flow030_preparations(system_id,invocation_id,prepare_id,native_receipt_id,owner_epoch,generation,reference_json,producer_json,source_json,content_receipts_json,result_json) VALUES(?,?,?,?,?,?,?,?,?,?,?)")
             .bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(&job.reference.prepare_id).bind(&job.receipt_id).bind(&job.owner.owner_epoch).bind(&job.generation)
             .bind(serde_json::to_string(&job.reference)?).bind(serde_json::to_string(&job.producer)?).bind(&job.material.source_json).bind(&job.material.content_receipts_json).bind(result_json).execute(&mut *tx).await?;
@@ -2827,7 +2865,7 @@ pub(crate) async fn claim_next<'a>(
 /// A supervisor at capacity skips new Starts while processing existing work.
 /// Use the same filter during selection and during the claim's SQL recheck.
 pub(crate) fn dispatch_eligible(
-    view: &FlowView030,
+    view: &DispatchView030,
     effect: &FlowEffect030,
     starts_allowed: bool,
 ) -> bool {
@@ -2948,7 +2986,7 @@ async fn claim_selected<'a>(
     let mut effects: Vec<String> = sqlx::query_scalar("SELECT effect_id FROM engine_flow030_outbox WHERE system_id=? AND invocation_id=? AND status='pending' ORDER BY rowid")
         .bind(&id.system_start_id).bind(&id.flow_invocation_id).fetch_all(&mut *tx).await?;
     if let Some(expected) = expected_effect_id {
-        let view = flow_store030::read_tx(&mut tx, &authority, id)
+        let view = flow_store030::read_dispatch_tx(&mut tx, &authority, id)
             .await
             .map_err(store_error)?;
         let mut first = None;
@@ -3232,13 +3270,13 @@ pub(crate) async fn recover_pending_stops030(host: &HostState, pool: &SqlitePool
             .await?
             .ok_or_else(refused)?;
         drop(db);
-        let view = control.read(pool).await?;
+        let state = control.read_state(pool).await?;
         host.flow030()
             .controls
             .lock()
             .map_err(|_| unavailable())?
             .insert(control.identity.system_start_id.clone(), control.clone());
-        for activation in view.state.activations.iter().filter(|a| a.physical) {
+        for activation in state.activations.iter().filter(|a| a.physical) {
             if let Some(start_effect_id) = &activation.start_effect_id {
                 let work = WorkRef030 {
                     activation_id: activation.id.clone(),
@@ -3504,7 +3542,7 @@ async fn commit_system_stop030(
         return Ok(NativeSystemStop030 { receipt, control });
     }
     reconcile_events_tx(runtime, control.as_ref(), &mut tx, &control.identity, true).await?;
-    let view = flow_store030::read_tx(&mut tx, control.as_ref(), &control.identity)
+    let state = flow_store030::read_state_tx(&mut tx, control.as_ref(), &control.identity)
         .await
         .map_err(store_error)?;
     let mut receipt = NativeSystemStopReceipt030 {
@@ -3512,10 +3550,10 @@ async fn commit_system_stop030(
         identity: control.identity.clone(),
         owner_epoch: control.owner.owner_epoch.clone(),
         generation: control.generation.clone(),
-        before_revision: view.state.revision.clone(),
-        revision: view.state.revision,
-        stopping: view.state.stopping,
-        verdict: view.state.verdict,
+        before_revision: state.revision.clone(),
+        revision: state.revision,
+        stopping: state.stopping,
+        verdict: state.verdict,
         flow_event_id: None,
         superseded_clock_ticket: None,
         superseded_timeout_controls: BTreeMap::new(),
@@ -3539,10 +3577,9 @@ async fn commit_system_stop030(
             }
             Apply030::Diagnostic(_) => return Err(refused()),
         }
-        let after = flow_store030::read_tx(&mut tx, control.as_ref(), &control.identity)
+        let after = flow_store030::read_state_tx(&mut tx, control.as_ref(), &control.identity)
             .await
-            .map_err(store_error)?
-            .state;
+            .map_err(store_error)?;
         if after.revision != receipt.revision {
             return Err(refused());
         }
@@ -3675,7 +3712,7 @@ impl FlowControl030 {
             .execute(&mut *db)
             .await?;
         let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
-        let view = flow_store030::read_tx(&mut tx, self, &self.identity)
+        let state = flow_store030::read_state_tx(&mut tx, self, &self.identity)
             .await
             .map_err(store_error)?;
         let start: Option<String> = sqlx::query_scalar(
@@ -3696,7 +3733,7 @@ impl FlowControl030 {
         if start["kind"] != "nativeOwnedHandoff030"
             || start["requestId"] != expected_start
             || start.get("workAttempt").is_some()
-            || !view.state.stopping
+            || !state.stopping
         {
             return Err(refused());
         }
@@ -3720,7 +3757,7 @@ impl FlowControl030 {
         let event = FlowEvent030 {
             identity: self.identity.clone(),
             event_id: format!("reopened-approval-stop:{stop}"),
-            expected_revision: view.state.revision,
+            expected_revision: state.revision,
             kind: FlowEventKind030::PhysicalEnded {
                 work: work.clone(),
                 stop_effect_id: Some(stop.into()),
@@ -3802,13 +3839,13 @@ impl FlowControl030 {
             .execute(&mut *db)
             .await?;
         let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
-        let view = flow_store030::read_tx(&mut tx, self, &self.identity)
+        let state = flow_store030::read_state_tx(&mut tx, self, &self.identity)
             .await
             .map_err(store_error)?;
         // A revoked generation may record cleanup after the global Stop has
         // fenced routing. Before that Stop, a group claim must not release a
         // fresh continuation through the cleanup-only control authority.
-        if claim.is_some() && !view.state.stopping {
+        if claim.is_some() && !state.stopping {
             let live: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM engine_flow030_owners WHERE system_id=? AND invocation_id=? AND owner_epoch=? AND generation=? AND status='live')")
                 .bind(&self.identity.system_start_id).bind(&self.identity.flow_invocation_id)
                 .bind(&self.owner.owner_epoch).bind(&self.generation).fetch_one(&mut *tx).await?;
@@ -3816,8 +3853,7 @@ impl FlowControl030 {
                 return Err(refused());
             }
         }
-        let activation = view
-            .state
+        let activation = state
             .activations
             .iter()
             .find(|a| a.id == attempt.work().activation_id)
@@ -3861,7 +3897,7 @@ impl FlowControl030 {
                 return Err(refused());
             }
         } else {
-            if !view.state.stopping {
+            if !state.stopping {
                 return Err(refused());
             }
             let terminal_id = work_terminal_event_id030(&self.identity, &protocol_id)?;
@@ -4017,7 +4053,7 @@ impl FlowControl030 {
                 .and_then(Value::as_str)
                 .ok_or_else(refused)?
                 .to_owned(),
-            None => view.state.revision.clone(),
+            None => state.revision.clone(),
         };
         let event = FlowEvent030 {
             identity: self.identity.clone(),
@@ -4090,7 +4126,7 @@ impl FlowControl030 {
         if changed != 1 {
             return Err(refused());
         }
-        if view.state.stopping {
+        if state.stopping {
             settle_stopped_timeout_tx(&mut tx, &self.identity, &attempt.work().activation_id)
                 .await?;
         } else {
@@ -4100,7 +4136,7 @@ impl FlowControl030 {
                 .bind(&self.identity.system_start_id).bind(&self.identity.flow_invocation_id)
                 .bind(&attempt.work().activation_id).execute(&mut *tx).await?;
         }
-        if let Some(clock) = clock.filter(|_| !view.state.stopping) {
+        if let Some(clock) = clock.filter(|_| !state.stopping) {
             // The run continues past this branch Stop. Retire the work clock in
             // the same commit so a later deadline cannot time out joined work.
             clock
@@ -4140,11 +4176,10 @@ impl FlowControl030 {
             .execute(&mut *db)
             .await?;
         let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
-        let view = flow_store030::read_tx(&mut tx, self, &self.identity)
+        let state = flow_store030::read_state_tx(&mut tx, self, &self.identity)
             .await
             .map_err(store_error)?;
-        let activation = view
-            .state
+        let activation = state
             .activations
             .iter()
             .find(|a| a.id == work.activation_id)
@@ -4156,7 +4191,7 @@ impl FlowControl030 {
         }
         // Group Stop can release a continuation. Only the live owner may
         // settle it; cleanup after revocation requires a whole-run Stop.
-        if !view.state.stopping {
+        if !state.stopping {
             let live: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM engine_flow030_owners WHERE system_id=? AND invocation_id=? AND owner_epoch=? AND generation=? AND status='live')")
                 .bind(&self.identity.system_start_id).bind(&self.identity.flow_invocation_id)
                 .bind(&self.owner.owner_epoch).bind(&self.generation).fetch_one(&mut *tx).await?;
@@ -4197,7 +4232,7 @@ impl FlowControl030 {
             {
                 return Err(refused());
             }
-            let original = view.state.events.get(&event_id).ok_or_else(refused)?;
+            let original = state.events.get(&event_id).ok_or_else(refused)?;
             expected_revision = serde_json::from_str::<Value>(&original.event_json)?
                 .get("expectedRevision")
                 .and_then(Value::as_str)
@@ -4245,7 +4280,7 @@ impl FlowControl030 {
             if changed != 1 {
                 return Err(refused());
             }
-            expected_revision = view.state.revision;
+            expected_revision = state.revision;
         }
         let event = FlowEvent030 {
             identity: self.identity.clone(),
@@ -4309,6 +4344,16 @@ impl FlowControl030 {
             .map_err(store_error)?;
         tx.commit().await?;
         Ok(view)
+    }
+
+    pub(crate) async fn read_state(&self, pool: &SqlitePool) -> Result<FlowState030> {
+        let mut db = pool.acquire().await?;
+        let mut tx = db.begin().await?;
+        let state = flow_store030::read_state_tx(&mut tx, self, &self.identity)
+            .await
+            .map_err(store_error)?;
+        tx.commit().await?;
+        Ok(state)
     }
 }
 impl Authority030 for FlowControl030 {

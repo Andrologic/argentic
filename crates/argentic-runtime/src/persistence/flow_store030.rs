@@ -5,8 +5,8 @@ use super::flow030::{
     FlowInputError030, FlowPlan030, FlowReceipt030, FlowState030,
 };
 use serde_json::{json, Value};
-use sqlx::{Row, SqliteConnection};
-use std::{future::Future, pin::Pin};
+use sqlx::{sqlite::SqliteRow, Row, SqliteConnection};
+use std::{collections::BTreeMap, future::Future, pin::Pin};
 
 pub type StoreResult<T> = Result<T, StoreError030>;
 pub type CheckFuture<'a> = Pin<Box<dyn Future<Output = StoreResult<()>> + Send + 'a>>;
@@ -66,6 +66,11 @@ pub enum Apply030 {
 pub struct FlowView030 {
     pub state: FlowState030,
     pub events: Vec<Value>,
+    pub effects: Vec<Value>,
+}
+
+pub(crate) struct DispatchView030 {
+    pub state: FlowState030,
     pub effects: Vec<Value>,
 }
 
@@ -342,13 +347,94 @@ pub async fn settle_tx<A: Authority030>(
     Ok(())
 }
 
+pub(crate) async fn read_state_tx<A: Authority030>(
+    db: &mut SqliteConnection,
+    authority: &A,
+    id: &FlowIdentity030,
+) -> StoreResult<FlowState030> {
+    authority.owner(db, id).await?;
+    Ok(load(db, id).await?.1)
+}
+
+/// Dispatcher reads keep unresolved effects and the Start of each work still
+/// marked physical. The latter is required to detect a missing process owner.
+pub(crate) async fn read_dispatch_tx<A: Authority030>(
+    db: &mut SqliteConnection,
+    authority: &A,
+    id: &FlowIdentity030,
+) -> StoreResult<DispatchView030> {
+    let state = read_state_tx(db, authority, id).await?;
+    let mut physical = BTreeMap::new();
+    for work in state.activations.iter().filter(|work| work.physical) {
+        let start = work
+            .start_effect_id
+            .as_deref()
+            .ok_or(StoreError030::Conflict)?;
+        if physical.insert(start, work).is_some() {
+            return Err(StoreError030::Conflict);
+        }
+    }
+    let starts = serde_json::to_string(&physical.keys().collect::<Vec<_>>())?;
+    let rows = sqlx::query(
+        "SELECT effect_id,effect_json,status,settlement_json FROM (
+            SELECT rowid AS position,effect_id,effect_json,status,settlement_json
+            FROM engine_flow030_outbox WHERE system_id=?1 AND invocation_id=?2
+            AND status IN ('pending','uncertain')
+            UNION ALL
+            SELECT o.rowid AS position,o.effect_id,o.effect_json,o.status,o.settlement_json
+            FROM json_each(?3) AS live
+            CROSS JOIN engine_flow030_outbox AS o
+              ON o.system_id=?1 AND o.invocation_id=?2 AND o.effect_id=live.value
+            WHERE o.status='settled'
+        ) ORDER BY position",
+    )
+    .bind(&id.system_start_id)
+    .bind(&id.flow_invocation_id)
+    .bind(starts)
+    .fetch_all(db)
+    .await?;
+    let expected_identity = serde_json::to_value(id)?;
+    let mut effects = Vec::with_capacity(rows.len());
+    for row in rows {
+        let effect = decode_effect(&row)?;
+        let effect_id: &str = row.try_get("effect_id")?;
+        if let Some(work) = physical.remove(effect_id) {
+            let expected = serde_json::to_value(super::flow030::WorkRef030 {
+                activation_id: work.id.clone(),
+                start_effect_id: effect_id.into(),
+                agent_instance_id: work.instance_id.clone(),
+            })?;
+            if effect["effect"]["id"] != effect_id
+                || effect["effect"]["identity"] != expected_identity
+                || effect["effect"]["kind"]["kind"] != "start"
+                || effect["effect"]["kind"]["work"] != expected
+            {
+                return Err(StoreError030::Conflict);
+            }
+        }
+        effects.push(effect);
+    }
+    if !physical.is_empty() {
+        return Err(StoreError030::Missing);
+    }
+    Ok(DispatchView030 { state, effects })
+}
+
+fn decode_effect(row: &SqliteRow) -> StoreResult<Value> {
+    Ok(json!({
+        "effect": serde_json::from_str::<Value>(row.try_get("effect_json")?)?,
+        "status": row.try_get::<&str, _>("status")?,
+        "settlement": row.try_get::<Option<&str>, _>("settlement_json")?
+            .map(serde_json::from_str::<Value>).transpose()?,
+    }))
+}
+
 pub async fn read_tx<A: Authority030>(
     db: &mut SqliteConnection,
     authority: &A,
     id: &FlowIdentity030,
 ) -> StoreResult<FlowView030> {
-    authority.owner(db, id).await?;
-    let (_, state) = load(db, id).await?;
+    let state = read_state_tx(db, authority, id).await?;
     let rows = sqlx::query("SELECT event_json,receipt_json,diagnostic_json FROM engine_flow030_events WHERE system_id=? AND invocation_id=? ORDER BY rowid")
         .bind(&id.system_start_id).bind(&id.flow_invocation_id).fetch_all(&mut *db).await?;
     let mut events = Vec::new();
@@ -357,10 +443,7 @@ pub async fn read_tx<A: Authority030>(
     }
     let rows = sqlx::query("SELECT effect_json,status,settlement_json FROM engine_flow030_outbox WHERE system_id=? AND invocation_id=? ORDER BY rowid")
         .bind(&id.system_start_id).bind(&id.flow_invocation_id).fetch_all(&mut *db).await?;
-    let mut effects = Vec::new();
-    for row in rows {
-        effects.push(json!({"effect":serde_json::from_str::<Value>(row.try_get("effect_json")?)?,"status":row.try_get::<String,_>("status")?,"settlement":row.try_get::<Option<String>,_>("settlement_json")?.map(|s|serde_json::from_str::<Value>(&s)).transpose()?}));
-    }
+    let effects = rows.iter().map(decode_effect).collect::<StoreResult<_>>()?;
     Ok(FlowView030 {
         state,
         events,

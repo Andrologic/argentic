@@ -163,9 +163,16 @@ async fn replay_conflict_claim_once_and_uncertain_settlement() {
         claim_tx(&mut db, &denied, &identity(), &receipt.effect_ids[0]).await,
         Err(StoreError030::Authority)
     ));
-    claim_tx(&mut db, &owner(), &identity(), &receipt.effect_ids[0])
+    let start = claim_tx(&mut db, &owner(), &identity(), &receipt.effect_ids[0])
         .await
         .unwrap();
+    let FlowEffectKind030::Start { work, .. } = start.kind else {
+        panic!("expected Start");
+    };
+    let dispatch = read_dispatch_tx(&mut db, &owner(), &identity())
+        .await
+        .unwrap();
+    assert_eq!(dispatch.effects[0]["status"], "uncertain");
     commit(&mut db).await;
     begin(&mut db).await;
     assert!(matches!(
@@ -213,6 +220,54 @@ async fn replay_conflict_claim_once_and_uncertain_settlement() {
         .await,
         Err(StoreError030::Conflict)
     ));
+    let dispatch = read_dispatch_tx(&mut db, &owner(), &identity())
+        .await
+        .unwrap();
+    assert_eq!(dispatch.effects[0]["status"], "settled");
+    assert_eq!(dispatch.effects[0]["settlement"], proof);
+    let stopped = FlowEvent030 {
+        identity: identity(),
+        event_id: "stop".into(),
+        expected_revision: dispatch.state.revision,
+        kind: FlowEventKind030::Stop,
+    };
+    apply_tx(&mut db, &owner(), &stopped).await.unwrap();
+    let dispatch = read_dispatch_tx(&mut db, &owner(), &identity())
+        .await
+        .unwrap();
+    let stop = dispatch
+        .state
+        .activations
+        .iter()
+        .find(|work| work.physical)
+        .unwrap();
+    let joined = FlowEvent030 {
+        identity: identity(),
+        event_id: "joined".into(),
+        expected_revision: dispatch.state.revision.clone(),
+        kind: FlowEventKind030::PhysicalEnded {
+            work,
+            stop_effect_id: stop.stop_effect_id.clone(),
+            evidence: super::super::flow030::PhysicalEvidence030 {
+                native_receipt_id: "receipt-1".into(),
+                descendants_joined: true,
+            },
+        },
+    };
+    apply_tx(&mut db, &owner(), &joined).await.unwrap();
+    let dispatch = read_dispatch_tx(&mut db, &owner(), &identity())
+        .await
+        .unwrap();
+    assert!(dispatch
+        .effects
+        .iter()
+        .all(|row| row["effect"]["id"] != start.id));
+    let journal = read_tx(&mut db, &owner(), &identity()).await.unwrap();
+    assert_eq!(journal.events.len(), 3);
+    assert!(journal
+        .effects
+        .iter()
+        .any(|row| row["effect"]["id"] == start.id));
     commit(&mut db).await;
 }
 

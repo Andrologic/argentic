@@ -82,12 +82,12 @@ pub(crate) async fn reconcile(
     #[cfg(test)]
     runtime.operator_test_yield("stop.reconcile").await;
     let identity = control.identity();
-    let view = control.read(pool).await?;
-    if !view.state.stopping && view.state.verdict.is_none() {
+    let state = control.read_state(pool).await?;
+    if !state.stopping && state.verdict.is_none() {
         return Err(failure("CORRELATION", "stop", "Flow is not stopping"));
     }
-    if view.state.stopping {
-        for activation in view.state.activations.iter().filter(|work| work.physical) {
+    if state.stopping {
+        for activation in state.activations.iter().filter(|work| work.physical) {
             if let Some(start_effect_id) = &activation.start_effect_id {
                 let work = WorkRef030 {
                     activation_id: activation.id.clone(),
@@ -150,8 +150,8 @@ pub(crate) async fn reconcile(
             .await
             .map_err(|_| failure("STOP_PENDING", "", "Native flow task did not join"))?;
     }
-    let view = control.read(pool).await?;
+    let state = control.read_state(pool).await?;
     #[cfg(test)]
     runtime.operator_test_yield("stop.reconciled").await;
-    Ok(view.state.activations.iter().any(|work| work.physical))
+    Ok(state.activations.iter().any(|work| work.physical))
 }

@@ -65,6 +65,7 @@ def measure(binary, case, *, ignored=False):
                 "run capacity:",
                 "work fanout:",
                 "delivery backlog:",
+                "long mailbox:",
             ))
         ],
     }), flush=True)
@@ -101,6 +102,7 @@ def main():
         "active_work_budget_steers_running_work_before_a_deferred_start",
         "delivery_backlog_reference",
         "delivery_backlog_bounds_disk_growth_without_losing_receipts",
+        "long_mailbox_run_keeps_completed_journal_replayable",
         "provider_faults_preserve_only_confirmed_workspace_effects",
         "argentic_run_request_limit_spans_activations_and_isolates_runs",
         "run_request_limits_keep_concurrent_runs_isolated",
