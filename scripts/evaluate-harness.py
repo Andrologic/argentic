@@ -120,6 +120,7 @@ def main():
     measure(engine, "history_limit_includes_admitted_steering_before_delivery")
     measure(engine, "scripted_turn_overhead", ignored=True)
     harness = build("argentic-harness", "argentic_harness", ["--lib"])
+    measure(harness, "providers::http::tests::initial_pool_matches_the_requests_and_the_other_pool_is_lazy")
     measure(harness, "providers::request_budget_tests::simultaneous_works_share_the_run_limit_without_spending_rejected_attempts")
     measure(harness, "tools::mutation::tests::directory_sync_failure_keeps_publication_intent_open")
     measure(harness, "tools::shell::workspace::tests::shell_staging", ignored=True)

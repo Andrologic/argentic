@@ -301,12 +301,18 @@ impl HarnessAdapter030 for ArgenticAdapter030 {
     }
 
     fn executor(&self, context: AgentExecutorContext030<'_>) -> Result<Arc<dyn AgentExecutor030>> {
+        let run_requests = self.0.max_run_provider_requests.map(RunRequestBudget::new);
+        let http = if run_requests.is_some() {
+            HttpClient::for_counted_run()
+        } else {
+            HttpClient::new()
+        }
+        .map_err(|error| provider_failure("Provider HTTP client", error))?;
         Ok(Arc::new(Executor {
             host: context.host.clone(),
             config: self.0.clone(),
-            http: HttpClient::new()
-                .map_err(|error| provider_failure("Provider HTTP client", error))?,
-            run_requests: self.0.max_run_provider_requests.map(RunRequestBudget::new),
+            http,
+            run_requests,
             sessions: Arc::default(),
             resume_consumed: Arc::default(),
             policies: Arc::default(),

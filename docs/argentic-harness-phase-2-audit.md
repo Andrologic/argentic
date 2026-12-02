@@ -147,8 +147,9 @@ les résumés, les revues et les sous-agents. Pour un travail plafonné, le
 client HTTP désactive ses propres retries. La boucle du harnais facture
 alors chaque nouvelle tentative qu’elle décide d’envoyer. Les travaux
 qui omettent le plafond conservent le client standard.
-Le pool plafonné est créé à la première requête concernée et partagé
-par les fournisseurs du même runtime.
+Le pool plafonné est partagé par les fournisseurs du même runtime. Un
+plafond par travail sans plafond de run peut ouvrir ce pool à la première
+requête plafonnée. Le plafond de run sélectionne ce pool dès le démarrage.
 
 Les trois scénarios fournisseur ajoutent un `429` après la deuxième
 tentative, avec un plafond de deux. Le run échoue et conserve l’écriture
@@ -188,9 +189,8 @@ suivantes. Les percentiles sont calculés dans chaque répétition.
 | Plafond de deux par run | 10,92 à 11,96 s | 949 à 1 029 ms | 4 176 à 4 874 ms | 92 968 à 94 920 Kio |
 | Configuration sans plafond | 10,74 à 11,14 s | 980 à 1 157 ms | 4 122 à 4 450 ms | 83 536 à 84 708 Kio |
 
-Le pic RSS est supérieur de 8 288 à 10 212 Kio dans les exécutions
-plafonnées. Le coût d’allocation du client HTTP et de ses pools est à
-isoler avant de fixer un seuil RSS. Les six tests ciblés du runtime,
+Sur `df29e8c`, le pic RSS est supérieur de 8 288 à 10 212 Kio dans les
+exécutions plafonnées. Les six tests ciblés du runtime,
 le test du compteur concurrent, les 14 tests sous Bubblewrap, `fmt` et
 Clippy passent.
 
@@ -199,6 +199,42 @@ cargo +1.97.1 test --config 'profile.test.package.argentic-runtime.debug=0' \
   --manifest-path crates/argentic-runtime/Cargo.toml --offline --locked --lib \
   run_request_limit -- --nocapture --test-threads=1
 ```
+
+#### Allocation des clients HTTP sous plafond
+
+Sur `df29e8c`, chaque exécuteur crée le client standard avant de connaître
+les requêtes qu’il va envoyer. Le plafond de run dirige toutes ses
+requêtes vers un deuxième client. La correction initialise le client
+correspondant au plafond de run et diffère la construction de l’autre
+client jusqu’à sa première utilisation. Le test
+`initial_pool_matches_the_requests_and_the_other_pool_is_lazy` vérifie
+le partage entre clones et l’absence d’allocation du second client tant
+que les requêtes suivent le même mode. Le comptage continue de contrôler
+les retries sur le client plafonné.
+
+Dans Codex `8727186a0a0e`, `codex-rs/http-client/src/transport.rs`
+attache un client fixe au transport ou sélectionne un client selon la
+route. `codex-rs/http-client/src/native_roots_tests.rs` exerce le partage
+du chargement des certificats lors d’initialisations simultanées. Ce
+test porte sur les racines TLS. La régression Argentic porte sur
+l’instanciation du client associé à un mode de retry.
+
+Trois paires alternent le binaire `df29e8c` et le binaire corrigé sur
+Linux ARM64, avec Rust 1.97.1, le même test du corpus, la graine 41 et
+le plafond de deux tentatives. Chaque répétition retrouve six réussites,
+six écritures, huit arrêts physiques et 89 842 octets fournisseur.
+
+| Version | Durée du scénario | Stop p50 | Stop p95 | Pic RSS |
+| --- | ---: | ---: | ---: | ---: |
+| `df29e8c` | 8,57 à 9,03 s | 709 à 881 ms | 3 283 à 3 614 ms | 93 164 à 94 376 Kio |
+| Un seul client au démarrage | 8,22 à 8,59 s | 852 à 861 ms | 3 048 à 3 395 ms | 84 496 à 85 904 Kio |
+
+Le pic RSS baisse de 7 260 à 9 484 Kio par paire. La modification isole
+le coût du client inutilisé à cette charge. La régression vérifie
+directement le nombre de clients initialisés. Les mesures d’un seul
+runner restent descriptives. Les quatre tests du runtime, le test des
+pools, les 33 tests de transport, les 14 tests sous Bubblewrap, `fmt` et
+Clippy passent.
 
 ## Comparaison des catalogues MCP
 
