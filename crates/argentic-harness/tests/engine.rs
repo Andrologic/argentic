@@ -641,6 +641,29 @@ async fn starting_work_prunes_complete_old_exchanges_to_make_room_for_the_missio
 }
 
 #[tokio::test]
+async fn starting_work_rejects_an_oversized_current_reference() {
+    let requests = Arc::new(Requests::default());
+    let provider = Arc::new(RecordingProvider {
+        requests: requests.clone(),
+        provider: scripted(vec![vec![end(Finish::Stop)]]),
+    });
+    let (_dir, harness) = fixture_with_provider(provider, json!({}));
+    let mut work = work(false);
+    work.messages
+        .extend(recorded_tool_turn("prior", "Previous result".into()));
+    work.messages
+        .push(Message::User("r".repeat(32 * 1024 * 1024)));
+    work.messages.push(Message::User("Current mission".into()));
+    let (_, steer) = mpsc::channel(1);
+    let report = harness
+        .with_mission_message_count(2)
+        .run(work, &(), steer, CancellationToken::new())
+        .await;
+    assert!(matches!(report.outcome, Err(Failure::HistoryLimit)));
+    assert!(requests.0.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn history_limit_includes_admitted_steering_before_delivery() {
     let requests = Arc::new(Requests::default());
     let provider = Arc::new(RecordingProvider {

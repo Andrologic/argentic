@@ -1782,6 +1782,123 @@ async fn compaction_summarizes_old_turns_and_preserves_the_active_wire_prefix() 
 }
 
 #[tokio::test]
+async fn resumed_work_keeps_its_current_reference_during_compaction() {
+    let mut server = Server::start().await;
+    let mut doc = document();
+    doc["agents"]["worker"]["harnessSettings"]["compaction"] =
+        json!({"threshold":0.60,"keepRecentTurns":1});
+    doc["flow"]["steps"]["read"]
+        .as_object_mut()
+        .unwrap()
+        .remove("instance");
+    let mut config = config(&server.base_url, None);
+    config["providers"]["local"]["contextWindowTokens"] = json!(8192);
+    let fixture = Fixture::new(&doc.to_string());
+    let host = open(&fixture, false)
+        .await
+        .with_argentic(serde_json::from_value(config.clone()).unwrap())
+        .unwrap()
+        .with_argentic_session_checkpoints();
+    let mut initial_entry = entry().unwrap();
+    initial_entry.message_json =
+        json!({"resources":{"memo":{"value":"memo before checkpoint"}}}).to_string();
+    let run = host
+        .start_with_harnesses("start".into(), Some(initial_entry), &opt_in())
+        .await
+        .unwrap();
+    let seed = server.next().await;
+    assert!(seed.body["messages"]
+        .to_string()
+        .contains("memo before checkpoint"));
+    submit_done(seed);
+    let state = finish(&host, &run).await;
+    assert_eq!(state["verdict"], "succeeded");
+    let checkpoint = ArgenticSessionCheckpoint {
+        system_start_id: run.receipt.identity.system_start_id.clone(),
+        activation_id: state["activations"][0]["id"].as_str().unwrap().into(),
+    };
+    close(&host).await;
+    drop(host);
+
+    let fresh_reference = format!("current exact memo {}", "r".repeat(6000));
+    let reopened = open(&fixture, false)
+        .await
+        .with_argentic(serde_json::from_value(config).unwrap())
+        .unwrap();
+    let mut request_entry = entry().unwrap();
+    request_entry.delivery_id = "resumed-reference-entry".into();
+    request_entry.message_json =
+        json!({"resources":{"memo":{"value":fresh_reference}}}).to_string();
+    let resumed = reopened
+        .start_with_argentic_session_checkpoint(
+            "resumed-reference".into(),
+            Some(request_entry),
+            &opt_in(),
+            checkpoint,
+        )
+        .await
+        .unwrap();
+
+    let first = server.next().await;
+    let initial_bytes = serde_json::to_vec(&first.body).unwrap().len();
+    let messages = first.body["messages"].as_array().unwrap();
+    let reference = messages[messages.len() - 2].clone();
+    let mission = messages.last().unwrap().clone();
+    assert!(reference["content"]
+        .as_str()
+        .unwrap()
+        .contains(&fresh_reference));
+    let send_turn = |request: Request, marker: &str, bytes: usize| {
+        let content = format!("{marker} {}", "x".repeat(bytes));
+        let chunk = json!({"choices":[{"index":0,"delta":{"content":content}}]});
+        let tool = Request::tool_response("list", json!({}));
+        request.send(
+            StatusCode::OK,
+            format!("data: {chunk}\n\n{tool}"),
+            "text/event-stream",
+        );
+    };
+    send_turn(first, "old turn to summarize", 7000);
+    let second = server.next().await;
+    assert!(second.body["tools"].is_array());
+    send_turn(second, "recent turn to keep", 14_000);
+
+    let mut summarized_reference = false;
+    let mut summaries = 0;
+    let request = loop {
+        let request = server.next().await;
+        if request.body["tools"].is_array() {
+            break request;
+        }
+        summaries += 1;
+        assert!(summaries <= 4);
+        summarized_reference |= request.body["messages"]
+            .to_string()
+            .contains("current exact memo");
+        let frame = json!({"choices":[{"index":0,"delta":{"content":"Prior turn summary."},"finish_reason":"stop"}]});
+        request.send(
+            StatusCode::OK,
+            format!("data: {frame}\n\ndata: [DONE]\n\n"),
+            "text/event-stream",
+        );
+    };
+    let messages = request.body["messages"].as_array().unwrap();
+    let preserved = messages.iter().any(|message| message == &reference);
+    let final_bytes = serde_json::to_vec(&request.body).unwrap().len();
+    println!("compaction reference: summaries={summaries} referenceSummarized={summarized_reference} referencePreserved={preserved} providerBytes={initial_bytes},{final_bytes}");
+    assert!(summaries > 0);
+    assert!(!summarized_reference);
+    assert!(preserved);
+    assert!(messages.contains(&mission));
+    assert!(request.body["messages"]
+        .to_string()
+        .contains("recent turn to keep"));
+    submit_done(request);
+    assert_eq!(finish(&reopened, &resumed).await["verdict"], "succeeded");
+    close(&reopened).await;
+}
+
+#[tokio::test]
 async fn provider_failure_does_not_persist_the_echoed_credential() {
     // Cargo supplies this fixture value to the test process without mutating
     // the environment of concurrently running tests.

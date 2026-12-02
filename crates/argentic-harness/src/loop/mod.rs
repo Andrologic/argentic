@@ -320,6 +320,7 @@ pub struct Harness {
     registry: Arc<Registry>,
     settings: Settings,
     context_window: Option<u32>,
+    mission_message_count: usize,
     provider_credential: Option<String>,
     plan: PlanMode,
     delegation: bool,
@@ -333,6 +334,7 @@ impl Harness {
             registry,
             settings,
             context_window: None,
+            mission_message_count: 1,
             provider_credential: None,
             plan: PlanMode::Off,
             delegation: false,
@@ -349,6 +351,13 @@ impl Harness {
 
     pub fn with_context_window(mut self, context_window: Option<u32>) -> Self {
         self.context_window = context_window;
+        self
+    }
+
+    /// Protect this many trailing user messages as the current mission and
+    /// its reference data during initial pruning and context compaction.
+    pub fn with_mission_message_count(mut self, count: usize) -> Self {
+        self.mission_message_count = count.max(1);
         self
     }
 
@@ -420,6 +429,14 @@ impl Harness {
             let owned_tracker = TaskTracker::new();
             let tracker = parent_tracker.unwrap_or(&owned_tracker);
             let tool_choice_rejected = AtomicU8::new(0);
+            let mission_end = work.messages.len();
+            let mission_count = work
+                .messages
+                .iter()
+                .rev()
+                .take(self.mission_message_count)
+                .take_while(|message| matches!(message, Message::User(_)))
+                .count();
             let mut instance = Instance {
                 harness: self,
                 port,
@@ -433,8 +450,7 @@ impl Harness {
                 tool_choice_rejected: &tool_choice_rejected,
                 history_end: work.messages.len(),
                 protected_prefix: compaction::prefix_len(&work.messages),
-                mission_index: matches!(work.messages.last(), Some(Message::User(_)))
-                    .then(|| work.messages.len() - 1),
+                mission: (mission_count > 0).then_some((mission_end - mission_count)..mission_end),
                 correction_start: None,
                 response_text_start: None,
                 pending_steer: VecDeque::new(),
@@ -674,7 +690,7 @@ struct Instance<'a> {
     tool_choice_rejected: &'a AtomicU8,
     history_end: usize,
     protected_prefix: usize,
-    mission_index: Option<usize>,
+    mission: Option<std::ops::Range<usize>>,
     correction_start: Option<usize>,
     response_text_start: Option<usize>,
     pending_steer: VecDeque<Steer>,

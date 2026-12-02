@@ -535,6 +535,57 @@ seuils autour de la fenêtre d’entrée et la réserve de sortie. Il
 porte sur un seuil de déclenchement de compaction. Le cas Argentic
 exerce un refus avant transport avec une fenêtre de modèle inconnue.
 
+## Données de référence de la mission en cours
+
+**Perte de données confirmée sur `fffa7a9`.** Le runtime ajoutait
+les références AgSDL et la mission en deux messages utilisateur
+successifs. Le harnais protégeait seulement le dernier message.
+À mesure des échanges, `older_ranges` pouvait classer la référence
+de l’activation en cours parmi les messages anciens.
+
+`resumed_work_keeps_its_current_reference_during_compaction` termine
+un run, rouvre l’hôte et reprend son point avec une ressource AgSDL
+différente dans l’entrée. Le fournisseur reçoit d’abord la référence
+actuelle. Après deux réponses synthétiques, le test sur la base
+observe deux demandes de résumé. L’une contient la référence actuelle
+et la requête principale suivante omet la référence d’origine.
+Les requêtes principales avant et après compaction mesurent
+10 603 et 18 521 octets de JSON.
+
+Le runtime marque désormais la mission et sa référence comme un bloc
+à conserver. Le harnais retire ou résume uniquement les plages
+extérieures à ce bloc. Le test d’intégration vérifie le contenu et le
+rôle exacts des deux messages après compaction et la présence du
+dernier échange. `starting_work_rejects_an_oversized_current_reference`
+exerce la limite dure et vérifie que le fournisseur ne reçoit aucun
+message quand la mission et sa référence sont trop grandes.
+
+Sur Linux ARM64, trois répétitions ont duré 2,16 s, 2,19 s et 2,08 s,
+avec un pic RSS de 67 176 Kio. Les deux appels de résumé portent
+sur des échanges antérieurs. Les requêtes principales avant et
+après compaction mesurent 10 603 et 24 689 octets. L’augmentation
+correspond à la conservation des données courantes. Les deux cas
+figurent dans le [corpus local](../scripts/evaluate-harness.py).
+
+Les 41 tests de la boucle, les 19 tests fournisseur et les 89 tests
+de l’hôte autonome hors shell passent. Le test `content_reader`
+avec `ARGENTIC_REQUIRE_NATIVE_READER=1` vérifie la lecture confinée
+des ressources et la conservation des instructions de skill.
+`fmt` et Clippy passent pour les deux crates.
+
+```sh
+cargo +1.97.1 test --manifest-path crates/argentic-runtime/Cargo.toml \
+  --offline --locked --lib resumed_work_keeps_its_current_reference_during_compaction -- --nocapture
+```
+
+OpenCode, révision `dc390b6a040e`, calcule une plage récente à
+garder dans `splitConversation` et `recentStart` de
+`packages/core/src/session/compaction.ts`. Le test
+`compaction keeps no tail when the newest message alone exceeds keep`
+dans `packages/core/test/session-compaction.test.ts` vérifie le cas
+où un seul message dépasse le budget de cette plage. Pour Argentic,
+la limite dure s’applique au bloc de mission désigné par l’hôte.
+
 ## Vérification shell sur Linux ARM64
 
 Le lancement direct sur l’hôte échouait à l’initialisation de Bubblewrap.
