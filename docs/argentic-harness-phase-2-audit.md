@@ -131,6 +131,38 @@ cargo +1.97.1 test --config 'profile.test.package.argentic-runtime.debug=0' \
   faults_preserve_only_confirmed_workspace_effects -- --nocapture
 ```
 
+### Budget cumulé de tentatives fournisseur
+
+Le scénario `429` de `81d1f59` envoie trois requêtes HTTP en deux
+tours. Le compteur `maxTurns` est décrémenté dans `Instance::execute`,
+alors que la boucle HTTP peut renvoyer le corps d’une même requête
+après un refus. Le résumé ou la revue appelle aussi le fournisseur
+depuis son propre chemin. Les volumes du tableau précédent illustrent
+le coût réel de cette différence.
+
+`maxProviderRequests` fixe un plafond optionnel par travail natif.
+Le harnais réserve une tentative juste avant chaque appel au client HTTP.
+Le même compteur couvre le modèle principal, les replis de paramètres,
+les résumés, les revues et les sous-agents. Pour un travail plafonné, le
+client HTTP désactive ses propres retries. La boucle du harnais facture
+alors chaque nouvelle tentative qu’elle décide d’envoyer. Les travaux
+qui omettent le plafond conservent le client standard.
+Le pool plafonné est créé à la première requête concernée et partagé
+par les fournisseurs du même runtime.
+
+Les trois scénarios fournisseur ajoutent un `429` après la deuxième
+tentative, avec un plafond de deux. Le run échoue et conserve l’écriture
+déjà confirmée. Le relecteur et un sous-agent consomment chacun le dernier
+crédit après une requête principale dans leurs scénarios. Le test de
+compaction vérifie un plafond de trois après deux tours et un résumé.
+Les tests attendent la fin du run et observent le trafic au serveur local.
+Avec un plafond de deux, le simulateur reçoit 8 772 octets JSON en Chat
+Completions, 8 425 en Messages et 8 925 en Responses. La troisième
+requête visible dans les scénarios `429` sans plafond disparaît dans
+les trois cas. Les verdicts et le trafic sont vérifiés dans le corpus.
+Le plafond couvre un travail et sa délégation. Un plafond commun à
+plusieurs activations d’un run reste à étudier.
+
 ## Comparaison des catalogues MCP
 
 Dans Codex, révision `8727186a0a`,

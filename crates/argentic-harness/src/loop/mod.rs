@@ -400,6 +400,10 @@ impl Harness {
         let budget = Arc::new(Mutex::new(Budget {
             turns,
             tokens,
+            requests: settings
+                .get("maxProviderRequests")
+                .filter(|(_, layer)| *layer != Layer::Default)
+                .map(|(limit, _)| Arc::new(std::sync::atomic::AtomicU32::new(limit))),
             ..Budget::default()
         }));
         let output = ToolOutput::for_work(self.provider_credential.as_deref());
@@ -573,6 +577,7 @@ struct RunResources<'a> {
 struct Budget {
     turns: u32,
     tokens: Option<u64>,
+    requests: Option<Arc<std::sync::atomic::AtomicU32>>,
     reviews: u32,
     review_turn: u32,
     reviews_this_turn: u32,
@@ -627,6 +632,7 @@ impl ReviewBudget {
         budget.reviews += 1;
         budget.charge(tokens);
         Some(ReviewReservation {
+            delivery: DeliveryProgress::with_attempts(budget.requests.clone()),
             shared: self.shared.clone(),
             tokens,
             max_output,
@@ -636,12 +642,18 @@ impl ReviewBudget {
 
 #[must_use]
 pub struct ReviewReservation {
+    delivery: DeliveryProgress,
     shared: Arc<Mutex<Budget>>,
     tokens: u64,
     max_output: u32,
 }
 
 impl ReviewReservation {
+    /// Share the work's HTTP attempt allowance with the review provider.
+    pub fn delivery(&self) -> DeliveryProgress {
+        self.delivery.clone()
+    }
+
     /// Keep the reservation charged if the stream fails or omits usage.
     pub fn settle(self, usage: Option<Usage>) -> bool {
         let Ok(mut budget) = self.shared.lock() else {
@@ -714,6 +726,8 @@ struct Instance<'a> {
 
 impl Instance<'_> {
     async fn execute(&mut self, work: &mut Work) -> Result<Outcome, Failure> {
+        let delivery = DeliveryProgress::with_attempts(self.budget()?.requests.clone());
+        self.delivery = delivery;
         let settings = &self.harness.settings;
         let turn_limit = self.turn_limit;
         let min_output = self.harness.provider.min_output_tokens();
@@ -1459,7 +1473,7 @@ impl Instance<'_> {
     }
 
     async fn collect_steer(&mut self) -> Result<bool, Failure> {
-        self.delivery = DeliveryProgress::default();
+        self.delivery = self.delivery.fresh();
         // Take a finite snapshot. Continuous arrivals cannot hold a turn open.
         for _ in 0..self.steer.len() {
             self.active()?;

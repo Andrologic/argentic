@@ -100,7 +100,7 @@ impl ModelReviewer {
                         tool_choice_rejected: None,
                         max_output_tokens: REVIEW_OUTPUT_TOKENS,
                         limits,
-                        delivery: Default::default(),
+                        delivery: reservation.delivery(),
                     },
                     cancel.child_token(),
                 )

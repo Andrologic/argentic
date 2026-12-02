@@ -34,10 +34,11 @@ impl Default for Compaction {
     }
 }
 
-const DEFAULTS: [(&str, u32); 7] = [
+const DEFAULTS: [(&str, u32); 8] = [
     ("maxTurns", 32),
     ("maxOutputTokens", 4096),
     ("maxTotalTokens", u32::MAX),
+    ("maxProviderRequests", u32::MAX),
     ("cancelGraceMs", 250),
     ("maxParallelReads", 4),
     ("maxTurnMs", 600_000),

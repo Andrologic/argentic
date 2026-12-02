@@ -1913,12 +1913,24 @@ async fn restart_checks_the_provider_credential_before_sending_history() {
 
 #[tokio::test]
 async fn compaction_summarizes_old_turns_and_preserves_the_active_wire_prefix() {
+    check_compaction_request_budget(false).await;
+}
+
+#[tokio::test]
+async fn argentic_compaction_spends_the_same_http_request_allowance() {
+    check_compaction_request_budget(true).await;
+}
+
+async fn check_compaction_request_budget(limit: bool) {
     let mut server = Server::start().await;
     let mut doc = document();
     doc["agents"]["worker"]["plan"] = json!(true);
     doc["agents"]["worker"]["instructions"] = json!("Stable rules for this run.");
     doc["agents"]["worker"]["harnessSettings"]["compaction"] =
         json!({"threshold":0.60,"keepRecentTurns":1});
+    if limit {
+        doc["agents"]["worker"]["harnessSettings"]["maxProviderRequests"] = json!(3);
+    }
     let mut provider = config(&server.base_url, None);
     provider["providers"]["local"]["contextWindowTokens"] = json!(8192);
     let f = Fixture::new(&doc.to_string());
@@ -1967,6 +1979,15 @@ async fn compaction_summarizes_old_turns_and_preserves_the_active_wire_prefix() 
         format!("data: {output}\n\ndata: [DONE]\n\n"),
         "text/event-stream",
     );
+    if limit {
+        let state = tokio::select! {
+            _ = server.next() => panic!("the two model turns and the summary must spend the three attempts"),
+            state = finish(&host, &run) => state,
+        };
+        assert_eq!(state["verdict"], "failed");
+        close(&host).await;
+        return;
+    }
     let compacted = server.next().await;
     let messages = compacted.body["messages"].as_array().unwrap();
     assert_eq!(&messages[..2], prefix.as_array().unwrap());
@@ -2150,7 +2171,11 @@ async fn check_provider_faults(provider: Option<NativeProvider>, protocol: &str)
         ("timeout", "failed"),
         ("eof", "failed"),
         ("reset", "failed"),
+        ("request-limit", "failed"),
     ] {
+        if fault == "request-limit" {
+            doc["agents"]["worker"]["harnessSettings"]["maxProviderRequests"] = json!(2);
+        }
         let (mut server, config) = match provider {
             Some(provider) => {
                 let (server, config, _) = provider.server(&mut doc).await;
@@ -2181,6 +2206,7 @@ async fn check_provider_faults(provider: Option<NativeProvider>, protocol: &str)
         let started = tokio::time::Instant::now();
         let event = truncated.clone();
         match fault {
+            "request-limit" => next.throttle(1, Body::from("retry later")),
             "throttled" => {
                 let expected = next.body.clone();
                 next.throttle(
@@ -5306,6 +5332,34 @@ async fn argentic_review_reserves_and_charges_shared_tokens() {
 }
 
 #[tokio::test]
+async fn argentic_review_spends_the_same_http_request_allowance() {
+    let mut server = Server::start().await;
+    let (mut doc, cfg) = reviewer_fixture(&server);
+    doc["agents"]["worker"]["harnessSettings"]["maxProviderRequests"] = json!(2);
+    let f = Fixture::new(&doc.to_string());
+    let host = open(&f, true)
+        .await
+        .with_argentic(serde_json::from_value(cfg).unwrap())
+        .unwrap();
+    let run = start(&host).await;
+    server
+        .next()
+        .await
+        .tool("write", json!({"path":"memo.txt","content":"review me"}));
+    let review = server.next().await;
+    assert_eq!(review.body["model"], "reviewer");
+    review.throttle(1, Body::from("retry later"));
+    let state = tokio::select! {
+        _ = server.next() => panic!("the main model and review must share the two attempts"),
+        state = finish(&host, &run) => state,
+    };
+    assert_eq!(state["verdict"], "failed");
+    assert!(!server.has_pending_request());
+    assert!(!f.workspace.join("memo.txt").exists());
+    close(&host).await;
+}
+
+#[tokio::test]
 async fn argentic_review_caps_requests_per_turn_and_work() {
     let mut server = Server::start().await;
     let (doc, cfg) = reviewer_fixture(&server);
@@ -5638,10 +5692,13 @@ async fn delegate_enforces_deny_and_one_shot_person_approval() {
 
 #[tokio::test]
 async fn delegation_charges_parent_turns_and_tokens() {
-    for max_turns in [2, 3] {
+    for (max_turns, requests) in [(2, None), (3, None), (3, Some(2))] {
         let mut server = Server::start().await;
         let mut doc = delegate_document("allow");
         doc["agents"]["worker"]["harnessSettings"]["maxTurns"] = json!(max_turns);
+        if let Some(requests) = requests {
+            doc["agents"]["worker"]["harnessSettings"]["maxProviderRequests"] = json!(requests);
+        }
         doc["agents"]["worker"]["harnessSettings"]["maxTotalTokens"] = json!(4096);
         doc["agents"]["worker"]["harnessSettings"]["maxOutputTokens"] = json!(4096);
         let f = Fixture::new(&doc.to_string());
@@ -5677,7 +5734,7 @@ async fn delegation_charges_parent_turns_and_tokens() {
             format!("data: {child_reply}\n\ndata: [DONE]\n\n"),
             "text/event-stream",
         );
-        if max_turns == 3 {
+        if max_turns == 3 && requests.is_none() {
             let next = server.next().await;
             assert_eq!(
                 next.body["max_completion_tokens"],
@@ -5695,7 +5752,10 @@ async fn delegation_charges_parent_turns_and_tokens() {
             );
             completed(&finish(&host, &run).await);
         } else {
-            let state = finish(&host, &run).await;
+            let state = tokio::select! {
+                _ = server.next() => panic!("the parent and child must share the work's budget"),
+                state = finish(&host, &run) => state,
+            };
             assert_eq!(state["verdict"], "failed", "{state}");
         }
         close(&host).await;

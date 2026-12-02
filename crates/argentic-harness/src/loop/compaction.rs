@@ -262,7 +262,7 @@ impl Instance<'_> {
                         tool_choice_rejected: None,
                         max_output_tokens: output_tokens,
                         limits,
-                        delivery: Default::default(),
+                        delivery: self.delivery.fresh(),
                     },
                     self.cancel.child_token(),
                 )

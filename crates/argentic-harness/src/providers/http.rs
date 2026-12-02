@@ -2,7 +2,7 @@ use std::{
     collections::VecDeque,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc,
+        Arc, OnceLock,
     },
     time::{Duration, SystemTime},
 };
@@ -37,23 +37,46 @@ pub(super) fn bearer(api_key: Option<&str>) -> Result<Option<HeaderValue>, Provi
 ///
 /// Create a separate pool for each runtime driving provider requests.
 #[derive(Clone)]
-pub struct HttpClient(Client);
+pub struct HttpClient {
+    standard: Client,
+    counted: Arc<OnceLock<Result<Client, ProviderError>>>,
+}
 
 impl HttpClient {
     pub fn new() -> Result<Self, ProviderError> {
+        Ok(Self {
+            standard: Self::builder().build().map_err(transport)?,
+            counted: Arc::default(),
+        })
+    }
+
+    fn builder() -> reqwest::ClientBuilder {
         Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
             .read_timeout(Duration::from_secs(120))
             .pool_max_idle_per_host(8)
-            .build()
-            .map(Self)
-            .map_err(transport)
+    }
+
+    fn client(&self, counted: bool) -> Result<&Client, ProviderError> {
+        if !counted {
+            return Ok(&self.standard);
+        }
+        // A capped request can only retry through the loop that charges it.
+        self.counted
+            .get_or_init(|| {
+                Self::builder()
+                    .retry(reqwest::retry::never())
+                    .build()
+                    .map_err(transport)
+            })
+            .as_ref()
+            .map_err(Clone::clone)
     }
 }
 
 pub(super) struct HttpStream {
-    client: Client,
+    client: HttpClient,
     endpoint: Url,
     headers: HeaderMap,
     effort_rejected: Option<AtomicBool>,
@@ -79,7 +102,7 @@ impl HttpStream {
             headers.insert(header, value);
         }
         Ok(Self {
-            client: client.0,
+            client,
             endpoint,
             headers,
             effort_rejected: None,
@@ -143,17 +166,18 @@ impl HttpStream {
             downgrade_tool_choice(&mut body, &mut full_tools);
         }
         let delivery = request.delivery;
+        let client = self.client.client(delivery.limits_attempts())?;
         loop {
-            let wire = self
-                .client
+            let wire = client
                 .post(self.endpoint.clone())
                 .headers(self.headers.clone())
                 .json(&body)
                 .build()
                 .map_err(transport)?;
             budget.check(&cancel)?;
+            delivery.charge_attempt()?;
             delivery.report(DeliveryStatus::Uncertain);
-            let mut response = match budget.wait(&cancel, self.client.execute(wire)).await? {
+            let mut response = match budget.wait(&cancel, client.execute(wire)).await? {
                 Ok(response) => response,
                 Err(error) if error.is_connect() => {
                     delivery.report(DeliveryStatus::NotDelivered);

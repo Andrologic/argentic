@@ -15,7 +15,14 @@ pub use http::HttpClient;
 pub use openai_responses::OpenAiResponses;
 pub use reasoning::{reasoning_capability, ReasoningCapability};
 
-use std::{collections::VecDeque, str::FromStr, sync::Mutex};
+use std::{
+    collections::VecDeque,
+    str::FromStr,
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Arc, Mutex,
+    },
+};
 
 use async_trait::async_trait;
 use futures::{stream, stream::BoxStream};
@@ -261,11 +268,40 @@ pub enum DeliveryStatus {
 /// Reports whether the provider received this turn, independently of whether
 /// the response body succeeds. Once accepted, later errors cannot undo it.
 #[derive(Clone, Default)]
-pub struct DeliveryProgress(tokio::sync::watch::Sender<DeliveryStatus>);
+pub struct DeliveryProgress {
+    status: tokio::sync::watch::Sender<DeliveryStatus>,
+    remaining_attempts: Option<Arc<AtomicU32>>,
+}
 
 impl DeliveryProgress {
+    pub(crate) fn with_attempts(remaining_attempts: Option<Arc<AtomicU32>>) -> Self {
+        Self {
+            remaining_attempts,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn fresh(&self) -> Self {
+        Self::with_attempts(self.remaining_attempts.clone())
+    }
+
+    pub(super) fn limits_attempts(&self) -> bool {
+        self.remaining_attempts.is_some()
+    }
+
+    pub(super) fn charge_attempt(&self) -> Result<(), ProviderError> {
+        if let Some(remaining) = &self.remaining_attempts {
+            remaining
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                    value.checked_sub(1)
+                })
+                .map_err(|_| ProviderError::RequestLimit)?;
+        }
+        Ok(())
+    }
+
     pub fn report(&self, status: DeliveryStatus) {
-        self.0.send_if_modified(|current| {
+        self.status.send_if_modified(|current| {
             if *current == DeliveryStatus::Accepted || *current == status {
                 return false;
             }
@@ -275,12 +311,12 @@ impl DeliveryProgress {
     }
 
     pub fn status(&self) -> DeliveryStatus {
-        *self.0.borrow()
+        *self.status.borrow()
     }
 
     pub(crate) async fn accepted(&self) {
         let _ = self
-            .0
+            .status
             .subscribe()
             .wait_for(|status| *status == DeliveryStatus::Accepted)
             .await;
@@ -354,6 +390,8 @@ pub enum ProviderError {
     Stream { status: u16, message: &'static str },
     #[error("Provider turn deadline exceeded")]
     TurnTimeout,
+    #[error("Provider request budget exhausted")]
+    RequestLimit,
     #[error("Provider turn response byte budget exceeded")]
     ResponseTooLarge,
     #[error("Provider request cancelled")]

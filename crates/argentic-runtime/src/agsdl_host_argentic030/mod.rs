@@ -899,6 +899,7 @@ fn provider_failure(
         ProviderError::ContextWindowExceeded
         | ProviderError::Stream { .. }
         | ProviderError::TurnTimeout
+        | ProviderError::RequestLimit
         | ProviderError::ResponseTooLarge => error.to_string(),
         ProviderError::Cancelled => "was cancelled".into(),
     };
