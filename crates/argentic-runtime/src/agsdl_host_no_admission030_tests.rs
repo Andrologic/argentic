@@ -767,7 +767,7 @@ async fn exercise(mode: u8) {
             ready.await.unwrap();
             let (release, wait) = tokio::sync::oneshot::channel();
             tasks
-                .attach_test_cleanup030(
+                .attach_cleanup030(
                     &request_id,
                     tokio::spawn(async move { wait.await.map_err(|error| error.to_string()) }),
                 )
@@ -1375,7 +1375,7 @@ async fn dispatch_stop_waits_for_registered_cleanup_and_rejects_late_result() {
         wait_cleanup.await.map_err(|error| error.to_string())?;
         Ok(())
     });
-    tasks.attach_test_cleanup030(&request_id, cleanup).unwrap();
+    tasks.attach_cleanup030(&request_id, cleanup).unwrap();
     let stop_future = crate::agsdl_host_dispatch030::dispatch_stop_work030(
         &host, &pool, &tasks, &owner, &effect, &attempt,
     );
@@ -2262,7 +2262,7 @@ async fn exercise_real_group_stop(revoke_during_join: bool) {
     ready.await.unwrap();
     let (release, wait) = tokio::sync::oneshot::channel::<()>();
     tasks
-        .attach_test_cleanup030(
+        .attach_cleanup030(
             &request_id,
             tokio::spawn(async move {
                 wait.await.map_err(|e| e.to_string())?;

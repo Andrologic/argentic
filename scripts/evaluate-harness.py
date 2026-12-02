@@ -66,6 +66,7 @@ def measure(binary, case, *, ignored=False):
                 "work fanout:",
                 "delivery backlog:",
                 "long mailbox:",
+                "registry stop selection:",
             ))
         ],
     }), flush=True)
@@ -88,6 +89,8 @@ def main():
         "staging_bytes_per_file": int(os.environ.get("ARGENTIC_BENCH_FILE_SIZE", 10_000)),
     }), flush=True)
     runtime = build("argentic-runtime", "argentic_runtime", ["--lib"])
+    measure(runtime, "tasks::recovery_tests::cleanup_attachment_closes_before_parent_join_completes")
+    measure(runtime, "tasks::recovery_tests::stop_selection_after_retiring_many_streams")
     measure(runtime, "standalone::tests::start_burst_is_bounded_until_a_detached_start_attaches")
     measure(runtime, "standalone::tests::run_capacity_holds_through_start_and_releases_at_supervisor_completion")
     measure(runtime, "standalone::tests::run_capacity_is_returned_after_start_commit_rolls_back")

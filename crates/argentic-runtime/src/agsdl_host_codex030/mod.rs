@@ -888,27 +888,24 @@ impl CodexExecutor030 {
             let auth_source = self.config.codex_auth_file();
             captured_account(frozen, &profile, auth_source.is_some())?;
             profile.mcp = equipment.config().cloned();
-            let process = ContainedBackgroundProcess::spawn(profile.app_server_command(
-                Path::new(&root),
-                read_only,
-                auth_source,
-            )?)
-            .map_err(|_| {
+            let command = profile.app_server_command(Path::new(&root), read_only, auth_source)?;
+            let parent = format!(
+                "flow030:{}:{}",
+                work.attempt.identity().system_start_id,
+                work.attempt.start_effect_id()
+            );
+            let owner = work
+                .tasks
+                .cleanup_owner030(&parent)
+                .map_err(|_| failure("STOP_PENDING", "engine", "Cannot attach Codex process"))?;
+            let process = ContainedBackgroundProcess::spawn(command).map_err(|_| {
                 failure(
                     "CODEX_START_FAILED",
                     "engine",
                     "Cannot start Codex app-server",
                 )
             })?;
-            let parent = format!(
-                "flow030:{}:{}",
-                work.attempt.identity().system_start_id,
-                work.attempt.start_effect_id()
-            );
-            let owned = work
-                .tasks
-                .own_process(&parent, process)
-                .map_err(|_| failure("STOP_PENDING", "engine", "Cannot attach Codex process"))?;
+            let owned = owner.own_process(process);
             let sink: AdapterSink030 = Arc::new(move |body, cancel| {
                 let events = events.clone();
                 Box::pin(async move { events.emit(body, &cancel).await })

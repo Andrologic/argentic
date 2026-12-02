@@ -1710,6 +1710,79 @@ Ce seuil se situe 12 ms au-dessus du maximum corrigé et 12 ms
 sous le minimum de la base. Les plages de délai de Stop et de pic
 RSS se recoupent entre les deux séries.
 
+### Attachement et sélection des nettoyages dans le registre
+
+Sur `0a784c6`, une tâche pouvait encore s’attacher après que le
+parent avait pris sa liste finale de nettoyages. Le test
+`cleanup_attachment_closes_before_parent_join_completes` retient un
+premier nettoyage, annule le parent, puis attend que ce dernier
+ait pris la liste. La version de référence accepte un deuxième
+attachement alors que le premier est toujours retenu. Le second
+ne figure donc pas dans la jonction dont dépend la preuve de fin.
+
+Le registre vérifie maintenant que le parent a été admis et reste
+actif sous le même verrou que l’annulation et la prise de la liste.
+Le lancement du processus Codex et celui de la commande de contrôle
+de résultat se font dans cette section synchrone. L’observation d’un
+steer est lancée après cette vérification. Le lecteur de contenu
+démarre ses entrées-sorties après acceptation de l’attachement et
+reçoit un refus si le parent est déjà arrêté. Le test vérifie ce
+refus pendant la jonction puis après celle-ci, ainsi que l’attente
+du nettoyage déjà admis.
+
+La recherche utilisée par la récupération Stop sélectionne dans
+un index ordonné les tâches du run dont la jonction est en cours
+ou a échoué. Le registre retire les tâches de cet index après une
+jonction réussie. Les preuves de fin et les identifiants à usage
+unique restent dans la table de requêtes. Le test de charge compare
+512 sélections avant et après 16 000 tâches terminées. Il vérifie
+l’isolation entre deux runs et le refus de réutiliser un identifiant.
+
+Codex `8727186a0a0e097f5e4496ba830f5d59c235b88c` teste la distinction
+entre sortie d’un processus et fin de sa finalisation dans
+`codex-rs/core/src/unified_exec/process_manager_tests.rs`, avec
+`pruning_does_not_evict_live_process_while_exited_process_is_finalizing`.
+Ce test porte sur le retrait d’une entrée sous plafond de processus.
+Argentic vérifie ici le transfert d’un nettoyage au parent et la
+sélection des jonctions encore en attente pendant Stop.
+
+```sh
+cargo +1.97.1 test --config 'profile.test.package.argentic-runtime.debug=0' \
+  --manifest-path crates/argentic-runtime/Cargo.toml --offline --locked --lib -- \
+  cleanup_attachment_closes_before_parent_join_completes \
+  stop_selection_after_retiring_many_streams --test-threads=1 --nocapture
+```
+
+Les mesures alternent cinq paires d’essais avec le même test et
+Rust 1.97.1 sur Linux ARM64. Les durées de sélection mesurent le
+verrouillage du registre, la recherche d’un run et la collecte d’un
+identifiant. GNU `time` mesure la durée totale et le pic RSS du
+processus de test. Le scénario travaille en mémoire et ne contacte
+aucun fournisseur.
+
+| Médiane des cinq essais | `0a784c6` | Version corrigée |
+| --- | ---: | ---: |
+| Sélection avant charge, p50 / p95 | 0,784 / 0,832 µs | 0,400 / 0,432 µs |
+| Sélection après 16 000 fins, p50 / p95 | 899,904 / 925,200 µs | 0,400 / 0,432 µs |
+| Durée du scénario | 0,71 s | 0,23 s |
+| Pic RSS | 53 404 Kio | 54 940 Kio |
+
+Après la charge, les p95 de la version corrigée sont compris entre
+416 et 432 ns. Une médiane du p95 supérieure à 2 µs sur cinq
+répétitions avec ce runner déclenche un réexamen. Le seuil laisse
+une marge de plus de quatre fois le maximum corrigé. Les entrées
+terminées restent en mémoire pour les reçus et le refus des
+réutilisations. La mesure de mémoire d’un hôte de longue durée
+et le coût des lancements synchrones sous le verrou restent à établir.
+
+Les 52 tests ciblés passent sur Linux ARM64 avec Bubblewrap, dont
+14 tests shell, les cas de refus et de jonction du lecteur de contenu
+et les courses de steer et de Stop pendant la finalisation. Trois
+tests supplémentaires passent avec le faux app-server Codex Python
+sur l’hôte Linux. `fmt` et Clippy passent. Les tests de la commande
+de contrôle de résultat avec Seatbelt requièrent macOS ARM64.
+Windows et les modèles réels restent à vérifier sur cette révision.
+
 ### Ressources du superviseur après la fin
 
 Sur `e53bbf1`, le registre relâche le handle de la tâche à la fin du run
