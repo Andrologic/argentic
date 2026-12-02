@@ -938,7 +938,7 @@ async fn check_delivery_backlog(limited: bool) {
 }
 
 #[tokio::test]
-async fn stop_joins_live_work_when_input_history_is_damaged() {
+async fn unrelated_delivery_and_stop_survive_damaged_input_history() {
     let mut server = Server::start().await;
     let mut doc = document();
     doc.as_object_mut().unwrap().remove("flow");
@@ -946,36 +946,32 @@ async fn stop_joins_live_work_when_input_history_is_damaged() {
     let host = open(&fixture, false)
         .await
         .with_argentic(server.config(None))
+        .unwrap()
+        .with_max_active_work_per_run(NonZeroU32::MIN)
+        .with_delivery_backlog_limits(NonZeroU32::MIN, NonZeroU64::new(16 * 1024).unwrap())
         .unwrap();
     let run = host
         .start_with_harnesses("start".into(), None, &opt_in())
         .await
         .unwrap();
     let identity = &run.receipt.identity;
+    let delivery = |id: &str, message: &str| api::DeliveryRequest030 {
+        scope: api::RuntimeProjectionScope030 {
+            system_start_id: identity.system_start_id.clone(),
+            source: run.capture.source.clone(),
+            snapshot_id: identity.snapshot_id.clone(),
+        },
+        delivery_id: id.into(),
+        agent_name: "worker".into(),
+        instance: Some(id.into()),
+        delivery: "queue".into(),
+        message_json: json!({"prompt": message.repeat(128)}).to_string(),
+    };
     let accepted = host
-        .deliver(api::DeliveryRequest030 {
-            scope: api::RuntimeProjectionScope030 {
-                system_start_id: identity.system_start_id.clone(),
-                source: run.capture.source.clone(),
-                snapshot_id: identity.snapshot_id.clone(),
-            },
-            delivery_id: "work".into(),
-            agent_name: "worker".into(),
-            instance: None,
-            delivery: "queue".into(),
-            message_json: json!({"prompt": "original-input ".repeat(128)}).to_string(),
-        })
+        .deliver(delivery("work", "original-input "))
         .await
         .unwrap();
-    let (drop_marker, stream_closed) = oneshot::channel::<()>();
-    let body = futures::stream::once(async move {
-        let _keep = drop_marker;
-        std::future::pending::<std::io::Result<String>>().await
-    });
-    server
-        .next()
-        .await
-        .send(StatusCode::OK, Body::from_stream(body), "text/event-stream");
+    let active = server.next().await;
     assert_eq!(
         sqlx::query("UPDATE engine_flow030_events SET event_json=replace(event_json,'original-input','damaged-input') WHERE system_id=? AND event_id=?")
             .bind(&identity.system_start_id)
@@ -986,6 +982,28 @@ async fn stop_joins_live_work_when_input_history_is_damaged() {
             .rows_affected(),
         1
     );
+    for text in ["original-input ", "damaged-input "] {
+        assert_eq!(
+            host.deliver(delivery("work", text)).await.unwrap_err().code,
+            "CORRELATION"
+        );
+    }
+    let next = delivery("next", "independent-input ");
+    let queued = host.deliver(next.clone()).await.unwrap();
+    assert_eq!(host.deliver(next).await.unwrap().revision, queued.revision);
+    submit_done(active);
+
+    let turned = server.next().await;
+    let provider_body = turned.body.to_string();
+    assert!(provider_body.contains("independent-input"));
+    assert!(!provider_body.contains("original-input"));
+    assert!(!provider_body.contains("damaged-input"));
+    let (drop_marker, stream_closed) = oneshot::channel::<()>();
+    let body = futures::stream::once(async move {
+        let _keep = drop_marker;
+        std::future::pending::<std::io::Result<String>>().await
+    });
+    turned.send(StatusCode::OK, Body::from_stream(body), "text/event-stream");
     host.stop(EngineStopRequest {
         request_id: "stop-damaged-history".into(),
         system_start_id: identity.system_start_id.clone(),

@@ -1410,10 +1410,10 @@ pour l’état avant Stop et de 22 300 000 octets pour le fichier fermé.
 Ces seuils laissent une marge au-dessus des valeurs observées et
 restent en dessous des médianes de la base.
 
-La première inspection d’une livraison relit toujours le journal sous
-le verrou d’admission. La réconciliation Stop parcourt encore les
-effets du run. La croissance cumulée des preuves et le coût de ces
-lectures restent à mesurer sur des runs plus longs et concurrents.
+À ce stade, la première inspection d’une livraison relit le journal
+sous le verrou d’admission. La réconciliation Stop parcourt encore
+les effets du run. La croissance cumulée des preuves reste à mesurer
+sur des runs plus longs et concurrents.
 
 Codex `8727186a0a0e097f5e4496ba830f5d59c235b88c` vérifie la lecture
 des journaux compressés dans `load_rollout_items_reads_compressed_rollout`
@@ -1429,6 +1429,109 @@ et les preuves de routage. Trois tests ignorés demandent le corpus
 R6 externe. `fmt` et Clippy passent. Les mesures de ce scénario
 portent sur un fournisseur simulé. macOS, Windows et les modèles
 réels restent à vérifier pour ce changement.
+
+### Livraison et démarrage sur un journal long
+
+Sur `92fdaf8`, la première inspection d’une livraison hydrate le
+journal complet sous le verrou d’admission. Le superviseur le relit
+au démarrage du travail. Une divergence dans un ancien `Deliver`
+peut bloquer une livraison portant un autre identifiant. Avec un
+plafond de file, la livraison relit aussi tous les effets pour
+distinguer les messages en attente des travaux remis à un exécuteur.
+
+La livraison vérifie maintenant la capture et l’état sous le même
+verrou. La transaction de livraison relit l’événement correspondant
+à l’identifiant demandé pour vérifier son reçu et son empreinte.
+Le plafond de file consulte seulement les Starts des activations
+externes encore en cours ou en attente. `EXPLAIN QUERY PLAN` confirme
+une recherche par clé primaire pour chaque Start ciblé. Le
+démarrage de l’agent utilise la vue du superviseur et vérifie que le
+Start exact est toujours en attente avant de préparer la politique.
+Le rejeu continue de vérifier l’ensemble du journal.
+
+Le scénario `unrelated_delivery_and_stop_survive_damaged_input_history`
+altère un événement `Deliver` déjà accepté, pendant que le fournisseur
+simulé traite le message d’origine. Il demande deux fois le même reçu,
+avec les octets d’origine puis avec les octets altérés. Il exige un
+refus dans les deux cas. Il livre ensuite un message indépendant,
+vérifie son reçu par répétition, puis vérifie que le fournisseur ne
+reçoit que ce message. Stop ferme ce deuxième flux. Après fermeture,
+le rejeu désigne l’empreinte divergente du premier message.
+Le même test sur une archive de `92fdaf8` atteint les deux refus du
+reçu altéré, puis échoue avec `CORRELATION` sur la nouvelle livraison.
+
+```sh
+cargo +1.97.1 test --config 'profile.test.package.argentic-runtime.debug=0' \
+  --manifest-path crates/argentic-runtime/Cargo.toml --offline --locked --lib -- \
+  unrelated_delivery_and_stop_survive_damaged_input_history \
+  delivery_backlog_bounds_disk_growth_without_losing_receipts \
+  long_mailbox_run_keeps_completed_journal_replayable --test-threads=1 --nocapture
+```
+
+Les mesures utilisent trois paires d’essais en alternance, avec
+Rust 1.97.1 sur Linux ARM64 et un fournisseur simulé sur la boucle
+locale. GNU `time` mesure la durée totale et le pic RSS du processus
+de test. Les deux versions exécutent les mêmes scénarios de charge.
+
+| Rafale plafonnée à quatre messages | `92fdaf8` | Version corrigée |
+| --- | ---: | ---: |
+| Messages acceptés en attente / refus | 4 / 16 | 4 / 16 |
+| Latence des 18 réponses de la rafale, p50 / p95 | 481 / 602 ms | 438 / 550 ms |
+| Débit de réponse à la rafale | 29,8 appels/s | 32,5 appels/s |
+| Stop, délai jusqu’au verdict | 314 ms | 273 ms |
+| Taille de l’état / du journal `Deliver` | 29 696 / 18 868 octets | 29 696 / 18 868 octets |
+| JSON transmis au fournisseur simulé | 11 860 octets | 11 860 octets |
+| Pic RSS | 72 588 Kio | 71 356 Kio |
+
+Les p95 corrigés s’étendent de 522 à 552 ms. Une médiane au-dessus
+de 575 ms sur trois nouveaux essais avec ce runner déclenche un
+réexamen. Le seuil se situe au-dessus des trois essais corrigés et
+sous le plus court des trois essais de la base.
+
+| Run de trente travaux | `92fdaf8` | Version corrigée |
+| --- | ---: | ---: |
+| Début du run, p50 / p95 | 478 / 649 ms | 501 / 601 ms |
+| Fin du run, p50 / p95 | 1 665 / 1 842 ms | 1 607 / 1 777 ms |
+| Stop, délai jusqu’au verdict | 470 ms | 549 ms |
+| Durée du scénario | 33,86 s | 32,62 s |
+| Travaux terminés par seconde | 0,886 | 0,920 |
+| Pic RSS | 111 492 Kio | 112 148 Kio |
+| État avant Stop | 493 125 octets | 493 125 octets |
+| Fichier SQLite fermé | 21 950 464 octets | 21 942 272 octets |
+| Taille des 61 entrées du journal | 432 330 octets | 432 330 octets |
+| JSON des 31 requêtes fournisseur | 501 363 octets | 501 363 octets |
+
+Le p95 de fin corrigé va de 1 739 à 1 855 ms et recoupe celui
+de la base, de 1 809 à 1 855 ms. Le Stop corrigé prend de 473 à
+552 ms, contre 461 à 474 ms sur la base. Il ferme le flux dans
+chaque essai. La médiane de Stop augmente de 79 ms et reste sous
+le seuil de réexamen de 600 ms. Le p95 final reste sous le seuil
+de 2 000 ms. Ces seuils laissent une marge de 48 ms pour Stop et
+de 145 ms pour le p95 par rapport aux maximums observés. Il faut
+mesurer séparément la demande Stop et la jonction physique pour
+attribuer l’écart de latence.
+
+Le parallèle Codex reste la révision
+`8727186a0a0e097f5e4496ba830f5d59c235b88c`, dans
+`codex-rs/rollout/src/seekable_reader_tests.rs`. Le test
+`prefix_bounds_support_sized_unsized_and_concatenated_frames` vérifie
+la portée d’une lecture. Le test Argentic vérifie les limites d’une
+lecture de preuves SQLite sur les chemins de livraison et d’admission
+au travail. Il couvre en plus la corrélation des reçus et l’arrêt.
+
+Les 61 tests ciblés passent sur Linux ARM64 avec Bubblewrap, dont
+14 tests shell. Les six ordres de livraison après perte de réponse
+et les interruptions aux frontières de livraison et d’admission
+passent avec `ARGENTIC_OPERATOR_EXHAUSTIVE=1` sur l’hôte Linux.
+`fmt` et Clippy passent. Les mesures portent sur un fournisseur
+simulé. macOS, Windows et les modèles réels restent à vérifier
+pour ce changement. La matrice `ci.yml` prévoit des runners macOS
+ARM64 et Windows x64 pour exécuter les suites sur cette révision.
+
+La réconciliation Stop conserve son parcours des effets. Le chemin
+de retrait d’un Start devenu caduc réinspecte encore le journal complet
+pour retrouver la preuve de non-admission. Les mesures couvrent le
+démarrage et le drainage ordinaires de la file.
 
 ### Ressources du superviseur après la fin
 

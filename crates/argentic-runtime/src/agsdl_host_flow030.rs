@@ -1266,21 +1266,12 @@ pub(crate) async fn inspect_run_with_lease(
     owner: &EngineOwner,
     lease: &HostStartLease,
 ) -> Result<NativeFlowInspection030> {
-    if lease.owner(&owner.system_start_id)? != *owner {
-        return Err(refused());
-    }
     let authority = Authority {
         runtime,
         lease,
         owner: owner.clone(),
     };
-    // The snapshot reads several tables. Retain the native admission gate
-    // through its read transaction, so SQLite shared-cache readers cannot form
-    // an upgrade cycle with the writer guarded by the same gate.
-    let _gate = host.admission_lock().lock_owned().await;
-    let mut db = pool.acquire().await?;
-    let mut tx = db.begin().await?;
-    let capture = inspection_capture(&mut tx, owner).await?;
+    let (_gate, mut tx, capture) = begin_run_inspection(host, pool, owner, lease).await?;
     let flow = flow_store030::read_tx(&mut tx, &authority, &capture.identity)
         .await
         .map_err(store_error)?;
@@ -1301,18 +1292,12 @@ pub(crate) async fn inspect_dispatch_run(
     owner: &EngineOwner,
 ) -> Result<NativeDispatchInspection030> {
     let lease = host.start_lease().await?;
-    if lease.owner(&owner.system_start_id)? != *owner {
-        return Err(refused());
-    }
     let authority = Authority {
         runtime,
         lease: &lease,
         owner: owner.clone(),
     };
-    let _gate = host.admission_lock().lock_owned().await;
-    let mut db = pool.acquire().await?;
-    let mut tx = db.begin().await?;
-    let capture = inspection_capture(&mut tx, owner).await?;
+    let (_gate, mut tx, capture) = begin_run_inspection(host, pool, owner, &lease).await?;
     let flow = flow_store030::read_dispatch_tx(&mut tx, &authority, &capture.identity)
         .await
         .map_err(store_error)?;
@@ -1326,14 +1311,27 @@ pub(crate) async fn inspect_dispatch_run(
     })
 }
 
-async fn inspection_capture(
-    db: &mut SqliteConnection,
+async fn begin_run_inspection(
+    host: &HostState,
+    pool: &SqlitePool,
     owner: &EngineOwner,
-) -> Result<StartCapture030> {
+    lease: &HostStartLease,
+) -> Result<(
+    OwnedMutexGuard<()>,
+    sqlx::Transaction<'static, sqlx::Sqlite>,
+    StartCapture030,
+)> {
+    if lease.owner(&owner.system_start_id)? != *owner {
+        return Err(refused());
+    }
+    // Keep the admission gate through the read snapshot, so a SQLite
+    // shared-cache reader cannot form an upgrade cycle with its writer.
+    let gate = host.admission_lock().lock_owned().await;
+    let mut tx = pool.begin().await?;
     let raw: String =
         sqlx::query_scalar("SELECT capture_json FROM engine_start030_requests WHERE system_id=?")
             .bind(&owner.system_start_id)
-            .fetch_optional(db)
+            .fetch_optional(&mut *tx)
             .await?
             .ok_or_else(|| {
                 failure(
@@ -1342,7 +1340,8 @@ async fn inspection_capture(
                     "Native flow capture is absent",
                 )
             })?;
-    Ok(serde_json::from_str(&raw)?)
+    let capture = serde_json::from_str(&raw)?;
+    Ok((gate, tx, capture))
 }
 
 /// Only native controllers, receipt resolvers and supervisors construct events.

@@ -37,7 +37,12 @@ impl HostState {
 }
 
 impl BacklogLimits {
-    fn check(&self, state: &FlowState030, effects: &[Value], message_bytes: u64) -> Result<()> {
+    async fn check(
+        &self,
+        db: &mut SqliteConnection,
+        state: &FlowState030,
+        message_bytes: u64,
+    ) -> Result<()> {
         if message_bytes > self.message_bytes.get() {
             return Err(failure(
                 "INPUT_LIMIT",
@@ -45,25 +50,37 @@ impl BacklogLimits {
                 "Message exceeds the delivery backlog byte limit",
             ));
         }
-        let admitted_starts: BTreeSet<_> = effects
-            .iter()
-            .filter(|row| {
-                row["status"] == "settled"
-                    && row["effect"]["kind"]["kind"] == "start"
-                    && row["settlement"]["kind"] == "nativeOwnedHandoff030"
-            })
-            .filter_map(|row| row["effect"]["id"].as_str())
+        let pending = state.activations.iter().filter(|activation| {
+            activation.step.is_none()
+                && activation.sender.as_deref() == Some("host")
+                && activation.phase != "done"
+        });
+        let starts: Vec<_> = pending
+            .clone()
+            .filter_map(|activation| activation.start_effect_id.as_deref())
             .collect();
+        let admitted_starts: BTreeSet<String> = sqlx::query_scalar(
+            "SELECT o.effect_id FROM json_each(?3) AS live
+             CROSS JOIN engine_flow030_outbox AS o
+               ON o.system_id=?1 AND o.invocation_id=?2 AND o.effect_id=live.value
+             WHERE o.status='settled' AND json_extract(o.effect_json,'$.id')=o.effect_id
+               AND json_extract(o.effect_json,'$.kind.kind')='start'
+               AND json_extract(o.settlement_json,'$.kind')='nativeOwnedHandoff030'",
+        )
+        .bind(&state.identity.system_start_id)
+        .bind(&state.identity.flow_invocation_id)
+        .bind(serde_json::to_string(&starts)?)
+        .fetch_all(db)
+        .await?
+        .into_iter()
+        .collect();
         let mut count = 1u32;
         let mut bytes = message_bytes;
-        for activation in &state.activations {
-            if activation.step.is_some()
-                || activation.sender.as_deref() != Some("host")
-                || activation.phase == "done"
-                || activation
-                    .start_effect_id
-                    .as_deref()
-                    .is_some_and(|id| admitted_starts.contains(id))
+        for activation in pending {
+            if activation
+                .start_effect_id
+                .as_deref()
+                .is_some_and(|id| admitted_starts.contains(id))
             {
                 continue;
             }
@@ -131,9 +148,22 @@ pub(crate) async fn deliver030(
     let owner = lease.owner(&request.scope.system_start_id)?;
     #[cfg(test)]
     host.flow030().operator_test_yield("delivery.inspect").await;
-    let inspection = inspect_run_with_lease(host.flow030(), host, pool, &owner, &lease).await?;
-    if inspection.capture.source != request.scope.source
-        || inspection.capture.identity.snapshot_id != request.scope.snapshot_id
+    let (capture, pump_clock) = {
+        let (_gate, mut tx, capture) = begin_run_inspection(host, pool, &owner, &lease).await?;
+        let authority = Authority {
+            runtime: host.flow030(),
+            lease: &lease,
+            owner: owner.clone(),
+        };
+        let state = flow_store030::read_state_tx(&mut tx, &authority, &capture.identity)
+            .await
+            .map_err(store_error)?;
+        tx.commit().await?;
+        lease.ensure_live()?;
+        (capture, !state.stopping && state.verdict.is_none())
+    };
+    if capture.source != request.scope.source
+        || capture.identity.snapshot_id != request.scope.snapshot_id
     {
         return Err(failure(
             "CORRELATION",
@@ -141,7 +171,7 @@ pub(crate) async fn deliver030(
             "Message target differs from the retained run",
         ));
     }
-    let plan: FlowPlan030 = serde_json::from_str(&inspection.capture.compiled_plan_json)?;
+    let plan: FlowPlan030 = serde_json::from_str(&capture.compiled_plan_json)?;
     let current = plan.versions.contract == argentic_core::AGSDL_040;
     if (plan.entry.is_some() && !current)
         || !plan
@@ -154,13 +184,13 @@ pub(crate) async fn deliver030(
             "External messages require an agent in a document without a flow",
         ));
     }
-    let mut registry: Value = serde_json::from_str(&inspection.capture.registry_json)?;
+    let mut registry: Value = serde_json::from_str(&capture.registry_json)?;
     registry["deliveryInput"] =
         json!({"agentName":request.agent_name,"messageJson":request.message_json});
     let receipt = host
         .compile(
-            inspection.capture.source.clone(),
-            inspection.capture.authored_source.clone(),
+            capture.source.clone(),
+            capture.authored_source,
             registry.to_string(),
             argentic_core::calculation::default_available_harnesses(),
         )
@@ -200,7 +230,7 @@ pub(crate) async fn deliver030(
         Some(
             host.flow030()
                 .humans
-                .broker(host, pool, &inspection.capture.identity)
+                .broker(host, pool, &capture.identity)
                 .await?,
         )
     } else {
@@ -209,7 +239,7 @@ pub(crate) async fn deliver030(
     let _clock = match &broker {
         Some(broker) => {
             let guard = broker.operation.lock().await;
-            if !inspection.flow.state.stopping && inspection.flow.state.verdict.is_none() {
+            if pump_clock {
                 broker
                     .pump(host, &tokio_util::sync::CancellationToken::new())
                     .await?;
@@ -233,7 +263,7 @@ pub(crate) async fn deliver030(
         .execute(&mut *db)
         .await?;
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
-    let state = flow_store030::read_state_tx(&mut tx, &authority, &inspection.capture.identity)
+    let state = flow_store030::read_state_tx(&mut tx, &authority, &capture.identity)
         .await
         .map_err(store_error)?;
     let event_id = format!(
@@ -253,7 +283,7 @@ pub(crate) async fn deliver030(
     // Reuse the retained event's revision for exact idempotent readback. A changed
     // payload with the same id conflicts instead of creating a second message.
     let previous: Option<String> = sqlx::query_scalar("SELECT event_json FROM engine_flow030_events WHERE system_id=? AND invocation_id=? AND event_id=?")
-        .bind(&inspection.capture.identity.system_start_id).bind(&inspection.capture.identity.flow_invocation_id).bind(&event_id).fetch_optional(&mut *tx).await?;
+        .bind(&capture.identity.system_start_id).bind(&capture.identity.flow_invocation_id).bind(&event_id).fetch_optional(&mut *tx).await?;
     let expected_revision = match previous {
         Some(raw) => serde_json::from_str::<Value>(&raw)?["expectedRevision"]
             .as_str()
@@ -285,18 +315,16 @@ pub(crate) async fn deliver030(
                     ));
                 }
                 if let Some(limits) = host.flow030().delivery_backlog_limits.get() {
-                    let effects =
-                        flow_store030::read_effects_tx(&mut tx, &inspection.capture.identity)
-                            .await
-                            .map_err(store_error)?;
-                    limits.check(&state, &effects, message_json.len() as u64)?;
+                    limits
+                        .check(&mut tx, &state, message_json.len() as u64)
+                        .await?;
                 }
             }
             state.revision.clone()
         }
     };
     let event = FlowEvent030 {
-        identity: inspection.capture.identity,
+        identity: capture.identity,
         event_id: event_id.clone(),
         expected_revision,
         kind,

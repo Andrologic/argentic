@@ -283,7 +283,7 @@ pub(crate) async fn start_agent_work030(
     cancel: CancellationToken,
     clock_ready: Option<tokio::sync::oneshot::Receiver<()>>,
 ) -> Result<StartedAgent030> {
-    let inspection = flow::inspect_run(host.flow030(), host, pool, owner).await?;
+    let inspection = flow::inspect_dispatch_run(host.flow030(), host, pool, owner).await?;
     let prepared = prepare_effective_agent_work030(config, &inspection, effect).await?;
     let executor = executor_for(&prepared)?;
     let effective = prepared.policy().clone();

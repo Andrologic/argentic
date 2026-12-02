@@ -72,7 +72,7 @@ async fn example_policy_for_refusal(
 ) -> crate::agsdl_host_work_admission030::AttestedWorkPolicy030 {
     use crate::persistence::{
         flow030::{self, FlowEvent030, FlowEventKind030},
-        flow_store030::FlowView030,
+        flow_store030::DispatchView030,
     };
     let (capture, manager) = example_agent_capture(root, identity).await;
     let plan: FlowPlan030 = serde_json::from_str(&capture.compiled_plan_json).unwrap();
@@ -107,9 +107,8 @@ async fn example_policy_for_refusal(
             owner_epoch: "owner".into(),
         },
         capture,
-        flow: FlowView030 {
+        flow: DispatchView030 {
             state: transition.state,
-            events: vec![],
             effects: vec![serde_json::json!({"status":"pending","effect":effect})],
         },
     };
@@ -425,7 +424,7 @@ async fn exercise_handoff(mode: u8) {
     }
     let mut agent_policy: Option<crate::agsdl_host_work_admission030::AttestedWorkPolicy030> = None;
     if let Some((_, manager)) = &example {
-        let inspection = flow::inspect_run(runtime, &host, &pool, &owner)
+        let inspection = flow::inspect_dispatch_run(runtime, &host, &pool, &owner)
             .await
             .unwrap();
         let effect: crate::persistence::flow030::FlowEffect030 = serde_json::from_value(
