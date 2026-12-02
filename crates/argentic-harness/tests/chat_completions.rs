@@ -479,9 +479,11 @@ async fn distinguishes_explicit_refusal_from_missing_headers_after_send() {
 
 #[tokio::test]
 async fn retries_connection_refused_only_after_marking_delivery_unsent() {
-    let socket = tokio::net::TcpSocket::new_v4().unwrap();
-    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-    let addr = socket.local_addr().unwrap();
+    // Drop the temporary listener before connecting: a bound but non-listening
+    // socket does not reliably refuse connections across operating systems.
+    let reservation = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = reservation.local_addr().unwrap();
+    drop(reservation);
     let provider = ChatCompletions::new(
         "openai",
         format!("http://{addr}/v1/chat/completions")
@@ -498,12 +500,12 @@ async fn retries_connection_refused_only_after_marking_delivery_unsent() {
         async move {
             tokio::time::timeout(Duration::from_secs(2), async {
                 while delivery.status() != DeliveryStatus::NotDelivered {
-                    tokio::task::yield_now().await;
+                    tokio::time::sleep(Duration::from_millis(1)).await;
                 }
             })
             .await
             .expect("client did not report the connection refusal");
-            let listener = socket.listen(1).unwrap();
+            let listener = TcpListener::bind(addr).await.unwrap();
             let app = Router::new().route(
                 "/v1/chat/completions",
                 post(|| async {
