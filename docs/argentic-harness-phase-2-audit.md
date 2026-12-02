@@ -160,8 +160,45 @@ Avec un plafond de deux, le simulateur reçoit 8 772 octets JSON en Chat
 Completions, 8 425 en Messages et 8 925 en Responses. La troisième
 requête visible dans les scénarios `429` sans plafond disparaît dans
 les trois cas. Les verdicts et le trafic sont vérifiés dans le corpus.
-Le plafond couvre un travail et sa délégation. Un plafond commun à
-plusieurs activations d’un run reste à étudier.
+`maxRunProviderRequests`, dans la configuration de l’adaptateur natif,
+applique aussi un plafond commun aux activations Argentic d’un run. Les
+deux compteurs sont débités ensemble, avant envoi. Un refus par le plafond
+du travail préserve le crédit du run et un refus par le plafond du run
+préserve le crédit du travail. Le runtime crée un compteur à chaque
+nouveau run. Une reprise explicite démarre un nouveau run et reçoit son
+propre plafond. Les adaptateurs externes ont leurs propres compteurs.
+
+`argentic_run_request_limit_spans_activations_and_isolates_runs` vérifie
+deux runs successifs sur chaque hôte simulé. Avec un crédit par run,
+chaque run envoie 3 891 octets en une requête et la seconde activation
+échoue avant tout envoi. Avec deux crédits et un crédit par travail,
+chaque run réussit avec deux requêtes et 8 021 octets. Le test unitaire
+`simultaneous_works_share_the_run_limit_without_spending_rejected_attempts`
+ouvre huit tentatives simultanées pour trois crédits. Il vérifie que
+les trois seules tentatives admises débitent leur plafond de travail.
+
+Le scénario à graine 41 exerce aussi un plafond de deux crédits par run
+sur quatorze runs concurrents. Il retrouve six réussites, six écritures,
+huit arrêts physiques et 89 842 octets fournisseur, avec ou sans plafond.
+Trois paires supplémentaires sur Linux ARM64 donnent les plages
+suivantes. Les percentiles sont calculés dans chaque répétition.
+
+| Configuration | Durée du scénario | Stop p50 | Stop p95 | Pic RSS |
+| --- | ---: | ---: | ---: | ---: |
+| Plafond de deux par run | 10,92 à 11,96 s | 949 à 1 029 ms | 4 176 à 4 874 ms | 92 968 à 94 920 Kio |
+| Configuration sans plafond | 10,74 à 11,14 s | 980 à 1 157 ms | 4 122 à 4 450 ms | 83 536 à 84 708 Kio |
+
+Le pic RSS est supérieur de 8 288 à 10 212 Kio dans les exécutions
+plafonnées. Le coût d’allocation du client HTTP et de ses pools est à
+isoler avant de fixer un seuil RSS. Les six tests ciblés du runtime,
+le test du compteur concurrent, les 14 tests sous Bubblewrap, `fmt` et
+Clippy passent.
+
+```sh
+cargo +1.97.1 test --config 'profile.test.package.argentic-runtime.debug=0' \
+  --manifest-path crates/argentic-runtime/Cargo.toml --offline --locked --lib \
+  run_request_limit -- --nocapture --test-threads=1
+```
 
 ## Comparaison des catalogues MCP
 

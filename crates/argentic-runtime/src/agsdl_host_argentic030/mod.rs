@@ -26,7 +26,7 @@ use crate::{
     },
 };
 use argentic_harness::{
-    providers::{HttpClient, Message, ModelName},
+    providers::{HttpClient, Message, ModelName, RunRequestBudget},
     r#loop::{Failure, Harness, PlanMode, Work},
     tools::Registry,
 };
@@ -306,6 +306,7 @@ impl HarnessAdapter030 for ArgenticAdapter030 {
             config: self.0.clone(),
             http: HttpClient::new()
                 .map_err(|error| provider_failure("Provider HTTP client", error))?,
+            run_requests: self.0.max_run_provider_requests.map(RunRequestBudget::new),
             sessions: Arc::default(),
             resume_consumed: Arc::default(),
             policies: Arc::default(),
@@ -339,6 +340,7 @@ struct Executor {
     host: HostContext,
     config: Arc<ArgenticConfig030>,
     http: HttpClient,
+    run_requests: Option<RunRequestBudget>,
     // The Host creates one executor per run. The reducer serializes works
     // with the same instance ID and waits for the previous owner to join.
     sessions: Arc<session::IdleSessions>,
@@ -813,6 +815,7 @@ impl Executor {
         let (_send, steer) = tokio::sync::mpsc::channel(1);
         let context_window = self.config.context_window(&model);
         let mut harness = Harness::new(provider, Arc::new(registry), settings)
+            .with_run_request_budget(self.run_requests.clone())
             .with_provider_credential(credential)
             .with_context_window(context_window)
             .with_mission_message_count(mission_messages)

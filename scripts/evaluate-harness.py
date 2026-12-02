@@ -60,6 +60,7 @@ def measure(binary, case, *, ignored=False):
                 "compaction reference:",
                 "concurrent runs:", "publication saturation:", "publication crash ",
                 "provider fault ",
+                "run request budget:",
             ))
         ],
     }), flush=True)
@@ -89,6 +90,8 @@ def main():
         "a_write_approval_is_one_shot_and_stop_cancels_the_next_ask",
         "stalled_argentic_streams_leave_other_runs_progressing",
         "provider_faults_preserve_only_confirmed_workspace_effects",
+        "argentic_run_request_limit_spans_activations_and_isolates_runs",
+        "run_request_limits_keep_concurrent_runs_isolated",
         "messages_faults_preserve_only_confirmed_workspace_effects",
         "responses_faults_preserve_only_confirmed_workspace_effects",
         "argentic_review_spends_the_same_http_request_allowance",
@@ -117,6 +120,7 @@ def main():
     measure(engine, "history_limit_includes_admitted_steering_before_delivery")
     measure(engine, "scripted_turn_overhead", ignored=True)
     harness = build("argentic-harness", "argentic_harness", ["--lib"])
+    measure(harness, "providers::request_budget_tests::simultaneous_works_share_the_run_limit_without_spending_rejected_attempts")
     measure(harness, "tools::mutation::tests::directory_sync_failure_keeps_publication_intent_open")
     measure(harness, "tools::shell::workspace::tests::shell_staging", ignored=True)
 

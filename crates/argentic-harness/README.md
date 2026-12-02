@@ -213,6 +213,9 @@ prompt before reporting its size.
 When set, `maxProviderRequests` limits native HTTP attempts per work.
 Retries, summaries, model reviews and delegated agents share that limit.
 Each attempt is charged before the HTTP client executes the request.
+The native Argentic host also accepts `maxRunProviderRequests` in its
+adapter configuration. It shares that allowance across all Argentic
+activations of one run, alongside each work's own allowance.
 
 ## Direct tools
 

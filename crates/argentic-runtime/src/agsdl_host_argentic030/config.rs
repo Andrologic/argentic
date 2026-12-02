@@ -11,7 +11,7 @@ use argentic_harness::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
+use std::{collections::BTreeMap, num::NonZeroU32, path::PathBuf, sync::Arc};
 use url::Url;
 
 #[derive(Deserialize)]
@@ -27,6 +27,7 @@ pub struct ArgenticConfig030 {
     pub(super) shell_network: ShellNetwork,
     #[serde(default)]
     pub(super) defer_mcp_tools: bool,
+    pub(super) max_run_provider_requests: Option<NonZeroU32>,
     #[serde(default = "empty_settings")]
     settings: Value,
 }
@@ -272,6 +273,11 @@ impl ArgenticConfig030 {
         };
         let bytes = if self.defer_mcp_tools {
             serde_json::to_vec(&(bytes, "deferMcpTools"))?
+        } else {
+            bytes
+        };
+        let bytes = if let Some(limit) = self.max_run_provider_requests {
+            serde_json::to_vec(&(bytes, "maxRunProviderRequests", limit))?
         } else {
             bytes
         };

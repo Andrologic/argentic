@@ -502,6 +502,15 @@ async fn stop_joins_the_stream_and_records_replayable_physical_end() {
 
 #[tokio::test]
 async fn stalled_argentic_streams_leave_other_runs_progressing() {
+    check_stalled_argentic_streams(None).await;
+}
+
+#[tokio::test]
+async fn run_request_limits_keep_concurrent_runs_isolated() {
+    check_stalled_argentic_streams(Some(2)).await;
+}
+
+async fn check_stalled_argentic_streams(run_limit: Option<u32>) {
     const STALLED: usize = 8;
     const FAST: usize = 6;
     const SEED: usize = 41;
@@ -509,9 +518,13 @@ async fn stalled_argentic_streams_leave_other_runs_progressing() {
     let mut doc = document();
     doc["agents"]["worker"]["permissions"] = json!({"preset":"workspace","rules":[forbid_shell()]});
     let fixture = Fixture::new(&doc.to_string());
+    let mut provider = config(&server.base_url, None);
+    if let Some(run_limit) = run_limit {
+        provider["maxRunProviderRequests"] = json!(run_limit);
+    }
     let host = open(&fixture, false)
         .await
-        .with_argentic(server.config(None))
+        .with_argentic(serde_json::from_value(provider).unwrap())
         .unwrap();
     let start_run = |index: usize| {
         let host = &host;
@@ -2132,6 +2145,60 @@ async fn resumed_work_keeps_its_current_reference_during_compaction() {
     submit_done(request);
     assert_eq!(finish(&reopened, &resumed).await["verdict"], "succeeded");
     close(&reopened).await;
+}
+
+#[tokio::test]
+async fn argentic_run_request_limit_spans_activations_and_isolates_runs() {
+    for limit in [1, 2] {
+        let mut server = Server::start().await;
+        let mut doc = document();
+        doc["agents"]["worker"]["harnessSettings"]["maxProviderRequests"] = json!(1);
+        doc["flow"] = json!({"entry":"one","steps":{
+            "one":{"type":"agent","agent":"worker","instance":"new","prompt":"First activation","next":"two"},
+            "two":{"type":"agent","agent":"worker","instance":"new","prompt":"Second activation","next":[]}
+        }});
+        let f = Fixture::new(&doc.to_string());
+        let mut provider = config(&server.base_url, None);
+        provider["maxRunProviderRequests"] = json!(limit);
+        let host = open(&f, false)
+            .await
+            .with_argentic(serde_json::from_value(provider).unwrap())
+            .unwrap();
+        for index in 0..2 {
+            let mut input = entry().unwrap();
+            input.delivery_id = format!("budget-entry-{index}");
+            let run = host
+                .start_with_harnesses(format!("budget-run-{index}"), Some(input), &opt_in())
+                .await
+                .unwrap();
+            let first = server.next().await;
+            assert!(first.body["messages"]
+                .to_string()
+                .contains("First activation"));
+            let mut bytes = serde_json::to_vec(&first.body).unwrap().len();
+            submit_done(first);
+            let verdict = if limit == 1 {
+                let state = tokio::select! {
+                    _ = server.next() => panic!("the first activation spent the run's only request"),
+                    state = finish(&host, &run) => state,
+                };
+                assert_eq!(state["verdict"], "failed");
+                "failed"
+            } else {
+                let second = server.next().await;
+                assert!(second.body["messages"]
+                    .to_string()
+                    .contains("Second activation"));
+                bytes += serde_json::to_vec(&second.body).unwrap().len();
+                submit_done(second);
+                assert_eq!(finish(&host, &run).await["verdict"], "succeeded");
+                "succeeded"
+            };
+            println!("run request budget: limit={limit} run={index} requests={limit} bytes={bytes} verdict={verdict}");
+        }
+        assert!(host.active_runs().await.unwrap().is_empty());
+        close(&host).await;
+    }
 }
 
 #[tokio::test]

@@ -28,8 +28,8 @@ use crate::{
     config::{Layer, Settings},
     providers::{
         contains_credential, credential::TextScreen, Chunk, DeliveryProgress, DeliveryStatus,
-        Finish, Message, ModelName, Provider, ProviderError, Request, ToolCall, ToolChoice,
-        ToolDefinition, Usage, MIN_SCREENED_CREDENTIAL_BYTES,
+        Finish, Message, ModelName, Provider, ProviderError, Request, RunRequestBudget, ToolCall,
+        ToolChoice, ToolDefinition, Usage, MIN_SCREENED_CREDENTIAL_BYTES,
     },
     tools::{Registry, ToolOutput, SUBMIT_RESULT},
 };
@@ -333,6 +333,7 @@ pub struct Harness {
     plan: PlanMode,
     delegation: bool,
     hooks: Vec<Arc<dyn Hook>>,
+    run_requests: Option<RunRequestBudget>,
 }
 
 impl Harness {
@@ -347,7 +348,13 @@ impl Harness {
             plan: PlanMode::Off,
             delegation: false,
             hooks: Vec::new(),
+            run_requests: None,
         }
+    }
+
+    pub fn with_run_request_budget(mut self, budget: Option<RunRequestBudget>) -> Self {
+        self.run_requests = budget;
+        self
     }
 
     /// Screen model output for echoes of the configured HTTP header credential.
@@ -404,6 +411,7 @@ impl Harness {
                 .get("maxProviderRequests")
                 .filter(|(_, layer)| *layer != Layer::Default)
                 .map(|(limit, _)| Arc::new(std::sync::atomic::AtomicU32::new(limit))),
+            run_requests: self.run_requests.clone(),
             ..Budget::default()
         }));
         let output = ToolOutput::for_work(self.provider_credential.as_deref());
@@ -578,6 +586,7 @@ struct Budget {
     turns: u32,
     tokens: Option<u64>,
     requests: Option<Arc<std::sync::atomic::AtomicU32>>,
+    run_requests: Option<RunRequestBudget>,
     reviews: u32,
     review_turn: u32,
     reviews_this_turn: u32,
@@ -585,6 +594,10 @@ struct Budget {
 }
 
 impl Budget {
+    fn delivery(&self) -> DeliveryProgress {
+        DeliveryProgress::with_attempts(self.requests.clone(), self.run_requests.clone())
+    }
+
     fn has_turn(&self) -> bool {
         self.turns > 0 && self.tokens != Some(0)
     }
@@ -632,7 +645,7 @@ impl ReviewBudget {
         budget.reviews += 1;
         budget.charge(tokens);
         Some(ReviewReservation {
-            delivery: DeliveryProgress::with_attempts(budget.requests.clone()),
+            delivery: budget.delivery(),
             shared: self.shared.clone(),
             tokens,
             max_output,
@@ -726,7 +739,7 @@ struct Instance<'a> {
 
 impl Instance<'_> {
     async fn execute(&mut self, work: &mut Work) -> Result<Outcome, Failure> {
-        let delivery = DeliveryProgress::with_attempts(self.budget()?.requests.clone());
+        let delivery = self.budget()?.delivery();
         self.delivery = delivery;
         let settings = &self.harness.settings;
         let turn_limit = self.turn_limit;
