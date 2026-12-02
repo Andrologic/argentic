@@ -1,0 +1,47 @@
+# Audit du cycle de vie du harnais Argentic
+
+Base de vérification `21e7f1c`, après la fusion de la PR #56.
+
+## Cycle d’un run
+
+| Étape | Autorité et état | Point à vérifier |
+| --- | --- | --- |
+| Admission | [Hôte autonome](../crates/argentic-runtime/src/standalone.rs) et [exécuteur de travaux](../crates/argentic-runtime/src/agsdl_host_runtime030.rs). L’hôte capture la configuration, déduplique la demande de démarrage et supervise le transfert vers l’exécuteur. | Une demande répétée renvoie le reçu attendu, y compris si le premier accusé a été perdu. |
+| Exécution | [Adaptateur Argentic](../crates/argentic-runtime/src/agsdl_host_argentic030/mod.rs), [boucle](../crates/argentic-harness/src/loop/mod.rs) et [transport fournisseur](../crates/argentic-harness/src/providers/http.rs). Chaque travail reconstruit sa politique et ses instructions. L’historique d’une instance continue est repris en mémoire. | Le contexte réutilisé conserve les paires appel-résultat et ne transfère aucune autorisation. |
+| Effets et approbations | [Port Argentic](../crates/argentic-runtime/src/agsdl_host_argentic030/port.rs), [outils](../crates/argentic-runtime/src/agsdl_host_argentic030/tools.rs) et [équipement MCP](../crates/argentic-runtime/src/agsdl_host_agent_mcp030.rs). Le travail détient les capacités du run et rejoint les workers avant de terminer. | Une interruption entre approbation, exécution et publication laisse une preuve exploitable pour décider de la suite. |
+| Arrêt et réouverture | [Contrôleur du run](../crates/argentic-runtime/src/agsdl_host_flow030.rs). À la réouverture, l’hôte marque les runs antérieurs interrompus, révoque leurs propriétaires et récupère l’autorité de nettoyage des Stop déjà engagés. | Une reprise de session doit reconstruire le contexte sans remettre en exécution une opération à l’issue incertaine. |
+
+## Écarts confirmés et ordre de travail
+
+1. **Majeur pour la reprise durable.** `ArgenticAdapter030::executor` crée
+   une table d’historiques vide. `Executor::execute` y prélève et y remet
+   les conversations des instances continues. Le journal de l’hôte conserve
+   les transitions du run, mais cette table disparaît au redémarrage.
+   Le test `a_host_restart_interrupts_argentic_runs_and_new_runs_start_fresh`
+   fixe précisément le comportement actuel. Avant de persister ces
+   conversations, identifier la frontière à laquelle un point de reprise
+   peut être associé au run et validé par le nouveau propriétaire.
+2. **Majeur pour le diagnostic après Stop.** Le harnais conserve
+   `RunReport::publication_failures()` après la fin des workers. L’adaptateur
+   rejoint ces workers puis conserve les messages, ferme les outils et
+   retourne le verdict. Aucun appel de production ne lit ce rapport.
+   L’hôte autonome peut donc confirmer l’arrêt physique sans exposer
+   l’inventaire d’une publication interrompue. Vérifier comment rendre cette
+   preuve disponible à l’opérateur sans l’ajouter au contexte du modèle
+   ni modifier les transitions AgSDL.
+3. **Restriction confirmée de la pause avec MCP.** Le superviseur exige
+   `supports_operator_hold()` pour tous les exécuteurs sélectionnés.
+   Argentic le refuse dès qu’un agent sélectionne de l’équipement MCP,
+   même avant sa découverte. Vérifier séparément la découverte, une
+   connexion au repos, un appel local et une livraison distante incertaine
+   avant d’autoriser une pause plus fine.
+4. **Coût confirmé des catalogues MCP.** Le harnais ajoute les définitions
+   découvertes à chaque requête après l’initialisation. Le
+   [corpus de la phase 1](argentic-harness-evaluation.md) mesure 903 942
+   octets sur chacun de deux tours consécutifs. L’effet sur la sélection
+   d’outil et le coût en jetons exige une mesure distincte.
+
+Les limites cumulées de l’historique et du matériel MCP, la cohérence du
+catalogue entre les tours et les différences de fermeture entre plateformes
+restent à mesurer. La présence d’un plafond par opération ne démontre pas
+un plafond par run.
