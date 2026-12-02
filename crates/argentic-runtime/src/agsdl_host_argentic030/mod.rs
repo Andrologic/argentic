@@ -55,6 +55,38 @@ mod tests {
     }
 
     #[test]
+    fn configured_model_windows_override_the_provider_default() {
+        let mut value = responses_config();
+        let provider = &mut value["providers"]["local"];
+        provider["models"] = json!(["gpt-5.4", "gpt-5.4#short"]);
+        provider["contextWindowTokens"] = json!(8192);
+        let legacy: ArgenticConfig030 = serde_json::from_value(value.clone()).unwrap();
+        let base = "local/gpt-5.4".parse().unwrap();
+        let variant = "local/gpt-5.4#short".parse().unwrap();
+        assert_eq!(legacy.context_window(&variant), Some(8192));
+
+        value["providers"]["local"]["modelContextWindowTokens"] = json!({});
+        let empty: ArgenticConfig030 = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(legacy.fingerprint().unwrap(), empty.fingerprint().unwrap());
+
+        value["providers"]["local"]["modelContextWindowTokens"] = json!({"gpt-5.4#short":4096});
+        let config: ArgenticConfig030 = serde_json::from_value(value.clone()).unwrap();
+        config.validate().unwrap();
+        assert_eq!(config.context_window(&base), Some(8192));
+        assert_eq!(config.context_window(&variant), Some(4096));
+        assert_ne!(config.fingerprint().unwrap(), legacy.fingerprint().unwrap());
+
+        for invalid in [json!({"gpt-5.4#unknown":4096}), json!({"gpt-5.4":0})] {
+            value["providers"]["local"]["modelContextWindowTokens"] = invalid;
+            let config: ArgenticConfig030 = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(
+                config.validate().unwrap_err().code,
+                "ARGENTIC_PROVIDER_CONFIG"
+            );
+        }
+    }
+
+    #[test]
     fn responses_rejects_host_token_limits_below_the_protocol_minimum() {
         for limit in ["maxOutputTokens", "maxTotalTokens"] {
             let mut config = responses_config();

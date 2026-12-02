@@ -453,7 +453,15 @@ work behind a preview. Shell output also has a capture cap.
 
 The standalone host registers the adapter when configured and requires explicit
 opt-in. Shared and named instances keep their conversation in memory for the run.
-Compaction runs when the provider entry sets `contextWindowTokens`.
+Compaction runs when the selected model has a configured context window.
+Set `contextWindowTokens` on a provider for its default, and use
+`modelContextWindowTokens` to override it for individual entries in `models`.
+For example, `"modelContextWindowTokens": {"gpt-5.4#short": 4096}` sets the
+window for that exact model variant.
+Before sending a request, Argentic estimates the assembled prompt, including
+tool definitions, plan context, and admitted steer messages. It reduces the
+requested output if needed to fit the configured window and stops locally
+if the estimate leaves less than the protocol's minimum output allowance.
 Credential screening covers provider keys of at least 16 bytes. Short local
 placeholders such as `lm-studio` can still authenticate a request. The
 harness masks literal echoes in assistant text and reasoning across stream

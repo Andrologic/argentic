@@ -575,7 +575,7 @@ async fn compaction_leaves_history_intact_when_the_summary_finishes_at_its_limit
     work.messages
         .extend(recorded_tool_turn("old", "earlier evidence".into()));
     work.messages
-        .extend(recorded_tool_turn("recent", "x".repeat(40_000)));
+        .extend(recorded_tool_turn("recent", "x".repeat(26_000)));
     let initial = work.messages.clone();
     let (_, steer) = mpsc::channel(1);
     let report = harness
@@ -587,14 +587,8 @@ async fn compaction_leaves_history_intact_when_the_summary_finishes_at_its_limit
 }
 
 #[tokio::test]
-async fn compaction_skips_an_incomplete_tool_exchange() {
-    let (_dir, harness) = fixture(
-        vec![vec![
-            submit("done", json!({"answer":42})),
-            end(Finish::ToolCalls),
-        ]],
-        json!({"compaction":{"keepRecentTurns":1}}),
-    );
+async fn overfull_context_with_an_incomplete_tool_exchange_is_not_sent() {
+    let (_dir, harness) = fixture(vec![], json!({"compaction":{"keepRecentTurns":1}}));
     let mut work = work(true);
     let [unanswered, _] = recorded_tool_turn("unanswered", String::new());
     work.messages.push(unanswered);
@@ -606,7 +600,7 @@ async fn compaction_skips_an_incomplete_tool_exchange() {
         .with_context_window(Some(8192))
         .run(work, &(), steer, CancellationToken::new())
         .await;
-    assert!(report.outcome.is_ok(), "{:?}", report.outcome);
+    assert!(matches!(report.outcome, Err(Failure::ContextWindowLimit)));
     assert_eq!(&report.messages[..initial.len()], &initial);
 }
 
@@ -1772,6 +1766,31 @@ async fn steer_is_not_acknowledged_or_retained_when_the_next_request_fails() {
         .messages
         .contains(&Message::User("steer to retry".into())));
     assert!(trace.0.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn context_limit_counts_steer_without_acknowledging_an_unsent_request() {
+    let (_dir, harness) = fixture(
+        vec![vec![end(Finish::Stop)]],
+        json!({"compaction":{"enabled":false}}),
+    );
+    let (send, steer) = mpsc::channel(1);
+    let (consumed, receipt) = oneshot::channel();
+    let message = "steer".repeat(8000);
+    send.try_send(Steer {
+        reference: None,
+        id: "offer".into(),
+        message: message.clone(),
+        consumed,
+    })
+    .unwrap();
+    let report = harness
+        .with_context_window(Some(8192))
+        .run(work(false), &(), steer, CancellationToken::new())
+        .await;
+    assert!(matches!(report.outcome, Err(Failure::ContextWindowLimit)));
+    assert!(receipt.await.is_err());
+    assert!(!report.messages.contains(&Message::User(message)));
 }
 
 #[tokio::test]

@@ -106,8 +106,9 @@ prompt système, hooks et plafonds de ressources. La configuration est en
 couches avec provenance. Une couche de projet ne peut qu’abaisser les plafonds.
 
 La compaction d’Argentic utilise le champ optionnel `contextWindowTokens`
-du fournisseur dans la configuration du Host. Cette taille s’applique à tous
-les modèles de cette entrée. Le réglage `harnessSettings.compaction` accepte
+du fournisseur dans la configuration du Host. `modelContextWindowTokens`
+permet de définir une fenêtre propre à un modèle ou à une variante déclarée.
+Le réglage `harnessSettings.compaction` accepte
 `enabled`, `threshold` et `keepRecentTurns`. Le seuil par défaut est de 80 %
 de la fenêtre estimée, sous réserve de la place nécessaire à la réponse.
 Argentic garde les quatre derniers tours par défaut.

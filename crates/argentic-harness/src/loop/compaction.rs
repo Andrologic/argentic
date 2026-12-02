@@ -75,11 +75,7 @@ impl Instance<'_> {
             .map(|s| s.message.len() + s.reference.as_ref().map_or(0, String::len) + 32)
             .sum();
         let fixed_bytes = tool_bytes.saturating_add(steer_bytes);
-        let estimate = |messages: &[Message]| {
-            history_bytes(messages)
-                .saturating_add(fixed_bytes)
-                .div_ceil(4)
-        };
+        let estimate = |messages: &[Message]| estimated_input_tokens(messages, fixed_bytes);
         let before = estimate(&work.messages);
         let threshold = ((f64::from(window) * settings.compaction.threshold) as usize)
             .min(window.saturating_sub(max_output) as usize);
@@ -498,6 +494,12 @@ fn message_bytes(message: &Message) -> usize {
 /// Approximate the bytes retained by an instance conversation.
 pub fn history_bytes(messages: &[Message]) -> usize {
     messages.iter().map(message_bytes).sum()
+}
+
+pub(super) fn estimated_input_tokens(messages: &[Message], tool_bytes: usize) -> usize {
+    history_bytes(messages)
+        .saturating_add(tool_bytes)
+        .div_ceil(4)
 }
 
 pub(super) fn tool_bytes(definitions: &[ToolDefinition]) -> usize {
