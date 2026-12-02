@@ -406,16 +406,17 @@ fn run(
         }
         let result = cleanup_result(result, cleanup_errors)?;
         let (outcome, _publication, pending) = result;
-        super::mutation::publish_changes(
+        super::mutation::publish(
             pending
                 .iter()
                 .map(|(index, root, change)| (*index, *root, change)),
             cancel,
-        )
-        .map_err(|mut error| {
-            error.detail.insert_str(0, "Shell workspace publication: ");
-            output.publication_error(&call.id, error)
-        })?;
+            registry.publication_journal.as_deref(),
+            |mut error| {
+                error.detail.insert_str(0, "Shell workspace publication: ");
+                output.publication_error(&call.id, error)
+            },
+        )?;
         Ok(outcome)
     }
     #[cfg(not(any(

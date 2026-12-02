@@ -157,6 +157,7 @@ async fn eligible_checkpoint(
     if capture.source != *source
         || (state.verdict.is_none() && !interrupted)
         || state.activations.iter().any(|work| work.physical)
+        || super::publication::instance_has_intent(db, &capture.identity, &instance).await?
     {
         return Err(unavailable());
     }
@@ -320,7 +321,10 @@ pub(super) async fn stage_checkpoint(
             "Session history cannot be checkpointed",
         ));
     }
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    if super::publication::instance_has_intent(&mut tx, identity, instance).await? {
+        return Ok(());
+    }
     sqlx::query(crate::sqlite::ARGENTIC_CHECKPOINT_SCHEMA)
         .execute(&mut *tx)
         .await?;

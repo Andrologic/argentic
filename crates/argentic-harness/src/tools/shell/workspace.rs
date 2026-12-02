@@ -627,7 +627,7 @@ mod tests {
         fs::write(&file, "ext").unwrap();
         fs::File::open(&file).unwrap().set_modified(mtime).unwrap();
         assert_eq!(fs::metadata(&file).unwrap().modified().unwrap(), mtime);
-        assert!(publish_changes(std::iter::once((0, &root, &changes[0])), &cancel).is_err());
+        assert!(publish_changes(std::iter::once((0, &root, &changes[0])), &cancel, None).is_err());
         assert_eq!(fs::read_to_string(&file).unwrap(), "ext");
 
         // Exercise the digest check independently of filesystem timestamp granularity.
@@ -637,9 +637,12 @@ mod tests {
             root.directory.symlink_metadata("file").unwrap(),
             digest(&SHA256, b"old"),
         );
-        assert!(
-            publish_changes(std::iter::once((0, &root, &target.bytes(None))), &cancel).is_err()
-        );
+        assert!(publish_changes(
+            std::iter::once((0, &root, &target.bytes(None))),
+            &cancel,
+            None
+        )
+        .is_err());
         assert_eq!(fs::read_to_string(&file).unwrap(), "ext");
     }
 

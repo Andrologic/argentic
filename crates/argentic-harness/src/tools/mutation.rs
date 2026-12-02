@@ -4,7 +4,7 @@ use super::{
         apply_patch_hunks_to_content, join_text_lines, parse_apply_patch, ParsedPatchOperation,
         MAX_CONTEXT_SEARCH,
     },
-    private_project_path, Root, MAX_FILE_BYTES,
+    private_project_path, PublicationJournal, PublicationSummary, Root, MAX_FILE_BYTES,
 };
 use crate::policy::Action;
 use cap_fs_ext::{FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
@@ -165,11 +165,16 @@ impl Mutation {
         root: &Root,
         index: usize,
         cancel: &CancellationToken,
+        journal: Option<&dyn PublicationJournal>,
         on_failure: impl FnOnce(FailedPublication) -> String,
     ) -> Result<String, String> {
         let changes = self.plan(root, cancel).map_err(|e| e.to_string())?;
-        let applied = publish_changes(changes.iter().map(|change| (index, root, change)), cancel)
-            .map_err(on_failure)?;
+        let applied = publish(
+            changes.iter().map(|change| (index, root, change)),
+            cancel,
+            journal,
+            on_failure,
+        )?;
         Ok(format!("Applied {applied} file change(s)."))
     }
 
@@ -492,9 +497,42 @@ pub(super) struct FailedPublication {
     pub planned: usize,
 }
 
+impl FailedPublication {
+    pub(super) fn summary(&self) -> PublicationSummary {
+        PublicationSummary {
+            failed_operations: 1,
+            applied_changes: i64::try_from(self.applied).unwrap_or(i64::MAX),
+            planned_changes: i64::try_from(self.planned).unwrap_or(i64::MAX),
+        }
+    }
+}
+
+pub(super) fn publish<'a>(
+    changes: impl ExactSizeIterator<Item = (usize, &'a Root, &'a Change)>,
+    cancel: &CancellationToken,
+    journal: Option<&dyn PublicationJournal>,
+    on_failure: impl FnOnce(FailedPublication) -> String,
+) -> Result<usize, String> {
+    if changes.len() == 0 {
+        return Ok(0);
+    }
+    if let Some(journal) = journal {
+        check_cancel(cancel).map_err(|error| error.to_string())?;
+        tokio::runtime::Handle::current().block_on(journal.begin(changes.len()))?;
+    }
+    let result = publish_changes(changes, cancel, journal);
+    let failure = result.as_ref().err().map(FailedPublication::summary);
+    let result = result.map_err(on_failure);
+    if let Some(journal) = journal {
+        tokio::runtime::Handle::current().block_on(journal.settle(failure))?;
+    }
+    result
+}
+
 pub(super) fn publish_changes<'a>(
     changes: impl ExactSizeIterator<Item = (usize, &'a Root, &'a Change)>,
     cancel: &CancellationToken,
+    journal: Option<&dyn PublicationJournal>,
 ) -> Result<usize, FailedPublication> {
     let total = changes.len();
     let mut applied = Vec::new();
@@ -522,6 +560,9 @@ pub(super) fn publish_changes<'a>(
             });
         }
         applied.push(path);
+        if let Some(journal) = journal {
+            journal.after_change(applied.len());
+        }
     }
     Ok(total)
 }
@@ -650,7 +691,7 @@ mod tests {
                 (3, &root, change)
             });
             let output = super::super::ToolOutput::for_work(None);
-            let error = publish_changes(pending, &cancel)
+            let error = publish_changes(pending, &cancel, None)
                 .map_err(|error| output.publication_error("patch", error))
                 .unwrap_err();
             assert!(error.contains("Applied 1 of 3 file changes"));

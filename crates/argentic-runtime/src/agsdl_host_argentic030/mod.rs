@@ -684,6 +684,10 @@ impl Executor {
         let toolbox = self.toolbox(schema, writable, shell)?;
         let mut registry = Registry::with_toolbox(roots, policies, toolbox)
             .map_err(|_| missing("toolRegistry"))?;
+        if writable {
+            registry =
+                registry.with_publication_journal(Arc::new(publication::Journal::new(&work)));
+        }
         if shell {
             registry = registry.with_shell_network(self.config.shell_network);
             if let Some(directory) = &self.config.shell_staging_directory {
@@ -838,9 +842,6 @@ impl Executor {
         self.host
             .report_argentic_publication(port.attempt(), &report);
         let publication = report.publication_summary();
-        if publication.failed_operations != 0 {
-            publication::record(&work_store, port.attempt(), publication).await;
-        }
         drop(harness);
         let cleanup = match Arc::try_unwrap(tools) {
             Ok(tools) => tools.close().await,

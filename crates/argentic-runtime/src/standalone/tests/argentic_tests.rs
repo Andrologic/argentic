@@ -2411,6 +2411,10 @@ async fn stop_delivers_partial_publication_to_the_host() {
         .next()
         .await
         .tool("apply_patch", json!({"patch_text":patch}));
+    server
+        .next()
+        .await
+        .tool("write", json!({"path":"readonly/third","content":"three"}));
     let _next = server.next().await;
     std::fs::set_permissions(&readonly, mode(0o755)).unwrap();
     assert!(matches!(
@@ -2432,7 +2436,7 @@ async fn stop_delivers_partial_publication_to_the_host() {
         .unwrap();
     assert_eq!(report.system_start_id, system_start_id);
     let first_activation = report.activation_id.clone();
-    assert_eq!(report.failures.reports.len(), 1);
+    assert_eq!(report.failures.reports.len(), 2);
     let detail = &report.failures.reports[0].detail;
     assert!(detail.contains("Applied 1 of 2 file changes"), "{detail}");
     assert!(detail.contains("readonly/second"), "{detail}");
@@ -2442,6 +2446,7 @@ async fn stop_delivers_partial_publication_to_the_host() {
         "one\n"
     );
     assert!(!readonly.join("second").exists());
+    assert!(!readonly.join("third").exists());
 
     std::fs::set_permissions(&readonly, mode(0o555)).unwrap();
     let (sender, mut saturated) = tokio::sync::mpsc::channel(1);
@@ -2507,7 +2512,11 @@ async fn stop_delivers_partial_publication_to_the_host() {
             .read_argentic_publication_summary(&system_start_id, &first_activation)
             .await
             .unwrap(),
-        Some(retained),
+        Some(PublicationSummary {
+            failed_operations: 2,
+            applied_changes: 1,
+            planned_changes: 3,
+        }),
     );
     assert_eq!(
         reopened
@@ -2516,9 +2525,243 @@ async fn stop_delivers_partial_publication_to_the_host() {
             .unwrap(),
         None
     );
+    assert!(reopened
+        .read_argentic_publication_intents(other_id)
+        .await
+        .unwrap()
+        .is_empty());
     println!(
         "publication saturation: appliedFiles=1 plannedFiles=2 stopMs={stop_ms} retained={}",
         retained.failed_operations
+    );
+    close(&reopened).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn restart_fences_an_unconfirmed_workspace_publication() {
+    const ROOT: &str = "ARGENTIC_PUBLICATION_CRASH_ROOT";
+    const URL: &str = "ARGENTIC_PUBLICATION_CRASH_URL";
+    const BOUNDARY: &str = "ARGENTIC_PUBLICATION_CRASH_BOUNDARY";
+    const READY: &str = "publication-crash-ready";
+    const PATCH: &str = "*** Begin Patch\n*** Add File: first.txt\n+fixture-first\n*** Add File: second.txt\n+fixture-second\n*** End Patch";
+    if let Some(root) = std::env::var_os(ROOT) {
+        let root = PathBuf::from(root);
+        let policy = root.join("policy.json");
+        let host = Host::open(
+            &root.join("data"),
+            &root.join("workspace"),
+            &root.join("source.json"),
+            &policy,
+            &digest(std::fs::read(&policy).unwrap()),
+        )
+        .await
+        .unwrap()
+        .with_argentic(serde_json::from_value(config(&std::env::var(URL).unwrap(), None)).unwrap())
+        .unwrap()
+        .with_argentic_session_checkpoints();
+        let boundary = std::env::var(BOUNDARY).unwrap();
+        let point = match boundary.as_str() {
+            "before" => "argentic.publication.before",
+            "intent" => "argentic.publication.intent",
+            "first_change" => "argentic.publication.first_change",
+            "settled" => "argentic.publication.settled",
+            _ => panic!("unexpected publication crash boundary: {boundary}"),
+        };
+        let hook = host.engine.flow030().install_operator_test_hook(point);
+        start(&host).await;
+        tokio::time::timeout(WAIT_FOR, hook.reached())
+            .await
+            .unwrap();
+        std::fs::write(root.join(READY), []).unwrap();
+        std::future::pending::<()>().await;
+        return;
+    }
+
+    let mut doc = document();
+    doc["agents"]["worker"]["permissions"] = json!({"preset":"workspace","rules":[forbid_shell()]});
+    doc["flow"] = json!({"entry":"one","steps":{
+        "one":{"type":"agent","agent":"worker","prompt":"Submit the first result","next":"two"},
+        "two":{"type":"agent","agent":"worker","prompt":"Apply the patch","next":[]}
+    }});
+    for (boundary, applied, pending) in [
+        ("before", 0, false),
+        ("intent", 0, true),
+        ("first_change", 1, true),
+        ("settled", 2, false),
+    ] {
+        let mut server = Server::start().await;
+        let fixture = Fixture::new(&doc.to_string());
+        let ready = fixture._temp.path().join(READY);
+        let first = fixture.workspace.join("first.txt");
+        let second = fixture.workspace.join("second.txt");
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "standalone::tests::argentic_tests::restart_fences_an_unconfirmed_workspace_publication"])
+            .env(ROOT, fixture._temp.path())
+            .env(URL, &server.base_url)
+            .env(BOUNDARY, boundary)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let request = server.next().await;
+        let initial_bytes = serde_json::to_vec(&request.body).unwrap().len();
+        submit_done(request);
+        let request = server.next().await;
+        let patch_bytes = serde_json::to_vec(&request.body).unwrap().len();
+        request.tool("apply_patch", json!({"patch_text":PATCH}));
+        tokio::select! {
+            _ = until(async || ready.exists()) => (),
+            status = child.wait() => panic!("host exited before {boundary}: {status:?}"),
+        }
+        assert_eq!(first.exists(), applied >= 1, "{boundary}");
+        assert_eq!(second.exists(), applied == 2, "{boundary}");
+        child.kill().await.unwrap();
+        assert!(!child.wait().await.unwrap().success());
+
+        let host = open(&fixture, false)
+            .await
+            .with_argentic(server.config(None))
+            .unwrap();
+        let (system_start_id, activation_id): (String, String) = sqlx::query_as(
+            "SELECT system_id, activation_id FROM engine_argentic_session_checkpoints",
+        )
+        .fetch_one(&host.pool)
+        .await
+        .unwrap();
+        assert!(host.active_runs().await.unwrap().is_empty());
+        assert_eq!(host.runs().await.unwrap()[0]["interrupted"], true);
+        let intents = host
+            .read_argentic_publication_intents(&system_start_id)
+            .await
+            .unwrap();
+        assert_eq!(intents.len(), usize::from(pending), "{boundary}");
+        if let Some(intent) = intents.first() {
+            assert_ne!(intent.activation_id, activation_id);
+            assert_eq!(intent.planned_changes, 2);
+        }
+        let mut resume_entry = entry().unwrap();
+        resume_entry.delivery_id = "after-publication-crash".into();
+        let error = host
+            .start_with_argentic_session_checkpoint(
+                "resume-after-publication-crash".into(),
+                Some(resume_entry),
+                &opt_in(),
+                ArgenticSessionCheckpoint {
+                    system_start_id,
+                    activation_id,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "ARGENTIC_SESSION_CHECKPOINT_UNAVAILABLE");
+        close(&host).await;
+        assert_eq!(first.exists(), applied >= 1);
+        assert_eq!(second.exists(), applied == 2);
+        if applied >= 1 {
+            assert_eq!(std::fs::read_to_string(&first).unwrap(), "fixture-first\n");
+        }
+        if applied == 2 {
+            assert_eq!(
+                std::fs::read_to_string(&second).unwrap(),
+                "fixture-second\n"
+            );
+        }
+        println!("publication crash {boundary}: appliedFiles={applied} plannedFiles=2 intents={} resumed=false providerBytes={initial_bytes},{patch_bytes}", intents.len());
+    }
+}
+
+#[tokio::test]
+async fn publication_journal_errors_fence_workspace_writes() {
+    let mut server = Server::start().await;
+    let mut doc = document();
+    doc["agents"]["worker"]["permissions"] = json!({"preset":"workspace","rules":[forbid_shell()]});
+    doc["flow"] = json!({"entry":"one","steps":{
+        "one":{"type":"agent","agent":"worker","next":"two"},
+        "two":{"type":"agent","agent":"worker","next":[]}
+    }});
+    let fixture = Fixture::new(&doc.to_string());
+    let host = open(&fixture, false)
+        .await
+        .with_argentic(server.config(None))
+        .unwrap()
+        .with_argentic_session_checkpoints();
+    let run = start(&host).await;
+    let system = &run.receipt.identity.system_start_id;
+    let request = server.next().await;
+    sqlx::query(crate::sqlite::ARGENTIC_PUBLICATION_INTENTS_SCHEMA)
+        .execute(&host.pool)
+        .await
+        .unwrap();
+    sqlx::query("CREATE TRIGGER refuse_publication_intent BEFORE INSERT ON engine_argentic_publication_intents
+        BEGIN SELECT RAISE(ABORT,'test intent write failure'); END")
+        .execute(&host.pool).await.unwrap();
+    request.tool("write", json!({"path":"unadmitted.txt","content":"first"}));
+    let request = server.next().await;
+    assert!(request.body["messages"]
+        .to_string()
+        .contains("could not be durably admitted"));
+    assert!(!fixture.workspace.join("unadmitted.txt").exists());
+    assert!(host
+        .read_argentic_publication_intents(system)
+        .await
+        .unwrap()
+        .is_empty());
+    sqlx::query("DROP TRIGGER refuse_publication_intent")
+        .execute(&host.pool)
+        .await
+        .unwrap();
+    sqlx::query("CREATE TRIGGER refuse_publication_outcome BEFORE DELETE ON engine_argentic_publication_intents
+        BEGIN SELECT RAISE(ABORT,'test outcome write failure'); END")
+        .execute(&host.pool).await.unwrap();
+    request.tool("write", json!({"path":"unsettled.txt","content":"second"}));
+    let request = server.next().await;
+    assert!(request.body["messages"]
+        .to_string()
+        .contains("outcome could not be recorded"));
+    assert_eq!(
+        std::fs::read_to_string(fixture.workspace.join("unsettled.txt")).unwrap(),
+        "second"
+    );
+    let retained = host
+        .read_argentic_publication_intents(system)
+        .await
+        .unwrap();
+    assert_eq!(retained.len(), 1);
+    assert_eq!(retained[0].planned_changes, 1);
+    sqlx::query("DROP TRIGGER refuse_publication_outcome")
+        .execute(&host.pool)
+        .await
+        .unwrap();
+    submit_done(request);
+    server
+        .next()
+        .await
+        .tool("write", json!({"path":"blocked.txt","content":"third"}));
+    let request = server.next().await;
+    assert!(request.body["messages"]
+        .to_string()
+        .contains("unfinished intent"));
+    assert!(!fixture.workspace.join("blocked.txt").exists());
+    submit_done(request);
+    assert_eq!(finish(&host, &run).await["verdict"], "succeeded");
+    assert_eq!(
+        host.read_argentic_publication_intents(system)
+            .await
+            .unwrap(),
+        retained
+    );
+    let checkpoint_table: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='engine_argentic_session_checkpoints')",
+    ).fetch_one(&host.pool).await.unwrap();
+    assert!(!checkpoint_table);
+    close(&host).await;
+    let reopened = open(&fixture, false).await;
+    assert_eq!(
+        reopened
+            .read_argentic_publication_intents(system)
+            .await
+            .unwrap(),
+        retained
     );
     close(&reopened).await;
 }
@@ -2943,10 +3186,27 @@ async fn shell_executes_and_stop_reaps_the_namespace_before_physical_end() {
         .with_argentic(serde_json::from_value(config).unwrap())
         .unwrap();
     let run = start(&host).await;
+    let publication = host
+        .engine
+        .flow030()
+        .install_operator_test_hook("argentic.publication.intent");
     server
         .next()
         .await
         .tool("shell", json!({"command":"printf sandboxed > output; printf built > /directories/1/build; cat /directories/2/memo; test ! -e /directories/2/private || exit 1; (printf forbidden > /directories/2/write) 2>/dev/null && exit 1; pwd"}));
+    tokio::time::timeout(WAIT_FOR, publication.reached())
+        .await
+        .unwrap();
+    assert!(!f.workspace.join("output").exists());
+    assert!(!cache.join("build").exists());
+    let system = &run.receipt.identity.system_start_id;
+    let intents = host
+        .read_argentic_publication_intents(system)
+        .await
+        .unwrap();
+    assert_eq!(intents.len(), 1);
+    assert_eq!(intents[0].planned_changes, 2);
+    publication.release();
     let request = server.next().await;
     let messages = request.body["messages"].to_string();
     assert!(messages.contains("Exit status: 0") && messages.contains("/workspace"));
@@ -2962,6 +3222,11 @@ async fn shell_executes_and_stop_reaps_the_namespace_before_physical_end() {
         std::fs::read_to_string(f.workspace.join("output")).unwrap(),
         "sandboxed"
     );
+    assert!(host
+        .read_argentic_publication_intents(system)
+        .await
+        .unwrap()
+        .is_empty());
 
     // Disconnect a native client while approval is open. The broker must
     // close the ticket and let the work continue with no upstream connection.

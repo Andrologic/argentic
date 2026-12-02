@@ -58,7 +58,7 @@ def measure(binary, case, *, ignored=False):
                 "MCP crash ", "MCP SQLite full:",
                 "request history bound:",
                 "compaction reference:",
-                "concurrent runs:", "publication saturation:",
+                "concurrent runs:", "publication saturation:", "publication crash ",
             ))
         ],
     }), flush=True)
@@ -88,6 +88,8 @@ def main():
         "a_write_approval_is_one_shot_and_stop_cancels_the_next_ask",
         "stalled_argentic_streams_leave_other_runs_progressing",
         "stop_delivers_partial_publication_to_the_host",
+        "restart_fences_an_unconfirmed_workspace_publication",
+        "publication_journal_errors_fence_workspace_writes",
         "a_host_restart_interrupts_argentic_runs_and_new_runs_start_fresh",
         "restart_uses_only_a_durably_accepted_argentic_checkpoint",
         "long_session_retains_only_its_latest_checkpoint_payload",

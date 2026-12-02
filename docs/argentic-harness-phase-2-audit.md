@@ -442,8 +442,8 @@ deuxième run atteint le verdict `cancelled`. Seul le premier rapport
 arrive au consommateur. Sur `b48d398`, le lecteur de diagnostics perd
 la preuve du deuxième échec après réouverture.
 
-Après la fin des workers, l’adaptateur conserve une ligne dans la base
-privée par activation qui a connu un échec. Le résumé du deuxième run
+Dans `aff1aee`, après la fin des workers, l’adaptateur conserve une ligne
+dans la base privée par activation qui a connu un échec. Le résumé du deuxième run
 enregistre une publication en échec, un changement appliqué et deux
 changements prévus. La lecture vérifie l’identité de la source, du run
 et de l’activation. Les chemins,
@@ -452,12 +452,9 @@ Les compteurs incluent les échecs dont le détail dépasse le budget du
 rapport. L’insertion et la création du schéma optionnel se font dans une
 transaction. Le validateur accepte aussi le schéma antérieur.
 
-Le worker attend jusqu’à une seconde pour cette écriture. Si le résultat
-du commit reste inconnu ou si l’écriture échoue, l’hôte émet un diagnostic
-avec les compteurs. Une panne avant la collecte du résumé peut encore
-laisser une publication sans preuve. Pour couvrir ce cas, le critère de
-réexamen est un arrêt du processus entre deux changements, suivi de la
-lecture d’une preuve d’exécution incertaine sans relancer le patch.
+Dans cette version, une panne avant la collecte du résumé peut laisser
+une publication sans preuve. Le journal de publication ci-dessous couvre
+cette fenêtre au niveau du processus.
 
 Codex `8727186a0a0e` vérifie le changement partiel dans
 `codex-rs/apply-patch/tests/fixtures/scenarios/015_failure_after_partial_success_leaves_changes`.
@@ -493,6 +490,79 @@ cargo +1.97.1 test --config 'profile.test.package.argentic-runtime.debug=0' \
   --manifest-path crates/argentic-runtime/Cargo.toml --offline --locked --lib \
   stop_delivers_partial_publication_to_the_host -- --nocapture
 ```
+
+## Coupure pendant la publication du workspace
+
+Le harnais planifie les changements et valide les permissions avant de
+publier. Le worker inscrit l’intention dans SQLite avec `synchronous=FULL`
+avant le premier effet. Les outils de fichiers natifs et la publication du
+workspace par le shell utilisent cette frontière. L’intention contient les
+identifiants de corrélation et le nombre de changements prévus. La
+confirmation retire l’intention et ajoute les compteurs d’un éventuel
+échec dans la même transaction. Le canal en mémoire continue de livrer les
+détails disponibles après la fin physique.
+
+Le journal refuse une nouvelle publication pour la même instance si une
+intention reste ouverte. La préparation et la lecture d’un point de
+reprise vérifient également ce registre. Une absence de confirmation
+reste compatible avec zéro changement, un état partiel ou une application
+intégrale. L’hôte expose ce constat via
+`read_argentic_publication_intents`. L’hôte ne rejoue aucune intention au
+redémarrage. Chaque transaction du worker dispose d’un budget d’attente
+d’une seconde. En cas d’échec, la trace utilise les identifiants natifs
+et les compteurs connus.
+
+`restart_fences_an_unconfirmed_workspace_publication` lance un vrai
+sous-processus avec un fournisseur simulé. Le parent le tue au point de
+coupure, rouvre la base et examine les deux fichiers et le journal. Le
+test essaie de reprendre le point enregistré avant le patch et exige un
+refus. `publication_journal_errors_fence_workspace_writes` vise séparément
+les erreurs SQLite à l’ouverture et à la clôture de l’intention. Cette
+régression exige zéro fichier quand l’ouverture échoue et vérifie que
+l’intention non clôturée empêche une nouvelle écriture dans l’activation
+suivante de la même instance. Le test shell retient le worker juste après
+la confirmation de l’intention. Les deux fichiers à publier sont encore
+absents à cette frontière.
+
+| Coupure | Fichiers appliqués sur deux | Intentions retrouvées | Reprise du point précédent |
+| --- | ---: | ---: | --- |
+| Avant l’intention | 0 | 0 | Refusée |
+| Après l’intention | 0 | 1 | Refusée |
+| Entre les deux écritures | 1 | 1 | Refusée |
+| Après confirmation | 2 | 0 | Refusée |
+
+Sur Linux ARM64 avec Rust 1.97.1, le fournisseur simulé reçoit 4 219
+octets pour la première activation et 4 787 pour l’activation du patch
+à chacun des quatre points. Les trois répétitions du corpus reproduisent
+les quatre résultats en 5,69 à 5,87 s, avec un pic RSS de 64 568 à 64 960 Kio.
+Chaque barrière est attendue au plus 15 secondes. Le scénario concurrent
+à graine 41 livre encore six écritures et huit arrêts physiques, avec
+89 842 octets fournisseur et des délais Stop p50/p95 de 1 015/4 225 ms
+sur cette exécution.
+
+Les six tests ciblés du runtime et les quatre tests de mutation et de
+rapports du harnais passent. Bubblewrap vérifie les 14 tests shell du
+runtime, la saturation du canal de rapports et les 24 tests d’outils.
+
+```sh
+cargo +1.97.1 test --config 'profile.test.package.argentic-runtime.debug=0' \
+  --manifest-path crates/argentic-runtime/Cargo.toml --offline --locked --lib \
+  -- restart_fences_an_unconfirmed_workspace_publication \
+  publication_journal_errors_fence_workspace_writes --nocapture --test-threads=1
+```
+
+OpenCode `dc390b6a040e` propose une restauration explicite des fichiers
+dans `packages/core/src/session/revert.ts`. Le test `restores the other
+files when removing one path fails` dans `packages/core/test/snapshot.test.ts`
+vérifie la restauration d’un fichier éligible malgré une suppression
+impossible. Ce scénario vérifie la restauration à partir d’un instantané
+Git. La coupure de processus et la présence d’une intention ouverte sont
+les critères du test Argentic.
+
+La vérification porte sur la coupure du processus. Le redémarrage après
+perte d’alimentation et la persistance des entrées de répertoire restent
+à mesurer. Les effets réseau et les autres effets externes d’une commande
+shell relèvent de leurs propres garanties.
 
 ## Empreinte durable des sessions longues
 

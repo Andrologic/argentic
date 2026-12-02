@@ -33,7 +33,9 @@ use std::{
 };
 use tokio::sync::{oneshot, OwnedRwLockReadGuard, RwLock};
 
-pub use crate::agsdl_host_argentic030::session::ArgenticSessionCheckpoint;
+pub use crate::agsdl_host_argentic030::{
+    publication::ArgenticPublicationIntent, session::ArgenticSessionCheckpoint,
+};
 pub use argentic_harness::tools::PublicationSummary;
 
 /// A durable HTTP tool dispatch intent without locally confirmed settlement.
@@ -822,6 +824,15 @@ impl Host {
     pub async fn preflight(&self, entry: Option<&EngineEntry>, allow_codex: bool) -> Result<Value> {
         self.preflight_with_harnesses(entry, &codex_opt_in(allow_codex))
             .await
+    }
+
+    /// Reads workspace publications whose final outcome was not recorded.
+    pub async fn read_argentic_publication_intents(
+        &self,
+        system_start_id: &str,
+    ) -> Result<Vec<ArgenticPublicationIntent>> {
+        let identity = self.current_run_identity(system_start_id).await?;
+        crate::agsdl_host_argentic030::publication::read_intents(&self.pool, &identity).await
     }
 
     pub async fn preflight_with_harnesses(
