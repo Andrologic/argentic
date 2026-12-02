@@ -100,7 +100,55 @@ vérifie que seul le premier historique subsiste à la réouverture et
 qu’un démarrage ordinaire reste indépendant. La lecture explicite vérifie
 le résultat accepté et sa preuve de fin physique. Elle refuse un point
 ancien pour la même instance ou issu d’un run dont un travail physique
-reste sans preuve de fin. Le chargement au démarrage reste à implémenter.
+reste sans preuve de fin.
+
+L’API Rust `Host::start_with_argentic_session_checkpoint` associe la
+référence au reçu Start. Une répétition avec la même référence renvoie ce
+reçu. Modifier ou omettre la référence pour la même demande provoque un
+conflit. Le point doit appartenir à la même révision, à la même portée de
+travail et à la même configuration de permissions et de fournisseur.
+L’hôte crée un run avec sa propre identité et charge la conversation au
+premier travail qui correspond à l’agent et au sélecteur d’instance. Les
+instructions système, les permissions et les approbations sont celles de
+la nouvelle admission. Le run suit les routes de son entrée actuelle.
+Si aucune activation ne correspond, aucun travail ne reçoit l’historique.
+
+Le stockage exige une fin du harnais, des workers joints et une fermeture
+confirmée des outils, ainsi qu’une chaîne de travaux terminés avec des
+points de reprise précédents pour la même instance. Une publication
+partielle signalée ou une annulation dans cette chaîne empêche le stockage
+d’un prochain point pour l’instance. La continuité en mémoire suit les
+règles du run courant. Il reste à tester les coupures après l’effet et
+avant l’enregistrement de sa preuve, ainsi que l’issue incertaine d’un
+appel MCP distant à cette frontière.
+
+Codex, révision `8727186a0a`, lie aussi certaines sessions CLI à leur
+compte ou espace ChatGPT dans
+`codex-rs/app-server/src/request_processors/thread_resume_account.rs`.
+Le test `thread_resume_account_check` de
+`codex-rs/app-server/tests/suite/v2/thread_resume_account_tests.rs` couvre
+un changement d’espace et un compte identique. Ce contrôle est réservé
+aux sessions étiquetées et à l’authentification ChatGPT. Dans Argentic,
+le point de reprise identifie la configuration du fournisseur. Une clé
+chargée depuis l’environnement peut changer sous le même nom. Il reste
+à lier la restauration à une identité de compte vérifiable ou à
+refuser l’envoi si cette identité est incertaine.
+
+## Vérification de la reprise
+
+Sur Linux ARM64, 78 tests de l’hôte passent hors shell, dont la reprise
+après réouverture, l’isolation des instances nommées, les demandes Start
+répétées, le refus après interruption d’un travail et la réapprobation
+d’une écriture identique. Les tests utilisent des fournisseurs simulés.
+
+Sur le même runner, trois des quatorze tests shell passent et les onze
+autres échouent à l’initialisation de Bubblewrap. Le compte hébergeait
+1 279 tâches. Une commande `true` avec les mêmes options de namespace
+réussit sans la limite de processus du harnais. Elle retourne
+`Resource temporarily unavailable` avec `RLIMIT_NPROC=1024`. Le résultat
+confirme une dépendance à la charge de l’UID hôte. Les tests de bout en
+bout demandent un runner avec un UID sous cette limite. macOS et Windows
+restent à vérifier pour ce changement.
 
 Le décodage de l’historique inactif avait une limite sur les messages
 conservés, mais aucune sur la taille du JSON après décompression. Le

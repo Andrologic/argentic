@@ -635,7 +635,8 @@ async fn queues_works_on_one_named_instance_and_isolates_other_names() {
     let host = open(&f, false)
         .await
         .with_argentic(server.config(None))
-        .unwrap();
+        .unwrap()
+        .with_argentic_session_checkpoints();
     let run = start(&host).await;
     let result = json!({"results":{"report":{"body":"first alpha result"}}});
     server.next().await.tool(
@@ -663,7 +664,137 @@ async fn queues_works_on_one_named_instance_and_isolates_other_names() {
     other.tool("agsdl_submit_result", result);
     let state = finish(&host, &run).await;
     assert_eq!(state["verdict"], "succeeded", "{state}");
+    let alpha = state["activations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|work| work["step"] == json!(["two"]))
+        .unwrap();
+    let checkpoint = ArgenticSessionCheckpoint {
+        system_start_id: run.receipt.identity.system_start_id.clone(),
+        activation_id: alpha["id"].as_str().unwrap().into(),
+    };
+    let mut resume_entry = entry().unwrap();
+    resume_entry.delivery_id = "resumed-entry".into();
     close(&host).await;
+    drop(host);
+
+    let original_policy = std::fs::read(&f.policy).unwrap();
+    let mut policy: Policy = serde_json::from_slice(&original_policy).unwrap();
+    policy.read_only = true;
+    let restricted = serde_json::to_vec(&policy).unwrap();
+    std::fs::write(&f.policy, &restricted).unwrap();
+    let restricted_host = Host::open(
+        &f.data,
+        &f.workspace,
+        &f.source,
+        &f.policy,
+        &digest(restricted),
+    )
+    .await
+    .unwrap()
+    .with_argentic(server.config(None))
+    .unwrap();
+    let error = restricted_host
+        .start_with_argentic_session_checkpoint(
+            "resume".into(),
+            Some(resume_entry.clone()),
+            &opt_in(),
+            checkpoint.clone(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "ARGENTIC_SESSION_CONTEXT_CHANGED");
+    close(&restricted_host).await;
+    drop(restricted_host);
+    std::fs::write(&f.policy, original_policy).unwrap();
+
+    let reopened = open(&f, false)
+        .await
+        .with_argentic(server.config(None))
+        .unwrap();
+    let resumed = reopened
+        .start_with_argentic_session_checkpoint(
+            "resume".into(),
+            Some(resume_entry.clone()),
+            &opt_in(),
+            checkpoint.clone(),
+        )
+        .await
+        .unwrap();
+    let retry = reopened
+        .start_with_argentic_session_checkpoint(
+            "resume".into(),
+            Some(resume_entry.clone()),
+            &opt_in(),
+            checkpoint.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(retry.receipt, resumed.receipt);
+    assert_ne!(
+        resumed.receipt.identity.system_start_id,
+        run.receipt.identity.system_start_id
+    );
+    assert_eq!(
+        reopened
+            .start_with_harnesses("resume".into(), Some(resume_entry.clone()), &opt_in())
+            .await
+            .unwrap_err()
+            .code,
+        "CORRELATION"
+    );
+    assert_eq!(
+        reopened
+            .start_with_argentic_session_checkpoint(
+                "resume".into(),
+                Some(resume_entry),
+                &opt_in(),
+                ArgenticSessionCheckpoint {
+                    activation_id: "different-checkpoint".into(),
+                    ..checkpoint
+                },
+            )
+            .await
+            .unwrap_err()
+            .code,
+        "CORRELATION"
+    );
+
+    let lead = server.next().await;
+    assert!(!lead.body["messages"]
+        .to_string()
+        .contains("first alpha result"));
+    let result = json!({"results":{"report":{"body":"new run result"}}});
+    lead.tool("agsdl_submit_result", result.clone());
+    let first = server.next().await;
+    let restored = first.body["messages"].to_string();
+    assert!(restored.contains("first alpha result"), "{restored}");
+    assert_eq!(
+        first.body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["role"] == "system")
+            .count(),
+        1
+    );
+    first.tool("agsdl_submit_result", result.clone());
+    let second = server.next().await;
+    let continued = second.body["messages"].to_string();
+    assert_eq!(
+        continued.matches("first alpha result").count(),
+        restored.matches("first alpha result").count()
+    );
+    assert!(continued.contains("new run result"), "{continued}");
+    second.tool("agsdl_submit_result", result.clone());
+    let other = server.next().await;
+    assert!(!other.body["messages"]
+        .to_string()
+        .contains("first alpha result"));
+    other.tool("agsdl_submit_result", result);
+    assert_eq!(finish(&reopened, &resumed).await["verdict"], "succeeded");
+    close(&reopened).await;
 }
 
 #[tokio::test]
@@ -683,7 +814,8 @@ async fn remaining_stop_joins_a_work_and_keeps_its_shared_conversation() {
     let host = open(&f, false)
         .await
         .with_argentic(server.config(None))
-        .unwrap();
+        .unwrap()
+        .with_argentic_session_checkpoints();
     let run = start(&host).await;
     let result = json!({"results":{"report":{"body":"done"}}});
     server
@@ -728,6 +860,22 @@ async fn remaining_stop_joins_a_work_and_keeps_its_shared_conversation() {
     resumed.tool("agsdl_submit_result", result);
     let state = finish(&host, &run).await;
     assert_eq!(state["verdict"], "succeeded", "{state}");
+    let activation = state["activations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|work| work["step"] == json!(["resume"]))
+        .unwrap();
+    assert_eq!(
+        host.read_argentic_session_checkpoint(
+            &run.receipt.identity.system_start_id,
+            activation["id"].as_str().unwrap(),
+        )
+        .await
+        .unwrap_err()
+        .code,
+        "ARGENTIC_SESSION_CHECKPOINT_UNAVAILABLE"
+    );
     close(&host).await;
 }
 
@@ -1031,6 +1179,19 @@ async fn a_host_restart_interrupts_argentic_runs_and_new_runs_start_fresh() {
         .await
         .unwrap_err();
     assert_eq!(interrupted.code, "ARGENTIC_SESSION_CHECKPOINT_UNAVAILABLE");
+    let refused = host
+        .start_with_argentic_session_checkpoint(
+            "resume-interrupted".into(),
+            entry(),
+            &opt_in(),
+            ArgenticSessionCheckpoint {
+                system_start_id: state["identity"]["systemStartId"].as_str().unwrap().into(),
+                activation_id: rows[0].0.clone(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "ARGENTIC_SESSION_CHECKPOINT_UNAVAILABLE");
     let host = host.with_argentic_session_checkpoints();
     let mut fresh_entry = entry().unwrap();
     fresh_entry.delivery_id = "after-restart-entry".into();
@@ -1665,6 +1826,103 @@ async fn a_write_approval_is_one_shot_and_stop_cancels_the_next_ask() {
     let page = host.humans(scope, None).await.unwrap();
     assert!(page.requests.iter().all(|request| request.status != "open"));
     close(&host).await;
+}
+
+#[tokio::test]
+async fn resumed_conversation_requires_a_new_approval_for_the_same_write() {
+    let mut server = Server::start().await;
+    let mut doc = document();
+    doc["flow"]["steps"]["read"]
+        .as_object_mut()
+        .unwrap()
+        .remove("instance");
+    doc["agents"]["worker"]["permissions"] = json!({"preset":"workspace","reviewer":"person","rules":[
+        forbid_shell(), {"action":"write","match":"reviewed","effect":"ask"}
+    ]});
+    let f = Fixture::new(&doc.to_string());
+    let host = open(&f, false)
+        .await
+        .with_argentic(server.config(None))
+        .unwrap()
+        .with_argentic_session_checkpoints();
+    let run = start(&host).await;
+    let scope = persistence::public030::HumanScope030 {
+        system_start_id: run.receipt.identity.system_start_id.clone(),
+        source: run.capture.source.clone(),
+    };
+    let args = json!({"path":"reviewed","content":"first authorized write"});
+    server.next().await.tool("write", args.clone());
+    let approved = pending_ask(&host, &scope).await;
+    host.submit_person(HumanSubmission {
+        scope,
+        request_id: approved.id.clone(),
+        expected_revision: approved.revision,
+        answer: api::HumanAnswer030::Decision {
+            decision: "yes".into(),
+            comment: String::new(),
+        },
+    })
+    .await
+    .unwrap();
+    submit_done(server.next().await);
+    let state = finish(&host, &run).await;
+    assert_eq!(state["verdict"], "succeeded");
+    let path = f.workspace.join("reviewed");
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "first authorized write"
+    );
+    close(&host).await;
+    drop(host);
+    std::fs::remove_file(&path).unwrap();
+
+    let reopened = open(&f, false)
+        .await
+        .with_argentic(server.config(None))
+        .unwrap();
+    let mut resume_entry = entry().unwrap();
+    resume_entry.delivery_id = "resumed-review-entry".into();
+    let resumed = reopened
+        .start_with_argentic_session_checkpoint(
+            "resume-reviewed".into(),
+            Some(resume_entry),
+            &opt_in(),
+            ArgenticSessionCheckpoint {
+                system_start_id: run.receipt.identity.system_start_id,
+                activation_id: state["activations"][0]["id"].as_str().unwrap().into(),
+            },
+        )
+        .await
+        .unwrap();
+    let provider = server.next().await;
+    assert!(provider.body["messages"]
+        .to_string()
+        .contains("first authorized write"));
+    assert!(!path.exists());
+    provider.tool("write", args);
+    let scope = persistence::public030::HumanScope030 {
+        system_start_id: resumed.receipt.identity.system_start_id.clone(),
+        source: resumed.capture.source.clone(),
+    };
+    let pending = pending_ask(&reopened, &scope).await;
+    assert_ne!(pending.id, approved.id);
+    assert!(!path.exists());
+    reopened
+        .submit_person(HumanSubmission {
+            scope,
+            request_id: pending.id,
+            expected_revision: pending.revision,
+            answer: api::HumanAnswer030::Decision {
+                decision: "no".into(),
+                comment: String::new(),
+            },
+        })
+        .await
+        .unwrap();
+    submit_done(server.next().await);
+    assert_eq!(finish(&reopened, &resumed).await["verdict"], "succeeded");
+    assert!(!path.exists());
+    close(&reopened).await;
 }
 
 #[tokio::test]

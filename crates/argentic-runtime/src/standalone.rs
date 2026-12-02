@@ -2,6 +2,7 @@
 //! Loading inputs never starts a provider. Only explicit preflight/Start may
 //! observe a registered harness with the caller's explicit opt-in.
 use crate::{
+    agsdl_host_argentic030::session::{prepare_resume, SessionResume},
     api::{self, HumanSubmission, StartSession, StreamTasks},
     host::{
         ActionPolicyLease, ActionPolicySource, HostContext, HostPolicyLease, PolicyFuture,
@@ -31,6 +32,8 @@ use std::{
     sync::{atomic::AtomicBool, Arc, Mutex},
 };
 use tokio::sync::{oneshot, OwnedRwLockReadGuard, RwLock};
+
+pub use crate::agsdl_host_argentic030::session::ArgenticSessionCheckpoint;
 
 #[cfg(windows)]
 pub(crate) mod windows_storage;
@@ -771,6 +774,32 @@ impl Host {
         entry: Option<EngineEntry>,
         allowed_harnesses: &BTreeSet<String>,
     ) -> Result<RetainedStart030> {
+        self.start_with_context(request_id, entry, allowed_harnesses, None)
+            .await
+    }
+
+    /// Start a new run with conversation context for the first matching
+    /// continuous Argentic instance. The checkpoint must belong to this
+    /// source and the captured scope, policy and harness catalogue must match.
+    /// Retries with the same request ID must name the same checkpoint.
+    pub async fn start_with_argentic_session_checkpoint(
+        &self,
+        request_id: String,
+        entry: Option<EngineEntry>,
+        allowed_harnesses: &BTreeSet<String>,
+        checkpoint: ArgenticSessionCheckpoint,
+    ) -> Result<RetainedStart030> {
+        self.start_with_context(request_id, entry, allowed_harnesses, Some(checkpoint))
+            .await
+    }
+
+    async fn start_with_context(
+        &self,
+        request_id: String,
+        entry: Option<EngineEntry>,
+        allowed_harnesses: &BTreeSet<String>,
+        checkpoint: Option<ArgenticSessionCheckpoint>,
+    ) -> Result<RetainedStart030> {
         // The worker owns the lock and the Start session through COMMIT and
         // supervisor attachment, even when the caller drops the reply future.
         let owner = Self {
@@ -786,7 +815,13 @@ impl Host {
         let (mut reply, result) = oneshot::channel();
         tokio::spawn(async move {
             let outcome = owner
-                .start_owned(request_id, entry, &allowed_harnesses, &mut reply)
+                .start_owned(
+                    request_id,
+                    entry,
+                    &allowed_harnesses,
+                    checkpoint,
+                    &mut reply,
+                )
                 .await;
             let _ = reply.send(outcome);
         });
@@ -804,6 +839,7 @@ impl Host {
         request_id: String,
         entry: Option<EngineEntry>,
         allowed_harnesses: &BTreeSet<String>,
+        checkpoint: Option<ArgenticSessionCheckpoint>,
         reply: &mut oneshot::Sender<Result<RetainedStart030>>,
     ) -> Result<RetainedStart030> {
         let session = self.engine.begin_start().await?;
@@ -821,6 +857,7 @@ impl Host {
             capture: Mutex::new(None),
             committing: Mutex::new(None),
             allowed_harnesses,
+            checkpoint,
         };
         let reconciled = if self
             .engine
@@ -1042,6 +1079,7 @@ struct Start<'a> {
     capture: Mutex<Option<StartCapture030>>,
     committing: Mutex<Option<FlowIdentity030>>,
     allowed_harnesses: &'a BTreeSet<String>,
+    checkpoint: Option<ArgenticSessionCheckpoint>,
 }
 impl Start<'_> {
     async fn read_settled(&self, request: &EngineStartRequest) -> Result<Option<RetainedStart030>> {
@@ -1120,6 +1158,18 @@ impl StartAuthority030 for Start<'_> {
     fn commit_acknowledged(&self, r: &EngineStartRequest, id: &FlowIdentity030) {
         self.session.commit_acknowledged(r, id)
     }
+    fn verify_retained(&self, capture: &StartCapture030) -> Result<()> {
+        let private: Value = serde_json::from_str(&capture.private_capture_json)?;
+        let retained = SessionResume::from_capture(&private)?;
+        if self.checkpoint.as_ref() != retained.as_ref().map(|resume| &resume.checkpoint) {
+            return Err(failure(
+                "CORRELATION",
+                "requestId",
+                "Conflicting Argentic checkpoint for retained Start request",
+            ));
+        }
+        Ok(())
+    }
     async fn capture(&self, r: &EngineStartRequest) -> Result<StartCapture030> {
         let p = self
             .host
@@ -1137,13 +1187,29 @@ impl StartAuthority030 for Start<'_> {
             .as_str()
             .ok_or_else(|| failure("CORRELATION", "plan", "Compiled plan absent"))?;
         let plan_value: Value = serde_json::from_str(plan)?;
-        let capture=StartCapture030 {
-            identity:FlowIdentity030 {system_start_id:uuid::Uuid::new_v4().to_string(),flow_invocation_id:uuid::Uuid::new_v4().to_string(),snapshot_id:uuid::Uuid::new_v4().to_string(),epoch:uuid::Uuid::new_v4().to_string()},
-            source:inputs.source.clone(),versions:serde_json::from_value(plan_value["versions"].clone())?,authored_source:inputs.opened.authored_json().to_owned(),compiled_plan_json:plan.into(),
-            registry_json:p.result["capturedRegistryJson"].as_str().ok_or_else(||failure("CORRELATION","registry","Captured registry absent"))?.into(),
-            private_capture_json:json!({"format":"macro-native-flow-capture/030","generation":p.generation,
-                "callScopeJson":p.scope.to_string(),"callPermissionsJson":p.permissions.to_string(),"nativeCatalogueJson":p.observation.to_string(),
-                "displayCardsJson":"[]","associations":r.associations,"entryUnassessed":p.result["entryValidation"]["unassessed"]}).to_string(),
+        let mut private = json!({"format":"macro-native-flow-capture/030","generation":p.generation,
+            "callScopeJson":p.scope.to_string(),"callPermissionsJson":p.permissions.to_string(),"nativeCatalogueJson":p.observation.to_string(),
+            "displayCardsJson":"[]","associations":r.associations,"entryUnassessed":p.result["entryValidation"]["unassessed"]});
+        if let Some(checkpoint) = &self.checkpoint {
+            let resume = prepare_resume(&self.host.pool, &r.source, &private, checkpoint).await?;
+            private[SessionResume::CAPTURE_KEY] = serde_json::to_value(resume)?;
+        }
+        let capture = StartCapture030 {
+            identity: FlowIdentity030 {
+                system_start_id: uuid::Uuid::new_v4().to_string(),
+                flow_invocation_id: uuid::Uuid::new_v4().to_string(),
+                snapshot_id: uuid::Uuid::new_v4().to_string(),
+                epoch: uuid::Uuid::new_v4().to_string(),
+            },
+            source: inputs.source.clone(),
+            versions: serde_json::from_value(plan_value["versions"].clone())?,
+            authored_source: inputs.opened.authored_json().to_owned(),
+            compiled_plan_json: plan.into(),
+            registry_json: p.result["capturedRegistryJson"]
+                .as_str()
+                .ok_or_else(|| failure("CORRELATION", "registry", "Captured registry absent"))?
+                .into(),
+            private_capture_json: private.to_string(),
         };
         start030::validate_capture(r, &capture)?;
         *self

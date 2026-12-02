@@ -85,6 +85,10 @@ pub trait StartAuthority030: Authority030 {
         false
     }
     async fn capture(&self, request: &EngineStartRequest) -> Result<StartCapture030>;
+    /// Check host-specific immutable inputs before replaying a retained Start.
+    fn verify_retained(&self, _capture: &StartCapture030) -> Result<()> {
+        Ok(())
+    }
     async fn lock_source(&self, request: &EngineStartRequest) -> Result<Self::SourceGuard>;
     async fn bind_capture_tx(
         &self,
@@ -228,6 +232,7 @@ async fn lookup_tx<A: StartAuthority030, H: StartIntentHook + ?Sized>(
         ));
     }
     validate_capture(request, &capture)?;
+    authority.verify_retained(&capture)?;
     authority
         .owner(db, &receipt.identity)
         .await
