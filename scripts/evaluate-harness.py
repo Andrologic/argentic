@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""Run Argentic's local harness corpus and print one JSON record per case."""
+
+import json
+import os
+from pathlib import Path
+import platform
+import subprocess
+import tempfile
+
+
+ROOT = Path(__file__).resolve().parents[1]
+RUNTIME_TESTS = "standalone::tests::argentic_tests::"
+
+
+def build(crate, target, flag):
+    command = [
+        "cargo", "test", "--offline", "--locked", "--no-run",
+        "--message-format=json", "--manifest-path", str(ROOT / "crates" / crate / "Cargo.toml"),
+        *flag,
+    ]
+    output = subprocess.run(command, cwd=ROOT, check=True, stdout=subprocess.PIPE, text=True)
+    for line in output.stdout.splitlines():
+        event = json.loads(line)
+        if (
+            event.get("reason") == "compiler-artifact"
+            and event["target"]["name"] == target
+            and event.get("executable")
+        ):
+            return event["executable"]
+    raise RuntimeError(f"No test executable reported for {crate}/{target}")
+
+
+def measure(binary, case, *, ignored=False):
+    env = {**os.environ, "ARGENTIC_PERF_REPORT_ONLY": "1", "LC_ALL": "C"}
+    with tempfile.TemporaryDirectory(prefix="argentic-evaluation-") as directory:
+        metrics = Path(directory) / "metrics"
+        command = [
+            "/usr/bin/time", "-f", "%e %M", "-o", str(metrics),
+            binary, "--exact", case, "--test-threads=1", "--nocapture",
+        ]
+        if ignored:
+            command.append("--ignored")
+        run = subprocess.run(command, cwd=ROOT, env=env, capture_output=True, text=True)
+        if run.returncode or "1 passed; 0 failed" not in run.stdout:
+            raise RuntimeError(f"{case} did not pass\n{run.stdout}\n{run.stderr}")
+        elapsed, peak_rss = metrics.read_text().split()
+    print(json.dumps({
+        "case": case,
+        "passed": True,
+        "elapsed_seconds": float(elapsed),
+        "peak_rss_kib": int(peak_rss),
+        "measurements": [
+            line for line in run.stdout.splitlines()
+            if line.startswith(("shell staging ", "scripted harness turn:"))
+            or " ... shell staging " in line
+            or " ... scripted harness turn:" in line
+        ],
+    }), flush=True)
+
+
+def main():
+    if platform.system() != "Linux":
+        raise SystemExit("Local measurements require Linux and GNU time at /usr/bin/time.")
+    print(json.dumps({
+        "environment": platform.platform(),
+        "revision": subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True,
+        ).strip(),
+        "provider": "synthetic loopback",
+        "model_token_measurements": None,
+        "staging_files": int(os.environ.get("ARGENTIC_BENCH_FILES", 20_000)),
+        "staging_bytes_per_file": int(os.environ.get("ARGENTIC_BENCH_FILE_SIZE", 10_000)),
+    }), flush=True)
+    runtime = build("argentic-runtime", "argentic_runtime", ["--lib"])
+    for case in (
+        "reads_and_submits_schema_valid_result",
+        "compaction_summarizes_old_turns_and_preserves_the_active_wire_prefix",
+        "a_write_approval_is_one_shot_and_stop_cancels_the_next_ask",
+        "agent_mcp_stops_discovery_when_the_combined_catalogue_is_too_large",
+    ):
+        measure(runtime, RUNTIME_TESTS + case)
+    engine = build("argentic-harness", "engine", ["--test", "engine"])
+    measure(engine, "scripted_turn_overhead", ignored=True)
+    harness = build("argentic-harness", "argentic_harness", ["--lib"])
+    measure(harness, "tools::shell::workspace::tests::shell_staging", ignored=True)
+
+
+if __name__ == "__main__":
+    main()
