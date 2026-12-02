@@ -370,7 +370,9 @@ fn run(
                 ))?;
             recheck_shell(&publication, &args.command, approved_by)?;
             let mut pending = Vec::new();
-            for (root, (snapshot, write)) in registry.roots.iter().zip(&mut snapshots) {
+            for (index, (root, (snapshot, write))) in
+                registry.roots.iter().zip(&mut snapshots).enumerate()
+            {
                 if *write {
                     let changes = snapshot
                         .changes(root, cancel, |path| {
@@ -381,7 +383,7 @@ fn run(
                             })
                         })
                         .map_err(|error| format!("Shell workspace publication: {error}"))?;
-                    pending.extend(changes.into_iter().map(|change| (root, change)));
+                    pending.extend(changes.into_iter().map(|change| (index, root, change)));
                 }
             }
             Ok((outcome, publication, pending))
@@ -395,12 +397,13 @@ fn run(
         }
         let result = cleanup_result(result, cleanup_errors)?;
         let (outcome, _publication, pending) = result;
-        let total = pending.len();
-        for (index, (root, change)) in pending.into_iter().enumerate() {
-            change.apply(root, cancel).map_err(|error| {
-                format!("Shell workspace publication: Published {index} of {total} file changes: {error}")
-            })?;
-        }
+        super::mutation::publish_changes(
+            pending
+                .iter()
+                .map(|(index, root, change)| (*index, *root, change)),
+            cancel,
+        )
+        .map_err(|error| format!("Shell workspace publication: {error}"))?;
         Ok(outcome)
     }
     #[cfg(not(any(

@@ -239,7 +239,10 @@ file I/O and publication. List, glob and grep check each discovered path
 against the policy held by the lease. A patch validates its whole plan
 before changing files.
 An I/O failure during publication can leave some files changed, and the reply
-reports how many changes were applied. Parent directories must already exist.
+reports the applied paths and the path at which publication stopped, with each
+root identified by its index. The same report applies to shell publication.
+If cleanup fails after a file is already published, the report includes that file
+among the applied paths. Parent directories must already exist.
 
 ## Planning, review and delegation
 

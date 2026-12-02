@@ -713,7 +713,7 @@ impl Registry {
         tracker
             .spawn_blocking(move || {
                 let (_guards, _workspace, _policy) = (guards, workspace, policy);
-                let text = mutation.run(&registry.roots[index], &cancel)?;
+                let text = mutation.run(&registry.roots[index], index, &cancel)?;
                 output
                     .paginate(&text, &call.id, None, None)
                     .map_err(|error| error.to_string())
