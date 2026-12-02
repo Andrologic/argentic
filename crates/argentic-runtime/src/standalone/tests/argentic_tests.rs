@@ -938,8 +938,79 @@ async fn check_delivery_backlog(limited: bool) {
 }
 
 #[tokio::test]
+async fn stop_joins_live_work_when_input_history_is_damaged() {
+    let mut server = Server::start().await;
+    let mut doc = document();
+    doc.as_object_mut().unwrap().remove("flow");
+    let fixture = Fixture::new(&doc.to_string());
+    let host = open(&fixture, false)
+        .await
+        .with_argentic(server.config(None))
+        .unwrap();
+    let run = host
+        .start_with_harnesses("start".into(), None, &opt_in())
+        .await
+        .unwrap();
+    let identity = &run.receipt.identity;
+    let accepted = host
+        .deliver(api::DeliveryRequest030 {
+            scope: api::RuntimeProjectionScope030 {
+                system_start_id: identity.system_start_id.clone(),
+                source: run.capture.source.clone(),
+                snapshot_id: identity.snapshot_id.clone(),
+            },
+            delivery_id: "work".into(),
+            agent_name: "worker".into(),
+            instance: None,
+            delivery: "queue".into(),
+            message_json: json!({"prompt": "original-input ".repeat(128)}).to_string(),
+        })
+        .await
+        .unwrap();
+    let (drop_marker, stream_closed) = oneshot::channel::<()>();
+    let body = futures::stream::once(async move {
+        let _keep = drop_marker;
+        std::future::pending::<std::io::Result<String>>().await
+    });
+    server
+        .next()
+        .await
+        .send(StatusCode::OK, Body::from_stream(body), "text/event-stream");
+    assert_eq!(
+        sqlx::query("UPDATE engine_flow030_events SET event_json=replace(event_json,'original-input','damaged-input') WHERE system_id=? AND event_id=?")
+            .bind(&identity.system_start_id)
+            .bind(accepted.event_id)
+            .execute(&host.pool)
+            .await
+            .unwrap()
+            .rows_affected(),
+        1
+    );
+    host.stop(EngineStopRequest {
+        request_id: "stop-damaged-history".into(),
+        system_start_id: identity.system_start_id.clone(),
+        activation_id: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(finish(&host, &run).await["verdict"], "cancelled");
+    assert!(tokio::time::timeout(WAIT_FOR, stream_closed)
+        .await
+        .unwrap()
+        .is_err());
+    close(&host).await;
+    let replay = persistence::replay_verify030::verify_path030(
+        &fixture.data.join("engine.sqlite"),
+        &identity.system_start_id,
+        &identity.flow_invocation_id,
+    )
+    .await;
+    assert_eq!(replay.divergence.unwrap().field, "state.events.fingerprint");
+}
+
+#[tokio::test]
 async fn long_mailbox_run_keeps_completed_journal_replayable() {
-    const ROUNDS: usize = 18;
+    const ROUNDS: usize = 30;
     let mut server = Server::start().await;
     let mut doc = document();
     doc.as_object_mut().unwrap().remove("flow");
@@ -1005,6 +1076,13 @@ async fn long_mailbox_run_keeps_completed_journal_replayable() {
     .fetch_one(&host.pool)
     .await
     .unwrap();
+    let state_bytes: i64 = sqlx::query_scalar(
+        "SELECT length(CAST(state_json AS BLOB)) FROM engine_flow030_runs WHERE system_id=?",
+    )
+    .bind(&identity.system_start_id)
+    .fetch_one(&host.pool)
+    .await
+    .unwrap();
 
     provider_bytes += request.body.to_string().len();
     let (drop_marker, stream_closed) = oneshot::channel::<()>();
@@ -1043,6 +1121,9 @@ async fn long_mailbox_run_keeps_completed_journal_replayable() {
     .await;
     assert!(replay.ok, "{:?}", replay.divergence);
     close(&reopened).await;
+    let db_bytes = std::fs::metadata(fixture.data.join("engine.sqlite"))
+        .unwrap()
+        .len();
     let percentile = |window: &[u128], percentile: usize| {
         let mut samples = window.to_vec();
         samples.sort_unstable();
@@ -1051,7 +1132,7 @@ async fn long_mailbox_run_keeps_completed_journal_replayable() {
     let first = &latencies[..6];
     let last = &latencies[ROUNDS - 6..];
     println!(
-        "long mailbox: completed={ROUNDS} events={} journalBytes={} firstP50Ms={} firstP95Ms={} lastP50Ms={} lastP95Ms={} stopMs={stop_ms} providerBytes={provider_bytes}",
+        "long mailbox: completed={ROUNDS} events={} journalBytes={} stateBytes={state_bytes} dbBytes={db_bytes} firstP50Ms={} firstP95Ms={} lastP50Ms={} lastP95Ms={} stopMs={stop_ms} providerBytes={provider_bytes}",
         journal_size.0, journal_size.1,
         percentile(first, 50), percentile(first, 95),
         percentile(last, 50), percentile(last, 95),

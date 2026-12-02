@@ -1,10 +1,11 @@
 //! Durable reducer boundary. Only the native host may construct events or implement
 //! authority checks. Every entry point requires an existing BEGIN IMMEDIATE transaction.
 use super::flow030::{
-    reduce, FlowEffect030, FlowEffectKind030, FlowEvent030, FlowEventKind030, FlowIdentity030,
-    FlowInputError030, FlowPlan030, FlowReceipt030, FlowState030,
+    reduce, EventRecord030, FlowEffect030, FlowEffectKind030, FlowEvent030, FlowEventKind030,
+    FlowIdentity030, FlowInputError030, FlowPlan030, FlowReceipt030, FlowState030,
 };
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use sqlx::{sqlite::SqliteRow, Row, SqliteConnection};
 use std::{collections::BTreeMap, future::Future, pin::Pin};
 
@@ -74,6 +75,68 @@ pub(crate) struct DispatchView030 {
     pub effects: Vec<Value>,
 }
 
+// Large input events keep their complete body in the accepted event journal.
+// The state keeps the receipt and independently binds the original JSON bytes.
+const INPUT_EVENT_FINGERPRINT_MIN_BYTES: usize = 1024;
+const INPUT_EVENT_FINGERPRINT_PREFIX: &str = "\"sha256:";
+
+pub(crate) fn is_input_event_fingerprint(event_json: &str) -> bool {
+    event_json.starts_with(INPUT_EVENT_FINGERPRINT_PREFIX)
+}
+
+pub(crate) fn input_event_fingerprint(event: &FlowEvent030, raw: &str) -> Option<String> {
+    (raw.len() >= INPUT_EVENT_FINGERPRINT_MIN_BYTES
+        && matches!(
+            event.kind,
+            FlowEventKind030::Enter { .. } | FlowEventKind030::Deliver { .. }
+        ))
+    .then(|| fingerprint(raw))
+}
+
+fn fingerprint(raw: &str) -> String {
+    format!(
+        "{INPUT_EVENT_FINGERPRINT_PREFIX}{:x}\"",
+        Sha256::digest(raw.as_bytes())
+    )
+}
+
+pub(crate) fn retained_event_matches(
+    record: &EventRecord030,
+    raw: &str,
+    receipt: &FlowReceipt030,
+) -> StoreResult<bool> {
+    if record.receipt != *receipt {
+        return Ok(false);
+    }
+    if is_input_event_fingerprint(&record.event_json) {
+        let event: Value = serde_json::from_str(raw)?;
+        return Ok(raw.len() >= INPUT_EVENT_FINGERPRINT_MIN_BYTES
+            && (event["kind"]["Enter"].is_object() || event["kind"]["Deliver"].is_object())
+            && record.event_json == fingerprint(raw));
+    }
+    Ok(record.event_json == raw)
+}
+
+pub(crate) async fn verify_input_readback_tx(
+    db: &mut SqliteConnection,
+    event: &FlowEvent030,
+    raw: &str,
+    receipt: &FlowReceipt030,
+) -> StoreResult<()> {
+    if let Some(expected) = input_event_fingerprint(event, raw) {
+        let (_, state) = load(db, &event.identity).await?;
+        let record = state
+            .events
+            .get(&event.event_id)
+            .ok_or(StoreError030::Missing)?;
+        if record.receipt != *receipt || (record.event_json != raw && record.event_json != expected)
+        {
+            return Err(StoreError030::Conflict);
+        }
+    }
+    Ok(())
+}
+
 async fn load(
     db: &mut SqliteConnection,
     identity: &FlowIdentity030,
@@ -132,7 +195,19 @@ pub async fn apply_tx<A: Authority030>(
     if let Some(row) = sqlx::query("SELECT event_json,receipt_json,diagnostic_json FROM engine_flow030_events WHERE system_id=? AND invocation_id=? AND event_id=?")
         .bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(&event.event_id).fetch_optional(&mut *db).await? {
         if row.try_get::<String,_>("event_json")? != encoded { return Err(StoreError030::Conflict); }
-        if let Some(receipt) = row.try_get::<Option<String>,_>("receipt_json")? { return Ok(Apply030::Replayed(serde_json::from_str(&receipt)?)); }
+        if let Some(receipt) = row.try_get::<Option<String>,_>("receipt_json")? {
+            let receipt = serde_json::from_str(&receipt)?;
+            if let Some(record) = state.events.get(&event.event_id)
+                .filter(|record| is_input_event_fingerprint(&record.event_json))
+            {
+                if receipt != record.receipt
+                    || input_event_fingerprint(event, &encoded).as_ref() != Some(&record.event_json)
+                {
+                    return Err(StoreError030::Conflict);
+                }
+            }
+            return Ok(Apply030::Replayed(receipt));
+        }
         return Ok(Apply030::Diagnostic(serde_json::from_str(row.try_get::<&str,_>("diagnostic_json")?)?));
     }
     // A diagnostic is durable and non-retriable. Stop and its physical proofs
@@ -146,7 +221,7 @@ pub async fn apply_tx<A: Authority030>(
         return Err(StoreError030::Blocked);
     }
     let plan: FlowPlan030 = serde_json::from_str(&plan_json)?;
-    let transition = match reduce(&plan, &state, event) {
+    let mut transition = match reduce(&plan, &state, event) {
         Ok(t) => t,
         Err(FlowInputError030::UnspecifiedSharedCancellation {
             closing_join,
@@ -198,6 +273,14 @@ pub async fn apply_tx<A: Authority030>(
             // Never replay that message as a fresh work after an uncertain claim.
             return Err(StoreError030::Blocked);
         }
+    }
+    if let Some(fingerprint) = input_event_fingerprint(event, &encoded) {
+        transition
+            .state
+            .events
+            .get_mut(&event.event_id)
+            .expect("accepted reducer event")
+            .event_json = fingerprint;
     }
     let changed = sqlx::query("UPDATE engine_flow030_runs SET state_json=? WHERE system_id=? AND invocation_id=? AND state_json=?")
         .bind(serde_json::to_string(&transition.state)?).bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(serde_json::to_string(&state)?)
@@ -434,21 +517,51 @@ pub async fn read_tx<A: Authority030>(
     authority: &A,
     id: &FlowIdentity030,
 ) -> StoreResult<FlowView030> {
-    let state = read_state_tx(db, authority, id).await?;
-    let rows = sqlx::query("SELECT event_json,receipt_json,diagnostic_json FROM engine_flow030_events WHERE system_id=? AND invocation_id=? ORDER BY rowid")
+    let mut state = read_state_tx(db, authority, id).await?;
+    let mut remaining = state
+        .events
+        .values()
+        .filter(|record| is_input_event_fingerprint(&record.event_json))
+        .count();
+    let rows = sqlx::query("SELECT event_id,event_json,receipt_json,diagnostic_json FROM engine_flow030_events WHERE system_id=? AND invocation_id=? ORDER BY rowid")
         .bind(&id.system_start_id).bind(&id.flow_invocation_id).fetch_all(&mut *db).await?;
-    let mut events = Vec::new();
+    let mut events = Vec::with_capacity(rows.len());
     for row in rows {
-        events.push(json!({"event":serde_json::from_str::<Value>(row.try_get("event_json")?)?,"receipt":row.try_get::<Option<String>,_>("receipt_json")?.map(|s|serde_json::from_str::<Value>(&s)).transpose()?,"diagnostic":row.try_get::<Option<String>,_>("diagnostic_json")?.map(|s|serde_json::from_str::<Value>(&s)).transpose()?}));
+        let raw: &str = row.try_get("event_json")?;
+        let receipt: Option<&str> = row.try_get("receipt_json")?;
+        if let Some(record) = state
+            .events
+            .get_mut(row.try_get::<&str, _>("event_id")?)
+            .filter(|record| is_input_event_fingerprint(&record.event_json))
+        {
+            let receipt = serde_json::from_str(receipt.ok_or(StoreError030::Conflict)?)?;
+            if !retained_event_matches(record, raw, &receipt)? {
+                return Err(StoreError030::Conflict);
+            }
+            record.event_json = raw.into();
+            remaining -= 1;
+        }
+        events.push(json!({"event":serde_json::from_str::<Value>(raw)?,"receipt":receipt.map(serde_json::from_str::<Value>).transpose()?,"diagnostic":row.try_get::<Option<&str>,_>("diagnostic_json")?.map(serde_json::from_str::<Value>).transpose()?}));
     }
-    let rows = sqlx::query("SELECT effect_json,status,settlement_json FROM engine_flow030_outbox WHERE system_id=? AND invocation_id=? ORDER BY rowid")
-        .bind(&id.system_start_id).bind(&id.flow_invocation_id).fetch_all(&mut *db).await?;
-    let effects = rows.iter().map(decode_effect).collect::<StoreResult<_>>()?;
+    if remaining != 0 {
+        return Err(StoreError030::Missing);
+    }
+    let effects = read_effects_tx(db, id).await?;
     Ok(FlowView030 {
         state,
         events,
         effects,
     })
+}
+
+/// Read under the same transaction as the caller's authenticated state.
+pub(crate) async fn read_effects_tx(
+    db: &mut SqliteConnection,
+    id: &FlowIdentity030,
+) -> StoreResult<Vec<Value>> {
+    let rows = sqlx::query("SELECT effect_json,status,settlement_json FROM engine_flow030_outbox WHERE system_id=? AND invocation_id=? ORDER BY rowid")
+        .bind(&id.system_start_id).bind(&id.flow_invocation_id).fetch_all(&mut *db).await?;
+    rows.iter().map(decode_effect).collect()
 }
 
 #[cfg(test)]

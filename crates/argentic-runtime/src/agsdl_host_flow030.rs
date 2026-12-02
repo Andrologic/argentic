@@ -1555,16 +1555,21 @@ async fn read_event_commit_tx(
     event: &FlowEvent030,
 ) -> Result<Option<Apply030>> {
     let row = sqlx::query("SELECT event_json,receipt_json,diagnostic_json FROM engine_flow030_events WHERE system_id=? AND invocation_id=? AND event_id=?")
-        .bind(&event.identity.system_start_id).bind(&event.identity.flow_invocation_id).bind(&event.event_id).fetch_optional(db).await?;
+        .bind(&event.identity.system_start_id).bind(&event.identity.flow_invocation_id).bind(&event.event_id).fetch_optional(&mut *db).await?;
     Ok(match row {
         None => None,
         Some(row) => {
-            if row.try_get::<String, _>("event_json")? != serde_json::to_string(event)? {
+            let raw: &str = row.try_get("event_json")?;
+            if raw != serde_json::to_string(event)? {
                 return Err(refused());
             }
             Some(
-                if let Some(raw) = row.try_get::<Option<String>, _>("receipt_json")? {
-                    Apply030::Replayed(serde_json::from_str::<FlowReceipt030>(&raw)?)
+                if let Some(receipt) = row.try_get::<Option<&str>, _>("receipt_json")? {
+                    let receipt = serde_json::from_str(receipt)?;
+                    flow_store030::verify_input_readback_tx(db, event, raw, &receipt)
+                        .await
+                        .map_err(store_error)?;
+                    Apply030::Replayed(receipt)
                 } else {
                     Apply030::Diagnostic(serde_json::from_str(
                         row.try_get::<&str, _>("diagnostic_json")?,
@@ -4336,6 +4341,7 @@ impl FlowControl030 {
         Ok(result)
     }
 
+    #[cfg(test)]
     pub(crate) async fn read(&self, pool: &SqlitePool) -> Result<FlowView030> {
         let mut db = pool.acquire().await?;
         let mut tx = db.begin().await?;
@@ -4344,6 +4350,19 @@ impl FlowControl030 {
             .map_err(store_error)?;
         tx.commit().await?;
         Ok(view)
+    }
+
+    pub(crate) async fn read_effects(&self, pool: &SqlitePool) -> Result<Vec<Value>> {
+        let mut db = pool.acquire().await?;
+        let mut tx = db.begin().await?;
+        flow_store030::read_state_tx(&mut tx, self, &self.identity)
+            .await
+            .map_err(store_error)?;
+        let effects = flow_store030::read_effects_tx(&mut tx, &self.identity)
+            .await
+            .map_err(store_error)?;
+        tx.commit().await?;
+        Ok(effects)
     }
 
     pub(crate) async fn read_state(&self, pool: &SqlitePool) -> Result<FlowState030> {

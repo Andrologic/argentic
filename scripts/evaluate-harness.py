@@ -103,6 +103,7 @@ def main():
         "delivery_backlog_reference",
         "delivery_backlog_bounds_disk_growth_without_losing_receipts",
         "long_mailbox_run_keeps_completed_journal_replayable",
+        "stop_joins_live_work_when_input_history_is_damaged",
         "provider_faults_preserve_only_confirmed_workspace_effects",
         "argentic_run_request_limit_spans_activations_and_isolates_runs",
         "run_request_limits_keep_concurrent_runs_isolated",

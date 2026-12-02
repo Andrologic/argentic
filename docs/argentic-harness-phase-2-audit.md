@@ -1337,6 +1337,99 @@ réducteur. La croissance du journal sur disque et le coût restant
 de ses lectures, notamment à l’admission externe et à la
 réconciliation Stop, restent à quantifier sur plusieurs cycles longs.
 
+### Taille sur disque des grandes entrées
+
+Sur `55cb234`, le journal SQLite conserve le JSON accepté et son
+reçu. L’état sérialisé conserve aussi une copie du JSON de chaque
+événement. Les entrées externes volumineuses augmentent donc le
+volume de l’état réécrit à chaque transition.
+
+Pour les nouveaux événements `Enter` et `Deliver` d’au moins
+1 Kio, l’état garde le reçu et une empreinte SHA-256 du JSON exact.
+Le journal garde les octets d’origine. La lecture complète
+reconstitue l’ancien format après avoir vérifié l’empreinte et le
+reçu. Le rejeu après réponse perdue vérifie leur concordance sous
+la même transaction. Le schéma SQLite accueille les copies
+intégrales des anciens états et les empreintes des nouveaux.
+Les lecteurs bruts de `state_json` et les vérificateurs de rejeu
+antérieurs doivent reconnaître cette représentation pour restituer
+les nouvelles entrées.
+
+La vérification d’un échec de chemin rejoue l’historique et vérifie
+les empreintes des entrées qu’il contient. Les preuves natives de
+résultat, de routage et de jonction gardent leur forme actuelle
+dans l’état. Le contrôle de Stop lit l’état et la file des effets.
+Le test de panne modifie le JSON d’un `Deliver`
+après le démarrage du flux fournisseur, vérifie la fermeture du
+flux et le verdict annulé, puis vérifie que le rejeu refuse la
+divergence.
+
+La mesure utilise le même scénario sur `55cb234` et sur la version
+corrigée. Seul le test de la base reçoit l’instrumentation du nouveau
+scénario. Chaque essai termine trente travaux avec des entrées de
+12 Kio, arrête le travail suivant et vérifie le journal après
+réouverture. Le test relève la taille de l’état SQLite juste avant
+Stop et celle du fichier SQLite après la dernière fermeture. Le
+délai entre deux requêtes successives inclut la livraison et la fin
+du travail précédent. Le test calcule ses percentiles sur les six
+premiers et les six derniers travaux. GNU `time` mesure la durée et
+le pic RSS du processus de test. Le fournisseur simulé tourne sur
+la boucle locale.
+
+```sh
+cargo +1.97.1 test --config 'profile.test.package.argentic-runtime.debug=0' \
+  --manifest-path crates/argentic-runtime/Cargo.toml --offline --locked --lib -- \
+  long_mailbox_run_keeps_completed_journal_replayable --test-threads=1 --nocapture
+```
+
+Les médianes portent sur trois essais par version en alternance,
+sur Linux ARM64 avec Rust 1.97.1.
+
+| Mesure | `55cb234` | Version corrigée |
+| --- | ---: | ---: |
+| État avant Stop, octets | 889 268 | 493 125 |
+| Fichier SQLite fermé, octets | 22 736 896 | 21 950 464 |
+| Taille des 61 entrées du journal, octets | 432 330 | 432 330 |
+| Corps JSON des 31 requêtes fournisseur, octets | 501 363 | 501 363 |
+| Début du run, p50 / p95 | 541 / 684 ms | 520 / 631 ms |
+| Fin du run, p50 / p95 | 1 796 / 2 035 ms | 1 657 / 1 851 ms |
+| Stop, délai jusqu’au verdict | 682 ms | 510 ms |
+| Durée du scénario | 36,68 s | 33,20 s |
+| Travaux terminés par seconde sur le scénario | 0,818 | 0,904 |
+| Pic RSS, Kio | 116 700 | 112 624 |
+
+La version corrigée donne un p95 de fin compris entre 1 808 et
+1 854 ms, un Stop entre 499 et 516 ms et un pic RSS entre 112 448 et
+114 872 Kio. Les pics RSS de la base vont de 110 960 à 117 164 Kio.
+Les délais incluent le coût de la sérialisation et les lectures de
+journal retirées du chemin transactionnel de livraison et de Stop.
+Sur ce runner, sur trois nouveaux essais, une médiane supérieure à
+2 000 ms pour le p95 final ou à 600 ms pour Stop déclenche un
+réexamen. Les limites de réexamen du stockage sont de 525 000 octets
+pour l’état avant Stop et de 22 300 000 octets pour le fichier fermé.
+Ces seuils laissent une marge au-dessus des valeurs observées et
+restent en dessous des médianes de la base.
+
+La première inspection d’une livraison relit toujours le journal sous
+le verrou d’admission. La réconciliation Stop parcourt encore les
+effets du run. La croissance cumulée des preuves et le coût de ces
+lectures restent à mesurer sur des runs plus longs et concurrents.
+
+Codex `8727186a0a0e097f5e4496ba830f5d59c235b88c` vérifie la lecture
+des journaux compressés dans `load_rollout_items_reads_compressed_rollout`
+et la reprise dans `resume_materializes_compressed_rollout_path`,
+dans `codex-rs/rollout/src/compression_tests.rs`. La comparaison
+porte sur la restitution du contenu après changement de représentation.
+Codex compresse son fichier de journal. Argentic remplace une copie
+dans son état et vérifie le journal SQL à la lecture.
+
+Le runner Linux ARM64 Bubblewrap valide 59 tests ciblés, dont les
+14 tests shell, le Stop sur journal altéré, le rejeu des deux formats
+et les preuves de routage. Trois tests ignorés demandent le corpus
+R6 externe. `fmt` et Clippy passent. Les mesures de ce scénario
+portent sur un fournisseur simulé. macOS, Windows et les modèles
+réels restent à vérifier pour ce changement.
+
 ### Ressources du superviseur après la fin
 
 Sur `e53bbf1`, le registre relâche le handle de la tâche à la fin du run

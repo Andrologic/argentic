@@ -110,8 +110,7 @@ pub(crate) async fn reconcile(
     }
     #[cfg(test)]
     runtime.operator_test_yield("stop.reconcile.settled").await;
-    let view = control.read(pool).await?;
-    for row in view.effects {
+    for row in control.read_effects(pool).await? {
         if !matches!(
             row.get("status").and_then(serde_json::Value::as_str),
             Some("uncertain" | "settled")

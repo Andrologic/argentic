@@ -272,6 +272,59 @@ async fn replay_conflict_claim_once_and_uncertain_settlement() {
 }
 
 #[tokio::test]
+async fn large_input_fingerprints_keep_replay_and_refuse_changed_journal_bytes() {
+    let mut db = db().await;
+    begin(&mut db).await;
+    initialize(&mut db).await;
+    let mut event = enter();
+    event.kind = FlowEventKind030::Enter {
+        message_json: json!({"prompt": "original".repeat(256)}).to_string(),
+    };
+    let raw = serde_json::to_string(&event).unwrap();
+    let Apply030::Applied(receipt) = apply_tx(&mut db, &owner(), &event).await.unwrap() else {
+        panic!("expected first admission");
+    };
+    let compact = read_state_tx(&mut db, &owner(), &identity()).await.unwrap();
+    let record = &compact.events[&event.event_id];
+    assert!(is_input_event_fingerprint(&record.event_json));
+    assert!(record.event_json.len() < 80);
+
+    let legacy = read_tx(&mut db, &owner(), &identity()).await.unwrap().state;
+    assert_eq!(legacy.events[&event.event_id].event_json, raw);
+    for state in [&legacy, &compact] {
+        sqlx::query("UPDATE engine_flow030_runs SET state_json=?")
+            .bind(serde_json::to_string(state).unwrap())
+            .execute(&mut db)
+            .await
+            .unwrap();
+        let replay = apply_tx(&mut db, &owner(), &event).await.unwrap();
+        assert!(matches!(replay, Apply030::Replayed(found) if found == receipt));
+    }
+
+    event.kind = FlowEventKind030::Enter {
+        message_json: json!({"prompt": "changed".repeat(256)}).to_string(),
+    };
+    let tampered = serde_json::to_string(&event).unwrap();
+    sqlx::query("UPDATE engine_flow030_events SET event_json=?")
+        .bind(&tampered)
+        .execute(&mut db)
+        .await
+        .unwrap();
+    assert!(matches!(
+        apply_tx(&mut db, &owner(), &event).await,
+        Err(StoreError030::Conflict)
+    ));
+    assert!(matches!(
+        verify_input_readback_tx(&mut db, &event, &tampered, &receipt).await,
+        Err(StoreError030::Conflict)
+    ));
+    assert!(matches!(
+        read_tx(&mut db, &owner(), &identity()).await,
+        Err(StoreError030::Conflict)
+    ));
+}
+
+#[tokio::test]
 async fn rotation_fences_old_owner_and_does_not_reclaim_old_pending() {
     let mut db = db().await;
     begin(&mut db).await;

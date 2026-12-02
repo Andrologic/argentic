@@ -1397,14 +1397,14 @@ impl EffectDriver030 for NativeDriver030<'_> {
                 {
                     return Err(failure("INTERRUPTED", "approval", "Approval owner absent"));
                 }
-                let view = control.read(self.pool).await?;
+                let state = control.read_state(self.pool).await?;
                 control
                     .apply(
                         self.pool,
                         &crate::persistence::flow030::FlowEvent030 {
                             identity: effect.identity.clone(),
                             event_id: format!("approval-stop:{}", effect.id),
-                            expected_revision: view.state.revision,
+                            expected_revision: state.revision,
                             kind: crate::persistence::flow030::FlowEventKind030::PhysicalEnded {
                                 work: work.clone(),
                                 stop_effect_id: Some(effect.id.clone()),

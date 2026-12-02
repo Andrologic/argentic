@@ -37,7 +37,7 @@ impl HostState {
 }
 
 impl BacklogLimits {
-    fn check(&self, view: &FlowView030, message_bytes: u64) -> Result<()> {
+    fn check(&self, state: &FlowState030, effects: &[Value], message_bytes: u64) -> Result<()> {
         if message_bytes > self.message_bytes.get() {
             return Err(failure(
                 "INPUT_LIMIT",
@@ -45,8 +45,7 @@ impl BacklogLimits {
                 "Message exceeds the delivery backlog byte limit",
             ));
         }
-        let admitted_starts: BTreeSet<_> = view
-            .effects
+        let admitted_starts: BTreeSet<_> = effects
             .iter()
             .filter(|row| {
                 row["status"] == "settled"
@@ -57,7 +56,7 @@ impl BacklogLimits {
             .collect();
         let mut count = 1u32;
         let mut bytes = message_bytes;
-        for activation in &view.state.activations {
+        for activation in &state.activations {
             if activation.step.is_some()
                 || activation.sender.as_deref() != Some("host")
                 || activation.phase == "done"
@@ -234,7 +233,7 @@ pub(crate) async fn deliver030(
         .execute(&mut *db)
         .await?;
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
-    let view = flow_store030::read_tx(&mut tx, &authority, &inspection.capture.identity)
+    let state = flow_store030::read_state_tx(&mut tx, &authority, &inspection.capture.identity)
         .await
         .map_err(store_error)?;
     let event_id = format!(
@@ -268,12 +267,11 @@ pub(crate) async fn deliver030(
                 ..
             } = &kind
             {
-                let hold = view
-                    .state
+                let hold = state
                     .instances
                     .iter()
                     .find(|i| &i.agent == agent && &i.selector == instance && !i.discarded)
-                    .and_then(|i| view.state.operator_holds.get(i.current.as_ref()?));
+                    .and_then(|i| state.operator_holds.get(i.current.as_ref()?));
                 if plan.entry.is_some() && hold.is_none() {
                     return Err(failure(
                         "INPUT_CONSTRAINT",
@@ -281,16 +279,20 @@ pub(crate) async fn deliver030(
                         "Messages in a flow require a held agent instance",
                     ));
                 }
-                if !view.state.paused && hold.is_some_and(|hold| !hold.ready) {
+                if !state.paused && hold.is_some_and(|hold| !hold.ready) {
                     return Err(operator030::conflict(
                         "The turn interruption is still pending",
                     ));
                 }
                 if let Some(limits) = host.flow030().delivery_backlog_limits.get() {
-                    limits.check(&view, message_json.len() as u64)?;
+                    let effects =
+                        flow_store030::read_effects_tx(&mut tx, &inspection.capture.identity)
+                            .await
+                            .map_err(store_error)?;
+                    limits.check(&state, &effects, message_json.len() as u64)?;
                 }
             }
-            view.state.revision.clone()
+            state.revision.clone()
         }
     };
     let event = FlowEvent030 {
@@ -304,7 +306,7 @@ pub(crate) async fn deliver030(
         &lease,
         tx,
         &event,
-        broker.as_deref().map(|broker| (broker, &view.state)),
+        broker.as_deref().map(|broker| (broker, &state)),
     )
     .await?;
     host.flow030()
