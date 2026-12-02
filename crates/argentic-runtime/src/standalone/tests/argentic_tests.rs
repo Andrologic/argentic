@@ -2105,6 +2105,97 @@ async fn resumed_work_keeps_its_current_reference_during_compaction() {
 }
 
 #[tokio::test]
+async fn provider_faults_preserve_only_confirmed_workspace_effects() {
+    let mut doc = document();
+    doc["agents"]["worker"]["permissions"] = json!({"preset":"workspace","rules":[forbid_shell()]});
+    doc["agents"]["worker"]["harnessSettings"]["maxTurnMs"] = json!(2_500);
+    let truncated = json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"unconfirmed",
+        "function":{"name":"write","arguments":"{\"path\":\"unconfirmed.txt\",\"content\":\"unconfirmed\"}"}}]}}]});
+    for (fault, verdict) in [
+        ("throttled", "succeeded"),
+        ("timeout", "failed"),
+        ("eof", "failed"),
+        ("reset", "failed"),
+    ] {
+        let mut server = Server::start().await;
+        let fixture = Fixture::new(&doc.to_string());
+        let host = open(&fixture, false)
+            .await
+            .with_argentic(server.config(None))
+            .unwrap();
+        let run = start(&host).await;
+        let first = server.next().await;
+        let mut bytes = vec![serde_json::to_vec(&first.body).unwrap().len()];
+        first.tool(
+            "write",
+            json!({"path":"confirmed.txt","content":"confirmed"}),
+        );
+        let next = server.next().await;
+        bytes.push(serde_json::to_vec(&next.body).unwrap().len());
+        assert_eq!(
+            std::fs::read_to_string(fixture.workspace.join("confirmed.txt")).unwrap(),
+            "confirmed"
+        );
+        let started = tokio::time::Instant::now();
+        let event = format!("data: {truncated}\n\n");
+        match fault {
+            "throttled" => {
+                let expected = next.body.clone();
+                next.throttle(
+                    1,
+                    Body::from_stream(futures::stream::pending::<std::io::Result<String>>()),
+                );
+                let retry = server.next().await;
+                assert!(started.elapsed() >= Duration::from_secs(1));
+                assert_eq!(retry.body, expected, "the retry must keep the same context");
+                bytes.push(serde_json::to_vec(&retry.body).unwrap().len());
+                submit_done(retry);
+            }
+            "timeout" => {
+                let body = futures::stream::iter([Ok::<_, std::io::Error>(event)])
+                    .chain(futures::stream::pending());
+                next.send(StatusCode::OK, Body::from_stream(body), "text/event-stream");
+            }
+            "eof" => next.send(StatusCode::OK, event, "text/event-stream"),
+            "reset" => {
+                let body = futures::stream::iter([Ok(event)]).chain(futures::stream::once(async {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset))
+                }));
+                next.send(StatusCode::OK, Body::from_stream(body), "text/event-stream");
+            }
+            _ => unreachable!(),
+        }
+        let state = finish(&host, &run).await;
+        assert_eq!(state["verdict"], verdict, "{fault}: {state}");
+        if verdict == "failed" {
+            assert_eq!(
+                state["activations"][0]["result"]["error"]["code"],
+                "AGENT_FAILED"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(fixture.workspace.join("confirmed.txt")).unwrap(),
+            "confirmed"
+        );
+        assert!(!fixture.workspace.join("unconfirmed.txt").exists());
+        assert!(
+            !server.has_pending_request(),
+            "unexpected retry after {fault}"
+        );
+        let system = &run.receipt.identity.system_start_id;
+        assert!(host
+            .read_argentic_publication_intents(system)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(host.active_runs().await.unwrap().is_empty());
+        println!("provider fault {fault}: verdict={verdict} effects=1 requests={} bytes={bytes:?} finishMs={}", bytes.len(), started.elapsed().as_millis());
+        close(&host).await;
+    }
+}
+
+#[tokio::test]
 async fn provider_failure_does_not_persist_the_echoed_credential() {
     // Cargo supplies this fixture value to the test process without mutating
     // the environment of concurrently running tests.

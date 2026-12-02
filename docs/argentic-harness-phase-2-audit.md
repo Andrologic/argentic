@@ -61,9 +61,56 @@ puis ferme le flux. Il vérifie que le décodeur livre l’élément suivi d’u
 erreur de flux. Côté Argentic, `responses_bounds_and_errors` et
 `messages_bounds_and_errors` vérifient la clôture sans événement terminal.
 Pour Chat Completions, `a_truncated_stream_cannot_return_a_completed_tool_call`
-vérifie qu’un appel reçu sans motif d’arrêt reste inexécutable. Ces tests
-couvrent le décodage. Le corpus de runs doit encore mesurer le verdict et
-les effets observés quand le fournisseur coupe la connexion.
+vérifie qu’un appel reçu sans motif d’arrêt reste inexécutable.
+
+### Verdict et effets après une panne fournisseur
+
+`provider_faults_preserve_only_confirmed_workspace_effects` passe par
+l’hôte autonome, le fournisseur Chat Completions simulé et les outils du
+workspace. Chaque run confirme une écriture avant de recevoir le défaut.
+Le `429` maintient son corps ouvert et annonce `Retry-After: 1`. Le test
+exige un délai d’au moins une seconde et compare les deux requêtes JSON.
+La seconde tentative soumet le résultat du run. Les trois autres cas
+envoient un appel d’écriture sans motif d’arrêt, puis maintiennent le flux
+ouvert jusqu’au délai de 2 500 ms, ferment le corps HTTP ou interrompent
+le corps avec une erreur de connexion. Ils exigent `failed` et le code
+`AGENT_FAILED`. Les quatre cas vérifient le fichier confirmé, l’absence du
+fichier demandé par l’appel incomplet, la clôture du run et le journal
+de publication vide.
+
+Pi `e23f1932cad1` vérifie dans
+`packages/coding-agent/test/agent-session-retry.test.ts` que `prompt waits
+for full agent loop when retry produces tool calls`. Le retry entraîne
+un appel d’outil et le test attend sa fin. Le scénario Argentic exerce
+aussi le résultat durable du run et l’état du workspace. Le cas `retries
+provider network_error failures` de Pi injecte une erreur au niveau de
+l’événement fournisseur. Argentic interrompt ici le corps HTTP.
+
+Les trois répétitions du corpus sur Linux ARM64 avec Rust 1.97.1 durent
+de 7,43 à 7,76 s pour l’ensemble des quatre cas, avec un pic RSS de
+65 604 à 66 644 Kio. Le délai va de l’envoi du défaut à la fin du run.
+Les percentiles utilisent le rang arrondi vers le haut. Les volumes
+correspondent aux corps JSON du fournisseur simulé.
+
+| Défaut | Verdict | Écritures confirmées | Requêtes | Octets JSON | Fin p50 / p95 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| HTTP `429` | `succeeded` | 1 | 3 | 13 311 | 1 471 / 1 531 ms |
+| Délai de tour | `failed` | 1 | 2 | 8 772 | 2 991 / 3 089 ms |
+| Fin prématurée du flux | `failed` | 1 | 2 | 8 772 | 530 / 533 ms |
+| Coupure du corps HTTP | `failed` | 1 | 2 | 8 772 | 552 / 576 ms |
+
+Les deux tests ciblés de l’hôte autonome, les 33 tests de transport,
+les 14 tests shell sous Bubblewrap, `fmt` et Clippy passent.
+Messages et Responses disposent des régressions de transport
+`messages_retry`, `responses_retry`, `messages_bounds_and_errors` et
+`responses_bounds_and_errors`. La vérification de bout en bout de leurs
+effets après une coupure reste à établir.
+
+```sh
+cargo +1.97.1 test --config 'profile.test.package.argentic-runtime.debug=0' \
+  --manifest-path crates/argentic-runtime/Cargo.toml --offline --locked --lib \
+  provider_faults_preserve_only_confirmed_workspace_effects -- --nocapture
+```
 
 ## Comparaison des catalogues MCP
 
