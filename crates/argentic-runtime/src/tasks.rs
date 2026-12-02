@@ -657,6 +657,23 @@ impl StreamTasks {
             .is_some_and(|entry| entry.abort.is_some())
     }
 
+    /// Keep a failed join visible even after the parent future has ended.
+    pub(crate) fn unjoined_flow_effects(&self, system: &str) -> Result<Vec<String>, String> {
+        let prefix = format!("flow030:{system}:");
+        let entries = self
+            .entries
+            .lock()
+            .map_err(|_| "Stream registry poisoned")?;
+        Ok(entries
+            .iter()
+            .filter_map(|(request, entry)| {
+                let effect_id = request.strip_prefix(&prefix)?;
+                (entry.admitted && !matches!(&*entry.finished.borrow(), Some(Ok(()))))
+                    .then(|| effect_id.to_owned())
+            })
+            .collect())
+    }
+
     pub async fn cancel_owned(&self, request_id: &str) -> Result<bool, String> {
         let admitted = self
             .entries
@@ -802,6 +819,16 @@ mod tests {
             Some(&Err("synthetic cleanup failure".to_string()))
         );
         drop(entries);
+        assert_eq!(
+            registry
+                .unjoined_flow_effects(&attempt.identity().system_start_id)
+                .unwrap(),
+            [attempt.start_effect_id()]
+        );
+        assert!(registry
+            .unjoined_flow_effects("other-system")
+            .unwrap()
+            .is_empty());
         assert!(registry.start(request_id, async {}).is_err());
     }
 

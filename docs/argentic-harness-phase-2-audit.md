@@ -1551,8 +1551,8 @@ l’état SQLite pour savoir si une preuve de fin physique manque.
 Quand aucune tâche de supervision n’est active, la procédure de
 récupération parcourt les effets. Elle revérifie l’état du registre
 avant chaque annulation, car une réservation peut s’attacher pendant
-la lecture. Ce chemin peut encore échouer si un effet historique est
-illisible. Le test restaure donc l’effet altéré après avoir vérifié
+la lecture. Sur `934c4c9`, ce chemin pouvait échouer si un effet
+historique était illisible. Le premier test rétablissait donc l’effet après
 l’accusé de Stop et la fermeture du flux. Le rejeu signale ensuite
 l’entrée altérée par l’autre injection du scénario.
 
@@ -1619,6 +1619,96 @@ les six effets attendus des runs rapides et les huit fins physiques
 des runs bloqués. Sur cet essai, le p50 et le p95 des Stop sont de
 703 et 2 981 ms. Le seuil du scénario de trente travaux concerne un
 seul run et la mesure concurrente demande une série distincte.
+
+### Récupération de Stop après la fin du superviseur
+
+Sur `934c4c9`, Stop rend son accusé et termine le travail avec le
+superviseur actif. La fermeture de l’hôte échoue ensuite avec
+`CORRELATION` si un ancien Start réglé a un type illisible. Le
+scénario `unrelated_delivery_and_stop_survive_damaged_input_history`
+conserve cet effet jusqu’au retour de `shutdown`, qui repasse par
+la récupération sans superviseur.
+
+La récupération ouvre une lecture SQLite authentifiée avant de
+consulter le registre des tâches. Une remise à l’exécuteur inscrit
+sa tâche avant de régler l’effet dans SQLite. La récupération
+sélectionne tous les effets incertains, y compris ceux dont la tâche
+est absente, afin de bloquer toute admission tardive. Pour les
+effets réglés, elle lit uniquement ceux dont une tâche attend encore
+sa jonction ou conserve un échec de nettoyage. Elle vérifie les
+identifiants des lignes retenues et vérifie de nouveau le registre
+du superviseur avant chaque annulation. Une annulation ou une
+jonction locale sans reçu physique laisse le travail en attente.
+
+Le test de panne confirme la fermeture de l’hôte et vérifie que
+l’effet illisible est encore dans le journal après celle-ci. Le test
+le restaure pour vérifier ensuite, isolément, le diagnostic de
+rejeu sur l’entrée altérée. `durable_handoff_excludes_no_admission_even_after_stop`
+retient le nettoyage d’une tâche réglée et vérifie que la récupération
+attend sa libération. `uncertain_without_tombstone_does_not_prove_no_admission`
+vérifie qu’une tentative tardive est refusée après la récupération,
+alors que la fin physique reste à établir. Le test du registre
+`failed_cleanup_never_produces_an_agent_join_witness` confirme que
+l’échec est encore sélectionné après la fin de la tâche parente.
+
+Codex `8727186a0a0e097f5e4496ba830f5d59c235b88c` teste le choix
+des processus à retirer dans
+`codex-rs/core/src/unified_exec/process_manager_tests.rs`, avec
+`pruning_does_not_evict_live_process_while_exited_process_is_finalizing`.
+Le parallèle porte sur la gestion distincte d’une exécution et de
+sa finalisation. Codex teste la sélection d’une entrée sous plafond
+de processus. Argentic teste la jonction et la lecture du journal
+durable lors de l’arrêt de l’hôte.
+
+La sélection parcourt les identifiants du registre en mémoire.
+La lecture SQL du contenu se limite aux effets incertains et aux
+effets réglés sélectionnés. `EXPLAIN QUERY PLAN` confirme l’index
+`engine_flow030_outbox_pending` pour les premiers et la clé
+primaire pour les seconds. Le coût de parcours du registre et le
+pic mémoire d’un hôte ayant accumulé beaucoup de runs terminés
+restent à mesurer.
+
+Les 52 tests ciblés passent sur Linux ARM64 avec Bubblewrap. La
+sélection couvre les 14 tests shell, les coupures de Stop en mode
+exhaustif, les remises d’appel en cours et les runs concurrents à
+la graine `41`. `fmt` et Clippy passent. La vérification macOS,
+Windows et avec un modèle réel reste à faire sur cette révision.
+
+```sh
+cargo +1.97.1 test --config 'profile.test.package.argentic-runtime.debug=0' \
+  --manifest-path crates/argentic-runtime/Cargo.toml --offline --locked --lib -- \
+  unrelated_delivery_and_stop_survive_damaged_input_history \
+  durable_handoff_excludes_no_admission_even_after_stop \
+  uncertain_without_tombstone_does_not_prove_no_admission \
+  failed_cleanup_never_produces_an_agent_join_witness \
+  long_mailbox_run_keeps_completed_journal_replayable --test-threads=1 --nocapture
+```
+
+Les mesures portent sur trente travaux terminés et un flux arrêté.
+Le chronomètre de fermeture part après le verdict, la jonction du
+superviseur et l’observation de la fermeture du flux. Il s’arrête au
+retour de `shutdown`, avant la fermeture du pool SQLite. Trois paires
+d’essais alternent `934c4c9` et le correctif, avec le même test
+instrumenté, Rust 1.97.1, Linux ARM64 et un fournisseur simulé local.
+
+| Médiane du scénario | `934c4c9` | Version corrigée |
+| --- | ---: | ---: |
+| Fermeture après verdict | 120 ms | 77 ms |
+| Stop, délai total | 506 ms | 477 ms |
+| Début du run, p50 / p95 | 487 / 570 ms | 496 / 575 ms |
+| Fin du run, p50 / p95 | 1 537 / 1 802 ms | 1 509 / 1 688 ms |
+| Durée du scénario | 31,79 s | 31,09 s |
+| Travaux terminés par seconde | 0,944 | 0,965 |
+| Pic RSS | 111 372 Kio | 111 976 Kio |
+| Taille des 61 entrées du journal | 432 330 octets | 432 330 octets |
+| JSON des 31 requêtes fournisseur | 501 363 octets | 501 363 octets |
+
+Les trois fermetures corrigées prennent de 76 à 78 ms, contre
+102 à 131 ms sur la base. Sur ce runner, une médiane de fermeture
+supérieure à 90 ms sur trois répétitions déclenche un réexamen.
+Ce seuil se situe 12 ms au-dessus du maximum corrigé et 12 ms
+sous le minimum de la base. Les plages de délai de Stop et de pic
+RSS se recoupent entre les deux séries.
 
 ### Ressources du superviseur après la fin
 

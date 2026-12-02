@@ -5,7 +5,7 @@ use crate::agsdl_host_flow030::{self as flow, FlowControl030, FlowHost030};
 use crate::persistence::{
     dto::EngineStopRequest,
     failure,
-    flow030::{FlowEffect030, FlowEffectKind030, WorkRef030},
+    flow030::{FlowEffectKind030, WorkRef030},
     public::PublicStopState,
     Result,
 };
@@ -115,14 +115,7 @@ pub(crate) async fn reconcile(
     // also owns the empty notification handoffs through release and join.
     // Neither path needs the historical effects in this reconciliation.
     if !runtime.supervisors.has_task(system)? {
-        for row in control.read_effects(pool).await? {
-            if !matches!(
-                row.get("status").and_then(serde_json::Value::as_str),
-                Some("uncertain" | "settled")
-            ) {
-                continue;
-            }
-            let effect: FlowEffect030 = serde_json::from_value(row["effect"].clone())?;
+        for effect in control.read_stop_candidates(pool, tasks).await? {
             // A reservation can attach while SQL is being read. Cancel only
             // effects without a supervising owner. A premature tombstone
             // can prevent the admission or release of a committed handoff.

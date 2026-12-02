@@ -1050,16 +1050,24 @@ async fn unrelated_delivery_and_stop_survive_damaged_input_history() {
         .await
         .unwrap()
         .is_err());
-    // Restore the unrelated effect so the existing forensic check reports the
-    // altered input. The public Stop above ran with both faults present.
-    sqlx::query("UPDATE engine_flow030_outbox SET effect_json=? WHERE system_id=? AND effect_id=?")
+    assert!(!host
+        .engine
+        .flow030()
+        .supervisors
+        .has_task(&identity.system_start_id)
+        .unwrap());
+    host.shutdown(&[]).await.unwrap();
+    // Both Stop and shutdown ran with the retired effect still damaged.
+    // Restore it only for the existing forensic check on the altered input.
+    let restored = sqlx::query("UPDATE engine_flow030_outbox SET effect_json=? WHERE system_id=? AND effect_id=? AND json_extract(effect_json,'$.kind.kind')='damaged'")
         .bind(original_effect)
         .bind(&identity.system_start_id)
         .bind(&retired_effect)
         .execute(&host.pool)
         .await
         .unwrap();
-    close(&host).await;
+    assert_eq!(restored.rows_affected(), 1);
+    host.close().await.unwrap();
     let replay = persistence::replay_verify030::verify_path030(
         &fixture.data.join("engine.sqlite"),
         &identity.system_start_id,
@@ -1167,7 +1175,10 @@ async fn long_mailbox_run_keeps_completed_journal_replayable() {
         .await
         .unwrap()
         .is_err());
-    close(&host).await;
+    let shutdown_started = tokio::time::Instant::now();
+    host.shutdown(&[]).await.unwrap();
+    let shutdown_ms = shutdown_started.elapsed().as_millis();
+    host.close().await.unwrap();
 
     let reopened = open(&fixture, false).await;
     assert!(reopened.active_runs().await.unwrap().is_empty());
@@ -1194,7 +1205,7 @@ async fn long_mailbox_run_keeps_completed_journal_replayable() {
     let first = &latencies[..6];
     let last = &latencies[ROUNDS - 6..];
     println!(
-        "long mailbox: completed={ROUNDS} events={} journalBytes={} stateBytes={state_bytes} dbBytes={db_bytes} firstP50Ms={} firstP95Ms={} lastP50Ms={} lastP95Ms={} stopAckMs={} joinAfterAckMs={} stopMs={} providerBytes={provider_bytes}",
+        "long mailbox: completed={ROUNDS} events={} journalBytes={} stateBytes={state_bytes} dbBytes={db_bytes} firstP50Ms={} firstP95Ms={} lastP50Ms={} lastP95Ms={} stopAckMs={} joinAfterAckMs={} stopMs={} shutdownMs={shutdown_ms} providerBytes={provider_bytes}",
         journal_size.0, journal_size.1,
         percentile(first, 50), percentile(first, 95),
         percentile(last, 50), percentile(last, 95),

@@ -555,7 +555,7 @@ pub async fn read_tx<A: Authority030>(
 }
 
 /// Read under the same transaction as the caller's authenticated state.
-pub(crate) async fn read_effects_tx(
+async fn read_effects_tx(
     db: &mut SqliteConnection,
     id: &FlowIdentity030,
 ) -> StoreResult<Vec<Value>> {

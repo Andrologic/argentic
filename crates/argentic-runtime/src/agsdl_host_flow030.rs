@@ -4351,17 +4351,48 @@ impl FlowControl030 {
         Ok(view)
     }
 
-    pub(crate) async fn read_effects(&self, pool: &SqlitePool) -> Result<Vec<Value>> {
-        let mut db = pool.acquire().await?;
-        let mut tx = db.begin().await?;
-        flow_store030::read_state_tx(&mut tx, self, &self.identity)
+    pub(crate) async fn read_stop_candidates(
+        &self,
+        pool: &SqlitePool,
+        tasks: &crate::tasks::StreamTasks,
+    ) -> Result<Vec<FlowEffect030>> {
+        let mut tx = pool.begin().await?;
+        self.owner(&mut tx, &self.identity)
             .await
             .map_err(store_error)?;
-        let effects = flow_store030::read_effects_tx(&mut tx, &self.identity)
-            .await
-            .map_err(store_error)?;
+        // Pin the SQL snapshot before inspecting the registry. A native handoff
+        // installs its task before settling the effect. A handoff concurrent
+        // with this read is therefore seen either as uncertain in SQL or as a
+        // registered task that may still need a join.
+        let unjoined = tasks
+            .unjoined_flow_effects(&self.identity.system_start_id)
+            .map_err(|_| unavailable())?;
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT effect_id,effect_json FROM (
+                SELECT rowid AS position,effect_id,effect_json FROM engine_flow030_outbox
+                  WHERE system_id=?1 AND invocation_id=?2 AND status='uncertain'
+                UNION ALL
+                SELECT o.rowid,o.effect_id,o.effect_json FROM json_each(?3) AS task
+                  CROSS JOIN engine_flow030_outbox AS o
+                    ON o.system_id=?1 AND o.invocation_id=?2 AND o.effect_id=task.value
+                  WHERE o.status='settled'
+             ) ORDER BY position",
+        )
+        .bind(&self.identity.system_start_id)
+        .bind(&self.identity.flow_invocation_id)
+        .bind(serde_json::to_string(&unjoined)?)
+        .fetch_all(&mut *tx)
+        .await?;
         tx.commit().await?;
-        Ok(effects)
+        rows.into_iter()
+            .map(|(id, raw)| {
+                let effect: FlowEffect030 = serde_json::from_str(&raw)?;
+                if effect.id != id || effect.identity != self.identity {
+                    return Err(refused());
+                }
+                Ok(effect)
+            })
+            .collect()
     }
 
     pub(crate) async fn read_state(&self, pool: &SqlitePool) -> Result<FlowState030> {
