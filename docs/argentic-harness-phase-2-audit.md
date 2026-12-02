@@ -586,6 +586,71 @@ dans `packages/core/test/session-compaction.test.ts` vérifie le cas
 où un seul message dépasse le budget de cette plage. Pour Argentic,
 la limite dure s’applique au bloc de mission désigné par l’hôte.
 
+## Progression et arrêt des runs concurrents
+
+`stalled_argentic_streams_leave_other_runs_progressing` bloque huit
+flux SSE après leur premier fragment. Le scénario utilise la graine
+41 pour calculer l’ordre de lancement et les deux groupes de Stop.
+Il lance six Starts pendant les quatre premiers Stop. Les six runs
+terminent alors que les quatre autres flux restent ouverts.
+Chaque requête ne contient que le marqueur de son run et chaque run
+rapide écrit le fichier qui lui est attribué. À la fin, le serveur
+simulé a observé la fermeture des huit flux et SQLite conserve huit
+preuves de fin physique. L’hôte ne signale plus de run actif.
+
+`AgentOperator030::admit_turn` prend le verrou partagé pour
+l’admission. `Instance::request` le relâche après le premier poll
+de l’ouverture du flux. Le test vérifie la progression au-delà de
+cette frontière. Côté Codex, la révision `8727186a0a0e` réserve la
+capacité des sous-agents dans
+`codex-rs/core/src/agent/control/residency.rs`. Le test
+`residency_slot_reservation_unloads_oldest_idle_v2_agent` dans
+`codex-rs/core/src/agent/control/residency_tests.rs` exerce une
+limite de deux résidents et vérifie l’éviction d’un agent inactif.
+Cette limite est propre à une session. Le scénario Argentic
+exerce des runs autonomes partageant un même hôte.
+
+Le délai de Start va de l’appel Rust au reçu. Le délai de Stop inclut
+la fin du superviseur et la fermeture du flux côté fournisseur.
+La durée de la phase mixte couvre les six fins et les quatre premiers
+Stop. Les percentiles sont calculés dans chaque répétition au rang
+arrondi vers le haut. Les garanties restent bornées à la charge
+injectée. Le scénario ne détermine pas de plafond global de
+travaux en vol ni le comportement d’un consommateur de diagnostics
+lent.
+Le résultat du superviseur reste dans `RuntimeRegistry030` après
+la fin du run. Le coût de cette rétention pour un hôte de longue
+durée reste à mesurer.
+
+Sur Linux ARM64, le même test a été exécuté trois fois par révision
+avec Rust 1.97.1 et un fournisseur simulé. Le test seul a été appliqué
+à une extraction de `21e7f1c`, la base issue de la PR #56. La seconde
+série utilise `3cc55ac` avec le même test. Chaque répétition produit
+six écritures, huit arrêts physiques et 89 842 octets de JSON côté
+fournisseur.
+
+| Révision | Durée du scénario | Start p50 / p95 | Stop p50 / p95 | Phase mixte | Pic RSS |
+| --- | ---: | --- | --- | ---: | ---: |
+| `21e7f1c` | 13,38 s | 866 / 1 063 ms | 1 293 / 5 090 ms | 8 063 ms | 81 540 Kio |
+| `21e7f1c` | 13,68 s | 898 / 1 052 ms | 1 232 / 5 422 ms | 8 497 ms | 82 852 Kio |
+| `21e7f1c` | 12,00 s | 894 / 1 041 ms | 861 / 4 924 ms | 7 542 ms | 82 132 Kio |
+| `3cc55ac` | 7,59 s | 588 / 720 ms | 666 / 3 042 ms | 4 548 ms | 83 668 Kio |
+| `3cc55ac` | 10,06 s | 707 / 859 ms | 975 / 3 875 ms | 6 103 ms | 83 064 Kio |
+| `3cc55ac` | 10,21 s | 698 / 843 ms | 1 025 / 4 055 ms | 6 181 ms | 84 240 Kio |
+
+Le débit observé sur la phase mixte passe de 0,71–0,80 à
+0,97–1,32 run réussi par seconde. Ces nombres caractérisent ce
+runner et cette graine. Le scénario vérifie chaque Start et chaque
+Stop avec le délai de test de 15 s. Le [corpus local](../scripts/evaluate-harness.py)
+inclut cette vérification.
+Les 90 tests de l’hôte autonome hors shell, `fmt` et Clippy passent.
+
+```sh
+cargo +1.97.1 test --config 'profile.test.package.argentic-runtime.debug=0' \
+  --manifest-path crates/argentic-runtime/Cargo.toml \
+  --offline --locked --lib stalled_argentic_streams_leave_other_runs_progressing -- --nocapture
+```
+
 ## Vérification shell sur Linux ARM64
 
 Le lancement direct sur l’hôte échouait à l’initialisation de Bubblewrap.

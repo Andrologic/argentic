@@ -58,6 +58,7 @@ def measure(binary, case, *, ignored=False):
                 "MCP crash ", "MCP SQLite full:",
                 "request history bound:",
                 "compaction reference:",
+                "concurrent runs:",
             ))
         ],
     }), flush=True)
@@ -85,6 +86,7 @@ def main():
         "compaction_summarizes_old_turns_and_preserves_the_active_wire_prefix",
         "resumed_work_keeps_its_current_reference_during_compaction",
         "a_write_approval_is_one_shot_and_stop_cancels_the_next_ask",
+        "stalled_argentic_streams_leave_other_runs_progressing",
         "a_host_restart_interrupts_argentic_runs_and_new_runs_start_fresh",
         "restart_uses_only_a_durably_accepted_argentic_checkpoint",
         "long_session_retains_only_its_latest_checkpoint_payload",

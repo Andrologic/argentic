@@ -5,7 +5,7 @@ use crate::harness::ArgenticConfig030;
 use axum::{body::Body, http::StatusCode};
 use futures::StreamExt;
 use mock_chat::{config, document, Request, Server, WAIT_FOR};
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 use tokio::sync::oneshot;
 
 fn opt_in() -> BTreeSet<String> {
@@ -489,6 +489,198 @@ async fn stop_joins_the_stream_and_records_replayable_physical_end() {
             assert!(replay.ok, "{:?}", replay.divergence);
         }
     }
+}
+
+#[tokio::test]
+async fn stalled_argentic_streams_leave_other_runs_progressing() {
+    const STALLED: usize = 8;
+    const FAST: usize = 6;
+    const SEED: usize = 41;
+    let mut server = Server::start().await;
+    let mut doc = document();
+    doc["agents"]["worker"]["permissions"] = json!({"preset":"workspace","rules":[forbid_shell()]});
+    let fixture = Fixture::new(&doc.to_string());
+    let host = open(&fixture, false)
+        .await
+        .with_argentic(server.config(None))
+        .unwrap();
+    let start_run = |index: usize| {
+        let host = &host;
+        async move {
+            let start = tokio::time::Instant::now();
+            let entry = EngineEntry {
+                delivery_id: format!("concurrent-entry-{index}"),
+                message_json:
+                    json!({"resources":{"tag":{"value":format!("concurrent-marker-{index:02}!")}}})
+                        .to_string(),
+            };
+            let run = tokio::time::timeout(
+                WAIT_FOR,
+                host.start_with_harnesses(format!("concurrent-{index}"), Some(entry), &opt_in()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            (index, run, start.elapsed().as_millis())
+        }
+    };
+    let request_index = |request: &Request| {
+        let messages = request.body["messages"].to_string();
+        let indices: Vec<_> = (0..STALLED + FAST)
+            .filter(|index| messages.contains(&format!("concurrent-marker-{index:02}!")))
+            .collect();
+        assert_eq!(
+            indices.len(),
+            1,
+            "each request must contain only its own run marker"
+        );
+        indices[0]
+    };
+    let order: Vec<_> = (0..STALLED).map(|n| (SEED + n * 5) % STALLED).collect();
+    let stall = async {
+        let mut streams = BTreeMap::new();
+        let mut bytes = 0;
+        for _ in 0..STALLED {
+            let request = server.next().await;
+            let index = request_index(&request);
+            assert!(index < STALLED);
+            bytes += serde_json::to_vec(&request.body).unwrap().len();
+            let (dropped, did_drop) = oneshot::channel::<()>();
+            let (streaming, did_stream) = oneshot::channel();
+            let body = futures::stream::unfold(
+                (Some(streaming), dropped),
+                |(streaming, marker)| async move {
+                    if let Some(streaming) = streaming {
+                        let _ = streaming.send(());
+                        Some((
+                            Ok::<_, std::io::Error>("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"waiting\"}}]}\n\n"),
+                            (None, marker),
+                        ))
+                    } else {
+                        std::future::pending().await
+                    }
+                },
+            );
+            request.send(StatusCode::OK, Body::from_stream(body), "text/event-stream");
+            tokio::time::timeout(WAIT_FOR, did_stream)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(streams.insert(index, did_drop).is_none());
+        }
+        (streams, bytes)
+    };
+    let (mut stalled, (mut streams, stalled_bytes)) = tokio::join!(
+        futures::future::join_all(order.iter().copied().map(start_run)),
+        stall
+    );
+    assert_eq!(host.active_runs().await.unwrap().len(), STALLED);
+
+    let stop_run = |(index, run, dropped): (usize, RetainedStart030, oneshot::Receiver<()>)| {
+        let host = &host;
+        async move {
+            let start = tokio::time::Instant::now();
+            tokio::time::timeout(WAIT_FOR, async {
+                host.stop(EngineStopRequest {
+                    request_id: format!("stop-concurrent-{index}"),
+                    system_start_id: run.receipt.identity.system_start_id.clone(),
+                    activation_id: None,
+                })
+                .await
+                .unwrap();
+                assert_eq!(finish(host, &run).await["verdict"], "cancelled");
+                assert!(dropped.await.is_err());
+            })
+            .await
+            .unwrap();
+            start.elapsed().as_millis()
+        }
+    };
+    let late = stalled.split_off(STALLED / 2);
+    let early_stops: Vec<_> = stalled
+        .into_iter()
+        .map(|(index, run, _)| (index, run, streams.remove(&index).unwrap()))
+        .collect();
+    let work_started = tokio::time::Instant::now();
+    let respond_to_fast_runs = async {
+        let mut seen = [0; FAST];
+        let mut bytes = 0;
+        for _ in 0..FAST * 2 {
+            let request = server.next().await;
+            let index = request_index(&request);
+            assert!((STALLED..STALLED + FAST).contains(&index));
+            bytes += serde_json::to_vec(&request.body).unwrap().len();
+            let step = &mut seen[index - STALLED];
+            assert!(*step < 2);
+            *step += 1;
+            if *step == 1 {
+                request.tool(
+                    "write",
+                    json!({
+                        "path": format!("effect-{index}"),
+                        "content": format!("value-{index}"),
+                    }),
+                );
+            } else {
+                submit_done(request);
+            }
+        }
+        assert_eq!(seen, [2; FAST]);
+        bytes
+    };
+    let (fast, fast_bytes, mut stop_ms) = tokio::join!(
+        futures::future::join_all((STALLED..STALLED + FAST).map(start_run)),
+        respond_to_fast_runs,
+        futures::future::join_all(early_stops.into_iter().map(stop_run)),
+    );
+    for (index, run, _) in &fast {
+        assert_eq!(finish(&host, run).await["verdict"], "succeeded");
+        assert_eq!(
+            std::fs::read_to_string(fixture.workspace.join(format!("effect-{index}"))).unwrap(),
+            format!("value-{index}")
+        );
+    }
+    let fast_elapsed = work_started.elapsed();
+    assert_eq!(std::fs::read_dir(&fixture.workspace).unwrap().count(), FAST);
+    assert_eq!(host.active_runs().await.unwrap().len(), STALLED / 2);
+    let late_stops: Vec<_> = late
+        .into_iter()
+        .map(|(index, run, _)| {
+            let mut receiver = streams.remove(&index).unwrap();
+            assert!(matches!(
+                receiver.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+            (index, run, receiver)
+        })
+        .collect();
+    stop_ms.extend(futures::future::join_all(late_stops.into_iter().map(stop_run)).await);
+    let physical_ends: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM engine_flow030_events WHERE
+           json_extract(event_json,'$.kind.PhysicalEnded.evidence.descendants_joined')=1
+           AND receipt_json IS NOT NULL",
+    )
+    .fetch_one(&host.pool)
+    .await
+    .unwrap();
+    assert_eq!(physical_ends as usize, STALLED);
+    assert!(host.active_runs().await.unwrap().is_empty());
+    close(&host).await;
+
+    let percentiles = |mut samples: Vec<u128>| {
+        samples.sort_unstable();
+        [
+            samples[(samples.len() * 50).div_ceil(100) - 1],
+            samples[(samples.len() * 95).div_ceil(100) - 1],
+        ]
+    };
+    let [start_p50, start_p95] = percentiles(fast.into_iter().map(|(_, _, ms)| ms).collect());
+    let [stop_p50, stop_p95] = percentiles(stop_ms);
+    println!(
+        "concurrent runs: seed={SEED} stalled={STALLED} succeeded={FAST} effects={FAST} physicalStops={physical_ends} startP50Ms={start_p50} startP95Ms={start_p95} stopP50Ms={stop_p50} stopP95Ms={stop_p95} fastElapsedMs={} providerBytes={}",
+        fast_elapsed.as_millis(),
+        stalled_bytes + fast_bytes
+    );
 }
 
 #[tokio::test]
