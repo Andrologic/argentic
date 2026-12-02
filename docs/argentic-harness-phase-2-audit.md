@@ -26,9 +26,11 @@ Base de vérification `21e7f1c`, après la fusion de la PR #56.
    rejoint ces workers puis conserve les messages, ferme les outils et
    retourne le verdict. Aucun appel de production ne lit ce rapport.
    L’hôte autonome peut donc confirmer l’arrêt physique sans exposer
-   l’inventaire d’une publication interrompue. Vérifier comment rendre cette
-   preuve disponible à l’opérateur sans l’ajouter au contexte du modèle
-   ni modifier les transitions AgSDL.
+   l’inventaire d’une publication interrompue. Le runtime expose désormais
+   ces rapports aux hôtes Rust qui s’y abonnent. Le canal est borné et
+   indépendant du contexte du modèle et des transitions AgSDL. Ce canal
+   signale les effets observés dans le processus courant. Une preuve
+   récupérable après redémarrage demande encore une frontière durable.
 3. **Restriction confirmée de la pause avec MCP.** Le superviseur exige
    `supports_operator_hold()` pour tous les exécuteurs sélectionnés.
    Argentic le refuse dès qu’un agent sélectionne de l’équipement MCP,

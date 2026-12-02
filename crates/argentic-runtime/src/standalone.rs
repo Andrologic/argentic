@@ -402,6 +402,15 @@ impl Host {
         self.context = self.context.with_mcp_http(authorize);
         self
     }
+    /// Subscribe to best-effort publication reports after the Argentic
+    /// workers join, including when a Stop interrupts the model's turn.
+    pub fn with_argentic_publication_reports(
+        mut self,
+        sender: tokio::sync::mpsc::Sender<crate::host::ArgenticPublicationReport>,
+    ) -> Self {
+        self.context = self.context.with_argentic_publication_reports(sender);
+        self
+    }
     /// Opens only this runtime's standalone schema. The data directory must be
     /// outside the workspace. One process owns it; a second open is refused.
     /// Fences previous runs and reconciles any persisted whole-run stop.

@@ -1363,6 +1363,69 @@ async fn workspace_edits_and_denied_writes_go_through_the_host() {
     close(&host).await;
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn stop_delivers_partial_publication_to_the_host() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut server = Server::start().await;
+    let mut doc = document();
+    doc["agents"]["worker"]["permissions"] = json!({"preset":"workspace","rules":[forbid_shell()]});
+    let f = Fixture::new(&doc.to_string());
+    let readonly = f.workspace.join("readonly");
+    std::fs::create_dir(&readonly).unwrap();
+    let mode = |value| std::fs::Permissions::from_mode(value);
+    std::fs::set_permissions(&readonly, mode(0o555)).unwrap();
+    if std::fs::write(readonly.join("probe"), "").is_ok() {
+        std::fs::set_permissions(&readonly, mode(0o755)).unwrap();
+        return; // A privileged test user can ignore Unix directory modes.
+    }
+
+    let (sender, mut reports) = tokio::sync::mpsc::channel(1);
+    let host = open(&f, false)
+        .await
+        .with_argentic(server.config(None))
+        .unwrap()
+        .with_argentic_publication_reports(sender);
+    let run = start(&host).await;
+    let patch = "*** Begin Patch\n*** Add File: first\n+one\n*** Add File: readonly/second\n+two\n*** End Patch";
+    server
+        .next()
+        .await
+        .tool("apply_patch", json!({"patch_text":patch}));
+    let _next = server.next().await;
+    std::fs::set_permissions(&readonly, mode(0o755)).unwrap();
+    assert!(matches!(
+        reports.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+    let system_start_id = run.receipt.identity.system_start_id.clone();
+    host.stop(EngineStopRequest {
+        request_id: "stop".into(),
+        system_start_id: system_start_id.clone(),
+        activation_id: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(finish(&host, &run).await["verdict"], "cancelled");
+    let report = tokio::time::timeout(WAIT_FOR, reports.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.system_start_id, system_start_id);
+    assert_eq!(report.failures.reports.len(), 1);
+    let detail = &report.failures.reports[0].detail;
+    assert!(detail.contains("Applied 1 of 2 file changes"), "{detail}");
+    assert!(detail.contains("readonly/second"), "{detail}");
+    assert!(detail.ends_with(r#"[[0,"first"]]"#), "{detail}");
+    assert_eq!(
+        std::fs::read_to_string(f.workspace.join("first")).unwrap(),
+        "one\n"
+    );
+    assert!(!readonly.join("second").exists());
+    close(&host).await;
+}
+
 #[tokio::test]
 async fn output_limit_stop_on_visible_text_cancels_the_turns_tool_calls() {
     // Visible text the work journal cannot hold makes the host replace the

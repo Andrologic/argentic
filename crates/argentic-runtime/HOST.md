@@ -907,6 +907,14 @@ writes `{"kind":"argentic.diagnosticsDropped","count":N}` when lines were lost.
 Other embedders get that flush and count only if they call it before shutting
 down their Tokio runtime.
 
+Rust embedders can opt in to file publication reports through
+`HostContext::with_argentic_publication_reports` or its `standalone::Host`
+builder. The channel receives the run and activation identifiers with the
+screened report after the Argentic workers join, including after Stop.
+The host should restrict access to these reports because they can contain
+workspace paths. Delivery is best effort. A full or closed channel does not
+delay Stop. The report is diagnostic evidence and does not authorize replay.
+
 ## AgSDL 0.4.0 delivery and cancellation
 
 An accepted steer remains pending until the adapter proves receipt by the

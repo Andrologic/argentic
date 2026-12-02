@@ -798,6 +798,8 @@ impl Executor {
         // The engine joins this owner before routing. Confirm any blocking
         // tool workers have stopped even if they outlasted the harness's grace.
         report.physical_end.wait_for_workers().await;
+        self.host
+            .report_argentic_publication(port.attempt(), &report);
         drop(harness);
         // Store the history before cleanup so a cleanup failure keeps it.
         if continuous {
