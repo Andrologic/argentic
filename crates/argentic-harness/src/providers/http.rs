@@ -197,6 +197,9 @@ impl HttpStream {
             delivery.report(DeliveryStatus::NotDelivered);
             let message = error_body(&mut response, &cancel, &budget).await?;
             if matches!(status.as_u16(), 400 | 422) {
+                if rejects_context_window(&message) {
+                    return Err(ProviderError::ContextWindowExceeded);
+                }
                 if rejects_tool_choice(&message) {
                     if let Some(level) = downgrade_tool_choice(&mut body, &mut full_tools) {
                         if let Some(shared) = request.tool_choice_rejected {
@@ -343,6 +346,20 @@ async fn error_body(
         }
     }
     Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn rejects_context_window(body: &str) -> bool {
+    let Ok(body) = serde_json::from_str::<Value>(body) else {
+        return false;
+    };
+    let error = body.get("error").unwrap_or(&body);
+    matches!(
+        error["code"].as_str(),
+        Some("context_length_exceeded" | "context_window_exceeded")
+    ) || (error["type"] == "invalid_request_error"
+        && error["message"]
+            .as_str()
+            .is_some_and(|message| message.starts_with("prompt is too long:")))
 }
 
 // Matches Macro's parameter/value fallback, scoped to this request.

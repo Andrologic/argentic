@@ -60,15 +60,12 @@ impl Instance<'_> {
         tool_bytes: usize,
         remaining: Option<u64>,
         max_output: u32,
+        recovering: bool,
     ) -> Result<u64, Failure> {
         let settings = &self.harness.settings;
-        let Some(window) = self
-            .harness
-            .context_window
-            .filter(|_| settings.compaction.enabled)
-        else {
+        if !settings.compaction.enabled || (!recovering && self.harness.context_window.is_none()) {
             return Ok(0);
-        };
+        }
         let steer_bytes: usize = self
             .pending_steer
             .iter()
@@ -77,8 +74,18 @@ impl Instance<'_> {
         let fixed_bytes = tool_bytes.saturating_add(steer_bytes);
         let estimate = |messages: &[Message]| estimated_input_tokens(messages, fixed_bytes);
         let before = estimate(&work.messages);
-        let threshold = ((f64::from(window) * settings.compaction.threshold) as usize)
+        let Some(window) = self
+            .harness
+            .context_window
+            .or_else(|| recovering.then(|| u32::try_from(before).unwrap_or(u32::MAX)))
+        else {
+            return Ok(0);
+        };
+        let mut threshold = ((f64::from(window) * settings.compaction.threshold) as usize)
             .min(window.saturating_sub(max_output) as usize);
+        if recovering {
+            threshold = threshold.min(before.saturating_mul(3) / 4);
+        }
         if before <= threshold || !paired(&work.messages) {
             return Ok(0);
         }

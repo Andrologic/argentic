@@ -719,17 +719,46 @@ impl Instance<'_> {
             let compaction_bytes =
                 tool_bytes.saturating_add(self.plan_context.as_ref().map_or(0, String::len));
             let charged = self
-                .compact(turn, work, compaction_bytes, remaining, max_output)
+                .compact(turn, work, compaction_bytes, remaining, max_output, false)
                 .await;
-            let remaining = self.account(charged)?;
+            let mut remaining = self.account(charged)?;
             if turn > 1 && compaction::history_bytes(&work.messages) > compaction::MAX_HISTORY_BYTES
             {
                 return Err(Failure::HistoryLimit);
             }
             self.response_text_start = Some(self.text.len());
-            let response = self
+            let request_deadline = tokio::time::Instant::now()
+                + Duration::from_millis(u64::from(settings.limit("maxTurnMs")));
+            let mut response = self
                 .request(turn, work, &definitions, tool_bytes, remaining)
                 .await;
+            if matches!(
+                response,
+                Err(Failure::Provider(ProviderError::ContextWindowExceeded))
+            ) && self.delivery.status() == DeliveryStatus::NotDelivered
+            {
+                response = tokio::time::timeout_at(request_deadline, async {
+                    if tokio::time::Instant::now() >= request_deadline {
+                        return Err(ProviderError::TurnTimeout.into());
+                    }
+                    let before = compaction::history_bytes(&work.messages);
+                    let charged = self
+                        .compact(turn, work, compaction_bytes, remaining, max_output, true)
+                        .await;
+                    remaining = self.account(charged)?;
+                    if compaction::history_bytes(&work.messages) < before {
+                        if tokio::time::Instant::now() >= request_deadline {
+                            return Err(ProviderError::TurnTimeout.into());
+                        }
+                        self.request(turn, work, &definitions, tool_bytes, remaining)
+                            .await
+                    } else {
+                        response
+                    }
+                })
+                .await
+                .unwrap_or(Err(ProviderError::TurnTimeout.into()));
+            }
             self.persist_steer(&mut work.messages);
             let response = match response {
                 Ok(response) => response,
@@ -1038,6 +1067,12 @@ impl Instance<'_> {
         if opened.is_ok() {
             // Providers which return a stream directly have accepted the turn.
             delivery.report(DeliveryStatus::Accepted);
+        } else if matches!(opened, Err(ProviderError::ContextWindowExceeded))
+            && delivery.status() == DeliveryStatus::NotDelivered
+        {
+            // Keep the offer until the compacted request attempts admission
+            // again or the work settles an undelivered steer.
+            return Err(ProviderError::ContextWindowExceeded.into());
         }
         self.settle_steer().await?;
         let mut stream = opened?;
