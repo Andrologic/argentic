@@ -184,7 +184,10 @@ printf '{"jsonrpc":"2.0","id":"%s","result":{"content":[]}}\n' "$id"
         }
 
         pub fn authorize(&self) -> Arc<McpHttpAuthorizer> {
-            let addr = self.addr;
+            Self::authorize_at(self.addr)
+        }
+
+        fn authorize_at(addr: std::net::SocketAddr) -> Arc<McpHttpAuthorizer> {
             Arc::new(move |source, server, url, addresses, names| {
                 assert_eq!(source.owner.project_id, "project");
                 assert_eq!(addresses, [addr]);
@@ -200,8 +203,12 @@ printf '{"jsonrpc":"2.0","id":"%s","result":{"content":[]}}\n' "$id"
         }
 
         pub fn configure(&self, config: HostContext) -> HostContext {
+            Self::configure_at(self.addr, config)
+        }
+
+        pub fn configure_at(addr: std::net::SocketAddr, config: HostContext) -> HostContext {
             config
-                .with_mcp_http(self.authorize())
+                .with_mcp_http(Self::authorize_at(addr))
                 .with_mcp_secrets(Arc::new(|_, server, names| {
                     let (name, value) = match server {
                         "first" => ("FIRST_TOKEN", FIRST),

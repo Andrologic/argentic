@@ -3332,6 +3332,178 @@ async fn mcp_project_policy_change(effect: &str, deferred: bool, scenario: Appro
 
 #[cfg(unix)]
 #[tokio::test]
+async fn restart_fences_an_unconfirmed_remote_mcp_effect() {
+    use crate::test_context::mcp::{self, Peer, REQUIREMENTS};
+
+    const ROOT: &str = "ARGENTIC_MCP_CRASH_ROOT";
+    const PROVIDER: &str = "ARGENTIC_MCP_CRASH_PROVIDER";
+    const PEER: &str = "ARGENTIC_MCP_CRASH_PEER";
+    const BOUNDARY: &str = "ARGENTIC_MCP_CRASH_BOUNDARY";
+    const READY: &str = "mcp-dispatch-ready";
+    if let Some(root) = std::env::var_os(ROOT) {
+        let root = PathBuf::from(root);
+        let policy = root.join("policy.json");
+        let mut host = Host::open(
+            &root.join("data"),
+            &root.join("workspace"),
+            &root.join("project"),
+            &policy,
+            &digest(std::fs::read(&policy).unwrap()),
+        )
+        .await
+        .unwrap()
+        .with_argentic(
+            serde_json::from_value(config(&std::env::var(PROVIDER).unwrap(), None)).unwrap(),
+        )
+        .unwrap()
+        .with_argentic_session_checkpoints();
+        host.context =
+            Peer::configure_at(std::env::var(PEER).unwrap().parse().unwrap(), host.context);
+        let hook = (std::env::var(BOUNDARY).unwrap() == "before").then(|| {
+            host.engine
+                .flow030()
+                .install_operator_test_hook("mcp.dispatch.before")
+        });
+        start(&host).await;
+        if let Some(hook) = hook {
+            tokio::time::timeout(WAIT_FOR, hook.reached())
+                .await
+                .unwrap();
+            std::fs::write(root.join(READY), []).unwrap();
+        }
+        std::future::pending::<()>().await;
+        return;
+    }
+
+    for (boundary, delivered) in [("before", false), ("after", true)] {
+        let peer = Peer::start().await;
+        let mut server = Server::start().await;
+        let mut doc = document();
+        doc["projectFormat"] = json!("agsdl-project-1");
+        doc["mcpServers"] = peer.servers();
+        doc["secrets"] = json!({"file":"requirements.json"});
+        doc["agents"]["worker"]["mcpServers"] = json!(["first"]);
+        doc["agents"]["worker"]["permissions"] = json!({"preset":"read-only","rules":[
+            {"action":"mcp","match":"first/blocked","effect":"allow"}
+        ]});
+        doc["flow"] = json!({"entry":"one","steps":{
+            "one":{"type":"agent","agent":"worker","prompt":"Submit the first result","next":"two"},
+            "two":{"type":"agent","agent":"worker","prompt":"Call the remote tool","next":[]}
+        }});
+        let mut fixture = Fixture::new("");
+        fixture.source = fixture._temp.path().join("project");
+        std::fs::create_dir(&fixture.source).unwrap();
+        std::fs::write(fixture.source.join("agsdl.json"), doc.to_string()).unwrap();
+        std::fs::write(fixture.source.join("requirements.json"), REQUIREMENTS).unwrap();
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "standalone::tests::argentic_tests::restart_fences_an_unconfirmed_remote_mcp_effect",
+        ])
+        .env(ROOT, fixture._temp.path())
+        .env(PROVIDER, &server.base_url)
+        .env(PEER, peer.addr.to_string())
+        .env(BOUNDARY, boundary)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+        let initial = server.next().await;
+        let initial_bytes = serde_json::to_vec(&initial.body).unwrap().len();
+        submit_done(initial);
+        let request = server.next().await;
+        let second_bytes = serde_json::to_vec(&request.body).unwrap().len();
+        assert!(request.body["messages"]
+            .to_string()
+            .contains("Submit the first result"));
+        request.tool("mcp__first__blocked", json!({}));
+        // The hook parks before sending. The peer records the effect before parking without a reply.
+        tokio::select! {
+            _ = until(async || {
+                if delivered {
+                    !peer.calls().is_empty()
+                } else {
+                    fixture._temp.path().join(READY).exists()
+                }
+            }) => {}
+            status = child.wait() => panic!("host exited before the {boundary} crash boundary: {status:?}"),
+        }
+        let effect = [("first".into(), "blocked".into())];
+        let expected_effects = &effect[..usize::from(delivered)];
+        assert_eq!(peer.calls(), expected_effects);
+        child.kill().await.unwrap();
+
+        let mut host = open(&fixture, false)
+            .await
+            .with_argentic(server.config(None))
+            .unwrap();
+        host.context = peer.configure(host.context);
+        let capture: String = sqlx::query_scalar(
+            "SELECT capture_json FROM engine_start030_requests WHERE request_id='start'",
+        )
+        .fetch_one(&host.pool)
+        .await
+        .unwrap();
+        let capture: StartCapture030 = serde_json::from_str(&capture).unwrap();
+        let system_id = &capture.identity.system_start_id;
+        let projection = host
+            .projection(
+                api::RuntimeProjectionQuery030 {
+                    system_start_id: system_id.clone(),
+                    source: capture.source.clone(),
+                    snapshot_id: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(projection.verdict.as_deref(), Some("interrupted"));
+        assert!(projection.termination_uncertain);
+        assert!(host.active_runs().await.unwrap().is_empty());
+
+        let checkpoints: Vec<String> = sqlx::query_scalar(
+            "SELECT activation_id FROM engine_argentic_session_checkpoints WHERE system_id=?",
+        )
+        .bind(system_id)
+        .fetch_all(&host.pool)
+        .await
+        .unwrap();
+        assert_eq!(checkpoints.len(), 1);
+        let activation_id = &checkpoints[0];
+        assert_eq!(
+            host.read_argentic_session_checkpoint(system_id, activation_id)
+                .await
+                .unwrap_err()
+                .code,
+            "ARGENTIC_SESSION_CHECKPOINT_UNAVAILABLE"
+        );
+        let mut resume_entry = entry().unwrap();
+        resume_entry.delivery_id = "after-mcp-crash".into();
+        let error = host
+            .start_with_argentic_session_checkpoint(
+                "resume-after-mcp-crash".into(),
+                Some(resume_entry),
+                &opt_in(),
+                ArgenticSessionCheckpoint {
+                    system_start_id: system_id.clone(),
+                    activation_id: activation_id.clone(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "ARGENTIC_SESSION_CHECKPOINT_UNAVAILABLE");
+        assert_eq!(host.runs().await.unwrap().len(), 1);
+        assert_eq!(peer.calls(), expected_effects);
+        close(&host).await;
+        mcp::assert_no_secrets(&fixture.data.join("engine.sqlite"));
+        println!(
+        "MCP crash {boundary} delivery: peerEffects={} responseReceived=false terminationUncertain=true resumed=false providerBytes={initial_bytes},{second_bytes}",
+        expected_effects.len()
+    );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn agent_mcp_uses_per_tool_rules_and_joins_after_stop() {
     use crate::test_context::mcp::{Peer, REQUIREMENTS};
     for person in [true, false] {

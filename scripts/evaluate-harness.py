@@ -54,7 +54,7 @@ def measure(binary, case, *, ignored=False):
             line for line in run.stdout.splitlines()
             if line.split(" ... ", 1)[-1].startswith((
                 "shell staging ", "scripted harness turn:", "admitted MCP catalogue:",
-                "checkpoint credential cycle ", "checkpoint crash ",
+                "checkpoint credential cycle ", "checkpoint crash ", "MCP crash ",
             ))
         ],
     }), flush=True)
@@ -83,6 +83,7 @@ def main():
         "a_write_approval_is_one_shot_and_stop_cancels_the_next_ask",
         "a_host_restart_interrupts_argentic_runs_and_new_runs_start_fresh",
         "restart_uses_only_a_durably_accepted_argentic_checkpoint",
+        "restart_fences_an_unconfirmed_remote_mcp_effect",
         "restart_checks_the_provider_credential_before_sending_history",
         "agent_mcp_uses_a_large_admitted_catalogue_across_turns",
         "agent_mcp_defers_a_large_admitted_catalogue_until_search",

@@ -160,7 +160,7 @@ pour la revoir dépendent de l’état observé.
 | Connexion ouverte au repos | Pause refusée par la capacité commune. Vérifier la fermeture ou la conservation du canal, puis sa requalification après reprise. |
 | Attente d’un accord MCP | Pause refusée. Une future prise en charge devra vérifier le retrait de la demande en attente et l’ouverture d’une nouvelle demande après reprise. |
 | Appel stdio déjà livré | Pause refusée. Le test `confined_stdio_mcp_lists_and_calls_a_tool_then_joins_on_stop` vérifie la fermeture du processus sur Stop. Une reprise demande une preuve sur les effets déjà engagés. |
-| Appel distant transmis dont l’issue reste incertaine | Pause refusée. `agent_mcp_uses_per_tool_rules_and_joins_after_stop` vérifie la remontée de `MCP_TERMINATION_UNCERTAIN`. Un accusé de fin corrélé est nécessaire avant une éventuelle reprise. |
+| Appel distant transmis dont l’issue reste incertaine | Pause refusée. `agent_mcp_uses_per_tool_rules_and_joins_after_stop` vérifie la remontée de `MCP_TERMINATION_UNCERTAIN`. `restart_fences_an_unconfirmed_remote_mcp_effect` vérifie le refus de reprise après disparition de l’hôte. |
 
 ## Frontière de reprise
 
@@ -211,9 +211,9 @@ confirmée des outils, ainsi qu’une chaîne de travaux terminés avec des
 points de reprise précédents pour la même instance. Une publication
 partielle signalée ou une annulation dans cette chaîne empêche le stockage
 d’un prochain point pour l’instance. La continuité en mémoire suit les
-règles du run courant. La section de vérification ci-dessous couvre la
-coupure après une écriture locale. L’issue incertaine d’un appel MCP
-distant à cette frontière reste à tester.
+règles du run courant. Les vérifications ci-dessous couvrent une
+coupure après une écriture locale et une coupure sans réponse d’un
+serveur MCP distant.
 
 Codex, révision `8727186a0a`, lie aussi certaines sessions CLI à leur
 compte ou espace ChatGPT dans
@@ -302,8 +302,50 @@ Les 85 tests de l’hôte autonome filtrés hors shell passent via Cargo.
 Clippy passe sur toutes les cibles du runtime avec `-D warnings`.
 
 Cette vérification couvre la mort de l’hôte et un effet local terminé.
-L’issue d’un appel MCP distant et la perte d’alimentation restent à
-établir séparément.
+La perte d’alimentation reste à vérifier.
+
+### Appel MCP distant sans réponse
+
+Le test `restart_fences_an_unconfirmed_remote_mcp_effect` termine une
+première activation, puis autorise un appel MCP dans la même instance.
+Il tue l’hôte soit au point `mcp.dispatch.before`, soit après que le
+pair HTTP simulé a compté l’appel et retenu sa réponse. Le pair compte
+respectivement zéro et un appel, avant et après réouverture. Dans les
+deux cas, le run est interrompu, la projection indique
+`terminationUncertain` et le Start explicite depuis le point précédent
+est refusé. L’hôte ne démarre aucun run supplémentaire et le secret
+MCP de test est absent de la base.
+
+**Écart majeur pour le diagnostic des effets distants.** Les deux
+coupures donnent le même état public.
+Dans `transport/agsdl_raw.rs`, `HttpDelivery::handoff` distingue la
+remise du corps à la couche HTTP dans le processus. Cette information
+alimente le drapeau `tool_in_flight` et disparaît avec le processus.
+`agsdl_host_projection030.rs` déduit ensuite l’incertitude de la
+présence d’une activation physique lors de l’interruption. Le journal
+permet donc de refuser une reprise risquée, mais laisse l’opérateur
+sans preuve locale pour distinguer l’absence d’envoi d’un effet
+potentiellement appliqué. Un nouvel appel dans un Start indépendant
+reste une nouvelle action autorisée selon sa politique.
+
+Sur Linux ARM64, trois répétitions des deux coupures ont pris 3,62 s,
+3,05 s et 3,06 s, avec un pic RSS de 66 700 Kio selon GNU `time`.
+Avant chaque coupure, le fournisseur simulé a reçu deux requêtes de
+4 027 et 4 600 octets de JSON.
+Le [corpus local](../scripts/evaluate-harness.py) inclut ce scénario.
+Pour l’exécuter seul, sélectionner
+`restart_fences_an_unconfirmed_remote_mcp_effect` dans la commande
+Cargo de la section précédente. Les 79 tests du runtime filtrés par
+`mcp`, `fmt` et Clippy passent sur ce runner.
+
+OpenCode, révision `dc390b6a040e`, exploite le nom et l’identifiant
+des outils enregistrés dans
+`packages/core/src/session/runner/llm.ts`, dans `settleStaleToolCalls`.
+Le test `durably fails local tools left running by a prior process before continuing`
+dans `packages/core/test/session-runner.test.ts` enregistre un appel
+local inachevé et vérifie que le runner enregistre une erreur
+d’interruption avant le prochain tour. Cette preuve porte sur la
+transition locale et ne prouve pas l’issue d’un appel HTTP distant.
 
 ## Vérification shell sur Linux ARM64
 
