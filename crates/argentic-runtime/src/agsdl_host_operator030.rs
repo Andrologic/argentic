@@ -50,13 +50,17 @@ pub(crate) async fn control(
     let lease = host.start_lease().await?;
     let owner = lease.owner(system)?;
     let runtime = host.flow030();
-    let (dispatch, supports_hold) = runtime
+    let dispatch = runtime
         .supervisors
         .dispatcher(system)
         .ok_or_else(|| conflict("The run has no live supervisor"))?;
     #[cfg(test)]
     runtime.operator_test_yield("operator.dispatch").await;
-    let _dispatch = dispatch.lock().await;
+    let _dispatch = match &dispatch.lock {
+        Some(lock) => Some(lock.lock().await),
+        None => None,
+    };
+    let supports_hold = dispatch.supports_operator_hold;
     let inspection = inspect_run_with_lease(runtime, host, pool, &owner, &lease).await?;
     let capture = &inspection.capture;
     if capture.source != request.scope.source

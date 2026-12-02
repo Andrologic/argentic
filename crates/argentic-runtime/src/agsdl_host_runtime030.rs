@@ -493,12 +493,13 @@ pub(crate) async fn drain_effects030(
     let dispatcher = host
         .flow030()
         .supervisors
-        .dispatcher(&owner.system_start_id);
+        .dispatcher(&owner.system_start_id)
+        .and_then(|dispatch| dispatch.lock);
     for _ in 0..256 {
         #[cfg(test)]
         host.flow030().operator_test_yield("supervisor.pass").await;
         let _dispatch = match &dispatcher {
-            Some((gate, _)) => Some(gate.lock().await),
+            Some(gate) => Some(gate.lock().await),
             None => None,
         };
         if cancel.is_cancelled() {
@@ -627,14 +628,28 @@ pub(crate) struct Executors030 {
     pub clock: Option<Arc<dyn RuntimeClock030>>,
 }
 
-struct SupervisorHandle030 {
+struct ActiveSupervisor030 {
     wake: watch::Sender<u64>,
     cancel: CancellationToken,
     task: Option<tokio::task::JoinHandle<()>>,
-    outcome: Option<Result<()>>,
+    reservation_error: Option<crate::persistence::dto::EngineFailure>,
     dispatch: Arc<tokio::sync::Mutex<()>>,
     supports_operator_hold: bool,
 }
+
+enum SupervisorHandle030 {
+    Active(Box<ActiveSupervisor030>),
+    Finished {
+        outcome: Result<()>,
+        supports_operator_hold: bool,
+    },
+}
+
+pub(crate) struct SupervisorDispatch030 {
+    pub lock: Option<Arc<tokio::sync::Mutex<()>>>,
+    pub supports_operator_hold: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct RuntimeRegistry030(Mutex<BTreeMap<String, SupervisorHandle030>>);
 impl RuntimeRegistry030 {
@@ -651,18 +666,16 @@ impl RuntimeRegistry030 {
             })
     }
     pub(crate) fn has_task(&self, system: &str) -> Result<bool> {
-        Ok(self
-            .0
-            .lock()
-            .map_err(|_| {
-                failure(
-                    "RUNTIME_UNAVAILABLE",
-                    "runtime",
-                    "Supervisor registry is unavailable",
-                )
-            })?
-            .get(system)
-            .is_some_and(|handle| handle.task.is_some()))
+        let handles = self.0.lock().map_err(|_| {
+            failure(
+                "RUNTIME_UNAVAILABLE",
+                "runtime",
+                "Supervisor registry is unavailable",
+            )
+        })?;
+        Ok(
+            matches!(handles.get(system), Some(SupervisorHandle030::Active(handle)) if handle.task.is_some()),
+        )
     }
     pub(crate) fn reserve(&self, system: &str) -> Result<()> {
         let mut handles = self.0.lock().map_err(|_| {
@@ -682,14 +695,14 @@ impl RuntimeRegistry030 {
         let (wake, _) = watch::channel(0);
         handles.insert(
             system.into(),
-            SupervisorHandle030 {
+            SupervisorHandle030::Active(Box::new(ActiveSupervisor030 {
                 wake,
                 cancel: CancellationToken::new(),
                 task: None,
-                outcome: None,
+                reservation_error: None,
                 dispatch: Arc::new(tokio::sync::Mutex::new(())),
                 supports_operator_hold: false,
-            },
+            })),
         );
         Ok(())
     }
@@ -702,11 +715,13 @@ impl RuntimeRegistry030 {
             )
         };
         let mut handles = self.0.lock().map_err(|_| unavailable())?;
-        let handle = handles.get_mut(system).ok_or_else(unavailable)?;
-        if handle.task.is_some() || !matches!(handle.outcome, Some(Err(_))) {
+        let Some(SupervisorHandle030::Active(handle)) = handles.get_mut(system) else {
+            return Err(unavailable());
+        };
+        if handle.task.is_some() || handle.reservation_error.is_none() {
             return Err(unavailable());
         }
-        handle.outcome = None;
+        handle.reservation_error = None;
         Ok(())
     }
 
@@ -716,9 +731,9 @@ impl RuntimeRegistry030 {
         error: crate::persistence::dto::EngineFailure,
     ) {
         if let Ok(mut handles) = self.0.lock() {
-            if let Some(handle) = handles.get_mut(system) {
-                if handle.task.is_none() && handle.outcome.is_none() {
-                    handle.outcome = Some(Err(error));
+            if let Some(SupervisorHandle030::Active(handle)) = handles.get_mut(system) {
+                if handle.task.is_none() && handle.reservation_error.is_none() {
+                    handle.reservation_error = Some(error);
                     handle
                         .wake
                         .send_modify(|revision| *revision = revision.wrapping_add(1));
@@ -726,14 +741,26 @@ impl RuntimeRegistry030 {
             }
         }
     }
-    pub(crate) fn dispatcher(&self, system: &str) -> Option<(Arc<tokio::sync::Mutex<()>>, bool)> {
+    pub(crate) fn dispatcher(&self, system: &str) -> Option<SupervisorDispatch030> {
         let handles = self.0.lock().ok()?;
-        let handle = handles.get(system)?;
-        Some((handle.dispatch.clone(), handle.supports_operator_hold))
+        Some(match handles.get(system)? {
+            SupervisorHandle030::Active(handle) => SupervisorDispatch030 {
+                lock: Some(handle.dispatch.clone()),
+                supports_operator_hold: handle.supports_operator_hold,
+            },
+            // Operator retries can still read their durable receipts after the supervisor ends.
+            SupervisorHandle030::Finished {
+                supports_operator_hold,
+                ..
+            } => SupervisorDispatch030 {
+                lock: None,
+                supports_operator_hold: *supports_operator_hold,
+            },
+        })
     }
     pub(crate) fn wake(&self, system: &str) {
         if let Ok(handles) = self.0.lock() {
-            if let Some(handle) = handles.get(system) {
+            if let Some(SupervisorHandle030::Active(handle)) = handles.get(system) {
                 handle
                     .wake
                     .send_modify(|revision| *revision = revision.wrapping_add(1));
@@ -743,7 +770,7 @@ impl RuntimeRegistry030 {
     #[cfg(test)]
     pub(crate) fn cancel(&self, system: &str) {
         if let Ok(handles) = self.0.lock() {
-            if let Some(handle) = handles.get(system) {
+            if let Some(SupervisorHandle030::Active(handle)) = handles.get(system) {
                 handle.cancel.cancel();
             }
         }
@@ -757,39 +784,44 @@ impl RuntimeRegistry030 {
                     "Supervisor registry is unavailable",
                 )
             })?;
-            handles
-                .get(system)
-                .ok_or_else(|| {
-                    failure(
+            match handles.get(system) {
+                Some(SupervisorHandle030::Active(handle)) => handle.wake.subscribe(),
+                Some(SupervisorHandle030::Finished { outcome, .. }) => return outcome.clone(),
+                None => {
+                    return Err(failure(
                         "RUNTIME_UNAVAILABLE",
                         "runtime",
                         "Run supervisor is unavailable",
-                    )
-                })?
-                .wake
-                .subscribe()
+                    ));
+                }
+            }
         };
         loop {
             wake.borrow_and_update();
             if let Some(outcome) = self.outcome(system) {
                 return outcome;
             }
-            wake.changed()
-                .await
-                .map_err(|_| failure("INTERRUPTED", "runtime", "Supervisor wake channel closed"))?;
+            if wake.changed().await.is_err() {
+                // Completion can close the channel just after the previous outcome read.
+                return self.outcome(system).unwrap_or_else(|| {
+                    Err(failure(
+                        "INTERRUPTED",
+                        "runtime",
+                        "Supervisor wake channel closed",
+                    ))
+                });
+            }
         }
     }
     #[cfg(test)]
     pub(crate) async fn crash_operator_fixture(&self, system: &str) {
-        let task = self
-            .0
-            .lock()
-            .unwrap()
-            .get_mut(system)
-            .unwrap()
-            .task
-            .take()
-            .unwrap();
+        let task = {
+            let mut handles = self.0.lock().unwrap();
+            let Some(SupervisorHandle030::Active(handle)) = handles.get_mut(system) else {
+                panic!("expected an active supervisor");
+            };
+            handle.task.take().unwrap()
+        };
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
     }
@@ -801,7 +833,10 @@ impl RuntimeRegistry030 {
     }
 
     pub(crate) fn outcome(&self, system: &str) -> Option<Result<()>> {
-        self.0.lock().ok()?.get(system)?.outcome.clone()
+        match self.0.lock().ok()?.get(system)? {
+            SupervisorHandle030::Active(handle) => handle.reservation_error.clone().map(Err),
+            SupervisorHandle030::Finished { outcome, .. } => Some(outcome.clone()),
+        }
     }
 }
 
@@ -1372,21 +1407,24 @@ pub(crate) fn spawn_supervisor030(
             "Supervisor reservation is unavailable",
         )
     })?;
-    if handle.task.is_some() || handle.outcome.is_some() {
-        return Err(failure(
-            "CORRELATION",
-            "runtime",
-            "Run already has a supervisor",
-        ));
+    let already_attached = || failure("CORRELATION", "runtime", "Run already has a supervisor");
+    let SupervisorHandle030::Active(handle) = handle else {
+        return Err(already_attached());
+    };
+    if handle.task.is_some() || handle.reservation_error.is_some() {
+        return Err(already_attached());
     }
     handle.supports_operator_hold = executors
         .agents
         .values()
         .all(|executor| executor.supports_operator_hold());
     let receiver = handle.wake.subscribe();
-    let cancel = handle.cancel.clone();
-    let (task_app, system, task_cancel) =
-        (app.clone(), owner.system_start_id.clone(), cancel.clone());
+    let supports_operator_hold = handle.supports_operator_hold;
+    let (task_app, system, task_cancel) = (
+        app.clone(),
+        owner.system_start_id.clone(),
+        handle.cancel.clone(),
+    );
     let task = tokio::spawn(async move {
         let host = task_app.clone();
         let outcome = supervise030(
@@ -1408,11 +1446,10 @@ pub(crate) fn spawn_supervisor030(
         }
         if let Ok(mut handles) = host.flow030().supervisors.0.lock() {
             if let Some(handle) = handles.get_mut(&system) {
-                handle.outcome = Some(outcome);
-                handle.task = None;
-                handle
-                    .wake
-                    .send_modify(|revision| *revision = revision.wrapping_add(1));
+                *handle = SupervisorHandle030::Finished {
+                    outcome,
+                    supports_operator_hold,
+                };
             }
         };
     });

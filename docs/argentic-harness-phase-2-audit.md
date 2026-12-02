@@ -618,10 +618,6 @@ arrondi vers le haut. Les garanties restent bornées à la charge
 injectée. Le scénario ne détermine pas de plafond global de
 travaux en vol ni le comportement d’un consommateur de diagnostics
 lent.
-Le résultat du superviseur reste dans `RuntimeRegistry030` après
-la fin du run. Le coût de cette rétention pour un hôte de longue
-durée reste à mesurer.
-
 Sur Linux ARM64, le même test a été exécuté trois fois par révision
 avec Rust 1.97.1 et un fournisseur simulé. Le test seul a été appliqué
 à une extraction de `21e7f1c`, la base issue de la PR #56. La seconde
@@ -650,6 +646,35 @@ cargo +1.97.1 test --config 'profile.test.package.argentic-runtime.debug=0' \
   --manifest-path crates/argentic-runtime/Cargo.toml \
   --offline --locked --lib stalled_argentic_streams_leave_other_runs_progressing -- --nocapture
 ```
+
+### Ressources du superviseur après la fin
+
+Sur `e53bbf1`, le registre relâche le handle de la tâche à la fin du run
+et garde son verrou de dispatch, son émetteur de réveil et son jeton
+d’annulation. Le scénario concurrent capture une référence faible au
+verrou des huit runs bloqués. Après chaque Stop, il attend à la fois
+depuis un appel déjà en attente et depuis un nouvel appel. Il vérifie
+ensuite la libération du verrou, en plus de la fermeture du flux SSE.
+Le test appliqué à `e53bbf1` échoue à cette vérification au premier
+Stop qui termine.
+
+Après la correction, le scénario observe huit verrous libérés sur huit
+et retrouve les huit preuves de fin physique. Le registre publie le
+résultat en libérant les ressources du superviseur. Les lecteurs tardifs
+peuvent encore retrouver le diagnostic `MCP_TERMINATION_UNCERTAIN`.
+Un reçu opérateur durable reste rejouable après la fin, comme le vérifie
+`operator_pause_defers_a_pending_start_and_stop_withdraws_it` après une
+réussite et après un Stop. Chaque run garde une entrée de résultat en
+mémoire. Les tests comptent la libération des ressources de dispatch.
+Le prochain critère de réexamen est le coût cumulé de ces entrées dans
+la mesure de mémoire d’un hôte de longue durée.
+
+Sur Linux ARM64, 177 tests ciblés de l’hôte autonome, de l’opérateur,
+des appels natifs et de l’attachement passent au premier lancement.
+Trois tests de filtrage d’identifiants échouent au lancement direct
+du binaire, qui omet `CARGO_PKG_DESCRIPTION`. Tous trois passent via
+Cargo, qui fournit cette donnée de test. La sélection conserve un
+test ignoré de 1 001 événements de travail. `fmt` et Clippy passent.
 
 ## Vérification shell sur Linux ARM64
 
@@ -682,6 +707,10 @@ Après l’ajout du contrôle sur la requête préparée, les mêmes suites
 ont repassé dans cette image avec `ARGENTIC_REQUIRE_BWRAP=1`.
 `workspace_tools` termine ses 24 tests en 5,99 s. La sélection
 `shell` du runtime termine ses 14 tests en 8,78 s.
+
+Après la correction de la rétention du superviseur, les 14 tests
+shell du runtime passent dans la même image en 10,47 s. Les 24 tests
+de `workspace_tools` passent en 7,18 s.
 
 Le décodage de l’historique inactif avait une limite sur les messages
 conservés, mais aucune sur la taille du JSON après décompression. Le

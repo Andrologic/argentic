@@ -1747,11 +1747,13 @@ async fn start_initializing_call(
 async fn direct_remote_mcp_does_not_dispatch_after_durable_stop_during_initialize() {
     use std::{sync::atomic::Ordering::SeqCst, time::Duration};
     let (f, tasks, peer, _, server) = start_initializing_call(None).await;
-    let (dispatch, _) = f
+    let dispatch = f
         .host
         .flow030()
         .supervisors
         .dispatcher(&f.owner.system_start_id)
+        .unwrap()
+        .lock
         .unwrap();
     let guard = dispatch.lock().await;
     f.host
@@ -1784,11 +1786,13 @@ async fn shutdown_attests_expired_remote_call_deadlines_for_replay() {
     use std::time::Duration;
     for timeout in [Some(25), None] {
         let (f, tasks, _, clock, server) = start_initializing_call(timeout).await;
-        let (dispatch, _) = f
+        let dispatch = f
             .host
             .flow030()
             .supervisors
             .dispatcher(&f.owner.system_start_id)
+            .unwrap()
+            .lock
             .unwrap();
         let guard = dispatch.lock().await;
         clock.advance_to(timeout.unwrap_or(50) + 1).unwrap();

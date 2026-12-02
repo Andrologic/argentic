@@ -693,7 +693,11 @@ async fn interrupt_codex_ask(plan: Option<&str>, answer_first: bool, expire_on_h
     );
     tokio::pin!(hold);
     if expire_on_hold {
-        let (dispatch, _) = registry.dispatcher(&scope.system_start_id).unwrap();
+        let dispatch = registry
+            .dispatcher(&scope.system_start_id)
+            .unwrap()
+            .lock
+            .unwrap();
         let gate = dispatch.lock().await;
         assert!(futures::poll!(&mut hold).is_pending());
         clock.advance_to(100).unwrap();
@@ -872,6 +876,19 @@ async fn operator_pause_defers_a_pending_start_and_stop_withdraws_it() {
             operator_view(&f, &scope).await.verdict.as_deref(),
             Some(if stop { "cancelled" } else { "succeeded" })
         );
+        assert_eq!(
+            operator_control(&f, &scope, "pause", Action::PauseRun)
+                .await
+                .unwrap(),
+            paused
+        );
+        assert_eq!(
+            operator_control(&f, &scope, "new-pause", Action::PauseRun)
+                .await
+                .unwrap_err()
+                .code,
+            "OPERATOR_TRANSITION"
+        );
         assert_eq!(requests(&trace, "turn/start").len(), usize::from(!stop));
     }
 }
@@ -1031,7 +1048,11 @@ async fn check_operator_pause_approval(answer: bool) {
         if answer {
             // Queue the pause, then reacquire dispatch before the supervisor
             // can pump the clock ticket. The product entry point must settle it.
-            let (dispatch, _) = registry.dispatcher(&scope.system_start_id).unwrap();
+            let dispatch = registry
+                .dispatcher(&scope.system_start_id)
+                .unwrap()
+                .lock
+                .unwrap();
             let gate = dispatch.lock().await;
             let pause = operator_control(&f, &scope, "pause", Action::PauseRun);
             tokio::pin!(pause);
@@ -1409,7 +1430,11 @@ async fn operator_resume_routes_join_failure_from_a_steer_settled_during_pause()
             .then_some(())
     })
     .await;
-    let (dispatch, _) = registry.dispatcher(&scope.system_start_id).unwrap();
+    let dispatch = registry
+        .dispatcher(&scope.system_start_id)
+        .unwrap()
+        .lock
+        .unwrap();
     let gate = dispatch.lock().await;
     let pause = operator_control(&f, &scope, "pause", Action::PauseRun);
     tokio::pin!(pause);
@@ -1527,7 +1552,11 @@ async fn operator_stop_supersedes_the_exact_pending_pause_clock_ticket() {
 
     // After Pause commits, another waiter holds dispatch before the supervisor
     // can evaluate the reserved ticket. Stop is independent of dispatch.
-    let (dispatch, _) = registry.dispatcher(&scope.system_start_id).unwrap();
+    let dispatch = registry
+        .dispatcher(&scope.system_start_id)
+        .unwrap()
+        .lock
+        .unwrap();
     let gate = dispatch.lock().await;
     let pause = operator_control(&f, &scope, "pause", Action::PauseRun);
     tokio::pin!(pause);
@@ -1633,7 +1662,11 @@ async fn operator_stop_preserves_an_accepted_approval_that_has_not_routed() {
         .unwrap()
     })
     .await;
-    let (dispatch, _) = registry.dispatcher(&scope.system_start_id).unwrap();
+    let dispatch = registry
+        .dispatcher(&scope.system_start_id)
+        .unwrap()
+        .lock
+        .unwrap();
     let block = dispatch.lock().await;
     let receipt = f
         .host

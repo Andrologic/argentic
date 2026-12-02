@@ -110,8 +110,11 @@ pub(crate) async fn deliver030(
     host.flow030()
         .operator_test_yield("delivery.dispatch")
         .await;
-    let _dispatch = match &dispatcher {
-        Some((gate, _)) => Some(gate.lock().await),
+    let _dispatch = match dispatcher
+        .as_ref()
+        .and_then(|dispatch| dispatch.lock.as_ref())
+    {
+        Some(gate) => Some(gate.lock().await),
         None => None,
     };
     let broker = if dispatcher.is_some() {

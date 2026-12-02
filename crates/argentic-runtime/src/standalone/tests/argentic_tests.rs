@@ -580,16 +580,30 @@ async fn stalled_argentic_streams_leave_other_runs_progressing() {
         let host = &host;
         async move {
             let start = tokio::time::Instant::now();
+            let system = &run.receipt.identity.system_start_id;
+            let registry = &host.engine.flow030().supervisors;
+            let dispatch = {
+                let gate = registry.dispatcher(system).unwrap().lock.unwrap();
+                Arc::downgrade(&gate)
+            };
             tokio::time::timeout(WAIT_FOR, async {
+                let joined = registry.wait(system);
+                tokio::pin!(joined);
+                assert!(futures::poll!(&mut joined).is_pending());
                 host.stop(EngineStopRequest {
                     request_id: format!("stop-concurrent-{index}"),
-                    system_start_id: run.receipt.identity.system_start_id.clone(),
+                    system_start_id: system.clone(),
                     activation_id: None,
                 })
                 .await
                 .unwrap();
+                joined.await.unwrap();
                 assert_eq!(finish(host, &run).await["verdict"], "cancelled");
                 assert!(dropped.await.is_err());
+                assert!(
+                    dispatch.upgrade().is_none(),
+                    "finished run retained its dispatch gate"
+                );
             })
             .await
             .unwrap();
