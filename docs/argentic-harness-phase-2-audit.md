@@ -254,14 +254,32 @@ l’ouverture de l’hôte et le serveur simulé. Les octets viennent du JSON
 resérialisé au point de réception. Aucun modèle réel n’a produit de
 mesure de jetons pour ces scénarios.
 
-Sur le même runner, trois des quatorze tests shell passent et les onze
-autres échouent à l’initialisation de Bubblewrap. Le compte hébergeait
-1 279 tâches. Une commande `true` avec les mêmes options de namespace
-réussit sans la limite de processus du harnais. Elle retourne
-`Resource temporarily unavailable` avec `RLIMIT_NPROC=1024`. Le résultat
-confirme une dépendance à la charge de l’UID hôte. Les tests de bout en
-bout demandent un runner avec un UID sous cette limite. macOS et Windows
-restent à vérifier pour ce changement.
+## Vérification shell sur Linux ARM64
+
+Le lancement direct sur l’hôte échouait à l’initialisation de Bubblewrap.
+Le compte hébergeait 1 279 tâches. Une commande `true` avec les options
+de namespace du harnais réussissait avec la limite de l’hôte et
+retournait `Resource temporarily unavailable` avec `RLIMIT_NPROC=1024`.
+La charge de l’UID hôte explique cet échec de mise en place.
+
+Le runner local `argentic-phase2-bwrap:ubuntu24.04` utilise Ubuntu 24.04
+ARM64, l’UID non privilégié 65 532, Bubblewrap `0.9.0-1ubuntu0.3`, Curl
+`8.5.0-2ubuntu10.16` et `ca-certificates` `20261130ubuntu0.24.04.1`.
+L’image vérifiée a l’identifiant
+`sha256:9c1cf0a0d99cde6a60264cc6c84712be28a4fc1aff51f801df711af3ffc6f692`.
+Les options Docker `seccomp=unconfined`, `apparmor=unconfined` et
+`systempaths=unconfined` permettent les espaces de noms imbriqués dans ce
+conteneur. L’exécution utilise `--network none` et `--cap-drop=ALL`, avec
+seulement les deux binaires de test montés en lecture seule. La commande
+minimale Bubblewrap réussit avec `RLIMIT_NPROC=1024`. Le magasin de
+certificats Ubuntu permet l’initialisation du proxy TLS du harnais.
+
+Pour `5fbd34e`, avec `ARGENTIC_REQUIRE_BWRAP=1`, les 24 tests du binaire
+`workspace_tools` passent en 5,77 s. Les 14 tests du runtime filtrés par
+`shell` passent en 8,82 s. Les cas incluent le contrôle des connexions
+par le proxy et la fermeture du namespace avant la fin physique.
+Les suites ont tourné en série sur des serveurs locaux. macOS et Windows
+restent à vérifier pour la phase 2.
 
 Le décodage de l’historique inactif avait une limite sur les messages
 conservés, mais aucune sur la taille du JSON après décompression. Le
