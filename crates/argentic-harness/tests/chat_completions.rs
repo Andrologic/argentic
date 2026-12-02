@@ -8,6 +8,12 @@ use argentic_harness::providers::{
     ChatCompletions, Chunk, DeliveryProgress, DeliveryStatus, Finish, HttpClient, Message,
     ModelName, Provider, ProviderError, Request, TurnLimits,
 };
+use argentic_harness::{
+    config::Settings,
+    policy::{Preset, ReadPolicy},
+    r#loop::{Event, Failure, Harness, Work, WorkPort},
+    tools::Registry,
+};
 use axum::{
     body::{Body, Bytes},
     extract::State,
@@ -17,7 +23,7 @@ use axum::{
     Json, Router,
 };
 use futures::{stream, StreamExt, TryStreamExt};
-use serde_json::Value;
+use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
@@ -25,7 +31,7 @@ type Reply = (StatusCode, Option<&'static str>, Vec<&'static [u8]>);
 type Log = Arc<Mutex<Vec<(tokio::time::Instant, Value)>>>;
 
 struct Mock {
-    client: ChatCompletions,
+    client: Arc<ChatCompletions>,
     requests: Log,
     server: tokio::task::JoinHandle<()>,
 }
@@ -88,7 +94,7 @@ impl Mock {
         )
         .unwrap();
         Self {
-            client,
+            client: Arc::new(client),
             requests,
             server,
         }
@@ -361,14 +367,16 @@ async fn turn_deadline_covers_retry_delays_and_keepalive_bodies() {
         axum::serve(listener, app).await.unwrap();
     });
     let mock = Mock {
-        client: ChatCompletions::new(
-            "openai",
-            format!("http://{addr}/v1/chat/completions")
-                .parse()
-                .unwrap(),
-            None,
-        )
-        .unwrap(),
+        client: Arc::new(
+            ChatCompletions::new(
+                "openai",
+                format!("http://{addr}/v1/chat/completions")
+                    .parse()
+                    .unwrap(),
+                None,
+            )
+            .unwrap(),
+        ),
         requests: Log::default(),
         server,
     };
@@ -440,14 +448,16 @@ async fn distinguishes_explicit_refusal_from_missing_headers_after_send() {
         axum::serve(listener, app).await.unwrap();
     });
     let stalled = Mock {
-        client: ChatCompletions::new(
-            "openai",
-            format!("http://{addr}/v1/chat/completions")
-                .parse()
-                .unwrap(),
-            None,
-        )
-        .unwrap(),
+        client: Arc::new(
+            ChatCompletions::new(
+                "openai",
+                format!("http://{addr}/v1/chat/completions")
+                    .parse()
+                    .unwrap(),
+                None,
+            )
+            .unwrap(),
+        ),
         requests: Log::default(),
         server,
     };
@@ -465,6 +475,127 @@ async fn distinguishes_explicit_refusal_from_missing_headers_after_send() {
         .unwrap_err();
     assert_eq!(error, ProviderError::TurnTimeout);
     assert_eq!(delivery.status(), DeliveryStatus::Uncertain);
+}
+
+#[tokio::test]
+async fn retries_connection_refused_only_after_marking_delivery_unsent() {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = socket.local_addr().unwrap();
+    let provider = ChatCompletions::new(
+        "openai",
+        format!("http://{addr}/v1/chat/completions")
+            .parse()
+            .unwrap(),
+        None,
+    )
+    .unwrap();
+    let model = "openai/model".parse().unwrap();
+    let delivery = DeliveryProgress::default();
+    delivery.report(DeliveryStatus::Uncertain);
+    let server = tokio::spawn({
+        let delivery = delivery.clone();
+        async move {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while delivery.status() != DeliveryStatus::NotDelivered {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("client did not report the connection refusal");
+            let listener = socket.listen(1).unwrap();
+            let app = Router::new().route(
+                "/v1/chat/completions",
+                post(|| async {
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                }),
+            );
+            axum::serve(listener, app).await.unwrap();
+        }
+    });
+    let output: Vec<Chunk> = provider
+        .stream(
+            Request {
+                model: &model,
+                reasoning_effort: None,
+                messages: &[],
+                tools: &[],
+                tool_choice: Default::default(),
+                tool_choice_rejected: None,
+                max_output_tokens: 100,
+                limits: TurnLimits {
+                    timeout: Duration::from_secs(4),
+                    ..TurnLimits::default()
+                },
+                delivery: delivery.clone(),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    server.abort();
+    assert_eq!(output[0], Chunk::Text("done".into()));
+    assert_eq!(delivery.status(), DeliveryStatus::Accepted);
+}
+
+#[tokio::test]
+async fn retry_after_a_committed_write_never_reexecutes_it_or_repeats_visible_text() {
+    #[derive(Default)]
+    struct Trace {
+        text: Mutex<String>,
+        tool_ids: Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl WorkPort for Trace {
+        async fn event(&self, event: Event<'_>, _: &CancellationToken) -> Result<(), Failure> {
+            match event {
+                Event::VisibleText { text, .. } => self.text.lock().unwrap().push_str(text),
+                Event::ToolResult { call, .. } => {
+                    self.tool_ids.lock().unwrap().push(call.id.clone())
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    for (last, succeeds) in [
+        (b"data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".as_slice(), true),
+        (b"data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\ndata: {\"error\":{\"message\":\"unsupported reasoning effort\"}}\n\n".as_slice(), false),
+    ] {
+        let mock = Mock::start(vec![
+            (StatusCode::OK, None, vec![b"data: {\"choices\":[{\"delta\":{\"content\":\"before \",\"tool_calls\":[{\"index\":0,\"id\":\"write_1\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"memo.txt\\\",\\\"content\\\":\\\"written\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"]),
+            (StatusCode::SERVICE_UNAVAILABLE, None, vec![b"retry later"]),
+            (StatusCode::OK, None, vec![last]),
+        ]).await;
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let policy = ReadPolicy::compile(&root, None, Some(Preset::Workspace), None, &[]).unwrap();
+        let registry = Registry::new(std::slice::from_ref(&root), policy, json!(true)).unwrap().with_writes();
+        let settings = Settings::resolve(&json!({}), &json!({}), &json!({"maxTurns":2})).unwrap();
+        let harness = Harness::new(mock.client.clone(), Arc::new(registry), settings);
+        let (_, steer) = tokio::sync::mpsc::channel(1);
+        let trace = Trace::default();
+        let report = harness.run(Work {
+            model: "openai/model".parse().unwrap(),
+            reasoning_effort: Some("high".into()),
+            messages: vec![Message::User("Write the memo.".into())],
+            submission_required: false,
+            max_corrections: 0,
+        }, &trace, steer, CancellationToken::new()).await;
+        assert_eq!(report.outcome.is_ok(), succeeds, "{:?}", report.outcome);
+        assert_eq!(*trace.text.lock().unwrap(), "before done");
+        assert_eq!(*trace.tool_ids.lock().unwrap(), ["write_1"]);
+        assert_eq!(std::fs::read_to_string(root.join("memo.txt")).unwrap(), "written");
+        let requests = mock.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[1].1, requests[2].1);
+        assert_eq!(requests[2].1["messages"][2]["tool_call_id"], "write_1");
+    }
 }
 
 #[test]

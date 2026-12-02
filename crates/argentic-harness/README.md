@@ -87,10 +87,16 @@ Responses defaults to the `openai` reasoning catalogue and sends the selected
 effort as `reasoning.effort`. GPT-5.4 supports `none`.
 [OpenAI GPT-5.4 model documentation](https://developers.openai.com/api/docs/models/gpt-5.4)
 
-HTTP 429 and 5xx responses can be retried within the turn's time and byte
-limits. A transient error event can also be retried before any output has
-been emitted. After output, the error ends the turn. The Host remembers a
+HTTP 429 and 5xx responses and connection failures that leave delivery
+confirmed unsent can be retried within the turn's time and byte limits.
+A transient error event can also be retried before any output has been
+emitted. After output, the error ends the turn. The Host remembers a
 provider's explicit effort rejection for the rest of the work attempt.
+
+The offline tests in `tests/chat_completions.rs` and
+`tests/provider_protocols.rs` use hand-built HTTP and SSE messages served
+over loopback. They contain synthetic credentials and text, and require no
+provider account.
 
 Save this document as `read.json`.
 

@@ -153,15 +153,21 @@ impl HttpStream {
                 .map_err(transport)?;
             budget.check(&cancel)?;
             delivery.report(DeliveryStatus::Uncertain);
-            let mut response = budget
-                .wait(&cancel, self.client.execute(wire))
-                .await?
-                .map_err(|error| {
-                    if error.is_connect() {
-                        delivery.report(DeliveryStatus::NotDelivered);
+            let mut response = match budget.wait(&cancel, self.client.execute(wire)).await? {
+                Ok(response) => response,
+                Err(error) if error.is_connect() => {
+                    delivery.report(DeliveryStatus::NotDelivered);
+                    if let Some(delay) = backoff(retries, None)
+                        .filter(|_| delivery.status() == DeliveryStatus::NotDelivered)
+                    {
+                        budget.wait(&cancel, tokio::time::sleep(delay)).await?;
+                        retries += 1;
+                        continue;
                     }
-                    transport(error)
-                })?;
+                    return Err(transport(error));
+                }
+                Err(error) => return Err(transport(error)),
+            };
             let status = response.status();
             let retry_after = response.headers().get(RETRY_AFTER).and_then(retry_delay);
             let delay = backoff(retries, retry_after);

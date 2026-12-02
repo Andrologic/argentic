@@ -130,6 +130,19 @@ impl ProviderConfig {
 }
 
 impl ArgenticConfig030 {
+    pub(super) fn protocol_label(&self, model: &ModelName) -> &'static str {
+        match self
+            .providers
+            .get(model.provider())
+            .map(|provider| &provider.protocol)
+        {
+            Some(Protocol::ChatCompletions) => "Chat Completions",
+            Some(Protocol::AnthropicMessages) => "Anthropic Messages",
+            Some(Protocol::OpenAiResponses) => "OpenAI Responses",
+            None => "Provider",
+        }
+    }
+
     pub(super) fn validate(&self) -> Result<()> {
         if self.providers.is_empty() {
             return Err(config_error("Configure at least one Argentic provider"));
