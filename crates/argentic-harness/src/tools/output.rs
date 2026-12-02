@@ -159,6 +159,7 @@ impl ToolOutput {
             mut detail,
             applied,
             planned,
+            ..
         } = failure;
         let screened = self.screen_publication_field(&detail);
         if let Some(replacement) = screened {
@@ -367,6 +368,7 @@ mod tests {
             detail,
             applied,
             planned,
+            durability_uncertain: false,
         };
         let preview = worker.publication_error("patch", failure(detail.clone(), 1, 2));
         assert!(preview.len() <= MAX_BYTES);

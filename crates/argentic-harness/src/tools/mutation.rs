@@ -495,6 +495,7 @@ pub(super) struct FailedPublication {
     pub detail: String,
     pub applied: usize,
     pub planned: usize,
+    pub durability_uncertain: bool,
 }
 
 impl FailedPublication {
@@ -522,8 +523,11 @@ pub(super) fn publish<'a>(
     }
     let result = publish_changes(changes, cancel, journal);
     let failure = result.as_ref().err().map(FailedPublication::summary);
+    let durability_uncertain = result
+        .as_ref()
+        .is_err_and(|error| error.durability_uncertain);
     let result = result.map_err(on_failure);
-    if let Some(journal) = journal {
+    if let Some(journal) = journal.filter(|_| !durability_uncertain) {
         tokio::runtime::Handle::current().block_on(journal.settle(failure))?;
     }
     result
@@ -539,11 +543,28 @@ pub(super) fn publish_changes<'a>(
     for (index, root, change) in changes {
         let path = (index, &change.target.relative);
         if let Err(error) = change.apply(root, cancel) {
-            let (stage, reason) = match error {
-                PublicationError::BeforeCommit(reason) => ("publication failed", reason),
+            let (stage, reason, durability_uncertain) = match error {
+                PublicationError::BeforeCommit(reason) => ("publication failed", reason, false),
                 PublicationError::AfterCommit(reason) => {
                     applied.push(path);
-                    ("temporary file cleanup failed after publication", reason)
+                    (
+                        "temporary file cleanup failed after publication",
+                        reason,
+                        false,
+                    )
+                }
+                PublicationError::DirectorySync {
+                    reason,
+                    applied: visible,
+                } => {
+                    if visible {
+                        applied.push(path);
+                    }
+                    (
+                        "directory synchronization failed; publication durability is unconfirmed",
+                        reason,
+                        true,
+                    )
                 }
             };
             let applied_paths: Vec<_> = applied
@@ -557,6 +578,7 @@ pub(super) fn publish_changes<'a>(
                 ),
                 applied: applied.len(),
                 planned: total,
+                durability_uncertain,
             });
         }
         applied.push(path);
@@ -570,6 +592,7 @@ pub(super) fn publish_changes<'a>(
 enum PublicationError {
     BeforeCommit(io::Error),
     AfterCommit(io::Error),
+    DirectorySync { reason: io::Error, applied: bool },
 }
 
 impl From<io::Error> for PublicationError {
@@ -587,6 +610,32 @@ fn check_size(len: usize) -> io::Result<()> {
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
+fn prepare_directory_sync(parent: &Dir) -> io::Result<impl FnOnce() -> io::Result<()>> {
+    #[cfg(unix)]
+    {
+        // A capability directory may be backed by O_PATH. Open a syncable
+        // handle relative to that same parent before making any change.
+        let directory = parent.open(".")?;
+        Ok(move || {
+            #[cfg(test)]
+            if FAIL_DIRECTORY_SYNC.with(|failure| failure.replace(false)) {
+                return Err(io::Error::from_raw_os_error(libc::EIO));
+            }
+            directory.sync_all()
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = parent;
+        Ok(|| Ok(()))
+    }
+}
+
+#[cfg(all(test, unix))]
+thread_local! {
+    static FAIL_DIRECTORY_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl Change {
     fn apply(&self, root: &Root, cancel: &CancellationToken) -> Result<(), PublicationError> {
         let target = &self.target;
@@ -594,11 +643,16 @@ impl Change {
         let parent_path = target.parent_path()?;
         check_cancel(cancel)?;
         let parent = target.revalidate(root)?;
+        let sync_parent = prepare_directory_sync(&parent)?;
         let Some(content) = &self.content else {
             root.verify_location(parent_path, confined::location(&parent)?)?;
             // Revalidation can hash the target; honour a Stop that arrived meanwhile.
             check_cancel(cancel)?;
-            return parent.remove_file(name).map_err(Into::into);
+            parent.remove_file(name)?;
+            return sync_parent().map_err(|reason| PublicationError::DirectorySync {
+                reason,
+                applied: true,
+            });
         };
         check_size(content.len())?;
         let mut options = OpenOptions::new();
@@ -647,6 +701,10 @@ impl Change {
         })();
         drop(file);
         let cleanup = parent.remove_file(&temp);
+        sync_parent().map_err(|reason| PublicationError::DirectorySync {
+            reason,
+            applied: result.is_ok(),
+        })?;
         result?;
         if cleanup
             .as_ref()
@@ -663,6 +721,76 @@ impl Change {
 mod tests {
     use super::*;
     use cap_std::ambient_authority;
+
+    #[tokio::test]
+    async fn directory_sync_failure_keeps_publication_intent_open() {
+        #[derive(Default)]
+        struct Journal {
+            begun: std::sync::atomic::AtomicBool,
+            settled: std::sync::atomic::AtomicBool,
+        }
+
+        #[async_trait::async_trait]
+        impl PublicationJournal for Journal {
+            async fn begin(&self, planned_changes: usize) -> Result<(), String> {
+                assert_eq!(planned_changes, 2);
+                self.begun.store(true, Ordering::Relaxed);
+                Ok(())
+            }
+
+            async fn settle(&self, _: Option<PublicationSummary>) -> Result<(), String> {
+                self.settled.store(true, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+
+        tokio::task::spawn_blocking(|| {
+            for (original, replacement) in [
+                (None, Some("new")),
+                (Some("old"), Some("new")),
+                (Some("old"), None),
+            ] {
+                let tmp = tempfile::tempdir().unwrap();
+                let path = tmp.path().canonicalize().unwrap();
+                let root = Root {
+                    directory: Dir::open_ambient_dir(&path, ambient_authority()).unwrap(),
+                    path,
+                };
+                let target = root.path.join("target.txt");
+                if let Some(original) = original {
+                    std::fs::write(&target, original).unwrap();
+                }
+                let changes = [
+                    Target::open(&root, "target.txt".into())
+                        .unwrap()
+                        .change(replacement.map(str::to_owned)),
+                    Target::open(&root, "later.txt".into())
+                        .unwrap()
+                        .change(Some("later".into())),
+                ];
+                let journal = Journal::default();
+                FAIL_DIRECTORY_SYNC.set(true);
+                let error = publish(
+                    changes.iter().map(|change| (0, &root, change)),
+                    &CancellationToken::new(),
+                    Some(&journal),
+                    |failure| failure.detail,
+                )
+                .unwrap_err();
+                assert!(error.contains("Applied 1 of 2 file changes"));
+                assert!(error.contains("publication durability is unconfirmed"));
+                assert!(journal.begun.load(Ordering::Relaxed));
+                assert!(!journal.settled.load(Ordering::Relaxed));
+                assert_eq!(
+                    std::fs::read_to_string(&target).ok().as_deref(),
+                    replacement
+                );
+                assert!(!root.path.join("later.txt").exists());
+            }
+        })
+        .await
+        .unwrap();
+    }
 
     #[test]
     fn interrupted_publication_reports_committed_paths_and_preserves_external_changes() {

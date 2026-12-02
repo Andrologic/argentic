@@ -110,6 +110,7 @@ def main():
     measure(engine, "history_limit_includes_admitted_steering_before_delivery")
     measure(engine, "scripted_turn_overhead", ignored=True)
     harness = build("argentic-harness", "argentic_harness", ["--lib"])
+    measure(harness, "tools::mutation::tests::directory_sync_failure_keeps_publication_intent_open")
     measure(harness, "tools::shell::workspace::tests::shell_staging", ignored=True)
 
 

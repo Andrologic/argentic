@@ -559,10 +559,50 @@ impossible. Ce scénario vérifie la restauration à partir d’un instantané
 Git. La coupure de processus et la présence d’une intention ouverte sont
 les critères du test Argentic.
 
-La vérification porte sur la coupure du processus. Le redémarrage après
-perte d’alimentation et la persistance des entrées de répertoire restent
-à mesurer. Les effets réseau et les autres effets externes d’une commande
-shell relèvent de leurs propres garanties.
+### Synchronisation du répertoire avant confirmation
+
+Sur `5b1b987`, la trace du scénario de coupure montre trois `fsync`
+de fichiers temporaires suivis de `linkat` et `unlinkat`. Aucun des trois
+changements ne synchronise le répertoire du workspace avant la clôture
+du journal. Après une coupure d’alimentation, le contenu et l’entrée
+de répertoire peuvent donc avoir des états de persistance différents.
+
+Sur Unix, le worker ouvre un descripteur synchronisable depuis le
+répertoire parent déjà validé. Il synchronise ce répertoire après
+la création, le remplacement ou la suppression, puis confirme le
+résultat dans SQLite. Si l’ouverture du descripteur échoue, l’opération
+s’arrête avant l’écriture. Une erreur de synchronisation après l’effet
+laisse l’intention ouverte et interrompt le reste du patch. Les compteurs
+du rapport décrivent alors les changements visibles au moment de l’erreur.
+
+`directory_sync_failure_keeps_publication_intent_open` injecte `EIO`
+sur la synchronisation du répertoire pour chacun des trois types de
+changement. Le test vérifie l’effet visible, l’intention toujours ouverte
+et le second fichier intact. Il fait partie du corpus local.
+
+```sh
+strace -qq -f -yy -e trace=fsync,fdatasync,linkat,renameat,unlinkat \
+  -o /tmp/argentic-publication-sync.log "$runtime_test_bin" --exact \
+  standalone::tests::argentic_tests::restart_fences_an_unconfirmed_workspace_publication
+```
+
+Après la correction, la trace observe un `fsync` du parent après chacune
+des trois créations. Les trois répétitions des quatre coupures donnent
+les mêmes états en 5,35 à 5,55 s et 64 364 à 64 896 Kio de RSS au pic.
+Le scénario concurrent à graine 41 livre six écritures et huit arrêts
+physiques en 9,66 s. Les délais de Stop p50/p95 sont de 880/3 796 ms
+sur cette exécution. Le scénario de coupure et celui de charge conservent
+leurs volumes fournisseur. Les neuf tests ciblés, les 39 tests sous
+Bubblewrap, `fmt` et Clippy passent.
+
+Les mesures portent sur Linux ARM64 et ext4. Une coupure d’alimentation
+en machine virtuelle avec un disque jetable reste à vérifier. Le runner
+dispose de QEMU, mais la session n’a pas accès à `/dev/kvm` ni à l’image
+du noyau dans `/boot`. La synchronisation sur macOS reste à vérifier
+sur un runner natif. Windows conserve sa procédure de publication et
+demande une solution de synchronisation propre à sa plateforme. Les
+effets réseau et les autres effets externes du shell relèvent de leurs
+propres garanties.
 
 ## Empreinte durable des sessions longues
 
