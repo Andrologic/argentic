@@ -920,6 +920,11 @@ conversation history for completed continuous Argentic work in the private
 engine database. The staged rows contain conversation data and carry the
 source run, activation, instance and owner identifiers. A staged row alone
 does not attest terminal work and is never loaded automatically at Start.
+`standalone::Host::read_argentic_session_checkpoint` reads a point selected
+by run and activation. It requires the same captured source, an accepted
+successful result with a confirmed physical join, and no active physical
+work in the source run. A newer started work on the same instance makes an
+older point ineligible. The returned transcript is private workspace data.
 
 ## AgSDL 0.4.0 delivery and cancellation
 

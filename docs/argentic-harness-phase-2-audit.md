@@ -76,8 +76,10 @@ L’hôte autonome peut maintenant enregistrer un historique candidat dans
 SQLite, lié à l’admission du travail et à son propriétaire. Le test tue
 le processus après la fin du premier travail et pendant le second. Il
 vérifie que seul le premier historique subsiste à la réouverture et
-qu’un démarrage ordinaire reste indépendant. La lecture autorisée d’un
-point de reprise reste à implémenter.
+qu’un démarrage ordinaire reste indépendant. La lecture explicite vérifie
+le résultat accepté et sa preuve de fin physique. Elle refuse un point
+ancien pour la même instance ou issu d’un run dont un travail physique
+reste sans preuve de fin. Le chargement au démarrage reste à implémenter.
 
 Le décodage de l’historique inactif avait une limite sur les messages
 conservés, mais aucune sur la taille du JSON après décompression. Le

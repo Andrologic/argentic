@@ -4,7 +4,7 @@ mod approval;
 mod config;
 mod port;
 mod review;
-mod session;
+pub(crate) mod session;
 mod tools;
 
 pub use config::ArgenticConfig030;

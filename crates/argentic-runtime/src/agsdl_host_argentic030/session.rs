@@ -9,6 +9,75 @@ use crate::persistence::{failure, Result};
 // Oversized serializations stay in the in-memory representation.
 const MAX_IDLE_JSON_BYTES: usize = 64 * 1024 * 1024;
 
+pub(crate) async fn read_checkpoint(
+    pool: &sqlx::SqlitePool,
+    source: &crate::persistence::dto::EngineSourceRevision,
+    system_id: &str,
+    activation_id: &str,
+) -> Result<Vec<Message>> {
+    use crate::persistence::flow030::{FlowState030, WorkResultRecord030};
+    use crate::persistence::start030::StartCapture030;
+
+    let unavailable = || {
+        failure(
+            "ARGENTIC_SESSION_CHECKPOINT_UNAVAILABLE",
+            "work",
+            "No eligible Argentic session checkpoint for this work and source",
+        )
+    };
+    let mut tx = pool.begin().await?;
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='engine_argentic_session_checkpoints')",
+    ).fetch_one(&mut *tx).await?;
+    if !exists {
+        return Err(unavailable());
+    }
+    let row: Option<(String, String, String, Vec<u8>, bool)> = sqlx::query_as(
+        "SELECT c.instance_id,s.capture_json,r.state_json,c.history,
+                EXISTS(SELECT 1 FROM engine_flow030_interruptions i WHERE i.system_id=c.system_id)
+         FROM engine_argentic_session_checkpoints c
+         JOIN engine_flow030_work_admissions a USING(system_id,invocation_id,activation_id)
+         JOIN engine_flow030_runs r USING(system_id,invocation_id)
+         JOIN engine_start030_requests s USING(system_id,invocation_id)
+         WHERE c.system_id=? AND c.activation_id=? AND c.owner_epoch=a.owner_epoch
+         AND EXISTS (
+             SELECT 1 FROM engine_flow030_events e
+             WHERE e.system_id=c.system_id AND e.invocation_id=c.invocation_id
+             AND e.receipt_json IS NOT NULL
+             AND json_extract(e.event_json,'$.kind.WorkResult.work.activationId')=c.activation_id
+             AND json_extract(e.event_json,'$.kind.WorkResult.work.agentInstanceId')=c.instance_id
+             AND json_extract(e.event_json,'$.kind.WorkResult.work.startEffectId')=a.start_effect_id
+             AND json_extract(e.event_json,'$.kind.WorkResult.physical.descendants_joined')=1
+             AND json_type(e.event_json,'$.kind.WorkResult.result.Completed')='object'
+         )",
+    )
+    .bind(system_id)
+    .bind(activation_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    let (instance, capture, state, history, interrupted) = row.ok_or_else(unavailable)?;
+    let capture: StartCapture030 = serde_json::from_str(&capture)?;
+    let state: FlowState030 = serde_json::from_str(&state)?;
+    if capture.source != *source
+        || (state.verdict.is_none() && !interrupted)
+        || state.activations.iter().any(|work| work.physical)
+    {
+        return Err(unavailable());
+    }
+    let latest = state.activations.iter().rev().find(|work| {
+        work.instance_id.as_deref() == Some(&instance) && work.start_effect_id.is_some()
+    });
+    if !latest.is_some_and(|work| {
+        work.id == activation_id
+            && matches!(work.result, Some(WorkResultRecord030::Completed { .. }))
+    }) || history.len() > MAX_IDLE_JSON_BYTES
+    {
+        return Err(unavailable());
+    }
+    serde_json::from_slice(&history).map_err(|_| unavailable())
+}
+
 /// Stage context before the controller's terminal transaction. A row is
 /// evidence of stored context only, never evidence that work ended.
 pub(super) async fn stage_checkpoint(

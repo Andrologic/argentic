@@ -417,6 +417,23 @@ impl Host {
         self.context.argentic_session_checkpoints = true;
         self
     }
+
+    /// Read a terminal checkpoint for the current captured source. The
+    /// returned transcript contains workspace data. Reading it does not
+    /// start work, replay effects or import an approval.
+    pub async fn read_argentic_session_checkpoint(
+        &self,
+        system_start_id: &str,
+        activation_id: &str,
+    ) -> Result<Vec<argentic_harness::providers::Message>> {
+        crate::agsdl_host_argentic030::session::read_checkpoint(
+            &self.pool,
+            &self.source().await,
+            system_start_id,
+            activation_id,
+        )
+        .await
+    }
     /// Opens only this runtime's standalone schema. The data directory must be
     /// outside the workspace. One process owns it; a second open is refused.
     /// Fences previous runs and reconciles any persisted whole-run stop.

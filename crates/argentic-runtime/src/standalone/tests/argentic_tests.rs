@@ -1023,6 +1023,15 @@ async fn a_host_restart_interrupts_argentic_runs_and_new_runs_start_fresh() {
     assert!(!serde_json::to_string(&stored)
         .unwrap()
         .contains("Second shared work"));
+    let interrupted = host
+        .read_argentic_session_checkpoint(
+            state["identity"]["systemStartId"].as_str().unwrap(),
+            &rows[0].0,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(interrupted.code, "ARGENTIC_SESSION_CHECKPOINT_UNAVAILABLE");
+    let host = host.with_argentic_session_checkpoints();
     let mut fresh_entry = entry().unwrap();
     fresh_entry.delivery_id = "after-restart-entry".into();
     let fresh = host
@@ -1036,8 +1045,33 @@ async fn a_host_restart_interrupts_argentic_runs_and_new_runs_start_fresh() {
     let result = json!({"results":{"report":{"body":"after restart"}}});
     request.tool("agsdl_submit_result", result.clone());
     server.next().await.tool("agsdl_submit_result", result);
-    assert_eq!(finish(&host, &fresh).await["verdict"], "succeeded");
+    let finished = finish(&host, &fresh).await;
+    assert_eq!(finished["verdict"], "succeeded");
     close(&host).await;
+    drop(host);
+
+    let reopened = open(&f, false).await;
+    let system_id = &fresh.receipt.identity.system_start_id;
+    let latest = finished["activations"][1]["id"].as_str().unwrap();
+    let checkpoint = reopened
+        .read_argentic_session_checkpoint(system_id, latest)
+        .await
+        .unwrap();
+    let encoded = serde_json::to_string(&checkpoint).unwrap();
+    assert!(encoded.contains("First shared work"));
+    assert!(encoded.contains("Second shared work"));
+    assert!(encoded.contains("after restart"));
+    assert!(!encoded.contains("before restart"));
+    let previous = finished["activations"][0]["id"].as_str().unwrap();
+    assert_eq!(
+        reopened
+            .read_argentic_session_checkpoint(system_id, previous)
+            .await
+            .unwrap_err()
+            .code,
+        "ARGENTIC_SESSION_CHECKPOINT_UNAVAILABLE"
+    );
+    close(&reopened).await;
 }
 
 #[tokio::test]
