@@ -10,8 +10,9 @@ locale. Les réponses et identifiants sont synthétiques.
 ## Relevé de référence
 
 Le relevé porte sur le moteur au commit `e10bf9c` et les fixtures de ce
-document, en profil de test Rust sur Linux ARM64. Les cinq scénarios vérifient chacun leur résultat dans
-le runtime. Un verdict de refus attendu compte comme un scénario réussi.
+document, en profil de test Rust sur Linux ARM64. Les cinq scénarios
+vérifient chacun leur résultat dans le runtime. Un verdict de refus attendu
+compte comme un scénario réussi.
 
 | Scénario | Résultat vérifié | Durée | Pic de RSS |
 | --- | --- | ---: | ---: |
@@ -33,6 +34,31 @@ sortie. Cette campagne n’a mesuré ni jetons facturés, ni qualité du résum�
 ni taux de succès avec un modèle réel. Le scénario de refus MCP est complété
 par un scénario de catalogue admis. Le tableau d’outils sérialisé représente
 903 942 octets par requête sur deux tours consécutifs.
+
+Les tests fournisseur rejouent des trames HTTP et SSE construites dans le
+dépôt. Le worktree ne contient pas de captures réelles expurgées et cette
+campagne ne disposait pas d’un fournisseur autorisé pour la mesure.
+
+## Vérification des modifications
+
+- `cargo fmt --all --check` et
+  `cargo clippy --offline --locked --all-targets -- -D warnings` sur
+  `argentic-harness` et `argentic-runtime`.
+- `cargo test --offline --locked --all-targets` sur `argentic-harness`.
+  128 tests passent, dont ceux de contexte, de transport, de permissions et
+  de publication injectée. Les douze tests qui exigent un namespace
+  Bubblewrap n’ont pas franchi l’initialisation sur cet hôte.
+- Les tests du runtime sous `standalone::tests::argentic_tests::` incluent
+  quatre cas dépendants de Bubblewrap, écartés de la relance locale.
+  Les 47 autres tests passent.
+
+Bubblewrap a renvoyé `Resource temporarily unavailable` en créant le
+namespace. Une commande `true` sous Bubblewrap a reproduit l’échec avec la
+même limite de 1 024 processus par utilisateur que le harnais. Le même
+lancement a réussi sans cette limite, alors que le compte exécutait déjà
+1 322 tâches. Le rapport de publication après annulation a été vérifié en
+injectant le Stop à la frontière entre deux fichiers. Les tests shell de
+bout en bout restent à relancer sur un runner compatible.
 
 ## Décisions pour la suite
 
