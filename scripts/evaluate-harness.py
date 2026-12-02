@@ -54,6 +54,7 @@ def measure(binary, case, *, ignored=False):
             line for line in run.stdout.splitlines()
             if line.split(" ... ", 1)[-1].startswith((
                 "shell staging ", "scripted harness turn:", "admitted MCP catalogue:",
+                "checkpoint credential cycle ",
             ))
         ],
     }), flush=True)
@@ -67,6 +68,9 @@ def main():
         "revision": subprocess.check_output(
             ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True,
         ).strip(),
+        "worktree_dirty": bool(subprocess.check_output(
+            ["git", "status", "--porcelain"], cwd=ROOT, text=True,
+        ).strip()),
         "provider": "synthetic loopback",
         "model_token_measurements": None,
         "staging_files": int(os.environ.get("ARGENTIC_BENCH_FILES", 20_000)),
@@ -77,6 +81,8 @@ def main():
         "reads_and_submits_schema_valid_result",
         "compaction_summarizes_old_turns_and_preserves_the_active_wire_prefix",
         "a_write_approval_is_one_shot_and_stop_cancels_the_next_ask",
+        "a_host_restart_interrupts_argentic_runs_and_new_runs_start_fresh",
+        "restart_checks_the_provider_credential_before_sending_history",
         "agent_mcp_uses_a_large_admitted_catalogue_across_turns",
         "agent_mcp_stops_discovery_when_the_combined_catalogue_is_too_large",
     ):

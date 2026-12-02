@@ -1,3 +1,5 @@
+pub(super) mod credential;
+
 use std::{
     collections::BTreeMap,
     sync::{
@@ -9,8 +11,10 @@ use std::{
 use argentic_harness::{providers::Message, r#loop::history_bytes};
 use flate2::{read::DeflateDecoder, write::DeflateEncoder, Compression};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{value::RawValue, Value};
 use sqlx::{SqliteConnection, SqlitePool};
+
+use self::credential::{ProviderBinding, ProviderCredential};
 
 use crate::{
     harness::FlowWorkAttempt030,
@@ -43,6 +47,13 @@ pub(crate) struct SessionResume {
     selector: Instance030,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CheckpointHistory<T> {
+    provider_binding: ProviderBinding,
+    messages: T,
+}
+
 impl SessionResume {
     pub(crate) const CAPTURE_KEY: &str = "argenticSessionResume";
 
@@ -59,6 +70,7 @@ impl SessionResume {
         attempt: &FlowWorkAttempt030,
         source: &EngineSourceRevision,
         consumed: &AtomicBool,
+        provider: &ProviderCredential<'_>,
     ) -> Result<Option<Vec<Message>>> {
         if consumed.load(Ordering::Relaxed) || self.agent != attempt.agent() {
             return Ok(None);
@@ -79,11 +91,12 @@ impl SessionResume {
         {
             return Ok(None);
         }
-        read_checkpoint(
+        load_checkpoint(
             pool,
             source,
             &self.checkpoint.system_start_id,
             &self.checkpoint.activation_id,
+            Some(provider),
         )
         .await
         .map(Some)
@@ -103,6 +116,7 @@ async fn eligible_checkpoint(
     source: &EngineSourceRevision,
     system_id: &str,
     activation_id: &str,
+    require_provider_binding: bool,
 ) -> Result<(StartCapture030, String, Instance030)> {
     let exists: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='engine_argentic_session_checkpoints')",
@@ -119,6 +133,7 @@ async fn eligible_checkpoint(
          JOIN engine_start030_requests s USING(system_id,invocation_id)
          WHERE c.system_id=? AND c.activation_id=? AND c.owner_epoch=a.owner_epoch
          AND length(c.history)<=?
+         AND (NOT ? OR substr(c.history,1,1)=x'7B')
          AND EXISTS (
              SELECT 1 FROM engine_flow030_events e
              WHERE e.system_id=c.system_id AND e.invocation_id=c.invocation_id
@@ -133,6 +148,7 @@ async fn eligible_checkpoint(
     .bind(system_id)
     .bind(activation_id)
     .bind(MAX_IDLE_JSON_BYTES as i64)
+    .bind(require_provider_binding)
     .fetch_optional(&mut *db)
     .await?;
     let (instance, capture, state, interrupted) = row.ok_or_else(unavailable)?;
@@ -175,6 +191,7 @@ pub(crate) async fn prepare_resume(
         source,
         &checkpoint.system_start_id,
         &checkpoint.activation_id,
+        true,
     )
     .await?;
     tx.commit().await?;
@@ -205,8 +222,25 @@ pub(crate) async fn read_checkpoint(
     system_id: &str,
     activation_id: &str,
 ) -> Result<Vec<Message>> {
+    load_checkpoint(pool, source, system_id, activation_id, None).await
+}
+
+async fn load_checkpoint(
+    pool: &SqlitePool,
+    source: &EngineSourceRevision,
+    system_id: &str,
+    activation_id: &str,
+    provider: Option<&ProviderCredential<'_>>,
+) -> Result<Vec<Message>> {
     let mut tx = pool.begin().await?;
-    eligible_checkpoint(&mut tx, source, system_id, activation_id).await?;
+    eligible_checkpoint(
+        &mut tx,
+        source,
+        system_id,
+        activation_id,
+        provider.is_some(),
+    )
+    .await?;
     let raw: Vec<u8> = sqlx::query_scalar(
         "SELECT history FROM engine_argentic_session_checkpoints WHERE system_id=? AND activation_id=?",
     )
@@ -215,7 +249,18 @@ pub(crate) async fn read_checkpoint(
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
-    let history: Vec<Message> = serde_json::from_slice(&raw).map_err(|_| unavailable())?;
+    let history: Vec<Message> = if raw.first() == Some(&b'[') {
+        // Existing arrays remain available to the native operator, but the
+        // eligibility check refuses to send them to a provider.
+        serde_json::from_slice(&raw).map_err(|_| unavailable())?
+    } else {
+        let history: CheckpointHistory<&RawValue> =
+            serde_json::from_slice(&raw).map_err(|_| unavailable())?;
+        if let Some(provider) = provider {
+            provider.verify(system_id, activation_id, &history.provider_binding)?;
+        }
+        serde_json::from_str(history.messages.get()).map_err(|_| unavailable())?
+    };
     if history
         .iter()
         .any(|message| matches!(message, Message::System(_)))
@@ -231,15 +276,21 @@ pub(super) async fn stage_checkpoint(
     pool: &SqlitePool,
     attempt: &FlowWorkAttempt030,
     messages: &[Message],
+    provider: &ProviderCredential<'_>,
 ) -> Result<()> {
     let work = attempt.work();
     let Some(instance) = &work.agent_instance_id else {
         return Ok(());
     };
+    let identity = attempt.identity();
+    let checkpoint = CheckpointHistory {
+        provider_binding: provider.bind(&identity.system_start_id, &work.activation_id)?,
+        messages,
+    };
     let mut history = Vec::new();
-    serde_json::to_writer(&mut history, messages)?;
+    serde_json::to_writer(&mut history, &checkpoint)?;
     if history.len() > MAX_IDLE_JSON_BYTES
-        || serde_json::from_slice::<Vec<Message>>(&history).is_err()
+        || serde_json::from_slice::<CheckpointHistory<Vec<Message>>>(&history).is_err()
     {
         return Err(failure(
             "ARGENTIC_SESSION_HISTORY",
@@ -247,7 +298,6 @@ pub(super) async fn stage_checkpoint(
             "Session history cannot be checkpointed",
         ));
     }
-    let identity = attempt.identity();
     let mut tx = pool.begin().await?;
     sqlx::query(crate::sqlite::ARGENTIC_CHECKPOINT_SCHEMA)
         .execute(&mut *tx)
@@ -287,6 +337,8 @@ pub(super) enum IdleHistory {
     Messages(Vec<Message>),
     Compressed(Box<[u8]>),
 }
+
+pub(super) type IdleSessions = Mutex<BTreeMap<String, (Option<[u8; 32]>, IdleHistory)>>;
 
 impl IdleHistory {
     pub(super) fn sleep(mut messages: Vec<Message>) -> Self {
@@ -331,12 +383,21 @@ impl IdleHistory {
     /// Removes the instance history and decodes it outside the sessions lock.
     /// A history that cannot be decoded is put back unchanged.
     pub(super) fn take(
-        sessions: &Mutex<BTreeMap<String, Self>>,
+        sessions: &IdleSessions,
         instance: &str,
+        provider_digest: Option<[u8; 32]>,
     ) -> Result<Vec<Message>> {
-        let Some(idle) = sessions.lock().unwrap().remove(instance) else {
+        let mut saved = sessions.lock().unwrap();
+        if saved
+            .get(instance)
+            .is_some_and(|(prior, _)| *prior != provider_digest)
+        {
+            return Err(credential::changed());
+        }
+        let Some((_, idle)) = saved.remove(instance) else {
             return Ok(Vec::new());
         };
+        drop(saved);
         let bytes = match idle {
             Self::Messages(messages) => return Ok(messages),
             Self::Compressed(bytes) => bytes,
@@ -345,7 +406,7 @@ impl IdleHistory {
             sessions
                 .lock()
                 .unwrap()
-                .insert(instance.to_owned(), Self::Compressed(bytes));
+                .insert(instance.to_owned(), (provider_digest, Self::Compressed(bytes)));
             failure(
                 "ARGENTIC_SESSION_HISTORY",
                 "work",
@@ -405,8 +466,14 @@ mod tests {
         let retained = compressed.len() + std::mem::size_of::<IdleHistory>();
         println!("idle instance: {retained} B retained for {initial} B of conversation");
         assert!(retained < initial / 4);
-        let sessions = Mutex::new(BTreeMap::from([("worker".into(), idle)]));
-        assert_eq!(IdleHistory::take(&sessions, "worker").unwrap(), history);
+        let provider = Some([1; 32]);
+        let sessions = Mutex::new(BTreeMap::from([("worker".into(), (provider, idle))]));
+        let error = IdleHistory::take(&sessions, "worker", Some([2; 32])).unwrap_err();
+        assert_eq!(error.code, "ARGENTIC_SESSION_PROVIDER_CHANGED");
+        assert_eq!(
+            IdleHistory::take(&sessions, "worker", provider).unwrap(),
+            history
+        );
         assert!(sessions.lock().unwrap().is_empty());
     }
 
@@ -439,18 +506,24 @@ mod tests {
 
         let idle = IdleHistory::sleep(history.clone());
         assert!(matches!(idle, IdleHistory::Messages(_)));
-        let sessions = Mutex::new(BTreeMap::from([("worker".into(), idle)]));
-        assert_eq!(IdleHistory::take(&sessions, "worker").unwrap(), history);
+        let sessions = Mutex::new(BTreeMap::from([("worker".into(), (None, idle))]));
+        assert_eq!(
+            IdleHistory::take(&sessions, "worker", None).unwrap(),
+            history
+        );
 
         // Verify waking a stored history from an older implementation is non-destructive.
         sessions.lock().unwrap().insert(
             "worker".into(),
-            IdleHistory::Compressed(compressed.clone().into_boxed_slice()),
+            (
+                None,
+                IdleHistory::Compressed(compressed.clone().into_boxed_slice()),
+            ),
         );
-        let error = IdleHistory::take(&sessions, "worker").unwrap_err();
+        let error = IdleHistory::take(&sessions, "worker", None).unwrap_err();
         assert_eq!(error.code, "ARGENTIC_SESSION_HISTORY");
         assert!(
-            matches!(&sessions.lock().unwrap()["worker"], IdleHistory::Compressed(bytes) if **bytes == compressed)
+            matches!(&sessions.lock().unwrap()["worker"], (None, IdleHistory::Compressed(bytes)) if **bytes == compressed)
         );
     }
 }

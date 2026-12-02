@@ -69,6 +69,28 @@ vérifie qu’un appel reçu sans motif d’arrêt reste inexécutable. Ces test
 couvrent le décodage. Le corpus de runs doit encore mesurer le verdict et
 les effets observés quand le fournisseur coupe la connexion.
 
+## Comparaison des catalogues MCP
+
+Dans Codex, révision `8727186a0a`,
+`codex-rs/core/src/tools/handlers/tool_search.rs` applique les permissions
+du routeur avant de plafonner les résultats. Le test
+`stdio_server_round_trip` dans `codex-rs/core/tests/suite/rmcp_client.rs`
+vérifie un aperçu inférieur ou égal à 4 Kio, la découverte d’un outil et
+son appel. Le transport du test utilise les événements de recherche
+propres à Responses. Argentic doit mesurer un chemin qui fonctionne
+aussi avec Messages et Chat Completions.
+
+Le test `refreshed_catalog_follows_reused_client_without_mutating_old_bindings`
+dans `codex-rs/codex-mcp/src/connection_manager_tests.rs` garde l’ancien
+catalogue comme preuve de ce qui a été montré, refuse l’appel d’un outil
+supprimé avant sa préparation et garde utilisable le serveur indépendant.
+Le scénario porte sur le catalogue Codex Apps. Pour les serveurs ordinaires,
+`refresh_notified_catalog` dans `codex-rs/codex-mcp/src/connection_manager.rs`
+relit le catalogue à la suite d’une notification lorsque l’option est active.
+Argentic capture aujourd’hui le catalogue dans `Tools::prepare` et le
+réutilise pendant tout le travail. La régression à ajouter est un retrait
+ou un changement de schéma entre la recherche et la tentative d’appel.
+
 ## Frontière de reprise
 
 `next_effect030` refuse les effets dont le propriétaire a disparu, ainsi
@@ -128,18 +150,38 @@ compte ou espace ChatGPT dans
 Le test `thread_resume_account_check` de
 `codex-rs/app-server/tests/suite/v2/thread_resume_account_tests.rs` couvre
 un changement d’espace et un compte identique. Ce contrôle est réservé
-aux sessions étiquetées et à l’authentification ChatGPT. Dans Argentic,
-le point de reprise identifie la configuration du fournisseur. Une clé
-chargée depuis l’environnement peut changer sous le même nom. Il reste
-à lier la restauration à une identité de compte vérifiable ou à
-refuser l’envoi si cette identité est incertaine.
+aux sessions étiquetées et à l’authentification ChatGPT.
+
+Dans Argentic, la configuration retenait le nom de la variable
+d’environnement et acceptait la reprise après modification de sa valeur.
+Le harnais vérifie désormais la clé réellement utilisée par le client
+avant de reconstruire les messages. SQLite conserve un HMAC par point
+de reprise. La clé de signature vit dans `argentic-checkpoint.key`, dans
+le répertoire privé de l’hôte. Une sauvegarde qui doit permettre la
+reprise des sessions authentifiées doit conserver ce fichier avec SQLite.
+Une rotation bloque la reprise même si les deux clés appartiennent au
+même compte, car les fournisseurs pris en charge ne donnent pas ici de
+preuve commune d’identité. Les anciens enregistrements restent lisibles
+via l’API native et sont refusés à la reprise.
 
 ## Vérification de la reprise
 
-Sur Linux ARM64, 78 tests de l’hôte passent hors shell, dont la reprise
+Sur Linux ARM64, 79 tests de l’hôte passent hors shell, dont la reprise
 après réouverture, l’isolation des instances nommées, les demandes Start
 répétées, le refus après interruption d’un travail et la réapprobation
-d’une écriture identique. Les tests utilisent des fournisseurs simulés.
+d’une écriture identique. Le test
+`restart_checks_the_provider_credential_before_sending_history` change
+l’environnement entre processus et vérifie que le fournisseur simulé ne
+reçoit aucune requête après rotation. La clé d’origine permet la reprise.
+
+Le corpus synthétique sur Linux ARM64 a mesuré 3 912 octets de JSON pour
+la requête initiale et 4 286 octets pour la reprise avec la même clé. Le
+scénario complet, qui lance quatre processus de test, a pris 2,74 s, avec
+65 464 Kio de RSS au maximum selon GNU `time`. Le scénario de redémarrage
+après interruption a pris 2,53 s et 67 232 Kio. Les temps incluent
+l’ouverture de l’hôte et le serveur simulé. Les octets viennent du JSON
+resérialisé au point de réception. Aucun modèle réel n’a produit de
+mesure de jetons pour ces scénarios.
 
 Sur le même runner, trois des quatorze tests shell passent et les onze
 autres échouent à l’initialisation de Bubblewrap. Le compte hébergeait

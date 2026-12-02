@@ -39,6 +39,7 @@ cap-std = "=4.0.3"
 tokio-util = { version = "0.7", features = ["rt"] }
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
+ring = "0.17"
 crc32fast = "1"
 flate2 = "1"
 percent-encoding = "2"

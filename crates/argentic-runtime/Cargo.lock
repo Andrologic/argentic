@@ -115,6 +115,7 @@ dependencies = [
  "portable-pty",
  "regex",
  "reqwest",
+ "ring",
  "schemars",
  "semver",
  "serde",

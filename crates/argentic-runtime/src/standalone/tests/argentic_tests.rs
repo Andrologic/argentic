@@ -1153,8 +1153,9 @@ async fn a_host_restart_interrupts_argentic_runs_and_new_runs_start_fresh() {
     .await
     .unwrap();
     assert_eq!(rows.len(), 1);
+    let stored_record: Value = serde_json::from_slice(&rows[0].1).unwrap();
     let stored: Vec<argentic_harness::providers::Message> =
-        serde_json::from_slice(&rows[0].1).unwrap();
+        serde_json::from_value(stored_record["messages"].clone()).unwrap();
     let state: String = sqlx::query_scalar("SELECT state_json FROM engine_flow030_runs")
         .fetch_one(&host.pool)
         .await
@@ -1233,6 +1234,167 @@ async fn a_host_restart_interrupts_argentic_runs_and_new_runs_start_fresh() {
         "ARGENTIC_SESSION_CHECKPOINT_UNAVAILABLE"
     );
     close(&reopened).await;
+}
+
+#[tokio::test]
+async fn restart_checks_the_provider_credential_before_sending_history() {
+    const ROOT: &str = "ARGENTIC_CHECKPOINT_CREDENTIAL_ROOT";
+    const MODE: &str = "ARGENTIC_CHECKPOINT_CREDENTIAL_MODE";
+    const URL: &str = "ARGENTIC_CHECKPOINT_CREDENTIAL_URL";
+    const KEY: &str = "ARGENTIC_CHECKPOINT_CREDENTIAL_TEST_KEY";
+    if let Some(root) = std::env::var_os(ROOT) {
+        let root = PathBuf::from(root);
+        let policy = root.join("policy.json");
+        let host = Host::open(
+            &root.join("data"),
+            &root.join("workspace"),
+            &root.join("source.json"),
+            &policy,
+            &digest(std::fs::read(&policy).unwrap()),
+        )
+        .await
+        .unwrap()
+        .with_argentic(
+            serde_json::from_value(config(&std::env::var(URL).unwrap(), Some(KEY))).unwrap(),
+        )
+        .unwrap()
+        .with_argentic_session_checkpoints();
+        let mode = std::env::var(MODE).unwrap();
+        if mode == "seed" {
+            let run = start(&host).await;
+            assert_eq!(finish(&host, &run).await["verdict"], "succeeded");
+        } else {
+            let (system_start_id, activation_id) = sqlx::query_as(
+                "SELECT s.system_id, r.state_json ->> '$.activations[0].id'
+                 FROM engine_start030_requests s JOIN engine_flow030_runs r USING(system_id,invocation_id)
+                 WHERE s.request_id='start'",
+            )
+            .fetch_one(&host.pool)
+            .await
+            .unwrap();
+            let checkpoint = ArgenticSessionCheckpoint {
+                system_start_id,
+                activation_id,
+            };
+            let mut resume_entry = entry().unwrap();
+            resume_entry.delivery_id = format!("credential-resume-{mode}");
+            if mode == "legacy" {
+                let history = host
+                    .read_argentic_session_checkpoint(
+                        &checkpoint.system_start_id,
+                        &checkpoint.activation_id,
+                    )
+                    .await
+                    .unwrap();
+                sqlx::query("UPDATE engine_argentic_session_checkpoints SET history=? WHERE system_id=? AND activation_id=?")
+                    .bind(serde_json::to_vec(&history).unwrap())
+                    .bind(&checkpoint.system_start_id)
+                    .bind(&checkpoint.activation_id)
+                    .execute(&host.pool).await.unwrap();
+                assert_eq!(
+                    host.read_argentic_session_checkpoint(
+                        &checkpoint.system_start_id,
+                        &checkpoint.activation_id
+                    )
+                    .await
+                    .unwrap(),
+                    history
+                );
+                let error = host
+                    .start_with_argentic_session_checkpoint(
+                        mode,
+                        Some(resume_entry),
+                        &opt_in(),
+                        checkpoint,
+                    )
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.code, "ARGENTIC_SESSION_CHECKPOINT_UNAVAILABLE");
+            } else {
+                let run = host
+                    .start_with_argentic_session_checkpoint(
+                        mode.clone(),
+                        Some(resume_entry),
+                        &opt_in(),
+                        checkpoint,
+                    )
+                    .await
+                    .unwrap();
+                let state = finish(&host, &run).await;
+                if mode == "rotate" {
+                    assert_eq!(state["verdict"], "failed");
+                    assert_eq!(
+                        state["activations"][0]["result"]["error"]["code"],
+                        "AGENT_FAILED"
+                    );
+                } else {
+                    assert_eq!(state["verdict"], "succeeded");
+                }
+            }
+        }
+        close(&host).await;
+        return;
+    }
+
+    let mut server = Server::start().await;
+    let mut doc = document();
+    doc["flow"]["steps"]["read"]
+        .as_object_mut()
+        .unwrap()
+        .remove("instance");
+    let fixture = Fixture::new(&doc.to_string());
+    let endpoint = server.base_url.clone();
+    let spawn = |mode: &str, credential: &str| {
+        tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "standalone::tests::argentic_tests::restart_checks_the_provider_credential_before_sending_history"])
+            .env(ROOT, fixture._temp.path()).env(MODE, mode).env(URL, &endpoint).env(KEY, credential)
+            .kill_on_drop(true).spawn().unwrap()
+    };
+    // Both keys are shorter than the transcript redaction threshold.
+    let original = "fixture-key-a";
+    let mut seed = spawn("seed", original);
+    let request = server.next().await;
+    assert!(request.headers["authorization"] == "Bearer fixture-key-a");
+    let seed_bytes = serde_json::to_vec(&request.body).unwrap().len();
+    request.tool(
+        "agsdl_submit_result",
+        json!({"results":{"report":{"body":"before credential rotation"}}}),
+    );
+    assert!(tokio::time::timeout(WAIT_FOR, seed.wait())
+        .await
+        .unwrap()
+        .unwrap()
+        .success());
+    let bytes = std::fs::read(fixture.data.join("engine.sqlite")).unwrap();
+    assert!(!bytes
+        .windows(original.len())
+        .any(|window| window == original.as_bytes()));
+
+    let mut rotated = spawn("rotate", "fixture-key-b");
+    tokio::select! {
+        biased;
+        _ = server.next() => panic!("a foreign credential received the historical context"),
+        status = rotated.wait() => assert!(status.unwrap().success()),
+    }
+    let mut restored = spawn("restore", original);
+    let request = server.next().await;
+    let restored_bytes = serde_json::to_vec(&request.body).unwrap().len();
+    assert!(request.body["messages"]
+        .to_string()
+        .contains("before credential rotation"));
+    submit_done(request);
+    assert!(tokio::time::timeout(WAIT_FOR, restored.wait())
+        .await
+        .unwrap()
+        .unwrap()
+        .success());
+    let mut legacy = spawn("legacy", original);
+    assert!(tokio::time::timeout(WAIT_FOR, legacy.wait())
+        .await
+        .unwrap()
+        .unwrap()
+        .success());
+    println!("checkpoint credential cycle {seed_bytes} B initial, {restored_bytes} B restored, rotation and legacy each refused without a provider request");
 }
 
 #[tokio::test]

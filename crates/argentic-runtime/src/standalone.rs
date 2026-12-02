@@ -781,6 +781,7 @@ impl Host {
     /// Start a new run with conversation context for the first matching
     /// continuous Argentic instance. The checkpoint must belong to this
     /// source and the captured scope, policy and harness catalogue must match.
+    /// The work checks the provider credential before sending the transcript.
     /// Retries with the same request ID must name the same checkpoint.
     pub async fn start_with_argentic_session_checkpoint(
         &self,

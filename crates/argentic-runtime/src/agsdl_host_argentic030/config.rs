@@ -66,6 +66,12 @@ fn config_error(message: &str) -> crate::persistence::dto::EngineFailure {
     failure("ARGENTIC_PROVIDER_CONFIG", "providers", message)
 }
 
+pub(super) fn screened_credential(credential: Option<&str>) -> Option<String> {
+    credential
+        .filter(|value| value.len() >= argentic_harness::providers::MIN_SCREENED_CREDENTIAL_BYTES)
+        .map(str::to_owned)
+}
+
 pub(super) fn invalid_model(pointer: &str) -> crate::persistence::dto::EngineFailure {
     failure(
         "MODEL_UNAVAILABLE",
@@ -336,9 +342,7 @@ impl ArgenticConfig030 {
                     .with_attempt_effort_fallback(),
             ),
         };
-        let screened = key
-            .filter(|key| key.len() >= argentic_harness::providers::MIN_SCREENED_CREDENTIAL_BYTES);
-        Ok((client, screened))
+        Ok((client, key))
     }
 
     pub(super) fn context_window(&self, model: &ModelName) -> Option<u32> {

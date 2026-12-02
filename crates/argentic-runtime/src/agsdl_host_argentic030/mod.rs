@@ -340,7 +340,7 @@ struct Executor {
     http: HttpClient,
     // The Host creates one executor per run. The reducer serializes works
     // with the same instance ID and waits for the previous owner to join.
-    sessions: Arc<Mutex<BTreeMap<String, session::IdleHistory>>>,
+    sessions: Arc<session::IdleSessions>,
     resume_consumed: Arc<AtomicBool>,
     policies: Arc<Mutex<PolicyCache>>,
     toolboxes: Arc<Mutex<ToolboxCache>>,
@@ -492,7 +492,12 @@ impl Executor {
         let model: ModelName = required(frozen, "modelName")?
             .parse()
             .map_err(|_| config::invalid_model("model"))?;
-        let (provider, credential) = self.config.provider(&model, self.http.clone())?;
+        let (provider, api_key) = self.config.provider(&model, self.http.clone())?;
+        let provider_credential = session::credential::ProviderCredential {
+            root: self.host.root(),
+            value: api_key.as_deref(),
+        };
+        let credential = config::screened_credential(api_key.as_deref());
         let protocol = self.config.protocol_label(&model);
         let mut definition = document["agents"][agent].clone();
         let settings =
@@ -627,7 +632,10 @@ impl Executor {
                 .map_err(|_| config::invalid_model("/reviewerModel"))?;
             let (provider, reviewer_credential) =
                 match self.config.provider(&model, self.http.clone()) {
-                    Ok((provider, credential)) => (Some(provider), credential),
+                    Ok((provider, credential)) => (
+                        Some(provider),
+                        config::screened_credential(credential.as_deref()),
+                    ),
                     Err(_) => (None, None),
                 };
             Some(Arc::new(review::ModelReviewer {
@@ -715,6 +723,11 @@ impl Executor {
         let context = self.host.clone();
         let checkpoint_store = (continuous && self.host.argentic_session_checkpoints)
             .then(|| work.operator.checkpoint_store());
+        let provider_digest = if continuous {
+            provider_credential.live_digest()
+        } else {
+            None
+        };
         // The current admission has already built its own policy and tools.
         // A checkpoint contributes only conversation to the matching instance.
         let history = if continuous {
@@ -725,6 +738,7 @@ impl Executor {
                         &work.attempt,
                         &work.capture.source,
                         &self.resume_consumed,
+                        &provider_credential,
                     )
                     .await?
             } else {
@@ -732,7 +746,7 @@ impl Executor {
             };
             match restored {
                 Some(messages) => messages,
-                None => session::IdleHistory::take(&self.sessions, &instance)?,
+                None => session::IdleHistory::take(&self.sessions, &instance, provider_digest)?,
             }
         } else {
             Vec::new()
@@ -835,7 +849,10 @@ impl Executor {
                     biased;
                     _ = cancel.cancelled() => Ok(()),
                     result = session::stage_checkpoint(
-                        &pool, port.attempt(), report.messages.get(1..).unwrap_or_default(),
+                        &pool,
+                        port.attempt(),
+                        report.messages.get(1..).unwrap_or_default(),
+                        &provider_credential,
                     ) => result,
                 };
                 if staged.is_err() {
@@ -850,7 +867,10 @@ impl Executor {
         // A failed cleanup still keeps the in-process conversation.
         if continuous {
             let idle = session::IdleHistory::sleep(report.messages.into_iter().skip(1).collect());
-            self.sessions.lock().unwrap().insert(instance, idle);
+            self.sessions
+                .lock()
+                .unwrap()
+                .insert(instance, (provider_digest, idle));
         }
         cleanup?;
         match report.outcome {
