@@ -16,7 +16,7 @@ RUNTIME_TESTS = "standalone::tests::argentic_tests::"
 def build(crate, target, flag):
     command = [
         "cargo", "test", "--offline", "--locked", "--no-run",
-        "--message-format=json", "--manifest-path", str(ROOT / "crates" / crate / "Cargo.toml"),
+        "--message-format=json-render-diagnostics", "--manifest-path", str(ROOT / "crates" / crate / "Cargo.toml"),
         *flag,
     ]
     output = subprocess.run(command, cwd=ROOT, check=True, stdout=subprocess.PIPE, text=True)
@@ -84,6 +84,9 @@ def main():
         "a_host_restart_interrupts_argentic_runs_and_new_runs_start_fresh",
         "restart_checks_the_provider_credential_before_sending_history",
         "agent_mcp_uses_a_large_admitted_catalogue_across_turns",
+        "agent_mcp_defers_a_large_admitted_catalogue_until_search",
+        "deferred_mcp_search_uses_tool_definitions_on_messages_and_responses",
+        "deferred_mcp_recovers_from_a_changed_catalogue_and_checks_revocation",
         "agent_mcp_stops_discovery_when_the_combined_catalogue_is_too_large",
     ):
         measure(runtime, RUNTIME_TESTS + case)

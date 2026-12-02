@@ -700,6 +700,10 @@ impl Instance<'_> {
         if self.harness.delegation && self.harness.registry.may_delegate() {
             definitions.to_mut().push(delegate::definition());
         }
+        let dynamic_extensions = self
+            .harness
+            .registry
+            .extension_definitions_change_between_turns();
         let mut extensions_ready = false;
         for turn in 1..=turn_limit {
             self.active()?;
@@ -722,12 +726,22 @@ impl Instance<'_> {
                     .prepare_extensions(self.cancel)
                     .await
                     .map_err(Failure::Port)?;
-                let extensions = self.harness.registry.extension_definitions();
-                if !extensions.is_empty() {
-                    definitions.to_mut().extend(extensions);
+                if !dynamic_extensions {
+                    let extensions = self.harness.registry.extension_definitions();
+                    if !extensions.is_empty() {
+                        definitions.to_mut().extend(extensions);
+                    }
                 }
                 extensions_ready = true;
             }
+            let mut active_definitions = Cow::Borrowed(definitions.as_ref());
+            if extensions_ready && dynamic_extensions {
+                let extensions = self.harness.registry.extension_definitions();
+                if !extensions.is_empty() {
+                    active_definitions.to_mut().extend(extensions);
+                }
+            }
+            let definitions = active_definitions;
             let tool_bytes = compaction::tool_bytes(&definitions);
             let compaction_bytes =
                 tool_bytes.saturating_add(self.plan_context.as_ref().map_or(0, String::len));

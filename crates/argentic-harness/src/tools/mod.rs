@@ -294,6 +294,11 @@ pub trait Extensions: Send + Sync {
         Vec::new()
     }
 
+    /// Definitions can change after executing a tool during this work.
+    fn definitions_change_between_turns(&self) -> bool {
+        false
+    }
+
     /// Use `output` to bound responses and charge overflow files to this work.
     async fn execute(
         &self,
@@ -602,6 +607,12 @@ impl Registry {
         self.extensions
             .as_ref()
             .map_or_else(Vec::new, |tools| tools.definitions())
+    }
+
+    pub(crate) fn extension_definitions_change_between_turns(&self) -> bool {
+        self.extensions
+            .as_ref()
+            .is_some_and(|tools| tools.definitions_change_between_turns())
     }
 
     pub fn validate_submission(&self, arguments: &str) -> Result<Value, String> {

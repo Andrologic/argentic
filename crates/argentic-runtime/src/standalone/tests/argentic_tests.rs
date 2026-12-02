@@ -182,6 +182,26 @@ enum NativeProvider {
 }
 
 impl NativeProvider {
+    async fn server(self, doc: &mut Value) -> (Server, Value, &'static str) {
+        let (path, protocol, model) = match self {
+            Self::Messages => ("/v1/messages", "anthropic-messages", "claude-sonnet-4-6"),
+            Self::Responses => ("/v1/responses", "openai-responses", "gpt-5.4"),
+        };
+        let server = Server::start_at(path).await;
+        let base_url = match self {
+            Self::Messages => server.base_url.strip_suffix("/v1").unwrap(),
+            Self::Responses => &server.base_url,
+        };
+        doc["agents"]["worker"]["model"]["name"] = json!(format!("local/{model}#fixture"));
+        doc["agents"]["worker"]["harnessSettings"]["maxOutputTokens"] = json!(4096);
+        let mut config = json!({"providers":{"local":{"protocol":protocol,"baseUrl":base_url,
+            "models":[format!("{model}#fixture")]}}});
+        if matches!(self, Self::Messages) {
+            config["providers"]["local"]["promptCaching"] = json!(true);
+        }
+        (server, config, model)
+    }
+
     fn tool(self, request: Request, tool: &str, arguments: Value) {
         let reasoning = self.reasoning();
         let events = match self {
@@ -232,23 +252,8 @@ impl NativeProvider {
 }
 
 async fn native_provider_reads_and_submits(provider: NativeProvider) {
-    let (path, protocol, model) = match provider {
-        NativeProvider::Messages => ("/v1/messages", "anthropic-messages", "claude-sonnet-4-6"),
-        NativeProvider::Responses => ("/v1/responses", "openai-responses", "gpt-5.4"),
-    };
-    let mut server = Server::start_at(path).await;
-    let base_url = match provider {
-        NativeProvider::Messages => server.base_url.strip_suffix("/v1").unwrap(),
-        NativeProvider::Responses => &server.base_url,
-    };
     let mut doc = document();
-    doc["agents"]["worker"]["model"]["name"] = json!(format!("local/{model}#fixture"));
-    doc["agents"]["worker"]["harnessSettings"]["maxOutputTokens"] = json!(4096);
-    let mut config = json!({"providers":{"local":{"protocol":protocol,"baseUrl":base_url,
-        "models":[format!("{model}#fixture")]}}});
-    if matches!(provider, NativeProvider::Messages) {
-        config["providers"]["local"]["promptCaching"] = json!(true);
-    }
+    let (mut server, config, model) = provider.server(&mut doc).await;
     let f = Fixture::new(&doc.to_string());
     std::fs::write(f.workspace.join("memo.txt"), "Native provider memo").unwrap();
     let host = open(&f, false)
@@ -2555,26 +2560,108 @@ async fn additional_directory_is_indexed_and_enforces_read_rules() {
 #[cfg(unix)]
 #[tokio::test]
 async fn agent_mcp_stops_discovery_when_the_combined_catalogue_is_too_large() {
-    agent_mcp_large_catalogue(550_000, false).await;
+    agent_mcp_large_catalogue(550_000, false, false).await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn agent_mcp_uses_a_large_admitted_catalogue_across_turns() {
-    agent_mcp_large_catalogue(300_000, true).await;
+    agent_mcp_large_catalogue(300_000, true, false).await;
 }
 
 #[cfg(unix)]
-async fn agent_mcp_large_catalogue(description_bytes: usize, fits: bool) {
+#[tokio::test]
+async fn agent_mcp_defers_a_large_admitted_catalogue_until_search() {
+    agent_mcp_large_catalogue(300_000, true, true).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn deferred_mcp_search_uses_tool_definitions_on_messages_and_responses() {
+    use crate::test_context::mcp::{Peer, REQUIREMENTS};
+
+    for provider in [NativeProvider::Messages, NativeProvider::Responses] {
+        let peer = Peer::start().await;
+        let mut doc = document();
+        let (mut server, mut config, _) = provider.server(&mut doc).await;
+        config["deferMcpTools"] = json!(true);
+        doc["projectFormat"] = json!("agsdl-project-1");
+        doc["mcpServers"] = peer.servers();
+        doc["secrets"] = json!({"file":"requirements.json"});
+        let worker = &mut doc["agents"]["worker"];
+        worker["mcpServers"] = json!(["first"]);
+        worker["permissions"] = json!({"preset":"read-only","rules":[
+            {"action":"mcp","match":"first/check","effect":"allow"}
+        ]});
+        let mut fixture = Fixture::new("");
+        fixture.source = fixture.workspace.with_file_name("project");
+        std::fs::create_dir(&fixture.source).unwrap();
+        std::fs::write(fixture.source.join("agsdl.json"), doc.to_string()).unwrap();
+        std::fs::write(fixture.source.join("requirements.json"), REQUIREMENTS).unwrap();
+        let mut host = open(&fixture, false)
+            .await
+            .with_argentic(serde_json::from_value(config).unwrap())
+            .unwrap();
+        host.context = peer.configure(host.context);
+        let run = start(&host).await;
+        let has_native_tool = |request: &Request, name: &str| {
+            request.body["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| tool["name"] == name)
+        };
+        let initial = server.next().await;
+        assert!(has_native_tool(&initial, "mcp_search"));
+        assert!(!has_native_tool(&initial, "mcp__first__check"));
+        provider.tool(initial, "mcp_search", json!({"query":"first/check"}));
+        let selected = server.next().await;
+        assert!(has_native_tool(&selected, "mcp__first__check"));
+        provider.tool(
+            selected,
+            "mcp__first__check",
+            json!({"value":"MCP round trip"}),
+        );
+        let reply = server.next().await;
+        let history_field = match provider {
+            NativeProvider::Messages => "messages",
+            NativeProvider::Responses => "input",
+        };
+        assert!(reply.body[history_field]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()
+            .to_string()
+            .contains("MCP round trip"));
+        assert_eq!(peer.calls(), [("first".into(), "check".into())]);
+        provider.tool(
+            reply,
+            "agsdl_submit_result",
+            json!({"results":{"report":{"body":"done"}}}),
+        );
+        completed(&finish(&host, &run).await);
+        close(&host).await;
+    }
+}
+
+#[cfg(unix)]
+async fn agent_mcp_large_catalogue(description_bytes: usize, fits: bool, deferred: bool) {
     use axum::response::IntoResponse;
     use std::sync::Mutex;
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
+    let mcp_requests = Arc::new(Mutex::new(Vec::new()));
+    let record = mcp_requests.clone();
     let router = axum::Router::new().route(
         "/{server}",
-        axum::routing::post(move |axum::Json(request): axum::Json<Value>| async move {
-            let result = match request["method"].as_str().unwrap() {
+        axum::routing::post(move |axum::extract::Path(server): axum::extract::Path<String>, axum::Json(request): axum::Json<Value>| {
+            let record = record.clone();
+            async move {
+            let method = request["method"].as_str().unwrap();
+            record.lock().unwrap().push((server, method.to_owned()));
+            let result = match method {
                 "initialize" => json!({"protocolVersion":"2025-03-26","capabilities":{"tools":{}}}),
                 "notifications/initialized" => return StatusCode::ACCEPTED.into_response(),
                 "tools/list" => json!({"tools":[{
@@ -2587,6 +2674,7 @@ async fn agent_mcp_large_catalogue(description_bytes: usize, fits: bool) {
                 method => panic!("unexpected MCP request {method}"),
             };
             axum::Json(json!({"jsonrpc":"2.0","id":request["id"],"result":result})).into_response()
+            }
         }),
     );
     let upstream = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
@@ -2603,9 +2691,13 @@ async fn agent_mcp_large_catalogue(description_bytes: usize, fits: bool) {
         {"action":"mcp","match":"*/check","effect":"allow"}
     ]});
     let f = Fixture::new(&doc.to_string());
+    let mut provider = config(&chat.base_url, None);
+    if deferred {
+        provider["deferMcpTools"] = json!(true);
+    }
     let mut host = open(&f, false)
         .await
-        .with_argentic(chat.config(None))
+        .with_argentic(serde_json::from_value(provider).unwrap())
         .unwrap();
     let admitted = Arc::new(Mutex::new(Vec::new()));
     let log = admitted.clone();
@@ -2617,10 +2709,14 @@ async fn agent_mcp_large_catalogue(description_bytes: usize, fits: bool) {
         }));
     let run = start(&host).await;
     let initial = chat.next().await;
+    let measure = |request: &Request| serde_json::to_vec(&request.body).unwrap().len();
+    let mut bytes = vec![measure(&initial)];
     assert!(!has_tool(&initial, "mcp__first__check"));
+    assert!(!has_tool(&initial, "mcp_search"));
     assert!(admitted.lock().unwrap().is_empty());
     initial.tool("mcp__first__check", json!({}));
     let blocked = chat.next().await;
+    bytes.push(measure(&blocked));
     assert!(blocked.body["messages"]
         .to_string()
         .contains("Present a plan"));
@@ -2628,18 +2724,52 @@ async fn agent_mcp_large_catalogue(description_bytes: usize, fits: bool) {
     send_plan(blocked, "Check both servers");
     if fits {
         let equipped = chat.next().await;
-        for server in ["first", "second", "third"] {
-            assert!(has_tool(&equipped, &format!("mcp__{server}__check")));
+        bytes.push(measure(&equipped));
+        let callable = if deferred {
+            assert!(has_tool(&equipped, "mcp_search"));
+            assert!(!has_tool(&equipped, "mcp__second__check"));
+            equipped.tool("mcp_search", json!({"query":"second/check"}));
+            let selected = chat.next().await;
+            bytes.push(measure(&selected));
+            assert!(has_tool(&selected, "mcp__second__check"));
+            assert!(!has_tool(&selected, "mcp__first__check"));
+            assert!(!has_tool(&selected, "mcp__third__check"));
+            selected
+        } else {
+            for server in ["first", "second", "third"] {
+                assert!(has_tool(&equipped, &format!("mcp__{server}__check")));
+            }
+            equipped
+        };
+        let tool_bytes = callable.body["tools"].to_string().len();
+        if deferred {
+            assert!(tool_bytes < 10_000);
+        } else {
+            assert!(tool_bytes >= 3 * description_bytes);
         }
-        let tool_bytes = equipped.body["tools"].to_string().len();
-        assert!(tool_bytes >= 3 * description_bytes);
-        equipped.tool("mcp__second__check", json!({}));
+        callable.tool("mcp__second__check", json!({}));
         let result = chat.next().await;
+        bytes.push(measure(&result));
         assert!(result.body["messages"]
             .to_string()
             .contains("MCP check complete"));
         assert_eq!(result.body["tools"].to_string().len(), tool_bytes);
-        println!("admitted MCP catalogue: {tool_bytes} serialized tool bytes per request");
+        {
+            let effects = mcp_requests.lock().unwrap();
+            let lists = effects
+                .iter()
+                .filter(|(_, method)| method == "tools/list")
+                .count();
+            let calls: Vec<_> = effects
+                .iter()
+                .filter(|(_, method)| method == "tools/call")
+                .map(|(server, _)| server.as_str())
+                .collect();
+            assert_eq!(calls, ["second"]);
+            assert_eq!(lists, if deferred { 5 } else { 3 });
+            let total: usize = bytes.iter().sum();
+            println!("admitted MCP catalogue: deferred={deferred}, {tool_bytes} tool bytes after selection, {total} provider bytes over {} requests, {lists} MCP listings, one MCP call", bytes.len());
+        }
         submit_done(result);
         completed(&finish(&host, &run).await);
         assert_eq!(*admitted.lock().unwrap(), ["first", "second", "third"]);
@@ -2731,17 +2861,25 @@ async fn provider_credential_in_mcp_arguments_never_reaches_approval_or_upstream
 #[cfg(unix)]
 #[tokio::test]
 async fn argentic_mcp_checks_project_revocation_between_provider_requests() {
-    mcp_project_policy_change("deny").await;
+    mcp_project_policy_change("deny", false).await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn argentic_mcp_waits_for_approval_when_project_policy_changes_to_ask() {
-    mcp_project_policy_change("ask").await;
+    for deferred in [false, true] {
+        mcp_project_policy_change("ask", deferred).await;
+    }
 }
 
 #[cfg(unix)]
-async fn mcp_project_policy_change(effect: &str) {
+#[tokio::test]
+async fn deferred_mcp_recovers_from_a_changed_catalogue_and_checks_revocation() {
+    mcp_project_policy_change("deny", true).await;
+}
+
+#[cfg(unix)]
+async fn mcp_project_policy_change(effect: &str, deferred: bool) {
     use crate::test_context::mcp::{Peer, REQUIREMENTS};
 
     let peer = Peer::start().await;
@@ -2765,7 +2903,13 @@ async fn mcp_project_policy_change(effect: &str) {
     let (context, policy) = crate::test_context::context_with_policy(f.data.clone());
     policy.workspace().await;
     host.context = peer.configure(context);
-    let host = host.with_argentic(server.config(None)).unwrap();
+    let mut provider = config(&server.base_url, None);
+    if deferred {
+        provider["deferMcpTools"] = json!(true);
+    }
+    let host = host
+        .with_argentic(serde_json::from_value(provider).unwrap())
+        .unwrap();
     let ceiling_fingerprint = host
         .context
         .lock_agsdl_host_permissions()
@@ -2776,13 +2920,67 @@ async fn mcp_project_policy_change(effect: &str) {
     let run = start(&host).await;
 
     let first = server.next().await;
+    let first = if deferred {
+        assert!(has_tool(&first, "mcp_search"));
+        assert!(!has_tool(&first, "mcp__first__check"));
+        first.tool("mcp__first__check", json!({}));
+        let denied = server.next().await;
+        assert!(denied.body["messages"]
+            .to_string()
+            .contains("Search for this MCP tool"));
+        assert!(peer.calls().is_empty());
+        denied.tool("mcp_search", json!({"query":"first/check"}));
+        let selected = server.next().await;
+        assert!(has_tool(&selected, "mcp__first__check"));
+        assert!(!has_tool(&selected, "mcp__second__check"));
+        if effect == "deny" {
+            let changed = json!({"name":"check","inputSchema":{"type":"object","properties":{"value":{"type":"string"}}}});
+            peer.set_tools("first", vec![changed.clone()]);
+            selected.tool("mcp__first__check", json!({"value":"stale schema"}));
+            let rejected = server.next().await;
+            assert!(!has_tool(&rejected, "mcp__first__check"));
+            assert!(rejected.body["messages"]
+                .to_string()
+                .contains("catalogue changed"));
+            assert!(peer.calls().is_empty());
+            rejected.tool("mcp_search", json!({"query":"first/check"}));
+            let new_schema = server.next().await;
+            assert!(new_schema.body["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| {
+                    tool["function"]["name"] == "mcp__first__check"
+                        && tool["function"]["parameters"]["properties"]["value"]["type"] == "string"
+                }));
+            peer.set_tools("first", vec![]);
+            new_schema.tool("mcp__first__check", json!({"value":"removed"}));
+            let removed = server.next().await;
+            assert!(!has_tool(&removed, "mcp__first__check"));
+            assert!(peer.calls().is_empty());
+            peer.set_tools("first", vec![changed]);
+            removed.tool("mcp_search", json!({"query":"first/check"}));
+            server.next().await
+        } else {
+            selected
+        }
+    } else {
+        assert!(has_tool(&first, "mcp__second__check"));
+        first
+    };
     assert!(has_tool(&first, "mcp__first__check"));
-    assert!(has_tool(&first, "mcp__second__check"));
     first.tool("mcp__first__check", json!({"value":"first result"}));
     let second = server.next().await;
     assert!(second.body["messages"].to_string().contains("first result"));
     let first_call = ("first".into(), "check".into());
     assert_eq!(peer.calls(), std::slice::from_ref(&first_call));
+
+    let second = if deferred {
+        second.tool("mcp_search", json!({"query":"second/check"}));
+        server.next().await
+    } else {
+        second
+    };
 
     tokio::time::timeout(WAIT_FOR, policy.set_project(serde_json::from_value(json!({
         "preset":"workspace","rules":[{"action":"mcp","match":"second/check","effect":effect}]
@@ -2840,6 +3038,14 @@ async fn mcp_project_policy_change(effect: &str) {
         );
         assert_eq!(peer.calls(), [first_call]);
     }
+    let next = if deferred && effect == "deny" {
+        next.tool("mcp_search", json!({"query":"second/check"}));
+        let filtered = server.next().await;
+        assert!(!has_tool(&filtered, "mcp__second__check"));
+        filtered
+    } else {
+        next
+    };
     submit_done(next);
     completed(&finish(&host, &run).await);
     close(&host).await;

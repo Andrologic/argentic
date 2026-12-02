@@ -146,10 +146,12 @@ printf '{"jsonrpc":"2.0","id":"%s","result":{"content":[]}}\n' "$id"
 "#;
     pub const REQUIREMENTS: &str = r#"{"first":["FIRST_TOKEN"],"second":["SECOND_TOKEN"]}"#;
     type Calls = Arc<Mutex<Vec<(String, String)>>>;
+    type ToolListings = Arc<Mutex<BTreeMap<String, Vec<Value>>>>;
 
     pub struct Peer {
         pub addr: std::net::SocketAddr,
         calls: Calls,
+        tool_listings: ToolListings,
         task: tokio::task::JoinHandle<std::io::Result<()>>,
     }
 
@@ -158,11 +160,17 @@ printf '{"jsonrpc":"2.0","id":"%s","result":{"content":[]}}\n' "$id"
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let calls = Calls::default();
+            let tool_listings = ToolListings::default();
             let app = Router::new()
                 .route("/{server}", post(reply))
-                .with_state(calls.clone());
+                .with_state((calls.clone(), tool_listings.clone()));
             let task = tokio::spawn(async move { axum::serve(listener, app).await });
-            Self { addr, calls, task }
+            Self {
+                addr,
+                calls,
+                tool_listings,
+                task,
+            }
         }
 
         pub fn servers(&self) -> Value {
@@ -202,6 +210,13 @@ printf '{"jsonrpc":"2.0","id":"%s","result":{"content":[]}}\n' "$id"
         pub fn calls(&self) -> Vec<(String, String)> {
             self.calls.lock().unwrap().clone()
         }
+
+        pub fn set_tools(&self, server: &str, tools: Vec<Value>) {
+            self.tool_listings
+                .lock()
+                .unwrap()
+                .insert(server.into(), tools);
+        }
     }
 
     impl Drop for Peer {
@@ -218,7 +233,7 @@ printf '{"jsonrpc":"2.0","id":"%s","result":{"content":[]}}\n' "$id"
     }
 
     async fn reply(
-        State(calls): State<Calls>,
+        State((calls, tool_listings)): State<(Calls, ToolListings)>,
         Path(server): Path<String>,
         headers: HeaderMap,
         Json(request): Json<Value>,
@@ -252,7 +267,9 @@ printf '{"jsonrpc":"2.0","id":"%s","result":{"content":[]}}\n' "$id"
                 json!({"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"fixture","version":"1"}})
             }
             "notifications/initialized" => return StatusCode::ACCEPTED.into_response(),
-            "tools/list" => json!({"tools":tools()}),
+            "tools/list" => {
+                json!({"tools":tool_listings.lock().unwrap().get(&server).cloned().unwrap_or_else(tools)})
+            }
             "tools/call" => {
                 let tool = request["params"]["name"].as_str().unwrap();
                 calls.lock().unwrap().push((server.clone(), tool.into()));

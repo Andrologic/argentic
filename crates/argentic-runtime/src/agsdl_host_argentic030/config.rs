@@ -25,6 +25,8 @@ pub struct ArgenticConfig030 {
     pub(super) shell_staging_directory: Option<PathBuf>,
     #[serde(default)]
     pub(super) shell_network: ShellNetwork,
+    #[serde(default)]
+    pub(super) defer_mcp_tools: bool,
     #[serde(default = "empty_settings")]
     settings: Value,
 }
@@ -265,6 +267,11 @@ impl ArgenticConfig030 {
         };
         let bytes = if self.reviewer_model.is_some() || !self.person_review_available {
             serde_json::to_vec(&(bytes, &self.reviewer_model, self.person_review_available))?
+        } else {
+            bytes
+        };
+        let bytes = if self.defer_mcp_tools {
+            serde_json::to_vec(&(bytes, "deferMcpTools"))?
         } else {
             bytes
         };

@@ -87,9 +87,50 @@ supprimé avant sa préparation et garde utilisable le serveur indépendant.
 Le scénario porte sur le catalogue Codex Apps. Pour les serveurs ordinaires,
 `refresh_notified_catalog` dans `codex-rs/codex-mcp/src/connection_manager.rs`
 relit le catalogue à la suite d’une notification lorsque l’option est active.
-Argentic capture aujourd’hui le catalogue dans `Tools::prepare` et le
-réutilise pendant tout le travail. La régression à ajouter est un retrait
-ou un changement de schéma entre la recherche et la tentative d’appel.
+Le mode par défaut d’Argentic capture le catalogue dans `Tools::prepare`
+et le réutilise pendant le travail. Le mode optionnel `deferMcpTools`
+présente `mcp_search`, puis affiche jusqu’à quatre outils avec leur schéma
+complet et une description de 768 octets au maximum. La sélection est
+propre au travail. Une nouvelle recherche remplace la sélection.
+
+Avant un appel en mode différé, le harnais vérifie la permission, relit
+le catalogue du serveur et compare la définition complète à celle qui a
+été sélectionnée. Un outil retiré ou modifié est écarté de la requête
+suivante. La recherche filtre les outils avec les permissions capturées
+et les permissions en vigueur. L’envoi conserve le contrôle de permission
+et, si nécessaire, l’approbation humaine existante. La lecture du schéma
+et l’envoi sont deux opérations MCP distinctes. Le serveur peut encore
+modifier sa définition dans cet intervalle, notamment pendant l’attente
+d’une approbation.
+
+Le gros catalogue de référence contient trois descriptions de 300 000
+octets. Le scénario utilise Chat Completions simulé, le même plan et le
+même appel `second/check` dans les deux modes. Tous les corps JSON sont
+resérialisés au point de réception. Un seul appel MCP atteint le bon
+serveur dans chaque mode.
+
+| Mesure | Catalogue complet | Catalogue différé |
+| --- | ---: | ---: |
+| Octets du tableau d’outils sur la requête qui précède l’appel | 903 942 | 4 809 |
+| Octets de JSON fournisseur cumulés, préparation et soumission comprises | 1 820 565 | 28 589 |
+| Requêtes fournisseur | 4 | 5 |
+| Lectures de catalogue MCP | 3 | 5 |
+| Durée du scénario avec GNU `time`, Linux ARM64 | 1,47 s | 1,36 s |
+| RSS au maximum sur le même runner | 78 088 Kio | 72 712 Kio |
+
+La baisse de 98,4 % concerne ce catalogue dominé par les descriptions.
+Les lectures MCP supplémentaires et le tour de recherche coûtent des
+allers-retours. Les schémas volumineux sélectionnés comptent toujours
+dans le contexte. La durée et la mémoire proviennent d’une exécution
+par mode et incluent l’ouverture de l’hôte et le serveur simulé. Le mode
+reste optionnel. Les tests de parcours couvrent également Messages et
+Responses ainsi que le retrait, le changement de schéma, la révocation
+et le passage à l’approbation humaine. Il reste à mesurer la sélection,
+les jetons et le cache de prompt avec des modèles réels.
+
+Sur Linux ARM64, 76 tests MCP et 72 tests de boucle et de transport ont
+passé. `fmt` et Clippy ont passé pour les deux crates. Le corpus a exécuté
+séparément la mesure de boucle ignorée par la suite ordinaire.
 
 ## Frontière de reprise
 

@@ -6,8 +6,9 @@ use crate::{
     agsdl_host_flow030::FlowWorkAttempt030,
     host::{HostContext, HostPolicyLease, ProjectPolicyLease},
     permissions::{
-        evaluate_effective, evaluate_requested, may_equip_mcp, normalize_requested, ActionRequest,
-        Effect, ExecutionPurpose, PathContext,
+        evaluate_effective, evaluate_requested, may_equip_mcp, normalize_requested,
+        requested_may_equip_mcp, ActionRequest, Effect, EffectivePolicy, ExecutionPurpose,
+        PathContext,
     },
     persistence::{failure, Result},
 };
@@ -72,6 +73,7 @@ struct Bridge {
     host: HostContext,
     project_id: String,
     paths: PathContext,
+    captured_policy: EffectivePolicy,
     remote_tool_budget: Option<Duration>,
     approvals: Option<Arc<dyn CommandApprovals030>>,
     admission: crate::agsdl_host_flow030::operator030::AgentOperator030,
@@ -80,8 +82,75 @@ struct Bridge {
 
 struct Upstream {
     session: Mutex<UpstreamSession>,
-    tools: BTreeMap<String, (Effect, Value)>,
+    tools: ToolCatalogue,
     identity: CallIdentity,
+}
+
+type ToolCatalogue = BTreeMap<String, (Effect, Value)>;
+
+#[derive(Default)]
+struct CatalogueBudget {
+    tools: usize,
+    bytes: usize,
+}
+
+fn tool_effect(
+    policy: &EffectivePolicy,
+    server: &str,
+    tool: &str,
+    has_approval: bool,
+    missing_approval: MissingApproval,
+) -> Result<Option<Effect>> {
+    let request = ActionRequest::Mcp {
+        server: server.to_owned(),
+        tool: Some(tool.to_owned()),
+    };
+    let decision = evaluate_effective(policy, &request, ExecutionPurpose::Agent)
+        .map_err(|_| mcp_error("MCP_TOOL_LIST", "MCP tool name or schema is invalid"))?;
+    match decision.effect {
+        Effect::Deny => Ok(None),
+        Effect::Ask if !has_approval => match missing_approval {
+            MissingApproval::OmitTool => Ok(None),
+            MissingApproval::FailDiscovery => Err(mcp_error(
+                "MCP_APPROVAL_UNAVAILABLE",
+                "Host MCP action approvals are unavailable",
+            )),
+        },
+        effect => Ok(Some(effect)),
+    }
+}
+
+fn admit_catalogue(
+    policy: &EffectivePolicy,
+    server: &str,
+    listed: Vec<Value>,
+    has_approval: bool,
+    missing_approval: MissingApproval,
+    budget: &mut CatalogueBudget,
+) -> Result<ToolCatalogue> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut catalogue = BTreeMap::new();
+    for tool in listed {
+        let invalid = || mcp_error("MCP_TOOL_LIST", "MCP tool name or schema is invalid");
+        let name = tool["name"].as_str().ok_or_else(invalid)?;
+        if !seen.insert(name.to_owned()) || !tool["inputSchema"].is_object() {
+            return Err(invalid());
+        }
+        let Some(effect) = tool_effect(policy, server, name, has_approval, missing_approval)?
+        else {
+            continue;
+        };
+        budget.tools += 1;
+        budget.bytes += tool.to_string().len();
+        if budget.tools > MAX_CATALOGUE_TOOLS || budget.bytes > MAX_CATALOGUE_BYTES {
+            return Err(mcp_error(
+                "MCP_TOOL_LIST",
+                "The combined MCP tool catalogue exceeds the provider input bound",
+            ));
+        }
+        catalogue.insert(name.to_owned(), (effect, tool));
+    }
+    Ok(catalogue)
 }
 
 enum Dispatch {
@@ -160,8 +229,7 @@ impl Equipment {
             String::new(),
         );
         let result = async {
-            let mut catalogue_tools = 0;
-            let mut catalogue_bytes = 0;
+            let mut budget = CatalogueBudget::default();
             for name in agent["mcpServers"].as_array().into_iter().flatten() {
                 let name = name.as_str().ok_or_else(|| {
                     mcp_error("MCP_CORRELATION", "Invalid captured MCP server name")
@@ -204,48 +272,14 @@ impl Equipment {
                     .list_tools(&NoHuman, &upstream.identity, &control)
                     .await
                     .map_err(transport_error)?;
-                let mut seen = std::collections::BTreeSet::new();
-                for tool in listed {
-                    let invalid =
-                        || mcp_error("MCP_TOOL_LIST", "MCP tool name or schema is invalid");
-                    let tool_name = tool["name"].as_str().ok_or_else(invalid)?;
-                    if !seen.insert(tool_name.to_owned()) || !tool["inputSchema"].is_object() {
-                        return Err(invalid());
-                    }
-                    let request = ActionRequest::Mcp {
-                        server: name.to_owned(),
-                        tool: Some(tool_name.to_owned()),
-                    };
-                    let decision =
-                        evaluate_effective(&work.policy, &request, ExecutionPurpose::Agent)
-                            .map_err(|_| invalid())?;
-                    match decision.effect {
-                        Effect::Deny => continue,
-                        Effect::Ask if state.approvals.is_none() => match missing_approval {
-                            MissingApproval::OmitTool => continue,
-                            MissingApproval::FailDiscovery => {
-                                return Err(mcp_error(
-                                    "MCP_APPROVAL_UNAVAILABLE",
-                                    "Host MCP action approvals are unavailable",
-                                ));
-                            }
-                        },
-                        Effect::Allow | Effect::Ask => {}
-                    }
-                    catalogue_tools += 1;
-                    catalogue_bytes += tool.to_string().len();
-                    if catalogue_tools > MAX_CATALOGUE_TOOLS
-                        || catalogue_bytes > MAX_CATALOGUE_BYTES
-                    {
-                        return Err(mcp_error(
-                            "MCP_TOOL_LIST",
-                            "The combined MCP tool catalogue exceeds the provider input bound",
-                        ));
-                    }
-                    upstream
-                        .tools
-                        .insert(tool_name.to_owned(), (decision.effect, tool));
-                }
+                upstream.tools = admit_catalogue(
+                    &work.policy,
+                    name,
+                    listed,
+                    state.approvals.is_some(),
+                    missing_approval,
+                    &mut budget,
+                )?;
             }
             Ok(())
         }
@@ -271,13 +305,90 @@ impl Equipment {
         })
     }
 
-    pub(crate) async fn call(&self, server: &str, tool: &str, arguments: Value) -> Option<Value> {
+    pub(crate) fn has_servers(&self) -> bool {
+        !self.state.upstreams.is_empty()
+    }
+
+    pub(crate) async fn search_tools(
+        &self,
+        only_server: Option<&str>,
+        matches: impl Fn(&str, &str, &Value) -> bool,
+        limit: usize,
+    ) -> Result<Vec<(String, String, Value)>> {
+        let mut budget = CatalogueBudget::default();
+        let mut results = Vec::new();
+        let control = self.state.control();
+        for (server, upstream) in &self.state.upstreams {
+            if only_server.is_some_and(|name| !server.eq_ignore_ascii_case(name)) {
+                continue;
+            }
+            let (ceiling, project) = tokio::select! {
+                biased;
+                error = control.cancelled() => return Err(transport_error(error)),
+                result = self.state.host.lock_ceiling_and_project(&self.state.project_id) => result?,
+            };
+            let invalid = |_| mcp_error("MCP_POLICY", "Invalid current MCP policy");
+            if !requested_may_equip_mcp(ceiling.permissions(), server).map_err(invalid)?
+                || !requested_may_equip_mcp(&project.agsdl_host_permissions, server)
+                    .map_err(invalid)?
+            {
+                continue;
+            }
+            drop((ceiling, project));
+            drop(self.state.admit(&control).await?);
+            let listed = {
+                let mut session = tokio::select! {
+                    biased;
+                    error = control.cancelled() => return Err(transport_error(error)),
+                    guard = upstream.session.lock() => guard,
+                };
+                let Some(wire) = session.wire.as_mut() else {
+                    continue;
+                };
+                wire.list_tools(&NoHuman, &upstream.identity, &control)
+                    .await
+                    .map_err(transport_error)?
+            };
+            let admitted = admit_catalogue(
+                &self.state.captured_policy,
+                server,
+                listed,
+                self.state.approvals.is_some(),
+                MissingApproval::OmitTool,
+                &mut budget,
+            )?;
+            for (name, (effect, definition)) in admitted {
+                if results.len() == limit || !matches(server, &name, &definition) {
+                    continue;
+                }
+                let (live, _) = tokio::select! {
+                    biased;
+                    error = control.cancelled() => return Err(transport_error(error)),
+                    policy = lock_tool_policy(&self.state.host, &self.state.project_id, &self.state.paths, server, &name, effect) => policy?,
+                };
+                if live == Effect::Allow || (live == Effect::Ask && self.state.approvals.is_some())
+                {
+                    results.push((server.clone(), name, definition));
+                }
+            }
+        }
+        Ok(results)
+    }
+
+    pub(crate) async fn call(
+        &self,
+        server: &str,
+        tool: &str,
+        arguments: Value,
+        selected: Option<(&Value, &AtomicBool)>,
+    ) -> Option<Value> {
         let upstream = self.state.upstreams.get(server)?;
         self.state
             .call(
                 upstream,
                 server,
                 &json!({"name":tool,"arguments":arguments}),
+                selected,
             )
             .await
     }
@@ -469,6 +580,7 @@ impl Bridge {
                 .expect("captured agent policy")
                 .context()
                 .clone(),
+            captured_policy: work.policy.clone(),
             remote_tool_budget,
             approvals,
             admission: work.operator.clone(),
@@ -547,11 +659,28 @@ impl Bridge {
         mcp_tool_error(message)
     }
 
-    async fn call(&self, upstream: &Upstream, server: &str, params: &Value) -> Option<Value> {
+    async fn call(
+        &self,
+        upstream: &Upstream,
+        server: &str,
+        params: &Value,
+        selected: Option<(&Value, &AtomicBool)>,
+    ) -> Option<Value> {
         let control = self.control();
         control.check().ok()?;
         let tool = params["name"].as_str()?;
-        let (effect, _) = upstream.tools.get(tool)?;
+        let effect = if selected.is_some() {
+            tool_effect(
+                &self.captured_policy,
+                server,
+                tool,
+                self.approvals.is_some(),
+                MissingApproval::OmitTool,
+            )
+            .ok()??
+        } else {
+            upstream.tools.get(tool)?.0
+        };
         let arguments = params
             .get("arguments")
             .cloned()
@@ -571,10 +700,44 @@ impl Bridge {
         if wire.tool_in_flight() || wire.guard_secrets(&arguments_json).is_err() {
             return None;
         }
+        let current_policy = || {
+            lock_tool_policy(
+                &self.host,
+                &self.project_id,
+                &self.paths,
+                server,
+                tool,
+                effect,
+            )
+        };
+        if let Some((advertised, stale)) = selected {
+            let (live, leases) = tokio::select! {
+                biased;
+                _ = self.stop.cancelled() => return None,
+                policy = current_policy() => policy.ok()?,
+            };
+            if live == Effect::Deny || (live == Effect::Ask && self.approvals.is_none()) {
+                stale.store(true, Ordering::Relaxed);
+                return None;
+            }
+            drop(leases);
+            drop(self.admit(&control).await.ok()?);
+            let listed = wire
+                .list_tools(&NoHuman, &upstream.identity, &control)
+                .await;
+            let valid = listed.is_ok_and(|tools| {
+                let mut matching = tools.iter().filter(|definition| definition["name"] == tool);
+                matching.next() == Some(advertised) && matching.next().is_none()
+            });
+            if !valid {
+                stale.store(true, Ordering::Relaxed);
+                return Some(mcp_tool_error("MCP tool catalogue changed or is unavailable. Search again before calling this tool."));
+            }
+        }
         let (effect, policy) = tokio::select! {
             biased;
             _ = self.stop.cancelled() => return None,
-            policy = lock_tool_policy(&self.host, &self.project_id, &self.paths, server, tool, *effect) => policy.ok()?,
+            policy = current_policy() => policy.ok()?,
         };
         if effect == Effect::Deny {
             return None;
@@ -782,7 +945,7 @@ async fn handle(
         "resources/list" => Some(json!({"resources":[]})),
         "resources/templates/list" => Some(json!({"resourceTemplates":[]})),
         "prompts/list" => Some(json!({"prompts":[]})),
-        "tools/call" => Some(state.call(upstream, &server, &message["params"]).await
+        "tools/call" => Some(state.call(upstream, &server, &message["params"], None).await
             .unwrap_or_else(|| json!({"isError":true,"content":[{"type":"text","text":"MCP call refused or unavailable"}]}))),
         _ => None,
     };
@@ -863,6 +1026,7 @@ pub(crate) async fn call_test_session(
             upstream,
             "issues",
             &json!({"name":"check","arguments":arguments}),
+            None,
         )
         .await;
     let retired = {

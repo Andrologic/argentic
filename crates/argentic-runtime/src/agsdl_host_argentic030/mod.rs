@@ -774,6 +774,7 @@ impl Executor {
             setup,
             work_cancel.clone(),
             credential.clone(),
+            self.config.defer_mcp_tools,
         ));
         let registry = registry
             .with_extensions(tools.skills_definition(), tools.clone())
