@@ -1853,6 +1853,79 @@ avec le faux app-server Codex Python sur l’hôte Linux. `fmt` et
 Clippy passent. macOS, Windows et les modèles réels restent à
 vérifier sur cette révision.
 
+### Lancements de ressources et Stop concurrent
+
+Sur `516aa54`, le registre des tâches garde son verrou global entre
+la vérification du parent et l’attachement du nettoyage. Le lancement
+d’un app-server Codex ou d’un contrôle de résultat peut avoir lieu
+dans cette section. Dans le test
+`concurrent_launch_does_not_block_an_independent_stop`, un lanceur
+retient sa réservation pendant 150 ms si le Stop d’un autre run ne
+répond pas. Les six Stop attendent ce délai sur la base de référence.
+
+Le registre inscrit maintenant une réservation de nettoyage sous le
+même verrou que l’annulation du parent. Le lancement se fait hors du
+verrou global des tâches. Une réservation acquise avant l’annulation
+peut rendre son worker après le début du Stop. La jonction attend ce
+worker. Si le lancement échoue avant l’attachement, l’abandon de la
+réservation débloque la jonction. Le registre refuse toute nouvelle
+réservation pour le parent en cours d’arrêt.
+
+`stop_waits_for_an_unresolved_cleanup_reservation` vérifie l’absence
+de reçu tant que la réservation est ouverte, puis sa publication
+après l’abandon. Sous Unix,
+`stop_joins_a_process_from_a_reservation_made_before_cancellation`
+lance un processus local au moyen d’une réservation antérieure à
+l’annulation. Le test confirme la fin physique avant le succès de
+Stop. Le cas de latence isole le verrou du registre. La commande de
+contrôle de résultat garde le verrou d’admission de l’hôte pendant le
+lancement pour respecter l’ordre avec le contrôle des permissions.
+
+Codex `8727186a0a0e097f5e4496ba830f5d59c235b88c` teste l’arrêt d’un
+démarrage admis dans `codex-rs/core/tests/suite/agent_execution.rs`,
+avec `tree_shutdown_cancels_admitted_session_startup`. Il retient
+l’initialisation d’un serveur MCP requis, puis vérifie l’annulation
+de la session. Le parallèle porte sur le suivi d’un démarrage déjà
+admis lors de l’arrêt. Argentic exerce ici la jonction d’un
+sous-processus local et l’isolation entre deux runs du même registre.
+
+```sh
+cargo +1.97.1 test --config 'profile.test.package.argentic-runtime.debug=0' \
+  --manifest-path crates/argentic-runtime/Cargo.toml --offline --locked --lib -- \
+  concurrent_launch_does_not_block_an_independent_stop \
+  stop_waits_for_an_unresolved_cleanup_reservation \
+  stop_joins_a_process_from_a_reservation_made_before_cancellation \
+  --test-threads=1 --nocapture
+```
+
+Cinq paires d’essais alternent `516aa54` et le correctif, avec le
+même test sous Rust 1.97.1 sur Linux ARM64. Le mode
+`ARGENTIC_PERF_REPORT_ONLY=1` recueille aussi les mesures de la base,
+dont l’assertion d’indépendance échoue en mode normal. Le temps
+mesuré va de l’appel de `cancel_owned` au retour de la jonction
+du run indépendant. Le scénario de latence n’ouvre ni processus
+ni connexion fournisseur.
+
+| Médiane des cinq essais | `516aa54` | Version corrigée |
+| --- | ---: | ---: |
+| Stop indépendant, p50 | 150,453 ms | 0,009 ms |
+| Stop indépendant, p95 | 150,632 ms | 0,136 ms |
+| Stop avant la fin de l’attente injectée | 0 sur 6 | 6 sur 6 |
+| Pic RSS | 26 196 Kio | 27 108 Kio |
+
+Les p95 corrigés vont de 97 à 208 µs. Une médiane du p95 supérieure
+à 1 ms sur cinq répétitions avec ce runner déclenche un réexamen.
+Le seuil laisse près de cinq fois le maximum corrigé et détecte
+le retour de l’attente injectée au niveau du registre.
+
+Les 60 tests ciblés passent sur Linux ARM64 avec Bubblewrap, dont
+14 tests shell, les jonctions de processus, les refus d’attachement
+du lecteur de contenu et les courses de Stop. Quatre tests passent
+avec le faux app-server Codex Python sur l’hôte Linux, dont le cas
+des instances et des runs multiples. `fmt` et Clippy passent. Le
+contrôle de résultat sous Seatbelt reste à vérifier sur macOS ARM64.
+Windows et les modèles réels restent aussi à vérifier.
+
 ### Ressources du superviseur après la fin
 
 Sur `e53bbf1`, le registre relâche le handle de la tâche à la fin du run

@@ -366,24 +366,25 @@ impl SteerDelivery030 {
             .deadline()
             .map_or(cleanup_deadline, |deadline| deadline.min(cleanup_deadline));
         let owner = tasks.cleanup_owner030(&request).map_err(|_| refused())?;
-        owner.spawn(async move {
-            let observed = tokio::select! {
-                result = tokio::time::timeout_at(deadline, observation) => result,
-                _ = self.ack.closed() => return Ok(()),
-            };
-            let result = observed
-                .map_err(|_| uncertain())
-                .and_then(|result| result)
-                .and_then(|receipt| receipt.ok_or_else(uncertain))
-                .map(|consumed| ConsumedSteer030 {
-                    effect: self.effect,
-                    attempt: self.attempt,
-                    consumed,
-                });
-            let _ = self.ack.send(result);
-            Ok(())
-        });
-        Ok(())
+        owner
+            .spawn(async move {
+                let observed = tokio::select! {
+                    result = tokio::time::timeout_at(deadline, observation) => result,
+                    _ = self.ack.closed() => return Ok(()),
+                };
+                let result = observed
+                    .map_err(|_| uncertain())
+                    .and_then(|result| result)
+                    .and_then(|receipt| receipt.ok_or_else(uncertain))
+                    .map(|consumed| ConsumedSteer030 {
+                        effect: self.effect,
+                        attempt: self.attempt,
+                        consumed,
+                    });
+                let _ = self.ack.send(result);
+                Ok(())
+            })
+            .map_err(|_| refused())
     }
 
     pub(crate) fn report_uncertain(self) {

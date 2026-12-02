@@ -259,30 +259,32 @@ pub(crate) async fn execute(
     };
     let stop_on_drop = control.stop.clone().drop_guard();
     let (send, receive) = tokio::sync::oneshot::channel();
-    owner.spawn(async move {
-        let result = calls::run_command(
-            child,
-            &grant.sandbox,
-            &control,
-            Some((output_limit, Duration::from_millis(limit_ms))),
-        )
-        .await;
-        let joined = matches!(
-            &result.2,
-            PhysicalEvidence::Local {
-                leader_reaped: true,
-                tree_termination_succeeded: true,
-                streams_joined: true,
-                ..
+    owner
+        .spawn(async move {
+            let result = calls::run_command(
+                child,
+                &grant.sandbox,
+                &control,
+                Some((output_limit, Duration::from_millis(limit_ms))),
+            )
+            .await;
+            let joined = matches!(
+                &result.2,
+                PhysicalEvidence::Local {
+                    leader_reaped: true,
+                    tree_termination_succeeded: true,
+                    streams_joined: true,
+                    ..
+                }
+            );
+            let _ = send.send(result);
+            if joined {
+                Ok(())
+            } else {
+                Err("Completion-check physical end is uncertain".into())
             }
-        );
-        let _ = send.send(result);
-        if joined {
-            Ok(())
-        } else {
-            Err("Completion-check physical end is uncertain".into())
-        }
-    });
+        })
+        .map_err(|detail| failure("UNCERTAIN", "completionCheck", &detail))?;
     drop(db);
     drop(gate);
     drop(lease);

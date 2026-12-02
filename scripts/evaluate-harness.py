@@ -68,6 +68,7 @@ def measure(binary, case, *, ignored=False):
                 "long mailbox:",
                 "registry stop selection:",
                 "retired task receipts:",
+                "concurrent process launch:",
             ))
         ],
     }), flush=True)
@@ -93,6 +94,7 @@ def main():
     measure(runtime, "tasks::recovery_tests::cleanup_attachment_closes_before_parent_join_completes")
     measure(runtime, "tasks::recovery_tests::stop_selection_after_retiring_many_streams")
     measure(runtime, "tasks::recovery_tests::retired_request_receipts_scale_without_reopening_ids")
+    measure(runtime, "tasks::recovery_tests::concurrent_launch_does_not_block_an_independent_stop")
     measure(runtime, "standalone::tests::start_burst_is_bounded_until_a_detached_start_attaches")
     measure(runtime, "standalone::tests::run_capacity_holds_through_start_and_releases_at_supervisor_completion")
     measure(runtime, "standalone::tests::run_capacity_is_returned_after_start_commit_rolls_back")

@@ -905,7 +905,9 @@ impl CodexExecutor030 {
                     "Cannot start Codex app-server",
                 )
             })?;
-            let owned = owner.own_process(process);
+            let owned = owner
+                .own_process(process)
+                .map_err(|_| failure("STOP_PENDING", "engine", "Cannot attach Codex process"))?;
             let sink: AdapterSink030 = Arc::new(move |body, cancel| {
                 let events = events.clone();
                 Box::pin(async move { events.emit(body, &cancel).await })

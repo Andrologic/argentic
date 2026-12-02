@@ -3,7 +3,7 @@ use crate::process::ContainedBackgroundProcess;
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::process::ExitStatus;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::process::{ChildStdin, ChildStdout};
@@ -12,6 +12,7 @@ use tokio::task::{AbortHandle, JoinHandle};
 
 type ProcessResult = Result<(ExitStatus, String), String>;
 type JoinReceiver = watch::Receiver<Option<Result<(), String>>>;
+type CleanupTask = JoinHandle<Result<(), String>>;
 
 // Spawned tasks do not inherit this scope: a request ID alone cannot attest
 // that the caller is the owned parent future.
@@ -216,7 +217,7 @@ impl Entry {
 struct ActiveEntry {
     abort: Option<AbortHandle>,
     finished: JoinReceiver,
-    cleanups: Vec<JoinHandle<Result<(), String>>>,
+    cleanups: Vec<oneshot::Receiver<CleanupTask>>,
     cancelled: bool,
     operations030: HashMap<String, OwnedOperation030>,
     operations030_bytes: usize,
@@ -230,30 +231,29 @@ struct ActiveEntry {
     agent_binding030: Option<[u8; 32]>,
 }
 
-pub(crate) struct CleanupOwner<'a> {
-    registry: MutexGuard<'a, StreamRegistry>,
-    request_id: &'a str,
-}
+pub(crate) struct CleanupOwner(oneshot::Sender<CleanupTask>);
 
-impl CleanupOwner<'_> {
-    fn attach(mut self, worker: JoinHandle<Result<(), String>>) {
-        self.registry
-            .requests
-            .get_mut(self.request_id)
-            .and_then(Entry::active_mut)
-            .expect("reserved cleanup owner")
-            .cleanups
-            .push(worker);
+impl CleanupOwner {
+    fn attach(self, worker: CleanupTask) -> Result<(), String> {
+        self.0
+            .send(worker)
+            .map_err(|_| "Stream cleanup reservation closed".into())
     }
 
-    pub(crate) fn spawn(self, cleanup: impl Future<Output = Result<(), String>> + Send + 'static) {
-        self.attach(tokio::spawn(cleanup));
+    pub(crate) fn spawn(
+        self,
+        cleanup: impl Future<Output = Result<(), String>> + Send + 'static,
+    ) -> Result<(), String> {
+        self.attach(tokio::spawn(cleanup))
     }
 
-    pub(crate) fn own_process(self, process: ContainedBackgroundProcess) -> OwnedProcess {
+    pub(crate) fn own_process(
+        self,
+        process: ContainedBackgroundProcess,
+    ) -> Result<OwnedProcess, String> {
         let (owned, cleanup) = StreamTasks::prepare_owned_process(process);
-        self.spawn(cleanup);
-        owned
+        self.spawn(cleanup)?;
+        Ok(owned)
     }
 }
 
@@ -476,7 +476,11 @@ impl StreamTasks {
                     Vec::new()
                 }
             };
-            for cleanup in cleanups {
+            for reservation in cleanups {
+                let Ok(cleanup) = reservation.await else {
+                    // Launch was abandoned before any worker was attached.
+                    continue;
+                };
                 let outcome = cleanup
                     .await
                     .unwrap_or_else(|error| Err(format!("Stream cleanup task failed: {error}")));
@@ -681,36 +685,33 @@ impl StreamTasks {
         request_id: &str,
         process: ContainedBackgroundProcess,
     ) -> Result<OwnedProcess, String> {
-        Ok(self.cleanup_owner030(request_id)?.own_process(process))
+        self.cleanup_owner030(request_id)?.own_process(process)
     }
 
-    /// The guard serializes resource creation and attachment with cancellation
-    /// and with the parent taking its final cleanup list.
-    pub(crate) fn cleanup_owner030<'a>(
-        &'a self,
-        request_id: &'a str,
-    ) -> Result<CleanupOwner<'a>, String> {
-        let registry = self
+    /// Reserve a join before launching a resource, under the cancellation lock.
+    /// The launch runs outside the registry. Stop joins its worker or waits for
+    /// the caller to drop the unused reservation on failure.
+    pub(crate) fn cleanup_owner030(&self, request_id: &str) -> Result<CleanupOwner, String> {
+        let mut registry = self
             .entries
             .lock()
             .map_err(|_| "Stream registry poisoned")?;
         let entry = registry
             .requests
-            .get(request_id)
+            .get_mut(request_id)
             .ok_or("Stream resource has no owner")?;
-        if !entry.active().is_some_and(|entry| {
+        let Some(entry) = entry.active_mut().filter(|entry| {
             !entry.cancelled
                 && entry
                     .abort
                     .as_ref()
                     .is_some_and(|abort| !abort.is_finished())
-        }) {
+        }) else {
             return Err("Stream resource owner has stopped or is stopping".into());
-        }
-        Ok(CleanupOwner {
-            registry,
-            request_id,
-        })
+        };
+        let (attach, cleanup) = oneshot::channel();
+        entry.cleanups.push(cleanup);
+        Ok(CleanupOwner(attach))
     }
 
     /// Attach an effect owner before awaiting it. The parent joins this task
@@ -720,8 +721,7 @@ impl StreamTasks {
         request_id: &str,
         cleanup: tokio::task::JoinHandle<Result<(), String>>,
     ) -> Result<(), String> {
-        self.cleanup_owner030(request_id)?.attach(cleanup);
-        Ok(())
+        self.cleanup_owner030(request_id)?.attach(cleanup)
     }
 
     /// A cancel received before admission leaves a tombstone. IDs remain
@@ -876,17 +876,10 @@ mod tests {
             .unwrap();
         running.await.unwrap();
         registry
-            .entries
-            .lock()
+            .cleanup_owner030(&request_id)
             .unwrap()
-            .requests
-            .get_mut(&request_id)
-            .and_then(Entry::active_mut)
-            .unwrap()
-            .cleanups
-            .push(tokio::spawn(async {
-                Err("synthetic cleanup failure".to_string())
-            }));
+            .spawn(async { Err("synthetic cleanup failure".to_string()) })
+            .unwrap();
 
         let foreign_error = tokio::time::timeout(
             Duration::from_secs(2),
@@ -1281,6 +1274,32 @@ mod process_tests {
     use std::process::Stdio;
 
     #[tokio::test]
+    async fn stop_joins_a_process_from_a_reservation_made_before_cancellation() {
+        let registry = StreamTasks::default();
+        let request = "flow030:system:starting-process";
+        registry
+            .start(request.into(), std::future::pending())
+            .unwrap();
+        let launch = registry.cleanup_owner030(request).unwrap();
+        let mut stop = Box::pin(registry.cancel_owned(request));
+        assert!(futures::poll!(&mut stop).is_pending());
+        assert!(registry.cleanup_owner030(request).is_err());
+
+        let mut command = background_tokio_command("/bin/sleep");
+        command.arg("30");
+        let process = ContainedBackgroundProcess::spawn(command).unwrap();
+        let pid = process.id().unwrap();
+        let owned = launch.own_process(process).unwrap();
+        drop(owned);
+        assert!(tokio::time::timeout(Duration::from_secs(8), stop)
+            .await
+            .unwrap()
+            .unwrap());
+        assert_eq!(unsafe { libc::kill(pid as libc::pid_t, 0) }, -1);
+        assert!(registry.unjoined_flow_effects("system").unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn owned_process_keeps_a_bounded_lossy_stderr_tail() {
         let registry = StreamTasks::default();
         let owned = registry.clone();
@@ -1343,6 +1362,87 @@ mod process_tests {
 #[cfg(test)]
 mod recovery_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stop_waits_for_an_unresolved_cleanup_reservation() {
+        let registry = StreamTasks::default();
+        let request = "flow030:system:launch-fails";
+        registry
+            .start(request.into(), std::future::pending())
+            .unwrap();
+        let launch = registry.cleanup_owner030(request).unwrap();
+
+        let mut stop = Box::pin(registry.cancel_owned(request));
+        assert!(futures::poll!(&mut stop).is_pending());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while registry.has_active_task(request) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(registry.cleanup_owner030(request).is_err());
+        assert!(futures::poll!(&mut stop).is_pending());
+        assert_eq!(
+            registry.unjoined_flow_effects("system").unwrap(),
+            ["launch-fails"]
+        );
+
+        drop(launch);
+        assert!(tokio::time::timeout(Duration::from_secs(2), stop)
+            .await
+            .unwrap()
+            .unwrap());
+        assert!(registry.unjoined_flow_effects("system").unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn concurrent_launch_does_not_block_an_independent_stop() {
+        const SAMPLES: usize = 6;
+        const STALL: Duration = Duration::from_millis(150);
+        let report_only = std::env::var_os("ARGENTIC_PERF_REPORT_ONLY").as_deref()
+            == Some(std::ffi::OsStr::new("1"));
+        let mut stop_times = Vec::with_capacity(SAMPLES);
+        let mut overlapped = 0;
+
+        for _ in 0..SAMPLES {
+            let tasks = StreamTasks::default();
+            let launch = "flow030:launching:start";
+            let independent = "flow030:independent:start";
+            tasks.start(launch.into(), std::future::pending()).unwrap();
+            tasks
+                .start(independent.into(), std::future::pending())
+                .unwrap();
+            let (reserved, acquired) = oneshot::channel();
+            let (release, stalled) = std::sync::mpsc::channel();
+            let registry = tasks.clone();
+            let launcher = tokio::task::spawn_blocking(move || {
+                let owner = registry.cleanup_owner030(launch).unwrap();
+                reserved.send(()).unwrap();
+                let independent_finished = stalled.recv_timeout(STALL).is_ok();
+                drop(owner);
+                independent_finished
+            });
+            acquired.await.unwrap();
+            let started = std::time::Instant::now();
+            assert!(tasks.cancel_owned(independent).await.unwrap());
+            stop_times.push(started.elapsed().as_micros());
+            // The baseline can only reach this point after the injected
+            // delay. That is an observation, so its receiver may be closed.
+            let _ = release.send(());
+            overlapped += usize::from(launcher.await.unwrap());
+            assert!(tasks.cancel_owned(launch).await.unwrap());
+        }
+
+        stop_times.sort_unstable();
+        println!("concurrent process launch: samples={SAMPLES} stallMs={} overlapped={overlapped} independentStopP50Us={} independentStopP95Us={}", STALL.as_millis(), stop_times[(SAMPLES * 50).div_ceil(100) - 1], stop_times[(SAMPLES * 95).div_ceil(100) - 1]);
+        if !report_only {
+            assert_eq!(
+                overlapped, SAMPLES,
+                "a reserved launch delayed another run's Stop"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn joined_agent_receipt_requires_the_original_attempt_on_retry() {
