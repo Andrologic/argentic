@@ -436,6 +436,60 @@ traitement ne s’applique qu’à l’ancienne. La comparaison porte sur
 la reprise d’une évolution de schéma. Argentic vérifie ici une seule
 transaction de DDL, sans transformation de lignes par lots.
 
+## Empreinte durable des sessions longues
+
+**Coût majeur confirmé.** Dans `69d2505`, `stage_checkpoint` conserve
+le JSON entier de la conversation à chaque activation terminée. La
+lecture choisit déjà la dernière activation démarrée dans l’instance.
+Le plafond d’une ligne laisse s’accumuler les copies précédentes. Tant
+que l’historique grandit régulièrement, leur somme augmente comme le
+carré du nombre d’activations. Même après compaction de l’historique,
+chaque copie ajoute de l’espace à la base.
+
+`long_session_retains_only_its_latest_checkpoint_payload` exécute
+seize activations en série dans une instance partagée. Le fournisseur
+simulé soumet un résultat de 8 Kio environ à chaque activation.
+Sur la base `69d2505`, la régression échoue sur le nombre de
+conversations stockées. Elle mesure 16 copies pour un total de
+2 167 288 octets, dont 262 388 pour la dernière. La base alloue
+3 555 pages, dont 361 libres. Les requêtes du fournisseur totalisent
+2 099 994 octets de JSON.
+
+La transaction de staging retient désormais le contenu du dernier point
+de l’instance et vide les anciennes copies quand l’insertion réussit.
+Le contrôleur désigne la dernière activation démarrée. Les lignes
+précédentes conservent leurs identifiants et permettent de vérifier
+qu’aucun point n’a manqué dans la chaîne. La mise à jour réutilise le
+schéma existant et intervient à l’écriture d’un nouveau point dans
+l’instance. Les pages libérées sont réutilisables par SQLite. Le coût
+des lignes de preuve et des autres journaux dépend toujours du nombre
+d’activations.
+
+Sur le même scénario, SQLite conserve 262 388 octets de conversation,
+soit 87,9 % de moins. La base alloue 3 096 pages, dont 361 libres.
+Le fournisseur reçoit les mêmes 2 099 994 octets de JSON. Après
+réouverture, l’API native retrouve le premier et le dernier résultat
+dans la conversation restaurée et refuse le premier point devenu
+inactif. Le [corpus local](../scripts/evaluate-harness.py) inclut
+ce cas. Pour l’exécuter seul, sélectionner
+`long_session_retains_only_its_latest_checkpoint_payload` dans la
+commande Cargo de la section de reprise.
+
+Sur Linux ARM64, la mesure finale dure 29,69 s avec un pic RSS de
+112 552 Kio. Les 88 tests de l’hôte autonome hors shell, `fmt` et
+Clippy passent. Le plafond de stockage est vérifié par le nombre de
+copies et leur taille, indépendamment du temps d’exécution.
+
+Dans Codex, révision `8727186a0a0e`, `rollout/src/recorder.rs`
+ajoute les enregistrements à un journal JSONL. Le test
+`append_rollout_item_to_path_assigns_next_paginated_ordinal` dans
+`rollout/src/recorder_tests.rs` vérifie la continuité d’ordonnancement
+après l’ajout. `append_rollout_item_materializes_compressed_rollout`
+dans `rollout/src/compression_tests.rs` vérifie la relecture des éléments
+après un ajout sur un journal compressé. Codex garde un historique
+rejouable par événements. Le point Argentic a un seul état relisible
+par instance et conserve ses preuves dans le journal du moteur.
+
 ## Vérification shell sur Linux ARM64
 
 Le lancement direct sur l’hôte échouait à l’initialisation de Bubblewrap.

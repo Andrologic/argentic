@@ -132,7 +132,7 @@ async fn eligible_checkpoint(
          JOIN engine_flow030_runs r USING(system_id,invocation_id)
          JOIN engine_start030_requests s USING(system_id,invocation_id)
          WHERE c.system_id=? AND c.activation_id=? AND c.owner_epoch=a.owner_epoch
-         AND length(c.history)<=?
+         AND length(c.history) BETWEEN 1 AND ?
          AND (NOT ? OR substr(c.history,1,1)=x'7B')
          AND EXISTS (
              SELECT 1 FROM engine_flow030_events e
@@ -324,12 +324,19 @@ pub(super) async fn stage_checkpoint(
     sqlx::query(crate::sqlite::ARGENTIC_CHECKPOINT_SCHEMA)
         .execute(&mut *tx)
         .await?;
-    sqlx::query(
+    let inserted = sqlx::query(
         "INSERT INTO engine_argentic_session_checkpoints
          (system_id, invocation_id, activation_id, instance_id, owner_epoch, history)
          SELECT ?1, ?2, ?3, ?4, ?5, ?6
          WHERE EXISTS(SELECT 1 FROM engine_flow030_owners
              WHERE system_id=?1 AND invocation_id=?2 AND owner_epoch=?5 AND generation=?7 AND status='live')
+         AND ?3 = (
+             SELECT a.value ->> '$.id'
+             FROM engine_flow030_runs r, json_each(r.state_json,'$.activations') a
+             WHERE r.system_id=?1 AND r.invocation_id=?2 AND a.value ->> '$.instanceId'=?4
+             AND a.value ->> '$.startEffectId' IS NOT NULL
+             ORDER BY a.key DESC LIMIT 1
+         )
          AND NOT EXISTS (
              SELECT 1 FROM engine_flow030_runs r, json_each(r.state_json,'$.activations') a
              WHERE r.system_id=?1 AND r.invocation_id=?2
@@ -351,6 +358,21 @@ pub(super) async fn stage_checkpoint(
     .bind(attempt.generation())
     .execute(&mut *tx)
     .await?;
+    if inserted.rows_affected() == 1 {
+        // The latest started work already makes earlier checkpoints ineligible.
+        // Keep their rows as continuity evidence for the next checkpoint.
+        sqlx::query(
+            "UPDATE engine_argentic_session_checkpoints SET history=x''
+             WHERE system_id=? AND invocation_id=? AND instance_id=?
+               AND activation_id<>? AND length(history)>0",
+        )
+        .bind(&identity.system_start_id)
+        .bind(&identity.flow_invocation_id)
+        .bind(instance)
+        .bind(&work.activation_id)
+        .execute(&mut *tx)
+        .await?;
+    }
     tx.commit().await?;
     Ok(())
 }

@@ -917,9 +917,11 @@ delay Stop. The report is diagnostic evidence and does not authorize replay.
 
 `standalone::Host::with_argentic_session_checkpoints` opts into staging
 conversation history for completed continuous Argentic work in the private
-engine database. The staged rows contain conversation data and carry the
-source run, activation, instance and owner identifiers. A staged row alone
-does not attest terminal work and is never loaded automatically at Start.
+engine database. Each row carries the source run, activation, instance
+and owner identifiers. Staging the newest point in an instance also
+releases the previous copies of its transcript in the same transaction.
+The older rows retain continuity evidence. Start restores a transcript
+only on explicit request and with an accepted terminal result.
 `standalone::Host::read_argentic_session_checkpoint` reads a point selected
 by run and activation. It requires the same captured source, an accepted
 successful result with a confirmed physical join, and no active physical

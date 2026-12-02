@@ -1443,6 +1443,99 @@ async fn restart_uses_only_a_durably_accepted_argentic_checkpoint() {
 }
 
 #[tokio::test]
+async fn long_session_retains_only_its_latest_checkpoint_payload() {
+    const WORKS: usize = 16;
+    let mut server = Server::start().await;
+    let mut doc = document();
+    let steps: serde_json::Map<String, Value> = (0..WORKS)
+        .map(|index| {
+            let next = if index + 1 == WORKS {
+                json!([])
+            } else {
+                json!(format!("work-{}", index + 1))
+            };
+            (
+                format!("work-{index}"),
+                json!({"type":"agent","agent":"worker","prompt":format!("Work number {index}"),"next":next}),
+            )
+        })
+        .collect();
+    doc["flow"] = json!({"entry":"work-0","steps":steps});
+    let fixture = Fixture::new(&doc.to_string());
+    let host = open(&fixture, false)
+        .await
+        .with_argentic(server.config(None))
+        .unwrap()
+        .with_argentic_session_checkpoints();
+    let run = start(&host).await;
+    let mut provider_bytes = 0;
+    let text = "x".repeat(8 * 1024);
+    for index in 0..WORKS {
+        let request = server.next().await;
+        if index > 0 {
+            let prior = format!("retained result {}", index - 1);
+            assert!(request.body["messages"].to_string().contains(&prior));
+        }
+        provider_bytes += serde_json::to_vec(&request.body).unwrap().len();
+        request.tool(
+            "agsdl_submit_result",
+            json!({
+                "results":{"report":{"body":format!("retained result {index} {text}")}}
+            }),
+        );
+    }
+    let state = finish(&host, &run).await;
+    assert_eq!(state["verdict"], "succeeded", "{state}");
+    let system_id = &run.receipt.identity.system_start_id;
+    let (checkpoints, payloads, retained_bytes, latest_bytes): (i64, i64, i64, i64) =
+        sqlx::query_as(
+            "SELECT count(*),sum(length(history)>0),sum(length(history)),max(length(history))
+             FROM engine_argentic_session_checkpoints WHERE system_id=?",
+        )
+        .bind(system_id)
+        .fetch_one(&host.pool)
+        .await
+        .unwrap();
+    let pages: i64 = sqlx::query_scalar("PRAGMA page_count")
+        .fetch_one(&host.pool)
+        .await
+        .unwrap();
+    let free_pages: i64 = sqlx::query_scalar("PRAGMA freelist_count")
+        .fetch_one(&host.pool)
+        .await
+        .unwrap();
+    println!(
+        "checkpoint retention: works={checkpoints} payloads={payloads} bytes={retained_bytes} largestPayload={latest_bytes} databasePages={pages} freePages={free_pages} providerBytes={provider_bytes}"
+    );
+    assert_eq!(checkpoints as usize, WORKS);
+    assert_eq!(payloads, 1);
+    assert_eq!(retained_bytes, latest_bytes);
+    close(&host).await;
+    drop(host);
+
+    let reopened = open(&fixture, false).await;
+    let finished = state["activations"].as_array().unwrap();
+    let latest = finished.last().unwrap()["id"].as_str().unwrap();
+    let restored = reopened
+        .read_argentic_session_checkpoint(system_id, latest)
+        .await
+        .unwrap();
+    let history = serde_json::to_string(&restored).unwrap();
+    assert!(history.contains("retained result 0"));
+    assert!(history.contains(&format!("retained result {} ", WORKS - 1)));
+    let first = finished[0]["id"].as_str().unwrap();
+    assert_eq!(
+        reopened
+            .read_argentic_session_checkpoint(system_id, first)
+            .await
+            .unwrap_err()
+            .code,
+        "ARGENTIC_SESSION_CHECKPOINT_UNAVAILABLE"
+    );
+    close(&reopened).await;
+}
+
+#[tokio::test]
 async fn restart_checks_the_provider_credential_before_sending_history() {
     const ROOT: &str = "ARGENTIC_CHECKPOINT_CREDENTIAL_ROOT";
     const MODE: &str = "ARGENTIC_CHECKPOINT_CREDENTIAL_MODE";
