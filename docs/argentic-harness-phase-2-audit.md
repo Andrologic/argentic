@@ -42,11 +42,32 @@ Base de vérification `21e7f1c`, après la fusion de la PR #56.
    [corpus de la phase 1](argentic-harness-evaluation.md) mesure 903 942
    octets sur chacun de deux tours consécutifs. L’effet sur la sélection
    d’outil et le coût en jetons exige une mesure distincte.
+5. **Majeur pour la récupération fournisseur.** `HttpStream` lisait le
+   corps des réponses HTTP en erreur avant de décider si le statut
+   autorisait une nouvelle tentative. Avec un `429` dont le corps reste
+   ouvert, le test `responses_retry` dépassait sa limite de huit secondes
+   malgré un `Retry-After` d’une seconde. Le transport lit désormais le
+   corps seulement pour interpréter les refus `400` et `422`. Les tests
+   `messages_retry` et `responses_retry` vérifient la reprise sur un `429`
+   au corps ouvert et le respect de `Retry-After`.
 
 Les limites cumulées de l’historique et du matériel MCP, la cohérence du
 catalogue entre les tours et les différences de fermeture entre plateformes
 restent à mesurer. La présence d’un plafond par opération ne démontre pas
 un plafond par run.
+
+## Comparaison des tests de transport
+
+Codex, révision `8727186a0a`, exige un événement terminal pour accepter
+un flux Responses. Le test `error_when_missing_completed` dans
+`codex-rs/codex-api/src/sse/responses.rs` envoie un élément marqué terminé
+puis ferme le flux. Il vérifie que le décodeur livre l’élément suivi d’une
+erreur de flux. Côté Argentic, `responses_bounds_and_errors` et
+`messages_bounds_and_errors` vérifient la clôture sans événement terminal.
+Pour Chat Completions, `a_truncated_stream_cannot_return_a_completed_tool_call`
+vérifie qu’un appel reçu sans motif d’arrêt reste inexécutable. Ces tests
+couvrent le décodage. Le corpus de runs doit encore mesurer le verdict et
+les effets observés quand le fournisseur coupe la connexion.
 
 ## Frontière de reprise
 

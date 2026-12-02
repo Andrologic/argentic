@@ -201,8 +201,8 @@ impl HttpStream {
             }
 
             delivery.report(DeliveryStatus::NotDelivered);
-            let message = error_body(&mut response, &cancel, &budget).await?;
             if matches!(status.as_u16(), 400 | 422) {
+                let message = error_body(&mut response, &cancel, &budget).await?;
                 if rejects_context_window(&message) {
                     return Err(ProviderError::ContextWindowExceeded);
                 }

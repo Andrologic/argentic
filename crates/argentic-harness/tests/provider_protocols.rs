@@ -759,7 +759,9 @@ async fn messages_correction_keeps_automatic_tool_selection_with_manual_thinking
 
 async fn retries(protocol: Protocol) {
     let busy = http_error(529, Some("0"), "private-overload");
-    let throttle = http_error(429, Some("1"), "private-rate-limit");
+    let mut throttle = http_error(429, Some("1"), "");
+    *throttle.body_mut() =
+        Body::from_stream(fragments("private-rate-limit".into()).chain(stream::pending()));
     let stream_overload = sse(protocol.events([protocol.failure()]));
     let effort = http_error(
         400,
@@ -778,7 +780,9 @@ async fn retries(protocol: Protocol) {
         ],
     )
     .await;
-    run(&mock, protocol, &[], &[]).await;
+    tokio::time::timeout(Duration::from_secs(8), run(&mock, protocol, &[], &[]))
+        .await
+        .expect("a 429 response must allow a retry while its body is still open");
     run(&mock, protocol, &[], &[]).await;
     let requests = mock.requests.lock().unwrap();
     assert_eq!(requests.len(), 6);
