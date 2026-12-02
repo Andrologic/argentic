@@ -3390,6 +3390,7 @@ async fn restart_fences_an_unconfirmed_remote_mcp_effect() {
             Peer::configure_at(std::env::var(PEER).unwrap().parse().unwrap(), host.context);
         let hook = match std::env::var(BOUNDARY).unwrap().as_str() {
             "before" => Some("mcp.dispatch.before"),
+            "schema" => Some("mcp.dispatch.schema"),
             "intent" => Some("mcp.dispatch.intent"),
             "after" => None,
             other => panic!("unexpected crash boundary: {other}"),
@@ -3408,6 +3409,7 @@ async fn restart_fences_an_unconfirmed_remote_mcp_effect() {
 
     for (boundary, recorded, delivered) in [
         ("before", false, false),
+        ("schema", false, false),
         ("intent", true, false),
         ("after", true, true),
     ] {
@@ -3506,6 +3508,13 @@ async fn restart_fences_an_unconfirmed_remote_mcp_effect() {
         let activation_id = &checkpoints[0];
         let intents = host.read_agent_mcp_http_intents(system_id).await.unwrap();
         assert_eq!(intents.len(), usize::from(recorded), "{boundary}");
+        let journal_exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='engine_flow030_agent_mcp_http_intents')",
+        )
+        .fetch_one(&host.pool)
+        .await
+        .unwrap();
+        assert_eq!(journal_exists, recorded, "{boundary}");
         if let Some(intent) = intents.first() {
             assert_ne!(intent.activation_id, *activation_id);
             assert!(uuid::Uuid::parse_str(&intent.attempt_id).is_ok());
@@ -3537,11 +3546,190 @@ async fn restart_fences_an_unconfirmed_remote_mcp_effect() {
         close(&host).await;
         mcp::assert_no_secrets(&fixture.data.join("engine.sqlite"));
         println!(
-        "MCP crash {boundary}: peerEffects={} intents={} responseReceived=false terminationUncertain=true resumed=false providerBytes={initial_bytes},{second_bytes}",
+            "MCP crash {boundary}: peerEffects={} intents={} journalExists={journal_exists} responseReceived=false terminationUncertain=true resumed=false providerBytes={initial_bytes},{second_bytes}",
         expected_effects.len(),
         intents.len(),
     );
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sqlite_full_refuses_first_mcp_dispatch_and_preserves_prior_work() {
+    use crate::test_context::mcp::{self, Peer, REQUIREMENTS};
+
+    async fn page_quota(pool: &SqlitePool, restore: Option<i64>) -> (i64, i64) {
+        // SQLite's page limit applies to the connection. Hold every pool
+        // slot until the same limit has been applied to all of them.
+        let mut connections = Vec::new();
+        for _ in 0..pool.options().get_max_connections() {
+            connections.push(
+                tokio::time::timeout(WAIT_FOR, pool.acquire())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        let first = &mut *connections[0];
+        let before: i64 = sqlx::query_scalar("PRAGMA max_page_count")
+            .fetch_one(&mut *first)
+            .await
+            .unwrap();
+        let limit = if let Some(restore) = restore {
+            restore
+        } else {
+            sqlx::query("VACUUM").execute(&mut *first).await.unwrap();
+            let free: i64 = sqlx::query_scalar("PRAGMA freelist_count")
+                .fetch_one(&mut *first)
+                .await
+                .unwrap();
+            assert_eq!(free, 0);
+            sqlx::query_scalar("PRAGMA page_count")
+                .fetch_one(&mut *first)
+                .await
+                .unwrap()
+        };
+        for connection in &mut connections {
+            let actual: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "PRAGMA max_page_count={limit}"
+            )))
+            .fetch_one(&mut **connection)
+            .await
+            .unwrap();
+            assert_eq!(actual, limit);
+        }
+        (before, limit)
+    }
+
+    let peer = Peer::start().await;
+    let mut server = Server::start().await;
+    let mut doc = document();
+    doc["projectFormat"] = json!("agsdl-project-1");
+    doc["mcpServers"] = peer.servers();
+    doc["secrets"] = json!({"file":"requirements.json"});
+    let worker = &mut doc["agents"]["worker"];
+    worker["mcpServers"] = json!(["first"]);
+    worker["permissions"] = json!({"preset":"read-only","rules":[
+        {"action":"mcp","match":"first/check","effect":"allow"}
+    ]});
+    doc["flow"]["steps"]["read"]
+        .as_object_mut()
+        .unwrap()
+        .remove("instance");
+    let mut fixture = Fixture::new("");
+    fixture.source = fixture._temp.path().join("project");
+    std::fs::create_dir(&fixture.source).unwrap();
+    std::fs::write(fixture.source.join("agsdl.json"), doc.to_string()).unwrap();
+    std::fs::write(fixture.source.join("requirements.json"), REQUIREMENTS).unwrap();
+    let mut host = open(&fixture, false)
+        .await
+        .with_argentic(server.config(None))
+        .unwrap()
+        .with_argentic_session_checkpoints();
+    host.context = peer.configure(host.context);
+    let seed = start(&host).await;
+    server.next().await.tool(
+        "agsdl_submit_result",
+        json!({"results":{"report":{"body":"prior durable result"}}}),
+    );
+    let state = finish(&host, &seed).await;
+    let seed_id = &seed.receipt.identity.system_start_id;
+    let activation_id = state["activations"][0]["id"].as_str().unwrap();
+    let expected = host
+        .read_argentic_session_checkpoint(seed_id, activation_id)
+        .await
+        .unwrap();
+    assert!(serde_json::to_string(&expected)
+        .unwrap()
+        .contains("prior durable result"));
+
+    let mut delivery = entry().unwrap();
+    delivery.delivery_id = "quota-entry".into();
+    let run = host
+        .start_with_harnesses("quota".into(), Some(delivery), &opt_in())
+        .await
+        .unwrap();
+    let request = server.next().await;
+    let call_bytes = serde_json::to_vec(&request.body).unwrap().len();
+    let hook = host
+        .engine
+        .flow030()
+        .install_operator_test_hook("mcp.dispatch.before");
+    request.tool("mcp__first__check", json!({"value":"quota failure"}));
+    tokio::time::timeout(WAIT_FOR, hook.reached())
+        .await
+        .unwrap();
+    let (original_quota, quota) = page_quota(&host.pool, None).await;
+
+    // Measure the exact error from the same DDL and pool used by production.
+    let error = sqlx::query(crate::sqlite::AGENT_MCP_HTTP_INTENTS_SCHEMA)
+        .execute(&host.pool)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.as_database_error().unwrap().code().as_deref(),
+        Some("13")
+    );
+    hook.release();
+    let request = server.next().await;
+    let failure_bytes = serde_json::to_vec(&request.body).unwrap().len();
+    assert!(request.body["messages"]
+        .to_string()
+        .contains("MCP call denied, cancelled or unavailable"));
+    assert!(peer.calls().is_empty());
+    let journal_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='engine_flow030_agent_mcp_http_intents')",
+    ).fetch_one(&host.pool).await.unwrap();
+    assert!(!journal_exists);
+
+    page_quota(&host.pool, Some(original_quota)).await;
+    submit_done(request);
+    assert_eq!(finish(&host, &run).await["verdict"], "succeeded");
+    close(&host).await;
+    drop(host);
+
+    let mut reopened = open(&fixture, false)
+        .await
+        .with_argentic(server.config(None))
+        .unwrap();
+    reopened.context = peer.configure(reopened.context);
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("PRAGMA quick_check")
+            .fetch_one(&reopened.pool)
+            .await
+            .unwrap(),
+        "ok"
+    );
+    assert_eq!(
+        reopened
+            .read_argentic_session_checkpoint(seed_id, activation_id)
+            .await
+            .unwrap(),
+        expected
+    );
+    let mut delivery = entry().unwrap();
+    delivery.delivery_id = "reopened-entry".into();
+    let next = reopened
+        .start_with_harnesses("reopened".into(), Some(delivery), &opt_in())
+        .await
+        .unwrap();
+    server
+        .next()
+        .await
+        .tool("mcp__first__check", json!({"value":"after quota"}));
+    let request = server.next().await;
+    assert!(request.body["messages"].to_string().contains("after quota"));
+    assert_eq!(peer.calls(), [("first".into(), "check".into())]);
+    assert!(reopened
+        .read_agent_mcp_http_intents(&next.receipt.identity.system_start_id)
+        .await
+        .unwrap()
+        .is_empty());
+    submit_done(request);
+    assert_eq!(finish(&reopened, &next).await["verdict"], "succeeded");
+    close(&reopened).await;
+    mcp::assert_no_secrets(&fixture.data.join("engine.sqlite"));
+    println!("MCP SQLite full: sqliteCode=13 pageQuota={quota} effectsUnderQuota=0 effectsAfterReopen=1 priorCheckpointPreserved=true providerBytes={call_bytes},{failure_bytes}");
 }
 
 #[cfg(unix)]

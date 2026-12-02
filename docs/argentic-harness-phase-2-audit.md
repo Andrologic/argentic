@@ -350,7 +350,7 @@ Les paramètres, les jetons et les réponses du serveur restent absents
 de ce journal. Un point de reprise reste inéligible tant que son
 instance contient une intention sans issue confirmée.
 
-Le test distingue trois coupures. Avant la validation de l’intention,
+Dans `7ad3ebc`, le test distingue trois coupures. Avant la validation de l’intention,
 le serveur et le journal indiquent zéro tentative. Après la validation
 et avant la remise à HTTP, le journal indique une intention et le
 serveur n’a rien reçu. Après réception côté serveur, une intention reste
@@ -382,6 +382,59 @@ dans `packages/core/test/session-runner.test.ts` enregistre un appel
 local inachevé et vérifie que le runner enregistre une erreur
 d’interruption avant le prochain tour. Cette preuve porte sur la
 transition locale et ne prouve pas l’issue d’un appel HTTP distant.
+
+## Pannes de stockage SQLite
+
+L’ajout de la table des intentions MCP et sa première insertion
+partagent une transaction dans `Bridge::record_http_intent`. Le
+scénario `schema` de `restart_fences_an_unconfirmed_remote_mcp_effect`
+tue l’hôte après le DDL et avant l’insertion. À la réouverture, il
+vérifie l’absence de la table incomplète et de tout appel au pair.
+Le point de reprise déjà écrit existe toujours et le run interrompu
+reste inéligible à la reprise.
+
+`sqlite_full_refuses_first_mcp_dispatch_and_preserves_prior_work` fixe
+`max_page_count` sur toutes les connexions du pool, après avoir supprimé
+les pages libres d’une base de test dédiée. Le DDL de production
+renvoie le code SQLite 13, `SQLITE_FULL`. Dans le même état, un agent
+tente son premier appel MCP. Le fournisseur reçoit un retour d’erreur,
+le serveur MCP reçoit zéro appel et la table reste absente. Une fois
+le quota relevé, l’hôte termine le run et se ferme. Après réouverture,
+`PRAGMA quick_check` renvoie `ok`, le point de reprise d’un run
+antérieur garde exactement le même contenu et un nouvel appel MCP
+aboutit une fois. Le test utilise un quota SQLite sur une base
+temporaire. L’épuisement du volume, les erreurs de synchronisation
+du fichier et les migrations du stockage embarqué Macro restent à
+vérifier séparément.
+
+Sur Linux ARM64, trois répétitions sous quota ont duré 2,92 s, 3,10 s
+et 2,84 s. Le pic RSS observé est de 69 628 Kio. Le quota était de
+131 pages. Les requêtes avant et après le refus contenaient 4 037 et
+4 326 octets de JSON. Le code 13 vient de la sonde SQL du test. Le
+message d’erreur transmis au modèle reste générique. Il faudra un
+diagnostic d’hôte distinct pour attribuer ce retour à un défaut
+d’écriture à partir des traces de production.
+
+Le corpus des quatre coupures a duré 6,19 s, 7,50 s et 6,16 s,
+avec un pic RSS de 66 676 Kio. Les volumes avant chaque coupure
+étaient de 4 027 et 4 600 octets de JSON. Ces durées incluent
+quatre cycles d’arrêt forcé et de réouverture par répétition.
+
+Les deux scénarios figurent dans `scripts/evaluate-harness.py`. Pour
+les exécuter seuls, sélectionner
+`sqlite_full_refuses_first_mcp_dispatch_and_preserves_prior_work` ou
+`restart_fences_an_unconfirmed_remote_mcp_effect` dans la commande
+Cargo de la section de reprise. Les 80 tests MCP, les trois tests
+SQLite, `fmt` et Clippy passent sur Linux ARM64.
+
+Pi, révision `e23f1932cad1`, marque la version avant de migrer les
+lignes par lots dans `packages/chord/src/store/table-migration.ts`.
+Le test `resume an archive exported during a migration: rows already stamped are not patched again`
+dans `packages/chord/test/store/import-migration.test.ts` importe
+une archive contenant deux versions de lignes et vérifie que le
+traitement ne s’applique qu’à l’ancienne. La comparaison porte sur
+la reprise d’une évolution de schéma. Argentic vérifie ici une seule
+transaction de DDL, sans transformation de lignes par lots.
 
 ## Vérification shell sur Linux ARM64
 

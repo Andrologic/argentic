@@ -686,6 +686,8 @@ impl Bridge {
         sqlx::query(crate::sqlite::AGENT_MCP_HTTP_INTENTS_SCHEMA)
             .execute(&mut *tx)
             .await?;
+        #[cfg(test)]
+        self.admission.test_yield("mcp.dispatch.schema").await;
         let identity = self.work.identity();
         let inserted = sqlx::query(
             "INSERT INTO engine_flow030_agent_mcp_http_intents
