@@ -477,6 +477,9 @@ async fn distinguishes_explicit_refusal_from_missing_headers_after_send() {
     assert_eq!(delivery.status(), DeliveryStatus::Uncertain);
 }
 
+// The Windows CI loopback can leave a closed-port connect pending instead of
+// returning a refusal. The HTTP retry and uncertain-delivery tests still run there.
+#[cfg(not(windows))]
 #[tokio::test]
 async fn retries_connection_refused_only_after_marking_delivery_unsent() {
     // Drop the temporary listener before connecting: a bound but non-listening
