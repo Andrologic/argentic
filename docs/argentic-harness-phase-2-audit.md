@@ -1006,8 +1006,7 @@ la réponse, envoie 64 demandes et vérifie que le seul run enregistré
 reste celui du premier Start. Après l’attachement, la même demande
 récupère le reçu de ce run. L’arrêt et la fermeture terminent ensuite
 normalement. Le plafond est optionnel et porte sur les tentatives de
-Start. La capacité des runs attachés et de leurs travaux reste à
-contrôler.
+Start.
 
 Sur trois exécutions Linux ARM64, les 64 refus ont pris moins d’une
 milliseconde à chaque fois avec un seul run durable. Le processus de
@@ -1022,6 +1021,85 @@ cargo +1.97.1 test --config 'profile.test.package.argentic-runtime.debug=0' \
   --offline --locked --lib -- start_burst_is_bounded concurrent_start_retry_keeps \
   start_retry_reconciles cancelling_start_before_attachment --test-threads=1 --nocapture
 ```
+
+### Capacité des runs attachés
+
+Sur `0f46a6c`, une place de Start revient dès que le superviseur est
+attaché. Chaque nouveau Start peut donc créer un autre superviseur
+pendant que les runs existants attendent une décision. La consommation
+de connexions, de tâches et d’état continue de croître sous cette charge.
+
+L’hôte autonome peut fixer un plafond de runs avec
+`with_max_active_runs`, avant la première réservation. Une nouvelle
+demande reçoit `RUN_CAPACITY` à saturation, avant la première écriture
+de son run. La recherche d’un reçu et la préparation de la capture
+précèdent ce contrôle. Un Start déjà enregistré reste rejouable et une
+réconciliation reprend la réservation initiale, même au plafond. Le
+plafond de Starts en vol couvre les ressources de préparation des
+demandes concurrentes. Pour la suite du test de charge, mesurer aussi
+les activations simultanées d’un même run et le délai des Stop pendant
+une rafale de nouvelles demandes.
+
+Après COMMIT, la réservation garde sa place jusqu’à la fin du superviseur.
+Un rejet après rollback avéré ou une interruption durable avant
+attachement la restitue. Si le superviseur termine en erreur, l’hôte
+conserve la place par précaution jusqu’à la réouverture. Ce choix évite
+de dépasser le plafond lorsque le Stop d’un MCP reste incertain.
+Plusieurs fins incertaines peuvent épuiser la capacité pour la durée
+de vie de l’hôte. Réexaminer ce choix si l’hôte peut produire en cours
+d’exécution une preuve de fin physique pour ces cas.
+
+Le scénario `run_capacity_holds_through_start_and_releases_at_supervisor_completion`
+fixe une capacité de un. Il présente 16 Starts concurrents après le
+COMMIT du premier, rejoue son reçu puis déclenche Stop. Il vérifie
+encore le refus quand l’état durable est terminal et que le superviseur
+n’a pas publié sa fin, puis réessaie la même demande après Stop.
+`run_capacity_is_returned_after_start_commit_rolls_back` injecte une
+contrainte SQLite différée qui échoue au COMMIT et vérifie que la même
+demande peut reprendre la place. Les scénarios de perte du résultat du
+COMMIT et de terminaison MCP incertaine vérifient que la place reste
+réservée pendant le doute.
+
+Sur cinq essais Linux ARM64 avec une place, les 16 refus prennent
+217 à 264 ms au total. Stop prend 122 à 144 ms, avec le dernier essai
+d’admission pendant la suspension du superviseur inclus dans la mesure.
+Le pic RSS est de 54 756 à 56 032 Kio. Les cinq essais retrouvent un
+seul run avant Stop et deux reçus durables après réadmission. Le test
+impose les 16 refus et un délai de huit secondes pour tolérer la
+variabilité des runners.
+
+Le scénario `stalled_argentic_streams_leave_other_runs_progressing` a
+été relancé en alternant les deux binaires sur Linux ARM64, trois fois
+par binaire, avec le plafond désactivé. À la graine 41, chaque essai
+produit six effets, huit preuves d’arrêt physique et 89 842 octets de
+requêtes vers le fournisseur simulé. Le débit porte sur les six runs
+qui terminent pendant la phase mixte.
+
+| Révision | Durée | Start p50 / p95 | Stop p50 / p95 | Débit de la phase mixte | Pic RSS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `0f46a6c` | 9,28–10,57 s | 722–754 / 893–904 ms | 912–1 034 / 3 204–3 929 ms | 0,97–1,10 run/s | 83 716–85 132 Kio |
+| Version livrée | 9,68–9,89 s | 694–729 / 840–874 ms | 960–1 072 / 3 618–3 749 ms | 1,02–1,06 run/s | 82 408–85 028 Kio |
+
+Sur Linux ARM64, les sept tests ciblés passent. Les 116 tests de
+l’hôte autonome et du shell passent sur le runner Bubblewrap, dont
+les 14 tests filtrés par `shell` et le scénario MCP. `fmt` et Clippy
+passent.
+
+```sh
+cargo +1.97.1 test --config 'profile.test.package.argentic-runtime.debug=0' \
+  --manifest-path crates/argentic-runtime/Cargo.toml --offline --locked --lib -- \
+  run_capacity_ start_retry_reconciles agent_mcp_uses_per_tool_rules \
+  --test-threads=1 --nocapture
+```
+
+Codex `8727186a0a0e097f5e4496ba830f5d59c235b88c` expose dans
+`codex-rs/core/src/agent/host/admission.rs` une garde d’admission
+détenue jusqu’à la fin d’une tâche, avec refus explicite à saturation.
+Le test `spawn_agent_limit_shared_across_clones` du fichier
+`codex-rs/core/src/agent/control_tests.rs` vérifie le partage du
+plafond entre deux références au contrôleur. Ce test porte sur les
+sous-agents d’une session. Il ne couvre ni le COMMIT SQLite d’un Start
+Argentic ni la preuve d’arrêt d’un MCP.
 
 ### Ressources du superviseur après la fin
 

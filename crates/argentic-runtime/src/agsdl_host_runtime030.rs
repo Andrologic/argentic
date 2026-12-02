@@ -29,10 +29,10 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
 };
-use tokio::sync::watch;
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 pub trait AgentExecutor030: Send + Sync {
@@ -635,13 +635,15 @@ struct ActiveSupervisor030 {
     reservation_error: Option<crate::persistence::dto::EngineFailure>,
     dispatch: Arc<tokio::sync::Mutex<()>>,
     supports_operator_hold: bool,
+    capacity: Option<OwnedSemaphorePermit>,
 }
 
 enum SupervisorHandle030 {
     Active(Box<ActiveSupervisor030>),
     Finished {
-        outcome: Result<()>,
+        outcome: std::result::Result<(), Box<crate::persistence::dto::EngineFailure>>,
         supports_operator_hold: bool,
+        _uncertain_capacity: Option<OwnedSemaphorePermit>,
     },
 }
 
@@ -651,40 +653,56 @@ pub(crate) struct SupervisorDispatch030 {
 }
 
 #[derive(Default)]
-pub(crate) struct RuntimeRegistry030(Mutex<BTreeMap<String, SupervisorHandle030>>);
+pub(crate) struct RuntimeRegistry030 {
+    handles: Mutex<BTreeMap<String, SupervisorHandle030>>,
+    capacity: OnceLock<Arc<Semaphore>>,
+}
 impl RuntimeRegistry030 {
+    pub(crate) fn set_max_active_runs(&self, limit: u32) -> Result<()> {
+        let slots = limit as usize;
+        if slots > Semaphore::MAX_PERMITS {
+            return Err(failure(
+                "INPUT_LIMIT",
+                "maxActiveRuns",
+                "Run limit exceeds host capacity",
+            ));
+        }
+        let handles = self.handles.lock().map_err(|_| registry_unavailable())?;
+        if !handles.is_empty() || self.capacity.set(Arc::new(Semaphore::new(slots))).is_err() {
+            return Err(failure(
+                "CORRELATION",
+                "maxActiveRuns",
+                "Run limit must be configured once before the first reservation",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_active_capacity(&self) -> Result<()> {
+        if self
+            .capacity
+            .get()
+            .is_some_and(|capacity| capacity.available_permits() == 0)
+        {
+            return Err(run_capacity_exhausted());
+        }
+        Ok(())
+    }
+
     pub(crate) fn is_registered(&self, system: &str) -> Result<bool> {
-        self.0
+        self.handles
             .lock()
             .map(|handles| handles.contains_key(system))
-            .map_err(|_| {
-                failure(
-                    "RUNTIME_UNAVAILABLE",
-                    "runtime",
-                    "Supervisor registry is unavailable",
-                )
-            })
+            .map_err(|_| registry_unavailable())
     }
     pub(crate) fn has_task(&self, system: &str) -> Result<bool> {
-        let handles = self.0.lock().map_err(|_| {
-            failure(
-                "RUNTIME_UNAVAILABLE",
-                "runtime",
-                "Supervisor registry is unavailable",
-            )
-        })?;
+        let handles = self.handles.lock().map_err(|_| registry_unavailable())?;
         Ok(
             matches!(handles.get(system), Some(SupervisorHandle030::Active(handle)) if handle.task.is_some()),
         )
     }
     pub(crate) fn reserve(&self, system: &str) -> Result<()> {
-        let mut handles = self.0.lock().map_err(|_| {
-            failure(
-                "RUNTIME_UNAVAILABLE",
-                "runtime",
-                "Supervisor registry is unavailable",
-            )
-        })?;
+        let mut handles = self.handles.lock().map_err(|_| registry_unavailable())?;
         if handles.contains_key(system) {
             return Err(failure(
                 "CORRELATION",
@@ -692,6 +710,16 @@ impl RuntimeRegistry030 {
                 "Run already has a supervisor",
             ));
         }
+        let capacity = self
+            .capacity
+            .get()
+            .map(|slots| {
+                slots
+                    .clone()
+                    .try_acquire_owned()
+                    .map_err(|_| run_capacity_exhausted())
+            })
+            .transpose()?;
         let (wake, _) = watch::channel(0);
         handles.insert(
             system.into(),
@@ -702,6 +730,7 @@ impl RuntimeRegistry030 {
                 reservation_error: None,
                 dispatch: Arc::new(tokio::sync::Mutex::new(())),
                 supports_operator_hold: false,
+                capacity,
             })),
         );
         Ok(())
@@ -714,7 +743,7 @@ impl RuntimeRegistry030 {
                 "Start reservation is unavailable",
             )
         };
-        let mut handles = self.0.lock().map_err(|_| unavailable())?;
+        let mut handles = self.handles.lock().map_err(|_| unavailable())?;
         let Some(SupervisorHandle030::Active(handle)) = handles.get_mut(system) else {
             return Err(unavailable());
         };
@@ -730,7 +759,7 @@ impl RuntimeRegistry030 {
         system: &str,
         error: crate::persistence::dto::EngineFailure,
     ) {
-        if let Ok(mut handles) = self.0.lock() {
+        if let Ok(mut handles) = self.handles.lock() {
             if let Some(SupervisorHandle030::Active(handle)) = handles.get_mut(system) {
                 if handle.task.is_none() && handle.reservation_error.is_none() {
                     handle.reservation_error = Some(error);
@@ -741,8 +770,20 @@ impl RuntimeRegistry030 {
             }
         }
     }
+
+    /// Only after a settled rollback or a durable interruption before attachment.
+    pub(crate) fn release_unattached_capacity(&self, system: &str) {
+        if let Ok(mut handles) = self.handles.lock() {
+            if let Some(SupervisorHandle030::Active(handle)) = handles.get_mut(system) {
+                if handle.task.is_none() && handle.reservation_error.is_some() {
+                    handle.capacity = None;
+                }
+            }
+        }
+    }
+
     pub(crate) fn dispatcher(&self, system: &str) -> Option<SupervisorDispatch030> {
-        let handles = self.0.lock().ok()?;
+        let handles = self.handles.lock().ok()?;
         Some(match handles.get(system)? {
             SupervisorHandle030::Active(handle) => SupervisorDispatch030 {
                 lock: Some(handle.dispatch.clone()),
@@ -759,7 +800,7 @@ impl RuntimeRegistry030 {
         })
     }
     pub(crate) fn wake(&self, system: &str) {
-        if let Ok(handles) = self.0.lock() {
+        if let Ok(handles) = self.handles.lock() {
             if let Some(SupervisorHandle030::Active(handle)) = handles.get(system) {
                 handle
                     .wake
@@ -769,7 +810,7 @@ impl RuntimeRegistry030 {
     }
     #[cfg(test)]
     pub(crate) fn cancel(&self, system: &str) {
-        if let Ok(handles) = self.0.lock() {
+        if let Ok(handles) = self.handles.lock() {
             if let Some(SupervisorHandle030::Active(handle)) = handles.get(system) {
                 handle.cancel.cancel();
             }
@@ -777,16 +818,12 @@ impl RuntimeRegistry030 {
     }
     pub(crate) async fn wait(&self, system: &str) -> Result<()> {
         let mut wake = {
-            let handles = self.0.lock().map_err(|_| {
-                failure(
-                    "RUNTIME_UNAVAILABLE",
-                    "runtime",
-                    "Supervisor registry is unavailable",
-                )
-            })?;
+            let handles = self.handles.lock().map_err(|_| registry_unavailable())?;
             match handles.get(system) {
                 Some(SupervisorHandle030::Active(handle)) => handle.wake.subscribe(),
-                Some(SupervisorHandle030::Finished { outcome, .. }) => return outcome.clone(),
+                Some(SupervisorHandle030::Finished { outcome, .. }) => {
+                    return outcome.as_ref().copied().map_err(|error| (**error).clone());
+                }
                 None => {
                     return Err(failure(
                         "RUNTIME_UNAVAILABLE",
@@ -816,7 +853,7 @@ impl RuntimeRegistry030 {
     #[cfg(test)]
     pub(crate) async fn crash_operator_fixture(&self, system: &str) {
         let task = {
-            let mut handles = self.0.lock().unwrap();
+            let mut handles = self.handles.lock().unwrap();
             let Some(SupervisorHandle030::Active(handle)) = handles.get_mut(system) else {
                 panic!("expected an active supervisor");
             };
@@ -833,11 +870,25 @@ impl RuntimeRegistry030 {
     }
 
     pub(crate) fn outcome(&self, system: &str) -> Option<Result<()>> {
-        match self.0.lock().ok()?.get(system)? {
+        match self.handles.lock().ok()?.get(system)? {
             SupervisorHandle030::Active(handle) => handle.reservation_error.clone().map(Err),
-            SupervisorHandle030::Finished { outcome, .. } => Some(outcome.clone()),
+            SupervisorHandle030::Finished { outcome, .. } => {
+                Some(outcome.as_ref().copied().map_err(|error| (**error).clone()))
+            }
         }
     }
+}
+
+fn run_capacity_exhausted() -> crate::persistence::dto::EngineFailure {
+    failure("RUN_CAPACITY", "start", "Active run capacity is exhausted")
+}
+
+fn registry_unavailable() -> crate::persistence::dto::EngineFailure {
+    failure(
+        "RUNTIME_UNAVAILABLE",
+        "runtime",
+        "Supervisor registry is unavailable",
+    )
 }
 
 struct LiveAgent030 {
@@ -1393,13 +1444,12 @@ pub(crate) fn spawn_supervisor030(
     executors: Executors030,
 ) -> Result<()> {
     let host = app.clone();
-    let mut handles = host.flow030().supervisors.0.lock().map_err(|_| {
-        failure(
-            "RUNTIME_UNAVAILABLE",
-            "runtime",
-            "Supervisor registry is unavailable",
-        )
-    })?;
+    let mut handles = host
+        .flow030()
+        .supervisors
+        .handles
+        .lock()
+        .map_err(|_| registry_unavailable())?;
     let handle = handles.get_mut(&owner.system_start_id).ok_or_else(|| {
         failure(
             "RUNTIME_UNAVAILABLE",
@@ -1444,11 +1494,26 @@ pub(crate) fn spawn_supervisor030(
                 tracing::error!("Failed to mark interrupted execution: {}", error.message);
             }
         }
-        if let Ok(mut handles) = host.flow030().supervisors.0.lock() {
+        #[cfg(test)]
+        host.flow030()
+            .operator_test_yield("supervisor.finish")
+            .await;
+        if let Ok(mut handles) = host.flow030().supervisors.handles.lock() {
             if let Some(handle) = handles.get_mut(&system) {
+                let SupervisorHandle030::Active(active) = handle else {
+                    return;
+                };
+                // An error may leave physical work unconfirmed. Keep capacity
+                // charged for this host even after fencing the durable owner.
+                let uncertain_capacity = if outcome.is_err() {
+                    active.capacity.take()
+                } else {
+                    None
+                };
                 *handle = SupervisorHandle030::Finished {
-                    outcome,
+                    outcome: outcome.map_err(Box::new),
                     supports_operator_hold,
+                    _uncertain_capacity: uncertain_capacity,
                 };
             }
         };

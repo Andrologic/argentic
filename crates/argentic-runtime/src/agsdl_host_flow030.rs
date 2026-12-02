@@ -676,21 +676,6 @@ impl FlowHost030 {
             }
         }
     }
-    fn begin(&self, request: &EngineStartRequest, identity: &FlowIdentity030) -> Result<()> {
-        let mut pending = self.committing.lock().map_err(|_| unavailable())?;
-        if pending.contains_key(&request.request_id) {
-            return Err(uncertain());
-        }
-        pending.insert(
-            request.request_id.clone(),
-            StartCommit030 {
-                request: request.clone(),
-                identity: identity.clone(),
-                retryable: false,
-            },
-        );
-        Ok(())
-    }
     pub(crate) fn acknowledge(&self, request: &EngineStartRequest, identity: &FlowIdentity030) {
         // Poison is fail-closed: retaining the barrier is safer than admitting work.
         if let Ok(mut pending) = self.committing.lock() {
@@ -1177,9 +1162,22 @@ impl FlowHost030 {
         identity: &FlowIdentity030,
         reserve_supervisor: bool,
     ) -> Result<()> {
-        self.begin(request, identity)?;
-        if reserve_supervisor {
-            self.supervisors.reserve(&identity.system_start_id)?;
+        {
+            let mut pending = self.committing.lock().map_err(|_| unavailable())?;
+            if pending.contains_key(&request.request_id) {
+                return Err(uncertain());
+            }
+            if reserve_supervisor {
+                self.supervisors.reserve(&identity.system_start_id)?;
+            }
+            pending.insert(
+                request.request_id.clone(),
+                StartCommit030 {
+                    request: request.clone(),
+                    identity: identity.clone(),
+                    retryable: false,
+                },
+            );
         }
         // Retirement must know this owner even if the commit reply or caller is lost.
         let owner = EngineOwner {

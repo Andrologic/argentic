@@ -4762,6 +4762,8 @@ async fn agent_mcp_uses_per_tool_rules_and_joins_after_stop() {
         let mut host = open(&f, false)
             .await
             .with_argentic(server.config(None))
+            .unwrap()
+            .with_max_active_runs(NonZeroU32::MIN)
             .unwrap();
         host.context = peer.configure(host.context);
         let run = start(&host).await;
@@ -4866,6 +4868,18 @@ async fn agent_mcp_uses_per_tool_rules_and_joins_after_stop() {
                 .await
                 .unwrap();
             assert!(projection.stopping && projection.termination_uncertain);
+            let input = EngineEntry {
+                delivery_id: "overflow-entry".into(),
+                message_json: "{}".into(),
+            };
+            assert_eq!(
+                host.start_with_harnesses("overflow".into(), Some(input), &opt_in())
+                    .await
+                    .unwrap_err()
+                    .code,
+                "RUN_CAPACITY"
+            );
+            assert_eq!(host.runs().await.unwrap().len(), 1);
             host.pool.close().await;
         } else {
             request.tool(

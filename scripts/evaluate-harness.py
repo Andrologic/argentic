@@ -62,6 +62,7 @@ def measure(binary, case, *, ignored=False):
                 "provider fault ",
                 "run request budget:",
                 "start burst:",
+                "run capacity:",
             ))
         ],
     }), flush=True)
@@ -85,6 +86,8 @@ def main():
     }), flush=True)
     runtime = build("argentic-runtime", "argentic_runtime", ["--lib"])
     measure(runtime, "standalone::tests::start_burst_is_bounded_until_a_detached_start_attaches")
+    measure(runtime, "standalone::tests::run_capacity_holds_through_start_and_releases_at_supervisor_completion")
+    measure(runtime, "standalone::tests::run_capacity_is_returned_after_start_commit_rolls_back")
     for case in (
         "reads_and_submits_schema_valid_result",
         "compaction_summarizes_old_turns_and_preserves_the_active_wire_prefix",
@@ -106,6 +109,7 @@ def main():
         "restart_uses_only_a_durably_accepted_argentic_checkpoint",
         "long_session_retains_only_its_latest_checkpoint_payload",
         "restart_fences_an_unconfirmed_remote_mcp_effect",
+        "agent_mcp_uses_per_tool_rules_and_joins_after_stop",
         "sqlite_full_refuses_first_mcp_dispatch_and_preserves_prior_work",
         "restart_checks_the_provider_credential_before_sending_history",
         "agent_mcp_uses_a_large_admitted_catalogue_across_turns",

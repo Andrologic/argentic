@@ -406,6 +406,17 @@ impl Host {
         Ok(self)
     }
 
+    /// Limit new run admissions before the first reservation. Existing Start
+    /// receipts can still be replayed at capacity. A supervisor with unconfirmed
+    /// termination keeps its slot for this host's lifetime.
+    pub fn with_max_active_runs(self, limit: NonZeroU32) -> Result<Self> {
+        self.engine
+            .flow030()
+            .supervisors
+            .set_max_active_runs(limit.get())?;
+        Ok(self)
+    }
+
     /// Native host configuration, before preflight/Start. Never a document input.
     pub fn with_harnesses(mut self, harnesses: crate::harness::HarnessRegistry030) -> Self {
         self.context = self.context.with_harnesses(harnesses);
@@ -992,8 +1003,13 @@ impl Host {
                             .resume_start_reservation(&identity.system_start_id)?;
                         Some(StartOutcome030::Created(retained))
                     }
-                    Some(retained) => Some(StartOutcome030::Replayed(retained)),
-                    None => None,
+                    settled => {
+                        self.engine
+                            .flow030()
+                            .supervisors
+                            .release_unattached_capacity(&identity.system_start_id);
+                        settled.map(StartOutcome030::Replayed)
+                    }
                 };
                 session.commit_acknowledged(&request, &identity);
                 outcome
@@ -1038,7 +1054,13 @@ impl Host {
                         settled => {
                             session.fail_reservation(&identity.system_start_id, error.clone());
                             match settled {
-                                Ok(None) => session.commit_acknowledged(&request, &identity),
+                                Ok(None) => {
+                                    self.engine
+                                        .flow030()
+                                        .supervisors
+                                        .release_unattached_capacity(&identity.system_start_id);
+                                    session.commit_acknowledged(&request, &identity);
+                                }
                                 _ => self
                                     .engine
                                     .flow030()
@@ -1067,11 +1089,7 @@ impl Host {
         );
         if let Err(e) = matched {
             if fresh {
-                // Release the reservation even if interruption fails.
-                let id = &retained.receipt.identity.system_start_id;
-                let interrupted = session.interrupt_run(&self.pool, id).await;
-                session.fail_reservation(id, e.clone());
-                interrupted?;
+                self.fail_unattached_start(&session, &retained, &e).await?;
             }
             return Err(e);
         }
@@ -1087,14 +1105,28 @@ impl Host {
                 )
                 .await
             {
-                let id = &retained.receipt.identity.system_start_id;
-                let interrupted = session.interrupt_run(&self.pool, id).await;
-                session.fail_reservation(id, e.clone());
-                interrupted?;
+                self.fail_unattached_start(&session, &retained, &e).await?;
                 return Err(e);
             }
         }
         Ok(retained)
+    }
+
+    async fn fail_unattached_start(
+        &self,
+        session: &StartSession<'_>,
+        retained: &RetainedStart030,
+        error: &persistence::dto::EngineFailure,
+    ) -> Result<()> {
+        let id = &retained.receipt.identity.system_start_id;
+        let interrupted = session.interrupt_run(&self.pool, id).await;
+        session.fail_reservation(id, error.clone());
+        interrupted?;
+        self.engine
+            .flow030()
+            .supervisors
+            .release_unattached_capacity(id);
+        Ok(())
     }
     /// Captured source identities and receipts, including interrupted earlier runs.
     pub async fn runs(&self) -> Result<Vec<Value>> {
@@ -1383,6 +1415,11 @@ impl StartAuthority030 for Start<'_> {
         _: &EngineStartRequest,
         c: &StartCapture030,
     ) -> Result<()> {
+        self.host
+            .engine
+            .flow030()
+            .supervisors
+            .check_active_capacity()?;
         self.session.bind_capture_tx(db, c).await
     }
 }
@@ -1630,9 +1667,123 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn run_capacity_holds_through_start_and_releases_at_supervisor_completion() {
+        let fixture = Fixture::new(WAIT);
+        let host = fixture
+            .open()
+            .await
+            .unwrap()
+            .with_max_active_runs(NonZeroU32::MIN)
+            .unwrap();
+        let runtime = host.engine.flow030();
+        let attach = runtime.install_operator_test_hook("start.attach");
+        let start_run = |key: String| {
+            let entry = EngineEntry {
+                delivery_id: format!("entry-{key}"),
+                message_json: "{}".into(),
+            };
+            host.start(key, Some(entry), false)
+        };
+        let mut first = Box::pin(start_run("first".into()));
+        tokio::select! {
+            _ = attach.reached() => (),
+            result = &mut first => panic!("Start returned before attachment: {result:?}"),
+        }
+        let deadline = std::time::Duration::from_secs(8);
+        let started = tokio::time::Instant::now();
+        let overflow =
+            futures::future::join_all((0..16).map(|id| start_run(format!("overflow-{id}"))));
+        for result in tokio::time::timeout(deadline, overflow).await.unwrap() {
+            assert_eq!(result.unwrap_err().code, "RUN_CAPACITY");
+        }
+        let refuse_ms = started.elapsed().as_millis();
+        let replay = start_run("first".into()).await.unwrap();
+        assert_eq!(host.runs().await.unwrap().len(), 1);
+        attach.release();
+        assert_eq!(first.await.unwrap().receipt, replay.receipt);
+        let id = replay.receipt.identity.system_start_id;
+
+        let finish = runtime.install_operator_test_hook("supervisor.finish");
+        let stop_started = tokio::time::Instant::now();
+        let request = EngineStopRequest {
+            request_id: "stop-first".into(),
+            system_start_id: id,
+            activation_id: None,
+        };
+        let mut stop = Box::pin(host.stop(request));
+        tokio::time::timeout(deadline, async {
+            tokio::select! {
+                _ = finish.reached() => (),
+                result = &mut stop => panic!("Stop returned before completion: {result:?}"),
+            }
+        })
+        .await
+        .unwrap();
+        assert!(host.active_runs().await.unwrap().is_empty());
+        assert_eq!(
+            start_run("overflow-0".into()).await.unwrap_err().code,
+            "RUN_CAPACITY"
+        );
+        finish.release();
+        tokio::time::timeout(deadline, stop).await.unwrap().unwrap();
+        let stop_ms = stop_started.elapsed().as_millis();
+        let next = start_run("overflow-0".into()).await.unwrap();
+        assert_eq!(host.runs().await.unwrap().len(), 2);
+        host.shutdown(&[next.receipt.identity.system_start_id])
+            .await
+            .unwrap();
+        host.close().await.unwrap();
+        println!(
+            "run capacity: capacity=1 refused=16 refusalMs={refuse_ms} stopMs={stop_ms} retained=2"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_capacity_is_returned_after_start_commit_rolls_back() {
+        let fixture = Fixture::new(WAIT);
+        let host = fixture
+            .open()
+            .await
+            .unwrap()
+            .with_max_active_runs(NonZeroU32::MIN)
+            .unwrap();
+        sqlx::raw_sql(
+            "CREATE TABLE commit_fixture_parent(id INTEGER PRIMARY KEY);
+             CREATE TABLE commit_fixture_child(parent INTEGER NOT NULL
+                 REFERENCES commit_fixture_parent(id) DEFERRABLE INITIALLY DEFERRED);
+             CREATE TRIGGER break_start_commit AFTER INSERT ON engine_start030_requests
+             BEGIN INSERT INTO commit_fixture_child VALUES (1); END;",
+        )
+        .execute(&host.pool)
+        .await
+        .unwrap();
+        let error = host
+            .start("rollback".into(), entry(), false)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "UNCERTAIN");
+        assert!(host.runs().await.unwrap().is_empty());
+        sqlx::query("DROP TRIGGER break_start_commit")
+            .execute(&host.pool)
+            .await
+            .unwrap();
+        let run = host.start("rollback".into(), entry(), false).await.unwrap();
+        assert_eq!(host.runs().await.unwrap().len(), 1);
+        host.shutdown(&[run.receipt.identity.system_start_id])
+            .await
+            .unwrap();
+        host.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn start_retry_reconciles_after_commit_and_readback_fail() {
         let f = Fixture::new(WAIT);
-        let host = f.open().await.unwrap();
+        let host = f
+            .open()
+            .await
+            .unwrap()
+            .with_max_active_runs(NonZeroU32::MIN)
+            .unwrap();
         let commit = host
             .engine
             .flow030()
@@ -1656,6 +1807,13 @@ mod tests {
 
         let recorded = host.runs().await.unwrap();
         assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            host.start("separate".into(), entry(), false)
+                .await
+                .unwrap_err()
+                .code,
+            "RUN_CAPACITY"
+        );
         let mut wrong = entry().unwrap();
         wrong.message_json = "{} ".into();
         assert!(host
