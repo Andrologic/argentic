@@ -1533,6 +1533,93 @@ de retrait d’un Start devenu caduc réinspecte encore le journal complet
 pour retrouver la preuve de non-admission. Les mesures couvrent le
 démarrage et le drainage ordinaires de la file.
 
+### Réconciliation de Stop avec un superviseur actif
+
+Sur `7a7f39c`, la réconciliation charge tous les effets du run et
+décode les effets réglés ou incertains avant de déterminer qui les
+possède. Le scénario `unrelated_delivery_and_stop_survive_damaged_input_history`
+altère en plus le type d’un Start dont le travail a déjà fini.
+Le JSON reste valide. La version de référence enregistre le Stop,
+puis renvoie `CORRELATION` pendant la réconciliation de cet ancien
+effet. Le défaut prive l’appelant de l’accusé d’un arrêt déjà accepté.
+
+La réconciliation conserve la vérification des Starts qui ont pu
+ne jamais être admis, puis interroge le registre du superviseur.
+Quand sa tâche est active, elle lui laisse l’annulation coopérative,
+la jonction des descendants et la notification de fin. Elle relit
+l’état SQLite pour savoir si une preuve de fin physique manque.
+Quand aucune tâche de supervision n’est active, la procédure de
+récupération parcourt les effets. Elle revérifie l’état du registre
+avant chaque annulation, car une réservation peut s’attacher pendant
+la lecture. Ce chemin peut encore échouer si un effet historique est
+illisible. Le test restaure donc l’effet altéré après avoir vérifié
+l’accusé de Stop et la fermeture du flux. Le rejeu signale ensuite
+l’entrée altérée par l’autre injection du scénario.
+
+Codex `8727186a0a0e097f5e4496ba830f5d59c235b88c` teste la confirmation
+de la fin d’un processus distant dans
+`codex-rs/core/src/unified_exec/process_tests.rs`, avec
+`remote_terminate_confirmed_updates_state_on_success_only`. Une erreur
+du serveur d’exécution laisse l’état du processus ouvert. Le parallèle
+porte sur la preuve de fin du propriétaire physique. Le test Codex
+exerce un processus distant. Le scénario Argentic passe par la
+réconciliation SQLite et la jonction d’un flux fournisseur.
+
+```sh
+cargo +1.97.1 test --config 'profile.test.package.argentic-runtime.debug=0' \
+  --manifest-path crates/argentic-runtime/Cargo.toml --offline --locked --lib -- \
+  unrelated_delivery_and_stop_survive_damaged_input_history \
+  long_mailbox_run_keeps_completed_journal_replayable --test-threads=1 --nocapture
+```
+
+Les mesures portent sur trente travaux suivis d’un Stop pendant le
+flux suivant. `stopAckMs` mesure le délai de l’appel de Stop à son
+retour. `joinAfterAckMs` mesure le reste du délai jusqu’à la fin du
+superviseur et à la lecture du verdict. La jonction peut commencer
+pendant l’appel de Stop. Le test vérifie séparément la fermeture
+du flux, la réouverture et le rejeu du journal. Les deux binaires
+exécutent le même scénario instrumenté, trois fois en alternance,
+sur Linux ARM64 avec Rust 1.97.1 et un fournisseur simulé local.
+
+| Médiane, scénario de trente travaux | `7a7f39c` | Version corrigée |
+| --- | ---: | ---: |
+| Appel de Stop jusqu’à l’accusé | 132 ms | 96 ms |
+| Après l’accusé, jusqu’au verdict et à la jonction du superviseur | 391 ms | 397 ms |
+| Stop, délai total | 523 ms | 494 ms |
+| Début du run, p50 / p95 | 531 / 644 ms | 526 / 638 ms |
+| Fin du run, p50 / p95 | 1 572 / 1 795 ms | 1 587 / 1 782 ms |
+| Durée du scénario | 32,86 s | 32,53 s |
+| Travaux terminés par seconde | 0,913 | 0,922 |
+| Pic RSS | 111 016 Kio | 109 968 Kio |
+| Taille des 61 entrées du journal | 432 330 octets | 432 330 octets |
+| JSON des 31 requêtes fournisseur | 501 363 octets | 501 363 octets |
+
+L’accusé prend de 85 à 113 ms après correction, contre 131 à 137 ms
+sur la base. Les délais après accusé se recoupent, de 379 à 416 ms
+après correction et de 375 à 400 ms sur la base. Le Stop complet
+prend de 464 à 530 ms après correction. Sur ce runner, une médiane
+au-dessus de 125 ms pour l’accusé sur trois répétitions déclenche un
+réexamen. Le seuil se situe 12 ms au-dessus du maximum corrigé et
+6 ms sous le minimum de la base. Le seuil de 600 ms reste celui
+du Stop complet.
+
+Le runner Linux ARM64 Bubblewrap valide 50 tests, dont les 14 tests
+shell, `durable_handoff_excludes_no_admission_even_after_stop` pour
+la jonction sans superviseur, et les courses de notification et de
+StopWork avec un superviseur actif. La sélection couvre aussi
+l’expiration et l’arrêt entre sélection et revendication d’un Start.
+`ARGENTIC_OPERATOR_EXHAUSTIVE=1` fait passer par les six frontières
+de coupure de `operator_schedule_crash_during_stop`. `fmt` et Clippy
+passent. macOS, Windows et les modèles réels restent à vérifier sur
+cette révision.
+
+Le scénario concurrent `stalled_argentic_streams_leave_other_runs_progressing`
+passe séparément sur le même runner avec la graine `41`. Il confirme
+les six effets attendus des runs rapides et les huit fins physiques
+des runs bloqués. Sur cet essai, le p50 et le p95 des Stop sont de
+703 et 2 981 ms. Le seuil du scénario de trente travaux concerne un
+seul run et la mesure concurrente demande une série distincte.
+
 ### Ressources du superviseur après la fin
 
 Sur `e53bbf1`, le registre relâche le handle de la tâche à la fin du run

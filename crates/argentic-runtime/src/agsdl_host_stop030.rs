@@ -110,44 +110,36 @@ pub(crate) async fn reconcile(
     }
     #[cfg(test)]
     runtime.operator_test_yield("stop.reconcile.settled").await;
-    for row in control.read_effects(pool).await? {
-        if !matches!(
-            row.get("status").and_then(serde_json::Value::as_str),
-            Some("uncertain" | "settled")
-        ) {
-            continue;
+    let system = &identity.system_start_id;
+    // The live supervisor cooperatively cancels and joins physical work. It
+    // also owns the empty notification handoffs through release and join.
+    // Neither path needs the historical effects in this reconciliation.
+    if !runtime.supervisors.has_task(system)? {
+        for row in control.read_effects(pool).await? {
+            if !matches!(
+                row.get("status").and_then(serde_json::Value::as_str),
+                Some("uncertain" | "settled")
+            ) {
+                continue;
+            }
+            let effect: FlowEffect030 = serde_json::from_value(row["effect"].clone())?;
+            // A reservation can attach while SQL is being read. Cancel only
+            // effects without a supervising owner. A premature tombstone
+            // can prevent the admission or release of a committed handoff.
+            let managed = if matches!(effect.kind, FlowEffectKind030::Start { .. }) {
+                runtime.supervisors.is_registered(system)?
+            } else {
+                runtime.supervisors.has_task(system)?
+            };
+            if managed {
+                continue;
+            }
+            let request_id = format!("flow030:{system}:{}", effect.id);
+            tasks
+                .cancel_owned(&request_id)
+                .await
+                .map_err(|_| failure("STOP_PENDING", "", "Native flow task did not join"))?;
         }
-        let effect: FlowEffect030 = serde_json::from_value(row["effect"].clone())?;
-        if matches!(effect.kind, FlowEffectKind030::Start { .. })
-            && runtime
-                .supervisors
-                .is_registered(&identity.system_start_id)?
-        {
-            // The supervisor cancels agents and calls cooperatively and joins their resources.
-            // Aborting this parent would destroy the executor before physical cleanup.
-            continue;
-        }
-        if !matches!(effect.kind, FlowEffectKind030::Start { .. })
-            && runtime.supervisors.has_task(&identity.system_start_id)?
-        {
-            // Only a Start owns physical work under its effect request id.
-            // Every other owned handoff (StopWork of a call or an approval,
-            // Failure, Return, RunEnded) is empty and claimed, committed,
-            // released and joined by the live supervisor itself. Its claim
-            // commits before admission and its handoff commits before release,
-            // and this read is not serialised with either, so a cancel here
-            // could leave a tombstone that refuses admission or abort the
-            // committed future before its release: the supervisor would fail
-            // UNCERTAIN and the run could not finish in this process. Effects
-            // without an owned task have nothing to cancel. Once the
-            // supervisor task is gone, the cleanup below still runs.
-            continue;
-        }
-        let request_id = format!("flow030:{}:{}", identity.system_start_id, effect.id);
-        tasks
-            .cancel_owned(&request_id)
-            .await
-            .map_err(|_| failure("STOP_PENDING", "", "Native flow task did not join"))?;
     }
     let state = control.read_state(pool).await?;
     #[cfg(test)]

@@ -975,7 +975,7 @@ async fn unrelated_delivery_and_stop_survive_damaged_input_history() {
     assert_eq!(
         sqlx::query("UPDATE engine_flow030_events SET event_json=replace(event_json,'original-input','damaged-input') WHERE system_id=? AND event_id=?")
             .bind(&identity.system_start_id)
-            .bind(accepted.event_id)
+            .bind(&accepted.event_id)
             .execute(&host.pool)
             .await
             .unwrap()
@@ -998,24 +998,67 @@ async fn unrelated_delivery_and_stop_survive_damaged_input_history() {
     assert!(provider_body.contains("independent-input"));
     assert!(!provider_body.contains("original-input"));
     assert!(!provider_body.contains("damaged-input"));
+    let (retired_effect, original_effect): (String, String) = sqlx::query_as(
+        "SELECT effect_id,effect_json FROM engine_flow030_outbox
+         WHERE system_id=? AND event_id=? AND status='settled'
+           AND json_extract(effect_json,'$.kind.kind')='start'",
+    )
+    .bind(&identity.system_start_id)
+    .bind(&accepted.event_id)
+    .fetch_one(&host.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE engine_flow030_outbox SET effect_json=json_set(effect_json,'$.kind.kind','damaged')
+         WHERE system_id=? AND effect_id=?",
+    )
+    .bind(&identity.system_start_id)
+    .bind(&retired_effect)
+    .execute(&host.pool)
+    .await
+    .unwrap();
+
     let (drop_marker, stream_closed) = oneshot::channel::<()>();
     let body = futures::stream::once(async move {
         let _keep = drop_marker;
         std::future::pending::<std::io::Result<String>>().await
     });
     turned.send(StatusCode::OK, Body::from_stream(body), "text/event-stream");
-    host.stop(EngineStopRequest {
+    let finishing = host
+        .engine
+        .flow030()
+        .install_operator_test_hook("supervisor.finish");
+    let stop = EngineStopRequest {
         request_id: "stop-damaged-history".into(),
         system_start_id: identity.system_start_id.clone(),
         activation_id: None,
-    })
-    .await
-    .unwrap();
+    };
+    let receipt = tokio::time::timeout(WAIT_FOR, host.stop(stop))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        receipt,
+        persistence::public::PublicStopState::Requested { .. }
+    ));
+    tokio::time::timeout(WAIT_FOR, finishing.reached())
+        .await
+        .unwrap();
+    finishing.release();
     assert_eq!(finish(&host, &run).await["verdict"], "cancelled");
     assert!(tokio::time::timeout(WAIT_FOR, stream_closed)
         .await
         .unwrap()
         .is_err());
+    // Restore the unrelated effect so the existing forensic check reports the
+    // altered input. The public Stop above ran with both faults present.
+    sqlx::query("UPDATE engine_flow030_outbox SET effect_json=? WHERE system_id=? AND effect_id=?")
+        .bind(original_effect)
+        .bind(&identity.system_start_id)
+        .bind(&retired_effect)
+        .execute(&host.pool)
+        .await
+        .unwrap();
     close(&host).await;
     let replay = persistence::replay_verify030::verify_path030(
         &fixture.data.join("engine.sqlite"),
@@ -1117,8 +1160,9 @@ async fn long_mailbox_run_keeps_completed_journal_replayable() {
     })
     .await
     .unwrap();
+    let stop_acknowledged = tokio::time::Instant::now();
     assert_eq!(finish(&host, &run).await["verdict"], "cancelled");
-    let stop_ms = stop_started.elapsed().as_millis();
+    let stop_joined = tokio::time::Instant::now();
     assert!(tokio::time::timeout(WAIT_FOR, stream_closed)
         .await
         .unwrap()
@@ -1150,10 +1194,13 @@ async fn long_mailbox_run_keeps_completed_journal_replayable() {
     let first = &latencies[..6];
     let last = &latencies[ROUNDS - 6..];
     println!(
-        "long mailbox: completed={ROUNDS} events={} journalBytes={} stateBytes={state_bytes} dbBytes={db_bytes} firstP50Ms={} firstP95Ms={} lastP50Ms={} lastP95Ms={} stopMs={stop_ms} providerBytes={provider_bytes}",
+        "long mailbox: completed={ROUNDS} events={} journalBytes={} stateBytes={state_bytes} dbBytes={db_bytes} firstP50Ms={} firstP95Ms={} lastP50Ms={} lastP95Ms={} stopAckMs={} joinAfterAckMs={} stopMs={} providerBytes={provider_bytes}",
         journal_size.0, journal_size.1,
         percentile(first, 50), percentile(first, 95),
         percentile(last, 50), percentile(last, 95),
+        (stop_acknowledged - stop_started).as_millis(),
+        (stop_joined - stop_acknowledged).as_millis(),
+        (stop_joined - stop_started).as_millis(),
     );
 }
 
