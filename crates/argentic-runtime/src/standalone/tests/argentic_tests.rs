@@ -203,6 +203,14 @@ impl NativeProvider {
     }
 
     fn tool(self, request: Request, tool: &str, arguments: Value) {
+        request.send(
+            StatusCode::OK,
+            self.tool_stream(tool, arguments, true),
+            "text/event-stream",
+        );
+    }
+
+    fn tool_stream(self, tool: &str, arguments: Value, complete: bool) -> String {
         let reasoning = self.reasoning();
         let events = match self {
             Self::Messages => vec![
@@ -227,16 +235,17 @@ impl NativeProvider {
                     "usage":{"input_tokens":8,"output_tokens":4}}}),
             ],
         };
-        let body: String = events
+        let count = events.len() - usize::from(!complete);
+        events
             .into_iter()
+            .take(count)
             .map(|event| {
                 format!(
                     "event: {}\ndata: {event}\n\n",
                     event["type"].as_str().unwrap()
                 )
             })
-            .collect();
-        request.send(StatusCode::OK, body, "text/event-stream");
+            .collect()
     }
 
     fn reasoning(self) -> Value {
@@ -2106,27 +2115,60 @@ async fn resumed_work_keeps_its_current_reference_during_compaction() {
 
 #[tokio::test]
 async fn provider_faults_preserve_only_confirmed_workspace_effects() {
+    check_provider_faults(None, "chat").await;
+}
+
+#[tokio::test]
+async fn messages_faults_preserve_only_confirmed_workspace_effects() {
+    check_provider_faults(Some(NativeProvider::Messages), "messages").await;
+}
+
+#[tokio::test]
+async fn responses_faults_preserve_only_confirmed_workspace_effects() {
+    check_provider_faults(Some(NativeProvider::Responses), "responses").await;
+}
+
+async fn check_provider_faults(provider: Option<NativeProvider>, protocol: &str) {
     let mut doc = document();
     doc["agents"]["worker"]["permissions"] = json!({"preset":"workspace","rules":[forbid_shell()]});
     doc["agents"]["worker"]["harnessSettings"]["maxTurnMs"] = json!(2_500);
-    let truncated = json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"unconfirmed",
-        "function":{"name":"write","arguments":"{\"path\":\"unconfirmed.txt\",\"content\":\"unconfirmed\"}"}}]}}]});
+    let send_tool = |request: Request, tool: &str, arguments: Value| match provider {
+        Some(provider) => provider.tool(request, tool, arguments),
+        None => request.tool(tool, arguments),
+    };
+    let unconfirmed = json!({"path":"unconfirmed.txt","content":"unconfirmed"});
+    let truncated = match provider {
+        Some(provider) => provider.tool_stream("write", unconfirmed, false),
+        None => {
+            let event = json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"unconfirmed",
+                "function":{"name":"write","arguments":unconfirmed.to_string()}}]}}]});
+            format!("data: {event}\n\n")
+        }
+    };
     for (fault, verdict) in [
         ("throttled", "succeeded"),
         ("timeout", "failed"),
         ("eof", "failed"),
         ("reset", "failed"),
     ] {
-        let mut server = Server::start().await;
+        let (mut server, config) = match provider {
+            Some(provider) => {
+                let (server, config, _) = provider.server(&mut doc).await;
+                (server, serde_json::from_value(config).unwrap())
+            }
+            None => {
+                let server = Server::start().await;
+                let config = server.config(None);
+                (server, config)
+            }
+        };
         let fixture = Fixture::new(&doc.to_string());
-        let host = open(&fixture, false)
-            .await
-            .with_argentic(server.config(None))
-            .unwrap();
+        let host = open(&fixture, false).await.with_argentic(config).unwrap();
         let run = start(&host).await;
         let first = server.next().await;
         let mut bytes = vec![serde_json::to_vec(&first.body).unwrap().len()];
-        first.tool(
+        send_tool(
+            first,
             "write",
             json!({"path":"confirmed.txt","content":"confirmed"}),
         );
@@ -2137,7 +2179,7 @@ async fn provider_faults_preserve_only_confirmed_workspace_effects() {
             "confirmed"
         );
         let started = tokio::time::Instant::now();
-        let event = format!("data: {truncated}\n\n");
+        let event = truncated.clone();
         match fault {
             "throttled" => {
                 let expected = next.body.clone();
@@ -2149,7 +2191,11 @@ async fn provider_faults_preserve_only_confirmed_workspace_effects() {
                 assert!(started.elapsed() >= Duration::from_secs(1));
                 assert_eq!(retry.body, expected, "the retry must keep the same context");
                 bytes.push(serde_json::to_vec(&retry.body).unwrap().len());
-                submit_done(retry);
+                send_tool(
+                    retry,
+                    "agsdl_submit_result",
+                    json!({"results":{"report":{"body":"done"}}}),
+                );
             }
             "timeout" => {
                 let body = futures::stream::iter([Ok::<_, std::io::Error>(event)])
@@ -2167,7 +2213,7 @@ async fn provider_faults_preserve_only_confirmed_workspace_effects() {
             _ => unreachable!(),
         }
         let state = finish(&host, &run).await;
-        assert_eq!(state["verdict"], verdict, "{fault}: {state}");
+        assert_eq!(state["verdict"], verdict, "{protocol} {fault}: {state}");
         if verdict == "failed" {
             assert_eq!(
                 state["activations"][0]["result"]["error"]["code"],
@@ -2190,7 +2236,7 @@ async fn provider_faults_preserve_only_confirmed_workspace_effects() {
             .unwrap()
             .is_empty());
         assert!(host.active_runs().await.unwrap().is_empty());
-        println!("provider fault {fault}: verdict={verdict} effects=1 requests={} bytes={bytes:?} finishMs={}", bytes.len(), started.elapsed().as_millis());
+        println!("provider fault {protocol} {fault}: verdict={verdict} effects=1 requests={} bytes={bytes:?} finishMs={}", bytes.len(), started.elapsed().as_millis());
         close(&host).await;
     }
 }

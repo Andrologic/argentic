@@ -65,18 +65,24 @@ vérifie qu’un appel reçu sans motif d’arrêt reste inexécutable.
 
 ### Verdict et effets après une panne fournisseur
 
-`provider_faults_preserve_only_confirmed_workspace_effects` passe par
-l’hôte autonome, le fournisseur Chat Completions simulé et les outils du
-workspace. Chaque run confirme une écriture avant de recevoir le défaut.
+Le corpus passe par l’hôte autonome, trois fournisseurs simulés et les
+outils du workspace. Chaque run confirme une écriture avant de recevoir
+le défaut.
 Le `429` maintient son corps ouvert et annonce `Retry-After: 1`. Le test
 exige un délai d’au moins une seconde et compare les deux requêtes JSON.
 La seconde tentative soumet le résultat du run. Les trois autres cas
-envoient un appel d’écriture sans motif d’arrêt, puis maintiennent le flux
+envoient un appel d’écriture avant la fin logique du flux, puis maintiennent le flux
 ouvert jusqu’au délai de 2 500 ms, ferment le corps HTTP ou interrompent
 le corps avec une erreur de connexion. Ils exigent `failed` et le code
 `AGENT_FAILED`. Les quatre cas vérifient le fichier confirmé, l’absence du
 fichier demandé par l’appel incomplet, la clôture du run et le journal
 de publication vide.
+
+Chat Completions omet le motif d’arrêt. Messages livre le bloc d’outil
+et le motif d’arrêt, puis omet `message_stop`. Responses livre un item
+`function_call` marqué terminé, puis omet `response.completed`. Le test
+vérifie ainsi que la confirmation du bloc ou de l’item seul ne suffit
+pas à déclencher l’écriture pour ces deux protocoles.
 
 Pi `e23f1932cad1` vérifie dans
 `packages/coding-agent/test/agent-session-retry.test.ts` que `prompt waits
@@ -86,8 +92,8 @@ aussi le résultat durable du run et l’état du workspace. Le cas `retries
 provider network_error failures` de Pi injecte une erreur au niveau de
 l’événement fournisseur. Argentic interrompt ici le corps HTTP.
 
-Les trois répétitions du corpus sur Linux ARM64 avec Rust 1.97.1 durent
-de 7,43 à 7,76 s pour l’ensemble des quatre cas, avec un pic RSS de
+Les trois répétitions du corpus Chat Completions sur Linux ARM64 avec
+Rust 1.97.1 durent de 7,43 à 7,76 s pour les quatre cas, avec un pic RSS de
 65 604 à 66 644 Kio. Le délai va de l’envoi du défaut à la fin du run.
 Les percentiles utilisent le rang arrondi vers le haut. Les volumes
 correspondent aux corps JSON du fournisseur simulé.
@@ -99,17 +105,30 @@ correspondent aux corps JSON du fournisseur simulé.
 | Fin prématurée du flux | `failed` | 1 | 2 | 8 772 | 530 / 533 ms |
 | Coupure du corps HTTP | `failed` | 1 | 2 | 8 772 | 552 / 576 ms |
 
-Les deux tests ciblés de l’hôte autonome, les 33 tests de transport,
-les 14 tests shell sous Bubblewrap, `fmt` et Clippy passent.
-Messages et Responses disposent des régressions de transport
+Les trois répétitions Messages durent de 7,28 à 7,67 s pour les quatre
+cas et atteignent 65 744 à 66 744 Kio de RSS au pic. Les trois répétitions
+Responses durent de 7,34 à 7,67 s et atteignent 66 016 à 67 056 Kio.
+Le verdict, le nombre de requêtes et le nombre d’écritures correspondent
+à ceux du tableau Chat Completions pour les quatre défauts.
+
+| Défaut | Messages octets JSON | Messages fin p50 / p95 | Responses octets JSON | Responses fin p50 / p95 |
+| --- | ---: | ---: | ---: | ---: |
+| HTTP `429` | 12 825 | 1 487 / 1 498 ms | 13 585 | 1 443 / 1 590 ms |
+| Délai de tour | 8 425 | 3 009 / 3 055 ms | 8 925 | 2 974 / 2 993 ms |
+| Fin prématurée du flux | 8 425 | 486 / 542 ms | 8 925 | 543 / 561 ms |
+| Coupure du corps HTTP | 8 425 | 563 / 565 ms | 8 925 | 536 / 598 ms |
+
+Les trois scénarios et les deux tests d’intégration de lecture et de
+soumission passent avec `fmt` et Clippy. À l’étape Chat Completions,
+les 33 tests de transport et les 14 tests shell sous Bubblewrap passent.
+Les régressions de transport comprennent
 `messages_retry`, `responses_retry`, `messages_bounds_and_errors` et
-`responses_bounds_and_errors`. La vérification de bout en bout de leurs
-effets après une coupure reste à établir.
+`responses_bounds_and_errors`.
 
 ```sh
 cargo +1.97.1 test --config 'profile.test.package.argentic-runtime.debug=0' \
   --manifest-path crates/argentic-runtime/Cargo.toml --offline --locked --lib \
-  provider_faults_preserve_only_confirmed_workspace_effects -- --nocapture
+  faults_preserve_only_confirmed_workspace_effects -- --nocapture
 ```
 
 ## Comparaison des catalogues MCP

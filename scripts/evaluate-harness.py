@@ -89,6 +89,8 @@ def main():
         "a_write_approval_is_one_shot_and_stop_cancels_the_next_ask",
         "stalled_argentic_streams_leave_other_runs_progressing",
         "provider_faults_preserve_only_confirmed_workspace_effects",
+        "messages_faults_preserve_only_confirmed_workspace_effects",
+        "responses_faults_preserve_only_confirmed_workspace_effects",
         "stop_delivers_partial_publication_to_the_host",
         "restart_fences_an_unconfirmed_workspace_publication",
         "publication_journal_errors_fence_workspace_writes",
