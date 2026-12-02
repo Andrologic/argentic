@@ -124,6 +124,7 @@ pub struct HostContext {
     mcp_http: Option<Arc<McpHttpAuthorizer>>,
     remote_mcp_tool_budget_ms: NonZeroU64,
     argentic_publication_reports: Option<tokio::sync::mpsc::Sender<ArgenticPublicationReport>>,
+    pub(crate) argentic_session_checkpoints: bool,
 }
 impl HostContext {
     pub(crate) const DEFAULT_REMOTE_MCP_TOOL_BUDGET_MS: NonZeroU64 =
@@ -140,6 +141,7 @@ impl HostContext {
             mcp_http: None,
             remote_mcp_tool_budget_ms: Self::DEFAULT_REMOTE_MCP_TOOL_BUDGET_MS,
             argentic_publication_reports: None,
+            argentic_session_checkpoints: false,
         }
     }
     pub fn with_harnesses(mut self, harnesses: crate::harness::HarnessRegistry030) -> Self {

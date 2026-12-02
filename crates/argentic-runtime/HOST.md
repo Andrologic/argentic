@@ -915,6 +915,12 @@ The host should restrict access to these reports because they can contain
 workspace paths. Delivery is best effort. A full or closed channel does not
 delay Stop. The report is diagnostic evidence and does not authorize replay.
 
+`standalone::Host::with_argentic_session_checkpoints` opts into staging
+conversation history for completed continuous Argentic work in the private
+engine database. The staged rows contain conversation data and carry the
+source run, activation, instance and owner identifiers. A staged row alone
+does not attest terminal work and is never loaded automatically at Start.
+
 ## AgSDL 0.4.0 delivery and cancellation
 
 An accepted steer remains pending until the adapter proves receipt by the

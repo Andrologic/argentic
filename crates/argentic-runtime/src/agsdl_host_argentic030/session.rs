@@ -9,6 +9,57 @@ use crate::persistence::{failure, Result};
 // Oversized serializations stay in the in-memory representation.
 const MAX_IDLE_JSON_BYTES: usize = 64 * 1024 * 1024;
 
+/// Stage context before the controller's terminal transaction. A row is
+/// evidence of stored context only, never evidence that work ended.
+pub(super) async fn stage_checkpoint(
+    pool: &sqlx::SqlitePool,
+    attempt: &crate::harness::FlowWorkAttempt030,
+    messages: &[Message],
+) -> Result<()> {
+    let work = attempt.work();
+    let Some(instance) = &work.agent_instance_id else {
+        return Ok(());
+    };
+    let mut history = Vec::new();
+    serde_json::to_writer(&mut history, messages)?;
+    if history.len() > MAX_IDLE_JSON_BYTES
+        || serde_json::from_slice::<Vec<Message>>(&history).is_err()
+    {
+        return Err(failure(
+            "ARGENTIC_SESSION_HISTORY",
+            "work",
+            "Session history cannot be checkpointed",
+        ));
+    }
+    let identity = attempt.identity();
+    let mut tx = pool.begin().await?;
+    sqlx::query(crate::sqlite::ARGENTIC_CHECKPOINT_SCHEMA)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO engine_argentic_session_checkpoints
+         (system_id, invocation_id, activation_id, instance_id, owner_epoch, history)
+         SELECT ?, ?, ?, ?, ?, ?
+         WHERE EXISTS(SELECT 1 FROM engine_flow030_owners
+             WHERE system_id=? AND invocation_id=? AND owner_epoch=? AND generation=? AND status='live')
+         ON CONFLICT(system_id, invocation_id, activation_id) DO NOTHING",
+    )
+    .bind(&identity.system_start_id)
+    .bind(&identity.flow_invocation_id)
+    .bind(&work.activation_id)
+    .bind(instance)
+    .bind(&attempt.owner().owner_epoch)
+    .bind(history)
+    .bind(&identity.system_start_id)
+    .bind(&identity.flow_invocation_id)
+    .bind(&attempt.owner().owner_epoch)
+    .bind(attempt.generation())
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 pub(super) enum IdleHistory {
     Messages(Vec<Message>),
     Compressed(Box<[u8]>),

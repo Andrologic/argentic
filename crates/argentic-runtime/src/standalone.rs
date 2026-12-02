@@ -411,6 +411,12 @@ impl Host {
         self.context = self.context.with_argentic_publication_reports(sender);
         self
     }
+    /// Retain checkpoint candidates for continuous Argentic sessions in the
+    /// private runtime database. Candidates do not resume runs or effects.
+    pub fn with_argentic_session_checkpoints(mut self) -> Self {
+        self.context.argentic_session_checkpoints = true;
+        self
+    }
     /// Opens only this runtime's standalone schema. The data directory must be
     /// outside the workspace. One process owns it; a second open is refused.
     /// Fences previous runs and reconciles any persisted whole-run stop.

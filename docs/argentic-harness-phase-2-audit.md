@@ -72,6 +72,13 @@ ultérieur doit sélectionner la session par une référence explicite
 réducteur réserve l’identifiant d’instance au run et une instance
 `new` ne partage jamais son historique.
 
+L’hôte autonome peut maintenant enregistrer un historique candidat dans
+SQLite, lié à l’admission du travail et à son propriétaire. Le test tue
+le processus après la fin du premier travail et pendant le second. Il
+vérifie que seul le premier historique subsiste à la réouverture et
+qu’un démarrage ordinaire reste indépendant. La lecture autorisée d’un
+point de reprise reste à implémenter.
+
 Le décodage de l’historique inactif avait une limite sur les messages
 conservés, mais aucune sur la taille du JSON après décompression. Le
 décodeur est maintenant borné. Lorsqu’une sérialisation dépasse cette

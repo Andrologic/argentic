@@ -962,7 +962,8 @@ async fn a_host_restart_interrupts_argentic_runs_and_new_runs_start_fresh() {
         .await
         .unwrap()
         .with_argentic(serde_json::from_value(config(&std::env::var(URL).unwrap(), None)).unwrap())
-        .unwrap();
+        .unwrap()
+        .with_argentic_session_checkpoints();
         start(&host).await;
         std::future::pending::<()>().await;
         return;
@@ -995,6 +996,33 @@ async fn a_host_restart_interrupts_argentic_runs_and_new_runs_start_fresh() {
         .unwrap();
     assert_eq!(host.runs().await.unwrap()[0]["interrupted"], true);
     assert!(host.active_runs().await.unwrap().is_empty());
+    let rows: Vec<(String, Vec<u8>)> = sqlx::query_as(
+        "SELECT c.activation_id,c.history FROM engine_argentic_session_checkpoints c
+         JOIN engine_flow030_work_admissions a USING(system_id,invocation_id,activation_id)
+         WHERE a.owner_epoch=c.owner_epoch",
+    )
+    .fetch_all(&host.pool)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 1);
+    let stored: Vec<argentic_harness::providers::Message> =
+        serde_json::from_slice(&rows[0].1).unwrap();
+    let state: String = sqlx::query_scalar("SELECT state_json FROM engine_flow030_runs")
+        .fetch_one(&host.pool)
+        .await
+        .unwrap();
+    let state: Value = serde_json::from_str(&state).unwrap();
+    assert_eq!(state["activations"][0]["id"], rows[0].0);
+    assert_eq!(state["activations"][0]["result"]["kind"], "completed");
+    assert!(
+        matches!(&stored[0], argentic_harness::providers::Message::User(text) if text.contains("First shared work"))
+    );
+    assert!(serde_json::to_string(&stored)
+        .unwrap()
+        .contains("before restart"));
+    assert!(!serde_json::to_string(&stored)
+        .unwrap()
+        .contains("Second shared work"));
     let mut fresh_entry = entry().unwrap();
     fresh_entry.delivery_id = "after-restart-entry".into();
     let fresh = host

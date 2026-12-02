@@ -18,6 +18,21 @@ pub(crate) const INTERRUPTION_CLOCK_SCHEMA: &str =
     ticket_json TEXT CHECK(ticket_json IS NULL OR json_valid(ticket_json))
 )";
 
+// Opt-in: old standalone files retain their original schema until an
+// Argentic executor first stages a checkpoint.
+pub(crate) const ARGENTIC_CHECKPOINT_SCHEMA: &str =
+    "CREATE TABLE IF NOT EXISTS engine_argentic_session_checkpoints (
+    system_id TEXT NOT NULL,
+    invocation_id TEXT NOT NULL,
+    activation_id TEXT NOT NULL,
+    instance_id TEXT NOT NULL,
+    owner_epoch TEXT NOT NULL,
+    history BLOB NOT NULL CHECK(length(history) <= 67108864),
+    PRIMARY KEY(system_id, invocation_id, activation_id),
+    FOREIGN KEY(system_id, invocation_id, activation_id)
+        REFERENCES engine_flow030_work_admissions(system_id, invocation_id, activation_id)
+)";
+
 fn options() -> SqliteConnectOptions {
     SqliteConnectOptions::new()
         .foreign_keys(true)
@@ -200,6 +215,14 @@ async fn validate_existing(connection: &mut SqliteConnection) -> Result<(), sqlx
         .any(|(_, name, _, _)| name == "engine_flow030_interruption_clock")
     {
         sqlx::query(INTERRUPTION_CLOCK_SCHEMA)
+            .execute(&expected)
+            .await?;
+    }
+    if actual
+        .iter()
+        .any(|(_, name, _, _)| name == "engine_argentic_session_checkpoints")
+    {
+        sqlx::query(ARGENTIC_CHECKPOINT_SCHEMA)
             .execute(&expected)
             .await?;
     }

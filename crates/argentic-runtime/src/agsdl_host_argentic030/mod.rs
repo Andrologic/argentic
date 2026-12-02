@@ -711,6 +711,8 @@ impl Executor {
             credential.clone(),
         );
         let context = self.host.clone();
+        let checkpoint_store = (continuous && self.host.argentic_session_checkpoints)
+            .then(|| work.operator.checkpoint_store());
         let work_cancel = cancel.child_token();
         let equipment_cancel = work_cancel.clone();
         let setup = Box::pin(async move {
@@ -801,6 +803,24 @@ impl Executor {
         self.host
             .report_argentic_publication(port.attempt(), &report);
         drop(harness);
+        if let Some(pool) = checkpoint_store {
+            if report.outcome.is_ok() {
+                let staged = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => Ok(()),
+                    result = session::stage_checkpoint(
+                        &pool, port.attempt(), report.messages.get(1..).unwrap_or_default(),
+                    ) => result,
+                };
+                if staged.is_err() {
+                    crate::agsdl_host_diagnostics030::report(json!({
+                        "kind": "argentic.sessionCheckpointUnavailable",
+                        "identity": port.attempt().identity(),
+                        "activationId": port.attempt().work().activation_id,
+                    }));
+                }
+            }
+        }
         // Store the history before cleanup so a cleanup failure keeps it.
         if continuous {
             let idle = session::IdleHistory::sleep(report.messages.into_iter().skip(1).collect());
