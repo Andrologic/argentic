@@ -746,6 +746,197 @@ async fn active_work_budget_steers_running_work_before_a_deferred_start() {
     host.close().await.unwrap();
 }
 
+#[tokio::test]
+async fn delivery_backlog_reference() {
+    check_delivery_backlog(false).await;
+}
+
+#[tokio::test]
+async fn delivery_backlog_bounds_disk_growth_without_losing_receipts() {
+    check_delivery_backlog(true).await;
+}
+
+async fn check_delivery_backlog(limited: bool) {
+    const WAVE: usize = 18;
+    const LIMIT: u32 = 4;
+    const BYTE_LIMIT: u64 = 32 * 1024;
+    let mut server = Server::start().await;
+    let mut doc = document();
+    doc.as_object_mut().unwrap().remove("flow");
+    let fixture = Fixture::new(&doc.to_string());
+    let host = open(&fixture, false)
+        .await
+        .with_argentic(server.config(None))
+        .unwrap()
+        .with_max_active_work_per_run(NonZeroU32::MIN);
+    let host = if limited {
+        host.with_delivery_backlog_limits(
+            NonZeroU32::new(LIMIT).unwrap(),
+            NonZeroU64::new(BYTE_LIMIT).unwrap(),
+        )
+        .unwrap()
+    } else {
+        host
+    };
+    let run = host
+        .start_with_harnesses("start".into(), None, &opt_in())
+        .await
+        .unwrap();
+    let scope = api::RuntimeProjectionScope030 {
+        system_start_id: run.receipt.identity.system_start_id.clone(),
+        source: run.capture.source.clone(),
+        snapshot_id: run.receipt.identity.snapshot_id.clone(),
+    };
+    let payload = |label: &str, chars: usize| {
+        json!({"prompt": format!("{label} {}", "é".repeat(chars))}).to_string()
+    };
+    let input = |id: &str, instance: &str, chars: usize| api::DeliveryRequest030 {
+        scope: scope.clone(),
+        delivery_id: id.into(),
+        agent_name: "worker".into(),
+        instance: Some(instance.into()),
+        delivery: "queue".into(),
+        message_json: payload(id, chars),
+    };
+    host.deliver(input("active", "main", 0)).await.unwrap();
+    let active = server.next().await;
+    let mut provider_bytes = active.body.to_string().len();
+
+    // Lose the answer after COMMIT. The existing receipt must still be readable
+    // after other requests have filled the budget.
+    let first = input("first", "main", 2048);
+    let ack = host
+        .engine
+        .flow030()
+        .install_operator_test_hook("delivery.ack");
+    let mut lost = Box::pin(host.deliver(first.clone()));
+    tokio::select! {
+        _ = ack.reached() => (),
+        result = &mut lost => panic!("delivery returned before the ACK barrier: {result:?}"),
+    }
+    drop(lost);
+    let second = input("second", "waiting", 2048);
+    let retained = host.deliver(second.clone()).await.unwrap();
+    if limited {
+        assert_eq!(
+            host.deliver(input("fills-bytes", "waiting", 14 * 1024))
+                .await
+                .unwrap_err()
+                .code,
+            "DELIVERY_BUSY"
+        );
+        assert_eq!(
+            host.deliver(input("never-fits", "waiting", 16 * 1024))
+                .await
+                .unwrap_err()
+                .code,
+            "INPUT_LIMIT"
+        );
+    }
+
+    let wave_started = tokio::time::Instant::now();
+    let wave = futures::future::join_all((0..WAVE).map(|id| {
+        let host = &host;
+        let request = input(&format!("wave-{id}"), &format!("instance-{id}"), 2048);
+        async move {
+            let started = tokio::time::Instant::now();
+            let result = host.deliver(request.clone()).await;
+            (request, result, started.elapsed().as_millis())
+        }
+    }));
+    let mut latency = Vec::new();
+    let mut rejected = Vec::new();
+    for (request, result, ms) in tokio::time::timeout(WAIT_FOR, wave).await.unwrap() {
+        latency.push(ms);
+        if let Err(error) = result {
+            assert_eq!(error.code, "DELIVERY_BUSY");
+            rejected.push(request);
+        }
+    }
+    let wave_ms = wave_started.elapsed().as_millis();
+    let expected_backlog = if limited { LIMIT as usize } else { WAVE + 2 };
+    assert_eq!(rejected.len(), WAVE + 2 - expected_backlog);
+    assert!(!server.has_pending_request());
+    let snapshot = || {
+        sqlx::query_as::<_, (i64, i64, i64)>(
+            "SELECT count(*), coalesce(sum(length(CAST(e.event_json AS BLOB))), 0),
+                    length(CAST(r.state_json AS BLOB))
+             FROM engine_flow030_runs r JOIN engine_flow030_events e USING(system_id,invocation_id)
+             WHERE r.system_id=? AND json_type(e.event_json,'$.kind.Deliver')='object'
+               AND e.receipt_json IS NOT NULL GROUP BY r.system_id,r.invocation_id",
+        )
+        .bind(&scope.system_start_id)
+        .fetch_one(&host.pool)
+    };
+    let (events, journal_bytes, state_bytes) = snapshot().await.unwrap();
+    assert_eq!(events, (1 + expected_backlog) as i64);
+    let recovered = host.deliver(first).await.unwrap();
+    assert_eq!(
+        recovered.revision.parse::<u64>().unwrap() + 1,
+        retained.revision.parse::<u64>().unwrap()
+    );
+    assert_eq!(
+        host.deliver(second.clone()).await.unwrap().revision,
+        retained.revision
+    );
+    let mut conflict = second;
+    conflict.message_json = payload("changed second", 2048);
+    assert_eq!(
+        host.deliver(conflict).await.unwrap_err().code,
+        "CORRELATION"
+    );
+    assert_eq!(
+        snapshot().await.unwrap(),
+        (events, journal_bytes, state_bytes)
+    );
+
+    submit_done(active);
+    let next = server.next().await;
+    provider_bytes += next.body.to_string().len();
+    if let Some(retry) = rejected.first() {
+        host.deliver(retry.clone()).await.unwrap();
+        assert_eq!(snapshot().await.unwrap().0, events + 1);
+    }
+    let (drop_marker, stream_closed) = oneshot::channel::<()>();
+    let body = futures::stream::once(async move {
+        let _keep = drop_marker;
+        std::future::pending::<std::io::Result<String>>().await
+    });
+    next.send(StatusCode::OK, Body::from_stream(body), "text/event-stream");
+    let stop_started = tokio::time::Instant::now();
+    host.stop(EngineStopRequest {
+        request_id: "stop-backlog".into(),
+        system_start_id: scope.system_start_id,
+        activation_id: None,
+    })
+    .await
+    .unwrap();
+    let state = finish(&host, &run).await;
+    assert_eq!(state["verdict"], "cancelled");
+    let stop_ms = stop_started.elapsed().as_millis();
+    assert!(tokio::time::timeout(WAIT_FOR, stream_closed)
+        .await
+        .unwrap()
+        .is_err());
+    assert!(!server.has_pending_request());
+    close(&host).await;
+    let identity = &run.receipt.identity;
+    let replay = persistence::replay_verify030::verify_path030(
+        &fixture.data.join("engine.sqlite"),
+        &identity.system_start_id,
+        &identity.flow_invocation_id,
+    )
+    .await;
+    assert!(replay.ok, "{:?}", replay.divergence);
+    latency.sort_unstable();
+    println!(
+        "delivery backlog: offered={WAVE} queued={expected_backlog} refused={} stateBytes={state_bytes} journalBytes={journal_bytes} waveMs={wave_ms} p50Ms={} p95Ms={} stopMs={stop_ms} providerBytes={provider_bytes}",
+        rejected.len(),
+        latency[(WAVE * 50).div_ceil(100) - 1],
+        latency[(WAVE * 95).div_ceil(100) - 1],
+    );
+}
+
 async fn check_stalled_argentic_streams(run_limit: Option<u32>) {
     const STALLED: usize = 8;
     const FAST: usize = 6;

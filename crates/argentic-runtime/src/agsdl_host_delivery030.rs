@@ -2,6 +2,86 @@
 use super::*;
 use crate::agsdl_host_projection030::RuntimeProjectionScope030;
 use crate::persistence::flow030::{FlowPlan030, Instance030};
+use std::{
+    collections::BTreeSet,
+    num::{NonZeroU32, NonZeroU64},
+};
+
+pub(super) struct BacklogLimits {
+    messages: NonZeroU32,
+    message_bytes: NonZeroU64,
+}
+
+impl HostState {
+    /// Configure the per-run backlog of external deliveries once, before use.
+    /// The byte limit counts UTF-8 bytes of the original message JSON.
+    pub fn set_delivery_backlog_limits(
+        &self,
+        messages: NonZeroU32,
+        message_bytes: NonZeroU64,
+    ) -> Result<()> {
+        self.flow030()
+            .delivery_backlog_limits
+            .set(BacklogLimits {
+                messages,
+                message_bytes,
+            })
+            .map_err(|_| {
+                failure(
+                    "CORRELATION",
+                    "delivery",
+                    "Delivery backlog limits are already configured",
+                )
+            })
+    }
+}
+
+impl BacklogLimits {
+    fn check(&self, view: &FlowView030, message_bytes: u64) -> Result<()> {
+        if message_bytes > self.message_bytes.get() {
+            return Err(failure(
+                "INPUT_LIMIT",
+                "message",
+                "Message exceeds the delivery backlog byte limit",
+            ));
+        }
+        let admitted_starts: BTreeSet<_> = view
+            .effects
+            .iter()
+            .filter(|row| {
+                row["status"] == "settled"
+                    && row["effect"]["kind"]["kind"] == "start"
+                    && row["settlement"]["kind"] == "nativeOwnedHandoff030"
+            })
+            .filter_map(|row| row["effect"]["id"].as_str())
+            .collect();
+        let mut count = 1u32;
+        let mut bytes = message_bytes;
+        for activation in &view.state.activations {
+            if activation.step.is_some()
+                || activation.sender.as_deref() != Some("host")
+                || activation.phase == "done"
+                || activation
+                    .start_effect_id
+                    .as_deref()
+                    .is_some_and(|id| admitted_starts.contains(id))
+            {
+                continue;
+            }
+            count = count.saturating_add(1);
+            bytes = bytes
+                .saturating_add(activation.message_json.as_ref().map_or(0, String::len) as u64);
+            if count > self.messages.get() || bytes > self.message_bytes.get() {
+                return Err(failure(
+                    "DELIVERY_BUSY",
+                    "delivery",
+                    "Pending deliveries have reached this run's backlog limit",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -182,7 +262,10 @@ pub(crate) async fn deliver030(
             .to_owned(),
         None => {
             if let FlowEventKind030::Deliver {
-                agent, instance, ..
+                agent,
+                instance,
+                message_json,
+                ..
             } = &kind
             {
                 let hold = view
@@ -202,6 +285,9 @@ pub(crate) async fn deliver030(
                     return Err(operator030::conflict(
                         "The turn interruption is still pending",
                     ));
+                }
+                if let Some(limits) = host.flow030().delivery_backlog_limits.get() {
+                    limits.check(&view, message_json.len() as u64)?;
                 }
             }
             view.state.revision.clone()

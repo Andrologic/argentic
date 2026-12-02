@@ -1174,10 +1174,91 @@ Les deux tests qui lancent le faux Codex échouent dans cette image et
 passent sur l’hôte Linux avec Python. Les 14 tests shell passent
 aussi lors du lancement isolé. `fmt` et Clippy passent.
 
-Le plafond limite les travaux qui s’exécutent en parallèle. Le
-nombre de Starts en attente et les octets retenus dans le journal
-restent à mesurer sur les runs longs qui reçoivent des livraisons
-plus vite qu’ils ne les traitent.
+Le plafond limite les travaux qui s’exécutent en parallèle. Une
+route interne peut encore créer des Starts en attente. L’admission
+des messages externes a son propre contrôle de capacité.
+
+### File durable des messages externes
+
+Sur `46b1a12`, un run qui a atteint son plafond de travaux actifs
+continue d’accepter des messages externes. Le moteur conserve chaque
+message accepté dans l’événement `Deliver` et dans l’état du run.
+Même une seule instance bloquée suffit à faire croître ces deux
+représentations.
+
+L’hôte peut configurer un plafond de messages en attente et un
+plafond d’octets UTF-8 de leur JSON d’origine, par run. La limite
+s’applique aux livraisons dans une instance, aux Starts qui attendent
+un exécuteur et aux signaux encore en attente. Un transfert durable
+vers l’exécuteur rend la place. Un signal la rend lorsque le moteur
+a enregistré son traitement. Les contrôles utilisent le même état
+SQLite que l’acceptation, sous `BEGIN IMMEDIATE`. Ils ne nécessitent
+aucune migration.
+
+Une nouvelle livraison reçoit `DELIVERY_BUSY` quand la file est
+pleine. Un message qui dépasse à lui seul le plafond des octets
+reçoit `INPUT_LIMIT`. Le moteur vérifie les reçus existants avant
+le plafond. Une réponse perdue reste récupérable et une nouvelle
+charge associée au même identifiant reste un conflit. Stop ne passe
+pas par ce contrôle.
+
+Le corpus maintient une requête fournisseur ouverte avec un plafond
+d’un travail actif. Il prépare deux messages en attente, dont un dont
+la réponse est perdue après COMMIT, puis soumet 18 livraisons
+concurrentes. Le plafond de quatre messages et 32 Kio contrôle aussi
+les messages comportant des caractères UTF-8 sur plusieurs octets.
+Le test vérifie les refus par nombre et par octets, le rejeu, la
+réutilisation d’un identifiant refusé après libération d’une place,
+la fermeture du flux au Stop et le rejeu du journal sur disque.
+
+Cinq paires d’essais alternent une archive de `46b1a12` contenant le
+test de référence et le binaire livré. Les deux utilisent Rust 1.97.1
+et le même fournisseur simulé. Les valeurs de latence des livraisons
+sont les médianes des p50 et p95 calculés sur les 18 appels de chaque
+essai, y compris les refus. La taille du journal mesure uniquement
+le JSON des événements `Deliver` et la taille de l’état mesure
+`state_json`, au pic de file avant Stop.
+
+| Mesure | `46b1a12`, sans plafond de file | Plafond de quatre messages et 32 Kio |
+| --- | ---: | ---: |
+| Messages en attente | 20 | 4 |
+| Refus de la rafale | 0 | 16 |
+| JSON de l’état | 216 730 octets | 48 026 octets |
+| JSON des événements `Deliver` | 92 431 octets | 18 868 octets |
+| Latence des 18 appels, p50 / p95 | 682 / 1 062 ms | 508 / 589 ms |
+| Débit de réponse à la rafale, médiane | 16,9 appels/s | 30,4 appels/s |
+| Stop et jonction, médiane | 1 444 ms | 345 ms |
+| Octets envoyés au fournisseur simulé | 11 860 | 11 860 |
+| Pic RSS, min / max | 80 676–83 932 Kio | 72 316–73 756 Kio |
+
+Les dix essais gardent deux requêtes fournisseur au total. Le test
+impose quatre messages en attente et seize refus dans le mode
+plafonné. Il borne la rafale et l’attente de fermeture du flux à
+15 secondes.
+
+```sh
+cargo +1.97.1 test --config 'profile.test.package.argentic-runtime.debug=0' \
+  --manifest-path crates/argentic-runtime/Cargo.toml --offline --locked --lib -- \
+  delivery_backlog --test-threads=1 --nocapture
+```
+
+Deep Agents `87f6080d9f3375e0b41aa07a71ce0a8f1027dd9a` refuse les
+résultats externes à saturation dans
+`libs/talon/deepagents_talon/background.py`, méthode `deliver`.
+`test_inspect_cancel_ownership_and_capacity` dans
+`libs/talon/tests/unit_tests/test_background.py` vérifie la capacité
+des tâches d’arrière-plan. Le parallèle porte sur le refus explicite
+et la restitution de capacité. La table Talon est en mémoire et ce
+test ne couvre pas la récupération d’un reçu après COMMIT.
+
+Sur Linux ARM64, 21 tests passent sur Bubblewrap, dont les 14 tests
+shell. Le test `supervisor_reconciles_lost_operator_and_delivery_commit_acks_before_retry`
+nécessite Python pour lancer le faux Codex. Il échoue dans l’image
+Bubblewrap sans Python et passe sur l’hôte Linux. `fmt` et Clippy passent.
+
+Le plafond couvre les messages externes en attente. La rétention
+du journal après traitement et les Starts issus d’une route interne
+restent à mesurer sur plusieurs cycles d’admission et de drainage.
 
 ### Ressources du superviseur après la fin
 

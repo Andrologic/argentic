@@ -25,7 +25,7 @@ use sqlx::{Connection, Row, SqliteConnection, SqlitePool};
 use std::{
     collections::BTreeMap,
     future::Future,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 use tokio::sync::OwnedMutexGuard;
 
@@ -39,6 +39,7 @@ pub(crate) struct FlowHost030 {
     // Close only new system admission while existing owners finish native Stop.
     pub(crate) shutdown_started: std::sync::atomic::AtomicBool,
     pub(crate) start_admission: tokio::sync::RwLock<()>,
+    delivery_backlog_limits: OnceLock<delivery030::BacklogLimits>,
     pub(crate) supervisors: crate::agsdl_host_runtime030::RuntimeRegistry030,
     pub(crate) humans: crate::agsdl_host_human030::HumanRuntime030,
     committing: Mutex<BTreeMap<String, StartCommit030>>,

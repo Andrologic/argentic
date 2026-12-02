@@ -64,6 +64,7 @@ def measure(binary, case, *, ignored=False):
                 "start burst:",
                 "run capacity:",
                 "work fanout:",
+                "delivery backlog:",
             ))
         ],
     }), flush=True)
@@ -98,6 +99,8 @@ def main():
         "active_work_budget_fanout_reference",
         "active_work_budget_fanout_reuses_a_slot_and_stops_pending_work",
         "active_work_budget_steers_running_work_before_a_deferred_start",
+        "delivery_backlog_reference",
+        "delivery_backlog_bounds_disk_growth_without_losing_receipts",
         "provider_faults_preserve_only_confirmed_workspace_effects",
         "argentic_run_request_limit_spans_activations_and_isolates_runs",
         "run_request_limits_keep_concurrent_runs_isolated",

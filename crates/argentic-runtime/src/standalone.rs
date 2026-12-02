@@ -28,7 +28,7 @@ use std::{
     collections::BTreeSet,
     fs::File,
     io::{self, Read},
-    num::NonZeroU32,
+    num::{NonZeroU32, NonZeroU64},
     path::{Path, PathBuf},
     sync::{atomic::AtomicBool, Arc, Mutex},
 };
@@ -421,6 +421,17 @@ impl Host {
     pub fn with_max_active_work_per_run(mut self, limit: NonZeroU32) -> Self {
         self.context = self.context.with_max_active_work_per_run(limit);
         self
+    }
+
+    /// Limit unprocessed external messages and their payload bytes per run.
+    pub fn with_delivery_backlog_limits(
+        self,
+        messages: NonZeroU32,
+        message_bytes: NonZeroU64,
+    ) -> Result<Self> {
+        self.engine
+            .set_delivery_backlog_limits(messages, message_bytes)?;
+        Ok(self)
     }
 
     /// Native host configuration, before preflight/Start. Never a document input.
