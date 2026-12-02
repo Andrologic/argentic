@@ -2,6 +2,57 @@
 
 Base de vérification `21e7f1c`, après la fusion de la PR #56.
 
+## Bilan de la phase 2
+
+Le bilan porte sur le code de `89fbec1`. Les sections suivantes
+conservent les reproductions, les révisions de comparaison et les mesures
+prises pendant la phase. Les résultats proviennent de scénarios locaux
+avec des fournisseurs simulés.
+
+| Risque | Garantie vérifiée |
+| --- | --- |
+| Reprise et effets incertains | La reprise explicite exige un résultat accepté et une fin physique confirmée. Elle vérifie la source et la clé de connexion au fournisseur, puis applique la politique du nouveau run. Les tests de coupure vérifient le refus de rejouer un appel MCP ou une publication dont l’issue reste incertaine. [Reprise](#vérification-de-la-reprise) et [publication](#coupure-pendant-la-publication-du-workspace). |
+| Pannes fournisseur et charge | Les scénarios vérifient le verdict et les écritures confirmées après un flux tronqué, une limitation de débit, une coupure ou un délai dépassé. Ils exercent aussi les budgets de requêtes, de travaux et de livraisons en attente. [Transport](#verdict-et-effets-après-une-panne-fournisseur) et [runs concurrents](#progression-et-arrêt-des-runs-concurrents). |
+| Stop et nettoyage | Les tests couvrent la récupération d’un Stop après la fin du superviseur, la séparation entre runs et la jonction d’un processus lancé depuis une réservation déjà admise. [Récupération](#récupération-de-stop-après-la-fin-du-superviseur) et [jonction](#lancements-de-ressources-et-stop-concurrent). |
+| Catalogue MCP | Le mode différé reste optionnel. Le corpus vérifie la sélection, la révocation et les changements de schéma, puis compare les octets transmis au fournisseur sur le même scénario. [Catalogue](#comparaison-des-catalogues-mcp). |
+
+### Rejouer la validation
+
+La passe de clôture a réussi sur Linux ARM64 avec Rust 1.97.1.
+
+- Les 51 scénarios du corpus ont passé en mode mesure.
+- Les 14 tests shell du runtime et les 24 tests de `workspace_tools`
+  ont passé avec Bubblewrap en 7,69 s et 4,67 s respectivement.
+- `fmt` et Clippy passent pour les trois crates. Clippy passe aussi pour
+  le runtime avec `agsdl-engine-qa` et `dev-support`, testés séparément.
+
+Le [corpus local](../scripts/evaluate-harness.py) produit une ligne JSON
+par scénario sur Linux. Il utilise des serveurs simulés sur l’interface
+de boucle locale et GNU `time` pour la durée et le pic mémoire.
+
+```sh
+RUSTUP_TOOLCHAIN=1.97.1 python3 scripts/evaluate-harness.py
+for crate in argentic-core argentic-harness argentic-runtime; do
+  cargo +1.97.1 fmt --manifest-path "crates/$crate/Cargo.toml" --all --check || exit
+  cargo +1.97.1 clippy --manifest-path "crates/$crate/Cargo.toml" \
+    --offline --locked --all-targets -- -D warnings || exit
+done
+```
+
+Pour le shell, le [runner Bubblewrap](#vérification-shell-sur-linux-arm64)
+exécute le binaire du runtime filtré par `shell` et la suite
+`workspace_tools` en série, avec `ARGENTIC_REQUIRE_BWRAP=1`.
+
+### Points reportés
+
+| Point | État à la clôture et critère de réexamen |
+| --- | --- |
+| Démarrage d’un contrôle de résultat | Le verrou d’admission de l’hôte couvre encore le lancement. Le précontrôle Codex refuse cette fonctionnalité sur Linux. Le scénario de latence doit être reproduit sous macOS ARM64, avec un Stop concurrent et une preuve de fin physique. |
+| Pause avec MCP | La pause reste refusée lorsqu’un travail MCP est admis. Une évolution doit prouver la reprise pour chaque état, notamment l’attente d’un accord et la livraison distante incertaine. [États MCP](#pause-et-état-des-sessions-mcp). |
+| Invariants et décodeurs | Le corpus couvre des scénarios ciblés. Une campagne générative reste à mener pour les ordonnancements concurrents du moteur et les entrées AgSDL, SSE et MCP, avec conservation des graines et des cas minimisés. |
+| Autres plateformes | La qualification de la phase 2 sous macOS ARM64 et Windows x64 est reportée jusqu’à l’exécution de la matrice sur les runners correspondants. |
+| Modèles réels | Les effets sur les jetons, le cache et le choix d’outils demandent des essais contrôlés avec des modèles connectés. Les mesures d’octets du corpus restent des mesures sur fournisseurs simulés. |
+
 ## Cycle d’un run
 
 | Étape | Autorité et état | Point à vérifier |
@@ -11,7 +62,7 @@ Base de vérification `21e7f1c`, après la fusion de la PR #56.
 | Effets et approbations | [Port Argentic](../crates/argentic-runtime/src/agsdl_host_argentic030/port.rs), [outils](../crates/argentic-runtime/src/agsdl_host_argentic030/tools.rs) et [équipement MCP](../crates/argentic-runtime/src/agsdl_host_agent_mcp030.rs). Le travail détient les capacités du run et rejoint les workers avant de terminer. | Une interruption entre approbation, exécution et publication laisse une preuve exploitable pour décider de la suite. |
 | Arrêt et réouverture | [Contrôleur du run](../crates/argentic-runtime/src/agsdl_host_flow030.rs). À la réouverture, l’hôte marque les runs antérieurs interrompus, révoque leurs propriétaires et récupère l’autorité de nettoyage des Stop déjà engagés. | Une reprise de session doit reconstruire le contexte sans remettre en exécution une opération à l’issue incertaine. |
 
-## Écarts confirmés et ordre de travail
+## Écarts constatés au début de la phase
 
 1. **Majeur pour la reprise durable.** `ArgenticAdapter030::executor` crée
    une table d’historiques vide. `Executor::execute` y prélève et y remet
