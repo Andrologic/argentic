@@ -5,6 +5,10 @@ use flate2::{read::DeflateDecoder, write::DeflateEncoder, Compression};
 
 use crate::persistence::{failure, Result};
 
+// JSON escaping can enlarge a history beyond its retained message bytes.
+// Oversized serializations stay in the in-memory representation.
+const MAX_IDLE_JSON_BYTES: usize = 64 * 1024 * 1024;
+
 pub(super) enum IdleHistory {
     Messages(Vec<Message>),
     Compressed(Box<[u8]>),
@@ -30,11 +34,23 @@ impl IdleHistory {
     }
 
     fn decode(bytes: &[u8]) -> std::io::Result<Vec<Message>> {
+        Self::decode_bounded(bytes, MAX_IDLE_JSON_BYTES)
+    }
+
+    fn decode_bounded(bytes: &[u8], limit: usize) -> std::io::Result<Vec<Message>> {
         use std::io::Read;
 
         // Inflate first: serde_json reads byte by byte from a reader.
-        let mut json = Vec::with_capacity(bytes.len() * 4);
-        DeflateDecoder::new(bytes).read_to_end(&mut json)?;
+        let mut json = Vec::with_capacity(bytes.len().saturating_mul(4).min(limit));
+        DeflateDecoder::new(bytes)
+            .take(limit as u64 + 1)
+            .read_to_end(&mut json)?;
+        if json.len() > limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "The decoded Argentic session history exceeds its byte limit",
+            ));
+        }
         Ok(serde_json::from_slice(&json)?)
     }
 
@@ -68,6 +84,22 @@ impl IdleHistory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_history_decode_bounds_inflated_bytes() {
+        let history = vec![Message::User("repeat ".repeat(512))];
+        let expected = serde_json::to_vec(&history).unwrap();
+        let mut encoder = DeflateEncoder::new(Vec::new(), Compression::fast());
+        serde_json::to_writer(&mut encoder, &history).unwrap();
+        let compressed = encoder.finish().unwrap();
+        assert!(compressed.len() < expected.len() / 4);
+        assert_eq!(
+            IdleHistory::decode_bounded(&compressed, expected.len()).unwrap(),
+            history,
+        );
+        let error = IdleHistory::decode_bounded(&compressed, expected.len() - 1).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
 
     #[test]
     fn idle_history_round_trips_provider_replay() {

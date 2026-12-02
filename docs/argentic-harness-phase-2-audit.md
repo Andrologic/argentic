@@ -47,3 +47,32 @@ Les limites cumulées de l’historique et du matériel MCP, la cohérence du
 catalogue entre les tours et les différences de fermeture entre plateformes
 restent à mesurer. La présence d’un plafond par opération ne démontre pas
 un plafond par run.
+
+## Frontière de reprise
+
+`next_effect030` refuse les effets dont le propriétaire a disparu, ainsi
+que les travaux admis sans propriétaire connu. `interrupt_previous_runs030`
+révoque les propriétaires au redémarrage. Conserver cette règle lors de
+l’ajout d’un point de reprise. Réutiliser un historique ne doit jamais
+réactiver l’ancien run ni ses demandes en attente.
+
+Le rapport du harnais arrive avant l’enregistrement par le moteur de la
+fin du travail. Le retour du fournisseur et la fin des workers sont donc
+insuffisants pour rendre un point de reprise admissible. Le stockage doit
+associer le contexte au run source, à l’instance, au travail et à la preuve
+durable de sa fin. Au redémarrage, la sélection doit ignorer un point
+écrit avant un crash si cette preuve manque. Une nouvelle activation doit
+passer par l’admission normale avec ses propres permissions.
+
+Pour un travail terminé normalement, `finish_joined_agent030` puis
+`accepted_terminal030` fournissent la frontière à vérifier. Le chemin
+Stop règle la fin physique par une transaction distincte. Un démarrage
+ultérieur doit sélectionner la session par une référence explicite
+à son run source et vérifier l’identité du projet et de l’agent. Le
+réducteur réserve l’identifiant d’instance au run et une instance
+`new` ne partage jamais son historique.
+
+Le décodage de l’historique inactif avait une limite sur les messages
+conservés, mais aucune sur la taille du JSON après décompression. Le
+décodeur est maintenant borné. Lorsqu’une sérialisation dépasse cette
+limite, l’historique reste dans sa représentation en mémoire.
