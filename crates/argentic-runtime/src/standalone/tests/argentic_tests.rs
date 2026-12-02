@@ -1242,6 +1242,178 @@ async fn a_host_restart_interrupts_argentic_runs_and_new_runs_start_fresh() {
 }
 
 #[tokio::test]
+async fn restart_uses_only_a_durably_accepted_argentic_checkpoint() {
+    const ROOT: &str = "ARGENTIC_CHECKPOINT_CRASH_ROOT";
+    const BOUNDARY: &str = "ARGENTIC_CHECKPOINT_CRASH_BOUNDARY";
+    const URL: &str = "ARGENTIC_CHECKPOINT_CRASH_URL";
+    const READY: &str = "crash-boundary-reached";
+    const ORIGINAL: &str = "workspace effect before crash";
+    const AFTER: &str = "workspace edited after crash";
+    const OLD_RESULT: &str = "result submitted before crash";
+    if let Some(root) = std::env::var_os(ROOT) {
+        let root = PathBuf::from(root);
+        let policy = root.join("policy.json");
+        let host = Host::open(
+            &root.join("data"),
+            &root.join("workspace"),
+            &root.join("source.json"),
+            &policy,
+            &digest(std::fs::read(&policy).unwrap()),
+        )
+        .await
+        .unwrap()
+        .with_argentic(serde_json::from_value(config(&std::env::var(URL).unwrap(), None)).unwrap())
+        .unwrap()
+        .with_argentic_session_checkpoints();
+        let boundary = std::env::var(BOUNDARY).unwrap();
+        let point = match boundary.as_str() {
+            "before" => "work.join.evaluated",
+            "after" => "supervisor.retirement",
+            _ => panic!("unexpected boundary {boundary}"),
+        };
+        let hook = host.engine.flow030().install_operator_test_hook(point);
+        start(&host).await;
+        tokio::time::timeout(WAIT_FOR, hook.reached())
+            .await
+            .unwrap();
+        std::fs::write(root.join(READY), boundary).unwrap();
+        std::future::pending::<()>().await;
+        return;
+    }
+
+    let mut doc = document();
+    doc["flow"]["steps"]["read"]["prompt"] = json!("Write effect.txt and submit the result.");
+    doc["flow"]["steps"]["read"]
+        .as_object_mut()
+        .unwrap()
+        .remove("instance");
+    doc["agents"]["worker"]["permissions"] =
+        json!({"preset": "workspace", "rules": [forbid_shell()]});
+
+    for (boundary, accepted) in [("before", false), ("after", true)] {
+        let mut server = Server::start().await;
+        let fixture = Fixture::new(&doc.to_string());
+        let effect = fixture.workspace.join("effect.txt");
+        let ready = fixture._temp.path().join(READY);
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "standalone::tests::argentic_tests::restart_uses_only_a_durably_accepted_argentic_checkpoint",
+            ])
+            .env(ROOT, fixture._temp.path())
+            .env(BOUNDARY, boundary)
+            .env(URL, &server.base_url)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let request = server.next().await;
+        let write_bytes = serde_json::to_vec(&request.body).unwrap().len();
+        request.tool("write", json!({"path": "effect.txt", "content": ORIGINAL}));
+        let request = server.next().await;
+        let submit_bytes = serde_json::to_vec(&request.body).unwrap().len();
+        assert_eq!(std::fs::read_to_string(&effect).unwrap(), ORIGINAL);
+        request.tool(
+            "agsdl_submit_result",
+            json!({"results":{"report":{"body":OLD_RESULT}}}),
+        );
+        tokio::select! {
+            _ = until(async || std::fs::read_to_string(&ready).as_deref().is_ok_and(|value| value == boundary)) => {}
+            status = child.wait() => panic!("child exited before {boundary} crash boundary: {status:?}"),
+        }
+        child.kill().await.unwrap();
+        assert!(!child.wait().await.unwrap().success());
+        assert_eq!(std::fs::read_to_string(&effect).unwrap(), ORIGINAL);
+        std::fs::write(&effect, AFTER).unwrap();
+
+        let host = open(&fixture, false)
+            .await
+            .with_argentic(server.config(None))
+            .unwrap();
+        assert!(host.active_runs().await.unwrap().is_empty());
+        let (system_start_id, activation_id, history): (String, String, Vec<u8>) = sqlx::query_as(
+            "SELECT system_id, activation_id, history FROM engine_argentic_session_checkpoints",
+        )
+        .fetch_one(&host.pool)
+        .await
+        .unwrap();
+        let staged = serde_json::from_slice::<Value>(&history).unwrap()["messages"].to_string();
+        assert!(staged.contains(ORIGINAL));
+        assert!(staged.contains(OLD_RESULT));
+        let durable_results: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM engine_flow030_events WHERE system_id=?
+             AND receipt_json IS NOT NULL
+             AND json_extract(event_json,'$.kind.WorkResult.work.activationId')=?
+             AND json_extract(event_json,'$.kind.WorkResult.physical.descendants_joined')=1
+             AND json_type(event_json,'$.kind.WorkResult.result.Completed')='object'",
+        )
+        .bind(&system_start_id)
+        .bind(&activation_id)
+        .fetch_one(&host.pool)
+        .await
+        .unwrap();
+        assert_eq!(durable_results, i64::from(accepted), "{boundary}");
+
+        let read = host
+            .read_argentic_session_checkpoint(&system_start_id, &activation_id)
+            .await;
+        let mut new_entry = entry().unwrap();
+        new_entry.delivery_id = "after-crash-entry".into();
+        let resumed = host
+            .start_with_argentic_session_checkpoint(
+                "resume-after-crash".into(),
+                Some(new_entry.clone()),
+                &opt_in(),
+                ArgenticSessionCheckpoint {
+                    system_start_id,
+                    activation_id,
+                },
+            )
+            .await;
+        let run = if accepted {
+            assert!(serde_json::to_string(&read.unwrap())
+                .unwrap()
+                .contains(OLD_RESULT));
+            resumed.unwrap()
+        } else {
+            for error in [read.unwrap_err(), resumed.unwrap_err()] {
+                assert_eq!(error.code, "ARGENTIC_SESSION_CHECKPOINT_UNAVAILABLE");
+            }
+            host.start_with_harnesses("fresh-after-crash".into(), Some(new_entry), &opt_in())
+                .await
+                .unwrap()
+        };
+
+        let request = server.next().await;
+        let restart_bytes = serde_json::to_vec(&request.body).unwrap().len();
+        let messages = request.body["messages"].as_array().unwrap();
+        assert_eq!(
+            request.body["messages"].to_string().contains(OLD_RESULT),
+            accepted
+        );
+        assert_eq!(
+            messages.windows(2).any(|pair| {
+                let call = &pair[0]["tool_calls"][0];
+                call["function"]["name"] == "write"
+                    && call["function"]["arguments"]
+                        .as_str()
+                        .is_some_and(|args| args.contains(ORIGINAL))
+                    && pair[1]["role"] == "tool"
+                    && pair[1]["tool_call_id"] == call["id"]
+            }),
+            accepted
+        );
+        assert_eq!(std::fs::read_to_string(&effect).unwrap(), AFTER);
+        submit_done(request);
+        assert_eq!(finish(&host, &run).await["verdict"], "succeeded");
+        assert_eq!(std::fs::read_to_string(&effect).unwrap(), AFTER);
+        println!(
+            "checkpoint crash {boundary}: acceptedWorkResults={durable_results} restored={accepted} effectReplayed=false providerBytes={write_bytes},{submit_bytes},{restart_bytes}"
+        );
+        close(&host).await;
+    }
+}
+
+#[tokio::test]
 async fn restart_checks_the_provider_credential_before_sending_history() {
     const ROOT: &str = "ARGENTIC_CHECKPOINT_CREDENTIAL_ROOT";
     const MODE: &str = "ARGENTIC_CHECKPOINT_CREDENTIAL_MODE";

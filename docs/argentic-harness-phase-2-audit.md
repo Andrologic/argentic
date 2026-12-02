@@ -211,9 +211,9 @@ confirmée des outils, ainsi qu’une chaîne de travaux terminés avec des
 points de reprise précédents pour la même instance. Une publication
 partielle signalée ou une annulation dans cette chaîne empêche le stockage
 d’un prochain point pour l’instance. La continuité en mémoire suit les
-règles du run courant. Il reste à tester les coupures après l’effet et
-avant l’enregistrement de sa preuve, ainsi que l’issue incertaine d’un
-appel MCP distant à cette frontière.
+règles du run courant. La section de vérification ci-dessous couvre la
+coupure après une écriture locale. L’issue incertaine d’un appel MCP
+distant à cette frontière reste à tester.
 
 Codex, révision `8727186a0a`, lie aussi certaines sessions CLI à leur
 compte ou espace ChatGPT dans
@@ -222,6 +222,18 @@ Le test `thread_resume_account_check` de
 `codex-rs/app-server/tests/suite/v2/thread_resume_account_tests.rs` couvre
 un changement d’espace et un compte identique. Ce contrôle est réservé
 aux sessions étiquetées et à l’authentification ChatGPT.
+
+OpenCode, révision `dc390b6a040e`, distingue aussi le résultat durable
+de sa livraison. Dans
+`packages/core/src/session/execution/restart.ts`, la récupération
+livre un rapport de sous-agent déjà enregistré sans relancer le
+sous-agent. Le test `replays the report committed before a crash without running the child again`
+dans `packages/core/test/subagent-idle-e2e.test.ts` interrompt la
+livraison, vérifie la persistance du rapport et exécute deux passes de
+récupération. Le parent reçoit un seul rapport et le modèle du
+sous-agent ne reçoit qu’une requête. Ce test injecte une panne de
+livraison. Le cas Argentic ci-dessous tue le processus et vérifie
+l’éligibilité d’un contexte lors d’un nouveau Start explicite.
 
 Dans Argentic, la configuration retenait le nom de la variable
 d’environnement et acceptait la reprise après modification de sa valeur.
@@ -253,6 +265,45 @@ après interruption a pris 2,53 s et 67 232 Kio. Les temps incluent
 l’ouverture de l’hôte et le serveur simulé. Les octets viennent du JSON
 resérialisé au point de réception. Aucun modèle réel n’a produit de
 mesure de jetons pour ces scénarios.
+
+Le test `restart_uses_only_a_durably_accepted_argentic_checkpoint`,
+dans [argentic_tests.rs](../crates/argentic-runtime/src/standalone/tests/argentic_tests.rs),
+fait écrire un fichier par un agent continu puis tue le processus de
+l’hôte à deux frontières du contrôleur. Dans les deux cas, SQLite
+contient la conversation et l’écriture est visible. Au point
+`work.join.evaluated`, la transaction qui accepte le `WorkResult` n’a
+pas été validée. La lecture et le Start avec ce point échouent avec
+`ARGENTIC_SESSION_CHECKPOINT_UNAVAILABLE`. Un Start ordinaire lance
+une conversation neuve. Au point `supervisor.retirement`, SQLite
+contient le résultat accepté avec preuve de jonction. Le Start
+explicite restaure la paire appel-résultat et le résultat soumis.
+Dans les deux cas, une modification du fichier après le crash survit
+au redémarrage et à la fin du nouveau run.
+
+Sur Linux ARM64, trois répétitions des deux coupures ont pris 3,29 s,
+3,23 s et 3,43 s, avec un pic RSS de 64 900 Kio selon GNU `time`.
+Les volumes JSON étaient identiques sur les trois répétitions.
+
+| Coupure | Requête avant écriture | Après écriture | Après redémarrage | Reprise du contexte |
+| --- | ---: | ---: | ---: | --- |
+| Avant acceptation | 4 235 octets | 4 558 octets | 4 235 octets | Refusée |
+| Après acceptation | 4 235 octets | 4 558 octets | 4 937 octets | Autorisée |
+
+Le [corpus local](../scripts/evaluate-harness.py) inclut ce scénario.
+La commande suivante l’exécute seul sur Linux ARM64 avec Rust 1.97.1.
+
+```sh
+cargo +1.97.1 test --config 'profile.test.package.argentic-runtime.debug=0' \
+  --manifest-path crates/argentic-runtime/Cargo.toml \
+  --offline --locked --lib restart_uses_only_a_durably_accepted_argentic_checkpoint -- --nocapture
+```
+
+Les 85 tests de l’hôte autonome filtrés hors shell passent via Cargo.
+Clippy passe sur toutes les cibles du runtime avec `-D warnings`.
+
+Cette vérification couvre la mort de l’hôte et un effet local terminé.
+L’issue d’un appel MCP distant et la perte d’alimentation restent à
+établir séparément.
 
 ## Vérification shell sur Linux ARM64
 
