@@ -12,7 +12,8 @@ pub use shell::{
 mod confined;
 mod output;
 mod submission;
-pub use output::{OverflowFile, Page, ToolOutput};
+pub(crate) use output::PublicationReportStore;
+pub use output::{OverflowFile, Page, PublicationFailure, PublicationFailures, ToolOutput};
 
 use std::{
     io::{self, Read},
@@ -713,7 +714,9 @@ impl Registry {
         tracker
             .spawn_blocking(move || {
                 let (_guards, _workspace, _policy) = (guards, workspace, policy);
-                let text = mutation.run(&registry.roots[index], index, &cancel)?;
+                let text = mutation.run(&registry.roots[index], index, &cancel, |error| {
+                    output.publication_error(&call.id, error)
+                })?;
                 output
                     .paginate(&text, &call.id, None, None)
                     .map_err(|error| error.to_string())

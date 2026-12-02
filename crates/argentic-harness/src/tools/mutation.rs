@@ -165,9 +165,11 @@ impl Mutation {
         root: &Root,
         index: usize,
         cancel: &CancellationToken,
+        on_failure: impl FnOnce(String) -> String,
     ) -> Result<String, String> {
         let changes = self.plan(root, cancel).map_err(|e| e.to_string())?;
-        let applied = publish_changes(changes.iter().map(|change| (index, root, change)), cancel)?;
+        let applied = publish_changes(changes.iter().map(|change| (index, root, change)), cancel)
+            .map_err(on_failure)?;
         Ok(format!("Applied {applied} file change(s)."))
     }
 
@@ -637,10 +639,20 @@ mod tests {
                 }
                 (3, &root, change)
             });
-            let error = publish_changes(pending, &cancel).unwrap_err();
+            let output = super::super::ToolOutput::for_work(None);
+            let error = publish_changes(pending, &cancel)
+                .map_err(|error| output.publication_error("patch", error))
+                .unwrap_err();
             assert!(error.contains("Applied 1 of 3 file changes"));
             assert!(error.contains("root 3 path \"second.txt\""));
             assert!(error.ends_with(r#"[[3,"first.txt"]]"#));
+            let reports = output
+                .publication_report_store()
+                .unwrap()
+                .snapshot()
+                .reports;
+            assert_eq!(reports[0].call_id, "patch");
+            assert_eq!(reports[0].detail, error);
             assert!(error.contains(if stop {
                 "Tool cancelled"
             } else {

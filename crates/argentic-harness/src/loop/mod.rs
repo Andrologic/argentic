@@ -88,6 +88,18 @@ pub struct RunReport {
     pub physical_end: PhysicalEnd,
     pub artifacts: Vec<Artifact>,
     pub messages: Vec<Message>,
+    publication_reports: Option<Arc<crate::tools::PublicationReportStore>>,
+}
+
+impl RunReport {
+    /// Returns reports from the workers that have finished so far.
+    /// Wait for physical shutdown first to collect reports after a forced Stop.
+    pub fn publication_failures(&self) -> crate::tools::PublicationFailures {
+        self.publication_reports
+            .as_ref()
+            .map(|store| store.snapshot())
+            .unwrap_or_default()
+    }
 }
 
 /// Local shutdown status. Only the host can turn confirmed shutdown into
@@ -519,6 +531,7 @@ impl Harness {
                 },
                 artifacts: instance.artifacts,
                 messages: work.messages,
+                publication_reports: instance.output.publication_report_store(),
             }
         })
     }

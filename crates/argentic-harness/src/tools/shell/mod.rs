@@ -229,7 +229,15 @@ impl Registry {
         tracker
             .spawn_blocking(move || {
                 let _guards = guards;
-                let text = run(registry, &args, &call, approved_by, admission, &cancel)?;
+                let text = run(
+                    registry,
+                    &args,
+                    &call,
+                    approved_by,
+                    admission,
+                    &cancel,
+                    &output,
+                )?;
                 // Shell output starts with its status and is retained once. Replaying
                 // a shell call to retrieve a cursor would repeat its effects.
                 output
@@ -291,6 +299,7 @@ fn run(
     approved_by: Option<ApprovalSource>,
     admission: DispatchPolicy,
     cancel: &CancellationToken,
+    output: &super::ToolOutput,
 ) -> Result<String, String> {
     #[cfg(any(
         all(
@@ -403,7 +412,9 @@ fn run(
                 .map(|(index, root, change)| (*index, *root, change)),
             cancel,
         )
-        .map_err(|error| format!("Shell workspace publication: {error}"))?;
+        .map_err(|error| {
+            output.publication_error(&call.id, format!("Shell workspace publication: {error}"))
+        })?;
         Ok(outcome)
     }
     #[cfg(not(any(
@@ -414,7 +425,7 @@ fn run(
         all(target_os = "macos", target_arch = "aarch64")
     )))]
     {
-        let _ = (registry, args, call, approved_by, admission, cancel);
+        let _ = (registry, args, call, approved_by, admission, cancel, output);
         preflight()?;
         unreachable!()
     }

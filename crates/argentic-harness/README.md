@@ -243,6 +243,11 @@ reports the applied paths and the path at which publication stopped, with each
 root identified by its index. The same report applies to shell publication.
 If cleanup fails after a file is already published, the report includes that file
 among the applied paths. Parent directories must already exist.
+Rust hosts can read `RunReport::publication_failures()` even when Stop
+prevents delivery of a tool result. After a forced Stop, wait for the physical
+workers before reading the final list. Each report identifies the tool call.
+The model sees a bounded preview, and the host report counts entries
+omitted if the work's publication report exceeds its storage limit.
 
 ## Planning, review and delegation
 

@@ -4,7 +4,7 @@ use std::{
     path::Path,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc,
+        Arc, Mutex,
     },
 };
 
@@ -44,6 +44,7 @@ impl Page {
         ToolOutput {
             credential: credential.map(Arc::from),
             available: None,
+            publication_failures: None,
         }
         .one_shot(text, scope)
     }
@@ -94,6 +95,32 @@ impl From<NamedTempFile> for OverflowFile {
 pub struct ToolOutput {
     credential: Option<Arc<str>>,
     available: Option<Arc<AtomicUsize>>,
+    publication_failures: Option<Arc<PublicationReportStore>>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct PublicationReportStore(Mutex<PublicationFailures>);
+
+impl PublicationReportStore {
+    pub(crate) fn snapshot(&self) -> PublicationFailures {
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PublicationFailure {
+    pub call_id: String,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PublicationFailures {
+    pub reports: Vec<PublicationFailure>,
+    pub omitted: usize,
+    bytes: usize,
 }
 
 impl ToolOutput {
@@ -101,7 +128,55 @@ impl ToolOutput {
         Self {
             credential: credential.map(Arc::from),
             available: Some(Arc::new(AtomicUsize::new(MAX_ARTIFACT_BYTES_PER_WORK))),
+            publication_failures: Some(Arc::default()),
         }
+    }
+
+    pub(crate) fn publication_report_store(&self) -> Option<Arc<PublicationReportStore>> {
+        self.publication_failures.clone()
+    }
+
+    pub(super) fn publication_error(&self, call_id: &str, mut detail: String) -> String {
+        let screened = self.screen_publication_field(&detail);
+        if let Some(replacement) = screened {
+            detail = replacement.into();
+        }
+        self.record_publication_failure(call_id, &detail);
+        const NOTE: &str = "\n[See the work's publication report for the full list if retained.]";
+        if detail.len() > MAX_BYTES {
+            detail.truncate(preview_end(&detail, MAX_LINES - 1, MAX_BYTES - NOTE.len()));
+            detail.push_str(NOTE);
+        }
+        detail
+    }
+
+    fn screen_publication_field(&self, value: &str) -> Option<&'static str> {
+        self.credential
+            .as_deref()
+            .filter(|key| crate::providers::contains_credential(value, key))
+            .map(|_| "[Publication detail removed]")
+    }
+
+    fn record_publication_failure(&self, call_id: &str, detail: &str) {
+        let Some(failures) = &self.publication_failures else {
+            return;
+        };
+        let mut failures = failures.0.lock().unwrap_or_else(|error| error.into_inner());
+        let bytes = failures
+            .bytes
+            .saturating_add(call_id.len() + detail.len() + 64);
+        if bytes > MAX_ARTIFACT_BYTES_PER_WORK {
+            failures.omitted += 1;
+            return;
+        }
+        failures.bytes = bytes;
+        failures.reports.push(PublicationFailure {
+            call_id: self
+                .screen_publication_field(call_id)
+                .unwrap_or(call_id)
+                .to_owned(),
+            detail: detail.to_owned(),
+        });
     }
 
     /// Bound a tool response without a cursor that would repeat the action.
@@ -239,6 +314,31 @@ fn fingerprint(scope: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn publication_preview_is_bounded_and_the_report_preserves_screened_details() -> io::Result<()>
+    {
+        const KEY: &str = "test-provider-secret";
+        let output = ToolOutput::for_work(Some(KEY));
+        let store = output
+            .publication_report_store()
+            .ok_or_else(|| io::Error::other("work must have a publication report store"))?;
+        let worker = output.clone();
+        drop(output);
+        let detail = format!("Partial publication\n{}", "é".repeat(MAX_BYTES));
+        let preview = worker.publication_error("patch", detail.clone());
+        assert!(preview.len() <= MAX_BYTES);
+        assert!(preview.contains("full list"));
+        let secret = worker.publication_error("patch-secret", format!("{detail}{KEY}"));
+        assert_eq!(secret, "[Publication detail removed]");
+        drop(worker);
+        let retained = store.snapshot();
+        assert_eq!(retained.reports[0].call_id, "patch");
+        assert_eq!(retained.reports[0].detail, detail);
+        assert_eq!(retained.reports[1].detail, secret);
+        assert_eq!(retained.omitted, 0);
+        Ok(())
+    }
 
     #[test]
     fn one_shot_preserves_status_and_preview_when_artifact_budget_is_exhausted() -> io::Result<()> {
