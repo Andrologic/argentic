@@ -87,10 +87,16 @@ Responses defaults to the `openai` reasoning catalogue and sends the selected
 effort as `reasoning.effort`. GPT-5.4 supports `none`.
 [OpenAI GPT-5.4 model documentation](https://developers.openai.com/api/docs/models/gpt-5.4)
 
-HTTP 429 and 5xx responses can be retried within the turn's time and byte
-limits. A transient error event can also be retried before any output has
-been emitted. After output, the error ends the turn. The Host remembers a
+HTTP 429 and 5xx responses and connection failures that leave delivery
+confirmed unsent can be retried within the turn's time and byte limits.
+A transient error event can also be retried before any output has been
+emitted. After output, the error ends the turn. The Host remembers a
 provider's explicit effort rejection for the rest of the work attempt.
+
+The offline tests in `tests/chat_completions.rs` and
+`tests/provider_protocols.rs` use hand-built HTTP and SSE messages served
+over loopback. They contain synthetic credentials and text, and require no
+provider account.
 
 Save this document as `read.json`.
 
@@ -233,7 +239,15 @@ file I/O and publication. List, glob and grep check each discovered path
 against the policy held by the lease. A patch validates its whole plan
 before changing files.
 An I/O failure during publication can leave some files changed, and the reply
-reports how many changes were applied. Parent directories must already exist.
+reports the applied paths and the path at which publication stopped, with each
+root identified by its index. The same report applies to shell publication.
+If cleanup fails after a file is already published, the report includes that file
+among the applied paths. Parent directories must already exist.
+Rust hosts can read `RunReport::publication_failures()` even when Stop
+prevents delivery of a tool result. After a forced Stop, wait for the physical
+workers before reading the final list. Each report identifies the tool call.
+The model sees a bounded preview, and the host report counts entries
+omitted if the work's publication report exceeds its storage limit.
 
 ## Planning, review and delegation
 
@@ -453,7 +467,22 @@ work behind a preview. Shell output also has a capture cap.
 
 The standalone host registers the adapter when configured and requires explicit
 opt-in. Shared and named instances keep their conversation in memory for the run.
-Compaction runs when the provider entry sets `contextWindowTokens`.
+Compaction runs when the selected model has a configured context window.
+Set `contextWindowTokens` on a provider for its default, and use
+`modelContextWindowTokens` to override it for individual entries in `models`.
+For example, `"modelContextWindowTokens": {"gpt-5.4#short": 4096}` sets the
+window for that exact model variant.
+Before sending a request, Argentic estimates the assembled prompt, including
+tool definitions, plan context, and admitted steer messages. It reduces the
+requested output if needed to fit the configured window and stops locally
+if the estimate leaves less than the protocol's minimum output allowance.
+An explicit `maxTotalTokens` also reserves the estimated input out of the
+remaining work budget before each provider request. Provider-reported usage
+still determines the actual charge when the response arrives.
+If the provider explicitly rejects the context before accepting the request,
+Argentic tries a more aggressive compaction and resends at most once, only if
+the retained history shrinks. It keeps the mission, recent exchanges and any
+pending steer. Disabling compaction also disables this recovery.
 Credential screening covers provider keys of at least 16 bytes. Short local
 placeholders such as `lm-studio` can still authenticate a request. The
 harness masks literal echoes in assistant text and reasoning across stream

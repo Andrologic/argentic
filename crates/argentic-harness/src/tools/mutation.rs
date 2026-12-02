@@ -160,17 +160,17 @@ impl Mutation {
         Ok(actions)
     }
 
-    pub(super) fn run(self, root: &Root, cancel: &CancellationToken) -> Result<String, String> {
+    pub(super) fn run(
+        self,
+        root: &Root,
+        index: usize,
+        cancel: &CancellationToken,
+        on_failure: impl FnOnce(String) -> String,
+    ) -> Result<String, String> {
         let changes = self.plan(root, cancel).map_err(|e| e.to_string())?;
-        for (index, change) in changes.iter().enumerate() {
-            if let Err(error) = change.apply(root, cancel) {
-                return Err(format!(
-                    "Applied {index} of {} file changes. {error}",
-                    changes.len()
-                ));
-            }
-        }
-        Ok(format!("Applied {} file change(s).", changes.len()))
+        let applied = publish_changes(changes.iter().map(|change| (index, root, change)), cancel)
+            .map_err(on_failure)?;
+        Ok(format!("Applied {applied} file change(s)."))
     }
 
     fn plan(self, root: &Root, cancel: &CancellationToken) -> io::Result<Vec<Change>> {
@@ -486,6 +486,47 @@ pub(super) struct Change {
     pub(super) mode: Option<cap_std::fs::Permissions>,
 }
 
+pub(super) fn publish_changes<'a>(
+    changes: impl ExactSizeIterator<Item = (usize, &'a Root, &'a Change)>,
+    cancel: &CancellationToken,
+) -> Result<usize, String> {
+    let total = changes.len();
+    let mut applied = Vec::new();
+    for (index, root, change) in changes {
+        let path = (index, &change.target.relative);
+        if let Err(error) = change.apply(root, cancel) {
+            let (stage, reason) = match error {
+                PublicationError::BeforeCommit(reason) => ("publication failed", reason),
+                PublicationError::AfterCommit(reason) => {
+                    applied.push(path);
+                    ("temporary file cleanup failed after publication", reason)
+                }
+            };
+            let applied_paths: Vec<_> = applied
+                .iter()
+                .map(|(index, path)| (*index, path.to_string_lossy()))
+                .collect();
+            return Err(format!(
+                "Applied {} of {total} file changes. {stage} at root {} path {:?}: {reason}. Applied paths (root index, relative path): {}",
+                applied.len(), path.0, path.1.to_string_lossy(), serde_json::json!(applied_paths)
+            ));
+        }
+        applied.push(path);
+    }
+    Ok(total)
+}
+
+enum PublicationError {
+    BeforeCommit(io::Error),
+    AfterCommit(io::Error),
+}
+
+impl From<io::Error> for PublicationError {
+    fn from(error: io::Error) -> Self {
+        Self::BeforeCommit(error)
+    }
+}
+
 fn check_size(len: usize) -> io::Result<()> {
     if len > MAX_FILE_BYTES {
         return Err(io::Error::other("Mutation exceeds the 8 MiB output budget"));
@@ -496,7 +537,7 @@ fn check_size(len: usize) -> io::Result<()> {
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
 impl Change {
-    pub(super) fn apply(&self, root: &Root, cancel: &CancellationToken) -> io::Result<()> {
+    fn apply(&self, root: &Root, cancel: &CancellationToken) -> Result<(), PublicationError> {
         let target = &self.target;
         let name = target.name()?;
         let parent_path = target.parent_path()?;
@@ -506,7 +547,7 @@ impl Change {
             root.verify_location(parent_path, confined::location(&parent)?)?;
             // Revalidation can hash the target; honour a Stop that arrived meanwhile.
             check_cancel(cancel)?;
-            return parent.remove_file(name);
+            return parent.remove_file(name).map_err(Into::into);
         };
         check_size(content.len())?;
         let mut options = OpenOptions::new();
@@ -526,7 +567,7 @@ impl Change {
             match parent.open_with(&temp, &options) {
                 Ok(file) => break (temp, file),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => check_cancel(cancel)?,
-                Err(error) => return Err(error),
+                Err(error) => return Err(error.into()),
             }
         };
         let result = (|| {
@@ -560,7 +601,7 @@ impl Change {
             .as_ref()
             .is_err_and(|error| error.kind() != io::ErrorKind::NotFound)
         {
-            cleanup?;
+            cleanup.map_err(PublicationError::AfterCommit)?;
         }
         Ok(())
     }
@@ -571,6 +612,63 @@ impl Change {
 mod tests {
     use super::*;
     use cap_std::ambient_authority;
+
+    #[test]
+    fn interrupted_publication_reports_committed_paths_and_preserves_external_changes() {
+        for stop in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().canonicalize().unwrap();
+            let root = Root {
+                directory: Dir::open_ambient_dir(&path, ambient_authority()).unwrap(),
+                path,
+            };
+            std::fs::write(root.path.join("second.txt"), "original").unwrap();
+            let changes = ["first.txt", "second.txt", "third.txt"].map(|path| {
+                Target::open(&root, path.into())
+                    .unwrap()
+                    .change(Some("published".into()))
+            });
+            let cancel = CancellationToken::new();
+            let pending = changes.iter().enumerate().map(|(index, change)| {
+                if index == 1 {
+                    if stop {
+                        cancel.cancel();
+                    } else {
+                        std::fs::write(root.path.join("second.txt"), "external edit").unwrap();
+                    }
+                }
+                (3, &root, change)
+            });
+            let output = super::super::ToolOutput::for_work(None);
+            let error = publish_changes(pending, &cancel)
+                .map_err(|error| output.publication_error("patch", error))
+                .unwrap_err();
+            assert!(error.contains("Applied 1 of 3 file changes"));
+            assert!(error.contains("root 3 path \"second.txt\""));
+            assert!(error.ends_with(r#"[[3,"first.txt"]]"#));
+            let reports = output
+                .publication_report_store()
+                .unwrap()
+                .snapshot()
+                .reports;
+            assert_eq!(reports[0].call_id, "patch");
+            assert_eq!(reports[0].detail, error);
+            assert!(error.contains(if stop {
+                "Tool cancelled"
+            } else {
+                "changed concurrently"
+            }));
+            assert_eq!(
+                std::fs::read_to_string(root.path.join("first.txt")).unwrap(),
+                "published"
+            );
+            assert_eq!(
+                std::fs::read_to_string(root.path.join("second.txt")).unwrap(),
+                if stop { "original" } else { "external edit" }
+            );
+            assert!(!root.path.join("third.txt").exists());
+        }
+    }
 
     #[test]
     fn refuses_publication_when_a_parent_is_renamed_away() {

@@ -41,6 +41,8 @@ struct ProviderConfig {
     prompt_caching: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     context_window_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    model_context_window_tokens: BTreeMap<String, u32>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -128,6 +130,19 @@ impl ProviderConfig {
 }
 
 impl ArgenticConfig030 {
+    pub(super) fn protocol_label(&self, model: &ModelName) -> &'static str {
+        match self
+            .providers
+            .get(model.provider())
+            .map(|provider| &provider.protocol)
+        {
+            Some(Protocol::ChatCompletions) => "Chat Completions",
+            Some(Protocol::AnthropicMessages) => "Anthropic Messages",
+            Some(Protocol::OpenAiResponses) => "OpenAI Responses",
+            None => "Provider",
+        }
+    }
+
     pub(super) fn validate(&self) -> Result<()> {
         if self.providers.is_empty() {
             return Err(config_error("Configure at least one Argentic provider"));
@@ -163,6 +178,15 @@ impl ArgenticConfig030 {
                     return Err(config_error("Invalid provider id or duplicate model name"));
                 }
                 provider.capability(id, parsed.model())?;
+            }
+            if provider
+                .model_context_window_tokens
+                .iter()
+                .any(|(model, window)| *window == 0 || !seen.contains(model))
+            {
+                return Err(config_error(
+                    "Each modelContextWindowTokens entry must name a configured model and have a positive window",
+                ));
             }
         }
         if let Some(name) = &self.default_model {
@@ -318,7 +342,16 @@ impl ArgenticConfig030 {
     }
 
     pub(super) fn context_window(&self, model: &ModelName) -> Option<u32> {
-        self.providers.get(model.provider())?.context_window_tokens
+        let provider = self.providers.get(model.provider())?;
+        let name = match model.variant() {
+            Some(variant) => std::borrow::Cow::Owned(format!("{}#{variant}", model.model())),
+            None => std::borrow::Cow::Borrowed(model.model()),
+        };
+        provider
+            .model_context_window_tokens
+            .get(name.as_ref())
+            .copied()
+            .or(provider.context_window_tokens)
     }
 }
 

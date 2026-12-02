@@ -55,6 +55,63 @@ mod tests {
     }
 
     #[test]
+    fn provider_failure_uses_the_selected_protocol_and_omits_raw_error_text() {
+        use argentic_harness::providers::ProviderError;
+
+        for (protocol, label) in [
+            ("chat-completions", "Chat Completions"),
+            ("anthropic-messages", "Anthropic Messages"),
+            ("openai-responses", "OpenAI Responses"),
+        ] {
+            let mut value = responses_config();
+            value["providers"]["local"]["protocol"] = json!(protocol);
+            let config: ArgenticConfig030 = serde_json::from_value(value).unwrap();
+            let model = "local/gpt-5.4".parse().unwrap();
+            let error = provider_failure(
+                config.protocol_label(&model),
+                ProviderError::Http {
+                    status: 401,
+                    message: "private details".into(),
+                },
+            );
+            assert_eq!(error.code, "ARGENTIC_PROVIDER");
+            assert_eq!(error.message, format!("{label}: returned HTTP 401"));
+        }
+    }
+
+    #[test]
+    fn configured_model_windows_override_the_provider_default() {
+        let mut value = responses_config();
+        let provider = &mut value["providers"]["local"];
+        provider["models"] = json!(["gpt-5.4", "gpt-5.4#short"]);
+        provider["contextWindowTokens"] = json!(8192);
+        let legacy: ArgenticConfig030 = serde_json::from_value(value.clone()).unwrap();
+        let base = "local/gpt-5.4".parse().unwrap();
+        let variant = "local/gpt-5.4#short".parse().unwrap();
+        assert_eq!(legacy.context_window(&variant), Some(8192));
+
+        value["providers"]["local"]["modelContextWindowTokens"] = json!({});
+        let empty: ArgenticConfig030 = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(legacy.fingerprint().unwrap(), empty.fingerprint().unwrap());
+
+        value["providers"]["local"]["modelContextWindowTokens"] = json!({"gpt-5.4#short":4096});
+        let config: ArgenticConfig030 = serde_json::from_value(value.clone()).unwrap();
+        config.validate().unwrap();
+        assert_eq!(config.context_window(&base), Some(8192));
+        assert_eq!(config.context_window(&variant), Some(4096));
+        assert_ne!(config.fingerprint().unwrap(), legacy.fingerprint().unwrap());
+
+        for invalid in [json!({"gpt-5.4#unknown":4096}), json!({"gpt-5.4":0})] {
+            value["providers"]["local"]["modelContextWindowTokens"] = invalid;
+            let config: ArgenticConfig030 = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(
+                config.validate().unwrap_err().code,
+                "ARGENTIC_PROVIDER_CONFIG"
+            );
+        }
+    }
+
+    #[test]
     fn responses_rejects_host_token_limits_below_the_protocol_minimum() {
         for limit in ["maxOutputTokens", "maxTotalTokens"] {
             let mut config = responses_config();
@@ -246,7 +303,8 @@ impl HarnessAdapter030 for ArgenticAdapter030 {
         Ok(Arc::new(Executor {
             host: context.host.clone(),
             config: self.0.clone(),
-            http: HttpClient::new().map_err(provider_failure)?,
+            http: HttpClient::new()
+                .map_err(|error| provider_failure("Provider HTTP client", error))?,
             sessions: Arc::default(),
             policies: Arc::default(),
             toolboxes: Arc::default(),
@@ -433,6 +491,7 @@ impl Executor {
             .parse()
             .map_err(|_| config::invalid_model("model"))?;
         let (provider, credential) = self.config.provider(&model, self.http.clone())?;
+        let protocol = self.config.protocol_label(&model);
         let mut definition = document["agents"][agent].clone();
         let settings =
             self.config
@@ -751,28 +810,32 @@ impl Executor {
             .await?;
         match report.outcome {
             Ok(_) | Err(Failure::Cancelled | Failure::PlanRejected) => Ok(()),
-            Err(Failure::Provider(error)) => Err(provider_failure(error)),
+            Err(Failure::Provider(error)) => Err(provider_failure(protocol, error)),
             Err(error) => Err(failure("ARGENTIC_WORK_FAILED", "work", &error.to_string())),
         }
     }
 }
 
 fn provider_failure(
+    protocol: &str,
     error: argentic_harness::providers::ProviderError,
 ) -> crate::persistence::dto::EngineFailure {
     use argentic_harness::providers::ProviderError;
     let detail = match error {
-        ProviderError::Http { status, .. } => format!("Chat Completions returned HTTP {status}"),
-        ProviderError::Transport(_) => "Chat Completions transport failed".into(),
-        ProviderError::Invalid(_) => {
-            "Chat Completions returned an invalid request or response".into()
-        }
-        ProviderError::Stream { .. }
+        ProviderError::Http { status, .. } => format!("returned HTTP {status}"),
+        ProviderError::Transport(_) => "transport failed".into(),
+        ProviderError::Invalid(_) => "returned an invalid request or response".into(),
+        ProviderError::ContextWindowExceeded
+        | ProviderError::Stream { .. }
         | ProviderError::TurnTimeout
         | ProviderError::ResponseTooLarge => error.to_string(),
-        ProviderError::Cancelled => "Chat Completions was cancelled".into(),
+        ProviderError::Cancelled => "was cancelled".into(),
     };
-    failure("ARGENTIC_PROVIDER", "provider", &detail)
+    failure(
+        "ARGENTIC_PROVIDER",
+        "provider",
+        &format!("{protocol}: {detail}"),
+    )
 }
 
 fn open_extra_root(path: &Path) -> Result<cap_std::fs::Dir> {

@@ -11,9 +11,9 @@ use argentic_harness::{
     providers::{
         reasoning_capability, AnthropicMessages, ChatCompletions, Chunk, DeliveryProgress,
         DeliveryStatus, Finish, Message, OpenAiResponses, Provider, ProviderError, Request,
-        ToolDefinition, TurnLimits, Usage,
+        ToolCall, ToolDefinition, TurnLimits, Usage,
     },
-    r#loop::{Failure, Harness, Work},
+    r#loop::{Failure, Harness, Steer, Work},
     tools::Registry,
 };
 use axum::{
@@ -452,6 +452,103 @@ fn http_error(status: u16, retry_after: Option<&str>, body: &'static str) -> Res
     response
 }
 
+#[tokio::test]
+async fn context_rejection_retries_once_with_smaller_history_and_preserves_steer() {
+    for (protocol, error) in [
+        (
+            Protocol::Messages,
+            r#"{"error":{"type":"invalid_request_error","message":"prompt is too long: 12000 tokens"}}"#,
+        ),
+        (
+            Protocol::Responses,
+            r#"{"error":{"code":"context_length_exceeded","message":"private response"}}"#,
+        ),
+    ] {
+        for succeeds in [true, false] {
+            let rejection = || http_error(400, None, error);
+            let last = if succeeds {
+                protocol.success()
+            } else {
+                rejection()
+            };
+            let mock = Mock::start(protocol, vec![protocol.success(), rejection(), last]).await;
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let policy =
+                ReadPolicy::compile(&root, None, Some(Preset::ReadOnly), None, &[]).unwrap();
+            let registry = Registry::new(&[root], policy, json!(true)).unwrap();
+            let settings = Settings::resolve(
+                &json!({}),
+                &json!({}),
+                &json!({"maxTurns":2,"compaction":{"keepRecentTurns":1}}),
+            )
+            .unwrap();
+            let harness = Harness::new(mock.provider.clone(), Arc::new(registry), settings);
+            let text = "prior tool output ".repeat(1200);
+            let messages = vec![
+                Message::User("Keep the mission.".into()),
+                Message::Assistant {
+                    text: String::new(),
+                    reasoning: String::new(),
+                    replay: None,
+                    calls: vec![ToolCall {
+                        id: "call_old".into(),
+                        name: "read".into(),
+                        arguments: "{}".into(),
+                    }],
+                },
+                Message::Tool {
+                    call_id: "call_old".into(),
+                    content: text.clone(),
+                },
+            ];
+            let (send, steer) = tokio::sync::mpsc::channel(1);
+            let (consumed, receipt) = tokio::sync::oneshot::channel();
+            send.try_send(Steer {
+                id: "pending".into(),
+                message: "Retain the steer".into(),
+                reference: None,
+                consumed,
+            })
+            .unwrap();
+            let report = harness
+                .run(
+                    Work {
+                        model: protocol.model().parse().unwrap(),
+                        reasoning_effort: None,
+                        messages,
+                        submission_required: false,
+                        max_corrections: 0,
+                    },
+                    &(),
+                    steer,
+                    CancellationToken::new(),
+                )
+                .await;
+            if succeeds {
+                assert_eq!(report.outcome.unwrap().text, "cafécafé");
+            } else {
+                assert!(matches!(
+                    report.outcome,
+                    Err(Failure::Provider(ProviderError::ContextWindowExceeded))
+                ));
+            }
+            assert_eq!(receipt.await.is_ok(), succeeds);
+            let requests = mock.requests.lock().unwrap();
+            assert_eq!(requests.len(), 3);
+            let rejected = requests[1].1.to_string();
+            let retried = requests[2].1.to_string();
+            assert!(rejected.contains(&text));
+            assert!(!retried.contains(&text));
+            assert!(retried.len() < rejected.len());
+            assert!(retried.contains("Keep the mission."));
+            assert!(retried.contains("call_old"));
+            assert!(rejected.contains("Retain the steer"));
+            assert!(retried.contains("Retain the steer"));
+        }
+    }
+}
+
 /// The server refuses the named choice, then `required`, then accepts.
 fn correction_replies(stop: impl Fn() -> Response, rejection: &'static str) -> Vec<Response> {
     vec![
@@ -880,21 +977,29 @@ async fn responses_incomplete_has_no_replay_or_tool_calls() {
 #[tokio::test]
 async fn responses_stops_locally_when_remaining_budget_is_below_provider_minimum() {
     let protocol = Protocol::Responses;
-    for (total, expected_requests) in [(41, 1), (42, 2)] {
+    let prompt = "Read the memo";
+    for output_room in [15, 16] {
         let success = sse(protocol.events(protocol.text().into_iter().chain([
             json!({"type":"response.completed","response":{"status":"completed",
                 "usage":{"input_tokens":12,"output_tokens":4}}}),
         ])));
-        let mock = Mock::start(protocol, vec![protocol.tool_turn(), success]).await;
+        let mock = Mock::start(protocol, vec![success]).await;
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let policy = ReadPolicy::compile(&root, None, Some(Preset::ReadOnly), None, &[]).unwrap();
         let registry = Registry::new(&[root], policy, json!({"type":"object"})).unwrap();
+        let tool_bytes: usize = registry
+            .definitions()
+            .map(|(_, tool)| {
+                64 + tool.name.len() + tool.description.len() + tool.parameters.to_string().len()
+            })
+            .sum();
+        let total = (32 + prompt.len() + tool_bytes).div_ceil(4) + output_room;
         let settings = Settings::resolve(
             &json!({}),
             &json!({}),
             &json!({
-                "maxOutputTokens": 16, "maxTotalTokens": total
+                "maxOutputTokens": 32, "maxTotalTokens": total
             }),
         )
         .unwrap();
@@ -905,7 +1010,7 @@ async fn responses_stops_locally_when_remaining_budget_is_below_provider_minimum
                 Work {
                     model: protocol.model().parse().unwrap(),
                     reasoning_effort: None,
-                    messages: vec![Message::User("Read the memo".into())],
+                    messages: vec![Message::User(prompt.into())],
                     submission_required: false,
                     max_corrections: 0,
                 },
@@ -915,13 +1020,12 @@ async fn responses_stops_locally_when_remaining_budget_is_below_provider_minimum
             )
             .await;
         let requests = mock.requests.lock().unwrap();
-        assert_eq!(requests.len(), expected_requests);
-        assert!(requests
-            .iter()
-            .all(|(_, body, _)| body["max_output_tokens"] == 16));
-        if total == 41 {
+        if output_room == 15 {
+            assert!(requests.is_empty());
             assert!(matches!(report.outcome, Err(Failure::TokenLimit)));
         } else {
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].1["max_output_tokens"], 16);
             assert!(report.outcome.is_ok(), "{:?}", report.outcome);
         }
     }

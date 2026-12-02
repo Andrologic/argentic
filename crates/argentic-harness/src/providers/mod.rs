@@ -342,6 +342,8 @@ pub enum Chunk {
 
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub enum ProviderError {
+    #[error("Provider refused the request because the context window was exceeded")]
+    ContextWindowExceeded,
     #[error("Invalid provider request or response: {0}")]
     Invalid(String),
     #[error("Provider transport: {0}")]

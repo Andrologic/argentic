@@ -32,12 +32,16 @@ fn submit(id: &str, results: Value) -> Chunk {
 }
 
 fn end(finish: Finish) -> Chunk {
+    end_with_prompt_usage(finish, 10)
+}
+
+fn end_with_prompt_usage(finish: Finish, prompt_tokens: u64) -> Chunk {
     Chunk::End {
         finish,
         usage: Some(Usage {
             cache_read_tokens: 0,
             cache_creation_tokens: 0,
-            prompt_tokens: 10,
+            prompt_tokens,
             completion_tokens: 5,
         }),
     }
@@ -473,7 +477,7 @@ async fn compaction_reserves_tokens_for_the_next_agent_request() {
                     submit("done", json!({"answer":42})),
                     Finish::ToolCalls,
                     3960,
-                    255,
+                    32,
                 )
             };
             Ok(Box::pin(futures::stream::iter([
@@ -575,7 +579,7 @@ async fn compaction_leaves_history_intact_when_the_summary_finishes_at_its_limit
     work.messages
         .extend(recorded_tool_turn("old", "earlier evidence".into()));
     work.messages
-        .extend(recorded_tool_turn("recent", "x".repeat(40_000)));
+        .extend(recorded_tool_turn("recent", "x".repeat(26_000)));
     let initial = work.messages.clone();
     let (_, steer) = mpsc::channel(1);
     let report = harness
@@ -587,14 +591,8 @@ async fn compaction_leaves_history_intact_when_the_summary_finishes_at_its_limit
 }
 
 #[tokio::test]
-async fn compaction_skips_an_incomplete_tool_exchange() {
-    let (_dir, harness) = fixture(
-        vec![vec![
-            submit("done", json!({"answer":42})),
-            end(Finish::ToolCalls),
-        ]],
-        json!({"compaction":{"keepRecentTurns":1}}),
-    );
+async fn overfull_context_with_an_incomplete_tool_exchange_is_not_sent() {
+    let (_dir, harness) = fixture(vec![], json!({"compaction":{"keepRecentTurns":1}}));
     let mut work = work(true);
     let [unanswered, _] = recorded_tool_turn("unanswered", String::new());
     work.messages.push(unanswered);
@@ -606,7 +604,7 @@ async fn compaction_skips_an_incomplete_tool_exchange() {
         .with_context_window(Some(8192))
         .run(work, &(), steer, CancellationToken::new())
         .await;
-    assert!(report.outcome.is_ok(), "{:?}", report.outcome);
+    assert!(matches!(report.outcome, Err(Failure::ContextWindowLimit)));
     assert_eq!(&report.messages[..initial.len()], &initial);
 }
 
@@ -906,9 +904,9 @@ async fn token_limit_is_checked_before_tools_execute() {
     let (_dir, harness) = fixture(
         vec![vec![
             call("read", "read", json!({"path":"notes.txt"})),
-            end(Finish::ToolCalls),
+            end_with_prompt_usage(Finish::ToolCalls, 4092),
         ]],
-        json!({"maxTotalTokens":14}),
+        json!({"maxTotalTokens":4096}),
     );
     let (_, steer) = mpsc::channel(4);
     let trace = Trace::default();
@@ -1461,7 +1459,7 @@ fn delegation_fixture(turns: Vec<Vec<Chunk>>, limits: Value) -> (tempfile::TempD
 
 #[tokio::test]
 async fn child_budget_exhaustion_stops_the_parent_tool_batch() {
-    for token_limit in [29, 30] {
+    for token_limit in [4095, 4096] {
         let (_dir, harness) = delegation_fixture(
             vec![
                 vec![
@@ -1469,7 +1467,10 @@ async fn child_budget_exhaustion_stops_the_parent_tool_batch() {
                     submit("submit", json!({"answer":42})),
                     end(Finish::ToolCalls),
                 ],
-                vec![Chunk::Text("Child reply".into()), end(Finish::Stop)],
+                vec![
+                    Chunk::Text("Child reply".into()),
+                    end_with_prompt_usage(Finish::Stop, 4076),
+                ],
             ],
             json!({"maxTotalTokens":token_limit}),
         );
@@ -1534,12 +1535,12 @@ async fn review_total_overrun_stops_the_batch_after_a_refusal() {
             .unwrap()
             .with_authorizer(review.clone()),
     );
-    for (limit, exceeded) in [(60, true), (65, false)] {
+    for (limit, exceeded) in [(4091, true), (4096, false)] {
         let harness = Harness::new(
             Arc::new(scripted(vec![vec![
                 call("reviewed", "delegate", json!({"task":"Inspect a fixture"})),
                 submit("submit", json!({"answer":42})),
-                end(Finish::ToolCalls),
+                end_with_prompt_usage(Finish::ToolCalls, 4041),
             ]])),
             registry.clone(),
             Settings::resolve(&json!({}), &json!({}), &json!({"maxTotalTokens":limit})).unwrap(),
@@ -1582,9 +1583,12 @@ async fn failed_batch_retains_completed_tool_results() {
                 submit("submit", json!({"answer":42})),
                 end(Finish::ToolCalls),
             ],
-            vec![Chunk::Text("Child reply".into()), end(Finish::Stop)],
+            vec![
+                Chunk::Text("Child reply".into()),
+                end_with_prompt_usage(Finish::Stop, 4076),
+            ],
         ],
-        json!({"maxTotalTokens":30}),
+        json!({"maxTotalTokens":4096}),
     );
     let (_, steer) = mpsc::channel(1);
     let report = harness
@@ -1622,7 +1626,7 @@ async fn child_local_turn_limit_is_a_recoverable_tool_error() {
         submit("submit", json!({"answer":42})),
         end(Finish::ToolCalls),
     ]);
-    let (_dir, harness) = delegation_fixture(turns, json!({"maxTurns":10, "maxTotalTokens":200}));
+    let (_dir, harness) = delegation_fixture(turns, json!({"maxTurns":10, "maxTotalTokens":4096}));
     let trace = Trace::default();
     let (_, steer) = mpsc::channel(1);
     let report = harness
@@ -1652,7 +1656,7 @@ async fn child_provider_failure_that_exhausts_tokens_blocks_parent_submission() 
             ],
             vec![end(Finish::Filtered)],
         ],
-        json!({"maxTotalTokens":100}),
+        json!({"maxTotalTokens":4096}),
     );
     let trace = Trace::default();
     let (_, steer) = mpsc::channel(1);
@@ -1772,6 +1776,31 @@ async fn steer_is_not_acknowledged_or_retained_when_the_next_request_fails() {
         .messages
         .contains(&Message::User("steer to retry".into())));
     assert!(trace.0.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn context_limit_counts_steer_without_acknowledging_an_unsent_request() {
+    let (_dir, harness) = fixture(
+        vec![vec![end(Finish::Stop)]],
+        json!({"compaction":{"enabled":false}}),
+    );
+    let (send, steer) = mpsc::channel(1);
+    let (consumed, receipt) = oneshot::channel();
+    let message = "steer".repeat(8000);
+    send.try_send(Steer {
+        reference: None,
+        id: "offer".into(),
+        message: message.clone(),
+        consumed,
+    })
+    .unwrap();
+    let report = harness
+        .with_context_window(Some(8192))
+        .run(work(false), &(), steer, CancellationToken::new())
+        .await;
+    assert!(matches!(report.outcome, Err(Failure::ContextWindowLimit)));
+    assert!(receipt.await.is_err());
+    assert!(!report.messages.contains(&Message::User(message)));
 }
 
 #[tokio::test]

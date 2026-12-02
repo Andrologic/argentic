@@ -61,6 +61,8 @@ pub enum Failure {
     TurnLimit,
     #[error("Token limit reached")]
     TokenLimit,
+    #[error("The request does not fit the configured model context window")]
+    ContextWindowLimit,
     #[error("Instance conversation exceeds the history limit")]
     HistoryLimit,
     #[error("Provider omitted usage while a total token limit was active")]
@@ -86,6 +88,18 @@ pub struct RunReport {
     pub physical_end: PhysicalEnd,
     pub artifacts: Vec<Artifact>,
     pub messages: Vec<Message>,
+    publication_reports: Option<Arc<crate::tools::PublicationReportStore>>,
+}
+
+impl RunReport {
+    /// Returns reports from the workers that have finished so far.
+    /// Wait for physical shutdown first to collect reports after a forced Stop.
+    pub fn publication_failures(&self) -> crate::tools::PublicationFailures {
+        self.publication_reports
+            .as_ref()
+            .map(|store| store.snapshot())
+            .unwrap_or_default()
+    }
 }
 
 /// Local shutdown status. Only the host can turn confirmed shutdown into
@@ -517,6 +531,7 @@ impl Harness {
                 },
                 artifacts: instance.artifacts,
                 messages: work.messages,
+                publication_reports: instance.output.publication_report_store(),
             }
         })
     }
@@ -713,23 +728,50 @@ impl Instance<'_> {
                 }
                 extensions_ready = true;
             }
-            let tool_bytes = compaction::tool_bytes(&definitions)
-                .saturating_add(self.plan_context.as_ref().map_or(0, String::len));
+            let tool_bytes = compaction::tool_bytes(&definitions);
+            let compaction_bytes =
+                tool_bytes.saturating_add(self.plan_context.as_ref().map_or(0, String::len));
             let charged = self
-                .compact(turn, work, tool_bytes, remaining, max_output)
+                .compact(turn, work, compaction_bytes, remaining, max_output, false)
                 .await;
-            let remaining = self.account(charged)?;
-            let max_output = u64::from(settings.limit("maxOutputTokens"))
-                .min(remaining.unwrap_or(u64::MAX)) as u32;
-            if max_output < min_output {
-                return Err(Failure::TokenLimit);
-            }
+            let mut remaining = self.account(charged)?;
             if turn > 1 && compaction::history_bytes(&work.messages) > compaction::MAX_HISTORY_BYTES
             {
                 return Err(Failure::HistoryLimit);
             }
             self.response_text_start = Some(self.text.len());
-            let response = self.request(turn, work, &definitions, max_output).await;
+            let request_deadline = tokio::time::Instant::now()
+                + Duration::from_millis(u64::from(settings.limit("maxTurnMs")));
+            let mut response = self
+                .request(turn, work, &definitions, tool_bytes, remaining)
+                .await;
+            if matches!(
+                response,
+                Err(Failure::Provider(ProviderError::ContextWindowExceeded))
+            ) && self.delivery.status() == DeliveryStatus::NotDelivered
+            {
+                response = tokio::time::timeout_at(request_deadline, async {
+                    if tokio::time::Instant::now() >= request_deadline {
+                        return Err(ProviderError::TurnTimeout.into());
+                    }
+                    let before = compaction::history_bytes(&work.messages);
+                    let charged = self
+                        .compact(turn, work, compaction_bytes, remaining, max_output, true)
+                        .await;
+                    remaining = self.account(charged)?;
+                    if compaction::history_bytes(&work.messages) < before {
+                        if tokio::time::Instant::now() >= request_deadline {
+                            return Err(ProviderError::TurnTimeout.into());
+                        }
+                        self.request(turn, work, &definitions, tool_bytes, remaining)
+                            .await
+                    } else {
+                        response
+                    }
+                })
+                .await
+                .unwrap_or(Err(ProviderError::TurnTimeout.into()));
+            }
             self.persist_steer(&mut work.messages);
             let response = match response {
                 Ok(response) => response,
@@ -741,7 +783,7 @@ impl Instance<'_> {
             self.account(compaction::token_charge(
                 response.usage,
                 remaining,
-                max_output,
+                response.max_output_tokens,
             ))?;
             let finish = response.finish;
             let calls = response.calls;
@@ -932,7 +974,8 @@ impl Instance<'_> {
         turn: u32,
         work: &mut Work,
         definitions: &[ToolDefinition],
-        max_output_tokens: u32,
+        tool_bytes: usize,
+        remaining: Option<u64>,
     ) -> Result<Response, Failure> {
         let mut messages = Cow::Borrowed(work.messages.as_slice());
         for hook in &self.harness.hooks {
@@ -967,6 +1010,27 @@ impl Instance<'_> {
             }
         }
         self.active()?;
+        let min_output_tokens = u64::from(self.harness.provider.min_output_tokens());
+        let mut output_room = u64::from(self.harness.settings.limit("maxOutputTokens"));
+        let input = if self.harness.context_window.is_some() || remaining.is_some() {
+            compaction::estimated_input_tokens(messages.messages, tool_bytes) as u64
+        } else {
+            0
+        };
+        if let Some(window) = self.harness.context_window {
+            let room = u64::from(window).saturating_sub(input);
+            if room < min_output_tokens {
+                return Err(Failure::ContextWindowLimit);
+            }
+            output_room = output_room.min(room);
+        }
+        if let Some(remaining) = remaining {
+            output_room = output_room.min(remaining.saturating_sub(input));
+        }
+        if output_room < min_output_tokens {
+            return Err(Failure::TokenLimit);
+        }
+        let max_output_tokens = output_room as u32;
         // An admitted steer may request other tools. Otherwise, force the
         // result tool by name when armed. The HTTP layer applies the fallback
         // reached in this attempt and keeps the full tool list to restore.
@@ -1016,6 +1080,12 @@ impl Instance<'_> {
         if opened.is_ok() {
             // Providers which return a stream directly have accepted the turn.
             delivery.report(DeliveryStatus::Accepted);
+        } else if matches!(opened, Err(ProviderError::ContextWindowExceeded))
+            && delivery.status() == DeliveryStatus::NotDelivered
+        {
+            // Keep the offer until the compacted request attempts admission
+            // again or the work settles an undelivered steer.
+            return Err(ProviderError::ContextWindowExceeded.into());
         }
         self.settle_steer().await?;
         let mut stream = opened?;
@@ -1109,6 +1179,7 @@ impl Instance<'_> {
                                 refused,
                                 finish,
                                 usage,
+                                max_output_tokens,
                             })
                         }
                     }
@@ -1462,6 +1533,7 @@ struct Response {
     refused: HashSet<String>,
     finish: Finish,
     usage: Option<crate::providers::Usage>,
+    max_output_tokens: u32,
 }
 
 const CREDENTIAL_ARGUMENTS: &str =
