@@ -11,6 +11,7 @@ use tokio::sync::{oneshot, watch};
 use tokio::task::{AbortHandle, JoinHandle};
 
 type ProcessResult = Result<(ExitStatus, String), String>;
+type JoinReceiver = watch::Receiver<Option<Result<(), String>>>;
 
 // Spawned tasks do not inherit this scope: a request ID alone cannot attest
 // that the caller is the owned parent future.
@@ -60,10 +61,10 @@ impl JoinedOwnedAgent030 {
 
 fn agent_binding030(
     attempt: &crate::agsdl_host_flow030::FlowWorkAttempt030,
-) -> Result<String, String> {
+) -> Result<[u8; 32], String> {
     use sha2::{Digest, Sha256};
     let raw = serde_json::to_vec(attempt).map_err(|_| "Cannot encode native agent binding")?;
-    Ok(format!("{:x}", Sha256::digest(raw)))
+    Ok(Sha256::digest(raw).into())
 }
 impl OwnedOperationPermit030 {
     #[cfg(test)]
@@ -87,6 +88,7 @@ impl OwnedOperationPermit030 {
         let parent = guard
             .requests
             .get(&self.parent_request_id)
+            .and_then(Entry::active)
             .ok_or("Owned parent is absent.")?;
         if parent.cancelled
             || parent
@@ -108,7 +110,11 @@ impl OwnedOperationPermit030 {
         let Ok(mut entries) = entries.lock() else {
             return;
         };
-        let Some(parent) = entries.requests.get_mut(&self.parent_request_id) else {
+        let Some(parent) = entries
+            .requests
+            .get_mut(&self.parent_request_id)
+            .and_then(Entry::active_mut)
+        else {
             return;
         };
         if parent
@@ -154,11 +160,63 @@ struct StreamRegistry {
     unjoined_flow: BTreeSet<String>,
 }
 
-struct Entry {
+enum Entry {
+    Fenced,
+    Active(Box<ActiveEntry>),
+    Finished {
+        agent_binding030: Option<[u8; 32]>,
+        error: Option<Box<str>>,
+    },
+}
+
+impl Entry {
+    fn active(&self) -> Option<&ActiveEntry> {
+        match self {
+            Self::Active(entry) => Some(entry),
+            _ => None,
+        }
+    }
+
+    fn active_mut(&mut self) -> Option<&mut ActiveEntry> {
+        match self {
+            Self::Active(entry) => Some(entry),
+            _ => None,
+        }
+    }
+
+    fn agent_binding030(&self) -> Option<[u8; 32]> {
+        match self {
+            Self::Active(entry) => entry.agent_binding030,
+            Self::Finished {
+                agent_binding030, ..
+            } => *agent_binding030,
+            Self::Fenced => None,
+        }
+    }
+
+    fn join_receiver(&mut self, cancel: bool) -> Result<Option<JoinReceiver>, String> {
+        match self {
+            Self::Active(entry) => {
+                if cancel {
+                    entry.cancelled = true;
+                    if let Some(abort) = &entry.abort {
+                        abort.abort();
+                    }
+                }
+                Ok(Some(entry.finished.clone()))
+            }
+            Self::Finished {
+                error: Some(error), ..
+            } => Err(error.to_string()),
+            Self::Fenced | Self::Finished { error: None, .. } => Ok(None),
+        }
+    }
+}
+
+struct ActiveEntry {
     abort: Option<AbortHandle>,
-    finished: watch::Receiver<Option<Result<(), String>>>,
+    finished: JoinReceiver,
     cleanups: Vec<JoinHandle<Result<(), String>>>,
-    admitted: bool,
     cancelled: bool,
     operations030: HashMap<String, OwnedOperation030>,
     operations030_bytes: usize,
@@ -169,7 +227,7 @@ struct Entry {
         String,
         String,
     )>,
-    agent_binding030: Option<String>,
+    agent_binding030: Option<[u8; 32]>,
 }
 
 pub(crate) struct CleanupOwner<'a> {
@@ -182,6 +240,7 @@ impl CleanupOwner<'_> {
         self.registry
             .requests
             .get_mut(self.request_id)
+            .and_then(Entry::active_mut)
             .expect("reserved cleanup owner")
             .cleanups
             .push(worker);
@@ -207,6 +266,7 @@ impl StreamTasks {
             .unwrap()
             .requests
             .values()
+            .filter_map(Entry::active)
             .map(|entry| entry.operations030.len())
             .sum()
     }
@@ -236,9 +296,9 @@ impl StreamTasks {
         let parent = entries
             .requests
             .get(request_id)
+            .and_then(Entry::active)
             .ok_or("Owned parent is absent")?;
-        if !parent.admitted
-            || parent.cancelled
+        if parent.cancelled
             || parent
                 .abort
                 .as_ref()
@@ -252,7 +312,7 @@ impl StreamTasks {
                     attempt.agent().to_owned(),
                     attempt.provider_attempt_id().to_owned(),
                 ))
-            || parent.agent_binding030.as_deref() != Some(agent_binding030(attempt)?.as_str())
+            || parent.agent_binding030 != Some(agent_binding030(attempt)?)
         {
             return Err("Owned parent attribution differs".into());
         }
@@ -345,7 +405,7 @@ impl StreamTasks {
             String,
             String,
         )>,
-        agent_binding030: Option<String>,
+        agent_binding030: Option<[u8; 32]>,
         work: F,
     ) -> Result<(), String>
     where
@@ -371,9 +431,8 @@ impl StreamTasks {
         }
         entries.requests.insert(
             request_id.clone(),
-            Entry {
+            Entry::Active(Box::new(ActiveEntry {
                 abort: Some(handle.abort_handle()),
-                admitted: true,
                 finished: receiver,
                 cleanups: Vec::new(),
                 cancelled: false,
@@ -382,7 +441,7 @@ impl StreamTasks {
                 owner030,
                 work030,
                 agent_binding030,
-            },
+            })),
         );
         let registry = self.clone();
         // The supervisor owns the JoinHandle even if the cancellation caller
@@ -399,6 +458,7 @@ impl StreamTasks {
                 Ok(mut entries) => entries
                     .requests
                     .get_mut(&request_id)
+                    .and_then(Entry::active_mut)
                     .map(|entry| {
                         entry.abort = None;
                         // Only the request tombstone and completion receipt survive
@@ -424,13 +484,26 @@ impl StreamTasks {
                     result = Err(error);
                 }
             }
-            if result.is_ok() && request_id.starts_with("flow030:") {
-                match registry.entries.lock() {
-                    Ok(mut entries) => {
+            // Replace the live allocation before waking subscribers. A late
+            // waiter reads the same result directly from the compact receipt.
+            match registry.entries.lock() {
+                Ok(mut entries) => {
+                    let entry = entries
+                        .requests
+                        .get_mut(&request_id)
+                        .expect("owned request retained until process exit");
+                    *entry = Entry::Finished {
+                        agent_binding030: entry.agent_binding030(),
+                        error: result
+                            .as_ref()
+                            .err()
+                            .map(|message| Box::<str>::from(message.as_str())),
+                    };
+                    if result.is_ok() {
                         entries.unjoined_flow.remove(&request_id);
                     }
-                    Err(_) => result = Err("Stream registry poisoned".into()),
                 }
+                Err(_) => result = Err("Stream registry poisoned".into()),
             }
             finished.send_replace(Some(result));
         });
@@ -478,9 +551,9 @@ impl StreamTasks {
         let parent = entries
             .requests
             .get_mut(request_id)
+            .and_then(Entry::active_mut)
             .ok_or("Owned parent is absent.")?;
-        if !parent.admitted
-            || parent.cancelled
+        if parent.cancelled
             || parent
                 .abort
                 .as_ref()
@@ -625,10 +698,13 @@ impl StreamTasks {
             .requests
             .get(request_id)
             .ok_or("Stream resource has no owner")?;
-        if !entry.admitted
-            || entry.cancelled
-            || entry.abort.as_ref().is_none_or(AbortHandle::is_finished)
-        {
+        if !entry.active().is_some_and(|entry| {
+            !entry.cancelled
+                && entry
+                    .abort
+                    .as_ref()
+                    .is_some_and(|abort| !abort.is_finished())
+        }) {
             return Err("Stream resource owner has stopped or is stopping".into());
         }
         Ok(CleanupOwner {
@@ -666,7 +742,7 @@ impl StreamTasks {
             attempt.start_effect_id()
         );
         let expected = agent_binding030(attempt)?;
-        let mut finished = {
+        let finished = {
             let mut entries = self
                 .entries
                 .lock()
@@ -675,30 +751,16 @@ impl StreamTasks {
                 .requests
                 .get_mut(&request_id)
                 .ok_or("Owned parent is absent")?;
-            if !entry.admitted || entry.agent_binding030.as_deref() != Some(expected.as_str()) {
+            if entry.agent_binding030() != Some(expected) {
                 return Err("Owned parent attribution differs".into());
             }
-            if cancel {
-                entry.cancelled = true;
-                if let Some(abort) = &entry.abort {
-                    abort.abort();
-                }
-            }
-            entry.finished.clone()
+            entry.join_receiver(cancel)?
         };
-        loop {
-            if let Some(result) = finished.borrow_and_update().clone() {
-                result?;
-                return Ok(JoinedOwnedAgent030 {
-                    attempt: attempt.clone(),
-                    request_id,
-                });
-            }
-            finished
-                .changed()
-                .await
-                .map_err(|_| "Stream completion was not confirmed")?;
-        }
+        wait_for_join(finished).await?;
+        Ok(JoinedOwnedAgent030 {
+            attempt: attempt.clone(),
+            request_id,
+        })
     }
 
     #[cfg(test)]
@@ -708,6 +770,7 @@ impl StreamTasks {
             .unwrap()
             .requests
             .get(request_id)
+            .and_then(Entry::active)
             .is_some_and(|entry| entry.abort.is_some())
     }
 
@@ -727,19 +790,7 @@ impl StreamTasks {
     }
 
     pub async fn cancel_owned(&self, request_id: &str) -> Result<bool, String> {
-        let admitted = self
-            .entries
-            .lock()
-            .map_err(|_| "Stream registry poisoned")?
-            .requests
-            .get(request_id)
-            .is_some_and(|entry| entry.admitted);
-        self.cancel(request_id).await?;
-        Ok(admitted)
-    }
-
-    pub async fn cancel(&self, request_id: &str) -> Result<(), String> {
-        let mut finished = {
+        let (admitted, finished) = {
             let mut entries = self
                 .entries
                 .lock()
@@ -747,36 +798,30 @@ impl StreamTasks {
             let entry = entries
                 .requests
                 .entry(request_id.into())
-                .or_insert_with(|| {
-                    let (_, receiver) = watch::channel(Some(Ok(())));
-                    Entry {
-                        abort: None,
-                        admitted: false,
-                        finished: receiver,
-                        cleanups: Vec::new(),
-                        cancelled: true,
-                        operations030: HashMap::new(),
-                        operations030_bytes: 0,
-                        owner030: None,
-                        work030: None,
-                        agent_binding030: None,
-                    }
-                });
-            entry.cancelled = true;
-            if let Some(abort) = &entry.abort {
-                abort.abort();
-            }
-            entry.finished.clone()
+                .or_insert(Entry::Fenced);
+            (!matches!(entry, Entry::Fenced), entry.join_receiver(true)?)
         };
-        loop {
-            if let Some(result) = finished.borrow_and_update().clone() {
-                return result;
-            }
-            finished
-                .changed()
-                .await
-                .map_err(|_| "Stream completion was not confirmed")?;
+        wait_for_join(finished).await?;
+        Ok(admitted)
+    }
+
+    pub async fn cancel(&self, request_id: &str) -> Result<(), String> {
+        self.cancel_owned(request_id).await.map(|_| ())
+    }
+}
+
+async fn wait_for_join(finished: Option<JoinReceiver>) -> Result<(), String> {
+    let Some(mut finished) = finished else {
+        return Ok(());
+    };
+    loop {
+        if let Some(result) = finished.borrow_and_update().clone() {
+            return result;
         }
+        finished
+            .changed()
+            .await
+            .map_err(|_| "Stream completion was not confirmed")?;
     }
 }
 
@@ -836,6 +881,7 @@ mod tests {
             .unwrap()
             .requests
             .get_mut(&request_id)
+            .and_then(Entry::active_mut)
             .unwrap()
             .cleanups
             .push(tokio::spawn(async {
@@ -851,7 +897,9 @@ mod tests {
         .err()
         .expect("foreign attribution cannot produce a witness");
         assert_eq!(foreign_error, "Owned parent attribution differs");
-        assert!(!registry.entries.lock().unwrap().requests[&request_id].cancelled);
+        assert!(registry.entries.lock().unwrap().requests[&request_id]
+            .active()
+            .is_some_and(|entry| !entry.cancelled));
 
         for _ in 0..2 {
             let cleanup_error = tokio::time::timeout(
@@ -866,15 +914,15 @@ mod tests {
         }
         let entries = registry.entries.lock().unwrap();
         assert_eq!(entries.requests.len(), 1);
-        let tombstone = &entries.requests[&request_id];
-        assert!(tombstone.admitted && tombstone.cancelled && tombstone.abort.is_none());
-        assert!(tombstone.cleanups.is_empty());
-        assert!(tombstone.operations030.is_empty());
-        assert!(tombstone.owner030.is_none() && tombstone.work030.is_none());
-        assert_eq!(
-            tombstone.finished.borrow().as_ref(),
-            Some(&Err("synthetic cleanup failure".to_string()))
-        );
+        let Entry::Finished {
+            agent_binding030: binding,
+            error,
+        } = &entries.requests[&request_id]
+        else {
+            panic!("expected a compact failed join receipt");
+        };
+        assert_eq!(*binding, Some(agent_binding030(&attempt).unwrap()));
+        assert_eq!(error.as_deref(), Some("synthetic cleanup failure"));
         drop(entries);
         assert_eq!(
             registry
@@ -979,7 +1027,7 @@ mod tests {
         rx.await.unwrap();
         {
             let entries = registry.entries.lock().unwrap();
-            let stored = &entries.requests["parent"].operations030["operation"];
+            let stored = &entries.requests["parent"].active().unwrap().operations030["operation"];
             assert_eq!(stored.request_json, r#"{"value":1e0}"#);
             assert_eq!(stored.provider_attempt_id, "attempt");
         }
@@ -1021,7 +1069,7 @@ mod tests {
         observed.await.unwrap();
         let mut completion = {
             let entries = registry.entries.lock().unwrap();
-            let active = &entries.requests["parent"];
+            let active = entries.requests["parent"].active().unwrap();
             assert_eq!(active.operations030.len(), 2);
             assert!(active.operations030_bytes > 131_072);
             assert!(active.owner030.is_some() && active.work030.is_some());
@@ -1042,12 +1090,13 @@ mod tests {
         assert_eq!(completion.borrow().as_ref(), Some(&Ok(())));
         {
             let entries = registry.entries.lock().unwrap();
-            let tombstone = &entries.requests["parent"];
-            assert!(tombstone.admitted && tombstone.abort.is_none());
-            assert!(tombstone.operations030.is_empty());
-            assert_eq!(tombstone.operations030.capacity(), 0);
-            assert_eq!(tombstone.operations030_bytes, 0);
-            assert!(tombstone.owner030.is_none() && tombstone.work030.is_none());
+            assert!(matches!(
+                entries.requests["parent"],
+                Entry::Finished {
+                    agent_binding030: None,
+                    error: None
+                }
+            ));
         }
         assert!(registry.start("parent".into(), async {}).is_err());
         registry.cancel("parent").await.unwrap();
@@ -1082,8 +1131,9 @@ mod tests {
                         permit.release_committed();
                     }
                     let entries = inside.entries.lock().unwrap();
-                    assert!(entries.requests["parent"].operations030.is_empty());
-                    assert_eq!(entries.requests["parent"].operations030_bytes, 0);
+                    let active = entries.requests["parent"].active().unwrap();
+                    assert!(active.operations030.is_empty());
+                    assert_eq!(active.operations030_bytes, 0);
                     done.send(()).unwrap();
                 },
             )
@@ -1209,8 +1259,8 @@ mod tests {
         second.unwrap();
         assert!(dropped.load(Ordering::SeqCst));
         assert!(registry.entries.lock().unwrap().requests["other"]
-            .abort
-            .is_some());
+            .active()
+            .is_some_and(|entry| entry.abort.is_some()));
         registry.cancel("other").await.unwrap();
     }
 
@@ -1283,17 +1333,69 @@ mod process_tests {
             .unwrap()
             .unwrap();
         assert_eq!(unsafe { libc::kill(pid as libc::pid_t, 0) }, -1);
-        assert!(
-            registry.entries.lock().unwrap().requests["synthetic-copilot"]
-                .cleanups
-                .is_empty()
-        );
+        assert!(matches!(
+            registry.entries.lock().unwrap().requests["synthetic-copilot"],
+            Entry::Finished { error: None, .. }
+        ));
     }
 }
 
 #[cfg(test)]
 mod recovery_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn joined_agent_receipt_requires_the_original_attempt_on_retry() {
+        use crate::agsdl_host_flow030::FlowWorkAttempt030;
+
+        let tasks = StreamTasks::default();
+        let attempt = FlowWorkAttempt030::registry_fixture030("original");
+        let request = format!(
+            "flow030:{}:{}",
+            attempt.identity().system_start_id,
+            attempt.start_effect_id()
+        );
+        tasks
+            .start_agent030(request.clone(), &attempt, async {})
+            .unwrap();
+        let first = tasks.join_agent030(&attempt, false).await.unwrap();
+        let repeated = tasks.join_agent030(&attempt, true).await.unwrap();
+        assert_eq!(first.request_id(), &request);
+        assert_eq!(repeated.request_id(), &request);
+        assert_eq!(repeated.attempt().provider_attempt_id(), "original");
+        let different = FlowWorkAttempt030::registry_fixture030("different");
+        assert!(tasks.join_agent030(&different, false).await.is_err());
+        assert!(tasks.cancel_owned(&request).await.unwrap());
+        assert!(tasks.start(request, async {}).is_err());
+    }
+
+    #[tokio::test]
+    async fn retired_request_receipts_scale_without_reopening_ids() {
+        const REQUESTS: usize = 100_000;
+        let tasks = StreamTasks::default();
+        for sequence in 0..REQUESTS {
+            let request = format!("flow030:retired-{sequence:06}:owned");
+            let admitted = sequence % 2 == 0;
+            if admitted {
+                tasks.start(request.clone(), async {}).unwrap();
+            }
+            assert_eq!(tasks.cancel_owned(&request).await.unwrap(), admitted);
+        }
+        for (request, admitted) in [
+            ("flow030:retired-000000:owned", true),
+            ("flow030:retired-000001:owned", false),
+        ] {
+            assert_eq!(tasks.cancel_owned(request).await.unwrap(), admitted);
+            assert!(tasks.start(request.into(), async {}).is_err());
+        }
+        assert!(tasks.entries.lock().unwrap().unjoined_flow.is_empty());
+        println!(
+            "retired task receipts: requests={REQUESTS} joined={} fenced={} entryBytes={}",
+            REQUESTS / 2,
+            REQUESTS / 2,
+            std::mem::size_of::<Entry>()
+        );
+    }
 
     #[tokio::test]
     async fn cleanup_attachment_closes_before_parent_join_completes() {

@@ -1783,6 +1783,76 @@ sur l’hôte Linux. `fmt` et Clippy passent. Les tests de la commande
 de contrôle de résultat avec Seatbelt requièrent macOS ARM64.
 Windows et les modèles réels restent à vérifier sur cette révision.
 
+### Mémoire des reçus de jonction
+
+Sur `4b9e560`, les entrées terminées libèrent les opérations, le
+contexte et les handles de nettoyage. Chaque entrée garde la taille
+de la structure active et un récepteur Tokio. Le même coût de
+structure s’applique à une annulation effectuée avant admission.
+
+Le registre représente désormais séparément une annulation avant
+admission, un travail actif et un reçu de jonction. Le reçu garde
+l’empreinte SHA-256 binaire de la tentative d’agent, si elle existe,
+et le message d’échec éventuel. Le registre publie ce reçu après la
+jonction des nettoyages. Les appelants déjà en attente reçoivent le
+même résultat par leur canal. Une annulation vérifie l’admission
+et choisit le résultat sous le même verrou que Start.
+
+`joined_agent_receipt_requires_the_original_attempt_on_retry`
+vérifie la jonction après la fin du parent et la répétition de son
+reçu. Une autre tentative portant le même identifiant de travail
+est refusée. `failed_cleanup_never_produces_an_agent_join_witness`
+vérifie la restitution de l’échec après la fin et sa présence dans
+l’index de récupération. Le cas de charge crée 100 000 identifiants
+sur le même registre, avec 50 000 tâches jointes et 50 000
+annulations avant admission. Il vérifie qu’un identifiant de chaque
+catégorie reste réservé et que l’index des jonctions est vide.
+
+Le test Codex `pruning_prefers_exited_processes_outside_recently_used`,
+dans `codex-rs/core/src/unified_exec/process_manager_tests.rs` à la
+révision `8727186a0a0e097f5e4496ba830f5d59c235b88c`, vérifie la priorité
+de retrait d’un processus terminé lorsque le registre est plein.
+Le parallèle porte sur le coût des données après la fin. Argentic
+compacte les reçus et réserve les identifiants jusqu’à la fin du
+processus pour empêcher les reprises tardives.
+
+```sh
+cargo +1.97.1 test --config 'profile.test.package.argentic-runtime.debug=0' \
+  --manifest-path crates/argentic-runtime/Cargo.toml --offline --locked --lib -- \
+  joined_agent_receipt_requires_the_original_attempt_on_retry \
+  failed_cleanup_never_produces_an_agent_join_witness \
+  retired_request_receipts_scale_without_reopening_ids --test-threads=1 --nocapture
+```
+
+Cinq paires d’essais alternent `4b9e560` et le correctif, avec le
+même test sous Rust 1.97.1 sur Linux ARM64. GNU `time` mesure le pic
+RSS du processus de test et sa durée totale. Le scénario exerce le
+registre en mémoire, avec zéro requête fournisseur.
+
+| Médiane des cinq essais | `4b9e560` | Version corrigée |
+| --- | ---: | ---: |
+| Taille de la structure d’une entrée | 472 octets | 56 octets |
+| Pic RSS | 141 024 Kio | 41 160 Kio |
+| Durée du scénario | 0,99 s | 0,65 s |
+| Requêtes traitées par seconde | 101 010 | 153 846 |
+
+Les pics RSS corrigés vont de 41 156 à 41 244 Kio. Ceux de la base
+vont de 140 848 à 141 108 Kio. Sur ce runner, une médiane au-dessus
+de 48 Mio sur cinq répétitions déclenche un réexamen. Le seuil
+laisse environ 19 % de marge au-dessus du pic corrigé le plus élevé.
+Le registre conserve un identifiant par requête et la mémoire
+continue donc de croître avec leur nombre. L’essai quantifie la
+réduction du coût par entrée. Le pic d’un hôte en production dépend
+aussi de ses runs, de SQLite et des intégrations. Le coût des
+lancements concurrents sous le verrou reste à mesurer.
+
+Les 54 tests ciblés passent sur Linux ARM64 avec Bubblewrap, dont
+14 tests shell, les coupures de Stop en mode exhaustif et le cas de
+concurrence à la graine `41`. Trois tests complémentaires passent
+avec le faux app-server Codex Python sur l’hôte Linux. `fmt` et
+Clippy passent. macOS, Windows et les modèles réels restent à
+vérifier sur cette révision.
+
 ### Ressources du superviseur après la fin
 
 Sur `e53bbf1`, le registre relâche le handle de la tâche à la fin du run
