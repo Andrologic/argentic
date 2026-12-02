@@ -510,6 +510,242 @@ async fn run_request_limits_keep_concurrent_runs_isolated() {
     check_stalled_argentic_streams(Some(2)).await;
 }
 
+#[tokio::test]
+async fn active_work_budget_fanout_reference() {
+    check_active_work_budget_fanout(None).await;
+}
+
+#[tokio::test]
+async fn active_work_budget_fanout_reuses_a_slot_and_stops_pending_work() {
+    check_active_work_budget_fanout(NonZeroU32::new(2)).await;
+}
+
+async fn check_active_work_budget_fanout(limit: Option<NonZeroU32>) {
+    const FANOUT: usize = 8;
+    let mut server = Server::start().await;
+    let mut doc = document();
+    let branches: Vec<_> = (0..FANOUT).map(|id| format!("branch-{id}")).collect();
+    let mut steps = serde_json::Map::new();
+    for branch in &branches {
+        steps.insert(
+            branch.clone(),
+            json!({"type":"agent","agent":"worker","instance":"new","prompt":branch}),
+        );
+    }
+    steps.insert(
+        "lead".into(),
+        json!({"type":"agent","agent":"worker","instance":"new","next":branches}),
+    );
+    doc["flow"] = json!({"entry":"lead","steps":steps});
+    let fixture = Fixture::new(&doc.to_string());
+    let host = open(&fixture, false)
+        .await
+        .with_argentic(server.config(None))
+        .unwrap();
+    let host = match limit {
+        Some(limit) => host.with_max_active_work_per_run(limit),
+        None => host,
+    };
+    let expected_active = limit.map_or(FANOUT, |limit| limit.get() as usize);
+    let run = start(&host).await;
+    let lead = server.next().await;
+    let mut provider_bytes = lead.body.to_string().len();
+    let admitted_at = tokio::time::Instant::now();
+    submit_done(lead);
+
+    let system = &run.receipt.identity.system_start_id;
+    let count_pending = || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM engine_flow030_outbox WHERE system_id=?
+             AND status='pending' AND json_extract(effect_json,'$.kind.kind')='start'",
+        )
+        .bind(system)
+        .fetch_one(&host.pool)
+    };
+    let count_admitted = || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM engine_flow030_handoffs h
+             JOIN engine_flow030_outbox o USING(system_id,invocation_id,effect_id)
+             WHERE o.system_id=? AND json_extract(o.effect_json,'$.kind.kind')='start'",
+        )
+        .bind(system)
+        .fetch_one(&host.pool)
+    };
+    let block = |request: Request| {
+        let (dropped, observed) = oneshot::channel::<()>();
+        let body = futures::stream::once(async move {
+            let _marker = dropped;
+            std::future::pending::<std::io::Result<String>>().await
+        });
+        request.send(StatusCode::OK, Body::from_stream(body), "text/event-stream");
+        observed
+    };
+    let first = server.next().await;
+    provider_bytes += first.body.to_string().len();
+    let mut blocked = Vec::new();
+    for _ in 1..expected_active {
+        let request = server.next().await;
+        provider_bytes += request.body.to_string().len();
+        blocked.push(block(request));
+    }
+    let admission_ms = admitted_at.elapsed().as_millis();
+    assert_eq!(
+        count_pending().await.unwrap(),
+        (FANOUT - expected_active) as i64
+    );
+    assert_eq!(
+        count_admitted().await.unwrap(),
+        (1 + expected_active) as i64
+    );
+    assert!(!server.has_pending_request());
+
+    let reused_at = tokio::time::Instant::now();
+    submit_done(first);
+    let still_pending = if limit.is_some() {
+        let next = server.next().await;
+        provider_bytes += next.body.to_string().len();
+        blocked.push(block(next));
+        FANOUT - expected_active - 1
+    } else {
+        0
+    };
+    let work_result_count = || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM engine_flow030_events WHERE system_id=?
+             AND json_type(event_json,'$.kind.WorkResult')='object' AND receipt_json IS NOT NULL",
+        )
+        .bind(system)
+        .fetch_one(&host.pool)
+    };
+    until(async || work_result_count().await.unwrap() == 2).await;
+    let reuse_ms = reused_at.elapsed().as_millis();
+    assert_eq!(count_pending().await.unwrap(), still_pending as i64);
+    let stop_at = tokio::time::Instant::now();
+    host.stop(EngineStopRequest {
+        request_id: "stop-fanout".into(),
+        system_start_id: system.clone(),
+        activation_id: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(finish(&host, &run).await["verdict"], "cancelled");
+    let stop_ms = stop_at.elapsed().as_millis();
+    for stream in blocked {
+        assert!(tokio::time::timeout(WAIT_FOR, stream)
+            .await
+            .unwrap()
+            .is_err());
+    }
+    let no_admissions: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM engine_flow030_no_admissions WHERE system_id=?")
+            .bind(system)
+            .fetch_one(&host.pool)
+            .await
+            .unwrap();
+    assert_eq!(no_admissions, still_pending as i64);
+    assert_eq!(count_pending().await.unwrap(), 0);
+    assert_eq!(
+        count_admitted().await.unwrap(),
+        (1 + FANOUT - still_pending) as i64
+    );
+    assert!(!server.has_pending_request());
+    close(&host).await;
+    println!(
+        "work fanout: branches={FANOUT} peakActive={expected_active} withdrawn={no_admissions} admissionMs={admission_ms} completionMs={reuse_ms} stopMs={stop_ms} providerBytes={provider_bytes}",
+    );
+}
+
+#[tokio::test]
+async fn active_work_budget_steers_running_work_before_a_deferred_start() {
+    let mut server = Server::start().await;
+    let mut doc = document();
+    doc.as_object_mut().unwrap().remove("flow");
+    let fixture = Fixture::new(&doc.to_string());
+    let host = open(&fixture, false)
+        .await
+        .with_argentic(server.config(None))
+        .unwrap()
+        .with_max_active_work_per_run(NonZeroU32::MIN);
+    let run = host
+        .start_with_harnesses("start".into(), None, &opt_in())
+        .await
+        .unwrap();
+    let scope = api::RuntimeProjectionScope030 {
+        system_start_id: run.receipt.identity.system_start_id.clone(),
+        source: run.capture.source.clone(),
+        snapshot_id: run.receipt.identity.snapshot_id,
+    };
+    let deliver = |instance: &str, delivery: &str, prompt: &str| {
+        host.deliver(api::DeliveryRequest030 {
+            scope: scope.clone(),
+            delivery_id: prompt.into(),
+            agent_name: "worker".into(),
+            instance: Some(instance.into()),
+            delivery: delivery.into(),
+            message_json: json!({"prompt":prompt}).to_string(),
+        })
+    };
+    deliver("alpha", "queue", "Alpha work").await.unwrap();
+    let alpha = server.next().await;
+    assert!(alpha.body["messages"].to_string().contains("Alpha work"));
+    deliver("beta", "queue", "Beta work").await.unwrap();
+    deliver("beta", "steer", "Beta queued signal")
+        .await
+        .unwrap();
+    deliver("alpha", "steer", "Alpha live signal")
+        .await
+        .unwrap();
+
+    async fn receive_signal(
+        server: &mut Server,
+        mut request: Request,
+        signal: &str,
+        foreign_work: &str,
+    ) -> Request {
+        for _ in 0..10 {
+            let messages = request.body["messages"].to_string();
+            assert!(!messages.contains(foreign_work));
+            if messages.contains(signal) {
+                return request;
+            }
+            request.tool("list", json!({}));
+            request = server.next().await;
+        }
+        panic!("signal {signal} did not reach its work");
+    }
+
+    let alpha = receive_signal(&mut server, alpha, "Alpha live signal", "Beta work").await;
+    let pending: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM engine_flow030_outbox WHERE system_id=? AND status='pending'
+         AND json_extract(effect_json,'$.kind.kind')='steer'
+         AND instr(json_extract(effect_json,'$.kind.messageJson'),'Beta queued signal')>0",
+    )
+    .bind(&scope.system_start_id)
+    .fetch_one(&host.pool)
+    .await
+    .unwrap();
+    assert_eq!(pending, 1);
+    submit_done(alpha);
+    let beta = server.next().await;
+    assert!(beta.body["messages"].to_string().contains("Beta work"));
+    let beta = receive_signal(&mut server, beta, "Beta queued signal", "Alpha work").await;
+    submit_done(beta);
+    until(async || {
+        let finished: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM engine_flow030_events WHERE system_id=?
+             AND json_type(event_json,'$.kind.WorkResult')='object' AND receipt_json IS NOT NULL",
+        )
+        .bind(&scope.system_start_id)
+        .fetch_one(&host.pool)
+        .await
+        .unwrap();
+        finished == 2
+    })
+    .await;
+    host.shutdown(&[scope.system_start_id]).await.unwrap();
+    host.close().await.unwrap();
+}
+
 async fn check_stalled_argentic_streams(run_limit: Option<u32>) {
     const STALLED: usize = 8;
     const FAST: usize = 6;

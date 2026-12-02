@@ -97,6 +97,7 @@ pub(crate) type SteerDeliveryPort030 = Arc<
                 FlowWorkAttempt030,
                 crate::agsdl_host_steer030::SteerSender030,
             )>,
+            bool,
         ) -> BoxFuture<'static, Result<bool>>
         + Send
         + Sync,
@@ -213,16 +214,22 @@ pub(crate) fn native_steer_port030(
     app: Option<HostState>,
     pool: SqlitePool,
 ) -> SteerDeliveryPort030 {
-    Arc::new(move |effect, recipient| {
+    Arc::new(move |effect, recipient, starts_allowed| {
         let (app, pool) = (app.clone(), pool.clone());
         let task = tokio::spawn(async move {
             let app = app.ok_or_else(|| {
                 failure("HOST_CAPABILITY", "delivery", "Host application is absent")
             })?;
             let host = app.clone();
-            let Some(claim) =
-                flow::claim_expected(host.flow030(), &host, &pool, &effect.identity, &effect.id)
-                    .await?
+            let Some(claim) = flow::claim_expected_with_start_capacity(
+                host.flow030(),
+                &host,
+                &pool,
+                &effect.identity,
+                &effect.id,
+                starts_allowed,
+            )
+            .await?
             else {
                 return Ok(true);
             };
@@ -418,6 +425,9 @@ pub(crate) trait EffectDriver030: Send {
     fn owns_effect(&self, _id: &str) -> bool {
         false
     }
+    fn starts_allowed(&self) -> bool {
+        true
+    }
     fn start_agent(&mut self, effect: FlowEffect030) -> BoxFuture<'_, Result<()>>;
     fn start_host(
         &mut self,
@@ -436,6 +446,7 @@ pub(crate) trait EffectDriver030: Send {
 pub(crate) fn next_effect030(
     inspection: &NativeFlowInspection030,
     owns: impl Fn(&str) -> bool,
+    starts_allowed: bool,
 ) -> Result<Option<FlowEffect030>> {
     let mut next = None;
     for row in &inspection.flow.effects {
@@ -454,10 +465,7 @@ pub(crate) fn next_effect030(
             }
             Some("pending")
                 if !owns(&effect.id)
-                    && crate::persistence::flow_store030::eligible(
-                        &inspection.flow.state,
-                        &effect,
-                    ) =>
+                    && flow::dispatch_eligible(&inspection.flow, &effect, starts_allowed) =>
             {
                 if next.is_none() {
                     next = Some(effect);
@@ -517,7 +525,10 @@ pub(crate) async fn drain_effects030(
         if !inspection.flow.state.stopping && driver.unpark_pending() {
             return Ok(Some(inspection.flow));
         }
-        let Some(effect) = next_effect030(&inspection, |id| driver.owns_effect(id))? else {
+        let starts_allowed = driver.starts_allowed();
+        let Some(effect) =
+            next_effect030(&inspection, |id| driver.owns_effect(id), starts_allowed)?
+        else {
             return Ok(Some(inspection.flow));
         };
         match &effect.kind {
@@ -578,12 +589,18 @@ pub(crate) async fn drain_effects030(
                     }
                     _ => {}
                 }
-                let claim =
-                    flow::claim_expected(host.flow030(), host, pool, &effect.identity, &effect.id)
-                        .await?
-                        .ok_or_else(|| {
-                            failure("STALE_REFERENCE", "effect", "Expected notification changed")
-                        })?;
+                let claim = flow::claim_expected_with_start_capacity(
+                    host.flow030(),
+                    host,
+                    pool,
+                    &effect.identity,
+                    &effect.id,
+                    starts_allowed,
+                )
+                .await?
+                .ok_or_else(|| {
+                    failure("STALE_REFERENCE", "effect", "Expected notification changed")
+                })?;
                 let request = claim.request_id();
                 claim.handoff_host(tasks, async {}).await?;
                 if !tasks.cancel_owned(&request).await.map_err(|_| {
@@ -1031,6 +1048,11 @@ impl EffectDriver030 for NativeDriver030<'_> {
     fn owns_effect(&self, id: &str) -> bool {
         self.in_flight.contains(id)
     }
+    fn starts_allowed(&self) -> bool {
+        self.config.max_active_work_per_run.is_none_or(|limit| {
+            self.active.len() + self.calls.len() + self.approvals.len() < limit.get() as usize
+        })
+    }
     fn start_agent(&mut self, effect: FlowEffect030) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             let inspection =
@@ -1224,7 +1246,7 @@ impl EffectDriver030 for NativeDriver030<'_> {
                     return Ok(());
                 }
             }
-            let future = (self.steer_delivery)(effect.clone(), recipient);
+            let future = (self.steer_delivery)(effect.clone(), recipient, self.starts_allowed());
             let id = effect.id;
             self.in_flight.insert(id.clone());
             self.steering
@@ -1237,18 +1259,20 @@ impl EffectDriver030 for NativeDriver030<'_> {
             let FlowEffectKind030::StopWork { work, .. } = &effect.kind else {
                 unreachable!()
             };
+            let starts_allowed = self.starts_allowed();
             if let Some((cancel, _, _)) = self.calls.get(&work.activation_id) {
                 #[cfg(test)]
                 self.host
                     .flow030()
                     .operator_test_yield("call.before_stop_claim")
                     .await;
-                let Some(claim) = flow::claim_expected(
+                let Some(claim) = flow::claim_expected_with_start_capacity(
                     self.host.flow030(),
                     self.host,
                     self.pool,
                     &effect.identity,
                     &effect.id,
+                    starts_allowed,
                 )
                 .await?
                 else {
@@ -1304,12 +1328,13 @@ impl EffectDriver030 for NativeDriver030<'_> {
                     .flow030()
                     .operator_test_yield("approval.before_stop_claim")
                     .await;
-                let Some(claim) = flow::claim_expected(
+                let Some(claim) = flow::claim_expected_with_start_capacity(
                     self.host.flow030(),
                     self.host,
                     self.pool,
                     &effect.identity,
                     &effect.id,
+                    starts_allowed,
                 )
                 .await?
                 else {
@@ -1401,6 +1426,7 @@ impl EffectDriver030 for NativeDriver030<'_> {
                 self.pool,
                 &effect,
                 &live.attempt,
+                starts_allowed,
             )
             .await?
             .ok_or_else(|| failure("STALE_REFERENCE", "stop", "Stop effect changed"))?;
@@ -1709,7 +1735,7 @@ pub(crate) async fn supervise_with_steer_port030(
             row["status"] == "pending"
                 && serde_json::from_value::<FlowEffect030>(row["effect"].clone()).is_ok_and(
                     |effect| {
-                        !driver.in_flight.contains(&effect.id) && crate::persistence::flow_store030::eligible(&view.state, &effect)
+                        !driver.in_flight.contains(&effect.id) && flow::dispatch_eligible(&view, &effect, driver.starts_allowed())
                     },
                 )
         }) {

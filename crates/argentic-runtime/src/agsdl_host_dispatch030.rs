@@ -211,10 +211,16 @@ pub(crate) async fn dispatch_stop_work030(
     if attempt.owner() != owner || attempt.identity() != &effect.identity {
         return Err(failure("CORRELATION", "stop", "Stop owner differs"));
     }
-    let claim =
-        agsdl_host_flow030::claim_expected_stop_work(host.flow030(), host, pool, effect, attempt)
-            .await?
-            .ok_or_else(|| failure("STALE_REFERENCE", "stop", "Stop effect changed"))?;
+    let claim = agsdl_host_flow030::claim_expected_stop_work(
+        host.flow030(),
+        host,
+        pool,
+        effect,
+        attempt,
+        true,
+    )
+    .await?
+    .ok_or_else(|| failure("STALE_REFERENCE", "stop", "Stop effect changed"))?;
     if claim.effect() != effect {
         return Err(failure("CORRELATION", "stop", "Stop effect differs"));
     }

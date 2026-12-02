@@ -7,7 +7,7 @@ use serde_json::Value;
 use std::{
     collections::BTreeMap,
     future::Future,
-    num::NonZeroU64,
+    num::{NonZeroU32, NonZeroU64},
     path::{Path, PathBuf},
     pin::Pin,
     sync::Arc,
@@ -123,6 +123,7 @@ pub struct HostContext {
     mcp_secrets: Option<Arc<McpSecretProvider>>,
     mcp_http: Option<Arc<McpHttpAuthorizer>>,
     remote_mcp_tool_budget_ms: NonZeroU64,
+    pub(crate) max_active_work_per_run: Option<NonZeroU32>,
     argentic_publication_reports: Option<tokio::sync::mpsc::Sender<ArgenticPublicationReport>>,
     pub(crate) argentic_session_checkpoints: bool,
 }
@@ -140,12 +141,20 @@ impl HostContext {
             mcp_secrets: None,
             mcp_http: None,
             remote_mcp_tool_budget_ms: Self::DEFAULT_REMOTE_MCP_TOOL_BUDGET_MS,
+            max_active_work_per_run: None,
             argentic_publication_reports: None,
             argentic_session_checkpoints: false,
         }
     }
     pub fn with_harnesses(mut self, harnesses: crate::harness::HarnessRegistry030) -> Self {
         self.harnesses = harnesses;
+        self
+    }
+
+    /// Bounds active native agent, call and approval work in each run.
+    /// Unclaimed Starts wait in the outbox until the supervisor retires work.
+    pub fn with_max_active_work_per_run(mut self, limit: NonZeroU32) -> Self {
+        self.max_active_work_per_run = Some(limit);
         self
     }
     pub fn harnesses(&self) -> &crate::harness::HarnessRegistry030 {

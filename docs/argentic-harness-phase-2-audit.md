@@ -1101,6 +1101,84 @@ plafond entre deux références au contrôleur. Ce test porte sur les
 sous-agents d’une session. Il ne couvre ni le COMMIT SQLite d’un Start
 Argentic ni la preuve d’arrêt d’un MCP.
 
+### Travaux simultanés d’un même run
+
+Sur `7bb9230`, le superviseur sélectionne au plus 256 effets par
+passage. Cette limite cadence le dispatch. Le passage suivant peut
+admettre d’autres travaux alors que les premiers attendent toujours
+une réponse. La concurrence d’une route `each` ne couvre que ses
+propres livraisons.
+
+Le plafond natif facultatif `with_max_active_work_per_run` compte
+ensemble les travaux d’agent, les appels et les approbations détenus
+par le superviseur. Chaque run a son propre décompte. À saturation, le
+superviseur laisse les nouveaux Starts dans le journal SQLite et
+examine les effets qui peuvent faire avancer les travaux en cours.
+La transaction vérifie le même ordre de dispatch. Un signal dont le
+destinataire attend encore son Start reste en attente avec lui.
+La place d’un agent ou d’un appel revient après sa jonction et sa
+clôture par le moteur. Pour une approbation, elle revient après
+la fin physique enregistrée par le contrôleur.
+
+Le corpus fait partir huit branches depuis un même résultat, puis
+termine une branche et demande Stop. Il compare le mode historique
+sans plafond au mode plafonné à deux. Il compte les requêtes vers
+le fournisseur synthétique, les admissions SQLite et les preuves de
+retrait des Starts avant toute exécution. Le scénario de signaux
+vérifie aussi qu’un travail actif reçoit son signal alors qu’une
+autre instance attend, puis que cette instance reçoit le sien. La
+référence de mesure est une archive de `7bb9230` avec le seul test
+de fan-out sans plafond recopié depuis le corpus. Les deux binaires
+utilisent Rust 1.97.1, le même SQLite et le même fournisseur de test.
+
+| Mesure sur cinq essais alternés | `7bb9230`, sans plafond | Plafond de deux |
+| --- | ---: | ---: |
+| Travaux actifs au pic | 8 | 2 |
+| Starts retirés avant admission | 0 | 5 |
+| Requêtes au fournisseur, octets | 36 927 | 16 317 |
+| Admission de la première vague, p50 / p95 | 2 947 / 3 080 ms | 1 267 / 1 278 ms |
+| Stop et jonction, p50 / p95 | 1 630 / 1 698 ms | 763 / 829 ms |
+| Durée du scénario, p50 / p95 | 5,67 / 5,92 s | 3,49 / 3,61 s |
+| Pic RSS, min / max | 70 120 / 70 900 Kio | 67 916 / 69 480 Kio |
+
+La première vague représente huit admissions sur la base et deux avec
+le plafond. Rapporté à la durée médiane de cette vague, le débit est
+respectivement de 2,71 et 1,58 admission par seconde. Après le premier
+résultat, la branche suivante atteint le fournisseur en 677 à 803 ms
+avec le plafond, une fois la place libérée. Les p95 utilisent le rang
+supérieur sur cinq essais. Le test exige le pic de deux, l’admission
+d’une branche après libération d’une place et cinq retraits durables.
+Il borne les attentes de requête et de jonction à 15 secondes.
+
+```sh
+cargo +1.97.1 test --config 'profile.test.package.argentic-runtime.debug=0' \
+  --manifest-path crates/argentic-runtime/Cargo.toml --offline --locked --lib -- \
+  active_work_budget_fanout active_work_budget_steers --test-threads=1 --nocapture
+```
+
+Deep Agents `87f6080d9f3375e0b41aa07a71ce0a8f1027dd9a` utilise
+un sémaphore par REPL dans
+`libs/partners/quickjs/langchain_quickjs/_repl.py`.
+`test_async_task_global_limits_concurrency_per_repl` mesure le pic
+de travaux pour trois plafonds.
+`test_registry_keeps_slot_of_cancelled_eval_until_js_stops` vérifie
+qu’une annulation ne rend pas sa place à une évaluation JS encore
+active. Ces tests, dans
+`libs/partners/quickjs/tests/unit_tests/test_repl_middleware.py`,
+couvrent le cycle de vie du REPL. Argentic vérifie en plus les Starts
+en attente dans SQLite et leur retrait durable au Stop du run.
+
+Sur Linux ARM64, la sélection Bubblewrap passe 59 tests et conserve
+le test ignoré des 1 001 événements. L’image ne contient pas Python.
+Les deux tests qui lancent le faux Codex échouent dans cette image et
+passent sur l’hôte Linux avec Python. Les 14 tests shell passent
+aussi lors du lancement isolé. `fmt` et Clippy passent.
+
+Le plafond limite les travaux qui s’exécutent en parallèle. Le
+nombre de Starts en attente et les octets retenus dans le journal
+restent à mesurer sur les runs longs qui reçoivent des livraisons
+plus vite qu’ils ne les traitent.
+
 ### Ressources du superviseur après la fin
 
 Sur `e53bbf1`, le registre relâche le handle de la tâche à la fin du run

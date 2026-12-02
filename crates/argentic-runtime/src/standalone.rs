@@ -417,6 +417,12 @@ impl Host {
         Ok(self)
     }
 
+    /// Bounds active native work separately for each newly attached run.
+    pub fn with_max_active_work_per_run(mut self, limit: NonZeroU32) -> Self {
+        self.context = self.context.with_max_active_work_per_run(limit);
+        self
+    }
+
     /// Native host configuration, before preflight/Start. Never a document input.
     pub fn with_harnesses(mut self, harnesses: crate::harness::HarnessRegistry030) -> Self {
         self.context = self.context.with_harnesses(harnesses);

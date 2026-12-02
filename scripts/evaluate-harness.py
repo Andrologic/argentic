@@ -63,6 +63,7 @@ def measure(binary, case, *, ignored=False):
                 "run request budget:",
                 "start burst:",
                 "run capacity:",
+                "work fanout:",
             ))
         ],
     }), flush=True)
@@ -94,6 +95,9 @@ def main():
         "resumed_work_keeps_its_current_reference_during_compaction",
         "a_write_approval_is_one_shot_and_stop_cancels_the_next_ask",
         "stalled_argentic_streams_leave_other_runs_progressing",
+        "active_work_budget_fanout_reference",
+        "active_work_budget_fanout_reuses_a_slot_and_stops_pending_work",
+        "active_work_budget_steers_running_work_before_a_deferred_start",
         "provider_faults_preserve_only_confirmed_workspace_effects",
         "argentic_run_request_limit_spans_activations_and_isolates_runs",
         "run_request_limits_keep_concurrent_runs_isolated",
