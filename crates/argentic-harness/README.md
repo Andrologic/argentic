@@ -462,6 +462,9 @@ Before sending a request, Argentic estimates the assembled prompt, including
 tool definitions, plan context, and admitted steer messages. It reduces the
 requested output if needed to fit the configured window and stops locally
 if the estimate leaves less than the protocol's minimum output allowance.
+An explicit `maxTotalTokens` also reserves the estimated input out of the
+remaining work budget before each provider request. Provider-reported usage
+still determines the actual charge when the response arrives.
 Credential screening covers provider keys of at least 16 bytes. Short local
 placeholders such as `lm-studio` can still authenticate a request. The
 harness masks literal echoes in assistant text and reasoning across stream

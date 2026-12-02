@@ -722,18 +722,13 @@ impl Instance<'_> {
                 .compact(turn, work, compaction_bytes, remaining, max_output)
                 .await;
             let remaining = self.account(charged)?;
-            let max_output = u64::from(settings.limit("maxOutputTokens"))
-                .min(remaining.unwrap_or(u64::MAX)) as u32;
-            if max_output < min_output {
-                return Err(Failure::TokenLimit);
-            }
             if turn > 1 && compaction::history_bytes(&work.messages) > compaction::MAX_HISTORY_BYTES
             {
                 return Err(Failure::HistoryLimit);
             }
             self.response_text_start = Some(self.text.len());
             let response = self
-                .request(turn, work, &definitions, tool_bytes, max_output)
+                .request(turn, work, &definitions, tool_bytes, remaining)
                 .await;
             self.persist_steer(&mut work.messages);
             let response = match response {
@@ -938,7 +933,7 @@ impl Instance<'_> {
         work: &mut Work,
         definitions: &[ToolDefinition],
         tool_bytes: usize,
-        mut max_output_tokens: u32,
+        remaining: Option<u64>,
     ) -> Result<Response, Failure> {
         let mut messages = Cow::Borrowed(work.messages.as_slice());
         for hook in &self.harness.hooks {
@@ -973,14 +968,27 @@ impl Instance<'_> {
             }
         }
         self.active()?;
+        let min_output_tokens = u64::from(self.harness.provider.min_output_tokens());
+        let mut output_room = u64::from(self.harness.settings.limit("maxOutputTokens"));
+        let input = if self.harness.context_window.is_some() || remaining.is_some() {
+            compaction::estimated_input_tokens(messages.messages, tool_bytes) as u64
+        } else {
+            0
+        };
         if let Some(window) = self.harness.context_window {
-            let input = compaction::estimated_input_tokens(messages.messages, tool_bytes);
-            let room = (window as usize).saturating_sub(input);
-            if room < self.harness.provider.min_output_tokens() as usize {
+            let room = u64::from(window).saturating_sub(input);
+            if room < min_output_tokens {
                 return Err(Failure::ContextWindowLimit);
             }
-            max_output_tokens = max_output_tokens.min(room as u32);
+            output_room = output_room.min(room);
         }
+        if let Some(remaining) = remaining {
+            output_room = output_room.min(remaining.saturating_sub(input));
+        }
+        if output_room < min_output_tokens {
+            return Err(Failure::TokenLimit);
+        }
+        let max_output_tokens = output_room as u32;
         // An admitted steer may request other tools. Otherwise, force the
         // result tool by name when armed. The HTTP layer applies the fallback
         // reached in this attempt and keeps the full tool list to restore.

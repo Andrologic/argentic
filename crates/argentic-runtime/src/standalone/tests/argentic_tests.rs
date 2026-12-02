@@ -2807,6 +2807,40 @@ fn send_with_usage(request: Request, response: String, tokens: u32) {
     );
 }
 
+fn estimated_chat_input(body: &Value) -> u64 {
+    let len = |value: &Value| value.as_str().unwrap_or_default().len();
+    let messages: usize = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|message| {
+            let calls: usize = message["tool_calls"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|call| {
+                    32 + len(&call["id"])
+                        + len(&call["function"]["name"])
+                        + len(&call["function"]["arguments"])
+                })
+                .sum();
+            32 + len(&message["content"]) + len(&message["tool_call_id"]) + calls
+        })
+        .sum();
+    let tools: usize = body["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|tool| {
+            let function = &tool["function"];
+            64 + len(&function["name"])
+                + len(&function["description"])
+                + function["parameters"].to_string().len()
+        })
+        .sum();
+    (messages + tools).div_ceil(4) as u64
+}
+
 #[tokio::test]
 async fn argentic_review_reserves_and_charges_shared_tokens() {
     for first_charge in [8192, 7942, 20] {
@@ -2830,27 +2864,25 @@ async fn argentic_review_reserves_and_charges_shared_tokens() {
             first_charge,
         );
 
-        if first_charge == 8192 {
+        if first_charge != 20 {
             let state = tokio::select! {
-                req = server.next() => panic!("Unexpected model request with zero tokens left: {}", req.body["model"]),
+                req = server.next() => panic!("Unexpected model request with insufficient tokens left: {}", req.body["model"]),
                 state = finish(&host, &run) => state,
             };
             assert_eq!(state["verdict"], "failed");
         } else {
-            let mut next = server.next().await;
-            let remaining = if first_charge == 20 {
-                assert_eq!(next.body["model"], "reviewer");
-                let reply = json!({"choices":[{"index":0,"delta":{"content":"{\"verdict\":\"DENY\"}"},"finish_reason":"stop"}]});
-                send_with_usage(next, format!("data: {reply}\n\ndata: [DONE]\n\n"), 200);
-                let read = Request::tool_response("list", json!({}));
-                send_with_usage(server.next().await, read, 8192 - 20 - 250);
-                next = server.next().await;
-                50
-            } else {
-                250
-            };
+            let review = server.next().await;
+            assert_eq!(review.body["model"], "reviewer");
+            let reply = json!({"choices":[{"index":0,"delta":{"content":"{\"verdict\":\"DENY\"}"},"finish_reason":"stop"}]});
+            send_with_usage(review, format!("data: {reply}\n\ndata: [DONE]\n\n"), 200);
+            let read = Request::tool_response("list", json!({}));
+            send_with_usage(server.next().await, read, 8192 - 20 - 200 - 1300);
+            let next = server.next().await;
             assert_eq!(next.body["model"], "gpt-5.5");
-            assert_eq!(next.body["max_completion_tokens"], remaining);
+            assert_eq!(
+                next.body["max_completion_tokens"],
+                1300 - estimated_chat_input(&next.body)
+            );
             send_with_usage(
                 next,
                 Request::tool_response(
@@ -3205,7 +3237,8 @@ async fn delegation_charges_parent_turns_and_tokens() {
         let mut server = Server::start().await;
         let mut doc = delegate_document("allow");
         doc["agents"]["worker"]["harnessSettings"]["maxTurns"] = json!(max_turns);
-        doc["agents"]["worker"]["harnessSettings"]["maxTotalTokens"] = json!(100);
+        doc["agents"]["worker"]["harnessSettings"]["maxTotalTokens"] = json!(4096);
+        doc["agents"]["worker"]["harnessSettings"]["maxOutputTokens"] = json!(4096);
         let f = Fixture::new(&doc.to_string());
         let host = open(&f, true)
             .await
@@ -3213,7 +3246,10 @@ async fn delegation_charges_parent_turns_and_tokens() {
             .unwrap();
         let run = start(&host).await;
         let parent = server.next().await;
-        assert_eq!(parent.body["max_completion_tokens"], 100);
+        assert_eq!(
+            parent.body["max_completion_tokens"],
+            4096 - estimated_chat_input(&parent.body)
+        );
         let task = Request::tool_response("delegate", json!({"task":"Report success"}));
         let parent_usage = json!({"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5}});
         parent.send(
@@ -3225,7 +3261,10 @@ async fn delegation_charges_parent_turns_and_tokens() {
             "text/event-stream",
         );
         let child = server.next().await;
-        assert_eq!(child.body["max_completion_tokens"], 85);
+        assert_eq!(
+            child.body["max_completion_tokens"],
+            4081 - estimated_chat_input(&child.body)
+        );
         let child_reply = json!({"choices":[{"index":0,"delta":{"content":"Child done"},"finish_reason":"stop"}],
             "usage":{"prompt_tokens":20,"completion_tokens":5}});
         child.send(
@@ -3235,7 +3274,10 @@ async fn delegation_charges_parent_turns_and_tokens() {
         );
         if max_turns == 3 {
             let next = server.next().await;
-            assert_eq!(next.body["max_completion_tokens"], 60);
+            assert_eq!(
+                next.body["max_completion_tokens"],
+                4056 - estimated_chat_input(&next.body)
+            );
             let result = Request::tool_response(
                 "agsdl_submit_result",
                 json!({"results":{"report":{"body":"done"}}}),

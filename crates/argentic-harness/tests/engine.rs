@@ -32,12 +32,16 @@ fn submit(id: &str, results: Value) -> Chunk {
 }
 
 fn end(finish: Finish) -> Chunk {
+    end_with_prompt_usage(finish, 10)
+}
+
+fn end_with_prompt_usage(finish: Finish, prompt_tokens: u64) -> Chunk {
     Chunk::End {
         finish,
         usage: Some(Usage {
             cache_read_tokens: 0,
             cache_creation_tokens: 0,
-            prompt_tokens: 10,
+            prompt_tokens,
             completion_tokens: 5,
         }),
     }
@@ -473,7 +477,7 @@ async fn compaction_reserves_tokens_for_the_next_agent_request() {
                     submit("done", json!({"answer":42})),
                     Finish::ToolCalls,
                     3960,
-                    255,
+                    32,
                 )
             };
             Ok(Box::pin(futures::stream::iter([
@@ -900,9 +904,9 @@ async fn token_limit_is_checked_before_tools_execute() {
     let (_dir, harness) = fixture(
         vec![vec![
             call("read", "read", json!({"path":"notes.txt"})),
-            end(Finish::ToolCalls),
+            end_with_prompt_usage(Finish::ToolCalls, 4092),
         ]],
-        json!({"maxTotalTokens":14}),
+        json!({"maxTotalTokens":4096}),
     );
     let (_, steer) = mpsc::channel(4);
     let trace = Trace::default();
@@ -1455,7 +1459,7 @@ fn delegation_fixture(turns: Vec<Vec<Chunk>>, limits: Value) -> (tempfile::TempD
 
 #[tokio::test]
 async fn child_budget_exhaustion_stops_the_parent_tool_batch() {
-    for token_limit in [29, 30] {
+    for token_limit in [4095, 4096] {
         let (_dir, harness) = delegation_fixture(
             vec![
                 vec![
@@ -1463,7 +1467,10 @@ async fn child_budget_exhaustion_stops_the_parent_tool_batch() {
                     submit("submit", json!({"answer":42})),
                     end(Finish::ToolCalls),
                 ],
-                vec![Chunk::Text("Child reply".into()), end(Finish::Stop)],
+                vec![
+                    Chunk::Text("Child reply".into()),
+                    end_with_prompt_usage(Finish::Stop, 4076),
+                ],
             ],
             json!({"maxTotalTokens":token_limit}),
         );
@@ -1528,12 +1535,12 @@ async fn review_total_overrun_stops_the_batch_after_a_refusal() {
             .unwrap()
             .with_authorizer(review.clone()),
     );
-    for (limit, exceeded) in [(60, true), (65, false)] {
+    for (limit, exceeded) in [(4091, true), (4096, false)] {
         let harness = Harness::new(
             Arc::new(scripted(vec![vec![
                 call("reviewed", "delegate", json!({"task":"Inspect a fixture"})),
                 submit("submit", json!({"answer":42})),
-                end(Finish::ToolCalls),
+                end_with_prompt_usage(Finish::ToolCalls, 4041),
             ]])),
             registry.clone(),
             Settings::resolve(&json!({}), &json!({}), &json!({"maxTotalTokens":limit})).unwrap(),
@@ -1576,9 +1583,12 @@ async fn failed_batch_retains_completed_tool_results() {
                 submit("submit", json!({"answer":42})),
                 end(Finish::ToolCalls),
             ],
-            vec![Chunk::Text("Child reply".into()), end(Finish::Stop)],
+            vec![
+                Chunk::Text("Child reply".into()),
+                end_with_prompt_usage(Finish::Stop, 4076),
+            ],
         ],
-        json!({"maxTotalTokens":30}),
+        json!({"maxTotalTokens":4096}),
     );
     let (_, steer) = mpsc::channel(1);
     let report = harness
@@ -1616,7 +1626,7 @@ async fn child_local_turn_limit_is_a_recoverable_tool_error() {
         submit("submit", json!({"answer":42})),
         end(Finish::ToolCalls),
     ]);
-    let (_dir, harness) = delegation_fixture(turns, json!({"maxTurns":10, "maxTotalTokens":200}));
+    let (_dir, harness) = delegation_fixture(turns, json!({"maxTurns":10, "maxTotalTokens":4096}));
     let trace = Trace::default();
     let (_, steer) = mpsc::channel(1);
     let report = harness
@@ -1646,7 +1656,7 @@ async fn child_provider_failure_that_exhausts_tokens_blocks_parent_submission() 
             ],
             vec![end(Finish::Filtered)],
         ],
-        json!({"maxTotalTokens":100}),
+        json!({"maxTotalTokens":4096}),
     );
     let trace = Trace::default();
     let (_, steer) = mpsc::channel(1);

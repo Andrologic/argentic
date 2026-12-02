@@ -880,21 +880,29 @@ async fn responses_incomplete_has_no_replay_or_tool_calls() {
 #[tokio::test]
 async fn responses_stops_locally_when_remaining_budget_is_below_provider_minimum() {
     let protocol = Protocol::Responses;
-    for (total, expected_requests) in [(41, 1), (42, 2)] {
+    let prompt = "Read the memo";
+    for output_room in [15, 16] {
         let success = sse(protocol.events(protocol.text().into_iter().chain([
             json!({"type":"response.completed","response":{"status":"completed",
                 "usage":{"input_tokens":12,"output_tokens":4}}}),
         ])));
-        let mock = Mock::start(protocol, vec![protocol.tool_turn(), success]).await;
+        let mock = Mock::start(protocol, vec![success]).await;
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let policy = ReadPolicy::compile(&root, None, Some(Preset::ReadOnly), None, &[]).unwrap();
         let registry = Registry::new(&[root], policy, json!({"type":"object"})).unwrap();
+        let tool_bytes: usize = registry
+            .definitions()
+            .map(|(_, tool)| {
+                64 + tool.name.len() + tool.description.len() + tool.parameters.to_string().len()
+            })
+            .sum();
+        let total = (32 + prompt.len() + tool_bytes).div_ceil(4) + output_room;
         let settings = Settings::resolve(
             &json!({}),
             &json!({}),
             &json!({
-                "maxOutputTokens": 16, "maxTotalTokens": total
+                "maxOutputTokens": 32, "maxTotalTokens": total
             }),
         )
         .unwrap();
@@ -905,7 +913,7 @@ async fn responses_stops_locally_when_remaining_budget_is_below_provider_minimum
                 Work {
                     model: protocol.model().parse().unwrap(),
                     reasoning_effort: None,
-                    messages: vec![Message::User("Read the memo".into())],
+                    messages: vec![Message::User(prompt.into())],
                     submission_required: false,
                     max_corrections: 0,
                 },
@@ -915,13 +923,12 @@ async fn responses_stops_locally_when_remaining_budget_is_below_provider_minimum
             )
             .await;
         let requests = mock.requests.lock().unwrap();
-        assert_eq!(requests.len(), expected_requests);
-        assert!(requests
-            .iter()
-            .all(|(_, body, _)| body["max_output_tokens"] == 16));
-        if total == 41 {
+        if output_room == 15 {
+            assert!(requests.is_empty());
             assert!(matches!(report.outcome, Err(Failure::TokenLimit)));
         } else {
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].1["max_output_tokens"], 16);
             assert!(report.outcome.is_ok(), "{:?}", report.outcome);
         }
     }
