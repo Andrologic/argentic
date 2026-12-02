@@ -35,6 +35,13 @@ use tokio::sync::{oneshot, OwnedRwLockReadGuard, RwLock};
 
 pub use crate::agsdl_host_argentic030::session::ArgenticSessionCheckpoint;
 
+/// A durable HTTP tool dispatch intent without locally confirmed settlement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentMcpHttpIntent {
+    pub activation_id: String,
+    pub attempt_id: String,
+}
+
 #[cfg(windows)]
 pub(crate) mod windows_storage;
 
@@ -437,6 +444,55 @@ impl Host {
         )
         .await
     }
+
+    /// Reads the current source's retained MCP HTTP dispatch intents. An intent
+    /// means delivery was possible and the local outcome was not recorded.
+    /// Runs predating intent recording may lack evidence.
+    pub async fn read_agent_mcp_http_intents(
+        &self,
+        system_start_id: &str,
+    ) -> Result<Vec<AgentMcpHttpIntent>> {
+        let capture: Option<String> = sqlx::query_scalar(
+            "SELECT capture_json FROM engine_start030_requests WHERE system_id=?",
+        )
+        .bind(system_start_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let capture = capture
+            .map(|raw| serde_json::from_str::<StartCapture030>(&raw))
+            .transpose()?;
+        let source = self.source().await;
+        if !capture.is_some_and(|capture| capture.source == source) {
+            return Err(failure(
+                "CORRELATION",
+                "projection",
+                "Run does not belong to the current source",
+            ));
+        }
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='engine_flow030_agent_mcp_http_intents')",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        if !exists {
+            return Ok(Vec::new());
+        }
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT activation_id,attempt_id FROM engine_flow030_agent_mcp_http_intents
+             WHERE system_id=? ORDER BY activation_id,attempt_id",
+        )
+        .bind(system_start_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(activation_id, attempt_id)| AgentMcpHttpIntent {
+                activation_id,
+                attempt_id,
+            })
+            .collect())
+    }
+
     /// Opens only this runtime's standalone schema. The data directory must be
     /// outside the workspace. One process owns it; a second open is refused.
     /// Fences previous runs and reconciles any persisted whole-run stop.

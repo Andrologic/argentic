@@ -160,6 +160,28 @@ async fn eligible_checkpoint(
     {
         return Err(unavailable());
     }
+    let mcp_intents: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='engine_flow030_agent_mcp_http_intents')",
+    )
+    .fetch_one(&mut *db)
+    .await?;
+    if mcp_intents
+        && sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(
+                SELECT 1 FROM engine_flow030_agent_mcp_http_intents i
+                JOIN engine_flow030_runs r USING(system_id,invocation_id)
+                JOIN json_each(r.state_json,'$.activations') a
+                    ON a.value ->> '$.id'=i.activation_id
+                WHERE i.system_id=? AND a.value ->> '$.instanceId'=?
+            )",
+        )
+        .bind(system_id)
+        .bind(&instance)
+        .fetch_one(&mut *db)
+        .await?
+    {
+        return Err(unavailable());
+    }
     let latest = state.activations.iter().rev().find(|work| {
         work.instance_id.as_deref() == Some(&instance) && work.start_effect_id.is_some()
     });

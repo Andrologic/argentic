@@ -24,6 +24,7 @@ use axum::{
     Json, Router,
 };
 use serde_json::{json, Value};
+use sqlx::Connection;
 use std::{
     collections::BTreeMap,
     sync::{
@@ -157,7 +158,11 @@ fn admit_catalogue(
 }
 
 enum Dispatch {
-    HandedOff(raw_mcp::PendingToolCall, Option<Instant>),
+    HandedOff {
+        pending: raw_mcp::PendingToolCall,
+        deadline: Option<Instant>,
+        intent: Option<String>,
+    },
     BudgetExpired(Value),
     StdioDeliveryTimedOut,
 }
@@ -621,7 +626,31 @@ impl Bridge {
             .and_then(|budget| Instant::now().checked_add(budget));
         #[cfg(test)]
         self.admission.test_yield("mcp.dispatch.before").await;
-        let pending = match wire.dispatch_tool(tool, args, control, deadline).await {
+        let intent = wire.is_remote().then(|| uuid::Uuid::new_v4().to_string());
+        let handoff_deadline = Instant::now() + raw_mcp::TOOL_HANDOFF_TIMEOUT;
+        let preparation = intent.as_deref().map(|intent| raw_mcp::PrepareHttpHandoff {
+            deadline: handoff_deadline,
+            record: Box::pin(async move {
+                self.record_http_intent(intent).await.map_err(|_| {
+                    crate::agsdl_host_calls::CallError::new(
+                        "MCP_INTENT_UNAVAILABLE",
+                        "Could not record the MCP HTTP tool dispatch",
+                    )
+                })?;
+                #[cfg(test)]
+                self.admission.test_yield("mcp.dispatch.intent").await;
+                Ok(())
+            }),
+        });
+        let sent = wire
+            .dispatch_tool(tool, args, control, deadline, preparation)
+            .await;
+        if sent.is_err() && !wire.tool_in_flight() {
+            if let Some(intent) = &intent {
+                self.clear_http_intent(intent, handoff_deadline).await;
+            }
+        }
+        let pending = match sent {
             Ok(pending) => pending,
             Err(error) if error.code == raw_mcp::TOOL_BUDGET_EXPIRED => {
                 return Ok(Dispatch::BudgetExpired(self.budget_expired(wire)));
@@ -640,7 +669,63 @@ impl Bridge {
         };
         #[cfg(test)]
         self.admission.test_yield("mcp.dispatch.handed_off").await;
-        Ok(Dispatch::HandedOff(pending, deadline))
+        Ok(Dispatch::HandedOff {
+            pending,
+            deadline,
+            intent,
+        })
+    }
+
+    async fn record_http_intent(&self, intent: &str) -> Result<()> {
+        let pool = self.admission.work_store();
+        let mut connection = pool.acquire().await?;
+        sqlx::query("PRAGMA synchronous=FULL")
+            .execute(&mut *connection)
+            .await?;
+        let mut tx = connection.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query(crate::sqlite::AGENT_MCP_HTTP_INTENTS_SCHEMA)
+            .execute(&mut *tx)
+            .await?;
+        let identity = self.work.identity();
+        let inserted = sqlx::query(
+            "INSERT INTO engine_flow030_agent_mcp_http_intents
+                (system_id,invocation_id,activation_id,attempt_id)
+             SELECT system_id,invocation_id,?,?
+             FROM engine_flow030_owners WHERE system_id=? AND invocation_id=?
+                AND owner_epoch=? AND generation=? AND status='live'",
+        )
+        .bind(&self.work.work().activation_id)
+        .bind(intent)
+        .bind(&identity.system_start_id)
+        .bind(&identity.flow_invocation_id)
+        .bind(&self.work.owner().owner_epoch)
+        .bind(self.work.generation())
+        .execute(&mut *tx)
+        .await?;
+        if inserted.rows_affected() != 1 {
+            return Err(mcp_error(
+                "MCP_INTENT_UNAVAILABLE",
+                "Remote MCP work is no longer live",
+            ));
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn clear_http_intent(&self, intent: &str, deadline: Instant) {
+        let pool = self.admission.work_store();
+        let identity = self.work.identity();
+        let clear = sqlx::query(
+            "DELETE FROM engine_flow030_agent_mcp_http_intents
+             WHERE system_id=? AND invocation_id=? AND activation_id=? AND attempt_id=?",
+        )
+        .bind(&identity.system_start_id)
+        .bind(&identity.flow_invocation_id)
+        .bind(&self.work.work().activation_id)
+        .bind(intent)
+        .execute(&pool);
+        // A failed cleanup leaves conservative evidence. It does not retry the tool.
+        let _ = tokio::time::timeout_at(deadline, clear).await;
     }
 
     fn stop_if_remote_uncertain(&self, session: &raw_mcp::Session) -> bool {
@@ -865,8 +950,12 @@ impl Bridge {
         dispatch: Dispatch,
         control: &Control,
     ) -> Option<Value> {
-        let (pending, deadline) = match dispatch {
-            Dispatch::HandedOff(pending, deadline) => (pending, deadline),
+        let (pending, deadline, intent) = match dispatch {
+            Dispatch::HandedOff {
+                pending,
+                deadline,
+                intent,
+            } => (pending, deadline, intent),
             Dispatch::BudgetExpired(error) => return Some(error),
             Dispatch::StdioDeliveryTimedOut => return Some(self.retirement_result(session).await),
         };
@@ -885,6 +974,12 @@ impl Bridge {
         } else {
             result.await
         };
+        if let Some(intent) = &intent {
+            if !wire.tool_in_flight() {
+                self.clear_http_intent(intent, Instant::now() + raw_mcp::TOOL_HANDOFF_TIMEOUT)
+                    .await;
+            }
+        }
         match receipt {
             Ok(receipt) => serde_json::from_str(&receipt.raw_result_json).ok(),
             Err(error) if stdio_delivery_timed_out(wire, &error) => {

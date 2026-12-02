@@ -1353,6 +1353,35 @@ async fn restart_uses_only_a_durably_accepted_argentic_checkpoint() {
         .unwrap();
         assert_eq!(durable_results, i64::from(accepted), "{boundary}");
 
+        if accepted {
+            sqlx::query(crate::sqlite::AGENT_MCP_HTTP_INTENTS_SCHEMA)
+                .execute(&host.pool)
+                .await
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO engine_flow030_agent_mcp_http_intents
+                 SELECT system_id,invocation_id,activation_id,'unsettled-fixture'
+                 FROM engine_flow030_work_admissions WHERE system_id=? AND activation_id=?",
+            )
+            .bind(&system_start_id)
+            .bind(&activation_id)
+            .execute(&host.pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                host.read_argentic_session_checkpoint(&system_start_id, &activation_id)
+                    .await
+                    .unwrap_err()
+                    .code,
+                "ARGENTIC_SESSION_CHECKPOINT_UNAVAILABLE"
+            );
+            sqlx::query(
+                "DELETE FROM engine_flow030_agent_mcp_http_intents WHERE attempt_id='unsettled-fixture'",
+            )
+            .execute(&host.pool)
+            .await
+            .unwrap();
+        }
         let read = host
             .read_argentic_session_checkpoint(&system_start_id, &activation_id)
             .await;
@@ -3359,11 +3388,13 @@ async fn restart_fences_an_unconfirmed_remote_mcp_effect() {
         .with_argentic_session_checkpoints();
         host.context =
             Peer::configure_at(std::env::var(PEER).unwrap().parse().unwrap(), host.context);
-        let hook = (std::env::var(BOUNDARY).unwrap() == "before").then(|| {
-            host.engine
-                .flow030()
-                .install_operator_test_hook("mcp.dispatch.before")
-        });
+        let hook = match std::env::var(BOUNDARY).unwrap().as_str() {
+            "before" => Some("mcp.dispatch.before"),
+            "intent" => Some("mcp.dispatch.intent"),
+            "after" => None,
+            other => panic!("unexpected crash boundary: {other}"),
+        }
+        .map(|point| host.engine.flow030().install_operator_test_hook(point));
         start(&host).await;
         if let Some(hook) = hook {
             tokio::time::timeout(WAIT_FOR, hook.reached())
@@ -3375,7 +3406,11 @@ async fn restart_fences_an_unconfirmed_remote_mcp_effect() {
         return;
     }
 
-    for (boundary, delivered) in [("before", false), ("after", true)] {
+    for (boundary, recorded, delivered) in [
+        ("before", false, false),
+        ("intent", true, false),
+        ("after", true, true),
+    ] {
         let peer = Peer::start().await;
         let mut server = Server::start().await;
         let mut doc = document();
@@ -3469,6 +3504,12 @@ async fn restart_fences_an_unconfirmed_remote_mcp_effect() {
         .unwrap();
         assert_eq!(checkpoints.len(), 1);
         let activation_id = &checkpoints[0];
+        let intents = host.read_agent_mcp_http_intents(system_id).await.unwrap();
+        assert_eq!(intents.len(), usize::from(recorded), "{boundary}");
+        if let Some(intent) = intents.first() {
+            assert_ne!(intent.activation_id, *activation_id);
+            assert!(uuid::Uuid::parse_str(&intent.attempt_id).is_ok());
+        }
         assert_eq!(
             host.read_argentic_session_checkpoint(system_id, activation_id)
                 .await
@@ -3496,8 +3537,9 @@ async fn restart_fences_an_unconfirmed_remote_mcp_effect() {
         close(&host).await;
         mcp::assert_no_secrets(&fixture.data.join("engine.sqlite"));
         println!(
-        "MCP crash {boundary} delivery: peerEffects={} responseReceived=false terminationUncertain=true resumed=false providerBytes={initial_bytes},{second_bytes}",
-        expected_effects.len()
+        "MCP crash {boundary}: peerEffects={} intents={} responseReceived=false terminationUncertain=true resumed=false providerBytes={initial_bytes},{second_bytes}",
+        expected_effects.len(),
+        intents.len(),
     );
     }
 }
@@ -3543,6 +3585,32 @@ async fn agent_mcp_uses_per_tool_rules_and_joins_after_stop() {
         let request = server.next().await;
         assert!(request.body["messages"].to_string().contains("denied"));
         assert!(peer.calls().is_empty());
+        let request = if person {
+            request
+        } else {
+            sqlx::query(crate::sqlite::AGENT_MCP_HTTP_INTENTS_SCHEMA)
+                .execute(&host.pool)
+                .await
+                .unwrap();
+            sqlx::query(
+                "CREATE TRIGGER fail_mcp_intent BEFORE INSERT ON engine_flow030_agent_mcp_http_intents
+                 BEGIN SELECT RAISE(ABORT,'injected MCP intent write failure'); END",
+            )
+            .execute(&host.pool)
+            .await
+            .unwrap();
+            request.tool(
+                "mcp__first__check",
+                json!({"value":"must not be dispatched"}),
+            );
+            let request = server.next().await;
+            assert!(peer.calls().is_empty());
+            sqlx::query("DROP TRIGGER fail_mcp_intent")
+                .execute(&host.pool)
+                .await
+                .unwrap();
+            request
+        };
         request.tool("mcp__first__check", json!({"value":"model supplied"}));
         let request = server.next().await;
         assert!(request.body["messages"]
@@ -3571,6 +3639,11 @@ async fn agent_mcp_uses_per_tool_rules_and_joins_after_stop() {
         }
         let request = server.next().await;
         assert_eq!(peer.calls().len(), if person { 2 } else { 1 });
+        assert!(host
+            .read_agent_mcp_http_intents(&scope.system_start_id)
+            .await
+            .unwrap()
+            .is_empty());
         if person {
             request.tool("mcp__first__blocked", json!({}));
             until(async || peer.calls().iter().any(|(_, tool)| tool == "blocked")).await;

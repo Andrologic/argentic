@@ -926,6 +926,17 @@ successful result with a confirmed physical join, and no active physical
 work in the source run. A newer started work on the same instance makes an
 older point ineligible. The returned transcript is private workspace data.
 
+`standalone::Host::read_agent_mcp_http_intents` reads unsettled HTTP
+tool dispatch intents for a run belonging to the current source. Each
+record contains the activation ID and a host-generated attempt ID. The
+host commits the intent before handing off the HTTP body. It clears the
+intent on a correlated terminal response or when it can confirm the
+request was never handed off. An intent marks a possible delivery. A
+crash can leave one before the first byte is sent or after a reply that
+the host did not record. Runs from before intent recording may lack
+evidence. The result carries no permission to replay the tool and
+contains no tool parameters or remote credentials.
+
 ## AgSDL 0.4.0 delivery and cancellation
 
 An accepted steer remains pending until the adapter proves receipt by the

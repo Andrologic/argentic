@@ -1496,6 +1496,7 @@ impl HumanBroker030 {
         self.reserve_resolution(&mut tx, &decision.request_id)
             .await?;
         tx.commit().await?;
+        drop(connection);
         lease.ensure_live()?;
         #[cfg(test)]
         let gate = host.flow030().track_mcp_gate(gate);

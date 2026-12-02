@@ -33,6 +33,17 @@ pub(crate) const ARGENTIC_CHECKPOINT_SCHEMA: &str =
         REFERENCES engine_flow030_work_admissions(system_id, invocation_id, activation_id)
 )";
 
+pub(crate) const AGENT_MCP_HTTP_INTENTS_SCHEMA: &str =
+    "CREATE TABLE IF NOT EXISTS engine_flow030_agent_mcp_http_intents (
+    system_id TEXT NOT NULL,
+    invocation_id TEXT NOT NULL,
+    activation_id TEXT NOT NULL,
+    attempt_id TEXT NOT NULL,
+    PRIMARY KEY(system_id, invocation_id, activation_id, attempt_id),
+    FOREIGN KEY(system_id, invocation_id, activation_id)
+        REFERENCES engine_flow030_work_admissions(system_id, invocation_id, activation_id)
+)";
+
 fn options() -> SqliteConnectOptions {
     SqliteConnectOptions::new()
         .foreign_keys(true)
@@ -223,6 +234,14 @@ async fn validate_existing(connection: &mut SqliteConnection) -> Result<(), sqlx
         .any(|(_, name, _, _)| name == "engine_argentic_session_checkpoints")
     {
         sqlx::query(ARGENTIC_CHECKPOINT_SCHEMA)
+            .execute(&expected)
+            .await?;
+    }
+    if actual
+        .iter()
+        .any(|(_, name, _, _)| name == "engine_flow030_agent_mcp_http_intents")
+    {
+        sqlx::query(AGENT_MCP_HTTP_INTENTS_SCHEMA)
             .execute(&expected)
             .await?;
     }

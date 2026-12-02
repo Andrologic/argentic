@@ -316,20 +316,21 @@ deux cas, le run est interrompu, la projection indique
 est refusé. L’hôte ne démarre aucun run supplémentaire et le secret
 MCP de test est absent de la base.
 
-**Écart majeur pour le diagnostic des effets distants.** Les deux
-coupures donnent le même état public.
+**Écart majeur avant correction.** Les deux coupures donnaient le même
+état public.
 Dans `transport/agsdl_raw.rs`, `HttpDelivery::handoff` distingue la
 remise du corps à la couche HTTP dans le processus. Cette information
 alimente le drapeau `tool_in_flight` et disparaît avec le processus.
-`agsdl_host_projection030.rs` déduit ensuite l’incertitude de la
+`agsdl_host_projection030.rs` déduit l’incertitude de la
 présence d’une activation physique lors de l’interruption. Le journal
-permet donc de refuser une reprise risquée, mais laisse l’opérateur
+permettait de refuser une reprise risquée, mais laissait l’opérateur
 sans preuve locale pour distinguer l’absence d’envoi d’un effet
 potentiellement appliqué. Un nouvel appel dans un Start indépendant
 reste une nouvelle action autorisée selon sa politique.
 
-Sur Linux ARM64, trois répétitions des deux coupures ont pris 3,62 s,
-3,05 s et 3,06 s, avec un pic RSS de 66 700 Kio selon GNU `time`.
+Sur Linux ARM64, trois répétitions des deux coupures sur `4eac2fa`
+ont pris 3,62 s, 3,05 s et 3,06 s, avec un pic RSS de 66 700 Kio
+selon GNU `time`.
 Avant chaque coupure, le fournisseur simulé a reçu deux requêtes de
 4 027 et 4 600 octets de JSON.
 Le [corpus local](../scripts/evaluate-harness.py) inclut ce scénario.
@@ -337,6 +338,41 @@ Pour l’exécuter seul, sélectionner
 `restart_fences_an_unconfirmed_remote_mcp_effect` dans la commande
 Cargo de la section précédente. Les 79 tests du runtime filtrés par
 `mcp`, `fmt` et Clippy passent sur ce runner.
+
+Le runtime conserve désormais une intention d’envoi MCP HTTP dans
+SQLite, après l’autorisation finale et avant que le corps puisse partir.
+L’écriture partage le délai de transmission. Un refus de SQLite arrête
+l’envoi avant tout appel distant. Une réponse terminale corrélée solde
+l’intention. La lecture native
+`standalone::Host::read_agent_mcp_http_intents` exige la source du run
+et renvoie les identifiants locaux de l’activation et de la tentative.
+Les paramètres, les jetons et les réponses du serveur restent absents
+de ce journal. Un point de reprise reste inéligible tant que son
+instance contient une intention sans issue confirmée.
+
+Le test distingue trois coupures. Avant la validation de l’intention,
+le serveur et le journal indiquent zéro tentative. Après la validation
+et avant la remise à HTTP, le journal indique une intention et le
+serveur n’a rien reçu. Après réception côté serveur, une intention reste
+présente et le serveur compte un appel. Le run reste interrompu et la
+reprise est refusée dans les trois cas. Une intention persistée signale
+une transmission possible. Confirmer l’effet exige une preuve du pair
+MCP. Une base créée par un runtime antérieur peut ne conserver aucune
+preuve de ses anciens appels.
+
+Sur le même runner, les trois coupures ont pris 4,18 s, 4,13 s et
+4,22 s sur trois répétitions, avec un pic RSS de 67 072 Kio. Les
+requêtes du fournisseur sont restées à 4 027 et 4 600 octets de JSON
+par coupure. Le scénario contient une coupure de plus que celui de
+`4eac2fa`, ce qui empêche d’attribuer l’écart de durée à SQLite.
+Dans `agent_mcp_uses_per_tool_rules_and_joins_after_stop`, un trigger
+SQLite rejette l’insertion. Le pair reçoit zéro appel pendant cet
+échec. Après retrait du trigger, un nouvel appel reçoit une réponse
+et l’API native confirme que l’intention a été soldée.
+`restart_uses_only_a_durably_accepted_argentic_checkpoint` vérifie
+aussi qu’une intention encore présente rend inéligible un point déjà
+accepté. Les 79 tests MCP et les 86 tests de l’hôte autonome hors
+shell passent sur Linux ARM64. Les deux sélections se recouvrent.
 
 OpenCode, révision `dc390b6a040e`, exploite le nom et l’identifiant
 des outils enregistrés dans

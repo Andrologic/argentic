@@ -262,7 +262,7 @@ pub struct AgentOperator030 {
 }
 
 impl AgentOperator030 {
-    pub(crate) fn checkpoint_store(&self) -> sqlx::SqlitePool {
+    pub(crate) fn work_store(&self) -> sqlx::SqlitePool {
         self.pool.clone()
     }
 

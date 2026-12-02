@@ -722,7 +722,7 @@ impl Executor {
         );
         let context = self.host.clone();
         let checkpoint_store = (continuous && self.host.argentic_session_checkpoints)
-            .then(|| work.operator.checkpoint_store());
+            .then(|| work.operator.work_store());
         let provider_digest = if continuous {
             provider_credential.live_digest()
         } else {
@@ -734,7 +734,7 @@ impl Executor {
             let restored = if let Some(resume) = session::SessionResume::from_capture(&private)? {
                 resume
                     .take_history(
-                        &work.operator.checkpoint_store(),
+                        &work.operator.work_store(),
                         &work.attempt,
                         &work.capture.source,
                         &self.resume_consumed,

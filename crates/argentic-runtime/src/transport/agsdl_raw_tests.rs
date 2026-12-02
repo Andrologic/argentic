@@ -833,7 +833,7 @@ exec /bin/sleep 60
             .initialize(host.clone(), &identity, &host.control)
             .await?;
         let pending = session
-            .dispatch_tool("synthetic", "{}", &host.control, None)
+            .dispatch_tool("synthetic", "{}", &host.control, None, None)
             .await?;
         if !human {
             // The ready frame proves the peer consumed tools/call and will
@@ -1115,6 +1115,7 @@ async fn busy_policy_writer_does_not_block_stop_or_either_budget() {
             r#"{"n":9007199254740993}"#,
             &host.control,
             budget,
+            None,
         );
         let cancel = async {
             started.notified().await;
@@ -1201,7 +1202,13 @@ async fn exhausted_get_listener_leaves_the_post_result_available() {
     };
     let listener = http.listener.take().unwrap();
     let pending = session
-        .dispatch_tool("synthetic", r#"{"n":9007199254740993}"#, control, None)
+        .dispatch_tool(
+            "synthetic",
+            r#"{"n":9007199254740993}"#,
+            control,
+            None,
+            None,
+        )
         .await
         .unwrap();
     tokio::time::timeout(Duration::from_secs(5), listener)
