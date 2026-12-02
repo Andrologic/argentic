@@ -61,6 +61,7 @@ def measure(binary, case, *, ignored=False):
                 "concurrent runs:", "publication saturation:", "publication crash ",
                 "provider fault ",
                 "run request budget:",
+                "start burst:",
             ))
         ],
     }), flush=True)
@@ -83,6 +84,7 @@ def main():
         "staging_bytes_per_file": int(os.environ.get("ARGENTIC_BENCH_FILE_SIZE", 10_000)),
     }), flush=True)
     runtime = build("argentic-runtime", "argentic_runtime", ["--lib"])
+    measure(runtime, "standalone::tests::start_burst_is_bounded_until_a_detached_start_attaches")
     for case in (
         "reads_and_submits_schema_valid_result",
         "compaction_summarizes_old_turns_and_preserves_the_active_wire_prefix",

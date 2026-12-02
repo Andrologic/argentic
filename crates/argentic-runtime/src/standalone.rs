@@ -28,10 +28,11 @@ use std::{
     collections::BTreeSet,
     fs::File,
     io::{self, Read},
+    num::NonZeroU32,
     path::{Path, PathBuf},
     sync::{atomic::AtomicBool, Arc, Mutex},
 };
-use tokio::sync::{oneshot, OwnedRwLockReadGuard, RwLock};
+use tokio::sync::{oneshot, OwnedRwLockReadGuard, RwLock, Semaphore};
 
 pub use crate::agsdl_host_argentic030::{
     publication::ArgenticPublicationIntent, session::ArgenticSessionCheckpoint,
@@ -387,8 +388,24 @@ pub struct Host {
     context: HostContext,
     database_lock: Arc<Mutex<DatabaseLock>>,
     shutdown_complete: Arc<AtomicBool>,
+    start_slots: Option<Arc<Semaphore>>,
 }
 impl Host {
+    /// Limit outstanding Start attempts, including commit readback and attachment.
+    /// At capacity, a new attempt returns `START_BUSY` before it opens a session.
+    pub fn with_max_in_flight_starts(mut self, limit: NonZeroU32) -> Result<Self> {
+        let slots = limit.get() as usize;
+        if slots > Semaphore::MAX_PERMITS {
+            return Err(failure(
+                "INPUT_LIMIT",
+                "maxInFlightStarts",
+                "Start limit exceeds host capacity",
+            ));
+        }
+        self.start_slots = Some(Arc::new(Semaphore::new(slots)));
+        Ok(self)
+    }
+
     /// Native host configuration, before preflight/Start. Never a document input.
     pub fn with_harnesses(mut self, harnesses: crate::harness::HarnessRegistry030) -> Self {
         self.context = self.context.with_harnesses(harnesses);
@@ -659,6 +676,7 @@ impl Host {
             context,
             database_lock: Arc::new(Mutex::new(lock)),
             shutdown_complete: Arc::new(AtomicBool::new(false)),
+            start_slots: None,
         })
     }
     /// Returns the source revision authenticated at open, including exact bytes' digest.
@@ -887,6 +905,15 @@ impl Host {
         allowed_harnesses: &BTreeSet<String>,
         checkpoint: Option<ArgenticSessionCheckpoint>,
     ) -> Result<RetainedStart030> {
+        let permit = self
+            .start_slots
+            .as_ref()
+            .map(|slots| {
+                slots.clone().try_acquire_owned().map_err(|_| {
+                    failure("START_BUSY", "start", "Too many concurrent Start attempts")
+                })
+            })
+            .transpose()?;
         // The worker owns the lock and the Start session through COMMIT and
         // supervisor attachment, even when the caller drops the reply future.
         let owner = Self {
@@ -897,6 +924,7 @@ impl Host {
             context: self.context.clone(),
             database_lock: self.database_lock.clone(),
             shutdown_complete: self.shutdown_complete.clone(),
+            start_slots: None,
         };
         let allowed_harnesses = allowed_harnesses.clone();
         let (mut reply, result) = oneshot::channel();
@@ -910,6 +938,7 @@ impl Host {
                     &mut reply,
                 )
                 .await;
+            drop(permit);
             let _ = reply.send(outcome);
         });
         result.await.map_err(|_| {
@@ -1541,6 +1570,63 @@ mod tests {
         assert_eq!(host.active_runs().await.unwrap(), std::slice::from_ref(&id));
         host.shutdown(&[id]).await.unwrap();
         host.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn start_burst_is_bounded_until_a_detached_start_attaches() {
+        let f = Fixture::new(WAIT);
+        let host = f
+            .open()
+            .await
+            .unwrap()
+            .with_max_in_flight_starts(NonZeroU32::MIN)
+            .unwrap();
+        let hook = host
+            .engine
+            .flow030()
+            .install_operator_test_hook("start.attach");
+        let mut pending = Box::pin(host.start("saved".into(), entry(), false));
+        tokio::select! {
+            _ = hook.reached() => (),
+            result = &mut pending => panic!("Start returned before attachment: {result:?}"),
+        }
+        drop(pending);
+        let started = tokio::time::Instant::now();
+        let burst = futures::future::join_all(
+            (0..64).map(|id| host.start(format!("busy-{id}"), entry(), false)),
+        );
+        for result in tokio::time::timeout(std::time::Duration::from_secs(3), burst)
+            .await
+            .unwrap()
+        {
+            assert_eq!(result.unwrap_err().code, "START_BUSY");
+        }
+        let refuse_ms = started.elapsed().as_millis();
+        assert_eq!(
+            host.start("saved".into(), entry(), false)
+                .await
+                .unwrap_err()
+                .code,
+            "START_BUSY"
+        );
+        assert_eq!(host.runs().await.unwrap().len(), 1);
+        hook.release();
+        let retained = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                match host.start("saved".into(), entry(), false).await {
+                    Err(error) if error.code == "START_BUSY" => tokio::task::yield_now().await,
+                    result => break result.unwrap(),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(host.runs().await.unwrap().len(), 1);
+        let id = retained.receipt.identity.system_start_id;
+        assert_eq!(host.active_runs().await.unwrap(), std::slice::from_ref(&id));
+        host.shutdown(&[id]).await.unwrap();
+        host.close().await.unwrap();
+        println!("start burst: admitted=1 refused=64 refusalMs={refuse_ms} retained=1");
     }
 
     #[tokio::test]

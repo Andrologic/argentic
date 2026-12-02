@@ -986,6 +986,43 @@ cargo +1.97.1 test --config 'profile.test.package.argentic-runtime.debug=0' \
   --offline --locked --lib stalled_argentic_streams_leave_other_runs_progressing -- --nocapture
 ```
 
+### Admission des rafales de Start
+
+Sur `29d74cc`, `Host::start_with_context` crée une tâche pour chaque
+tentative. Le verrou d’admission et la base ordonnent les écritures. Les
+tâches qui attendent leur tour restent en mémoire avec les données du
+Start. Le verrou ne donne donc aucune limite au nombre de Starts en vol.
+
+L’hôte autonome permet de fixer un plafond avec
+`with_max_in_flight_starts`. Il réserve une place avant de créer le
+worker. À saturation, `START_BUSY` permet au client de retenter, y
+compris pour une demande déjà connue. Le worker garde sa place jusqu’à
+la fin de l’attachement et la libère avant d’envoyer la réponse. Cette
+durée couvre aussi la relecture après un COMMIT incertain.
+
+Le scénario `start_burst_is_bounded_until_a_detached_start_attaches`
+suspend un Start après COMMIT avec une capacité de un. Il abandonne
+la réponse, envoie 64 demandes et vérifie que le seul run enregistré
+reste celui du premier Start. Après l’attachement, la même demande
+récupère le reçu de ce run. L’arrêt et la fermeture terminent ensuite
+normalement. Le plafond est optionnel et porte sur les tentatives de
+Start. La capacité des runs attachés et de leurs travaux reste à
+contrôler.
+
+Sur trois exécutions Linux ARM64, les 64 refus ont pris moins d’une
+milliseconde à chaque fois avec un seul run durable. Le processus de
+test a terminé en 0,33 à 0,36 s avec un pic RSS de 51 620 à 52 164 Kio.
+La régression vérifie les 64 refus en moins de trois secondes. Les
+quatre tests ciblés sur Start, les 14 tests shell sous Bubblewrap,
+`fmt` et Clippy passent.
+
+```sh
+cargo +1.97.1 test --config 'profile.test.package.argentic-runtime.debug=0' \
+  --manifest-path crates/argentic-runtime/Cargo.toml \
+  --offline --locked --lib -- start_burst_is_bounded concurrent_start_retry_keeps \
+  start_retry_reconciles cancelling_start_before_attachment --test-threads=1 --nocapture
+```
+
 ### Ressources du superviseur après la fin
 
 Sur `e53bbf1`, le registre relâche le handle de la tâche à la fin du run
