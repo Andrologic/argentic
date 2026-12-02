@@ -16,6 +16,7 @@ pub(crate) struct AgentActionHumans030 {
     pub policy: Arc<dyn ActionPolicySource>,
 }
 pub type Respond030<'a> = Box<dyn FnOnce(bool) -> BoxFuture<'a, Result<()>> + Send + 'a>;
+pub type PrepareAction030<'a> = Box<dyn FnOnce() -> BoxFuture<'a, bool> + Send + 'a>;
 
 pub type RespondArgentic030<'a> = Box<
     dyn FnOnce(Option<argentic_harness::tools::ApprovalSource>) -> BoxFuture<'a, Result<()>>
@@ -103,6 +104,19 @@ pub trait CommandApprovals030: Send + Sync {
         cancel: &'a CancellationToken,
         respond: Respond030<'a>,
     ) -> BoxFuture<'a, Result<()>>;
+
+    /// Run preparation after a positive human resolution and before taking
+    /// the delivery guards. A failed preparation must refuse the delivery.
+    fn answer_prepared<'a>(
+        &'a self,
+        _work: &'a flow::FlowWorkAttempt030,
+        _payload: serde_json::Value,
+        _cancel: &'a CancellationToken,
+        _prepare: PrepareAction030<'a>,
+        respond: Respond030<'a>,
+    ) -> BoxFuture<'a, Result<()>> {
+        respond(false)
+    }
 }
 
 impl CommandApprovals030 for AgentActionHumans030 {
@@ -186,9 +200,33 @@ impl CommandApprovals030 for AgentActionHumans030 {
 
     fn answer<'a>(
         &'a self,
+        attempt: &'a flow::FlowWorkAttempt030,
+        payload: serde_json::Value,
+        cancel: &'a CancellationToken,
+        respond: Respond030<'a>,
+    ) -> BoxFuture<'a, Result<()>> {
+        self.answer_action(attempt, payload, cancel, None, respond)
+    }
+
+    fn answer_prepared<'a>(
+        &'a self,
+        attempt: &'a flow::FlowWorkAttempt030,
+        payload: serde_json::Value,
+        cancel: &'a CancellationToken,
+        prepare: PrepareAction030<'a>,
+        respond: Respond030<'a>,
+    ) -> BoxFuture<'a, Result<()>> {
+        self.answer_action(attempt, payload, cancel, Some(prepare), respond)
+    }
+}
+
+impl AgentActionHumans030 {
+    fn answer_action<'a>(
+        &'a self,
         attempt: &'a crate::agsdl_host_flow030::FlowWorkAttempt030,
         mut payload: serde_json::Value,
         cancel: &'a CancellationToken,
+        prepare: Option<PrepareAction030<'a>>,
         respond: Respond030<'a>,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
@@ -293,6 +331,15 @@ impl CommandApprovals030 for AgentActionHumans030 {
                     .operator_test_yield("mcp.approval.resolved")
                     .await;
             }
+            let prepared = match prepare {
+                Some(prepare) if decision.permits_delivery() => tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(stopped()),
+                    ready = prepare() => ready,
+                },
+                Some(_) => false,
+                None => true,
+            };
             let view = diagnostics::at(
                 attempt,
                 Stage::BrokerInspect,
@@ -318,7 +365,8 @@ impl CommandApprovals030 for AgentActionHumans030 {
                 Stage::BrokerDeliver,
                 broker
                     .deliver_action(host, &work, &decision, &payload, |yes| {
-                        let response = respond(yes && allowed && !cancel.is_cancelled());
+                        let response =
+                            respond(yes && prepared && allowed && !cancel.is_cancelled());
                         async move { diagnostics::at(attempt, Stage::BrokerReply, response.await) }
                     })
                     .await,

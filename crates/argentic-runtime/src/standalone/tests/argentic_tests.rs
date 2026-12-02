@@ -2861,25 +2861,45 @@ async fn provider_credential_in_mcp_arguments_never_reaches_approval_or_upstream
 #[cfg(unix)]
 #[tokio::test]
 async fn argentic_mcp_checks_project_revocation_between_provider_requests() {
-    mcp_project_policy_change("deny", false).await;
+    mcp_project_policy_change("deny", false, ApprovalScenario::Stable).await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn argentic_mcp_waits_for_approval_when_project_policy_changes_to_ask() {
     for deferred in [false, true] {
-        mcp_project_policy_change("ask", deferred).await;
+        mcp_project_policy_change("ask", deferred, ApprovalScenario::Stable).await;
     }
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn deferred_mcp_recovers_from_a_changed_catalogue_and_checks_revocation() {
-    mcp_project_policy_change("deny", true).await;
+    mcp_project_policy_change("deny", true, ApprovalScenario::Stable).await;
 }
 
 #[cfg(unix)]
-async fn mcp_project_policy_change(effect: &str, deferred: bool) {
+#[tokio::test]
+async fn deferred_mcp_approval_refuses_a_schema_changed_while_waiting() {
+    mcp_project_policy_change("ask", true, ApprovalScenario::ChangedSchema).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn deferred_mcp_stop_cancels_the_listing_after_approval() {
+    mcp_project_policy_change("ask", true, ApprovalScenario::StopDuringListing).await;
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ApprovalScenario {
+    Stable,
+    ChangedSchema,
+    StopDuringListing,
+}
+
+#[cfg(unix)]
+async fn mcp_project_policy_change(effect: &str, deferred: bool, scenario: ApprovalScenario) {
     use crate::test_context::mcp::{Peer, REQUIREMENTS};
 
     let peer = Peer::start().await;
@@ -2890,7 +2910,12 @@ async fn mcp_project_policy_change(effect: &str, deferred: bool) {
     doc["secrets"] = json!({"file":"requirements.json"});
     let worker = &mut doc["agents"]["worker"];
     worker["mcpServers"] = json!(["first", "second"]);
-    worker["permissions"] = json!({"preset":"read-only","reviewer":"person","rules":[
+    let reviewer = if scenario == ApprovalScenario::ChangedSchema {
+        "model"
+    } else {
+        "person"
+    };
+    worker["permissions"] = json!({"preset":"read-only","reviewer":reviewer,"rules":[
         {"action":"mcp","match":"*/check","effect":"allow"}
     ]});
     let mut f = Fixture::new("");
@@ -2906,6 +2931,9 @@ async fn mcp_project_policy_change(effect: &str, deferred: bool) {
     let mut provider = config(&server.base_url, None);
     if deferred {
         provider["deferMcpTools"] = json!(true);
+    }
+    if reviewer == "model" {
+        provider["reviewerModel"] = json!("local/gpt-5.5#fixture");
     }
     let host = host
         .with_argentic(serde_json::from_value(provider).unwrap())
@@ -2996,12 +3024,90 @@ async fn mcp_project_policy_change(effect: &str, deferred: bool) {
     assert!(has_tool(&second, "mcp__second__check"));
     second.tool("mcp__second__check", json!({"value":"second result"}));
 
-    if effect == "ask" {
+    let first_approval = if effect == "ask" {
         let scope = persistence::public030::HumanScope030 {
             system_start_id: run.receipt.identity.system_start_id.clone(),
             source: run.capture.source.clone(),
         };
         let ask = pending_ask(&host, &scope).await;
+        assert_eq!(peer.calls(), std::slice::from_ref(&first_call));
+        if scenario == ApprovalScenario::ChangedSchema {
+            peer.set_tools(
+                "second",
+                vec![json!({"name":"check","inputSchema":{
+                    "type":"object","properties":{"value":{"type":"string"}}
+                }})],
+            );
+        }
+        let stalled = (scenario == ApprovalScenario::StopDuringListing)
+            .then(|| peer.stall_next_tool_listing("second"));
+        host.submit_person(HumanSubmission {
+            scope: scope.clone(),
+            request_id: ask.id.clone(),
+            expected_revision: ask.revision,
+            answer: api::HumanAnswer030::Decision {
+                decision: "yes".into(),
+                comment: String::new(),
+            },
+        })
+        .await
+        .unwrap();
+        if let Some(stalled) = stalled {
+            tokio::time::timeout(WAIT_FOR, stalled)
+                .await
+                .unwrap()
+                .unwrap();
+            let finished = tokio::time::timeout(Duration::from_secs(4), async {
+                host.stop(EngineStopRequest {
+                    request_id: "stop-during-mcp-approval-listing".into(),
+                    system_start_id: scope.system_start_id.clone(),
+                    activation_id: None,
+                })
+                .await
+                .unwrap();
+                finish(&host, &run).await
+            })
+            .await
+            .expect("Stop must finish before the pending MCP catalogue request times out");
+            assert_eq!(finished["verdict"], "cancelled");
+            assert_eq!(peer.calls(), [first_call]);
+            assert!(host
+                .humans(scope, None)
+                .await
+                .unwrap()
+                .requests
+                .iter()
+                .all(|request| request.status != "open"));
+            close(&host).await;
+            return;
+        }
+        Some((scope, ask.id))
+    } else {
+        None
+    };
+
+    let next = server.next().await;
+    let next = if scenario == ApprovalScenario::ChangedSchema {
+        assert_eq!(peer.calls(), std::slice::from_ref(&first_call));
+        assert!(next.body["messages"]
+            .to_string()
+            .contains("catalogue changed"));
+        assert!(!has_tool(&next, "mcp__second__check"));
+        let (scope, first_approval) = first_approval.unwrap();
+        let delivery: String = sqlx::query_scalar(
+            "SELECT delivery FROM engine_flow030_human_requests WHERE request_id=?",
+        )
+        .bind(&first_approval)
+        .fetch_one(&host.pool)
+        .await
+        .unwrap();
+        assert_eq!(delivery, "acknowledged");
+        next.tool("mcp_search", json!({"query":"second/check"}));
+        let selected = server.next().await;
+        assert!(has_tool(&selected, "mcp__second__check"));
+        selected.tool("mcp__second__check", json!({"value":"second result"}));
+        let ask = pending_ask(&host, &scope).await;
+        assert_ne!(first_approval, ask.id);
         assert_eq!(peer.calls(), std::slice::from_ref(&first_call));
         host.submit_person(HumanSubmission {
             scope,
@@ -3014,9 +3120,10 @@ async fn mcp_project_policy_change(effect: &str, deferred: bool) {
         })
         .await
         .unwrap();
-    }
-
-    let next = server.next().await;
+        server.next().await
+    } else {
+        next
+    };
     let messages = next.body["messages"].as_array().unwrap();
     let tool_result = messages
         .iter()

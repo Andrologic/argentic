@@ -1,5 +1,8 @@
 //! Filtered per-work MCP sessions. The Codex adapter also uses a private loopback listener.
-use crate::{agsdl_host_action_approval030::CommandApprovals030, harness::AgentWork030};
+use crate::{
+    agsdl_host_action_approval030::{CommandApprovals030, PrepareAction030, Respond030},
+    harness::AgentWork030,
+};
 use crate::{
     agsdl_host_call_executor030::{agent_mcp_grant, mcp_server, remote_mcp, NoHuman},
     agsdl_host_calls::{raw_mcp, CallIdentity, Control, PhysicalEvidence},
@@ -659,6 +662,32 @@ impl Bridge {
         mcp_tool_error(message)
     }
 
+    async fn matches_selection(
+        &self,
+        upstream: &Upstream,
+        session: &mut UpstreamSession,
+        tool: &str,
+        (advertised, stale): (&Value, &AtomicBool),
+        control: &Control,
+    ) -> bool {
+        let Ok(admission) = self.admit(control).await else {
+            return false;
+        };
+        drop(admission);
+        let Some(wire) = session.wire.as_mut() else {
+            return false;
+        };
+        let listed = wire.list_tools(&NoHuman, &upstream.identity, control).await;
+        let matches = listed.is_ok_and(|tools| {
+            let mut matching = tools.iter().filter(|definition| definition["name"] == tool);
+            matching.next() == Some(advertised) && matching.next().is_none()
+        });
+        if !matches {
+            stale.store(true, Ordering::Relaxed);
+        }
+        matches
+    }
+
     async fn call(
         &self,
         upstream: &Upstream,
@@ -710,7 +739,7 @@ impl Bridge {
                 effect,
             )
         };
-        if let Some((advertised, stale)) = selected {
+        if let Some(selection @ (_, stale)) = selected {
             let (live, leases) = tokio::select! {
                 biased;
                 _ = self.stop.cancelled() => return None,
@@ -721,17 +750,11 @@ impl Bridge {
                 return None;
             }
             drop(leases);
-            drop(self.admit(&control).await.ok()?);
-            let listed = wire
-                .list_tools(&NoHuman, &upstream.identity, &control)
-                .await;
-            let valid = listed.is_ok_and(|tools| {
-                let mut matching = tools.iter().filter(|definition| definition["name"] == tool);
-                matching.next() == Some(advertised) && matching.next().is_none()
-            });
-            if !valid {
-                stale.store(true, Ordering::Relaxed);
-                return Some(mcp_tool_error("MCP tool catalogue changed or is unavailable. Search again before calling this tool."));
+            if !self
+                .matches_selection(upstream, &mut session, tool, selection, &control)
+                .await
+            {
+                return Some(stale_selection());
             }
         }
         let (effect, policy) = tokio::select! {
@@ -755,22 +778,52 @@ impl Bridge {
                 "method":"mcp/tool/requestApproval",
                 "params":{"reason":format!("Allow MCP tool {server}/{tool}?"),"server":server,"tool":tool,"arguments":arguments}
             }});
-            let answer = approvals.answer(
-                &self.work,
-                payload,
-                &self.stop,
-                Box::new(move |yes| {
+            // The preparation and delivery callbacks share this owned session.
+            // Only a successful refresh unlocks a selected tool for delivery.
+            let session = std::sync::Mutex::new(Some((session, selected.is_none())));
+            let slot = &session;
+            let prepare = selected.map(|selection| -> PrepareAction030<'_> {
+                Box::new(move || {
                     Box::pin(async move {
-                        // The broker holds the policy lease and Stop's gate
-                        // while handing off the approved request.
-                        if yes {
+                        let Some((mut session, _)) = slot.lock().unwrap().take() else {
+                            return false;
+                        };
+                        let Ok((live, leases)) = current_policy().await else {
+                            return false;
+                        };
+                        drop(leases);
+                        if live == Effect::Deny {
+                            selection.1.store(true, Ordering::Relaxed);
+                            return false;
+                        }
+                        let ready = self
+                            .matches_selection(upstream, &mut session, tool, selection, control)
+                            .await;
+                        *slot.lock().unwrap() = Some((session, ready));
+                        ready
+                    })
+                })
+            });
+            let respond: Respond030<'_> = Box::new(move |yes| {
+                Box::pin(async move {
+                    // The broker holds the policy lease and Stop's gate for the
+                    // final handoff. No catalogue round trip runs under that gate.
+                    if yes {
+                        let prepared = slot.lock().unwrap().take();
+                        if let Some((mut session, true)) = prepared {
                             let dispatch = self.dispatch(&mut session, tool, args, control).await?;
                             let _ = handed_off.send((session, dispatch));
                         }
-                        Ok(())
-                    })
-                }),
-            );
+                    }
+                    Ok(())
+                })
+            });
+            let answer = match prepare {
+                Some(prepare) => {
+                    approvals.answer_prepared(&self.work, payload, &self.stop, prepare, respond)
+                }
+                None => approvals.answer(&self.work, payload, &self.stop, respond),
+            };
             #[cfg(test)]
             let answer = async {
                 let result = answer.await;
@@ -786,6 +839,9 @@ impl Bridge {
             // acknowledgement. Hold the session lock until both futures settle.
             let (answer, received) = tokio::join!(answer, reply);
             answer.ok()?;
+            if selected.is_some_and(|(_, stale)| stale.load(Ordering::Relaxed)) {
+                return Some(stale_selection());
+            }
             let (_session, reply) = received?;
             return reply;
         }
@@ -864,6 +920,12 @@ fn stdio_delivery_timed_out(
 
 fn mcp_tool_error(message: &str) -> Value {
     json!({"isError":true,"content":[{"type":"text","text":message}]})
+}
+
+fn stale_selection() -> Value {
+    mcp_tool_error(
+        "MCP tool catalogue changed or is unavailable. Search again before calling this tool.",
+    )
 }
 
 async fn lock_tool_policy(

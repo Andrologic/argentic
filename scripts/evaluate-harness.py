@@ -87,6 +87,8 @@ def main():
         "agent_mcp_defers_a_large_admitted_catalogue_until_search",
         "deferred_mcp_search_uses_tool_definitions_on_messages_and_responses",
         "deferred_mcp_recovers_from_a_changed_catalogue_and_checks_revocation",
+        "deferred_mcp_approval_refuses_a_schema_changed_while_waiting",
+        "deferred_mcp_stop_cancels_the_listing_after_approval",
         "agent_mcp_stops_discovery_when_the_combined_catalogue_is_too_large",
     ):
         measure(runtime, RUNTIME_TESTS + case)

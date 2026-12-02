@@ -98,10 +98,23 @@ le catalogue du serveur et compare la définition complète à celle qui a
 été sélectionnée. Un outil retiré ou modifié est écarté de la requête
 suivante. La recherche filtre les outils avec les permissions capturées
 et les permissions en vigueur. L’envoi conserve le contrôle de permission
-et, si nécessaire, l’approbation humaine existante. La lecture du schéma
-et l’envoi sont deux opérations MCP distinctes. Le serveur peut encore
-modifier sa définition dans cet intervalle, notamment pendant l’attente
-d’une approbation.
+et, si nécessaire, l’approbation humaine existante. Avant la correction,
+le scénario `deferred_mcp_approval_refuses_a_schema_changed_while_waiting`
+a reçu un appel amont après une modification du schéma pendant la demande
+d’approbation. `Bridge::call` utilisait le résultat de la lecture faite
+avant l’attente. Le broker fait désormais relire la définition après
+l’accord et avant de prendre ses verrous de livraison. Un changement
+écarte la sélection, clôt la réponse humaine sans envoi et exige une
+nouvelle approbation pour un nouvel appel. La lecture du schéma et l’envoi
+restent deux opérations MCP distinctes. Le serveur peut modifier sa
+définition entre ces opérations.
+
+Sur Linux ARM64, les 78 tests ciblant MCP passent avec cette relecture.
+Le corpus synthétique mesure 1,91 s et 71 236 Kio de RSS au maximum pour
+le scénario qui exige un nouvel accord, puis 1,05 s et 69 708 Kio pour
+le scénario qui déclenche Stop pendant une relecture sans réponse. Dans
+ce dernier, le test impose une fin physique en moins de quatre secondes
+après la demande d’arrêt.
 
 Le gros catalogue de référence contient trois descriptions de 300 000
 octets. Le scénario utilise Chat Completions simulé, le même plan et le
@@ -131,6 +144,23 @@ les jetons et le cache de prompt avec des modèles réels.
 Sur Linux ARM64, 76 tests MCP et 72 tests de boucle et de transport ont
 passé. `fmt` et Clippy ont passé pour les deux crates. Le corpus a exécuté
 séparément la mesure de boucle ignorée par la suite ordinaire.
+
+## Pause et état des sessions MCP
+
+`PauseRun` s’appuie sur les travaux physiquement admis. Le superviseur
+calcule au démarrage une capacité commune pour les exécuteurs du run.
+Argentic déclare cette capacité indisponible dès qu’un de ses agents
+sélectionne un serveur MCP. La décision actuelle et les preuves utiles
+pour la revoir dépendent de l’état observé.
+
+| État | Décision actuelle et preuve |
+| --- | --- |
+| Aucun travail physique admis | Le contrôleur accepte la pause à cet égard et diffère les nouvelles admissions. Le chemin figure dans `agsdl_host_operator030.rs`. |
+| Découverte ou lecture de catalogue en cours | Pause refusée pour un agent admis. `deferred_mcp_stop_cancels_the_listing_after_approval` permet de vérifier que Stop peut annuler une lecture suspendue avant tout appel. La conservation de la session sur pause reste à démontrer. |
+| Connexion ouverte au repos | Pause refusée par la capacité commune. Vérifier la fermeture ou la conservation du canal, puis sa requalification après reprise. |
+| Attente d’un accord MCP | Pause refusée. Une future prise en charge devra vérifier le retrait de la demande en attente et l’ouverture d’une nouvelle demande après reprise. |
+| Appel stdio déjà livré | Pause refusée. Le test `confined_stdio_mcp_lists_and_calls_a_tool_then_joins_on_stop` vérifie la fermeture du processus sur Stop. Une reprise demande une preuve sur les effets déjà engagés. |
+| Appel distant transmis dont l’issue reste incertaine | Pause refusée. `agent_mcp_uses_per_tool_rules_and_joins_after_stop` vérifie la remontée de `MCP_TERMINATION_UNCERTAIN`. Un accusé de fin corrélé est nécessaire avant une éventuelle reprise. |
 
 ## Frontière de reprise
 

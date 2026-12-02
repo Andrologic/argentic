@@ -147,11 +147,13 @@ printf '{"jsonrpc":"2.0","id":"%s","result":{"content":[]}}\n' "$id"
     pub const REQUIREMENTS: &str = r#"{"first":["FIRST_TOKEN"],"second":["SECOND_TOKEN"]}"#;
     type Calls = Arc<Mutex<Vec<(String, String)>>>;
     type ToolListings = Arc<Mutex<BTreeMap<String, Vec<Value>>>>;
+    type StalledListings = Arc<Mutex<BTreeMap<String, tokio::sync::oneshot::Sender<()>>>>;
 
     pub struct Peer {
         pub addr: std::net::SocketAddr,
         calls: Calls,
         tool_listings: ToolListings,
+        stalled_listings: StalledListings,
         task: tokio::task::JoinHandle<std::io::Result<()>>,
     }
 
@@ -161,14 +163,18 @@ printf '{"jsonrpc":"2.0","id":"%s","result":{"content":[]}}\n' "$id"
             let addr = listener.local_addr().unwrap();
             let calls = Calls::default();
             let tool_listings = ToolListings::default();
-            let app = Router::new()
-                .route("/{server}", post(reply))
-                .with_state((calls.clone(), tool_listings.clone()));
+            let stalled_listings = StalledListings::default();
+            let app = Router::new().route("/{server}", post(reply)).with_state((
+                calls.clone(),
+                tool_listings.clone(),
+                stalled_listings.clone(),
+            ));
             let task = tokio::spawn(async move { axum::serve(listener, app).await });
             Self {
                 addr,
                 calls,
                 tool_listings,
+                stalled_listings,
                 task,
             }
         }
@@ -217,6 +223,15 @@ printf '{"jsonrpc":"2.0","id":"%s","result":{"content":[]}}\n' "$id"
                 .unwrap()
                 .insert(server.into(), tools);
         }
+
+        pub fn stall_next_tool_listing(&self, server: &str) -> tokio::sync::oneshot::Receiver<()> {
+            let (started, waiting) = tokio::sync::oneshot::channel();
+            self.stalled_listings
+                .lock()
+                .unwrap()
+                .insert(server.into(), started);
+            waiting
+        }
     }
 
     impl Drop for Peer {
@@ -233,7 +248,11 @@ printf '{"jsonrpc":"2.0","id":"%s","result":{"content":[]}}\n' "$id"
     }
 
     async fn reply(
-        State((calls, tool_listings)): State<(Calls, ToolListings)>,
+        State((calls, tool_listings, stalled_listings)): State<(
+            Calls,
+            ToolListings,
+            StalledListings,
+        )>,
         Path(server): Path<String>,
         headers: HeaderMap,
         Json(request): Json<Value>,
@@ -268,6 +287,11 @@ printf '{"jsonrpc":"2.0","id":"%s","result":{"content":[]}}\n' "$id"
             }
             "notifications/initialized" => return StatusCode::ACCEPTED.into_response(),
             "tools/list" => {
+                let stalled = stalled_listings.lock().unwrap().remove(&server);
+                if let Some(started) = stalled {
+                    let _ = started.send(());
+                    std::future::pending::<()>().await;
+                }
                 json!({"tools":tool_listings.lock().unwrap().get(&server).cloned().unwrap_or_else(tools)})
             }
             "tools/call" => {
