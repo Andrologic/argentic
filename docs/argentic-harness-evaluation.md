@@ -9,29 +9,30 @@ locale. Les réponses et identifiants sont synthétiques.
 
 ## Relevé de référence
 
-Le relevé porte sur le moteur au commit `6c2e777`, en profil de test Rust
-sur Linux ARM64. Les quatre scénarios vérifient chacun leur résultat dans
+Le relevé porte sur le moteur au commit `e10bf9c` et les fixtures de ce
+document, en profil de test Rust sur Linux ARM64. Les cinq scénarios vérifient chacun leur résultat dans
 le runtime. Un verdict de refus attendu compte comme un scénario réussi.
 
 | Scénario | Résultat vérifié | Durée | Pic de RSS |
 | --- | --- | ---: | ---: |
-| Lecture et soumission | Résultat conforme au schéma AgSDL | 2,08 s | 66 124 Kio |
-| Session longue | Résumé, plan et association des appels conservés sur le fil fournisseur | 1,36 s | 68 220 Kio |
-| Approbation d’écriture | Approbation à usage unique et annulation de la demande suivante au Stop | 1,02 s | 67 568 Kio |
-| Catalogue MCP surdimensionné | Refus avant exposition du catalogue au modèle | 1,13 s | 71 552 Kio |
+| Lecture et soumission | Résultat conforme au schéma AgSDL | 2,10 s | 67 176 Kio |
+| Session longue | Résumé, plan et association des appels conservés sur le fil fournisseur | 1,51 s | 67 984 Kio |
+| Approbation d’écriture | Approbation à usage unique et annulation de la demande suivante au Stop | 1,08 s | 67 656 Kio |
+| Gros catalogue MCP admis | Appel MCP exécuté, résultat reçu au tour suivant puis soumis au moteur | 1,33 s | 78 288 Kio |
+| Catalogue MCP surdimensionné | Refus avant exposition du catalogue au modèle | 1,22 s | 71 144 Kio |
 
-Le tour scripté prend 83,2 µs en médiane sur 256 tours. La préparation du
-shell prend 377,4 ms en médiane sur un arbre synthétique de 20 000 fichiers
-de 10 000 octets, et 29,4 ms sur le dépôt de travail. Ces mesures n’incluent
+Le tour scripté prend 83,6 µs en médiane sur 256 tours. La préparation du
+shell prend 384,9 ms en médiane sur un arbre synthétique de 20 000 fichiers
+de 10 000 octets, et 32,2 ms sur le dépôt de travail. Ces mesures n’incluent
 ni l’inférence ni l’exécution du shell. Le pic de RSS mesure le processus de
 test entier. Il inclut le serveur de test et SQLite dans les scénarios du
 runtime.
 
 La suite vérifie séparément le décompte de l’usage simulé et les limites de
 sortie. Cette campagne n’a mesuré ni jetons facturés, ni qualité du résumé,
-ni taux de succès avec un modèle réel. Le scénario MCP mesure le chemin de
-refus. Le coût d’un gros catalogue admis sur une session complète reste à
-mesurer.
+ni taux de succès avec un modèle réel. Le scénario de refus MCP est complété
+par un scénario de catalogue admis. Le tableau d’outils sérialisé représente
+903 942 octets par requête sur deux tours consécutifs.
 
 ## Décisions pour la suite
 
@@ -43,9 +44,10 @@ mesurer.
 - **Pause avec MCP.** Garder le refus actuel tant que le runtime ne sait pas
   établir l’état des appels déjà transmis. Les trois cas à vérifier sont la
   découverte, l’appel local et l’appel distant à la terminaison incertaine.
-- **Catalogue MCP.** Mesurer un catalogue admis proche du plafond avant de
-  changer son exposition. Une comparaison directe et différée devra juger
-  la sélection d’outil et la réussite, en plus du coût de l’entrée.
+- **Catalogue MCP.** Évaluer l’exposition différée en priorité pour les
+  grands catalogues. Le scénario admis vérifie que le même tableau d’outils
+  est renvoyé sur deux tours. Une comparaison avec un modèle fixe devra
+  mesurer la sélection d’outil et la réussite, en plus du coût de l’entrée.
 - **Shell Windows.** Qualifier un backend dédié si les workflows Windows
   doivent lancer des commandes. Le corpus Linux ne renseigne ni sur les
   garanties de confinement ni sur la fin physique des processus Windows.

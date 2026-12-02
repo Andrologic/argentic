@@ -2010,6 +2010,17 @@ async fn additional_directory_is_indexed_and_enforces_read_rules() {
 #[cfg(unix)]
 #[tokio::test]
 async fn agent_mcp_stops_discovery_when_the_combined_catalogue_is_too_large() {
+    agent_mcp_large_catalogue(550_000, false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agent_mcp_uses_a_large_admitted_catalogue_across_turns() {
+    agent_mcp_large_catalogue(300_000, true).await;
+}
+
+#[cfg(unix)]
+async fn agent_mcp_large_catalogue(description_bytes: usize, fits: bool) {
     use axum::response::IntoResponse;
     use std::sync::Mutex;
 
@@ -2017,13 +2028,17 @@ async fn agent_mcp_stops_discovery_when_the_combined_catalogue_is_too_large() {
     let address = listener.local_addr().unwrap();
     let router = axum::Router::new().route(
         "/{server}",
-        axum::routing::post(|axum::Json(request): axum::Json<Value>| async move {
+        axum::routing::post(move |axum::Json(request): axum::Json<Value>| async move {
             let result = match request["method"].as_str().unwrap() {
                 "initialize" => json!({"protocolVersion":"2025-03-26","capabilities":{"tools":{}}}),
                 "notifications/initialized" => return StatusCode::ACCEPTED.into_response(),
                 "tools/list" => json!({"tools":[{
-                    "name":"check","description":"a".repeat(550_000),"inputSchema":{"type":"object"}
+                    "name":"check","description":"a".repeat(description_bytes),"inputSchema":{"type":"object"}
                 }]}),
+                "tools/call" => {
+                    assert_eq!(request["params"]["name"], "check");
+                    json!({"content":[{"type":"text","text":"MCP check complete"}]})
+                }
                 method => panic!("unexpected MCP request {method}"),
             };
             axum::Json(json!({"jsonrpc":"2.0","id":request["id"],"result":result})).into_response()
@@ -2066,8 +2081,27 @@ async fn agent_mcp_stops_discovery_when_the_combined_catalogue_is_too_large() {
         .contains("Present a plan"));
     assert!(admitted.lock().unwrap().is_empty());
     send_plan(blocked, "Check both servers");
-    assert_eq!(finish(&host, &run).await["verdict"], "failed");
-    assert_eq!(*admitted.lock().unwrap(), ["first", "second"]);
+    if fits {
+        let equipped = chat.next().await;
+        for server in ["first", "second", "third"] {
+            assert!(has_tool(&equipped, &format!("mcp__{server}__check")));
+        }
+        let tool_bytes = equipped.body["tools"].to_string().len();
+        assert!(tool_bytes >= 3 * description_bytes);
+        equipped.tool("mcp__second__check", json!({}));
+        let result = chat.next().await;
+        assert!(result.body["messages"]
+            .to_string()
+            .contains("MCP check complete"));
+        assert_eq!(result.body["tools"].to_string().len(), tool_bytes);
+        println!("admitted MCP catalogue: {tool_bytes} serialized tool bytes per request");
+        submit_done(result);
+        completed(&finish(&host, &run).await);
+        assert_eq!(*admitted.lock().unwrap(), ["first", "second", "third"]);
+    } else {
+        assert_eq!(finish(&host, &run).await["verdict"], "failed");
+        assert_eq!(*admitted.lock().unwrap(), ["first", "second"]);
+    }
     close(&host).await;
     upstream.abort();
 }

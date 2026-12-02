@@ -52,9 +52,9 @@ def measure(binary, case, *, ignored=False):
         "peak_rss_kib": int(peak_rss),
         "measurements": [
             line for line in run.stdout.splitlines()
-            if line.startswith(("shell staging ", "scripted harness turn:"))
-            or " ... shell staging " in line
-            or " ... scripted harness turn:" in line
+            if line.split(" ... ", 1)[-1].startswith((
+                "shell staging ", "scripted harness turn:", "admitted MCP catalogue:",
+            ))
         ],
     }), flush=True)
 
@@ -77,6 +77,7 @@ def main():
         "reads_and_submits_schema_valid_result",
         "compaction_summarizes_old_turns_and_preserves_the_active_wire_prefix",
         "a_write_approval_is_one_shot_and_stop_cancels_the_next_ask",
+        "agent_mcp_uses_a_large_admitted_catalogue_across_turns",
         "agent_mcp_stops_discovery_when_the_combined_catalogue_is_too_large",
     ):
         measure(runtime, RUNTIME_TESTS + case)
