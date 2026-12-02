@@ -1024,10 +1024,16 @@ impl Instance<'_> {
             }
         }
         self.active()?;
+        // Hooks, the plan and admitted steering can add to the pruned
+        // history. Bound the exact message list before transport admission.
+        let message_bytes = compaction::history_bytes(messages.messages);
+        if message_bytes > compaction::MAX_HISTORY_BYTES {
+            return Err(Failure::HistoryLimit);
+        }
         let min_output_tokens = u64::from(self.harness.provider.min_output_tokens());
         let mut output_room = u64::from(self.harness.settings.limit("maxOutputTokens"));
         let input = if self.harness.context_window.is_some() || remaining.is_some() {
-            compaction::estimated_input_tokens(messages.messages, tool_bytes) as u64
+            compaction::estimated_input_tokens(message_bytes, tool_bytes) as u64
         } else {
             0
         };

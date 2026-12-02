@@ -56,6 +56,7 @@ def measure(binary, case, *, ignored=False):
                 "shell staging ", "scripted harness turn:", "admitted MCP catalogue:",
                 "checkpoint credential cycle ", "checkpoint crash ", "checkpoint retention:",
                 "MCP crash ", "MCP SQLite full:",
+                "request history bound:",
             ))
         ],
     }), flush=True)
@@ -98,6 +99,7 @@ def main():
     ):
         measure(runtime, RUNTIME_TESTS + case)
     engine = build("argentic-harness", "engine", ["--test", "engine"])
+    measure(engine, "history_limit_includes_admitted_steering_before_delivery")
     measure(engine, "scripted_turn_overhead", ignored=True)
     harness = build("argentic-harness", "argentic_harness", ["--lib"])
     measure(harness, "tools::shell::workspace::tests::shell_staging", ignored=True)

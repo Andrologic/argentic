@@ -490,6 +490,51 @@ après un ajout sur un journal compressé. Codex garde un historique
 rejouable par événements. Le point Argentic a un seul état relisible
 par instance et conserve ses preuves dans le journal du moteur.
 
+## Plafond des messages transmis
+
+Au démarrage, `prune_start_history` ramène l’historique chargé dans
+la limite de 32 Mio en retirant des échanges anciens par blocs.
+Quand la fenêtre du modèle est configurée, `Instance::request`
+réserve aussi la sortie minimale avant d’ouvrir le flux. Le test
+`starting_work_prunes_complete_old_exchanges_to_make_room_for_the_mission`
+vérifie la conservation de la mission et des paires appel-résultat.
+
+**Dépassement confirmé sur `82e1a8a`.** Le contrôle de 32 Mio portait
+sur l’historique avant l’ajout du plan, des extensions de requête et du
+pilotage. `history_limit_includes_admitted_steering_before_delivery`
+utilise un modèle sans fenêtre configurée et une instruction de
+pilotage avec référence. Le fournisseur simulé recevait deux listes
+de messages, estimées à 33 550 428 et 33 558 716 octets. La deuxième
+dépassait le plafond de 33 554 432 octets.
+
+Le runtime vérifie désormais la liste complète avant chaque requête
+principale de l’agent.
+Dans le scénario, il transmet la première requête, refuse la seconde
+avec `HistoryLimit` et ne confirme pas la livraison du pilotage.
+La mesure utilise le compteur des messages du harnais. Elle ne
+comprend pas l’encodage JSON ni les définitions d’outils sur le fil.
+
+Sur Linux ARM64, trois répétitions du cas synthétique ont duré
+0,06 s, 0,05 s et 0,05 s, avec un pic RSS de 80 120 Kio. Les
+40 tests de la boucle, les 19 tests des protocoles fournisseur
+et les 88 tests de l’hôte autonome hors shell passent.
+`fmt` et Clippy passent pour le harnais. Le
+[corpus local](../scripts/evaluate-harness.py) inclut cette régression.
+
+```sh
+cargo +1.97.1 test --manifest-path crates/argentic-harness/Cargo.toml \
+  --offline --locked --test engine history_limit_includes_admitted_steering_before_delivery -- --nocapture
+```
+
+OpenCode, révision `dc390b6a040e`, estime le contexte après
+préparation des instructions, des messages et des outils dans
+`packages/core/src/session/compaction.ts`. Le test
+`auto compaction estimates current content against the buffered prompt ceiling`
+dans `packages/core/test/session-compaction.test.ts` vérifie les
+seuils autour de la fenêtre d’entrée et la réserve de sortie. Il
+porte sur un seuil de déclenchement de compaction. Le cas Argentic
+exerce un refus avant transport avec une fenêtre de modèle inconnue.
+
 ## Vérification shell sur Linux ARM64
 
 Le lancement direct sur l’hôte échouait à l’initialisation de Bubblewrap.
@@ -516,6 +561,11 @@ Pour `5fbd34e`, avec `ARGENTIC_REQUIRE_BWRAP=1`, les 24 tests du binaire
 par le proxy et la fermeture du namespace avant la fin physique.
 Les suites ont tourné en série sur des serveurs locaux. macOS et Windows
 restent à vérifier pour la phase 2.
+
+Après l’ajout du contrôle sur la requête préparée, les mêmes suites
+ont repassé dans cette image avec `ARGENTIC_REQUIRE_BWRAP=1`.
+`workspace_tools` termine ses 24 tests en 5,99 s. La sélection
+`shell` du runtime termine ses 14 tests en 8,78 s.
 
 Le décodage de l’historique inactif avait une limite sur les messages
 conservés, mais aucune sur la taille du JSON après décompression. Le
