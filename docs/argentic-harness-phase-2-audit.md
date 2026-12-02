@@ -21,16 +21,12 @@ Base de vérification `21e7f1c`, après la fusion de la PR #56.
    fixe précisément le comportement actuel. Avant de persister ces
    conversations, identifier la frontière à laquelle un point de reprise
    peut être associé au run et validé par le nouveau propriétaire.
-2. **Majeur pour le diagnostic après Stop.** Le harnais conserve
-   `RunReport::publication_failures()` après la fin des workers. L’adaptateur
-   rejoint ces workers puis conserve les messages, ferme les outils et
-   retourne le verdict. Aucun appel de production ne lit ce rapport.
-   L’hôte autonome peut donc confirmer l’arrêt physique sans exposer
-   l’inventaire d’une publication interrompue. Le runtime expose désormais
-   ces rapports aux hôtes Rust qui s’y abonnent. Le canal est borné et
-   indépendant du contexte du modèle et des transitions AgSDL. Ce canal
-   signale les effets observés dans le processus courant. Une preuve
-   récupérable après redémarrage demande encore une frontière durable.
+2. **Majeur pour le diagnostic après Stop.** L’arrêt physique et le
+   bilan d’une publication partielle sont deux preuves distinctes.
+   L’adaptateur rejoint les workers avant de collecter le rapport. Les
+   hôtes Rust abonnés reçoivent les détails par un canal borné. Les
+   compteurs d’une publication en échec restent consultables après
+   réouverture, y compris si le canal était plein.
 3. **Restriction confirmée de la pause avec MCP.** Le superviseur exige
    `supports_operator_hold()` pour tous les exécuteurs sélectionnés.
    Argentic le refuse dès qu’un agent sélectionne de l’équipement MCP,
@@ -435,6 +431,68 @@ une archive contenant deux versions de lignes et vérifie que le
 traitement ne s’applique qu’à l’ancienne. La comparaison porte sur
 la reprise d’une évolution de schéma. Argentic vérifie ici une seule
 transaction de DDL, sans transformation de lignes par lots.
+
+## Publications partielles sous saturation
+
+Le test `stop_delivers_partial_publication_to_the_host` provoque deux
+échecs d’écriture en fin de patch. Chaque patch publie son premier
+fichier, puis le système refuse le second dans un répertoire en lecture
+seule. Le canal à une place contient déjà le premier rapport quand le
+deuxième run atteint le verdict `cancelled`. Seul le premier rapport
+arrive au consommateur. Sur `b48d398`, le lecteur de diagnostics perd
+la preuve du deuxième échec après réouverture.
+
+Après la fin des workers, l’adaptateur conserve une ligne dans la base
+privée par activation qui a connu un échec. Le résumé du deuxième run
+enregistre une publication en échec, un changement appliqué et deux
+changements prévus. La lecture vérifie l’identité de la source, du run
+et de l’activation. Les chemins,
+les contenus et le texte du fournisseur restent hors de ce stockage.
+Les compteurs incluent les échecs dont le détail dépasse le budget du
+rapport. L’insertion et la création du schéma optionnel se font dans une
+transaction. Le validateur accepte aussi le schéma antérieur.
+
+Le worker attend jusqu’à une seconde pour cette écriture. Si le résultat
+du commit reste inconnu ou si l’écriture échoue, l’hôte émet un diagnostic
+avec les compteurs. Une panne avant la collecte du résumé peut encore
+laisser une publication sans preuve. Pour couvrir ce cas, le critère de
+réexamen est un arrêt du processus entre deux changements, suivi de la
+lecture d’une preuve d’exécution incertaine sans relancer le patch.
+
+Codex `8727186a0a0e` vérifie le changement partiel dans
+`codex-rs/apply-patch/tests/fixtures/scenarios/015_failure_after_partial_success_leaves_changes`.
+Le test `test_apply_patch_scenarios` dans
+`codex-rs/apply-patch/tests/suite/scenarios.rs` compare le contenu réel du
+workspace à l’état attendu. Ce test porte sur l’outil de patch. Le
+scénario Argentic couvre aussi Stop, le consommateur saturé et la
+réouverture de la base.
+
+Les mesures utilisent Rust 1.97.1, Linux ARM64, un processus non
+privilégié et un fournisseur simulé. Le délai de Stop inclut la fin du
+superviseur. Les percentiles sont calculés au rang arrondi vers le
+haut sur trois répétitions, avec le pic RSS mesuré par GNU time. La
+variante du test sur `b48d398` tente de lire directement SQLite après
+réouverture et relève l’absence de la table.
+
+| Révision | Résumés retrouvés après réouverture | Stop p50 / p95 | Durée du scénario | Pic RSS |
+| --- | ---: | ---: | ---: | ---: |
+| `b48d398` | 0 / 3 | 244 / 273 ms | 1,51 à 1,58 s | 68 960 à 69 972 Kio |
+| Correction | 3 / 3 | 253 / 279 ms | 1,49 à 1,55 s | 64 124 à 65 200 Kio |
+
+Le [corpus local](../scripts/evaluate-harness.py) inclut ce scénario. La
+régression exige une écriture confirmée sur deux, la fin du superviseur
+dans le délai de test et la récupération du résumé de la bonne
+activation. Les mesures de latence caractérisent ce runner.
+Les quatre tests ciblés du runtime et les quatre tests de mutation et
+de rapports du harnais passent. Le runner Bubblewrap confirme le
+scénario de saturation, les 14 tests shell du runtime et les 24 tests
+de `workspace_tools`.
+
+```sh
+cargo +1.97.1 test --config 'profile.test.package.argentic-runtime.debug=0' \
+  --manifest-path crates/argentic-runtime/Cargo.toml --offline --locked --lib \
+  stop_delivers_partial_publication_to_the_host -- --nocapture
+```
 
 ## Empreinte durable des sessions longues
 

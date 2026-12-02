@@ -2385,6 +2385,11 @@ async fn stop_delivers_partial_publication_to_the_host() {
     std::fs::set_permissions(&readonly, mode(0o555)).unwrap();
     if std::fs::write(readonly.join("probe"), "").is_ok() {
         std::fs::set_permissions(&readonly, mode(0o755)).unwrap();
+        assert_ne!(
+            std::env::var("ARGENTIC_PERF_REPORT_ONLY").as_deref(),
+            Ok("1"),
+            "publication fixture requires a non-privileged workspace writer"
+        );
         return; // A privileged test user can ignore Unix directory modes.
     }
 
@@ -2395,6 +2400,12 @@ async fn stop_delivers_partial_publication_to_the_host() {
         .unwrap()
         .with_argentic_publication_reports(sender);
     let run = start(&host).await;
+    assert_eq!(
+        host.read_argentic_publication_summary(&run.receipt.identity.system_start_id, "unknown")
+            .await
+            .unwrap(),
+        None,
+    );
     let patch = "*** Begin Patch\n*** Add File: first\n+one\n*** Add File: readonly/second\n+two\n*** End Patch";
     server
         .next()
@@ -2420,6 +2431,7 @@ async fn stop_delivers_partial_publication_to_the_host() {
         .unwrap()
         .unwrap();
     assert_eq!(report.system_start_id, system_start_id);
+    let first_activation = report.activation_id.clone();
     assert_eq!(report.failures.reports.len(), 1);
     let detail = &report.failures.reports[0].detail;
     assert!(detail.contains("Applied 1 of 2 file changes"), "{detail}");
@@ -2430,7 +2442,85 @@ async fn stop_delivers_partial_publication_to_the_host() {
         "one\n"
     );
     assert!(!readonly.join("second").exists());
+
+    std::fs::set_permissions(&readonly, mode(0o555)).unwrap();
+    let (sender, mut saturated) = tokio::sync::mpsc::channel(1);
+    sender.try_send(report).unwrap();
+    let host = host.with_argentic_publication_reports(sender);
+    let mut second_entry = entry().unwrap();
+    second_entry.delivery_id = "saturated-entry".into();
+    let run = host
+        .start_with_harnesses("saturated".into(), Some(second_entry), &opt_in())
+        .await
+        .unwrap();
+    let patch = "*** Begin Patch\n*** Add File: other-first\n+one\n*** Add File: readonly/other-second\n+two\n*** End Patch";
+    server
+        .next()
+        .await
+        .tool("apply_patch", json!({"patch_text":patch}));
+    let _next = server.next().await;
+    std::fs::set_permissions(&readonly, mode(0o755)).unwrap();
+    let other_id = &run.receipt.identity.system_start_id;
+    let start = tokio::time::Instant::now();
+    host.stop(EngineStopRequest {
+        request_id: "stop-saturated".into(),
+        system_start_id: other_id.clone(),
+        activation_id: None,
+    })
+    .await
+    .unwrap();
+    let state = finish(&host, &run).await;
+    assert_eq!(state["verdict"], "cancelled");
+    let stop_ms = start.elapsed().as_millis();
+    assert_eq!(
+        saturated.try_recv().unwrap().system_start_id,
+        system_start_id
+    );
+    assert!(matches!(
+        saturated.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+    assert_eq!(
+        std::fs::read_to_string(f.workspace.join("other-first")).unwrap(),
+        "one\n"
+    );
+    assert!(!readonly.join("other-second").exists());
     close(&host).await;
+
+    let reopened = open(&f, false).await;
+    let other_activation = state["activations"][0]["id"].as_str().unwrap();
+    let retained = reopened
+        .read_argentic_publication_summary(other_id, other_activation)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        retained,
+        PublicationSummary {
+            failed_operations: 1,
+            applied_changes: 1,
+            planned_changes: 2,
+        }
+    );
+    assert_eq!(
+        reopened
+            .read_argentic_publication_summary(&system_start_id, &first_activation)
+            .await
+            .unwrap(),
+        Some(retained),
+    );
+    assert_eq!(
+        reopened
+            .read_argentic_publication_summary(other_id, &first_activation)
+            .await
+            .unwrap(),
+        None
+    );
+    println!(
+        "publication saturation: appliedFiles=1 plannedFiles=2 stopMs={stop_ms} retained={}",
+        retained.failed_operations
+    );
+    close(&reopened).await;
 }
 
 #[tokio::test]

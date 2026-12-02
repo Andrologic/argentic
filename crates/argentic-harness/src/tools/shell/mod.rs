@@ -412,8 +412,9 @@ fn run(
                 .map(|(index, root, change)| (*index, *root, change)),
             cancel,
         )
-        .map_err(|error| {
-            output.publication_error(&call.id, format!("Shell workspace publication: {error}"))
+        .map_err(|mut error| {
+            error.detail.insert_str(0, "Shell workspace publication: ");
+            output.publication_error(&call.id, error)
         })?;
         Ok(outcome)
     }

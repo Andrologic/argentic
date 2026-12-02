@@ -3,6 +3,7 @@ mod admission;
 mod approval;
 mod config;
 mod port;
+pub(crate) mod publication;
 mod review;
 pub(crate) mod session;
 mod tools;
@@ -721,8 +722,8 @@ impl Executor {
             credential.clone(),
         );
         let context = self.host.clone();
-        let checkpoint_store = (continuous && self.host.argentic_session_checkpoints)
-            .then(|| work.operator.work_store());
+        let work_store = work.operator.work_store();
+        let checkpoint_enabled = continuous && self.host.argentic_session_checkpoints;
         let provider_digest = if continuous {
             provider_credential.live_digest()
         } else {
@@ -734,7 +735,7 @@ impl Executor {
             let restored = if let Some(resume) = session::SessionResume::from_capture(&private)? {
                 resume
                     .take_history(
-                        &work.operator.work_store(),
+                        &work_store,
                         &work.attempt,
                         &work.capture.source,
                         &self.resume_consumed,
@@ -836,35 +837,36 @@ impl Executor {
         report.physical_end.wait_for_workers().await;
         self.host
             .report_argentic_publication(port.attempt(), &report);
+        let publication = report.publication_summary();
+        if publication.failed_operations != 0 {
+            publication::record(&work_store, port.attempt(), publication).await;
+        }
         drop(harness);
         let cleanup = match Arc::try_unwrap(tools) {
             Ok(tools) => tools.close().await,
             Err(_) => Err(missing("toolRegistry")),
         };
-        if let Some(pool) = checkpoint_store {
-            let publications = report.publication_failures();
-            if cleanup.is_ok()
-                && report.outcome.is_ok()
-                && publications.reports.is_empty()
-                && publications.omitted == 0
-            {
-                let staged = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => Ok(()),
-                    result = session::stage_checkpoint(
-                        &pool,
-                        port.attempt(),
-                        report.messages.get(1..).unwrap_or_default(),
-                        &provider_credential,
-                    ) => result,
-                };
-                if staged.is_err() {
-                    crate::agsdl_host_diagnostics030::report(json!({
-                        "kind": "argentic.sessionCheckpointUnavailable",
-                        "identity": port.attempt().identity(),
-                        "activationId": port.attempt().work().activation_id,
-                    }));
-                }
+        if checkpoint_enabled
+            && cleanup.is_ok()
+            && report.outcome.is_ok()
+            && publication.failed_operations == 0
+        {
+            let staged = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Ok(()),
+                result = session::stage_checkpoint(
+                    &work_store,
+                    port.attempt(),
+                    report.messages.get(1..).unwrap_or_default(),
+                    &provider_credential,
+                ) => result,
+            };
+            if staged.is_err() {
+                crate::agsdl_host_diagnostics030::report(json!({
+                    "kind": "argentic.sessionCheckpointUnavailable",
+                    "identity": port.attempt().identity(),
+                    "activationId": port.attempt().work().activation_id,
+                }));
             }
         }
         // A failed cleanup still keeps the in-process conversation.

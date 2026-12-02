@@ -13,7 +13,9 @@ mod confined;
 mod output;
 mod submission;
 pub(crate) use output::PublicationReportStore;
-pub use output::{OverflowFile, Page, PublicationFailure, PublicationFailures, ToolOutput};
+pub use output::{
+    OverflowFile, Page, PublicationFailure, PublicationFailures, PublicationSummary, ToolOutput,
+};
 
 use std::{
     io::{self, Read},

@@ -34,6 +34,7 @@ use std::{
 use tokio::sync::{oneshot, OwnedRwLockReadGuard, RwLock};
 
 pub use crate::agsdl_host_argentic030::session::ArgenticSessionCheckpoint;
+pub use argentic_harness::tools::PublicationSummary;
 
 /// A durable HTTP tool dispatch intent without locally confirmed settlement.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -445,6 +446,17 @@ impl Host {
         .await
     }
 
+    /// Reads the retained counts for failed workspace publications by this work.
+    /// `None` means this database has no recorded summary for the requested work.
+    pub async fn read_argentic_publication_summary(
+        &self,
+        system_start_id: &str,
+        activation_id: &str,
+    ) -> Result<Option<PublicationSummary>> {
+        let identity = self.current_run_identity(system_start_id).await?;
+        crate::agsdl_host_argentic030::publication::read(&self.pool, &identity, activation_id).await
+    }
+
     /// Reads the current source's retained MCP HTTP dispatch intents. An intent
     /// means delivery was possible and the local outcome was not recorded.
     /// Runs predating intent recording may lack evidence.
@@ -452,23 +464,7 @@ impl Host {
         &self,
         system_start_id: &str,
     ) -> Result<Vec<AgentMcpHttpIntent>> {
-        let capture: Option<String> = sqlx::query_scalar(
-            "SELECT capture_json FROM engine_start030_requests WHERE system_id=?",
-        )
-        .bind(system_start_id)
-        .fetch_optional(&self.pool)
-        .await?;
-        let capture = capture
-            .map(|raw| serde_json::from_str::<StartCapture030>(&raw))
-            .transpose()?;
-        let source = self.source().await;
-        if !capture.is_some_and(|capture| capture.source == source) {
-            return Err(failure(
-                "CORRELATION",
-                "projection",
-                "Run does not belong to the current source",
-            ));
-        }
+        self.current_run_identity(system_start_id).await?;
         let exists: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='engine_flow030_agent_mcp_http_intents')",
         )
@@ -491,6 +487,29 @@ impl Host {
                 attempt_id,
             })
             .collect())
+    }
+
+    async fn current_run_identity(&self, system_start_id: &str) -> Result<FlowIdentity030> {
+        let capture: Option<String> = sqlx::query_scalar(
+            "SELECT capture_json FROM engine_start030_requests WHERE system_id=?",
+        )
+        .bind(system_start_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let capture = capture
+            .map(|raw| serde_json::from_str::<StartCapture030>(&raw))
+            .transpose()?;
+        let source = self.source().await;
+        capture
+            .filter(|capture| capture.source == source)
+            .map(|capture| capture.identity)
+            .ok_or_else(|| {
+                failure(
+                    "CORRELATION",
+                    "projection",
+                    "Run does not belong to the current source",
+                )
+            })
     }
 
     /// Opens only this runtime's standalone schema. The data directory must be

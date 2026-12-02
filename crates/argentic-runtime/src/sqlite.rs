@@ -44,6 +44,19 @@ pub(crate) const AGENT_MCP_HTTP_INTENTS_SCHEMA: &str =
         REFERENCES engine_flow030_work_admissions(system_id, invocation_id, activation_id)
 )";
 
+pub(crate) const ARGENTIC_PUBLICATION_SUMMARIES_SCHEMA: &str =
+    "CREATE TABLE IF NOT EXISTS engine_argentic_publication_summaries (
+    system_id TEXT NOT NULL,
+    invocation_id TEXT NOT NULL,
+    activation_id TEXT NOT NULL,
+    failed_operations INTEGER NOT NULL CHECK(failed_operations > 0),
+    applied_changes INTEGER NOT NULL CHECK(applied_changes >= 0),
+    planned_changes INTEGER NOT NULL CHECK(planned_changes >= failed_operations AND planned_changes >= applied_changes),
+    PRIMARY KEY(system_id, invocation_id, activation_id),
+    FOREIGN KEY(system_id, invocation_id, activation_id)
+        REFERENCES engine_flow030_work_admissions(system_id, invocation_id, activation_id)
+)";
+
 fn options() -> SqliteConnectOptions {
     SqliteConnectOptions::new()
         .foreign_keys(true)
@@ -242,6 +255,14 @@ async fn validate_existing(connection: &mut SqliteConnection) -> Result<(), sqlx
         .any(|(_, name, _, _)| name == "engine_flow030_agent_mcp_http_intents")
     {
         sqlx::query(AGENT_MCP_HTTP_INTENTS_SCHEMA)
+            .execute(&expected)
+            .await?;
+    }
+    if actual
+        .iter()
+        .any(|(_, name, _, _)| name == "engine_argentic_publication_summaries")
+    {
+        sqlx::query(ARGENTIC_PUBLICATION_SUMMARIES_SCHEMA)
             .execute(&expected)
             .await?;
     }

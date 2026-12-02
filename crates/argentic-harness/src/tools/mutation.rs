@@ -165,7 +165,7 @@ impl Mutation {
         root: &Root,
         index: usize,
         cancel: &CancellationToken,
-        on_failure: impl FnOnce(String) -> String,
+        on_failure: impl FnOnce(FailedPublication) -> String,
     ) -> Result<String, String> {
         let changes = self.plan(root, cancel).map_err(|e| e.to_string())?;
         let applied = publish_changes(changes.iter().map(|change| (index, root, change)), cancel)
@@ -486,10 +486,16 @@ pub(super) struct Change {
     pub(super) mode: Option<cap_std::fs::Permissions>,
 }
 
+pub(super) struct FailedPublication {
+    pub detail: String,
+    pub applied: usize,
+    pub planned: usize,
+}
+
 pub(super) fn publish_changes<'a>(
     changes: impl ExactSizeIterator<Item = (usize, &'a Root, &'a Change)>,
     cancel: &CancellationToken,
-) -> Result<usize, String> {
+) -> Result<usize, FailedPublication> {
     let total = changes.len();
     let mut applied = Vec::new();
     for (index, root, change) in changes {
@@ -506,10 +512,14 @@ pub(super) fn publish_changes<'a>(
                 .iter()
                 .map(|(index, path)| (*index, path.to_string_lossy()))
                 .collect();
-            return Err(format!(
-                "Applied {} of {total} file changes. {stage} at root {} path {:?}: {reason}. Applied paths (root index, relative path): {}",
-                applied.len(), path.0, path.1.to_string_lossy(), serde_json::json!(applied_paths)
-            ));
+            return Err(FailedPublication {
+                detail: format!(
+                    "Applied {} of {total} file changes. {stage} at root {} path {:?}: {reason}. Applied paths (root index, relative path): {}",
+                    applied.len(), path.0, path.1.to_string_lossy(), serde_json::json!(applied_paths)
+                ),
+                applied: applied.len(),
+                planned: total,
+            });
         }
         applied.push(path);
     }

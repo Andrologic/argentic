@@ -100,6 +100,14 @@ impl RunReport {
             .map(|store| store.snapshot())
             .unwrap_or_default()
     }
+
+    /// Returns counts from completed workers without copying report details.
+    pub fn publication_summary(&self) -> crate::tools::PublicationSummary {
+        self.publication_reports
+            .as_ref()
+            .map(|store| store.summary())
+            .unwrap_or_default()
+    }
 }
 
 /// Local shutdown status. Only the host can turn confirmed shutdown into
