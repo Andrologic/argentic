@@ -160,6 +160,30 @@ pub fn validate_capture(
     let source_json = serde_json::to_string(&capture.source)?;
     let registry = argentic_core::durable_json::value(&capture.registry_json)?;
     let authored = argentic_core::durable_json::value(&capture.authored_source)?;
+    if capture.versions.contract == argentic_core::RUN_INPUT_PROTOTYPE {
+        let input = argentic_core::accept_run_input(
+            &capture.authored_source,
+            request
+                .entry
+                .as_ref()
+                .map(|entry| entry.message_json.as_str()),
+            &argentic_core::SourceBudget::default(),
+        )
+        .map_err(|error| failure(&error.code, &error.pointer, &error.message))?;
+        if input != plan.run_input_json {
+            return Err(failure(
+                "CORRELATION",
+                "/entry",
+                "Compiled run input differs from its capture",
+            ));
+        }
+    } else if plan.run_input_json.is_some() {
+        return Err(failure(
+            "CORRELATION",
+            "/entry",
+            "Unexpected compiled run input",
+        ));
+    }
     if plan.format != "macro-agsdl-compiled-plan/2"
         || serde_json::to_value(&plan.versions)? != serde_json::to_value(&capture.versions)?
         || !argentic_core::durable_json::equal(&serde_json::to_string(&plan.source)?, &source_json)?

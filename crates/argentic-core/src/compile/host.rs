@@ -361,8 +361,10 @@ pub(crate) fn compile(
         // The live host authenticates a held target before accepting a message
         // into a flow. The compiler checks the message against its document.
         let valid = (matches!(graph.get("entry"), Value::Null)
-            || document.get("contract").and_then(|value| value.as_str())
-                == Some(crate::argentic_core::AGSDL_040))
+            || document
+                .get("contract")
+                .and_then(E::as_str)
+                .is_some_and(crate::uses_040_flow))
             && delivery
                 .get("agentName")
                 .text()
@@ -409,6 +411,39 @@ pub(crate) fn compile(
                 ("prepared", Value::Null),
             ]),
         );
+    }
+    if let Some(document) =
+        document.filter(|_| entry.text().is_some() && !result.get("plan").is_nullish())
+    {
+        let message = entry.text().and_then(Text::utf8);
+        let input =
+            crate::run_input::accept(document, message.as_deref(), budget).map_err(|error| {
+                Error::new(
+                    if error.code == GRAPH_LIMIT_CODE {
+                        GRAPH_LIMIT_CODE
+                    } else {
+                        "INPUT_INVALID"
+                    },
+                    error.pointer,
+                    error.message,
+                )
+            })?;
+        if let Some(input) = input {
+            let mut plan = result.get("plan").clone_with_budget(budget, "/flow")?;
+            plan.set("runInputJson", s(input));
+            let encoded = encode_bounded(budget, crate::MAX_COMPILED_GRAPH_JSON_BYTES, |out| {
+                plan.stringify_to(out)
+            })?
+            .ok_or_else(|| {
+                Error::new(
+                    GRAPH_LIMIT_CODE,
+                    "/flow",
+                    "Run input exceeds the compiled plan limit",
+                )
+            })?;
+            result.set("plan", plan);
+            result.set("compiledPlanJson", s(encoded));
+        }
     }
     encode(result, &registry, &validations, budget)
 }

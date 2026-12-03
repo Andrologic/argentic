@@ -69,7 +69,7 @@ pub(crate) fn dto<T: serde::de::DeserializeOwned>(v: &Value) -> Result<T> {
 pub(crate) fn encoded(v: &E) -> Value {
     s(exact::encode(v))
 }
-pub(crate) fn prepare_call(step_json: &Value, source: &Value) -> Result<Value> {
+pub(crate) fn prepare_call(step_json: &Value, source: &Value, input: &Value) -> Result<Value> {
     let step = decode(step_json)?;
     let step = exact::record(Some(&step), "")?;
     let has = |k| step.contains_key(k);
@@ -103,6 +103,7 @@ pub(crate) fn prepare_call(step_json: &Value, source: &Value) -> Result<Value> {
         return fail("SHAPE", "/mcp", "Invalid MCP target.");
     }
     let output = decode(source.get("outputJson"))?;
+    let run_input = (!input.is_nullish()).then(|| decode(input)).transpose()?;
     let empty = E::Object(Object::default());
     let arguments = step
         .get("arguments")
@@ -111,13 +112,21 @@ pub(crate) fn prepare_call(step_json: &Value, source: &Value) -> Result<Value> {
     let mut args = Object::default();
     for (name, raw) in exact::record(Some(arguments), "")?.iter() {
         let operand = exact::record(Some(raw), "")?;
-        if operand.len() != 1 || operand.contains_key("value") == operand.contains_key("path") {
-            return fail("OPERAND", "", "An operand contains exactly value or path.");
-        }
-        let value = if let Some(value) = operand.get("value") {
-            clone(value)
-        } else {
-            messages::read_path(&output, operand.get("path").unwrap())?
+        let mut fields = operand.iter();
+        let value = match (fields.next(), fields.next(), run_input.as_ref()) {
+            (Some(("value", value)), None, _) => clone(value),
+            (Some(("path", path)), None, _) => messages::read_path(&output, path)?,
+            (Some(("input", path)), None, Some(value)) => messages::read_path(value, path)?,
+            (_, _, None) => {
+                return fail("OPERAND", "", "An operand contains exactly value or path.")
+            }
+            _ => {
+                return fail(
+                    "OPERAND",
+                    "",
+                    "An operand contains exactly value, path, or input.",
+                )
+            }
         };
         args.set(name.to_owned(), value);
     }
@@ -225,7 +234,11 @@ pub(crate) fn evaluate_call_data(input: &Value) -> Result<Value> {
                 ("kind", s("prepared")),
                 (
                     "prepared",
-                    prepare_call(input.get("stepJson"), input.get("source"))?,
+                    prepare_call(
+                        input.get("stepJson"),
+                        input.get("source"),
+                        input.get("runInputJson"),
+                    )?,
                 ),
             ]))
         } else {

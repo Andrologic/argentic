@@ -167,7 +167,7 @@ pub(crate) fn project_runtime030(
         return Err(ProjectionError030::InvalidState);
     }
     let confirmed_after_stop =
-        if plan.versions.contract == argentic_core::AGSDL_040 && state.stopping {
+        if argentic_core::uses_040_flow(&plan.versions.contract) && state.stopping {
             state
                 .events
                 .values()
@@ -226,7 +226,7 @@ pub(crate) fn project_runtime030(
                         let consumed = steer.is_some_and(|s| s.status == "consumed")
                             || confirmed_after_stop.contains(&a.id);
                         let started = a.start_effect_id.as_ref().is_some_and(|id| {
-                            plan.versions.contract != argentic_core::AGSDL_040
+                            !argentic_core::uses_040_flow(&plan.versions.contract)
                                 || handoffs.contains(id)
                         });
                         if started || consumed {
@@ -234,7 +234,7 @@ pub(crate) fn project_runtime030(
                         }
                         if (started && a.result.is_some())
                             || consumed
-                            || (plan.versions.contract != argentic_core::AGSDL_040
+                            || (!argentic_core::uses_040_flow(&plan.versions.contract)
                                 && a.result.is_some())
                         {
                             statuses.push("consumed".into());

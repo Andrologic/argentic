@@ -25,6 +25,7 @@ pub(crate) trait CapturedSource {
 #[derive(Default)]
 pub(crate) struct CapturedContent<'a> {
     pub(crate) defer_prompt_uris: bool,
+    pub(crate) run_input: Option<&'a Value>,
     pub(crate) resolve_source: Option<&'a mut dyn CapturedSource>,
 }
 #[derive(Clone, Debug, Serialize)]
@@ -572,6 +573,20 @@ fn resolve_route_message_using(
                         return fail("MESSAGE_PATH", "", "Invalid resource selection.");
                     }
                     r.selected_resource(&exact::encode(path), resource.get("mediaType"))?
+                } else if let Some(path) = resource.get("input") {
+                    let input = r
+                        .content
+                        .run_input
+                        .ok_or_else(|| Failure::new("OPERAND", "", "Run input is missing."))?;
+                    let value = read_path(input, path)?;
+                    let media_type = resource
+                        .get("mediaType")
+                        .and_then(Value::as_str)
+                        .unwrap_or("application/json");
+                    object([
+                        ("value", value),
+                        ("mediaType", Value::String(media_type.into())),
+                    ])
                 } else {
                     r.resolve_source(raw, "resource", &format!("/message/resources/{name}"))?
                 };

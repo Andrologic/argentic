@@ -1008,7 +1008,8 @@ impl EffectDriver030 for NativeDriver030<'_> {
                     }
                 }
             }
-            if self.active.is_empty() || view.capture.versions.contract != argentic_core::AGSDL_040
+            if self.active.is_empty()
+                || !argentic_core::uses_040_flow(&view.capture.versions.contract)
             {
                 return Ok(());
             }
@@ -1070,7 +1071,7 @@ impl EffectDriver030 for NativeDriver030<'_> {
                 .as_ref()
                 .is_some_and(|clock| clock.tracks_humans());
             let (release, ready) = if tracks_humans
-                && inspection.capture.versions.contract == argentic_core::AGSDL_040
+                && argentic_core::uses_040_flow(&inspection.capture.versions.contract)
             {
                 let (release, ready) = tokio::sync::oneshot::channel();
                 (Some(release), Some(ready))
@@ -1248,7 +1249,7 @@ impl EffectDriver030 for NativeDriver030<'_> {
                     self.owner,
                 )
                 .await?;
-                if inspection.capture.versions.contract != argentic_core::AGSDL_040 {
+                if !argentic_core::uses_040_flow(&inspection.capture.versions.contract) {
                     if recipient.is_none() {
                         return Err(failure(
                             "INTERRUPTED",

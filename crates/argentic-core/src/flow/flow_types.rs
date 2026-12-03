@@ -11,6 +11,7 @@ macro_rules! record {
     };
 }
 record!(FlowPlan030 {format: String, versions: Versions030, source: Value, document_json: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")] run_input_json: Option<String>,
     agents: Vec<Value>, entry: Option<Address030>, scopes: Vec<Scope030>, steps: Vec<Step030>,
     routes: Vec<Route030>, joins: Vec<Join030>, handlers: Vec<Handler030>,
     graphless_submission_contracts: BTreeMap<String,String>});

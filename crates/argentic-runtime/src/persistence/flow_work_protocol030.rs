@@ -341,7 +341,7 @@ async fn binding(
     Ok(Binding030 {
         context,
         flow_revision: flow.revision.clone(),
-        contract_040: capture.versions.contract == argentic_core::AGSDL_040,
+        contract_040: argentic_core::uses_040_flow(&capture.versions.contract),
         contract_json: contract,
         options_json: options,
         agent: agent.into(),
@@ -1047,13 +1047,14 @@ async fn transition_inner(
                   ON start.system_id=clock.system_id AND start.invocation_id=clock.invocation_id
                 WHERE clock.system_id=? AND clock.invocation_id=? AND clock.activation_id=?
                   AND clock.kind='agent' AND clock.retired=0
-                  AND start.capture_json ->> '$.versions.contract' = ?
+                  AND start.capture_json ->> '$.versions.contract' IN (?, ?)
             )",
         )
         .bind(&id.system_start_id)
         .bind(&id.flow_invocation_id)
         .bind(&input.context.work.activation_id)
         .bind(argentic_core::AGSDL_040)
+        .bind(argentic_core::RUN_INPUT_PROTOTYPE)
         .fetch_one(pool)
         .await?;
         if clocked_040 {

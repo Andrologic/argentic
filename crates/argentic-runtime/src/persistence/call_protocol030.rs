@@ -81,6 +81,8 @@ pub(crate) struct CallAttempt030 {
     capture_sha256: String,
     effect: FlowEffect030,
     declaration_json: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    run_input_json: Option<String>,
 }
 // Remote deserialization stays private to the SQL reader. Neither capability
 // implements Deserialize, so other modules cannot accept one from a callback.
@@ -98,6 +100,8 @@ struct StoredAttempt030 {
     capture_sha256: String,
     effect: FlowEffect030,
     declaration_json: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    run_input_json: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(transparent)]
@@ -144,6 +148,10 @@ impl CallAttempt030 {
             _ => unreachable!(),
         }
     }
+    pub(crate) fn run_input_json(&self) -> Option<&str> {
+        self.run_input_json.as_deref()
+    }
+
     pub(crate) fn declaration_json(&self) -> &str {
         &self.declaration_json
     }
@@ -837,6 +845,11 @@ async fn verify_captured_start_tx(
         declaration(capture, &attempt.effect, state)? == attempt.declaration_json,
         "Call declaration changed",
     )?;
+    let plan: FlowPlan030 = serde_json::from_str(&capture.compiled_plan_json)?;
+    require(
+        plan.run_input_json == attempt.run_input_json,
+        "Call run input changed",
+    )?;
     let row = sqlx::query("SELECT effect_json,owner_epoch FROM engine_flow030_outbox WHERE system_id=? AND invocation_id=? AND effect_id=?")
         .bind(&attempt.identity.system_start_id).bind(&attempt.identity.flow_invocation_id).bind(&attempt.effect.id).fetch_one(&mut *db).await?;
     require(
@@ -882,7 +895,9 @@ pub(crate) async fn reserve_tx<A: CallAuthority030>(
         .qualify_tx(db, &capture, effect, &declaration_json)
         .await
         .map_err(store_error)?;
+    let plan: FlowPlan030 = serde_json::from_str(&capture.compiled_plan_json)?;
     let attempt = CallAttempt030 {
+        run_input_json: plan.run_input_json,
         identity: effect.identity.clone(),
         owner_epoch: authority.owner_epoch().into(),
         generation: authority.generation().into(),
@@ -971,14 +986,7 @@ pub(crate) fn validate_prepared(
             require(args.len() == actual.len(), "MCP argument names differ")?;
             for (name, raw) in args {
                 let operand: Object = serde_json::from_str(raw.get())?;
-                require(operand.len() == 1, "MCP operand shape differs")?;
-                let expected = if let Some(raw) = operand.get("value") {
-                    raw.clone()
-                } else if let Some(path) = operand.get("path") {
-                    select_raw(attempt.input_json(), path.get())?
-                } else {
-                    return Err(denied("MCP operand missing"));
-                };
+                let expected = resolve_operand(attempt, &operand)?;
                 let actual = actual
                     .get(&name)
                     .ok_or_else(|| denied("MCP argument missing"))?;
@@ -989,6 +997,21 @@ pub(crate) fn validate_prepared(
             }
             Ok(())
         }
+    }
+}
+fn resolve_operand(attempt: &CallAttempt030, operand: &Object) -> Result<Box<RawValue>> {
+    require(operand.len() == 1, "MCP operand shape differs")?;
+    if let Some(raw) = operand.get("value") {
+        Ok(raw.clone())
+    } else if let Some(path) = operand.get("path") {
+        select_raw(attempt.input_json(), path.get())
+    } else if let Some(path) = operand.get("input") {
+        let input = attempt
+            .run_input_json()
+            .ok_or_else(|| denied("Run input missing"))?;
+        select_raw(input, path.get())
+    } else {
+        Err(denied("MCP operand missing"))
     }
 }
 fn select_raw(input: &str, path: &str) -> Result<Box<RawValue>> {
@@ -1036,14 +1059,7 @@ pub(crate) fn require_operand_failure(attempt: &CallAttempt030) -> Result<()> {
     };
     for raw in args.values() {
         let operand: Object = serde_json::from_str(raw.get())?;
-        if operand.len() != 1 {
-            return Ok(());
-        }
-        if let Some(path) = operand.get("path") {
-            if select_raw(attempt.input_json(), path.get()).is_err() {
-                return Ok(());
-            }
-        } else if !operand.contains_key("value") {
+        if resolve_operand(attempt, &operand).is_err() {
             return Ok(());
         }
     }

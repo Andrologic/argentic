@@ -2474,7 +2474,7 @@ impl DispatchLease030<'_> {
             return Err(refused());
         };
         let (raw, current): (String, bool) = sqlx::query_as(
-            "SELECT state_json, json_extract(plan_json,'$.versions.contract')='agsdl-0.4.0' FROM engine_flow030_runs WHERE system_id=? AND invocation_id=?"
+            "SELECT state_json, json_extract(plan_json,'$.versions.contract') IN ('agsdl-0.4.0', 'agsdl-prototype-run-input') FROM engine_flow030_runs WHERE system_id=? AND invocation_id=?"
         ).bind(&self.effect.identity.system_start_id).bind(&self.effect.identity.flow_invocation_id)
             .fetch_one(&self.pool).await?;
         let state: FlowState030 = serde_json::from_str(&raw)?;
@@ -3174,7 +3174,7 @@ async fn mark_interrupted_tx(
          JOIN engine_flow030_runs r USING(system_id,invocation_id)
          WHERE (? IS NULL OR o.generation=?) AND (? IS NULL OR o.system_id=?)
          AND json_extract(r.state_json,'$.verdict') IS NULL
-         AND NOT (json_extract(r.plan_json,'$.versions.contract')='agsdl-0.4.0'
+         AND NOT (json_extract(r.plan_json,'$.versions.contract') IN ('agsdl-0.4.0', 'agsdl-prototype-run-input')
              AND json_extract(r.state_json,'$.stopping')
              AND EXISTS(SELECT 1 FROM engine_flow030_system_stop_requests s
                  WHERE s.system_id=r.system_id AND s.invocation_id=r.invocation_id AND s.event_id IS NOT NULL))
@@ -3250,7 +3250,7 @@ pub(crate) async fn recover_pending_stops030(host: &HostState, pool: &SqlitePool
          JOIN engine_flow030_runs r USING(system_id,invocation_id)
          JOIN engine_start030_requests c USING(system_id,invocation_id)
          JOIN engine_flow030_system_stop_requests s USING(system_id,invocation_id)
-         WHERE o.status='revoked' AND json_extract(r.plan_json,'$.versions.contract')='agsdl-0.4.0'
+         WHERE o.status='revoked' AND json_extract(r.plan_json,'$.versions.contract') IN ('agsdl-0.4.0', 'agsdl-prototype-run-input')
          AND json_extract(r.state_json,'$.stopping') AND json_extract(r.state_json,'$.verdict') IS NULL
          AND s.event_id IS NOT NULL"
     ).fetch_all(pool).await?;

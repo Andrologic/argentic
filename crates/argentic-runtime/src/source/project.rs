@@ -430,6 +430,7 @@ impl<'a> Reader<'a> {
         {
             Some(FORMAT) => FORMAT,
             Some(FORMAT_2) => FORMAT_2,
+            Some(super::RUN_INPUT_PROJECT_FORMAT) => super::RUN_INPUT_PROJECT_FORMAT,
             Some(PROTOTYPE_FORMAT) => PROTOTYPE_FORMAT,
             _ => {
                 return Err(invalid(
@@ -439,11 +440,16 @@ impl<'a> Reader<'a> {
                 ))
             }
         };
-        if manifest.get("contract").and_then(Value::as_str) != Some(argentic_core::AGSDL_040) {
+        let contract = if format == super::RUN_INPUT_PROJECT_FORMAT {
+            argentic_core::RUN_INPUT_PROTOTYPE
+        } else {
+            argentic_core::AGSDL_040
+        };
+        if manifest.get("contract").and_then(Value::as_str) != Some(contract) {
             return Err(invalid(
                 MANIFEST,
                 "/contract",
-                "Project requires agsdl-0.4.0",
+                &format!("Project requires {contract}"),
             ));
         }
         if let Some(schema) = manifest.remove("$schema") {

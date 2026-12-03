@@ -121,7 +121,10 @@ pub(super) fn qualify(agent: &Value, pointer: &str, mode: ShellNetwork) -> Resul
 }
 
 pub(super) fn validate_document(document: &Value, location: Option<&url::Url>) -> Result<()> {
-    if document["contract"] != argentic_core::AGSDL_040 {
+    if !document["contract"]
+        .as_str()
+        .is_some_and(argentic_core::uses_040_flow)
+    {
         return Err(unsupported("/contract", "contracts other than AgSDL 0.4.0"));
     }
     crate::agsdl_host_content030::validate_text_sources(document, location)

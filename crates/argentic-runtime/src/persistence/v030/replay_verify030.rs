@@ -859,7 +859,7 @@ async fn verify_physical_end(
                     &receipt["kind"],
                 ));
             }
-            let local_approval = plan.versions.contract == argentic_core::AGSDL_040
+            let local_approval = argentic_core::uses_040_flow(&plan.versions.contract)
                 && work.agent_instance_id.is_none()
                 && state.activations.iter().any(|activation| {
                     activation.id == work.activation_id

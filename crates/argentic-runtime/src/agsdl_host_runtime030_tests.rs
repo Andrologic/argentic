@@ -435,6 +435,7 @@ async fn distinct_executor_chains_two_works_without_double_dispatch() {
         cancelled: Default::default(),
         submitted: None,
         independent_finish: false,
+        submission: None,
     });
     let executors: Executors030 = Executors030 {
         agents: std::collections::BTreeMap::from([(
@@ -492,6 +493,7 @@ async fn stop_remains_responsive_and_waits_for_physical_end() {
                 cancelled: cancelled.clone(),
                 submitted: None,
                 independent_finish: false,
+                submission: None,
             }) as Arc<dyn AgentExecutor030>,
         )]),
         calls: None,
@@ -585,6 +587,7 @@ async fn an_unowned_claim_is_interrupted_and_never_retried() {
                 cancelled: Default::default(),
                 submitted: None,
                 independent_finish: false,
+                submission: None,
             }) as Arc<dyn AgentExecutor030>,
         )]),
         calls: None,
@@ -650,6 +653,7 @@ async fn accepted_completion_and_stop_do_not_route_or_double_send() {
                 cancelled: cancelled.clone(),
                 submitted: Some(submitted.clone()),
                 independent_finish: true,
+                submission: None,
             }) as Arc<dyn AgentExecutor030>,
         )]),
         calls: None,
@@ -746,6 +750,7 @@ async fn stop_during_physical_controller_evaluation_retains_the_join() {
                 cancelled: Default::default(),
                 submitted: None,
                 independent_finish: false,
+                submission: None,
             }) as Arc<dyn AgentExecutor030>,
         )]),
         calls: None,
@@ -809,6 +814,7 @@ async fn stop_before_the_first_handoff_settles_an_unadmitted_start() {
                 cancelled: Default::default(),
                 submitted: None,
                 independent_finish: false,
+                submission: None,
             }) as Arc<dyn AgentExecutor030>,
         )]),
         calls: None,
@@ -976,6 +982,7 @@ async fn qualified_codex_registry_and_policy_run_the_write_review_demo() {
                 cancelled: Default::default(),
                 submitted: None,
                 independent_finish: false,
+                submission: None,
             }) as Arc<dyn AgentExecutor030>,
         )]),
         calls: None,
@@ -1111,6 +1118,7 @@ fn fake_executor() -> FakeExecutor {
         cancelled: Default::default(),
         submitted: None,
         independent_finish: false,
+        submission: None,
     }
 }
 

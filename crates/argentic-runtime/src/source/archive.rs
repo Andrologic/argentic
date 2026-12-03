@@ -635,6 +635,7 @@ pub(super) fn read_with_budget(
     let archive_format = match index.archive_format.as_str() {
         FORMAT => FORMAT,
         FORMAT_2 => FORMAT_2,
+        super::RUN_INPUT_ARCHIVE_FORMAT => super::RUN_INPUT_ARCHIVE_FORMAT,
         PROTOTYPE_FORMAT => PROTOTYPE_FORMAT,
         _ => {
             return Err(invalid(

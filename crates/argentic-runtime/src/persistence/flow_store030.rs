@@ -256,7 +256,7 @@ pub async fn apply_tx<A: Authority030>(
             "eventId":event.event_id, "resolution":delivery.status, "reason":delivery.reason});
         let changed = sqlx::query("UPDATE engine_flow030_outbox SET status='settled',settlement_json=? WHERE system_id=? AND invocation_id=? AND effect_id=? AND (status='pending' OR (? AND status='uncertain'))")
             .bind(receipt.to_string()).bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(&delivery.effect_id)
-            .bind(plan.versions.contract == argentic_core::AGSDL_040)
+            .bind(argentic_core::uses_040_flow(&plan.versions.contract))
             .execute(&mut *db).await?.rows_affected();
         if changed != 1 {
             if delivery.status == "withdrawn" {

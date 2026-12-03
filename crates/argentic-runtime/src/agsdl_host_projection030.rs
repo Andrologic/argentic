@@ -246,7 +246,7 @@ pub(crate) async fn read(
                 "Captured flow projection is invalid",
             )
         })?;
-    let current = plan.versions.contract == argentic_core::AGSDL_040;
+    let current = argentic_core::uses_040_flow(&plan.versions.contract);
     let interrupted: bool = row.try_get("interrupted")?;
     let revoked: bool = row.try_get("revoked")?;
     let mcp_uncertain = current

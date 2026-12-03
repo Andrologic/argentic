@@ -106,7 +106,7 @@ impl HostState {
             crate::agsdl_host_stop030::request(self.flow030(), pool, tasks, request).await?;
         let asynchronous: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM engine_flow030_runs WHERE system_id=?
-             AND json_extract(plan_json,'$.versions.contract')='agsdl-0.4.0')",
+             AND json_extract(plan_json,'$.versions.contract') IN ('agsdl-0.4.0', 'agsdl-prototype-run-input'))",
         )
         .bind(&request.system_start_id)
         .fetch_one(pool)
@@ -427,7 +427,7 @@ impl StartSession<'_> {
         let plan: persistence::flow030::FlowPlan030 =
             serde_json::from_str(&capture.compiled_plan_json)?;
         let document: Value = serde_json::from_str(&plan.document_json)?;
-        let needs_clock = plan.versions.contract == argentic_core::AGSDL_040
+        let needs_clock = argentic_core::uses_040_flow(&plan.versions.contract)
             || plan.steps.iter().any(|step| {
                 step.r#type == "approval" || step.r#type == "call" || step.timeout_ms_json.is_some()
             })

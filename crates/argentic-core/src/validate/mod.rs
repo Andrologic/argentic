@@ -189,6 +189,7 @@ const DIAGNOSTIC_OVERHEAD: usize = 64;
 #[derive(Default)]
 pub(crate) struct Report {
     current_edition: bool,
+    run_input_prototype: bool,
     budget: SourceBudget,
     pub(crate) diagnostics: Vec<Diagnostic>,
     pub(crate) joins: OrderedMap<String, ReportJoin>,
@@ -387,8 +388,10 @@ impl Report {
             write!(
                 out,
                 "{{\"contract\":\"{}\",\"valid\":{},\"diagnostics\":[",
-                if self.current_edition {
-                    crate::argentic_core::AGSDL_040
+                if self.run_input_prototype {
+                    crate::RUN_INPUT_PROTOTYPE
+                } else if self.current_edition {
+                    crate::AGSDL_040
                 } else {
                     CONTRACT
                 },
@@ -504,8 +507,9 @@ fn validate_into(
     modules: &ModuleMap,
     report: &mut Report,
 ) -> Result<(), Internal> {
-    report.current_edition = matches!(member(Some(document), "contract"),
-        Some(Value::String(contract)) if contract == crate::argentic_core::AGSDL_040);
+    let contract = member(Some(document), "contract").and_then(Value::as_str);
+    report.run_input_prototype = contract == Some(crate::RUN_INPUT_PROTOTYPE);
+    report.current_edition = contract.is_some_and(crate::uses_040_flow);
     let problems =
         schema::edition_schema(document, false)?.check_with_budget(document, &report.budget)?;
     if !problems.is_empty() {
@@ -520,7 +524,199 @@ fn validate_into(
     let Value::Object(document) = document else {
         return internal("a shape-valid document is an object");
     };
+    if report.run_input_prototype {
+        check_run_inputs(document, report)?;
+    }
     Checker::new(document, modules, report)?.run()
+}
+
+fn check_run_inputs(document: &Object, report: &mut Report) -> Result<(), Internal> {
+    let flow = document.get("flow").and_then(Value::as_object);
+    let schema = flow.and_then(|flow| flow.get("input"));
+    if let Some(schema) = schema {
+        let problems = valueschema::consistency_with_budget(
+            schema,
+            &[key("flow"), key("input")],
+            &report.budget,
+        )?;
+        for (at, message) in problems {
+            report.error_at("SCHEMA", &at, message);
+        }
+    }
+
+    fn check(
+        path: &Value,
+        schema: Option<&Value>,
+        composition: bool,
+        at: &[PointerPart],
+        report: &mut Report,
+    ) -> Result<(), Internal> {
+        let at = path_pointer(at);
+        let reason = if composition {
+            Some("run input cannot be read inside a composition".into())
+        } else if let Some(schema) = schema {
+            let parts = parse_path_parts(path, &report.budget, &at)?;
+            match valueschema::descend_checked(schema, &parts, &report.budget, &at)? {
+                Descent::Refused(reason) => Some(reason),
+                _ => None,
+            }
+        } else {
+            Some("flow has no declared input".into())
+        };
+        if let Some(reason) = reason {
+            report.error_at("MESSAGE_PATH", &at, reason);
+        }
+        Ok(())
+    }
+
+    let compositions = document.get("compositions").and_then(Value::as_object);
+    let scopes = flow
+        .into_iter()
+        .map(|flow| (flow, vec![key("flow")], false))
+        .chain(
+            compositions
+                .into_iter()
+                .flat_map(|bodies| bodies.iter())
+                .filter_map(|(name, body)| {
+                    body.as_object()
+                        .map(|body| (body, vec![key("compositions"), key(name)], true))
+                }),
+        );
+    for (scope, at, composition) in scopes {
+        let mut routes = Vec::new();
+        if let Some(route) = scope.get("onError") {
+            routes.push((route, with(&at, [key("onError")])));
+        }
+        for (name, step) in scope
+            .get("steps")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flat_map(Object::iter)
+        {
+            let step = step.as_object().expect("checked step");
+            let at = with(&at, [key("steps"), key(name)]);
+            for (name, operand) in step
+                .get("arguments")
+                .and_then(Value::as_object)
+                .into_iter()
+                .flat_map(Object::iter)
+            {
+                if let Some(path) = member(Some(operand), "input") {
+                    check(
+                        path,
+                        schema,
+                        composition,
+                        &with(&at, [key("arguments"), key(name), key("input")]),
+                        report,
+                    )?;
+                }
+            }
+            routes.extend(
+                step_routes(step, &at)
+                    .into_iter()
+                    .map(|route| (route.route, route.pointer)),
+            );
+        }
+        for (route, at) in routes {
+            for item in route_items(route, &at)? {
+                for (name, resource) in member(item.message, "resources")
+                    .and_then(Value::as_object)
+                    .into_iter()
+                    .flat_map(Object::iter)
+                {
+                    if let Some(path) = member(Some(resource), "input") {
+                        check(
+                            path,
+                            schema,
+                            composition,
+                            &with(
+                                &item.pointer,
+                                [key("message"), key("resources"), key(name), key("input")],
+                            ),
+                            report,
+                        )?;
+                    }
+                }
+            }
+        }
+    }
+    if let (Some(mut scope), Some(_)) = (flow, schema) {
+        let mut at = vec![key("flow")];
+        let mut seen = HashSet::new();
+        while let Some((name, step)) = scope.get("entry").and_then(Value::as_str).and_then(|name| {
+            Some((
+                name,
+                scope.get("steps")?.as_object()?.get(name)?.as_object()?,
+            ))
+        }) {
+            if step.get("type").and_then(Value::as_str) == Some("call") {
+                for (arg, operand) in step
+                    .get("arguments")
+                    .and_then(Value::as_object)
+                    .into_iter()
+                    .flat_map(Object::iter)
+                {
+                    if member(Some(operand), "path").is_some() {
+                        report.error_at(
+                            "MESSAGE_PATH",
+                            &path_pointer(&with(
+                                &at,
+                                [
+                                    key("steps"),
+                                    key(name),
+                                    key("arguments"),
+                                    key(arg),
+                                    key("path"),
+                                ],
+                            )),
+                            "the first activation has no previous output".into(),
+                        );
+                    }
+                }
+            }
+            let Some(name) = step
+                .get("composition")
+                .and_then(Value::as_str)
+                .filter(|name| seen.insert(*name))
+            else {
+                break;
+            };
+            let Some(body) = compositions
+                .and_then(|bodies| bodies.get(name))
+                .and_then(Value::as_object)
+            else {
+                break;
+            };
+            scope = body;
+            at = vec![key("compositions"), key(name)];
+        }
+    }
+    Ok(())
+}
+
+fn parse_path_parts(
+    value: &Value,
+    budget: &SourceBudget,
+    at: &str,
+) -> Result<Vec<PointerPart>, Internal> {
+    let Value::Array(items) = value else {
+        return internal("a path is not an array");
+    };
+    budget.work(items.len(), at)?;
+    items
+        .iter()
+        .map(|item| match item {
+            Value::String(name) => {
+                budget.bytes(32 + name.len(), at)?;
+                Ok(key(name))
+            }
+            Value::Number(token) => {
+                budget.bytes(32 + token.raw().len(), at)?;
+                Ok(PointerPart::Number(token.clone()))
+            }
+            _ => internal("a path part is neither a string nor a number"),
+        })
+        .collect()
 }
 
 /// `validate_bytes(bytes, modules)`.

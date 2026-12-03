@@ -211,6 +211,8 @@ impl CompileBroker {
                     .map_err(|error| {
                         if error.code == GRAPH_LIMIT_CODE {
                             native_limit(error)
+                        } else if error.code == "INPUT_INVALID" {
+                            failure(&error.code, &error.pointer, &error.message)
                         } else {
                             failure(
                                 "RUNTIME_UNAVAILABLE",

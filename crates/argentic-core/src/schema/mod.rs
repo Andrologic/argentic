@@ -703,8 +703,15 @@ pub(crate) fn edition_schema(
     value: &Value,
     module: bool,
 ) -> Result<&'static SchemaChecker, SchemaError> {
-    let current = matches!(value.as_object().and_then(|o| o.get("contract")),
-        Some(Value::String(contract)) if contract == crate::argentic_core::AGSDL_040);
+    let contract = value
+        .as_object()
+        .and_then(|object| object.get("contract"))
+        .and_then(Value::as_str);
+    if !module && contract == Some(crate::RUN_INPUT_PROTOTYPE) {
+        static CELL: OnceLock<Result<SchemaChecker, SchemaError>> = OnceLock::new();
+        return pinned(&CELL, run_input_schema);
+    }
+    let current = contract == Some(crate::AGSDL_040);
     match (current, module) {
         (false, false) => document_schema(),
         (false, true) => module_schema(),
@@ -727,6 +734,28 @@ pub(crate) fn edition_schema(
             })
         }
     }
+}
+
+fn run_input_schema() -> Result<Value, SchemaError> {
+    use serde_json::{json, Value as Json};
+    let mut schema: Json =
+        serde_json::from_str(include_str!("../../assets/schema/agsdl.schema.json"))
+            .expect("pinned AgSDL 0.4 schema");
+    schema["properties"]["contract"]["const"] = json!(crate::RUN_INPUT_PROTOTYPE);
+    schema["properties"]["flow"]["properties"]["input"] = json!({"$ref":"#/$defs/valueSchema"});
+    let selector = json!({"type":"object", "required":["input"], "additionalProperties":false,
+        "properties":{"input":{"$ref":"#/$defs/path"}}});
+    schema["$defs"]["operand"]["oneOf"]
+        .as_array_mut()
+        .expect("operand union")
+        .push(selector.clone());
+    let mut resource = selector;
+    resource["properties"]["mediaType"] = json!({"$ref":"#/$defs/mediaType"});
+    schema["$defs"]["message"]["properties"]["resources"]["additionalProperties"]["oneOf"]
+        .as_array_mut()
+        .expect("message resource union")
+        .push(resource);
+    parse_pinned("run-input schema", &schema.to_string())
 }
 
 /// The document schema root, `agsdl.schema.json`.
