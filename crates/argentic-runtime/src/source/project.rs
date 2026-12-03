@@ -23,9 +23,12 @@ const MODE_HEADER: &[u8] = b"AgSDL executable paths v1\n";
 
 const SECTIONS: &[&str] = &["agents", "compositions", "content", "skills", "mcpServers"];
 
-pub(super) const PRESENTATION_FORMAT: &str = "agsdl-project-prototype-host-settings";
+pub(super) const FORMAT: &str = "agsdl-project-1";
+pub(super) const FORMAT_2: &str = "agsdl-project-2";
+pub(super) const PROTOTYPE_FORMAT: &str = "agsdl-project-prototype-host-settings";
 
 pub(super) struct Project {
+    pub format: &'static str,
     pub presentation: bool,
     pub document: Value,
     pub(super) budget: SourceBudget,
@@ -420,27 +423,37 @@ impl<'a> Reader<'a> {
         let entry = self.resolve(MANIFEST, MANIFEST, "")?;
         let config = self.json(&entry)?;
         let mut manifest = object(config, MANIFEST, "")?;
-        let format = manifest.remove("projectFormat");
-        let presentation = format.as_ref().and_then(Value::as_str) == Some(PRESENTATION_FORMAT);
-        if !presentation && format.as_ref().and_then(Value::as_str) != Some("agsdl-project-1") {
-            return Err(invalid(
-                MANIFEST,
-                "/projectFormat",
-                "Expected agsdl-project-1",
-            ));
-        }
+        let format = match manifest
+            .remove("projectFormat")
+            .as_ref()
+            .and_then(Value::as_str)
+        {
+            Some(FORMAT) => FORMAT,
+            Some(FORMAT_2) => FORMAT_2,
+            Some(PROTOTYPE_FORMAT) => PROTOTYPE_FORMAT,
+            _ => {
+                return Err(invalid(
+                    MANIFEST,
+                    "/projectFormat",
+                    "Unsupported project format",
+                ))
+            }
+        };
         if manifest.get("contract").and_then(Value::as_str) != Some(argentic_core::AGSDL_040) {
             return Err(invalid(
                 MANIFEST,
                 "/contract",
-                "Project format 1 requires agsdl-0.4.0",
+                "Project requires agsdl-0.4.0",
             ));
         }
         if let Some(schema) = manifest.remove("$schema") {
             string(&schema, MANIFEST, "/$schema")?;
         }
-        if presentation {
-            let hosts = manifest.remove("presentationHosts");
+        let hosts = (format != FORMAT)
+            .then(|| manifest.remove("presentationHosts"))
+            .flatten();
+        let presentation = hosts.is_some();
+        if presentation || format == PROTOTYPE_FORMAT {
             let hosts = hosts
                 .as_ref()
                 .and_then(Value::as_array)
@@ -485,6 +498,7 @@ impl<'a> Reader<'a> {
         let mcp = take_map(&mut manifest, "mcpFiles")?;
         let secrets = manifest.remove("secrets");
         let mut project = Project {
+            format,
             presentation,
             document: Value::Null,
             budget: self.budget.clone(),

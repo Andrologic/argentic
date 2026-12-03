@@ -279,7 +279,7 @@ fn presentation_is_preserved_in_snapshot_and_separate_from_inputs() {
     let mut manifest: serde_json::Value =
         serde_json::from_slice(&fs::read(&entry).unwrap()).unwrap();
     let original = OpenedSource::open_path(root).unwrap();
-    manifest["projectFormat"] = "agsdl-project-prototype-host-settings".into();
+    manifest["projectFormat"] = "agsdl-project-2".into();
     manifest["presentationHosts"] = serde_json::json!(["com.macro.desktop", "org.other.app"]);
     for host in ["com.macro.desktop", "org.other.app"] {
         let path = root.join("hosts").join(host).join("presentation.json");
@@ -289,12 +289,10 @@ fn presentation_is_preserved_in_snapshot_and_separate_from_inputs() {
     fs::write(&entry, manifest.to_string()).unwrap();
     let source = OpenedSource::open_path(root).unwrap();
     assert_eq!(source.authored_json(), original.authored_json());
-    assert_eq!(
-        source.snapshot_format(),
-        Some("agsdl-archive-prototype-host-settings")
-    );
+    assert_eq!(source.snapshot_format(), Some("agsdl-archive-2"));
     let bytes = archive(&source);
     let restored = OpenedSource::open_archive_bytes(&bytes).unwrap();
+    assert_eq!(restored.archive_format(), Some("agsdl-archive-2"));
     assert_eq!(restored.authored_json(), original.authored_json());
     assert_eq!(archive(&restored), bytes);
     assert_eq!(
@@ -307,9 +305,54 @@ fn presentation_is_preserved_in_snapshot_and_separate_from_inputs() {
 
     manifest["content"] =
         serde_json::json!({"hint":{"uri":"hosts/com.macro.desktop/presentation.json"}});
-    fs::write(entry, manifest.to_string()).unwrap();
+    fs::write(&entry, manifest.to_string()).unwrap();
     let error = OpenedSource::open_path(root).err().unwrap();
     assert!(error
         .message
         .contains("Project reference into presentation files"));
+
+    manifest
+        .as_object_mut()
+        .unwrap()
+        .remove("presentationHosts");
+    fs::write(&entry, manifest.to_string()).unwrap();
+    let source = OpenedSource::open_path(root).unwrap();
+    assert_eq!(source.snapshot_format(), Some("agsdl-archive-2"));
+}
+
+#[test]
+fn legacy_presentation_reexports_as_format_2_without_rewriting_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    project(root);
+    let entry = root.join(MANIFEST);
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(&entry).unwrap()).unwrap();
+    manifest["projectFormat"] = super::project::PROTOTYPE_FORMAT.into();
+    manifest["presentationHosts"] = serde_json::json!(["com.macro.desktop"]);
+    let path = root.join("hosts/com.macro.desktop/presentation.json");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, b"opaque bytes").unwrap();
+    fs::write(&entry, manifest.to_string()).unwrap();
+    let source = OpenedSource::open_path(root).unwrap();
+    let mut legacy = Vec::new();
+    super::archive::write(
+        &source.project.as_ref().unwrap().files,
+        &mut legacy,
+        super::archive::PROTOTYPE_FORMAT,
+    )
+    .unwrap();
+    let imported = OpenedSource::open_archive_bytes(&legacy).unwrap();
+    assert_eq!(
+        imported.archive_format(),
+        Some(super::archive::PROTOTYPE_FORMAT)
+    );
+    let upgraded = OpenedSource::open_archive_bytes(&archive(&imported)).unwrap();
+    assert_eq!(upgraded.archive_format(), Some("agsdl-archive-2"));
+    assert_eq!(
+        upgraded.project_format(),
+        Some(super::project::PROTOTYPE_FORMAT)
+    );
+    let selected = files(&upgraded);
+    assert_eq!(selected, files(&imported));
 }
