@@ -361,7 +361,9 @@ pub(crate) fn compile(
         // The live host authenticates a held target before accepting a message
         // into a flow. The compiler checks the message against its document.
         let valid = (matches!(graph.get("entry"), Value::Null)
-            || document.get("contract").and_then(E::as_str)
+            || document
+                .get("contract")
+                .and_then(E::as_str)
                 .is_some_and(crate::uses_040_flow))
             && delivery
                 .get("agentName")

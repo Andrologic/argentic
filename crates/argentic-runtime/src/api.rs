@@ -106,7 +106,7 @@ impl HostState {
             crate::agsdl_host_stop030::request(self.flow030(), pool, tasks, request).await?;
         let asynchronous: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM engine_flow030_runs WHERE system_id=?
-             AND json_extract(plan_json,'$.versions.contract')='agsdl-0.4.0')",
+             AND json_extract(plan_json,'$.versions.contract') IN ('agsdl-0.4.0', 'agsdl-prototype-run-input'))",
         )
         .bind(&request.system_start_id)
         .fetch_one(pool)

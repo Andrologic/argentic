@@ -609,8 +609,9 @@ impl Engine<'_> {
                             && delivery.work == *work
                             && delivery.delivery_activation_id == *delivery_activation_id
                             && (delivery.status == "pending"
-                                || (crate::argentic_core::uses_040_flow(&self.plan.versions.contract)
-                                    && self.state.stopping
+                                || (crate::argentic_core::uses_040_flow(
+                                    &self.plan.versions.contract,
+                                ) && self.state.stopping
                                     && delivery.status == "withdrawn"))
                     })
                     .ok_or(FlowInputError030::StaleReference)?;

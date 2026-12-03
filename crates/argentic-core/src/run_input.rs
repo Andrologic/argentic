@@ -52,8 +52,12 @@ pub(crate) fn accept(
 }
 
 fn validate(value: &Value, schema: &Value, budget: &SourceBudget) -> Result<String, Failure> {
-    let diagnostics = valueschema::validate_with_budget(value, schema, &[], budget)
-        .map_err(|error| error.limit.unwrap_or_else(|| invalid("", "invalid input schema")))?;
+    let diagnostics =
+        valueschema::validate_with_budget(value, schema, &[], budget).map_err(|error| {
+            error
+                .limit
+                .unwrap_or_else(|| invalid("", "invalid input schema"))
+        })?;
     if let Some((pointer, message)) = diagnostics.into_iter().next() {
         return Err(invalid(&pointer, message));
     }
@@ -68,7 +72,8 @@ pub fn validate_run_input(
 ) -> Result<String, Failure> {
     budget.json_input(schema_json.as_bytes(), "/inputSchema")?;
     budget.json_input(value_json.as_bytes(), "/entry")?;
-    let schema = exact::decode(schema_json).map_err(|error| invalid("/inputSchema", error.message))?;
+    let schema =
+        exact::decode(schema_json).map_err(|error| invalid("/inputSchema", error.message))?;
     let value = exact::decode(value_json).map_err(|error| invalid("", error.message))?;
     validate(&value, &schema, budget)
 }
@@ -80,7 +85,10 @@ pub fn accept_run_input(
     budget: &SourceBudget,
 ) -> Result<Option<String>, Failure> {
     budget.json_input(document_json.as_bytes(), "/source")?;
-    let document = exact::decode(document_json).map_err(|error| invalid("/source", error.message))?;
-    let document = document.as_object().ok_or_else(|| invalid("/source", "expected a document"))?;
+    let document =
+        exact::decode(document_json).map_err(|error| invalid("/source", error.message))?;
+    let document = document
+        .as_object()
+        .ok_or_else(|| invalid("/source", "expected a document"))?;
     accept(document, message_json, budget)
 }

@@ -2908,7 +2908,13 @@ mod tests {
                 }) => panic!("Stop reached its reply before the commit hook: {result:?}"),
             }
         }
-        let f = Fixture::new(&WAIT.replace("agsdl-0.3.0", argentic_core::AGSDL_040));
+        for contract in [argentic_core::AGSDL_040, argentic_core::RUN_INPUT_PROTOTYPE] {
+            verify_reopened_approval_stop(contract, CHILD).await;
+        }
+    }
+
+    async fn verify_reopened_approval_stop(contract: &str, child_env: &str) {
+        let f = Fixture::new(&WAIT.replace("agsdl-0.3.0", contract));
         let child = tokio::time::timeout(
             std::time::Duration::from_secs(15),
             tokio::process::Command::new(std::env::current_exe().unwrap())
@@ -2916,7 +2922,7 @@ mod tests {
                     "--exact",
                     "standalone::tests::reopening_finishes_a_committed_stop_of_a_local_approval",
                 ])
-                .env(CHILD, f._temp.path())
+                .env(child_env, f._temp.path())
                 .kill_on_drop(true)
                 .output(),
         )

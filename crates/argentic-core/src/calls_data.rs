@@ -117,11 +117,18 @@ pub(crate) fn prepare_call(step_json: &Value, source: &Value, input: &Value) -> 
             (Some(("value", value)), None) => clone(value),
             (Some(("path", path)), None) => messages::read_path(&output, path)?,
             (Some(("input", path)), None) => {
-                let value = run_input.as_ref().ok_or_else(||
-                    Failure::new("OPERAND", "", "Run input is missing."))?;
+                let value = run_input
+                    .as_ref()
+                    .ok_or_else(|| Failure::new("OPERAND", "", "Run input is missing."))?;
                 messages::read_path(value, path)?
             }
-            _ => return fail("OPERAND", "", "An operand contains exactly value, path, or input."),
+            _ => {
+                return fail(
+                    "OPERAND",
+                    "",
+                    "An operand contains exactly value, path, or input.",
+                )
+            }
         };
         args.set(name.to_owned(), value);
     }
