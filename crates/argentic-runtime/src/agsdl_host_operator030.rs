@@ -72,7 +72,7 @@ pub(crate) async fn control(
             "Operator target differs from the retained run",
         ));
     }
-    if capture.versions.contract != argentic_core::AGSDL_040 {
+    if !argentic_core::uses_040_flow(&capture.versions.contract) {
         return Err(failure(
             "HOST_CAPABILITY",
             "operator",

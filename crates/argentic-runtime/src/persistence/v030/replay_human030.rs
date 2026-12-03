@@ -212,7 +212,7 @@ pub(super) async fn verify(
     let superseded = stop
         .as_ref()
         .and_then(|stop| stop.superseded_clock_ticket.as_ref());
-    let fenced_stop = plan.versions.contract == argentic_core::AGSDL_040
+    let fenced_stop = argentic_core::uses_040_flow(&plan.versions.contract)
         && native_owner.try_get::<&str, _>("status")? == "revoked"
         && stop.is_some()
         && superseded.is_none();

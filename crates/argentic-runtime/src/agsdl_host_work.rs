@@ -81,7 +81,7 @@ pub(crate) fn captured_work_contract030(
             // AgSDL 0.4.0 permits a native host delivery to release a hold on
             // a shared or named flow instance. The reducer admits that message
             // and owns its Start before this contract is selected.
-            if snapshot.versions.contract != argentic_core::AGSDL_040
+            if !argentic_core::uses_040_flow(&snapshot.versions.contract)
                 && plan.get("entry") != Some(&Value::Null)
             {
                 return Err(failure(

@@ -25,7 +25,7 @@ pub(crate) fn channel030() -> (SteerSender030, SteerInbox030) {
 }
 
 pub(crate) fn asynchronous_contract(contract: &serde_json::Value) -> bool {
-    contract == argentic_core::AGSDL_040
+    contract.as_str().is_some_and(argentic_core::uses_040_flow)
 }
 
 fn refused() -> crate::persistence::dto::EngineFailure {

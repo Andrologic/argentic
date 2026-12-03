@@ -18,6 +18,7 @@ pub struct ScriptedAgent {
     pub cancelled: Arc<Notify>,
     pub submitted: Option<Arc<Notify>>,
     pub independent_finish: bool,
+    pub submission: Option<String>,
 }
 impl AgentExecutor030 for ScriptedAgent {
     fn prepare(
@@ -34,11 +35,13 @@ impl AgentExecutor030 for ScriptedAgent {
     ) -> futures::future::BoxFuture<'static, crate::persistence::Result<()>> {
         self.starts.fetch_add(1, Ordering::SeqCst);
         let started = self.started.clone();
-        let submission = if work.attempt.agent() == "reviewer" {
-            "{\"choice\":\"approve\"}"
-        } else {
-            "{}"
-        };
+        let submission = self.submission.clone().unwrap_or_else(|| {
+            if work.attempt.agent() == "reviewer" {
+                r#"{"choice":"approve"}"#.into()
+            } else {
+                "{}".into()
+            }
+        });
         let writer = work.attempt.agent() == "writer";
         let independent = self.independent_finish;
         let (cleanup, cancelled, submitted) = (

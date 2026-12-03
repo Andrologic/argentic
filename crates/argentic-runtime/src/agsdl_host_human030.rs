@@ -1132,7 +1132,7 @@ impl HumanBroker030 {
             {
                 continue;
             }
-            if contract == argentic_core::AGSDL_040 {
+            if argentic_core::uses_040_flow(contract) {
                 // A committed acceptance ends the agent's work budget. The
                 // registry may still be joining its process and reading proof
                 // of a steer. Both decisions arbitrate under the admission lock.

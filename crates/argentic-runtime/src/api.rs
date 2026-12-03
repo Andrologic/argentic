@@ -427,7 +427,7 @@ impl StartSession<'_> {
         let plan: persistence::flow030::FlowPlan030 =
             serde_json::from_str(&capture.compiled_plan_json)?;
         let document: Value = serde_json::from_str(&plan.document_json)?;
-        let needs_clock = plan.versions.contract == argentic_core::AGSDL_040
+        let needs_clock = argentic_core::uses_040_flow(&plan.versions.contract)
             || plan.steps.iter().any(|step| {
                 step.r#type == "approval" || step.r#type == "call" || step.timeout_ms_json.is_some()
             })

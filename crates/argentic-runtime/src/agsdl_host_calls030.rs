@@ -273,10 +273,14 @@ impl CallDataBroker030 {
         let source = serde_json::json!({"terminalId":attempt.work().activation_id,
             "producerStep":attempt.address(),"kind":"entry","outputJson":attempt.input_json(),
             "provenance":{"instructions":[]}});
-        let input = serde_json::json!({"operation":"prepare","call":attempt,
-            "stepJson":attempt.declaration_json(),"source":source})
-        .to_string();
-        let raw = self.evaluate(attempt.generation(), input, cancel).await?;
+        let mut input = serde_json::json!({"operation":"prepare","call":attempt,
+            "stepJson":attempt.declaration_json(),"source":source});
+        if let Some(value) = attempt.run_input_json() {
+            input["runInputJson"] = serde_json::Value::String(value.to_owned());
+        }
+        let raw = self
+            .evaluate(attempt.generation(), input.to_string(), cancel)
+            .await?;
         #[derive(Deserialize)]
         #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
         enum Reply {

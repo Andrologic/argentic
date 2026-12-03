@@ -177,6 +177,30 @@ pub fn validate_capture(
             "Compiled plan does not match the authenticated capture",
         ));
     }
+    if capture.versions.contract == argentic_core::RUN_INPUT_PROTOTYPE {
+        let input = argentic_core::accept_run_input(
+            &capture.authored_source,
+            request
+                .entry
+                .as_ref()
+                .map(|entry| entry.message_json.as_str()),
+            &argentic_core::SourceBudget::default(),
+        )
+        .map_err(|error| failure(&error.code, &error.pointer, &error.message))?;
+        if input != plan.run_input_json {
+            return Err(failure(
+                "CORRELATION",
+                "/entry",
+                "Compiled run input differs from its capture",
+            ));
+        }
+    } else if plan.run_input_json.is_some() {
+        return Err(failure(
+            "CORRELATION",
+            "/entry",
+            "Unexpected compiled run input",
+        ));
+    }
     crate::capture::verify_model_overrides(&plan, &registry)?;
     Ok(plan)
 }

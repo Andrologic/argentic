@@ -1559,6 +1559,68 @@ mod tests {
         })
     }
     #[tokio::test]
+    async fn declared_input_is_checked_before_start_and_retained_in_the_plan() {
+        let doc = json!({
+            "contract": argentic_core::RUN_INPUT_PROTOTYPE,
+            "id": "venue", "agents": {},
+            "flow": {
+                "input": {"type":"object","properties":{"city":{"type":"string"}},"required":["city"]},
+                "entry": "wait",
+                "steps": {"wait":{"type":"approval","title":"Continue?","timeoutMs":86400000,
+                                  "next":{"yes":[],"no":[]}}}
+            }
+        });
+        let f = Fixture::new(&doc.to_string());
+        let host = f.open().await.unwrap();
+        let launch = |city: Value| {
+            Some(EngineEntry {
+            delivery_id: "entry".into(),
+            message_json: json!({"resources":{"input":{"value":{"city":city},"mediaType":"application/json"}}}).to_string(),
+        })
+        };
+        let error = host
+            .start("bad".into(), launch(json!(42)), false)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (error.code.as_str(), error.pointer.as_str()),
+            ("INPUT_INVALID", "/city")
+        );
+        assert!(host.runs().await.unwrap().is_empty());
+        let started = host
+            .start("good".into(), launch(json!("Paris")), false)
+            .await
+            .unwrap();
+        let plan: persistence::flow030::FlowPlan030 =
+            serde_json::from_str(&started.capture.compiled_plan_json).unwrap();
+        assert_eq!(plan.run_input_json.as_deref(), Some(r#"{"city":"Paris"}"#));
+        let stored: String =
+            sqlx::query_scalar("SELECT plan_json FROM engine_flow030_runs WHERE system_id=?")
+                .bind(&started.receipt.identity.system_start_id)
+                .fetch_one(&host.pool)
+                .await
+                .unwrap();
+        let stored: persistence::flow030::FlowPlan030 = serde_json::from_str(&stored).unwrap();
+        assert_eq!(stored.run_input_json, plan.run_input_json);
+        let active = host.active_runs().await.unwrap();
+        host.shutdown(&active).await.unwrap();
+        host.close().await.unwrap();
+        drop(host);
+        let reopened = f.open().await.unwrap();
+        let recovered: String =
+            sqlx::query_scalar("SELECT plan_json FROM engine_flow030_runs WHERE system_id=?")
+                .bind(&started.receipt.identity.system_start_id)
+                .fetch_one(&reopened.pool)
+                .await
+                .unwrap();
+        let recovered: persistence::flow030::FlowPlan030 =
+            serde_json::from_str(&recovered).unwrap();
+        assert_eq!(recovered.run_input_json, plan.run_input_json);
+        reopened.shutdown(&[]).await.unwrap();
+        reopened.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn entry_message_too_deep_for_an_approval_request_is_refused_at_start() {
         // The approval request stores the message inside an object, so a
         // 127-level ENTRY message cannot be opened as one.

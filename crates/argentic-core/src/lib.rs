@@ -16,6 +16,8 @@ pub(crate) mod native;
 pub(crate) mod reader;
 mod resource;
 pub(crate) mod route;
+mod run_input;
+pub use run_input::{accept_run_input, validate_run_input};
 pub(crate) mod schema;
 
 /// Whether an AgSDL result media type carries JSON, exactly as the published
@@ -25,10 +27,16 @@ pub fn is_json_media(media: &str) -> bool {
 }
 
 pub const AGSDL_040: &str = "agsdl-0.4.0";
+pub const RUN_INPUT_PROTOTYPE: &str = "agsdl-prototype-run-input";
 
-/// Published document editions understood by the reader and runtime.
+/// Contracts that use the 0.4 flow lifecycle and host rules.
+pub fn uses_040_flow(contract: &str) -> bool {
+    matches!(contract, AGSDL_040 | RUN_INPUT_PROTOTYPE)
+}
+
+/// Document contracts understood by the reader and runtime.
 pub fn supports_contract(contract: &str) -> bool {
-    matches!(contract, "agsdl-0.3.0" | AGSDL_040)
+    contract == "agsdl-0.3.0" || uses_040_flow(contract)
 }
 pub(crate) mod validate;
 pub(crate) mod valueschema;

@@ -135,6 +135,10 @@ fn prepare(
         return correlation("", "Producer and attested source disagree.");
     }
     let plan = c::decode(input.get("planJson"))?;
+    let run_input = get(&plan, "runInputJson")
+        .and_then(E::as_str)
+        .map(exact::decode)
+        .transpose()?;
     exact::record(Some(&plan), "")?;
     if get(&plan, "format").and_then(E::as_str) != Some("macro-agsdl-compiled-plan/2") {
         return correlation("", "Expected a captured 0.3 plan.");
@@ -509,6 +513,7 @@ fn prepare(
                 let mut resolver: Option<&mut CapturedReceipts> =
                     content.select(ordinal, &index.to_string());
                 let mut context = CapturedContent {
+                    run_input: run_input.as_ref(),
                     defer_prompt_uris: matches!(input.get("deferPromptUris"), Value::Bool(true))
                         && recipient_type == "agent",
                     resolve_source: resolver

@@ -172,7 +172,7 @@ pub(crate) async fn deliver030(
         ));
     }
     let plan: FlowPlan030 = serde_json::from_str(&capture.compiled_plan_json)?;
-    let current = plan.versions.contract == argentic_core::AGSDL_040;
+    let current = argentic_core::uses_040_flow(&plan.versions.contract);
     if (plan.entry.is_some() && !current)
         || !plan
             .graphless_submission_contracts
