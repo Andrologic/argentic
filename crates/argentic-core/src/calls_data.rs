@@ -113,14 +113,12 @@ pub(crate) fn prepare_call(step_json: &Value, source: &Value, input: &Value) -> 
     for (name, raw) in exact::record(Some(arguments), "")?.iter() {
         let operand = exact::record(Some(raw), "")?;
         let mut fields = operand.iter();
-        let value = match (fields.next(), fields.next()) {
-            (Some(("value", value)), None) => clone(value),
-            (Some(("path", path)), None) => messages::read_path(&output, path)?,
-            (Some(("input", path)), None) => {
-                let value = run_input
-                    .as_ref()
-                    .ok_or_else(|| Failure::new("OPERAND", "", "Run input is missing."))?;
-                messages::read_path(value, path)?
+        let value = match (fields.next(), fields.next(), run_input.as_ref()) {
+            (Some(("value", value)), None, _) => clone(value),
+            (Some(("path", path)), None, _) => messages::read_path(&output, path)?,
+            (Some(("input", path)), None, Some(value)) => messages::read_path(value, path)?,
+            (_, _, None) => {
+                return fail("OPERAND", "", "An operand contains exactly value or path.")
             }
             _ => {
                 return fail(
