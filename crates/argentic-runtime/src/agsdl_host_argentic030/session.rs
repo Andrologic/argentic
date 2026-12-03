@@ -1,14 +1,392 @@
-use std::{collections::BTreeMap, sync::Mutex};
+pub(super) mod credential;
+
+use std::{
+    collections::BTreeMap,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
+};
 
 use argentic_harness::{providers::Message, r#loop::history_bytes};
 use flate2::{read::DeflateDecoder, write::DeflateEncoder, Compression};
+use serde::{Deserialize, Serialize};
+use serde_json::{value::RawValue, Value};
+use sqlx::{SqliteConnection, SqlitePool};
 
-use crate::persistence::{failure, Result};
+use self::credential::{ProviderBinding, ProviderCredential};
+
+use crate::{
+    harness::FlowWorkAttempt030,
+    persistence::{
+        dto::{EngineFailure, EngineSourceRevision},
+        failure,
+        flow030::{FlowState030, Instance030, WorkResultRecord030},
+        start030::StartCapture030,
+        Result,
+    },
+};
+
+// JSON escaping can enlarge a history beyond its retained message bytes.
+// Oversized serializations stay in the in-memory representation.
+const MAX_IDLE_JSON_BYTES: usize = 64 * 1024 * 1024;
+
+/// Identifies an accepted work from which to restore one continuous session.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ArgenticSessionCheckpoint {
+    pub system_start_id: String,
+    pub activation_id: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct SessionResume {
+    pub(crate) checkpoint: ArgenticSessionCheckpoint,
+    agent: String,
+    selector: Instance030,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CheckpointHistory<T> {
+    provider_binding: ProviderBinding,
+    messages: T,
+}
+
+impl SessionResume {
+    pub(crate) const CAPTURE_KEY: &str = "argenticSessionResume";
+
+    pub(crate) fn from_capture(private: &Value) -> Result<Option<Self>> {
+        private
+            .get(Self::CAPTURE_KEY)
+            .map(|resume| serde_json::from_value(resume.clone()).map_err(Into::into))
+            .transpose()
+    }
+
+    pub(super) async fn take_history(
+        &self,
+        pool: &SqlitePool,
+        attempt: &FlowWorkAttempt030,
+        source: &EngineSourceRevision,
+        consumed: &AtomicBool,
+        provider: &ProviderCredential<'_>,
+    ) -> Result<Option<Vec<Message>>> {
+        if consumed.load(Ordering::Relaxed) || self.agent != attempt.agent() {
+            return Ok(None);
+        }
+        let selector: String = sqlx::query_scalar(
+            "SELECT i.value ->> '$.selector'
+             FROM engine_flow030_runs r, json_each(r.state_json,'$.instances') i
+             WHERE r.system_id=? AND r.invocation_id=? AND i.value ->> '$.id'=?",
+        )
+        .bind(&attempt.identity().system_start_id)
+        .bind(&attempt.identity().flow_invocation_id)
+        .bind(&attempt.work().agent_instance_id)
+        .fetch_optional(pool)
+        .await?
+        .ok_or_else(unavailable)?;
+        if serde_json::from_str::<Instance030>(&selector)? != self.selector
+            || consumed.swap(true, Ordering::Relaxed)
+        {
+            return Ok(None);
+        }
+        load_checkpoint(
+            pool,
+            source,
+            &self.checkpoint.system_start_id,
+            &self.checkpoint.activation_id,
+            Some(provider),
+        )
+        .await
+        .map(Some)
+    }
+}
+
+fn unavailable() -> EngineFailure {
+    failure(
+        "ARGENTIC_SESSION_CHECKPOINT_UNAVAILABLE",
+        "work",
+        "No eligible Argentic session checkpoint for this work and source",
+    )
+}
+
+async fn eligible_checkpoint(
+    db: &mut SqliteConnection,
+    source: &EngineSourceRevision,
+    system_id: &str,
+    activation_id: &str,
+    require_provider_binding: bool,
+) -> Result<(StartCapture030, String, Instance030)> {
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='engine_argentic_session_checkpoints')",
+    ).fetch_one(&mut *db).await?;
+    if !exists {
+        return Err(unavailable());
+    }
+    let row: Option<(String, String, String, bool)> = sqlx::query_as(
+        "SELECT c.instance_id,s.capture_json,r.state_json,
+                EXISTS(SELECT 1 FROM engine_flow030_interruptions i WHERE i.system_id=c.system_id)
+         FROM engine_argentic_session_checkpoints c
+         JOIN engine_flow030_work_admissions a USING(system_id,invocation_id,activation_id)
+         JOIN engine_flow030_runs r USING(system_id,invocation_id)
+         JOIN engine_start030_requests s USING(system_id,invocation_id)
+         WHERE c.system_id=? AND c.activation_id=? AND c.owner_epoch=a.owner_epoch
+         AND length(c.history) BETWEEN 1 AND ?
+         AND (NOT ? OR substr(c.history,1,1)=x'7B')
+         AND EXISTS (
+             SELECT 1 FROM engine_flow030_events e
+             WHERE e.system_id=c.system_id AND e.invocation_id=c.invocation_id
+             AND e.receipt_json IS NOT NULL
+             AND json_extract(e.event_json,'$.kind.WorkResult.work.activationId')=c.activation_id
+             AND json_extract(e.event_json,'$.kind.WorkResult.work.agentInstanceId')=c.instance_id
+             AND json_extract(e.event_json,'$.kind.WorkResult.work.startEffectId')=a.start_effect_id
+             AND json_extract(e.event_json,'$.kind.WorkResult.physical.descendants_joined')=1
+             AND json_type(e.event_json,'$.kind.WorkResult.result.Completed')='object'
+         )",
+    )
+    .bind(system_id)
+    .bind(activation_id)
+    .bind(MAX_IDLE_JSON_BYTES as i64)
+    .bind(require_provider_binding)
+    .fetch_optional(&mut *db)
+    .await?;
+    let (instance, capture, state, interrupted) = row.ok_or_else(unavailable)?;
+    let capture: StartCapture030 = serde_json::from_str(&capture)?;
+    let state: FlowState030 = serde_json::from_str(&state)?;
+    if capture.source != *source
+        || (state.verdict.is_none() && !interrupted)
+        || state.activations.iter().any(|work| work.physical)
+        || super::publication::instance_has_intent(db, &capture.identity, &instance).await?
+    {
+        return Err(unavailable());
+    }
+    let mcp_intents: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='engine_flow030_agent_mcp_http_intents')",
+    )
+    .fetch_one(&mut *db)
+    .await?;
+    if mcp_intents
+        && sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(
+                SELECT 1 FROM engine_flow030_agent_mcp_http_intents i
+                JOIN engine_flow030_runs r USING(system_id,invocation_id)
+                JOIN json_each(r.state_json,'$.activations') a
+                    ON a.value ->> '$.id'=i.activation_id
+                WHERE i.system_id=? AND a.value ->> '$.instanceId'=?
+            )",
+        )
+        .bind(system_id)
+        .bind(&instance)
+        .fetch_one(&mut *db)
+        .await?
+    {
+        return Err(unavailable());
+    }
+    let latest = state.activations.iter().rev().find(|work| {
+        work.instance_id.as_deref() == Some(&instance) && work.start_effect_id.is_some()
+    });
+    if !latest.is_some_and(|work| {
+        work.id == activation_id
+            && matches!(work.result, Some(WorkResultRecord030::Completed { .. }))
+    }) {
+        return Err(unavailable());
+    }
+    let session = state
+        .instances
+        .into_iter()
+        .find(|state| {
+            state.id == instance && !state.discarded && state.selector != Instance030::New
+        })
+        .ok_or_else(unavailable)?;
+    Ok((capture, session.agent, session.selector))
+}
+
+pub(crate) async fn prepare_resume(
+    pool: &SqlitePool,
+    source: &EngineSourceRevision,
+    current: &Value,
+    checkpoint: &ArgenticSessionCheckpoint,
+) -> Result<SessionResume> {
+    let mut tx = pool.begin().await?;
+    let (capture, agent, selector) = eligible_checkpoint(
+        &mut tx,
+        source,
+        &checkpoint.system_start_id,
+        &checkpoint.activation_id,
+        true,
+    )
+    .await?;
+    tx.commit().await?;
+    let prior: Value = serde_json::from_str(&capture.private_capture_json)?;
+    for key in [
+        "callScopeJson",
+        "callPermissionsJson",
+        "nativeCatalogueJson",
+    ] {
+        if !current[key].is_string() || prior[key] != current[key] {
+            return Err(failure(
+                "ARGENTIC_SESSION_CONTEXT_CHANGED",
+                "work",
+                "Checkpoint scope, permissions or provider configuration changed",
+            ));
+        }
+    }
+    Ok(SessionResume {
+        checkpoint: checkpoint.clone(),
+        agent,
+        selector,
+    })
+}
+
+pub(crate) async fn read_checkpoint(
+    pool: &SqlitePool,
+    source: &EngineSourceRevision,
+    system_id: &str,
+    activation_id: &str,
+) -> Result<Vec<Message>> {
+    load_checkpoint(pool, source, system_id, activation_id, None).await
+}
+
+async fn load_checkpoint(
+    pool: &SqlitePool,
+    source: &EngineSourceRevision,
+    system_id: &str,
+    activation_id: &str,
+    provider: Option<&ProviderCredential<'_>>,
+) -> Result<Vec<Message>> {
+    let mut tx = pool.begin().await?;
+    eligible_checkpoint(
+        &mut tx,
+        source,
+        system_id,
+        activation_id,
+        provider.is_some(),
+    )
+    .await?;
+    let raw: Vec<u8> = sqlx::query_scalar(
+        "SELECT history FROM engine_argentic_session_checkpoints WHERE system_id=? AND activation_id=?",
+    )
+    .bind(system_id)
+    .bind(activation_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    let history: Vec<Message> = if raw.first() == Some(&b'[') {
+        // Existing arrays remain available to the native operator, but the
+        // eligibility check refuses to send them to a provider.
+        serde_json::from_slice(&raw).map_err(|_| unavailable())?
+    } else {
+        let history: CheckpointHistory<&RawValue> =
+            serde_json::from_slice(&raw).map_err(|_| unavailable())?;
+        if let Some(provider) = provider {
+            provider.verify(system_id, activation_id, &history.provider_binding)?;
+        }
+        serde_json::from_str(history.messages.get()).map_err(|_| unavailable())?
+    };
+    if history
+        .iter()
+        .any(|message| matches!(message, Message::System(_)))
+    {
+        return Err(unavailable());
+    }
+    Ok(history)
+}
+
+/// Stage context before the controller's terminal transaction. A row is
+/// evidence of stored context only, never evidence that work ended.
+pub(super) async fn stage_checkpoint(
+    pool: &SqlitePool,
+    attempt: &FlowWorkAttempt030,
+    messages: &[Message],
+    provider: &ProviderCredential<'_>,
+) -> Result<()> {
+    let work = attempt.work();
+    let Some(instance) = &work.agent_instance_id else {
+        return Ok(());
+    };
+    let identity = attempt.identity();
+    let checkpoint = CheckpointHistory {
+        provider_binding: provider.bind(&identity.system_start_id, &work.activation_id)?,
+        messages,
+    };
+    let mut history = Vec::new();
+    serde_json::to_writer(&mut history, &checkpoint)?;
+    if history.len() > MAX_IDLE_JSON_BYTES
+        || serde_json::from_slice::<CheckpointHistory<Vec<Message>>>(&history).is_err()
+    {
+        return Err(failure(
+            "ARGENTIC_SESSION_HISTORY",
+            "work",
+            "Session history cannot be checkpointed",
+        ));
+    }
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    if super::publication::instance_has_intent(&mut tx, identity, instance).await? {
+        return Ok(());
+    }
+    sqlx::query(crate::sqlite::ARGENTIC_CHECKPOINT_SCHEMA)
+        .execute(&mut *tx)
+        .await?;
+    let inserted = sqlx::query(
+        "INSERT INTO engine_argentic_session_checkpoints
+         (system_id, invocation_id, activation_id, instance_id, owner_epoch, history)
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6
+         WHERE EXISTS(SELECT 1 FROM engine_flow030_owners
+             WHERE system_id=?1 AND invocation_id=?2 AND owner_epoch=?5 AND generation=?7 AND status='live')
+         AND ?3 = (
+             SELECT a.value ->> '$.id'
+             FROM engine_flow030_runs r, json_each(r.state_json,'$.activations') a
+             WHERE r.system_id=?1 AND r.invocation_id=?2 AND a.value ->> '$.instanceId'=?4
+             AND a.value ->> '$.startEffectId' IS NOT NULL
+             ORDER BY a.key DESC LIMIT 1
+         )
+         AND NOT EXISTS (
+             SELECT 1 FROM engine_flow030_runs r, json_each(r.state_json,'$.activations') a
+             WHERE r.system_id=?1 AND r.invocation_id=?2
+             AND a.value ->> '$.instanceId'=?4 AND a.value ->> '$.id'<>?3
+             AND a.value ->> '$.startEffectId' IS NOT NULL
+             AND (a.value ->> '$.result.kind' IS NOT 'completed' OR NOT EXISTS (
+                 SELECT 1 FROM engine_argentic_session_checkpoints p
+                 WHERE p.system_id=?1 AND p.invocation_id=?2 AND p.activation_id=a.value ->> '$.id'
+             ))
+         )
+         ON CONFLICT(system_id, invocation_id, activation_id) DO NOTHING",
+    )
+    .bind(&identity.system_start_id)
+    .bind(&identity.flow_invocation_id)
+    .bind(&work.activation_id)
+    .bind(instance)
+    .bind(&attempt.owner().owner_epoch)
+    .bind(history)
+    .bind(attempt.generation())
+    .execute(&mut *tx)
+    .await?;
+    if inserted.rows_affected() == 1 {
+        // The latest started work already makes earlier checkpoints ineligible.
+        // Keep their rows as continuity evidence for the next checkpoint.
+        sqlx::query(
+            "UPDATE engine_argentic_session_checkpoints SET history=x''
+             WHERE system_id=? AND invocation_id=? AND instance_id=?
+               AND activation_id<>? AND length(history)>0",
+        )
+        .bind(&identity.system_start_id)
+        .bind(&identity.flow_invocation_id)
+        .bind(instance)
+        .bind(&work.activation_id)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
 
 pub(super) enum IdleHistory {
     Messages(Vec<Message>),
     Compressed(Box<[u8]>),
 }
+
+pub(super) type IdleSessions = Mutex<BTreeMap<String, (Option<[u8; 32]>, IdleHistory)>>;
 
 impl IdleHistory {
     pub(super) fn sleep(mut messages: Vec<Message>) -> Self {
@@ -30,23 +408,44 @@ impl IdleHistory {
     }
 
     fn decode(bytes: &[u8]) -> std::io::Result<Vec<Message>> {
+        Self::decode_bounded(bytes, MAX_IDLE_JSON_BYTES)
+    }
+
+    fn decode_bounded(bytes: &[u8], limit: usize) -> std::io::Result<Vec<Message>> {
         use std::io::Read;
 
         // Inflate first: serde_json reads byte by byte from a reader.
-        let mut json = Vec::with_capacity(bytes.len() * 4);
-        DeflateDecoder::new(bytes).read_to_end(&mut json)?;
+        let mut json = Vec::with_capacity(bytes.len().saturating_mul(4).min(limit));
+        DeflateDecoder::new(bytes)
+            .take(limit as u64 + 1)
+            .read_to_end(&mut json)?;
+        if json.len() > limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "The decoded Argentic session history exceeds its byte limit",
+            ));
+        }
         Ok(serde_json::from_slice(&json)?)
     }
 
     /// Removes the instance history and decodes it outside the sessions lock.
     /// A history that cannot be decoded is put back unchanged.
     pub(super) fn take(
-        sessions: &Mutex<BTreeMap<String, Self>>,
+        sessions: &IdleSessions,
         instance: &str,
+        provider_digest: Option<[u8; 32]>,
     ) -> Result<Vec<Message>> {
-        let Some(idle) = sessions.lock().unwrap().remove(instance) else {
+        let mut saved = sessions.lock().unwrap();
+        if saved
+            .get(instance)
+            .is_some_and(|(prior, _)| *prior != provider_digest)
+        {
+            return Err(credential::changed());
+        }
+        let Some((_, idle)) = saved.remove(instance) else {
             return Ok(Vec::new());
         };
+        drop(saved);
         let bytes = match idle {
             Self::Messages(messages) => return Ok(messages),
             Self::Compressed(bytes) => bytes,
@@ -55,7 +454,7 @@ impl IdleHistory {
             sessions
                 .lock()
                 .unwrap()
-                .insert(instance.to_owned(), Self::Compressed(bytes));
+                .insert(instance.to_owned(), (provider_digest, Self::Compressed(bytes)));
             failure(
                 "ARGENTIC_SESSION_HISTORY",
                 "work",
@@ -68,6 +467,22 @@ impl IdleHistory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_history_decode_bounds_inflated_bytes() {
+        let history = vec![Message::User("repeat ".repeat(512))];
+        let expected = serde_json::to_vec(&history).unwrap();
+        let mut encoder = DeflateEncoder::new(Vec::new(), Compression::fast());
+        serde_json::to_writer(&mut encoder, &history).unwrap();
+        let compressed = encoder.finish().unwrap();
+        assert!(compressed.len() < expected.len() / 4);
+        assert_eq!(
+            IdleHistory::decode_bounded(&compressed, expected.len()).unwrap(),
+            history,
+        );
+        let error = IdleHistory::decode_bounded(&compressed, expected.len() - 1).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
 
     #[test]
     fn idle_history_round_trips_provider_replay() {
@@ -99,8 +514,14 @@ mod tests {
         let retained = compressed.len() + std::mem::size_of::<IdleHistory>();
         println!("idle instance: {retained} B retained for {initial} B of conversation");
         assert!(retained < initial / 4);
-        let sessions = Mutex::new(BTreeMap::from([("worker".into(), idle)]));
-        assert_eq!(IdleHistory::take(&sessions, "worker").unwrap(), history);
+        let provider = Some([1; 32]);
+        let sessions = Mutex::new(BTreeMap::from([("worker".into(), (provider, idle))]));
+        let error = IdleHistory::take(&sessions, "worker", Some([2; 32])).unwrap_err();
+        assert_eq!(error.code, "ARGENTIC_SESSION_PROVIDER_CHANGED");
+        assert_eq!(
+            IdleHistory::take(&sessions, "worker", provider).unwrap(),
+            history
+        );
         assert!(sessions.lock().unwrap().is_empty());
     }
 
@@ -133,18 +554,24 @@ mod tests {
 
         let idle = IdleHistory::sleep(history.clone());
         assert!(matches!(idle, IdleHistory::Messages(_)));
-        let sessions = Mutex::new(BTreeMap::from([("worker".into(), idle)]));
-        assert_eq!(IdleHistory::take(&sessions, "worker").unwrap(), history);
+        let sessions = Mutex::new(BTreeMap::from([("worker".into(), (None, idle))]));
+        assert_eq!(
+            IdleHistory::take(&sessions, "worker", None).unwrap(),
+            history
+        );
 
         // Verify waking a stored history from an older implementation is non-destructive.
         sessions.lock().unwrap().insert(
             "worker".into(),
-            IdleHistory::Compressed(compressed.clone().into_boxed_slice()),
+            (
+                None,
+                IdleHistory::Compressed(compressed.clone().into_boxed_slice()),
+            ),
         );
-        let error = IdleHistory::take(&sessions, "worker").unwrap_err();
+        let error = IdleHistory::take(&sessions, "worker", None).unwrap_err();
         assert_eq!(error.code, "ARGENTIC_SESSION_HISTORY");
         assert!(
-            matches!(&sessions.lock().unwrap()["worker"], IdleHistory::Compressed(bytes) if **bytes == compressed)
+            matches!(&sessions.lock().unwrap()["worker"], (None, IdleHistory::Compressed(bytes)) if **bytes == compressed)
         );
     }
 }

@@ -11,7 +11,7 @@ use argentic_harness::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
+use std::{collections::BTreeMap, num::NonZeroU32, path::PathBuf, sync::Arc};
 use url::Url;
 
 #[derive(Deserialize)]
@@ -25,6 +25,9 @@ pub struct ArgenticConfig030 {
     pub(super) shell_staging_directory: Option<PathBuf>,
     #[serde(default)]
     pub(super) shell_network: ShellNetwork,
+    #[serde(default)]
+    pub(super) defer_mcp_tools: bool,
+    pub(super) max_run_provider_requests: Option<NonZeroU32>,
     #[serde(default = "empty_settings")]
     settings: Value,
 }
@@ -64,6 +67,12 @@ fn empty_settings() -> Value {
 
 fn config_error(message: &str) -> crate::persistence::dto::EngineFailure {
     failure("ARGENTIC_PROVIDER_CONFIG", "providers", message)
+}
+
+pub(super) fn screened_credential(credential: Option<&str>) -> Option<String> {
+    credential
+        .filter(|value| value.len() >= argentic_harness::providers::MIN_SCREENED_CREDENTIAL_BYTES)
+        .map(str::to_owned)
 }
 
 pub(super) fn invalid_model(pointer: &str) -> crate::persistence::dto::EngineFailure {
@@ -262,6 +271,16 @@ impl ArgenticConfig030 {
         } else {
             bytes
         };
+        let bytes = if self.defer_mcp_tools {
+            serde_json::to_vec(&(bytes, "deferMcpTools"))?
+        } else {
+            bytes
+        };
+        let bytes = if let Some(limit) = self.max_run_provider_requests {
+            serde_json::to_vec(&(bytes, "maxRunProviderRequests", limit))?
+        } else {
+            bytes
+        };
         Ok(format!("sha256:{:x}", Sha256::digest(bytes)))
     }
 
@@ -336,9 +355,7 @@ impl ArgenticConfig030 {
                     .with_attempt_effort_fallback(),
             ),
         };
-        let screened = key
-            .filter(|key| key.len() >= argentic_harness::providers::MIN_SCREENED_CREDENTIAL_BYTES);
-        Ok((client, screened))
+        Ok((client, key))
     }
 
     pub(super) fn context_window(&self, model: &ModelName) -> Option<u32> {

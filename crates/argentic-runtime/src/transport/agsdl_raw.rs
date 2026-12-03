@@ -7,7 +7,7 @@ const MCP_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const INITIALIZATION_TIMEOUT_MESSAGE: &str = "MCP initialization timed out";
 pub(crate) const DISCOVERY_TIMEOUT_MESSAGE: &str = "MCP tool discovery timed out";
 pub(crate) const DELIVERY_TIMEOUT_MESSAGE: &str = "MCP request delivery timed out";
-const TOOL_HANDOFF_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const TOOL_HANDOFF_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_SSE_RESUMES_WITHOUT_PROGRESS: usize = 3;
 pub(crate) const TOOL_BUDGET_EXPIRED: &str = "MCP_TOOL_BUDGET_EXPIRED";
 const HTTP_SESSION_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -860,7 +860,7 @@ impl Session {
     ) -> Result<McpReceipt> {
         object(args)?;
         self.initialize(host.clone(), identity, control).await?;
-        let pending = self.dispatch_tool(tool, args, control, None).await?;
+        let pending = self.dispatch_tool(tool, args, control, None, None).await?;
         self.finish_tool_call(pending, host.as_ref(), identity, control)
             .await
     }
@@ -877,6 +877,7 @@ impl Session {
         args: &str,
         control: &Control,
         budget_deadline: Option<Instant>,
+        before_send: Option<PrepareHttpHandoff<'_>>,
     ) -> Result<PendingToolCall> {
         object(args)?;
         if matches!(self.protocol, Protocol::Modern) {
@@ -898,7 +899,12 @@ impl Session {
         }
         let base = format!("\"name\":{},\"arguments\":{args}", encode(&tool)?);
         let (id, response) = self
-            .handoff_tool(&format!("{{{base}}}"), control, budget_deadline)
+            .handoff_tool(
+                &format!("{{{base}}}"),
+                control,
+                budget_deadline,
+                before_send,
+            )
             .await?;
         Ok(PendingToolCall { base, id, response })
     }
@@ -908,6 +914,7 @@ impl Session {
         params: &str,
         control: &Control,
         budget_deadline: Option<Instant>,
+        before_send: Option<PrepareHttpHandoff<'_>>,
     ) -> Result<(String, Option<PostResponse>)> {
         let (id, message) = self.rpc_request("tools/call", params)?;
         let response = match &self.wire {
@@ -924,6 +931,7 @@ impl Session {
                             http.post(&message)?,
                             message,
                             Some(&mut self.tool_in_flight),
+                            before_send,
                         )
                         .await?,
                 )
@@ -1007,7 +1015,8 @@ impl Session {
                         Ok(format!("{{{base}{extra}}}"))
                     })();
                     delivery = async {
-                        let (id, response) = self.handoff_tool(&params?, control, None).await?;
+                        let (id, response) =
+                            self.handoff_tool(&params?, control, None, None).await?;
                         self.receive_tool(id, response, host, identity, control)
                             .await
                     }
@@ -1051,6 +1060,7 @@ impl Session {
                 http.post(&message)?,
                 message,
                 Some(&mut self.tool_in_flight),
+                None,
             )
             .await?;
         http.receive_post(response, control).await
@@ -1710,7 +1720,7 @@ async fn process_listener_message(
             request = request.header("mcp-session-id", session);
         }
         let response = if has_human_answer {
-            delivery.handoff(request, body, None).await?
+            delivery.handoff(request, body, None, None).await?
         } else {
             Box::pin(request.body(body).send())
         };
@@ -1767,12 +1777,18 @@ struct HttpDelivery<'a> {
     budget_deadline: Option<Instant>,
 }
 
+pub(crate) struct PrepareHttpHandoff<'a> {
+    pub(crate) deadline: Instant,
+    pub(crate) record: futures::future::BoxFuture<'a, Result<()>>,
+}
+
 impl HttpDelivery<'_> {
     async fn handoff(
         &self,
         request: reqwest::RequestBuilder,
         message: String,
         in_flight: Option<&mut bool>,
+        before_send: Option<PrepareHttpHandoff<'_>>,
     ) -> Result<PostResponse> {
         let _lease = tokio::select! {
             biased;
@@ -1792,7 +1808,17 @@ impl HttpDelivery<'_> {
             } => lease?,
         };
         self.control.check()?;
-        let deadline = handoff_deadline(self.budget_deadline)?;
+        let mut deadline = handoff_deadline(self.budget_deadline)?;
+        if let Some(preparation) = before_send {
+            deadline = deadline.min(preparation.deadline);
+            tokio::select! {
+                biased;
+                error = self.control.cancelled() => return Err(error),
+                error = listener_error(self.listener_failure) => return Err(error),
+                _ = tokio::time::sleep_until(deadline) => return Err(handoff_timeout(self.budget_deadline)),
+                recorded = preparation.record => recorded?,
+            }
+        }
         let (handoff, mut accepted) = oneshot::channel();
         let control = self.control.clone();
         let length = message.len();

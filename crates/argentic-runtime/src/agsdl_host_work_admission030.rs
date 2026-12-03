@@ -5,7 +5,7 @@
 //! capture and owner before claiming or handing off an effect.
 use crate::{
     agsdl_host::HostStartLease,
-    agsdl_host_flow030::{FlowWorkAttempt030, NativeFlowInspection030},
+    agsdl_host_flow030::{FlowWorkAttempt030, NativeDispatchInspection030},
     agsdl_host_work::{captured_work_contract030, CapturedWorkPlan030},
     host::{HostContext, HostPolicyLease, ProjectPolicyLease},
     persistence::{
@@ -523,7 +523,7 @@ impl PolicyLeases030 {
     /// `handoff_agent` mints the attempt. No model or IPC value grants access.
     pub(crate) fn prepare_agent_work(
         self,
-        inspection: &NativeFlowInspection030,
+        inspection: &NativeDispatchInspection030,
         effect: &FlowEffect030,
     ) -> Result<PreparedAgentWork030> {
         let capture = &inspection.capture;
@@ -644,7 +644,7 @@ fn agent_inputs(
 /// candidate until the handoff transaction revalidates its native bindings.
 pub(crate) async fn prepare_effective_agent_work030(
     manager: &HostContext,
-    inspection: &NativeFlowInspection030,
+    inspection: &NativeDispatchInspection030,
     effect: &FlowEffect030,
 ) -> Result<PreparedEffectiveAgentWork030> {
     let capture = &inspection.capture;

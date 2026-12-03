@@ -28,8 +28,8 @@ use crate::{
     config::{Layer, Settings},
     providers::{
         contains_credential, credential::TextScreen, Chunk, DeliveryProgress, DeliveryStatus,
-        Finish, Message, ModelName, Provider, ProviderError, Request, ToolCall, ToolChoice,
-        ToolDefinition, Usage, MIN_SCREENED_CREDENTIAL_BYTES,
+        Finish, Message, ModelName, Provider, ProviderError, Request, RunRequestBudget, ToolCall,
+        ToolChoice, ToolDefinition, Usage, MIN_SCREENED_CREDENTIAL_BYTES,
     },
     tools::{Registry, ToolOutput, SUBMIT_RESULT},
 };
@@ -98,6 +98,14 @@ impl RunReport {
         self.publication_reports
             .as_ref()
             .map(|store| store.snapshot())
+            .unwrap_or_default()
+    }
+
+    /// Returns counts from completed workers without copying report details.
+    pub fn publication_summary(&self) -> crate::tools::PublicationSummary {
+        self.publication_reports
+            .as_ref()
+            .map(|store| store.summary())
             .unwrap_or_default()
     }
 }
@@ -320,10 +328,12 @@ pub struct Harness {
     registry: Arc<Registry>,
     settings: Settings,
     context_window: Option<u32>,
+    mission_message_count: usize,
     provider_credential: Option<String>,
     plan: PlanMode,
     delegation: bool,
     hooks: Vec<Arc<dyn Hook>>,
+    run_requests: Option<RunRequestBudget>,
 }
 
 impl Harness {
@@ -333,11 +343,18 @@ impl Harness {
             registry,
             settings,
             context_window: None,
+            mission_message_count: 1,
             provider_credential: None,
             plan: PlanMode::Off,
             delegation: false,
             hooks: Vec::new(),
+            run_requests: None,
         }
+    }
+
+    pub fn with_run_request_budget(mut self, budget: Option<RunRequestBudget>) -> Self {
+        self.run_requests = budget;
+        self
     }
 
     /// Screen model output for echoes of the configured HTTP header credential.
@@ -349,6 +366,13 @@ impl Harness {
 
     pub fn with_context_window(mut self, context_window: Option<u32>) -> Self {
         self.context_window = context_window;
+        self
+    }
+
+    /// Protect this many trailing user messages as the current mission and
+    /// its reference data during initial pruning and context compaction.
+    pub fn with_mission_message_count(mut self, count: usize) -> Self {
+        self.mission_message_count = count.max(1);
         self
     }
 
@@ -383,6 +407,11 @@ impl Harness {
         let budget = Arc::new(Mutex::new(Budget {
             turns,
             tokens,
+            requests: settings
+                .get("maxProviderRequests")
+                .filter(|(_, layer)| *layer != Layer::Default)
+                .map(|(limit, _)| Arc::new(std::sync::atomic::AtomicU32::new(limit))),
+            run_requests: self.run_requests.clone(),
             ..Budget::default()
         }));
         let output = ToolOutput::for_work(self.provider_credential.as_deref());
@@ -420,6 +449,14 @@ impl Harness {
             let owned_tracker = TaskTracker::new();
             let tracker = parent_tracker.unwrap_or(&owned_tracker);
             let tool_choice_rejected = AtomicU8::new(0);
+            let mission_end = work.messages.len();
+            let mission_count = work
+                .messages
+                .iter()
+                .rev()
+                .take(self.mission_message_count)
+                .take_while(|message| matches!(message, Message::User(_)))
+                .count();
             let mut instance = Instance {
                 harness: self,
                 port,
@@ -433,8 +470,7 @@ impl Harness {
                 tool_choice_rejected: &tool_choice_rejected,
                 history_end: work.messages.len(),
                 protected_prefix: compaction::prefix_len(&work.messages),
-                mission_index: matches!(work.messages.last(), Some(Message::User(_)))
-                    .then(|| work.messages.len() - 1),
+                mission: (mission_count > 0).then_some((mission_end - mission_count)..mission_end),
                 correction_start: None,
                 response_text_start: None,
                 pending_steer: VecDeque::new(),
@@ -549,6 +585,8 @@ struct RunResources<'a> {
 struct Budget {
     turns: u32,
     tokens: Option<u64>,
+    requests: Option<Arc<std::sync::atomic::AtomicU32>>,
+    run_requests: Option<RunRequestBudget>,
     reviews: u32,
     review_turn: u32,
     reviews_this_turn: u32,
@@ -556,6 +594,10 @@ struct Budget {
 }
 
 impl Budget {
+    fn delivery(&self) -> DeliveryProgress {
+        DeliveryProgress::with_attempts(self.requests.clone(), self.run_requests.clone())
+    }
+
     fn has_turn(&self) -> bool {
         self.turns > 0 && self.tokens != Some(0)
     }
@@ -603,6 +645,7 @@ impl ReviewBudget {
         budget.reviews += 1;
         budget.charge(tokens);
         Some(ReviewReservation {
+            delivery: budget.delivery(),
             shared: self.shared.clone(),
             tokens,
             max_output,
@@ -612,12 +655,18 @@ impl ReviewBudget {
 
 #[must_use]
 pub struct ReviewReservation {
+    delivery: DeliveryProgress,
     shared: Arc<Mutex<Budget>>,
     tokens: u64,
     max_output: u32,
 }
 
 impl ReviewReservation {
+    /// Share the work's HTTP attempt allowance with the review provider.
+    pub fn delivery(&self) -> DeliveryProgress {
+        self.delivery.clone()
+    }
+
     /// Keep the reservation charged if the stream fails or omits usage.
     pub fn settle(self, usage: Option<Usage>) -> bool {
         let Ok(mut budget) = self.shared.lock() else {
@@ -674,7 +723,7 @@ struct Instance<'a> {
     tool_choice_rejected: &'a AtomicU8,
     history_end: usize,
     protected_prefix: usize,
-    mission_index: Option<usize>,
+    mission: Option<std::ops::Range<usize>>,
     correction_start: Option<usize>,
     response_text_start: Option<usize>,
     pending_steer: VecDeque<Steer>,
@@ -690,6 +739,8 @@ struct Instance<'a> {
 
 impl Instance<'_> {
     async fn execute(&mut self, work: &mut Work) -> Result<Outcome, Failure> {
+        let delivery = self.budget()?.delivery();
+        self.delivery = delivery;
         let settings = &self.harness.settings;
         let turn_limit = self.turn_limit;
         let min_output = self.harness.provider.min_output_tokens();
@@ -700,6 +751,10 @@ impl Instance<'_> {
         if self.harness.delegation && self.harness.registry.may_delegate() {
             definitions.to_mut().push(delegate::definition());
         }
+        let dynamic_extensions = self
+            .harness
+            .registry
+            .extension_definitions_change_between_turns();
         let mut extensions_ready = false;
         for turn in 1..=turn_limit {
             self.active()?;
@@ -722,12 +777,22 @@ impl Instance<'_> {
                     .prepare_extensions(self.cancel)
                     .await
                     .map_err(Failure::Port)?;
-                let extensions = self.harness.registry.extension_definitions();
-                if !extensions.is_empty() {
-                    definitions.to_mut().extend(extensions);
+                if !dynamic_extensions {
+                    let extensions = self.harness.registry.extension_definitions();
+                    if !extensions.is_empty() {
+                        definitions.to_mut().extend(extensions);
+                    }
                 }
                 extensions_ready = true;
             }
+            let mut active_definitions = Cow::Borrowed(definitions.as_ref());
+            if extensions_ready && dynamic_extensions {
+                let extensions = self.harness.registry.extension_definitions();
+                if !extensions.is_empty() {
+                    active_definitions.to_mut().extend(extensions);
+                }
+            }
+            let definitions = active_definitions;
             let tool_bytes = compaction::tool_bytes(&definitions);
             let compaction_bytes =
                 tool_bytes.saturating_add(self.plan_context.as_ref().map_or(0, String::len));
@@ -1010,10 +1075,16 @@ impl Instance<'_> {
             }
         }
         self.active()?;
+        // Hooks, the plan and admitted steering can add to the pruned
+        // history. Bound the exact message list before transport admission.
+        let message_bytes = compaction::history_bytes(messages.messages);
+        if message_bytes > compaction::MAX_HISTORY_BYTES {
+            return Err(Failure::HistoryLimit);
+        }
         let min_output_tokens = u64::from(self.harness.provider.min_output_tokens());
         let mut output_room = u64::from(self.harness.settings.limit("maxOutputTokens"));
         let input = if self.harness.context_window.is_some() || remaining.is_some() {
-            compaction::estimated_input_tokens(messages.messages, tool_bytes) as u64
+            compaction::estimated_input_tokens(message_bytes, tool_bytes) as u64
         } else {
             0
         };
@@ -1415,7 +1486,7 @@ impl Instance<'_> {
     }
 
     async fn collect_steer(&mut self) -> Result<bool, Failure> {
-        self.delivery = DeliveryProgress::default();
+        self.delivery = self.delivery.fresh();
         // Take a finite snapshot. Continuous arrivals cannot hold a turn open.
         for _ in 0..self.steer.len() {
             self.active()?;

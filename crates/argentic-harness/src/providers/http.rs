@@ -2,7 +2,7 @@ use std::{
     collections::VecDeque,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc,
+        Arc, OnceLock,
     },
     time::{Duration, SystemTime},
 };
@@ -37,23 +37,59 @@ pub(super) fn bearer(api_key: Option<&str>) -> Result<Option<HeaderValue>, Provi
 ///
 /// Create a separate pool for each runtime driving provider requests.
 #[derive(Clone)]
-pub struct HttpClient(Client);
+pub struct HttpClient(Arc<ClientPools>);
+
+#[derive(Default)]
+struct ClientPools {
+    standard: OnceLock<Result<Client, ProviderError>>,
+    counted: OnceLock<Result<Client, ProviderError>>,
+}
 
 impl HttpClient {
     pub fn new() -> Result<Self, ProviderError> {
-        Client::builder()
+        Self::with_initial_pool(false)
+    }
+
+    /// Initialize the counted pool for a run that always has a request budget.
+    pub fn for_counted_run() -> Result<Self, ProviderError> {
+        Self::with_initial_pool(true)
+    }
+
+    fn with_initial_pool(counted: bool) -> Result<Self, ProviderError> {
+        let client = Self(Arc::default());
+        client.client(counted)?;
+        Ok(client)
+    }
+
+    fn build(counted: bool) -> Result<Client, ProviderError> {
+        let builder = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
             .read_timeout(Duration::from_secs(120))
-            .pool_max_idle_per_host(8)
-            .build()
-            .map(Self)
-            .map_err(transport)
+            .pool_max_idle_per_host(8);
+        // A capped request can only retry through the loop that charges it.
+        let builder = if counted {
+            builder.retry(reqwest::retry::never())
+        } else {
+            builder
+        };
+        builder.build().map_err(transport)
+    }
+
+    fn client(&self, counted: bool) -> Result<&Client, ProviderError> {
+        let pool = if counted {
+            &self.0.counted
+        } else {
+            &self.0.standard
+        };
+        pool.get_or_init(|| Self::build(counted))
+            .as_ref()
+            .map_err(Clone::clone)
     }
 }
 
 pub(super) struct HttpStream {
-    client: Client,
+    client: HttpClient,
     endpoint: Url,
     headers: HeaderMap,
     effort_rejected: Option<AtomicBool>,
@@ -79,7 +115,7 @@ impl HttpStream {
             headers.insert(header, value);
         }
         Ok(Self {
-            client: client.0,
+            client,
             endpoint,
             headers,
             effort_rejected: None,
@@ -143,17 +179,18 @@ impl HttpStream {
             downgrade_tool_choice(&mut body, &mut full_tools);
         }
         let delivery = request.delivery;
+        let client = self.client.client(delivery.limits_attempts())?;
         loop {
-            let wire = self
-                .client
+            let wire = client
                 .post(self.endpoint.clone())
                 .headers(self.headers.clone())
                 .json(&body)
                 .build()
                 .map_err(transport)?;
             budget.check(&cancel)?;
+            delivery.charge_attempt()?;
             delivery.report(DeliveryStatus::Uncertain);
-            let mut response = match budget.wait(&cancel, self.client.execute(wire)).await? {
+            let mut response = match budget.wait(&cancel, client.execute(wire)).await? {
                 Ok(response) => response,
                 Err(error) if error.is_connect() => {
                     delivery.report(DeliveryStatus::NotDelivered);
@@ -201,8 +238,8 @@ impl HttpStream {
             }
 
             delivery.report(DeliveryStatus::NotDelivered);
-            let message = error_body(&mut response, &cancel, &budget).await?;
             if matches!(status.as_u16(), 400 | 422) {
+                let message = error_body(&mut response, &cancel, &budget).await?;
                 if rejects_context_window(&message) {
                     return Err(ProviderError::ContextWindowExceeded);
                 }
@@ -638,4 +675,32 @@ fn decode<E: Events>(
             }
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn initial_pool_matches_the_requests_and_the_other_pool_is_lazy() -> Result<(), ProviderError> {
+        for counted in [false, true] {
+            let http = if counted {
+                HttpClient::for_counted_run()?
+            } else {
+                HttpClient::new()?
+            };
+            let clone = http.clone();
+            assert!(std::ptr::eq(http.client(counted)?, clone.client(counted)?));
+            assert_eq!(http.0.standard.get().is_some(), !counted);
+            assert_eq!(http.0.counted.get().is_some(), counted);
+
+            assert!(std::ptr::eq(
+                http.client(!counted)?,
+                clone.client(!counted)?
+            ));
+            assert!(http.0.standard.get().is_some());
+            assert!(http.0.counted.get().is_some());
+        }
+        Ok(())
+    }
 }

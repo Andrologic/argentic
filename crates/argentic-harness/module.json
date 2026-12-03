@@ -104,6 +104,10 @@
       "maxTotalTokens": {
         "type": "integer"
       },
+      "maxProviderRequests": {
+        "type": "integer",
+        "description": "Maximum HTTP attempts for one work, including retries, summaries, model reviews and delegated agents."
+      },
       "cancelGraceMs": {
         "type": "integer"
       },

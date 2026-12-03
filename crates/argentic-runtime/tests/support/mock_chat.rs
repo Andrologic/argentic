@@ -22,16 +22,27 @@ pub struct Request {
 
 impl Request {
     pub fn send(self, status: StatusCode, body: impl Into<Body>, content_type: &str) {
-        assert!(self
-            .respond
-            .send(
-                Response::builder()
-                    .status(status)
-                    .header("content-type", content_type)
-                    .body(body.into())
-                    .unwrap()
-            )
-            .is_ok());
+        self.respond(
+            Response::builder()
+                .status(status)
+                .header("content-type", content_type)
+                .body(body.into())
+                .unwrap(),
+        );
+    }
+
+    pub fn throttle(self, retry_after: u64, body: Body) {
+        self.respond(
+            Response::builder()
+                .status(StatusCode::TOO_MANY_REQUESTS)
+                .header("retry-after", retry_after.to_string())
+                .body(body)
+                .unwrap(),
+        );
+    }
+
+    fn respond(self, response: Response) {
+        assert!(self.respond.send(response).is_ok());
     }
 
     pub fn tool_response(call: &str, args: Value) -> String {
@@ -89,10 +100,18 @@ impl Server {
     }
 
     pub async fn next(&mut self) -> Request {
+        self.next_for("provider request").await
+    }
+
+    pub async fn next_for(&mut self, step: &str) -> Request {
         tokio::time::timeout(WAIT_FOR, self.requests.recv())
             .await
-            .expect("provider request timed out")
+            .unwrap_or_else(|_| panic!("Timed out waiting for {step}"))
             .unwrap()
+    }
+
+    pub fn has_pending_request(&self) -> bool {
+        !self.requests.is_empty()
     }
 
     pub fn config(&self, key_env: Option<&str>) -> super::ArgenticConfig030 {

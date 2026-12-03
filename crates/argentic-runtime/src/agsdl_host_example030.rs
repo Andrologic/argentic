@@ -334,7 +334,7 @@ async fn quiesce_scenario030(
     joined_calls: &std::collections::BTreeMap<String, crate::agsdl_host_calls030::JoinedCall030>,
     joined: &std::collections::BTreeMap<String, crate::agsdl_host_dispatch030::JoinedOwnedAgent030>,
     cancelled: &CancellationToken,
-) -> Result<crate::persistence::flow_store030::FlowView030> {
+) -> Result<crate::persistence::flow_store030::DispatchView030> {
     let host = app;
     let mut driver = ScenarioDriver030 {
         app,
@@ -422,7 +422,7 @@ impl crate::agsdl_host_runtime030::EffectDriver030 for ScenarioDriver030<'_> {
     }
     fn start_host(
         &mut self,
-        inspection: crate::agsdl_host_flow030::NativeFlowInspection030,
+        inspection: crate::agsdl_host_flow030::NativeDispatchInspection030,
         effect: FlowEffect030,
     ) -> futures::future::BoxFuture<'_, Result<()>> {
         Box::pin(async move {
@@ -883,7 +883,9 @@ pub(crate) async fn drive_scenario030(
             "Scenario did not finish physically and durably",
         ));
     }
-    Ok(view)
+    crate::agsdl_host_flow030::inspect_run(host.flow030(), host, pool, owner)
+        .await
+        .map(|inspection| inspection.flow)
 }
 
 /// Synthetic test admission has no external effects. Recheck the captured

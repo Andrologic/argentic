@@ -1,7 +1,7 @@
 //! Read-only replay of flow transitions and durable human/clock arbitration.
 //! This does not authenticate live host inputs or re-run the compiler, providers,
 //! preparation/content policies, work protocol, calls or protocol schema validators.
-use crate::persistence::flow030::*;
+use crate::persistence::{flow030::*, flow_store030};
 #[path = "replay_human030.rs"]
 mod human;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -399,7 +399,7 @@ async fn verify(
     let plan: FlowPlan030 = parse("run.plan", run.try_get("plan_json").map_err(storage)?)?;
     let source: Value = parse("run.source", run.try_get("source_json").map_err(storage)?)?;
     equal("run.source", &plan.source, &source)?;
-    let stored: FlowState030 = parse("run.state", run.try_get("state_json").map_err(storage)?)?;
+    let mut stored: FlowState030 = parse("run.state", run.try_get("state_json").map_err(storage)?)?;
     equal("run.identity", &identity, &stored.identity)?;
     let start = sqlx::query("SELECT snapshot_id,capture_epoch,capture_json,request_json,receipt_json FROM engine_start030_requests WHERE system_id=? AND invocation_id=?")
         .bind(system).bind(invocation).fetch_optional(&mut *db).await.map_err(storage)?
@@ -496,7 +496,8 @@ async fn verify(
         let result = (|| {
             let diagnostic: Option<String> = row.try_get("diagnostic_json").map_err(storage)?;
             let receipt: Option<String> = row.try_get("receipt_json").map_err(storage)?;
-            let event = parse::<ReadEvent>("event", row.try_get("event_json").map_err(storage)?)?.0;
+            let raw: &str = row.try_get("event_json").map_err(storage)?;
+            let event = parse::<ReadEvent>("event", raw)?.0;
             equal("event.id", &event_id, &event.event_id)?;
             if blocked
                 && !matches!(&event.kind, FlowEventKind030::Stop)
@@ -599,18 +600,28 @@ async fn verify(
             equal("event.receipt", &transition.receipt, &receipt)?;
             let retained = stored
                 .events
-                .get(&event_id)
+                .get_mut(&event_id)
                 .ok_or_else(|| mismatch("state.events", "retained event", Value::Null))?;
             equal(
                 "state.events.receipt",
                 &transition.receipt,
                 &retained.receipt,
             )?;
-            equal(
-                "state.events.event",
-                &json!(event),
-                &json!(parse::<ReadEvent>("state.events.event", &retained.event_json)?.0),
-            )?;
+            if flow_store030::is_input_event_fingerprint(&retained.event_json) {
+                equal(
+                    "state.events.fingerprint",
+                    &true,
+                    &(flow_store030::input_event_fingerprint(&event, raw).as_ref()
+                        == Some(&retained.event_json)),
+                )?;
+                retained.event_json = raw.into();
+            } else {
+                equal(
+                    "state.events.event",
+                    &json!(event),
+                    &json!(parse::<ReadEvent>("state.events.event", &retained.event_json)?.0),
+                )?;
+            }
             for effect in &transition.effects {
                 let row = outbox
                     .get(produced.len())

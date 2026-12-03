@@ -641,6 +641,70 @@ async fn starting_work_prunes_complete_old_exchanges_to_make_room_for_the_missio
 }
 
 #[tokio::test]
+async fn starting_work_rejects_an_oversized_current_reference() {
+    let requests = Arc::new(Requests::default());
+    let provider = Arc::new(RecordingProvider {
+        requests: requests.clone(),
+        provider: scripted(vec![vec![end(Finish::Stop)]]),
+    });
+    let (_dir, harness) = fixture_with_provider(provider, json!({}));
+    let mut work = work(false);
+    work.messages
+        .extend(recorded_tool_turn("prior", "Previous result".into()));
+    work.messages
+        .push(Message::User("r".repeat(32 * 1024 * 1024)));
+    work.messages.push(Message::User("Current mission".into()));
+    let (_, steer) = mpsc::channel(1);
+    let report = harness
+        .with_mission_message_count(2)
+        .run(work, &(), steer, CancellationToken::new())
+        .await;
+    assert!(matches!(report.outcome, Err(Failure::HistoryLimit)));
+    assert!(requests.0.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn history_limit_includes_admitted_steering_before_delivery() {
+    let requests = Arc::new(Requests::default());
+    let provider = Arc::new(RecordingProvider {
+        requests: requests.clone(),
+        provider: scripted(vec![vec![end(Finish::Stop)], vec![end(Finish::Stop)]]),
+    });
+    let (_dir, harness) = fixture_with_provider(provider, json!({}));
+    let mut work = work(false);
+    work.messages
+        .push(Message::User("x".repeat(32 * 1024 * 1024 - 4096)));
+    let (send, steer) = mpsc::channel(1);
+    let (consumed, receipt) = oneshot::channel();
+    send.try_send(Steer {
+        id: "large-steer".into(),
+        reference: Some("r".repeat(4096)),
+        message: "s".repeat(4096),
+        consumed,
+    })
+    .unwrap();
+    let report = harness
+        .run(work, &(), steer, CancellationToken::new())
+        .await;
+    let request_count = {
+        let requests = requests.0.lock().unwrap();
+        let message_bytes = requests
+            .iter()
+            .map(|messages| argentic_harness::r#loop::history_bytes(messages).to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        println!(
+            "request history bound: providerRequests={} messageBytes={message_bytes}",
+            requests.len()
+        );
+        requests.len()
+    };
+    assert!(matches!(report.outcome, Err(Failure::HistoryLimit)));
+    assert_eq!(request_count, 1);
+    assert!(receipt.await.is_err());
+}
+
+#[tokio::test]
 async fn mid_tool_steer_waits_for_results() {
     let requests = Arc::new(Requests::default());
     let provider = Arc::new(RecordingProvider {

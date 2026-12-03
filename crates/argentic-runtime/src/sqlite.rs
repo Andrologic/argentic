@@ -18,6 +18,58 @@ pub(crate) const INTERRUPTION_CLOCK_SCHEMA: &str =
     ticket_json TEXT CHECK(ticket_json IS NULL OR json_valid(ticket_json))
 )";
 
+// Opt-in: old standalone files retain their original schema until an
+// Argentic executor first stages a checkpoint.
+pub(crate) const ARGENTIC_CHECKPOINT_SCHEMA: &str =
+    "CREATE TABLE IF NOT EXISTS engine_argentic_session_checkpoints (
+    system_id TEXT NOT NULL,
+    invocation_id TEXT NOT NULL,
+    activation_id TEXT NOT NULL,
+    instance_id TEXT NOT NULL,
+    owner_epoch TEXT NOT NULL,
+    history BLOB NOT NULL CHECK(length(history) <= 67108864),
+    PRIMARY KEY(system_id, invocation_id, activation_id),
+    FOREIGN KEY(system_id, invocation_id, activation_id)
+        REFERENCES engine_flow030_work_admissions(system_id, invocation_id, activation_id)
+)";
+
+pub(crate) const AGENT_MCP_HTTP_INTENTS_SCHEMA: &str =
+    "CREATE TABLE IF NOT EXISTS engine_flow030_agent_mcp_http_intents (
+    system_id TEXT NOT NULL,
+    invocation_id TEXT NOT NULL,
+    activation_id TEXT NOT NULL,
+    attempt_id TEXT NOT NULL,
+    PRIMARY KEY(system_id, invocation_id, activation_id, attempt_id),
+    FOREIGN KEY(system_id, invocation_id, activation_id)
+        REFERENCES engine_flow030_work_admissions(system_id, invocation_id, activation_id)
+)";
+
+pub(crate) const ARGENTIC_PUBLICATION_SUMMARIES_SCHEMA: &str =
+    "CREATE TABLE IF NOT EXISTS engine_argentic_publication_summaries (
+    system_id TEXT NOT NULL,
+    invocation_id TEXT NOT NULL,
+    activation_id TEXT NOT NULL,
+    failed_operations INTEGER NOT NULL CHECK(failed_operations > 0),
+    applied_changes INTEGER NOT NULL CHECK(applied_changes >= 0),
+    planned_changes INTEGER NOT NULL CHECK(planned_changes >= failed_operations AND planned_changes >= applied_changes),
+    PRIMARY KEY(system_id, invocation_id, activation_id),
+    FOREIGN KEY(system_id, invocation_id, activation_id)
+        REFERENCES engine_flow030_work_admissions(system_id, invocation_id, activation_id)
+)";
+
+pub(crate) const ARGENTIC_PUBLICATION_INTENTS_SCHEMA: &str =
+    "CREATE TABLE IF NOT EXISTS engine_argentic_publication_intents (
+    system_id TEXT NOT NULL,
+    invocation_id TEXT NOT NULL,
+    activation_id TEXT NOT NULL,
+    instance_id TEXT,
+    planned_changes INTEGER NOT NULL CHECK(planned_changes > 0),
+    PRIMARY KEY(system_id, invocation_id, activation_id),
+    UNIQUE(system_id, invocation_id, instance_id),
+    FOREIGN KEY(system_id, invocation_id, activation_id)
+        REFERENCES engine_flow030_work_admissions(system_id, invocation_id, activation_id)
+)";
+
 fn options() -> SqliteConnectOptions {
     SqliteConnectOptions::new()
         .foreign_keys(true)
@@ -200,6 +252,38 @@ async fn validate_existing(connection: &mut SqliteConnection) -> Result<(), sqlx
         .any(|(_, name, _, _)| name == "engine_flow030_interruption_clock")
     {
         sqlx::query(INTERRUPTION_CLOCK_SCHEMA)
+            .execute(&expected)
+            .await?;
+    }
+    if actual
+        .iter()
+        .any(|(_, name, _, _)| name == "engine_argentic_session_checkpoints")
+    {
+        sqlx::query(ARGENTIC_CHECKPOINT_SCHEMA)
+            .execute(&expected)
+            .await?;
+    }
+    if actual
+        .iter()
+        .any(|(_, name, _, _)| name == "engine_flow030_agent_mcp_http_intents")
+    {
+        sqlx::query(AGENT_MCP_HTTP_INTENTS_SCHEMA)
+            .execute(&expected)
+            .await?;
+    }
+    if actual
+        .iter()
+        .any(|(_, name, _, _)| name == "engine_argentic_publication_summaries")
+    {
+        sqlx::query(ARGENTIC_PUBLICATION_SUMMARIES_SCHEMA)
+            .execute(&expected)
+            .await?;
+    }
+    if actual
+        .iter()
+        .any(|(_, name, _, _)| name == "engine_argentic_publication_intents")
+    {
+        sqlx::query(ARGENTIC_PUBLICATION_INTENTS_SCHEMA)
             .execute(&expected)
             .await?;
     }

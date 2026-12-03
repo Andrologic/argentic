@@ -4,7 +4,7 @@ use crate::agsdl_host_diagnostics030::{self as diagnostics, Stage};
 use crate::{
     agsdl_host::HostState,
     agsdl_host_dispatch030::{self as dispatch, JoinedOwnedAgent030, SourceOwnership030},
-    agsdl_host_flow030::{self as flow, FlowWorkAttempt030, NativeFlowInspection030},
+    agsdl_host_flow030::{self as flow, FlowWorkAttempt030, NativeDispatchInspection030},
     agsdl_host_work_admission030::{
         prepare_effective_agent_work030, AttestedWorkPolicy030, PolicyLeases030,
         PreparedEffectiveAgentWork030,
@@ -14,7 +14,7 @@ use crate::{
         dto::{EngineContext, EngineOwner},
         failure,
         flow030::{FlowEffect030, FlowEffectKind030, PrepareRef030, Producer030},
-        flow_store030::FlowView030,
+        flow_store030::DispatchView030,
         flow_work_protocol030,
         start030::StartCapture030,
         work_dto030::{NativeCall030, ProtocolDecision030, ProtocolEvent030},
@@ -29,10 +29,10 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
 };
-use tokio::sync::watch;
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 pub trait AgentExecutor030: Send + Sync {
@@ -97,6 +97,7 @@ pub(crate) type SteerDeliveryPort030 = Arc<
                 FlowWorkAttempt030,
                 crate::agsdl_host_steer030::SteerSender030,
             )>,
+            bool,
         ) -> BoxFuture<'static, Result<bool>>
         + Send
         + Sync,
@@ -213,16 +214,22 @@ pub(crate) fn native_steer_port030(
     app: Option<HostState>,
     pool: SqlitePool,
 ) -> SteerDeliveryPort030 {
-    Arc::new(move |effect, recipient| {
+    Arc::new(move |effect, recipient, starts_allowed| {
         let (app, pool) = (app.clone(), pool.clone());
         let task = tokio::spawn(async move {
             let app = app.ok_or_else(|| {
                 failure("HOST_CAPABILITY", "delivery", "Host application is absent")
             })?;
             let host = app.clone();
-            let Some(claim) =
-                flow::claim_expected(host.flow030(), &host, &pool, &effect.identity, &effect.id)
-                    .await?
+            let Some(claim) = flow::claim_expected_with_start_capacity(
+                host.flow030(),
+                &host,
+                &pool,
+                &effect.identity,
+                &effect.id,
+                starts_allowed,
+            )
+            .await?
             else {
                 return Ok(true);
             };
@@ -276,7 +283,7 @@ pub(crate) async fn start_agent_work030(
     cancel: CancellationToken,
     clock_ready: Option<tokio::sync::oneshot::Receiver<()>>,
 ) -> Result<StartedAgent030> {
-    let inspection = flow::inspect_run(host.flow030(), host, pool, owner).await?;
+    let inspection = flow::inspect_dispatch_run(host.flow030(), host, pool, owner).await?;
     let prepared = prepare_effective_agent_work030(config, &inspection, effect).await?;
     let executor = executor_for(&prepared)?;
     let effective = prepared.policy().clone();
@@ -418,10 +425,13 @@ pub(crate) trait EffectDriver030: Send {
     fn owns_effect(&self, _id: &str) -> bool {
         false
     }
+    fn starts_allowed(&self) -> bool {
+        true
+    }
     fn start_agent(&mut self, effect: FlowEffect030) -> BoxFuture<'_, Result<()>>;
     fn start_host(
         &mut self,
-        inspection: NativeFlowInspection030,
+        inspection: NativeDispatchInspection030,
         effect: FlowEffect030,
     ) -> BoxFuture<'_, Result<()>>;
     fn steer(&mut self, effect: FlowEffect030) -> BoxFuture<'_, Result<()>>;
@@ -434,8 +444,9 @@ pub(crate) trait EffectDriver030: Send {
 }
 
 pub(crate) fn next_effect030(
-    inspection: &NativeFlowInspection030,
+    inspection: &NativeDispatchInspection030,
     owns: impl Fn(&str) -> bool,
+    starts_allowed: bool,
 ) -> Result<Option<FlowEffect030>> {
     let mut next = None;
     for row in &inspection.flow.effects {
@@ -454,10 +465,7 @@ pub(crate) fn next_effect030(
             }
             Some("pending")
                 if !owns(&effect.id)
-                    && crate::persistence::flow_store030::eligible(
-                        &inspection.flow.state,
-                        &effect,
-                    ) =>
+                    && flow::dispatch_eligible(&inspection.flow, &effect, starts_allowed) =>
             {
                 if next.is_none() {
                     next = Some(effect);
@@ -487,18 +495,19 @@ pub(crate) async fn drain_effects030(
     owner: &EngineOwner,
     driver: &mut dyn EffectDriver030,
     cancel: &CancellationToken,
-) -> Result<Option<FlowView030>> {
+) -> Result<Option<DispatchView030>> {
     // Yield after a bounded batch; the supervisor immediately runs another
     // batch when effects remain, allowing Stop/completions between batches.
     let dispatcher = host
         .flow030()
         .supervisors
-        .dispatcher(&owner.system_start_id);
+        .dispatcher(&owner.system_start_id)
+        .and_then(|dispatch| dispatch.lock);
     for _ in 0..256 {
         #[cfg(test)]
         host.flow030().operator_test_yield("supervisor.pass").await;
         let _dispatch = match &dispatcher {
-            Some((gate, _)) => Some(gate.lock().await),
+            Some(gate) => Some(gate.lock().await),
             None => None,
         };
         if cancel.is_cancelled() {
@@ -512,11 +521,14 @@ pub(crate) async fn drain_effects030(
             return Ok(None);
         }
         driver.before_pass().await?;
-        let inspection = flow::inspect_run(host.flow030(), host, pool, owner).await?;
+        let inspection = flow::inspect_dispatch_run(host.flow030(), host, pool, owner).await?;
         if !inspection.flow.state.stopping && driver.unpark_pending() {
             return Ok(Some(inspection.flow));
         }
-        let Some(effect) = next_effect030(&inspection, |id| driver.owns_effect(id))? else {
+        let starts_allowed = driver.starts_allowed();
+        let Some(effect) =
+            next_effect030(&inspection, |id| driver.owns_effect(id), starts_allowed)?
+        else {
             return Ok(Some(inspection.flow));
         };
         match &effect.kind {
@@ -577,12 +589,18 @@ pub(crate) async fn drain_effects030(
                     }
                     _ => {}
                 }
-                let claim =
-                    flow::claim_expected(host.flow030(), host, pool, &effect.identity, &effect.id)
-                        .await?
-                        .ok_or_else(|| {
-                            failure("STALE_REFERENCE", "effect", "Expected notification changed")
-                        })?;
+                let claim = flow::claim_expected_with_start_capacity(
+                    host.flow030(),
+                    host,
+                    pool,
+                    &effect.identity,
+                    &effect.id,
+                    starts_allowed,
+                )
+                .await?
+                .ok_or_else(|| {
+                    failure("STALE_REFERENCE", "effect", "Expected notification changed")
+                })?;
                 let request = claim.request_id();
                 claim.handoff_host(tasks, async {}).await?;
                 if !tasks.cancel_owned(&request).await.map_err(|_| {
@@ -597,7 +615,7 @@ pub(crate) async fn drain_effects030(
             }
         }
     }
-    flow::inspect_run(host.flow030(), host, pool, owner)
+    flow::inspect_dispatch_run(host.flow030(), host, pool, owner)
         .await
         .map(|value| Some(value.flow))
 }
@@ -608,7 +626,7 @@ pub(crate) trait HostExecutor030: Send + Sync {
     fn start(
         &self,
         app: HostState,
-        inspection: NativeFlowInspection030,
+        inspection: NativeDispatchInspection030,
         effect: FlowEffect030,
         cancel: CancellationToken,
     ) -> BoxFuture<'static, Result<Option<crate::agsdl_host_call_executor030::StartedCall030>>>;
@@ -627,51 +645,81 @@ pub(crate) struct Executors030 {
     pub clock: Option<Arc<dyn RuntimeClock030>>,
 }
 
-struct SupervisorHandle030 {
+struct ActiveSupervisor030 {
     wake: watch::Sender<u64>,
     cancel: CancellationToken,
     task: Option<tokio::task::JoinHandle<()>>,
-    outcome: Option<Result<()>>,
+    reservation_error: Option<crate::persistence::dto::EngineFailure>,
     dispatch: Arc<tokio::sync::Mutex<()>>,
     supports_operator_hold: bool,
+    capacity: Option<OwnedSemaphorePermit>,
 }
+
+enum SupervisorHandle030 {
+    Active(Box<ActiveSupervisor030>),
+    Finished {
+        outcome: std::result::Result<(), Box<crate::persistence::dto::EngineFailure>>,
+        supports_operator_hold: bool,
+        _uncertain_capacity: Option<OwnedSemaphorePermit>,
+    },
+}
+
+pub(crate) struct SupervisorDispatch030 {
+    pub lock: Option<Arc<tokio::sync::Mutex<()>>>,
+    pub supports_operator_hold: bool,
+}
+
 #[derive(Default)]
-pub(crate) struct RuntimeRegistry030(Mutex<BTreeMap<String, SupervisorHandle030>>);
+pub(crate) struct RuntimeRegistry030 {
+    handles: Mutex<BTreeMap<String, SupervisorHandle030>>,
+    capacity: OnceLock<Arc<Semaphore>>,
+}
 impl RuntimeRegistry030 {
+    pub(crate) fn set_max_active_runs(&self, limit: u32) -> Result<()> {
+        let slots = limit as usize;
+        if slots > Semaphore::MAX_PERMITS {
+            return Err(failure(
+                "INPUT_LIMIT",
+                "maxActiveRuns",
+                "Run limit exceeds host capacity",
+            ));
+        }
+        let handles = self.handles.lock().map_err(|_| registry_unavailable())?;
+        if !handles.is_empty() || self.capacity.set(Arc::new(Semaphore::new(slots))).is_err() {
+            return Err(failure(
+                "CORRELATION",
+                "maxActiveRuns",
+                "Run limit must be configured once before the first reservation",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_active_capacity(&self) -> Result<()> {
+        if self
+            .capacity
+            .get()
+            .is_some_and(|capacity| capacity.available_permits() == 0)
+        {
+            return Err(run_capacity_exhausted());
+        }
+        Ok(())
+    }
+
     pub(crate) fn is_registered(&self, system: &str) -> Result<bool> {
-        self.0
+        self.handles
             .lock()
             .map(|handles| handles.contains_key(system))
-            .map_err(|_| {
-                failure(
-                    "RUNTIME_UNAVAILABLE",
-                    "runtime",
-                    "Supervisor registry is unavailable",
-                )
-            })
+            .map_err(|_| registry_unavailable())
     }
     pub(crate) fn has_task(&self, system: &str) -> Result<bool> {
-        Ok(self
-            .0
-            .lock()
-            .map_err(|_| {
-                failure(
-                    "RUNTIME_UNAVAILABLE",
-                    "runtime",
-                    "Supervisor registry is unavailable",
-                )
-            })?
-            .get(system)
-            .is_some_and(|handle| handle.task.is_some()))
+        let handles = self.handles.lock().map_err(|_| registry_unavailable())?;
+        Ok(
+            matches!(handles.get(system), Some(SupervisorHandle030::Active(handle)) if handle.task.is_some()),
+        )
     }
     pub(crate) fn reserve(&self, system: &str) -> Result<()> {
-        let mut handles = self.0.lock().map_err(|_| {
-            failure(
-                "RUNTIME_UNAVAILABLE",
-                "runtime",
-                "Supervisor registry is unavailable",
-            )
-        })?;
+        let mut handles = self.handles.lock().map_err(|_| registry_unavailable())?;
         if handles.contains_key(system) {
             return Err(failure(
                 "CORRELATION",
@@ -679,17 +727,28 @@ impl RuntimeRegistry030 {
                 "Run already has a supervisor",
             ));
         }
+        let capacity = self
+            .capacity
+            .get()
+            .map(|slots| {
+                slots
+                    .clone()
+                    .try_acquire_owned()
+                    .map_err(|_| run_capacity_exhausted())
+            })
+            .transpose()?;
         let (wake, _) = watch::channel(0);
         handles.insert(
             system.into(),
-            SupervisorHandle030 {
+            SupervisorHandle030::Active(Box::new(ActiveSupervisor030 {
                 wake,
                 cancel: CancellationToken::new(),
                 task: None,
-                outcome: None,
+                reservation_error: None,
                 dispatch: Arc::new(tokio::sync::Mutex::new(())),
                 supports_operator_hold: false,
-            },
+                capacity,
+            })),
         );
         Ok(())
     }
@@ -701,12 +760,14 @@ impl RuntimeRegistry030 {
                 "Start reservation is unavailable",
             )
         };
-        let mut handles = self.0.lock().map_err(|_| unavailable())?;
-        let handle = handles.get_mut(system).ok_or_else(unavailable)?;
-        if handle.task.is_some() || !matches!(handle.outcome, Some(Err(_))) {
+        let mut handles = self.handles.lock().map_err(|_| unavailable())?;
+        let Some(SupervisorHandle030::Active(handle)) = handles.get_mut(system) else {
+            return Err(unavailable());
+        };
+        if handle.task.is_some() || handle.reservation_error.is_none() {
             return Err(unavailable());
         }
-        handle.outcome = None;
+        handle.reservation_error = None;
         Ok(())
     }
 
@@ -715,10 +776,10 @@ impl RuntimeRegistry030 {
         system: &str,
         error: crate::persistence::dto::EngineFailure,
     ) {
-        if let Ok(mut handles) = self.0.lock() {
-            if let Some(handle) = handles.get_mut(system) {
-                if handle.task.is_none() && handle.outcome.is_none() {
-                    handle.outcome = Some(Err(error));
+        if let Ok(mut handles) = self.handles.lock() {
+            if let Some(SupervisorHandle030::Active(handle)) = handles.get_mut(system) {
+                if handle.task.is_none() && handle.reservation_error.is_none() {
+                    handle.reservation_error = Some(error);
                     handle
                         .wake
                         .send_modify(|revision| *revision = revision.wrapping_add(1));
@@ -726,14 +787,38 @@ impl RuntimeRegistry030 {
             }
         }
     }
-    pub(crate) fn dispatcher(&self, system: &str) -> Option<(Arc<tokio::sync::Mutex<()>>, bool)> {
-        let handles = self.0.lock().ok()?;
-        let handle = handles.get(system)?;
-        Some((handle.dispatch.clone(), handle.supports_operator_hold))
+
+    /// Only after a settled rollback or a durable interruption before attachment.
+    pub(crate) fn release_unattached_capacity(&self, system: &str) {
+        if let Ok(mut handles) = self.handles.lock() {
+            if let Some(SupervisorHandle030::Active(handle)) = handles.get_mut(system) {
+                if handle.task.is_none() && handle.reservation_error.is_some() {
+                    handle.capacity = None;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn dispatcher(&self, system: &str) -> Option<SupervisorDispatch030> {
+        let handles = self.handles.lock().ok()?;
+        Some(match handles.get(system)? {
+            SupervisorHandle030::Active(handle) => SupervisorDispatch030 {
+                lock: Some(handle.dispatch.clone()),
+                supports_operator_hold: handle.supports_operator_hold,
+            },
+            // Operator retries can still read their durable receipts after the supervisor ends.
+            SupervisorHandle030::Finished {
+                supports_operator_hold,
+                ..
+            } => SupervisorDispatch030 {
+                lock: None,
+                supports_operator_hold: *supports_operator_hold,
+            },
+        })
     }
     pub(crate) fn wake(&self, system: &str) {
-        if let Ok(handles) = self.0.lock() {
-            if let Some(handle) = handles.get(system) {
+        if let Ok(handles) = self.handles.lock() {
+            if let Some(SupervisorHandle030::Active(handle)) = handles.get(system) {
                 handle
                     .wake
                     .send_modify(|revision| *revision = revision.wrapping_add(1));
@@ -742,54 +827,55 @@ impl RuntimeRegistry030 {
     }
     #[cfg(test)]
     pub(crate) fn cancel(&self, system: &str) {
-        if let Ok(handles) = self.0.lock() {
-            if let Some(handle) = handles.get(system) {
+        if let Ok(handles) = self.handles.lock() {
+            if let Some(SupervisorHandle030::Active(handle)) = handles.get(system) {
                 handle.cancel.cancel();
             }
         }
     }
     pub(crate) async fn wait(&self, system: &str) -> Result<()> {
         let mut wake = {
-            let handles = self.0.lock().map_err(|_| {
-                failure(
-                    "RUNTIME_UNAVAILABLE",
-                    "runtime",
-                    "Supervisor registry is unavailable",
-                )
-            })?;
-            handles
-                .get(system)
-                .ok_or_else(|| {
-                    failure(
+            let handles = self.handles.lock().map_err(|_| registry_unavailable())?;
+            match handles.get(system) {
+                Some(SupervisorHandle030::Active(handle)) => handle.wake.subscribe(),
+                Some(SupervisorHandle030::Finished { outcome, .. }) => {
+                    return outcome.as_ref().copied().map_err(|error| (**error).clone());
+                }
+                None => {
+                    return Err(failure(
                         "RUNTIME_UNAVAILABLE",
                         "runtime",
                         "Run supervisor is unavailable",
-                    )
-                })?
-                .wake
-                .subscribe()
+                    ));
+                }
+            }
         };
         loop {
             wake.borrow_and_update();
             if let Some(outcome) = self.outcome(system) {
                 return outcome;
             }
-            wake.changed()
-                .await
-                .map_err(|_| failure("INTERRUPTED", "runtime", "Supervisor wake channel closed"))?;
+            if wake.changed().await.is_err() {
+                // Completion can close the channel just after the previous outcome read.
+                return self.outcome(system).unwrap_or_else(|| {
+                    Err(failure(
+                        "INTERRUPTED",
+                        "runtime",
+                        "Supervisor wake channel closed",
+                    ))
+                });
+            }
         }
     }
     #[cfg(test)]
     pub(crate) async fn crash_operator_fixture(&self, system: &str) {
-        let task = self
-            .0
-            .lock()
-            .unwrap()
-            .get_mut(system)
-            .unwrap()
-            .task
-            .take()
-            .unwrap();
+        let task = {
+            let mut handles = self.handles.lock().unwrap();
+            let Some(SupervisorHandle030::Active(handle)) = handles.get_mut(system) else {
+                panic!("expected an active supervisor");
+            };
+            handle.task.take().unwrap()
+        };
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
     }
@@ -801,8 +887,25 @@ impl RuntimeRegistry030 {
     }
 
     pub(crate) fn outcome(&self, system: &str) -> Option<Result<()>> {
-        self.0.lock().ok()?.get(system)?.outcome.clone()
+        match self.handles.lock().ok()?.get(system)? {
+            SupervisorHandle030::Active(handle) => handle.reservation_error.clone().map(Err),
+            SupervisorHandle030::Finished { outcome, .. } => {
+                Some(outcome.as_ref().copied().map_err(|error| (**error).clone()))
+            }
+        }
     }
+}
+
+fn run_capacity_exhausted() -> crate::persistence::dto::EngineFailure {
+    failure("RUN_CAPACITY", "start", "Active run capacity is exhausted")
+}
+
+fn registry_unavailable() -> crate::persistence::dto::EngineFailure {
+    failure(
+        "RUNTIME_UNAVAILABLE",
+        "runtime",
+        "Supervisor registry is unavailable",
+    )
 }
 
 struct LiveAgent030 {
@@ -852,7 +955,8 @@ impl EffectDriver030 for NativeDriver030<'_> {
     fn before_pass(&mut self) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             let view =
-                flow::inspect_run(self.host.flow030(), self.host, self.pool, self.owner).await?;
+                flow::inspect_dispatch_run(self.host.flow030(), self.host, self.pool, self.owner)
+                    .await?;
             if view.flow.state.stopping || view.flow.state.verdict.is_some() {
                 return Ok(());
             }
@@ -868,9 +972,13 @@ impl EffectDriver030 for NativeDriver030<'_> {
                     .flow030()
                     .operator_test_yield("supervisor.clock.return")
                     .await;
-                let fresh =
-                    flow::inspect_run(self.host.flow030(), self.host, self.pool, self.owner)
-                        .await?;
+                let fresh = flow::inspect_dispatch_run(
+                    self.host.flow030(),
+                    self.host,
+                    self.pool,
+                    self.owner,
+                )
+                .await?;
                 if fresh.flow.state.stopping || fresh.flow.state.verdict.is_some() {
                     return Ok(());
                 }
@@ -945,10 +1053,16 @@ impl EffectDriver030 for NativeDriver030<'_> {
     fn owns_effect(&self, id: &str) -> bool {
         self.in_flight.contains(id)
     }
+    fn starts_allowed(&self) -> bool {
+        self.config.max_active_work_per_run.is_none_or(|limit| {
+            self.active.len() + self.calls.len() + self.approvals.len() < limit.get() as usize
+        })
+    }
     fn start_agent(&mut self, effect: FlowEffect030) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             let inspection =
-                flow::inspect_run(self.host.flow030(), self.host, self.pool, self.owner).await?;
+                flow::inspect_dispatch_run(self.host.flow030(), self.host, self.pool, self.owner)
+                    .await?;
             let emitter = (self.emitter)(inspection.capture.source.owner.project_id);
             let tracks_humans = self
                 .executors
@@ -999,9 +1113,13 @@ impl EffectDriver030 for NativeDriver030<'_> {
                 }
                 .await;
                 if let Err(error) = admitted {
-                    let fresh =
-                        flow::inspect_run(self.host.flow030(), self.host, self.pool, self.owner)
-                            .await?;
+                    let fresh = flow::inspect_dispatch_run(
+                        self.host.flow030(),
+                        self.host,
+                        self.pool,
+                        self.owner,
+                    )
+                    .await?;
                     if !fresh.flow.state.stopping {
                         return Err(error);
                     }
@@ -1034,7 +1152,7 @@ impl EffectDriver030 for NativeDriver030<'_> {
     }
     fn start_host(
         &mut self,
-        inspection: NativeFlowInspection030,
+        inspection: NativeDispatchInspection030,
         effect: FlowEffect030,
     ) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
@@ -1123,9 +1241,13 @@ impl EffectDriver030 for NativeDriver030<'_> {
                 .as_ref()
                 .is_none_or(|(_, sender)| sender.is_closed())
             {
-                let inspection =
-                    flow::inspect_run(self.host.flow030(), self.host, self.pool, self.owner)
-                        .await?;
+                let inspection = flow::inspect_dispatch_run(
+                    self.host.flow030(),
+                    self.host,
+                    self.pool,
+                    self.owner,
+                )
+                .await?;
                 if inspection.capture.versions.contract != argentic_core::AGSDL_040 {
                     if recipient.is_none() {
                         return Err(failure(
@@ -1138,7 +1260,7 @@ impl EffectDriver030 for NativeDriver030<'_> {
                     return Ok(());
                 }
             }
-            let future = (self.steer_delivery)(effect.clone(), recipient);
+            let future = (self.steer_delivery)(effect.clone(), recipient, self.starts_allowed());
             let id = effect.id;
             self.in_flight.insert(id.clone());
             self.steering
@@ -1151,25 +1273,31 @@ impl EffectDriver030 for NativeDriver030<'_> {
             let FlowEffectKind030::StopWork { work, .. } = &effect.kind else {
                 unreachable!()
             };
+            let starts_allowed = self.starts_allowed();
             if let Some((cancel, _, _)) = self.calls.get(&work.activation_id) {
                 #[cfg(test)]
                 self.host
                     .flow030()
                     .operator_test_yield("call.before_stop_claim")
                     .await;
-                let Some(claim) = flow::claim_expected(
+                let Some(claim) = flow::claim_expected_with_start_capacity(
                     self.host.flow030(),
                     self.host,
                     self.pool,
                     &effect.identity,
                     &effect.id,
+                    starts_allowed,
                 )
                 .await?
                 else {
                     // The worker can publish NotStarted before we claim its StopWork.
-                    let inspection =
-                        flow::inspect_run(self.host.flow030(), self.host, self.pool, self.owner)
-                            .await?;
+                    let inspection = flow::inspect_dispatch_run(
+                        self.host.flow030(),
+                        self.host,
+                        self.pool,
+                        self.owner,
+                    )
+                    .await?;
                     if inspection.flow.state.activations.iter().any(|a| {
                         a.id == work.activation_id
                             && a.start_effect_id.as_ref() == Some(&work.start_effect_id)
@@ -1218,20 +1346,25 @@ impl EffectDriver030 for NativeDriver030<'_> {
                     .flow030()
                     .operator_test_yield("approval.before_stop_claim")
                     .await;
-                let Some(claim) = flow::claim_expected(
+                let Some(claim) = flow::claim_expected_with_start_capacity(
                     self.host.flow030(),
                     self.host,
                     self.pool,
                     &effect.identity,
                     &effect.id,
+                    starts_allowed,
                 )
                 .await?
                 else {
                     // Retirement can settle a Start that never reached the
                     // approval executor between Stop selection and claim.
-                    let inspection =
-                        flow::inspect_run(self.host.flow030(), self.host, self.pool, self.owner)
-                            .await?;
+                    let inspection = flow::inspect_dispatch_run(
+                        self.host.flow030(),
+                        self.host,
+                        self.pool,
+                        self.owner,
+                    )
+                    .await?;
                     if inspection.flow.state.activations.iter().any(|activation| {
                         activation.id == work.activation_id
                             && activation.start_effect_id.as_ref() == Some(&work.start_effect_id)
@@ -1264,14 +1397,14 @@ impl EffectDriver030 for NativeDriver030<'_> {
                 {
                     return Err(failure("INTERRUPTED", "approval", "Approval owner absent"));
                 }
-                let view = control.read(self.pool).await?;
+                let state = control.read_state(self.pool).await?;
                 control
                     .apply(
                         self.pool,
                         &crate::persistence::flow030::FlowEvent030 {
                             identity: effect.identity.clone(),
                             event_id: format!("approval-stop:{}", effect.id),
-                            expected_revision: view.state.revision,
+                            expected_revision: state.revision,
                             kind: crate::persistence::flow030::FlowEventKind030::PhysicalEnded {
                                 work: work.clone(),
                                 stop_effect_id: Some(effect.id.clone()),
@@ -1315,6 +1448,7 @@ impl EffectDriver030 for NativeDriver030<'_> {
                 self.pool,
                 &effect,
                 &live.attempt,
+                starts_allowed,
             )
             .await?
             .ok_or_else(|| failure("STALE_REFERENCE", "stop", "Stop effect changed"))?;
@@ -1358,13 +1492,12 @@ pub(crate) fn spawn_supervisor030(
     executors: Executors030,
 ) -> Result<()> {
     let host = app.clone();
-    let mut handles = host.flow030().supervisors.0.lock().map_err(|_| {
-        failure(
-            "RUNTIME_UNAVAILABLE",
-            "runtime",
-            "Supervisor registry is unavailable",
-        )
-    })?;
+    let mut handles = host
+        .flow030()
+        .supervisors
+        .handles
+        .lock()
+        .map_err(|_| registry_unavailable())?;
     let handle = handles.get_mut(&owner.system_start_id).ok_or_else(|| {
         failure(
             "RUNTIME_UNAVAILABLE",
@@ -1372,21 +1505,24 @@ pub(crate) fn spawn_supervisor030(
             "Supervisor reservation is unavailable",
         )
     })?;
-    if handle.task.is_some() || handle.outcome.is_some() {
-        return Err(failure(
-            "CORRELATION",
-            "runtime",
-            "Run already has a supervisor",
-        ));
+    let already_attached = || failure("CORRELATION", "runtime", "Run already has a supervisor");
+    let SupervisorHandle030::Active(handle) = handle else {
+        return Err(already_attached());
+    };
+    if handle.task.is_some() || handle.reservation_error.is_some() {
+        return Err(already_attached());
     }
     handle.supports_operator_hold = executors
         .agents
         .values()
         .all(|executor| executor.supports_operator_hold());
     let receiver = handle.wake.subscribe();
-    let cancel = handle.cancel.clone();
-    let (task_app, system, task_cancel) =
-        (app.clone(), owner.system_start_id.clone(), cancel.clone());
+    let supports_operator_hold = handle.supports_operator_hold;
+    let (task_app, system, task_cancel) = (
+        app.clone(),
+        owner.system_start_id.clone(),
+        handle.cancel.clone(),
+    );
     let task = tokio::spawn(async move {
         let host = task_app.clone();
         let outcome = supervise030(
@@ -1406,13 +1542,27 @@ pub(crate) fn spawn_supervisor030(
                 tracing::error!("Failed to mark interrupted execution: {}", error.message);
             }
         }
-        if let Ok(mut handles) = host.flow030().supervisors.0.lock() {
+        #[cfg(test)]
+        host.flow030()
+            .operator_test_yield("supervisor.finish")
+            .await;
+        if let Ok(mut handles) = host.flow030().supervisors.handles.lock() {
             if let Some(handle) = handles.get_mut(&system) {
-                handle.outcome = Some(outcome);
-                handle.task = None;
-                handle
-                    .wake
-                    .send_modify(|revision| *revision = revision.wrapping_add(1));
+                let SupervisorHandle030::Active(active) = handle else {
+                    return;
+                };
+                // An error may leave physical work unconfirmed. Keep capacity
+                // charged for this host even after fencing the durable owner.
+                let uncertain_capacity = if outcome.is_err() {
+                    active.capacity.take()
+                } else {
+                    None
+                };
+                *handle = SupervisorHandle030::Finished {
+                    outcome: outcome.map_err(Box::new),
+                    supports_operator_hold,
+                    _uncertain_capacity: uncertain_capacity,
+                };
             }
         };
     });
@@ -1562,7 +1712,7 @@ pub(crate) async fn supervise_with_steer_port030(
                 #[cfg(test)]
                 host.flow030().operator_test_yield("supervisor.joined").await;
                 let result = flow_work_protocol030::finish_joined_agent030(host, pool, &joined, &CancellationToken::new()).await;
-                let fresh = flow::inspect_run(host.flow030(), host, pool, owner).await?;
+                let fresh = flow::inspect_dispatch_run(host.flow030(), host, pool, owner).await?;
                 let physical = fresh.flow.state.activations.iter().any(|a| a.id == key && a.physical);
                 if physical && fresh.flow.state.activations.iter().any(|a| a.id == key && a.stop_effect_id.is_some()) {
                     // Keep the exact join and owner. The next pass claims and
@@ -1578,7 +1728,7 @@ pub(crate) async fn supervise_with_steer_port030(
                 host.flow030().operator_test_yield("supervisor.retirement").await;
                 let broker = host.flow030().humans.broker(host, pool, joined.attempt().identity()).await?;
                 let _operation = broker.operation.lock().await;
-                let fresh=flow::inspect_run(host.flow030(),host,pool,owner).await?;
+                let fresh=flow::inspect_dispatch_run(host.flow030(),host,pool,owner).await?;
                 if !fresh.flow.state.stopping {broker.retire_finished(host, &key).await?;}
             }
             let live = driver.active.remove(&key).unwrap();
@@ -1607,7 +1757,7 @@ pub(crate) async fn supervise_with_steer_port030(
             row["status"] == "pending"
                 && serde_json::from_value::<FlowEffect030>(row["effect"].clone()).is_ok_and(
                     |effect| {
-                        !driver.in_flight.contains(&effect.id) && crate::persistence::flow_store030::eligible(&view.state, &effect)
+                        !driver.in_flight.contains(&effect.id) && flow::dispatch_eligible(&view, &effect, driver.starts_allowed())
                     },
                 )
         }) {
@@ -1660,7 +1810,7 @@ pub(crate) async fn supervise_with_steer_port030(
                     // it sees cancellation. Preserve the physical join for
                     // StopWork. Acquire admission only after selection, since
                     // the next dispatch pass also needs that gate.
-                    let fresh = flow::inspect_run(host.flow030(), host, pool, owner).await?;
+                    let fresh = flow::inspect_dispatch_run(host.flow030(), host, pool, owner).await?;
                     if !fresh.flow.state.activations.iter().any(|a| a.id == key && a.stop_effect_id.is_some()) {
                         return Err(error);
                     }

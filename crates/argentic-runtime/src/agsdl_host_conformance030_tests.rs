@@ -905,7 +905,7 @@ async fn native_timeline(
             let pool = f.pool.clone();
             let steer_script = steer_script.clone();
             let scripted = scripted.clone();
-            Arc::new(move |effect: FlowEffect030, recipient| {
+            Arc::new(move |effect: FlowEffect030, recipient, starts_allowed| {
                 let pool = pool.clone();
                 let port = port.clone();
                 let scripted = scripted.clone();
@@ -946,7 +946,7 @@ async fn native_timeline(
                                 .insert(delivery_activation_id.clone(), outcome.clone());
                         }
                     }
-                    port(effect, recipient).await
+                    port(effect, recipient, starts_allowed).await
                 })
             })
         }),

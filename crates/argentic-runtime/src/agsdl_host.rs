@@ -805,8 +805,8 @@ async fn stop_retired_flows(
         if !exists {
             continue;
         }
-        let view = control.read(pool).await?;
-        if !view.state.stopping && view.state.verdict.is_none() {
+        let state = control.read_state(pool).await?;
+        if !state.stopping && state.verdict.is_none() {
             let broker = match live_host {
                 Some(_) => runtime.humans.existing_broker(identity).await,
                 None => None,
@@ -816,11 +816,11 @@ async fn stop_retired_flows(
                 None => None,
             };
             if let (Some(host), Some(broker)) = (live_host, broker.as_ref()) {
-                let fresh = control.read(pool).await?;
-                if !fresh.state.stopping && fresh.state.verdict.is_none() {
+                let fresh = control.read_state(pool).await?;
+                if !fresh.stopping && fresh.verdict.is_none() {
                     if let Err(error) = broker.observe_deadlines(host).await {
-                        let fresh = control.read(pool).await?;
-                        if !fresh.state.stopping && fresh.state.verdict.is_none() {
+                        let fresh = control.read_state(pool).await?;
+                        if !fresh.stopping && fresh.verdict.is_none() {
                             return Err(error);
                         }
                     }

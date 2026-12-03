@@ -10,6 +10,12 @@ autorise le harnais pour `preflight` et `start`. Les modules Claude Code,
 opencode et pi restent descriptifs.
 [Recette de configuration](../crates/argentic-harness/README.md#try-it)
 
+L’option `deferMcpTools` du fichier `--argentic-config` est désactivée par
+défaut. Avec `true`, le modèle commence par `mcp_search`. La recherche
+admet jusqu’à quatre outils pour la requête fournisseur suivante. Leur
+schéma et leurs permissions sont vérifiés avant l’appel. Un outil devenu
+indisponible doit être recherché à nouveau.
+
 ## Origine
 
 Macro avait un harnais propre, l’« agent résident », décrit par

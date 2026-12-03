@@ -5,7 +5,7 @@ use crate::harness::ArgenticConfig030;
 use axum::{body::Body, http::StatusCode};
 use futures::StreamExt;
 use mock_chat::{config, document, Request, Server, WAIT_FOR};
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 use tokio::sync::oneshot;
 
 fn opt_in() -> BTreeSet<String> {
@@ -182,7 +182,35 @@ enum NativeProvider {
 }
 
 impl NativeProvider {
+    async fn server(self, doc: &mut Value) -> (Server, Value, &'static str) {
+        let (path, protocol, model) = match self {
+            Self::Messages => ("/v1/messages", "anthropic-messages", "claude-sonnet-4-6"),
+            Self::Responses => ("/v1/responses", "openai-responses", "gpt-5.4"),
+        };
+        let server = Server::start_at(path).await;
+        let base_url = match self {
+            Self::Messages => server.base_url.strip_suffix("/v1").unwrap(),
+            Self::Responses => &server.base_url,
+        };
+        doc["agents"]["worker"]["model"]["name"] = json!(format!("local/{model}#fixture"));
+        doc["agents"]["worker"]["harnessSettings"]["maxOutputTokens"] = json!(4096);
+        let mut config = json!({"providers":{"local":{"protocol":protocol,"baseUrl":base_url,
+            "models":[format!("{model}#fixture")]}}});
+        if matches!(self, Self::Messages) {
+            config["providers"]["local"]["promptCaching"] = json!(true);
+        }
+        (server, config, model)
+    }
+
     fn tool(self, request: Request, tool: &str, arguments: Value) {
+        request.send(
+            StatusCode::OK,
+            self.tool_stream(tool, arguments, true),
+            "text/event-stream",
+        );
+    }
+
+    fn tool_stream(self, tool: &str, arguments: Value, complete: bool) -> String {
         let reasoning = self.reasoning();
         let events = match self {
             Self::Messages => vec![
@@ -207,16 +235,17 @@ impl NativeProvider {
                     "usage":{"input_tokens":8,"output_tokens":4}}}),
             ],
         };
-        let body: String = events
+        let count = events.len() - usize::from(!complete);
+        events
             .into_iter()
+            .take(count)
             .map(|event| {
                 format!(
                     "event: {}\ndata: {event}\n\n",
                     event["type"].as_str().unwrap()
                 )
             })
-            .collect();
-        request.send(StatusCode::OK, body, "text/event-stream");
+            .collect()
     }
 
     fn reasoning(self) -> Value {
@@ -232,23 +261,8 @@ impl NativeProvider {
 }
 
 async fn native_provider_reads_and_submits(provider: NativeProvider) {
-    let (path, protocol, model) = match provider {
-        NativeProvider::Messages => ("/v1/messages", "anthropic-messages", "claude-sonnet-4-6"),
-        NativeProvider::Responses => ("/v1/responses", "openai-responses", "gpt-5.4"),
-    };
-    let mut server = Server::start_at(path).await;
-    let base_url = match provider {
-        NativeProvider::Messages => server.base_url.strip_suffix("/v1").unwrap(),
-        NativeProvider::Responses => &server.base_url,
-    };
     let mut doc = document();
-    doc["agents"]["worker"]["model"]["name"] = json!(format!("local/{model}#fixture"));
-    doc["agents"]["worker"]["harnessSettings"]["maxOutputTokens"] = json!(4096);
-    let mut config = json!({"providers":{"local":{"protocol":protocol,"baseUrl":base_url,
-        "models":[format!("{model}#fixture")]}}});
-    if matches!(provider, NativeProvider::Messages) {
-        config["providers"]["local"]["promptCaching"] = json!(true);
-    }
+    let (mut server, config, model) = provider.server(&mut doc).await;
     let f = Fixture::new(&doc.to_string());
     std::fs::write(f.workspace.join("memo.txt"), "Native provider memo").unwrap();
     let host = open(&f, false)
@@ -487,6 +501,930 @@ async fn stop_joins_the_stream_and_records_replayable_physical_end() {
 }
 
 #[tokio::test]
+async fn stalled_argentic_streams_leave_other_runs_progressing() {
+    check_stalled_argentic_streams(None).await;
+}
+
+#[tokio::test]
+async fn run_request_limits_keep_concurrent_runs_isolated() {
+    check_stalled_argentic_streams(Some(2)).await;
+}
+
+#[tokio::test]
+async fn active_work_budget_fanout_reference() {
+    check_active_work_budget_fanout(None).await;
+}
+
+#[tokio::test]
+async fn active_work_budget_fanout_reuses_a_slot_and_stops_pending_work() {
+    check_active_work_budget_fanout(NonZeroU32::new(2)).await;
+}
+
+async fn check_active_work_budget_fanout(limit: Option<NonZeroU32>) {
+    const FANOUT: usize = 8;
+    let mut server = Server::start().await;
+    let mut doc = document();
+    let branches: Vec<_> = (0..FANOUT).map(|id| format!("branch-{id}")).collect();
+    let mut steps = serde_json::Map::new();
+    for branch in &branches {
+        steps.insert(
+            branch.clone(),
+            json!({"type":"agent","agent":"worker","instance":"new","prompt":branch}),
+        );
+    }
+    steps.insert(
+        "lead".into(),
+        json!({"type":"agent","agent":"worker","instance":"new","next":branches}),
+    );
+    doc["flow"] = json!({"entry":"lead","steps":steps});
+    let fixture = Fixture::new(&doc.to_string());
+    let host = open(&fixture, false)
+        .await
+        .with_argentic(server.config(None))
+        .unwrap();
+    let host = match limit {
+        Some(limit) => host.with_max_active_work_per_run(limit),
+        None => host,
+    };
+    let expected_active = limit.map_or(FANOUT, |limit| limit.get() as usize);
+    let run = start(&host).await;
+    let lead = server.next().await;
+    let mut provider_bytes = lead.body.to_string().len();
+    let admitted_at = tokio::time::Instant::now();
+    submit_done(lead);
+
+    let system = &run.receipt.identity.system_start_id;
+    let count_pending = || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM engine_flow030_outbox WHERE system_id=?
+             AND status='pending' AND json_extract(effect_json,'$.kind.kind')='start'",
+        )
+        .bind(system)
+        .fetch_one(&host.pool)
+    };
+    let count_admitted = || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM engine_flow030_handoffs h
+             JOIN engine_flow030_outbox o USING(system_id,invocation_id,effect_id)
+             WHERE o.system_id=? AND json_extract(o.effect_json,'$.kind.kind')='start'",
+        )
+        .bind(system)
+        .fetch_one(&host.pool)
+    };
+    let block = |request: Request| {
+        let (dropped, observed) = oneshot::channel::<()>();
+        let body = futures::stream::once(async move {
+            let _marker = dropped;
+            std::future::pending::<std::io::Result<String>>().await
+        });
+        request.send(StatusCode::OK, Body::from_stream(body), "text/event-stream");
+        observed
+    };
+    let first = server.next().await;
+    provider_bytes += first.body.to_string().len();
+    let mut blocked = Vec::new();
+    for _ in 1..expected_active {
+        let request = server.next().await;
+        provider_bytes += request.body.to_string().len();
+        blocked.push(block(request));
+    }
+    let admission_ms = admitted_at.elapsed().as_millis();
+    assert_eq!(
+        count_pending().await.unwrap(),
+        (FANOUT - expected_active) as i64
+    );
+    assert_eq!(
+        count_admitted().await.unwrap(),
+        (1 + expected_active) as i64
+    );
+    assert!(!server.has_pending_request());
+
+    let reused_at = tokio::time::Instant::now();
+    submit_done(first);
+    let still_pending = if limit.is_some() {
+        let next = server.next().await;
+        provider_bytes += next.body.to_string().len();
+        blocked.push(block(next));
+        FANOUT - expected_active - 1
+    } else {
+        0
+    };
+    let work_result_count = || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM engine_flow030_events WHERE system_id=?
+             AND json_type(event_json,'$.kind.WorkResult')='object' AND receipt_json IS NOT NULL",
+        )
+        .bind(system)
+        .fetch_one(&host.pool)
+    };
+    until(async || work_result_count().await.unwrap() == 2).await;
+    let reuse_ms = reused_at.elapsed().as_millis();
+    assert_eq!(count_pending().await.unwrap(), still_pending as i64);
+    let stop_at = tokio::time::Instant::now();
+    host.stop(EngineStopRequest {
+        request_id: "stop-fanout".into(),
+        system_start_id: system.clone(),
+        activation_id: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(finish(&host, &run).await["verdict"], "cancelled");
+    let stop_ms = stop_at.elapsed().as_millis();
+    for stream in blocked {
+        assert!(tokio::time::timeout(WAIT_FOR, stream)
+            .await
+            .unwrap()
+            .is_err());
+    }
+    let no_admissions: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM engine_flow030_no_admissions WHERE system_id=?")
+            .bind(system)
+            .fetch_one(&host.pool)
+            .await
+            .unwrap();
+    assert_eq!(no_admissions, still_pending as i64);
+    assert_eq!(count_pending().await.unwrap(), 0);
+    assert_eq!(
+        count_admitted().await.unwrap(),
+        (1 + FANOUT - still_pending) as i64
+    );
+    assert!(!server.has_pending_request());
+    close(&host).await;
+    println!(
+        "work fanout: branches={FANOUT} peakActive={expected_active} withdrawn={no_admissions} admissionMs={admission_ms} completionMs={reuse_ms} stopMs={stop_ms} providerBytes={provider_bytes}",
+    );
+}
+
+#[tokio::test]
+async fn active_work_budget_steers_running_work_before_a_deferred_start() {
+    let mut server = Server::start().await;
+    let mut doc = document();
+    doc.as_object_mut().unwrap().remove("flow");
+    let fixture = Fixture::new(&doc.to_string());
+    let host = open(&fixture, false)
+        .await
+        .with_argentic(server.config(None))
+        .unwrap()
+        .with_max_active_work_per_run(NonZeroU32::MIN);
+    let run = host
+        .start_with_harnesses("start".into(), None, &opt_in())
+        .await
+        .unwrap();
+    let scope = api::RuntimeProjectionScope030 {
+        system_start_id: run.receipt.identity.system_start_id.clone(),
+        source: run.capture.source.clone(),
+        snapshot_id: run.receipt.identity.snapshot_id,
+    };
+    let deliver = |instance: &str, delivery: &str, prompt: &str| {
+        host.deliver(api::DeliveryRequest030 {
+            scope: scope.clone(),
+            delivery_id: prompt.into(),
+            agent_name: "worker".into(),
+            instance: Some(instance.into()),
+            delivery: delivery.into(),
+            message_json: json!({"prompt":prompt}).to_string(),
+        })
+    };
+    deliver("alpha", "queue", "Alpha work").await.unwrap();
+    let alpha = server.next().await;
+    assert!(alpha.body["messages"].to_string().contains("Alpha work"));
+    deliver("beta", "queue", "Beta work").await.unwrap();
+    deliver("beta", "steer", "Beta queued signal")
+        .await
+        .unwrap();
+    deliver("alpha", "steer", "Alpha live signal")
+        .await
+        .unwrap();
+
+    async fn receive_signal(
+        server: &mut Server,
+        mut request: Request,
+        signal: &str,
+        foreign_work: &str,
+    ) -> Request {
+        for _ in 0..10 {
+            let messages = request.body["messages"].to_string();
+            assert!(!messages.contains(foreign_work));
+            if messages.contains(signal) {
+                return request;
+            }
+            request.tool("list", json!({}));
+            request = server.next().await;
+        }
+        panic!("signal {signal} did not reach its work");
+    }
+
+    let alpha = receive_signal(&mut server, alpha, "Alpha live signal", "Beta work").await;
+    let pending: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM engine_flow030_outbox WHERE system_id=? AND status='pending'
+         AND json_extract(effect_json,'$.kind.kind')='steer'
+         AND instr(json_extract(effect_json,'$.kind.messageJson'),'Beta queued signal')>0",
+    )
+    .bind(&scope.system_start_id)
+    .fetch_one(&host.pool)
+    .await
+    .unwrap();
+    assert_eq!(pending, 1);
+    submit_done(alpha);
+    let beta = server.next().await;
+    assert!(beta.body["messages"].to_string().contains("Beta work"));
+    let beta = receive_signal(&mut server, beta, "Beta queued signal", "Alpha work").await;
+    submit_done(beta);
+    until(async || {
+        let finished: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM engine_flow030_events WHERE system_id=?
+             AND json_type(event_json,'$.kind.WorkResult')='object' AND receipt_json IS NOT NULL",
+        )
+        .bind(&scope.system_start_id)
+        .fetch_one(&host.pool)
+        .await
+        .unwrap();
+        finished == 2
+    })
+    .await;
+    host.shutdown(&[scope.system_start_id]).await.unwrap();
+    host.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn delivery_backlog_reference() {
+    check_delivery_backlog(false).await;
+}
+
+#[tokio::test]
+async fn delivery_backlog_bounds_disk_growth_without_losing_receipts() {
+    check_delivery_backlog(true).await;
+}
+
+async fn check_delivery_backlog(limited: bool) {
+    const WAVE: usize = 18;
+    const LIMIT: u32 = 4;
+    const BYTE_LIMIT: u64 = 32 * 1024;
+    let mut server = Server::start().await;
+    let mut doc = document();
+    doc.as_object_mut().unwrap().remove("flow");
+    let fixture = Fixture::new(&doc.to_string());
+    let host = open(&fixture, false)
+        .await
+        .with_argentic(server.config(None))
+        .unwrap()
+        .with_max_active_work_per_run(NonZeroU32::MIN);
+    let host = if limited {
+        host.with_delivery_backlog_limits(
+            NonZeroU32::new(LIMIT).unwrap(),
+            NonZeroU64::new(BYTE_LIMIT).unwrap(),
+        )
+        .unwrap()
+    } else {
+        host
+    };
+    let run = host
+        .start_with_harnesses("start".into(), None, &opt_in())
+        .await
+        .unwrap();
+    let scope = api::RuntimeProjectionScope030 {
+        system_start_id: run.receipt.identity.system_start_id.clone(),
+        source: run.capture.source.clone(),
+        snapshot_id: run.receipt.identity.snapshot_id.clone(),
+    };
+    let payload = |label: &str, chars: usize| {
+        json!({"prompt": format!("{label} {}", "é".repeat(chars))}).to_string()
+    };
+    let input = |id: &str, instance: &str, chars: usize| api::DeliveryRequest030 {
+        scope: scope.clone(),
+        delivery_id: id.into(),
+        agent_name: "worker".into(),
+        instance: Some(instance.into()),
+        delivery: "queue".into(),
+        message_json: payload(id, chars),
+    };
+    host.deliver(input("active", "main", 0)).await.unwrap();
+    let active = server.next().await;
+    let mut provider_bytes = active.body.to_string().len();
+
+    // Lose the answer after COMMIT. The existing receipt must still be readable
+    // after other requests have filled the budget.
+    let first = input("first", "main", 2048);
+    let ack = host
+        .engine
+        .flow030()
+        .install_operator_test_hook("delivery.ack");
+    let mut lost = Box::pin(host.deliver(first.clone()));
+    tokio::select! {
+        _ = ack.reached() => (),
+        result = &mut lost => panic!("delivery returned before the ACK barrier: {result:?}"),
+    }
+    drop(lost);
+    let second = input("second", "waiting", 2048);
+    let retained = host.deliver(second.clone()).await.unwrap();
+    if limited {
+        assert_eq!(
+            host.deliver(input("fills-bytes", "waiting", 14 * 1024))
+                .await
+                .unwrap_err()
+                .code,
+            "DELIVERY_BUSY"
+        );
+        assert_eq!(
+            host.deliver(input("never-fits", "waiting", 16 * 1024))
+                .await
+                .unwrap_err()
+                .code,
+            "INPUT_LIMIT"
+        );
+    }
+
+    let wave_started = tokio::time::Instant::now();
+    let wave = futures::future::join_all((0..WAVE).map(|id| {
+        let host = &host;
+        let request = input(&format!("wave-{id}"), &format!("instance-{id}"), 2048);
+        async move {
+            let started = tokio::time::Instant::now();
+            let result = host.deliver(request.clone()).await;
+            (request, result, started.elapsed().as_millis())
+        }
+    }));
+    let mut latency = Vec::new();
+    let mut rejected = Vec::new();
+    for (request, result, ms) in tokio::time::timeout(WAIT_FOR, wave).await.unwrap() {
+        latency.push(ms);
+        if let Err(error) = result {
+            assert_eq!(error.code, "DELIVERY_BUSY");
+            rejected.push(request);
+        }
+    }
+    let wave_ms = wave_started.elapsed().as_millis();
+    let expected_backlog = if limited { LIMIT as usize } else { WAVE + 2 };
+    assert_eq!(rejected.len(), WAVE + 2 - expected_backlog);
+    assert!(!server.has_pending_request());
+    let snapshot = || {
+        sqlx::query_as::<_, (i64, i64, i64)>(
+            "SELECT count(*), coalesce(sum(length(CAST(e.event_json AS BLOB))), 0),
+                    length(CAST(r.state_json AS BLOB))
+             FROM engine_flow030_runs r JOIN engine_flow030_events e USING(system_id,invocation_id)
+             WHERE r.system_id=? AND json_type(e.event_json,'$.kind.Deliver')='object'
+               AND e.receipt_json IS NOT NULL GROUP BY r.system_id,r.invocation_id",
+        )
+        .bind(&scope.system_start_id)
+        .fetch_one(&host.pool)
+    };
+    let (events, journal_bytes, state_bytes) = snapshot().await.unwrap();
+    assert_eq!(events, (1 + expected_backlog) as i64);
+    let recovered = host.deliver(first).await.unwrap();
+    assert_eq!(
+        recovered.revision.parse::<u64>().unwrap() + 1,
+        retained.revision.parse::<u64>().unwrap()
+    );
+    assert_eq!(
+        host.deliver(second.clone()).await.unwrap().revision,
+        retained.revision
+    );
+    let mut conflict = second;
+    conflict.message_json = payload("changed second", 2048);
+    assert_eq!(
+        host.deliver(conflict).await.unwrap_err().code,
+        "CORRELATION"
+    );
+    assert_eq!(
+        snapshot().await.unwrap(),
+        (events, journal_bytes, state_bytes)
+    );
+
+    submit_done(active);
+    let next = server.next().await;
+    provider_bytes += next.body.to_string().len();
+    if let Some(retry) = rejected.first() {
+        host.deliver(retry.clone()).await.unwrap();
+        assert_eq!(snapshot().await.unwrap().0, events + 1);
+    }
+    let (drop_marker, stream_closed) = oneshot::channel::<()>();
+    let body = futures::stream::once(async move {
+        let _keep = drop_marker;
+        std::future::pending::<std::io::Result<String>>().await
+    });
+    next.send(StatusCode::OK, Body::from_stream(body), "text/event-stream");
+    let stop_started = tokio::time::Instant::now();
+    host.stop(EngineStopRequest {
+        request_id: "stop-backlog".into(),
+        system_start_id: scope.system_start_id,
+        activation_id: None,
+    })
+    .await
+    .unwrap();
+    let state = finish(&host, &run).await;
+    assert_eq!(state["verdict"], "cancelled");
+    let stop_ms = stop_started.elapsed().as_millis();
+    assert!(tokio::time::timeout(WAIT_FOR, stream_closed)
+        .await
+        .unwrap()
+        .is_err());
+    assert!(!server.has_pending_request());
+    close(&host).await;
+    let identity = &run.receipt.identity;
+    let replay = persistence::replay_verify030::verify_path030(
+        &fixture.data.join("engine.sqlite"),
+        &identity.system_start_id,
+        &identity.flow_invocation_id,
+    )
+    .await;
+    assert!(replay.ok, "{:?}", replay.divergence);
+    latency.sort_unstable();
+    println!(
+        "delivery backlog: offered={WAVE} queued={expected_backlog} refused={} stateBytes={state_bytes} journalBytes={journal_bytes} waveMs={wave_ms} p50Ms={} p95Ms={} stopMs={stop_ms} providerBytes={provider_bytes}",
+        rejected.len(),
+        latency[(WAVE * 50).div_ceil(100) - 1],
+        latency[(WAVE * 95).div_ceil(100) - 1],
+    );
+}
+
+#[tokio::test]
+async fn unrelated_delivery_and_stop_survive_damaged_input_history() {
+    let mut server = Server::start().await;
+    let mut doc = document();
+    doc.as_object_mut().unwrap().remove("flow");
+    let fixture = Fixture::new(&doc.to_string());
+    let host = open(&fixture, false)
+        .await
+        .with_argentic(server.config(None))
+        .unwrap()
+        .with_max_active_work_per_run(NonZeroU32::MIN)
+        .with_delivery_backlog_limits(NonZeroU32::MIN, NonZeroU64::new(16 * 1024).unwrap())
+        .unwrap();
+    let run = host
+        .start_with_harnesses("start".into(), None, &opt_in())
+        .await
+        .unwrap();
+    let identity = &run.receipt.identity;
+    let delivery = |id: &str, message: &str| api::DeliveryRequest030 {
+        scope: api::RuntimeProjectionScope030 {
+            system_start_id: identity.system_start_id.clone(),
+            source: run.capture.source.clone(),
+            snapshot_id: identity.snapshot_id.clone(),
+        },
+        delivery_id: id.into(),
+        agent_name: "worker".into(),
+        instance: Some(id.into()),
+        delivery: "queue".into(),
+        message_json: json!({"prompt": message.repeat(128)}).to_string(),
+    };
+    let accepted = host
+        .deliver(delivery("work", "original-input "))
+        .await
+        .unwrap();
+    let active = server.next().await;
+    assert_eq!(
+        sqlx::query("UPDATE engine_flow030_events SET event_json=replace(event_json,'original-input','damaged-input') WHERE system_id=? AND event_id=?")
+            .bind(&identity.system_start_id)
+            .bind(&accepted.event_id)
+            .execute(&host.pool)
+            .await
+            .unwrap()
+            .rows_affected(),
+        1
+    );
+    for text in ["original-input ", "damaged-input "] {
+        assert_eq!(
+            host.deliver(delivery("work", text)).await.unwrap_err().code,
+            "CORRELATION"
+        );
+    }
+    let next = delivery("next", "independent-input ");
+    let queued = host.deliver(next.clone()).await.unwrap();
+    assert_eq!(host.deliver(next).await.unwrap().revision, queued.revision);
+    submit_done(active);
+
+    let turned = server.next().await;
+    let provider_body = turned.body.to_string();
+    assert!(provider_body.contains("independent-input"));
+    assert!(!provider_body.contains("original-input"));
+    assert!(!provider_body.contains("damaged-input"));
+    let (retired_effect, original_effect): (String, String) = sqlx::query_as(
+        "SELECT effect_id,effect_json FROM engine_flow030_outbox
+         WHERE system_id=? AND event_id=? AND status='settled'
+           AND json_extract(effect_json,'$.kind.kind')='start'",
+    )
+    .bind(&identity.system_start_id)
+    .bind(&accepted.event_id)
+    .fetch_one(&host.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE engine_flow030_outbox SET effect_json=json_set(effect_json,'$.kind.kind','damaged')
+         WHERE system_id=? AND effect_id=?",
+    )
+    .bind(&identity.system_start_id)
+    .bind(&retired_effect)
+    .execute(&host.pool)
+    .await
+    .unwrap();
+
+    let (drop_marker, stream_closed) = oneshot::channel::<()>();
+    let body = futures::stream::once(async move {
+        let _keep = drop_marker;
+        std::future::pending::<std::io::Result<String>>().await
+    });
+    turned.send(StatusCode::OK, Body::from_stream(body), "text/event-stream");
+    let finishing = host
+        .engine
+        .flow030()
+        .install_operator_test_hook("supervisor.finish");
+    let stop = EngineStopRequest {
+        request_id: "stop-damaged-history".into(),
+        system_start_id: identity.system_start_id.clone(),
+        activation_id: None,
+    };
+    let receipt = tokio::time::timeout(WAIT_FOR, host.stop(stop))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        receipt,
+        persistence::public::PublicStopState::Requested { .. }
+    ));
+    tokio::time::timeout(WAIT_FOR, finishing.reached())
+        .await
+        .unwrap();
+    finishing.release();
+    assert_eq!(finish(&host, &run).await["verdict"], "cancelled");
+    assert!(tokio::time::timeout(WAIT_FOR, stream_closed)
+        .await
+        .unwrap()
+        .is_err());
+    assert!(!host
+        .engine
+        .flow030()
+        .supervisors
+        .has_task(&identity.system_start_id)
+        .unwrap());
+    host.shutdown(&[]).await.unwrap();
+    // Both Stop and shutdown ran with the retired effect still damaged.
+    // Restore it only for the existing forensic check on the altered input.
+    let restored = sqlx::query("UPDATE engine_flow030_outbox SET effect_json=? WHERE system_id=? AND effect_id=? AND json_extract(effect_json,'$.kind.kind')='damaged'")
+        .bind(original_effect)
+        .bind(&identity.system_start_id)
+        .bind(&retired_effect)
+        .execute(&host.pool)
+        .await
+        .unwrap();
+    assert_eq!(restored.rows_affected(), 1);
+    host.close().await.unwrap();
+    let replay = persistence::replay_verify030::verify_path030(
+        &fixture.data.join("engine.sqlite"),
+        &identity.system_start_id,
+        &identity.flow_invocation_id,
+    )
+    .await;
+    assert_eq!(replay.divergence.unwrap().field, "state.events.fingerprint");
+}
+
+#[tokio::test]
+async fn long_mailbox_run_keeps_completed_journal_replayable() {
+    const ROUNDS: usize = 30;
+    let mut server = Server::start().await;
+    let mut doc = document();
+    doc.as_object_mut().unwrap().remove("flow");
+    let fixture = Fixture::new(&doc.to_string());
+    let host = open(&fixture, false)
+        .await
+        .with_argentic(server.config(None))
+        .unwrap()
+        .with_max_active_work_per_run(NonZeroU32::MIN);
+    let run = host
+        .start_with_harnesses("start".into(), None, &opt_in())
+        .await
+        .unwrap();
+    let identity = &run.receipt.identity;
+    let scope = api::RuntimeProjectionScope030 {
+        system_start_id: identity.system_start_id.clone(),
+        source: run.capture.source.clone(),
+        snapshot_id: identity.snapshot_id.clone(),
+    };
+    let deliver = |index: usize| {
+        let label = format!("round-{index:02}!");
+        host.deliver(api::DeliveryRequest030 {
+            scope: scope.clone(),
+            delivery_id: label.clone(),
+            agent_name: "worker".into(),
+            instance: Some(format!("round-{index:02}")),
+            delivery: "queue".into(),
+            message_json: json!({"prompt": format!("{label} {}", "x".repeat(12 * 1024))})
+                .to_string(),
+        })
+    };
+    let completed = || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM engine_flow030_events WHERE system_id=?
+             AND json_extract(event_json,'$.kind.WorkResult.physical.descendants_joined')=1
+             AND receipt_json IS NOT NULL",
+        )
+        .bind(&identity.system_start_id)
+    };
+    let mut latencies = Vec::new();
+    let mut provider_bytes = 0;
+    deliver(0).await.unwrap();
+    let mut request = server.next().await;
+    for index in 0..ROUNDS {
+        let started = tokio::time::Instant::now();
+        let body = request.body.to_string();
+        assert!(body.contains(&format!("round-{index:02}!")));
+        assert_eq!(body.matches("round-").count(), 1);
+        provider_bytes += body.len();
+        // The run ends when its mailbox drains. Keep its next delivery queued
+        // before letting this work reach physical completion.
+        deliver(index + 1).await.unwrap();
+        submit_done(request);
+        until(async || completed().fetch_one(&host.pool).await.unwrap() == index as i64 + 1).await;
+        request = server.next().await;
+        latencies.push(started.elapsed().as_millis());
+    }
+    let journal_size: (i64, i64) = sqlx::query_as(
+        "SELECT count(*), coalesce(sum(length(CAST(event_json AS BLOB))), 0)
+         FROM engine_flow030_events WHERE system_id=? AND receipt_json IS NOT NULL",
+    )
+    .bind(&identity.system_start_id)
+    .fetch_one(&host.pool)
+    .await
+    .unwrap();
+    let state_bytes: i64 = sqlx::query_scalar(
+        "SELECT length(CAST(state_json AS BLOB)) FROM engine_flow030_runs WHERE system_id=?",
+    )
+    .bind(&identity.system_start_id)
+    .fetch_one(&host.pool)
+    .await
+    .unwrap();
+
+    provider_bytes += request.body.to_string().len();
+    let (drop_marker, stream_closed) = oneshot::channel::<()>();
+    let body = futures::stream::once(async move {
+        let _keep = drop_marker;
+        std::future::pending::<std::io::Result<String>>().await
+    });
+    request.send(StatusCode::OK, Body::from_stream(body), "text/event-stream");
+    let stop_started = tokio::time::Instant::now();
+    host.stop(EngineStopRequest {
+        request_id: "stop-long-mailbox".into(),
+        system_start_id: identity.system_start_id.clone(),
+        activation_id: None,
+    })
+    .await
+    .unwrap();
+    let stop_acknowledged = tokio::time::Instant::now();
+    assert_eq!(finish(&host, &run).await["verdict"], "cancelled");
+    let stop_joined = tokio::time::Instant::now();
+    assert!(tokio::time::timeout(WAIT_FOR, stream_closed)
+        .await
+        .unwrap()
+        .is_err());
+    let shutdown_started = tokio::time::Instant::now();
+    host.shutdown(&[]).await.unwrap();
+    let shutdown_ms = shutdown_started.elapsed().as_millis();
+    host.close().await.unwrap();
+
+    let reopened = open(&fixture, false).await;
+    assert!(reopened.active_runs().await.unwrap().is_empty());
+    assert_eq!(
+        completed().fetch_one(&reopened.pool).await.unwrap(),
+        ROUNDS as i64
+    );
+    let replay = persistence::replay_verify030::verify_path030(
+        &fixture.data.join("engine.sqlite"),
+        &identity.system_start_id,
+        &identity.flow_invocation_id,
+    )
+    .await;
+    assert!(replay.ok, "{:?}", replay.divergence);
+    close(&reopened).await;
+    let db_bytes = std::fs::metadata(fixture.data.join("engine.sqlite"))
+        .unwrap()
+        .len();
+    let percentile = |window: &[u128], percentile: usize| {
+        let mut samples = window.to_vec();
+        samples.sort_unstable();
+        samples[(samples.len() * percentile).div_ceil(100) - 1]
+    };
+    let first = &latencies[..6];
+    let last = &latencies[ROUNDS - 6..];
+    println!(
+        "long mailbox: completed={ROUNDS} events={} journalBytes={} stateBytes={state_bytes} dbBytes={db_bytes} firstP50Ms={} firstP95Ms={} lastP50Ms={} lastP95Ms={} stopAckMs={} joinAfterAckMs={} stopMs={} shutdownMs={shutdown_ms} providerBytes={provider_bytes}",
+        journal_size.0, journal_size.1,
+        percentile(first, 50), percentile(first, 95),
+        percentile(last, 50), percentile(last, 95),
+        (stop_acknowledged - stop_started).as_millis(),
+        (stop_joined - stop_acknowledged).as_millis(),
+        (stop_joined - stop_started).as_millis(),
+    );
+}
+
+async fn check_stalled_argentic_streams(run_limit: Option<u32>) {
+    const STALLED: usize = 8;
+    const FAST: usize = 6;
+    const SEED: usize = 41;
+    let mut server = Server::start().await;
+    let mut doc = document();
+    doc["agents"]["worker"]["permissions"] = json!({"preset":"workspace","rules":[forbid_shell()]});
+    let fixture = Fixture::new(&doc.to_string());
+    let mut provider = config(&server.base_url, None);
+    if let Some(run_limit) = run_limit {
+        provider["maxRunProviderRequests"] = json!(run_limit);
+    }
+    let host = open(&fixture, false)
+        .await
+        .with_argentic(serde_json::from_value(provider).unwrap())
+        .unwrap();
+    let start_run = |index: usize| {
+        let host = &host;
+        async move {
+            let start = tokio::time::Instant::now();
+            let entry = EngineEntry {
+                delivery_id: format!("concurrent-entry-{index}"),
+                message_json:
+                    json!({"resources":{"tag":{"value":format!("concurrent-marker-{index:02}!")}}})
+                        .to_string(),
+            };
+            let run = tokio::time::timeout(
+                WAIT_FOR,
+                host.start_with_harnesses(format!("concurrent-{index}"), Some(entry), &opt_in()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            (index, run, start.elapsed().as_millis())
+        }
+    };
+    let request_index = |request: &Request| {
+        let messages = request.body["messages"].to_string();
+        let indices: Vec<_> = (0..STALLED + FAST)
+            .filter(|index| messages.contains(&format!("concurrent-marker-{index:02}!")))
+            .collect();
+        assert_eq!(
+            indices.len(),
+            1,
+            "each request must contain only its own run marker"
+        );
+        indices[0]
+    };
+    let order: Vec<_> = (0..STALLED).map(|n| (SEED + n * 5) % STALLED).collect();
+    let stall = async {
+        let mut streams = BTreeMap::new();
+        let mut bytes = 0;
+        for _ in 0..STALLED {
+            let request = server.next().await;
+            let index = request_index(&request);
+            assert!(index < STALLED);
+            bytes += serde_json::to_vec(&request.body).unwrap().len();
+            let (dropped, did_drop) = oneshot::channel::<()>();
+            let (streaming, did_stream) = oneshot::channel();
+            let body = futures::stream::unfold(
+                (Some(streaming), dropped),
+                |(streaming, marker)| async move {
+                    if let Some(streaming) = streaming {
+                        let _ = streaming.send(());
+                        Some((
+                            Ok::<_, std::io::Error>("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"waiting\"}}]}\n\n"),
+                            (None, marker),
+                        ))
+                    } else {
+                        std::future::pending().await
+                    }
+                },
+            );
+            request.send(StatusCode::OK, Body::from_stream(body), "text/event-stream");
+            tokio::time::timeout(WAIT_FOR, did_stream)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(streams.insert(index, did_drop).is_none());
+        }
+        (streams, bytes)
+    };
+    let (mut stalled, (mut streams, stalled_bytes)) = tokio::join!(
+        futures::future::join_all(order.iter().copied().map(start_run)),
+        stall
+    );
+    assert_eq!(host.active_runs().await.unwrap().len(), STALLED);
+
+    let stop_run = |(index, run, dropped): (usize, RetainedStart030, oneshot::Receiver<()>)| {
+        let host = &host;
+        async move {
+            let start = tokio::time::Instant::now();
+            let system = &run.receipt.identity.system_start_id;
+            let registry = &host.engine.flow030().supervisors;
+            let dispatch = {
+                let gate = registry.dispatcher(system).unwrap().lock.unwrap();
+                Arc::downgrade(&gate)
+            };
+            tokio::time::timeout(WAIT_FOR, async {
+                let joined = registry.wait(system);
+                tokio::pin!(joined);
+                assert!(futures::poll!(&mut joined).is_pending());
+                host.stop(EngineStopRequest {
+                    request_id: format!("stop-concurrent-{index}"),
+                    system_start_id: system.clone(),
+                    activation_id: None,
+                })
+                .await
+                .unwrap();
+                joined.await.unwrap();
+                assert_eq!(finish(host, &run).await["verdict"], "cancelled");
+                assert!(dropped.await.is_err());
+                assert!(
+                    dispatch.upgrade().is_none(),
+                    "finished run retained its dispatch gate"
+                );
+            })
+            .await
+            .unwrap();
+            start.elapsed().as_millis()
+        }
+    };
+    let late = stalled.split_off(STALLED / 2);
+    let early_stops: Vec<_> = stalled
+        .into_iter()
+        .map(|(index, run, _)| (index, run, streams.remove(&index).unwrap()))
+        .collect();
+    let work_started = tokio::time::Instant::now();
+    let respond_to_fast_runs = async {
+        let mut seen = [0; FAST];
+        let mut bytes = 0;
+        for _ in 0..FAST * 2 {
+            let request = server.next().await;
+            let index = request_index(&request);
+            assert!((STALLED..STALLED + FAST).contains(&index));
+            bytes += serde_json::to_vec(&request.body).unwrap().len();
+            let step = &mut seen[index - STALLED];
+            assert!(*step < 2);
+            *step += 1;
+            if *step == 1 {
+                request.tool(
+                    "write",
+                    json!({
+                        "path": format!("effect-{index}"),
+                        "content": format!("value-{index}"),
+                    }),
+                );
+            } else {
+                submit_done(request);
+            }
+        }
+        assert_eq!(seen, [2; FAST]);
+        bytes
+    };
+    let (fast, fast_bytes, mut stop_ms) = tokio::join!(
+        futures::future::join_all((STALLED..STALLED + FAST).map(start_run)),
+        respond_to_fast_runs,
+        futures::future::join_all(early_stops.into_iter().map(stop_run)),
+    );
+    for (index, run, _) in &fast {
+        assert_eq!(finish(&host, run).await["verdict"], "succeeded");
+        assert_eq!(
+            std::fs::read_to_string(fixture.workspace.join(format!("effect-{index}"))).unwrap(),
+            format!("value-{index}")
+        );
+    }
+    let fast_elapsed = work_started.elapsed();
+    assert_eq!(std::fs::read_dir(&fixture.workspace).unwrap().count(), FAST);
+    assert_eq!(host.active_runs().await.unwrap().len(), STALLED / 2);
+    let late_stops: Vec<_> = late
+        .into_iter()
+        .map(|(index, run, _)| {
+            let mut receiver = streams.remove(&index).unwrap();
+            assert!(matches!(
+                receiver.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+            (index, run, receiver)
+        })
+        .collect();
+    stop_ms.extend(futures::future::join_all(late_stops.into_iter().map(stop_run)).await);
+    let physical_ends: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM engine_flow030_events WHERE
+           json_extract(event_json,'$.kind.PhysicalEnded.evidence.descendants_joined')=1
+           AND receipt_json IS NOT NULL",
+    )
+    .fetch_one(&host.pool)
+    .await
+    .unwrap();
+    assert_eq!(physical_ends as usize, STALLED);
+    assert!(host.active_runs().await.unwrap().is_empty());
+    close(&host).await;
+
+    let percentiles = |mut samples: Vec<u128>| {
+        samples.sort_unstable();
+        [
+            samples[(samples.len() * 50).div_ceil(100) - 1],
+            samples[(samples.len() * 95).div_ceil(100) - 1],
+        ]
+    };
+    let [start_p50, start_p95] = percentiles(fast.into_iter().map(|(_, _, ms)| ms).collect());
+    let [stop_p50, stop_p95] = percentiles(stop_ms);
+    println!(
+        "concurrent runs: seed={SEED} stalled={STALLED} succeeded={FAST} effects={FAST} physicalStops={physical_ends} startP50Ms={start_p50} startP95Ms={start_p95} stopP50Ms={stop_p50} stopP95Ms={stop_p95} fastElapsedMs={} providerBytes={}",
+        fast_elapsed.as_millis(),
+        stalled_bytes + fast_bytes
+    );
+}
+
+#[tokio::test]
 async fn steers_active_shared_work_and_preserves_the_conversation() {
     for memory in [false, true] {
         let mut server = Server::start().await;
@@ -635,7 +1573,8 @@ async fn queues_works_on_one_named_instance_and_isolates_other_names() {
     let host = open(&f, false)
         .await
         .with_argentic(server.config(None))
-        .unwrap();
+        .unwrap()
+        .with_argentic_session_checkpoints();
     let run = start(&host).await;
     let result = json!({"results":{"report":{"body":"first alpha result"}}});
     server.next().await.tool(
@@ -663,7 +1602,137 @@ async fn queues_works_on_one_named_instance_and_isolates_other_names() {
     other.tool("agsdl_submit_result", result);
     let state = finish(&host, &run).await;
     assert_eq!(state["verdict"], "succeeded", "{state}");
+    let alpha = state["activations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|work| work["step"] == json!(["two"]))
+        .unwrap();
+    let checkpoint = ArgenticSessionCheckpoint {
+        system_start_id: run.receipt.identity.system_start_id.clone(),
+        activation_id: alpha["id"].as_str().unwrap().into(),
+    };
+    let mut resume_entry = entry().unwrap();
+    resume_entry.delivery_id = "resumed-entry".into();
     close(&host).await;
+    drop(host);
+
+    let original_policy = std::fs::read(&f.policy).unwrap();
+    let mut policy: Policy = serde_json::from_slice(&original_policy).unwrap();
+    policy.read_only = true;
+    let restricted = serde_json::to_vec(&policy).unwrap();
+    std::fs::write(&f.policy, &restricted).unwrap();
+    let restricted_host = Host::open(
+        &f.data,
+        &f.workspace,
+        &f.source,
+        &f.policy,
+        &digest(restricted),
+    )
+    .await
+    .unwrap()
+    .with_argentic(server.config(None))
+    .unwrap();
+    let error = restricted_host
+        .start_with_argentic_session_checkpoint(
+            "resume".into(),
+            Some(resume_entry.clone()),
+            &opt_in(),
+            checkpoint.clone(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "ARGENTIC_SESSION_CONTEXT_CHANGED");
+    close(&restricted_host).await;
+    drop(restricted_host);
+    std::fs::write(&f.policy, original_policy).unwrap();
+
+    let reopened = open(&f, false)
+        .await
+        .with_argentic(server.config(None))
+        .unwrap();
+    let resumed = reopened
+        .start_with_argentic_session_checkpoint(
+            "resume".into(),
+            Some(resume_entry.clone()),
+            &opt_in(),
+            checkpoint.clone(),
+        )
+        .await
+        .unwrap();
+    let retry = reopened
+        .start_with_argentic_session_checkpoint(
+            "resume".into(),
+            Some(resume_entry.clone()),
+            &opt_in(),
+            checkpoint.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(retry.receipt, resumed.receipt);
+    assert_ne!(
+        resumed.receipt.identity.system_start_id,
+        run.receipt.identity.system_start_id
+    );
+    assert_eq!(
+        reopened
+            .start_with_harnesses("resume".into(), Some(resume_entry.clone()), &opt_in())
+            .await
+            .unwrap_err()
+            .code,
+        "CORRELATION"
+    );
+    assert_eq!(
+        reopened
+            .start_with_argentic_session_checkpoint(
+                "resume".into(),
+                Some(resume_entry),
+                &opt_in(),
+                ArgenticSessionCheckpoint {
+                    activation_id: "different-checkpoint".into(),
+                    ..checkpoint
+                },
+            )
+            .await
+            .unwrap_err()
+            .code,
+        "CORRELATION"
+    );
+
+    let lead = server.next().await;
+    assert!(!lead.body["messages"]
+        .to_string()
+        .contains("first alpha result"));
+    let result = json!({"results":{"report":{"body":"new run result"}}});
+    lead.tool("agsdl_submit_result", result.clone());
+    let first = server.next().await;
+    let restored = first.body["messages"].to_string();
+    assert!(restored.contains("first alpha result"), "{restored}");
+    assert_eq!(
+        first.body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["role"] == "system")
+            .count(),
+        1
+    );
+    first.tool("agsdl_submit_result", result.clone());
+    let second = server.next().await;
+    let continued = second.body["messages"].to_string();
+    assert_eq!(
+        continued.matches("first alpha result").count(),
+        restored.matches("first alpha result").count()
+    );
+    assert!(continued.contains("new run result"), "{continued}");
+    second.tool("agsdl_submit_result", result.clone());
+    let other = server.next().await;
+    assert!(!other.body["messages"]
+        .to_string()
+        .contains("first alpha result"));
+    other.tool("agsdl_submit_result", result);
+    assert_eq!(finish(&reopened, &resumed).await["verdict"], "succeeded");
+    close(&reopened).await;
 }
 
 #[tokio::test]
@@ -683,7 +1752,8 @@ async fn remaining_stop_joins_a_work_and_keeps_its_shared_conversation() {
     let host = open(&f, false)
         .await
         .with_argentic(server.config(None))
-        .unwrap();
+        .unwrap()
+        .with_argentic_session_checkpoints();
     let run = start(&host).await;
     let result = json!({"results":{"report":{"body":"done"}}});
     server
@@ -728,6 +1798,22 @@ async fn remaining_stop_joins_a_work_and_keeps_its_shared_conversation() {
     resumed.tool("agsdl_submit_result", result);
     let state = finish(&host, &run).await;
     assert_eq!(state["verdict"], "succeeded", "{state}");
+    let activation = state["activations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|work| work["step"] == json!(["resume"]))
+        .unwrap();
+    assert_eq!(
+        host.read_argentic_session_checkpoint(
+            &run.receipt.identity.system_start_id,
+            activation["id"].as_str().unwrap(),
+        )
+        .await
+        .unwrap_err()
+        .code,
+        "ARGENTIC_SESSION_CHECKPOINT_UNAVAILABLE"
+    );
     close(&host).await;
 }
 
@@ -962,7 +2048,8 @@ async fn a_host_restart_interrupts_argentic_runs_and_new_runs_start_fresh() {
         .await
         .unwrap()
         .with_argentic(serde_json::from_value(config(&std::env::var(URL).unwrap(), None)).unwrap())
-        .unwrap();
+        .unwrap()
+        .with_argentic_session_checkpoints();
         start(&host).await;
         std::future::pending::<()>().await;
         return;
@@ -995,6 +2082,56 @@ async fn a_host_restart_interrupts_argentic_runs_and_new_runs_start_fresh() {
         .unwrap();
     assert_eq!(host.runs().await.unwrap()[0]["interrupted"], true);
     assert!(host.active_runs().await.unwrap().is_empty());
+    let rows: Vec<(String, Vec<u8>)> = sqlx::query_as(
+        "SELECT c.activation_id,c.history FROM engine_argentic_session_checkpoints c
+         JOIN engine_flow030_work_admissions a USING(system_id,invocation_id,activation_id)
+         WHERE a.owner_epoch=c.owner_epoch",
+    )
+    .fetch_all(&host.pool)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 1);
+    let stored_record: Value = serde_json::from_slice(&rows[0].1).unwrap();
+    let stored: Vec<argentic_harness::providers::Message> =
+        serde_json::from_value(stored_record["messages"].clone()).unwrap();
+    let state: String = sqlx::query_scalar("SELECT state_json FROM engine_flow030_runs")
+        .fetch_one(&host.pool)
+        .await
+        .unwrap();
+    let state: Value = serde_json::from_str(&state).unwrap();
+    assert_eq!(state["activations"][0]["id"], rows[0].0);
+    assert_eq!(state["activations"][0]["result"]["kind"], "completed");
+    assert!(
+        matches!(&stored[0], argentic_harness::providers::Message::User(text) if text.contains("First shared work"))
+    );
+    assert!(serde_json::to_string(&stored)
+        .unwrap()
+        .contains("before restart"));
+    assert!(!serde_json::to_string(&stored)
+        .unwrap()
+        .contains("Second shared work"));
+    let interrupted = host
+        .read_argentic_session_checkpoint(
+            state["identity"]["systemStartId"].as_str().unwrap(),
+            &rows[0].0,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(interrupted.code, "ARGENTIC_SESSION_CHECKPOINT_UNAVAILABLE");
+    let refused = host
+        .start_with_argentic_session_checkpoint(
+            "resume-interrupted".into(),
+            entry(),
+            &opt_in(),
+            ArgenticSessionCheckpoint {
+                system_start_id: state["identity"]["systemStartId"].as_str().unwrap().into(),
+                activation_id: rows[0].0.clone(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "ARGENTIC_SESSION_CHECKPOINT_UNAVAILABLE");
+    let host = host.with_argentic_session_checkpoints();
     let mut fresh_entry = entry().unwrap();
     fresh_entry.delivery_id = "after-restart-entry".into();
     let fresh = host
@@ -1008,18 +2145,510 @@ async fn a_host_restart_interrupts_argentic_runs_and_new_runs_start_fresh() {
     let result = json!({"results":{"report":{"body":"after restart"}}});
     request.tool("agsdl_submit_result", result.clone());
     server.next().await.tool("agsdl_submit_result", result);
-    assert_eq!(finish(&host, &fresh).await["verdict"], "succeeded");
+    let finished = finish(&host, &fresh).await;
+    assert_eq!(finished["verdict"], "succeeded");
     close(&host).await;
+    drop(host);
+
+    let reopened = open(&f, false).await;
+    let system_id = &fresh.receipt.identity.system_start_id;
+    let latest = finished["activations"][1]["id"].as_str().unwrap();
+    let checkpoint = reopened
+        .read_argentic_session_checkpoint(system_id, latest)
+        .await
+        .unwrap();
+    let encoded = serde_json::to_string(&checkpoint).unwrap();
+    assert!(encoded.contains("First shared work"));
+    assert!(encoded.contains("Second shared work"));
+    assert!(encoded.contains("after restart"));
+    assert!(!encoded.contains("before restart"));
+    let previous = finished["activations"][0]["id"].as_str().unwrap();
+    assert_eq!(
+        reopened
+            .read_argentic_session_checkpoint(system_id, previous)
+            .await
+            .unwrap_err()
+            .code,
+        "ARGENTIC_SESSION_CHECKPOINT_UNAVAILABLE"
+    );
+    close(&reopened).await;
+}
+
+#[tokio::test]
+async fn restart_uses_only_a_durably_accepted_argentic_checkpoint() {
+    const ROOT: &str = "ARGENTIC_CHECKPOINT_CRASH_ROOT";
+    const BOUNDARY: &str = "ARGENTIC_CHECKPOINT_CRASH_BOUNDARY";
+    const URL: &str = "ARGENTIC_CHECKPOINT_CRASH_URL";
+    const READY: &str = "crash-boundary-reached";
+    const ORIGINAL: &str = "workspace effect before crash";
+    const AFTER: &str = "workspace edited after crash";
+    const OLD_RESULT: &str = "result submitted before crash";
+    if let Some(root) = std::env::var_os(ROOT) {
+        let root = PathBuf::from(root);
+        let policy = root.join("policy.json");
+        let host = Host::open(
+            &root.join("data"),
+            &root.join("workspace"),
+            &root.join("source.json"),
+            &policy,
+            &digest(std::fs::read(&policy).unwrap()),
+        )
+        .await
+        .unwrap()
+        .with_argentic(serde_json::from_value(config(&std::env::var(URL).unwrap(), None)).unwrap())
+        .unwrap()
+        .with_argentic_session_checkpoints();
+        let boundary = std::env::var(BOUNDARY).unwrap();
+        let point = match boundary.as_str() {
+            "before" => "work.join.evaluated",
+            "after" => "supervisor.retirement",
+            _ => panic!("unexpected boundary {boundary}"),
+        };
+        let hook = host.engine.flow030().install_operator_test_hook(point);
+        start(&host).await;
+        tokio::time::timeout(WAIT_FOR, hook.reached())
+            .await
+            .unwrap();
+        std::fs::write(root.join(READY), boundary).unwrap();
+        std::future::pending::<()>().await;
+        return;
+    }
+
+    let mut doc = document();
+    doc["flow"]["steps"]["read"]["prompt"] = json!("Write effect.txt and submit the result.");
+    doc["flow"]["steps"]["read"]
+        .as_object_mut()
+        .unwrap()
+        .remove("instance");
+    doc["agents"]["worker"]["permissions"] =
+        json!({"preset": "workspace", "rules": [forbid_shell()]});
+
+    for (boundary, accepted) in [("before", false), ("after", true)] {
+        let mut server = Server::start().await;
+        let fixture = Fixture::new(&doc.to_string());
+        let effect = fixture.workspace.join("effect.txt");
+        let ready = fixture._temp.path().join(READY);
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "standalone::tests::argentic_tests::restart_uses_only_a_durably_accepted_argentic_checkpoint",
+            ])
+            .env(ROOT, fixture._temp.path())
+            .env(BOUNDARY, boundary)
+            .env(URL, &server.base_url)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let request = server.next().await;
+        let write_bytes = serde_json::to_vec(&request.body).unwrap().len();
+        request.tool("write", json!({"path": "effect.txt", "content": ORIGINAL}));
+        let request = server.next().await;
+        let submit_bytes = serde_json::to_vec(&request.body).unwrap().len();
+        assert_eq!(std::fs::read_to_string(&effect).unwrap(), ORIGINAL);
+        request.tool(
+            "agsdl_submit_result",
+            json!({"results":{"report":{"body":OLD_RESULT}}}),
+        );
+        tokio::select! {
+            _ = until(async || std::fs::read_to_string(&ready).as_deref().is_ok_and(|value| value == boundary)) => {}
+            status = child.wait() => panic!("child exited before {boundary} crash boundary: {status:?}"),
+        }
+        child.kill().await.unwrap();
+        assert!(!child.wait().await.unwrap().success());
+        assert_eq!(std::fs::read_to_string(&effect).unwrap(), ORIGINAL);
+        std::fs::write(&effect, AFTER).unwrap();
+
+        let host = open(&fixture, false)
+            .await
+            .with_argentic(server.config(None))
+            .unwrap();
+        assert!(host.active_runs().await.unwrap().is_empty());
+        let (system_start_id, activation_id, history): (String, String, Vec<u8>) = sqlx::query_as(
+            "SELECT system_id, activation_id, history FROM engine_argentic_session_checkpoints",
+        )
+        .fetch_one(&host.pool)
+        .await
+        .unwrap();
+        let staged = serde_json::from_slice::<Value>(&history).unwrap()["messages"].to_string();
+        assert!(staged.contains(ORIGINAL));
+        assert!(staged.contains(OLD_RESULT));
+        let durable_results: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM engine_flow030_events WHERE system_id=?
+             AND receipt_json IS NOT NULL
+             AND json_extract(event_json,'$.kind.WorkResult.work.activationId')=?
+             AND json_extract(event_json,'$.kind.WorkResult.physical.descendants_joined')=1
+             AND json_type(event_json,'$.kind.WorkResult.result.Completed')='object'",
+        )
+        .bind(&system_start_id)
+        .bind(&activation_id)
+        .fetch_one(&host.pool)
+        .await
+        .unwrap();
+        assert_eq!(durable_results, i64::from(accepted), "{boundary}");
+
+        if accepted {
+            sqlx::query(crate::sqlite::AGENT_MCP_HTTP_INTENTS_SCHEMA)
+                .execute(&host.pool)
+                .await
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO engine_flow030_agent_mcp_http_intents
+                 SELECT system_id,invocation_id,activation_id,'unsettled-fixture'
+                 FROM engine_flow030_work_admissions WHERE system_id=? AND activation_id=?",
+            )
+            .bind(&system_start_id)
+            .bind(&activation_id)
+            .execute(&host.pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                host.read_argentic_session_checkpoint(&system_start_id, &activation_id)
+                    .await
+                    .unwrap_err()
+                    .code,
+                "ARGENTIC_SESSION_CHECKPOINT_UNAVAILABLE"
+            );
+            sqlx::query(
+                "DELETE FROM engine_flow030_agent_mcp_http_intents WHERE attempt_id='unsettled-fixture'",
+            )
+            .execute(&host.pool)
+            .await
+            .unwrap();
+        }
+        let read = host
+            .read_argentic_session_checkpoint(&system_start_id, &activation_id)
+            .await;
+        let mut new_entry = entry().unwrap();
+        new_entry.delivery_id = "after-crash-entry".into();
+        let resumed = host
+            .start_with_argentic_session_checkpoint(
+                "resume-after-crash".into(),
+                Some(new_entry.clone()),
+                &opt_in(),
+                ArgenticSessionCheckpoint {
+                    system_start_id,
+                    activation_id,
+                },
+            )
+            .await;
+        let run = if accepted {
+            assert!(serde_json::to_string(&read.unwrap())
+                .unwrap()
+                .contains(OLD_RESULT));
+            resumed.unwrap()
+        } else {
+            for error in [read.unwrap_err(), resumed.unwrap_err()] {
+                assert_eq!(error.code, "ARGENTIC_SESSION_CHECKPOINT_UNAVAILABLE");
+            }
+            host.start_with_harnesses("fresh-after-crash".into(), Some(new_entry), &opt_in())
+                .await
+                .unwrap()
+        };
+
+        let request = server.next().await;
+        let restart_bytes = serde_json::to_vec(&request.body).unwrap().len();
+        let messages = request.body["messages"].as_array().unwrap();
+        assert_eq!(
+            request.body["messages"].to_string().contains(OLD_RESULT),
+            accepted
+        );
+        assert_eq!(
+            messages.windows(2).any(|pair| {
+                let call = &pair[0]["tool_calls"][0];
+                call["function"]["name"] == "write"
+                    && call["function"]["arguments"]
+                        .as_str()
+                        .is_some_and(|args| args.contains(ORIGINAL))
+                    && pair[1]["role"] == "tool"
+                    && pair[1]["tool_call_id"] == call["id"]
+            }),
+            accepted
+        );
+        assert_eq!(std::fs::read_to_string(&effect).unwrap(), AFTER);
+        submit_done(request);
+        assert_eq!(finish(&host, &run).await["verdict"], "succeeded");
+        assert_eq!(std::fs::read_to_string(&effect).unwrap(), AFTER);
+        println!(
+            "checkpoint crash {boundary}: acceptedWorkResults={durable_results} restored={accepted} effectReplayed=false providerBytes={write_bytes},{submit_bytes},{restart_bytes}"
+        );
+        close(&host).await;
+    }
+}
+
+#[tokio::test]
+async fn long_session_retains_only_its_latest_checkpoint_payload() {
+    const WORKS: usize = 16;
+    let mut server = Server::start().await;
+    let mut doc = document();
+    let steps: serde_json::Map<String, Value> = (0..WORKS)
+        .map(|index| {
+            let next = if index + 1 == WORKS {
+                json!([])
+            } else {
+                json!(format!("work-{}", index + 1))
+            };
+            (
+                format!("work-{index}"),
+                json!({"type":"agent","agent":"worker","prompt":format!("Work number {index}"),"next":next}),
+            )
+        })
+        .collect();
+    doc["flow"] = json!({"entry":"work-0","steps":steps});
+    let fixture = Fixture::new(&doc.to_string());
+    let host = open(&fixture, false)
+        .await
+        .with_argentic(server.config(None))
+        .unwrap()
+        .with_argentic_session_checkpoints();
+    let run = start(&host).await;
+    let mut provider_bytes = 0;
+    let text = "x".repeat(8 * 1024);
+    for index in 0..WORKS {
+        let request = server.next().await;
+        if index > 0 {
+            let prior = format!("retained result {}", index - 1);
+            assert!(request.body["messages"].to_string().contains(&prior));
+        }
+        provider_bytes += serde_json::to_vec(&request.body).unwrap().len();
+        request.tool(
+            "agsdl_submit_result",
+            json!({
+                "results":{"report":{"body":format!("retained result {index} {text}")}}
+            }),
+        );
+    }
+    let state = finish(&host, &run).await;
+    assert_eq!(state["verdict"], "succeeded", "{state}");
+    let system_id = &run.receipt.identity.system_start_id;
+    let (checkpoints, payloads, retained_bytes, latest_bytes): (i64, i64, i64, i64) =
+        sqlx::query_as(
+            "SELECT count(*),sum(length(history)>0),sum(length(history)),max(length(history))
+             FROM engine_argentic_session_checkpoints WHERE system_id=?",
+        )
+        .bind(system_id)
+        .fetch_one(&host.pool)
+        .await
+        .unwrap();
+    let pages: i64 = sqlx::query_scalar("PRAGMA page_count")
+        .fetch_one(&host.pool)
+        .await
+        .unwrap();
+    let free_pages: i64 = sqlx::query_scalar("PRAGMA freelist_count")
+        .fetch_one(&host.pool)
+        .await
+        .unwrap();
+    println!(
+        "checkpoint retention: works={checkpoints} payloads={payloads} bytes={retained_bytes} largestPayload={latest_bytes} databasePages={pages} freePages={free_pages} providerBytes={provider_bytes}"
+    );
+    assert_eq!(checkpoints as usize, WORKS);
+    assert_eq!(payloads, 1);
+    assert_eq!(retained_bytes, latest_bytes);
+    close(&host).await;
+    drop(host);
+
+    let reopened = open(&fixture, false).await;
+    let finished = state["activations"].as_array().unwrap();
+    let latest = finished.last().unwrap()["id"].as_str().unwrap();
+    let restored = reopened
+        .read_argentic_session_checkpoint(system_id, latest)
+        .await
+        .unwrap();
+    let history = serde_json::to_string(&restored).unwrap();
+    assert!(history.contains("retained result 0"));
+    assert!(history.contains(&format!("retained result {} ", WORKS - 1)));
+    let first = finished[0]["id"].as_str().unwrap();
+    assert_eq!(
+        reopened
+            .read_argentic_session_checkpoint(system_id, first)
+            .await
+            .unwrap_err()
+            .code,
+        "ARGENTIC_SESSION_CHECKPOINT_UNAVAILABLE"
+    );
+    close(&reopened).await;
+}
+
+#[tokio::test]
+async fn restart_checks_the_provider_credential_before_sending_history() {
+    const ROOT: &str = "ARGENTIC_CHECKPOINT_CREDENTIAL_ROOT";
+    const MODE: &str = "ARGENTIC_CHECKPOINT_CREDENTIAL_MODE";
+    const URL: &str = "ARGENTIC_CHECKPOINT_CREDENTIAL_URL";
+    const KEY: &str = "ARGENTIC_CHECKPOINT_CREDENTIAL_TEST_KEY";
+    if let Some(root) = std::env::var_os(ROOT) {
+        let root = PathBuf::from(root);
+        let policy = root.join("policy.json");
+        let host = Host::open(
+            &root.join("data"),
+            &root.join("workspace"),
+            &root.join("source.json"),
+            &policy,
+            &digest(std::fs::read(&policy).unwrap()),
+        )
+        .await
+        .unwrap()
+        .with_argentic(
+            serde_json::from_value(config(&std::env::var(URL).unwrap(), Some(KEY))).unwrap(),
+        )
+        .unwrap()
+        .with_argentic_session_checkpoints();
+        let mode = std::env::var(MODE).unwrap();
+        if mode == "seed" {
+            let run = start(&host).await;
+            assert_eq!(finish(&host, &run).await["verdict"], "succeeded");
+        } else {
+            let (system_start_id, activation_id) = sqlx::query_as(
+                "SELECT s.system_id, r.state_json ->> '$.activations[0].id'
+                 FROM engine_start030_requests s JOIN engine_flow030_runs r USING(system_id,invocation_id)
+                 WHERE s.request_id='start'",
+            )
+            .fetch_one(&host.pool)
+            .await
+            .unwrap();
+            let checkpoint = ArgenticSessionCheckpoint {
+                system_start_id,
+                activation_id,
+            };
+            let mut resume_entry = entry().unwrap();
+            resume_entry.delivery_id = format!("credential-resume-{mode}");
+            if mode == "legacy" {
+                let history = host
+                    .read_argentic_session_checkpoint(
+                        &checkpoint.system_start_id,
+                        &checkpoint.activation_id,
+                    )
+                    .await
+                    .unwrap();
+                sqlx::query("UPDATE engine_argentic_session_checkpoints SET history=? WHERE system_id=? AND activation_id=?")
+                    .bind(serde_json::to_vec(&history).unwrap())
+                    .bind(&checkpoint.system_start_id)
+                    .bind(&checkpoint.activation_id)
+                    .execute(&host.pool).await.unwrap();
+                assert_eq!(
+                    host.read_argentic_session_checkpoint(
+                        &checkpoint.system_start_id,
+                        &checkpoint.activation_id
+                    )
+                    .await
+                    .unwrap(),
+                    history
+                );
+                let error = host
+                    .start_with_argentic_session_checkpoint(
+                        mode,
+                        Some(resume_entry),
+                        &opt_in(),
+                        checkpoint,
+                    )
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.code, "ARGENTIC_SESSION_CHECKPOINT_UNAVAILABLE");
+            } else {
+                let run = host
+                    .start_with_argentic_session_checkpoint(
+                        mode.clone(),
+                        Some(resume_entry),
+                        &opt_in(),
+                        checkpoint,
+                    )
+                    .await
+                    .unwrap();
+                let state = finish(&host, &run).await;
+                if mode == "rotate" {
+                    assert_eq!(state["verdict"], "failed");
+                    assert_eq!(
+                        state["activations"][0]["result"]["error"]["code"],
+                        "AGENT_FAILED"
+                    );
+                } else {
+                    assert_eq!(state["verdict"], "succeeded");
+                }
+            }
+        }
+        close(&host).await;
+        return;
+    }
+
+    let mut server = Server::start().await;
+    let mut doc = document();
+    doc["flow"]["steps"]["read"]
+        .as_object_mut()
+        .unwrap()
+        .remove("instance");
+    let fixture = Fixture::new(&doc.to_string());
+    let endpoint = server.base_url.clone();
+    let spawn = |mode: &str, credential: &str| {
+        tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "standalone::tests::argentic_tests::restart_checks_the_provider_credential_before_sending_history"])
+            .env(ROOT, fixture._temp.path()).env(MODE, mode).env(URL, &endpoint).env(KEY, credential)
+            .kill_on_drop(true).spawn().unwrap()
+    };
+    // Both keys are shorter than the transcript redaction threshold.
+    let original = "fixture-key-a";
+    let mut seed = spawn("seed", original);
+    let request = server.next().await;
+    assert!(request.headers["authorization"] == "Bearer fixture-key-a");
+    let seed_bytes = serde_json::to_vec(&request.body).unwrap().len();
+    request.tool(
+        "agsdl_submit_result",
+        json!({"results":{"report":{"body":"before credential rotation"}}}),
+    );
+    assert!(tokio::time::timeout(WAIT_FOR, seed.wait())
+        .await
+        .unwrap()
+        .unwrap()
+        .success());
+    let bytes = std::fs::read(fixture.data.join("engine.sqlite")).unwrap();
+    assert!(!bytes
+        .windows(original.len())
+        .any(|window| window == original.as_bytes()));
+
+    let mut rotated = spawn("rotate", "fixture-key-b");
+    tokio::select! {
+        biased;
+        _ = server.next() => panic!("a foreign credential received the historical context"),
+        status = rotated.wait() => assert!(status.unwrap().success()),
+    }
+    let mut restored = spawn("restore", original);
+    let request = server.next().await;
+    let restored_bytes = serde_json::to_vec(&request.body).unwrap().len();
+    assert!(request.body["messages"]
+        .to_string()
+        .contains("before credential rotation"));
+    submit_done(request);
+    assert!(tokio::time::timeout(WAIT_FOR, restored.wait())
+        .await
+        .unwrap()
+        .unwrap()
+        .success());
+    let mut legacy = spawn("legacy", original);
+    assert!(tokio::time::timeout(WAIT_FOR, legacy.wait())
+        .await
+        .unwrap()
+        .unwrap()
+        .success());
+    println!("checkpoint credential cycle {seed_bytes} B initial, {restored_bytes} B restored, rotation and legacy each refused without a provider request");
 }
 
 #[tokio::test]
 async fn compaction_summarizes_old_turns_and_preserves_the_active_wire_prefix() {
+    check_compaction_request_budget(false).await;
+}
+
+#[tokio::test]
+async fn argentic_compaction_spends_the_same_http_request_allowance() {
+    check_compaction_request_budget(true).await;
+}
+
+async fn check_compaction_request_budget(limit: bool) {
     let mut server = Server::start().await;
     let mut doc = document();
     doc["agents"]["worker"]["plan"] = json!(true);
     doc["agents"]["worker"]["instructions"] = json!("Stable rules for this run.");
     doc["agents"]["worker"]["harnessSettings"]["compaction"] =
         json!({"threshold":0.60,"keepRecentTurns":1});
+    if limit {
+        doc["agents"]["worker"]["harnessSettings"]["maxProviderRequests"] = json!(3);
+    }
     let mut provider = config(&server.base_url, None);
     provider["providers"]["local"]["contextWindowTokens"] = json!(8192);
     let f = Fixture::new(&doc.to_string());
@@ -1068,6 +2697,15 @@ async fn compaction_summarizes_old_turns_and_preserves_the_active_wire_prefix() 
         format!("data: {output}\n\ndata: [DONE]\n\n"),
         "text/event-stream",
     );
+    if limit {
+        let state = tokio::select! {
+            _ = server.next() => panic!("the two model turns and the summary must spend the three attempts"),
+            state = finish(&host, &run) => state,
+        };
+        assert_eq!(state["verdict"], "failed");
+        close(&host).await;
+        return;
+    }
     let compacted = server.next().await;
     let messages = compacted.body["messages"].as_array().unwrap();
     assert_eq!(&messages[..2], prefix.as_array().unwrap());
@@ -1095,6 +2733,310 @@ async fn compaction_summarizes_old_turns_and_preserves_the_active_wire_prefix() 
     );
     assert_eq!(finish(&host, &run).await["verdict"], "succeeded");
     close(&host).await;
+}
+
+#[tokio::test]
+async fn resumed_work_keeps_its_current_reference_during_compaction() {
+    let mut server = Server::start().await;
+    let mut doc = document();
+    doc["agents"]["worker"]["harnessSettings"]["compaction"] =
+        json!({"threshold":0.60,"keepRecentTurns":1});
+    doc["flow"]["steps"]["read"]
+        .as_object_mut()
+        .unwrap()
+        .remove("instance");
+    let mut config = config(&server.base_url, None);
+    config["providers"]["local"]["contextWindowTokens"] = json!(8192);
+    let fixture = Fixture::new(&doc.to_string());
+    let host = open(&fixture, false)
+        .await
+        .with_argentic(serde_json::from_value(config.clone()).unwrap())
+        .unwrap()
+        .with_argentic_session_checkpoints();
+    let mut initial_entry = entry().unwrap();
+    initial_entry.message_json =
+        json!({"resources":{"memo":{"value":"memo before checkpoint"}}}).to_string();
+    let run = host
+        .start_with_harnesses("start".into(), Some(initial_entry), &opt_in())
+        .await
+        .unwrap();
+    let seed = server.next().await;
+    assert!(seed.body["messages"]
+        .to_string()
+        .contains("memo before checkpoint"));
+    submit_done(seed);
+    let state = finish(&host, &run).await;
+    assert_eq!(state["verdict"], "succeeded");
+    let checkpoint = ArgenticSessionCheckpoint {
+        system_start_id: run.receipt.identity.system_start_id.clone(),
+        activation_id: state["activations"][0]["id"].as_str().unwrap().into(),
+    };
+    close(&host).await;
+    drop(host);
+
+    let fresh_reference = format!("current exact memo {}", "r".repeat(6000));
+    let reopened = open(&fixture, false)
+        .await
+        .with_argentic(serde_json::from_value(config).unwrap())
+        .unwrap();
+    let mut request_entry = entry().unwrap();
+    request_entry.delivery_id = "resumed-reference-entry".into();
+    request_entry.message_json =
+        json!({"resources":{"memo":{"value":fresh_reference}}}).to_string();
+    let resumed = reopened
+        .start_with_argentic_session_checkpoint(
+            "resumed-reference".into(),
+            Some(request_entry),
+            &opt_in(),
+            checkpoint,
+        )
+        .await
+        .unwrap();
+
+    let first = server.next().await;
+    let initial_bytes = serde_json::to_vec(&first.body).unwrap().len();
+    let messages = first.body["messages"].as_array().unwrap();
+    let reference = messages[messages.len() - 2].clone();
+    let mission = messages.last().unwrap().clone();
+    assert!(reference["content"]
+        .as_str()
+        .unwrap()
+        .contains(&fresh_reference));
+    let send_turn = |request: Request, marker: &str, bytes: usize| {
+        let content = format!("{marker} {}", "x".repeat(bytes));
+        let chunk = json!({"choices":[{"index":0,"delta":{"content":content}}]});
+        let tool = Request::tool_response("list", json!({}));
+        request.send(
+            StatusCode::OK,
+            format!("data: {chunk}\n\n{tool}"),
+            "text/event-stream",
+        );
+    };
+    send_turn(first, "old turn to summarize", 7000);
+    let second = server.next().await;
+    assert!(second.body["tools"].is_array());
+    send_turn(second, "recent turn to keep", 14_000);
+
+    let mut summarized_reference = false;
+    let mut summaries = 0;
+    let request = loop {
+        let request = server.next().await;
+        if request.body["tools"].is_array() {
+            break request;
+        }
+        summaries += 1;
+        assert!(summaries <= 4);
+        summarized_reference |= request.body["messages"]
+            .to_string()
+            .contains("current exact memo");
+        let frame = json!({"choices":[{"index":0,"delta":{"content":"Prior turn summary."},"finish_reason":"stop"}]});
+        request.send(
+            StatusCode::OK,
+            format!("data: {frame}\n\ndata: [DONE]\n\n"),
+            "text/event-stream",
+        );
+    };
+    let messages = request.body["messages"].as_array().unwrap();
+    let preserved = messages.iter().any(|message| message == &reference);
+    let final_bytes = serde_json::to_vec(&request.body).unwrap().len();
+    println!("compaction reference: summaries={summaries} referenceSummarized={summarized_reference} referencePreserved={preserved} providerBytes={initial_bytes},{final_bytes}");
+    assert!(summaries > 0);
+    assert!(!summarized_reference);
+    assert!(preserved);
+    assert!(messages.contains(&mission));
+    assert!(request.body["messages"]
+        .to_string()
+        .contains("recent turn to keep"));
+    submit_done(request);
+    assert_eq!(finish(&reopened, &resumed).await["verdict"], "succeeded");
+    close(&reopened).await;
+}
+
+#[tokio::test]
+async fn argentic_run_request_limit_spans_activations_and_isolates_runs() {
+    for limit in [1, 2] {
+        let mut server = Server::start().await;
+        let mut doc = document();
+        doc["agents"]["worker"]["harnessSettings"]["maxProviderRequests"] = json!(1);
+        doc["flow"] = json!({"entry":"one","steps":{
+            "one":{"type":"agent","agent":"worker","instance":"new","prompt":"First activation","next":"two"},
+            "two":{"type":"agent","agent":"worker","instance":"new","prompt":"Second activation","next":[]}
+        }});
+        let f = Fixture::new(&doc.to_string());
+        let mut provider = config(&server.base_url, None);
+        provider["maxRunProviderRequests"] = json!(limit);
+        let host = open(&f, false)
+            .await
+            .with_argentic(serde_json::from_value(provider).unwrap())
+            .unwrap();
+        for index in 0..2 {
+            let mut input = entry().unwrap();
+            input.delivery_id = format!("budget-entry-{index}");
+            let run = host
+                .start_with_harnesses(format!("budget-run-{index}"), Some(input), &opt_in())
+                .await
+                .unwrap();
+            let first = server.next().await;
+            assert!(first.body["messages"]
+                .to_string()
+                .contains("First activation"));
+            let mut bytes = serde_json::to_vec(&first.body).unwrap().len();
+            submit_done(first);
+            let verdict = if limit == 1 {
+                let state = tokio::select! {
+                    _ = server.next() => panic!("the first activation spent the run's only request"),
+                    state = finish(&host, &run) => state,
+                };
+                assert_eq!(state["verdict"], "failed");
+                "failed"
+            } else {
+                let second = server.next().await;
+                assert!(second.body["messages"]
+                    .to_string()
+                    .contains("Second activation"));
+                bytes += serde_json::to_vec(&second.body).unwrap().len();
+                submit_done(second);
+                assert_eq!(finish(&host, &run).await["verdict"], "succeeded");
+                "succeeded"
+            };
+            println!("run request budget: limit={limit} run={index} requests={limit} bytes={bytes} verdict={verdict}");
+        }
+        assert!(host.active_runs().await.unwrap().is_empty());
+        close(&host).await;
+    }
+}
+
+#[tokio::test]
+async fn provider_faults_preserve_only_confirmed_workspace_effects() {
+    check_provider_faults(None, "chat").await;
+}
+
+#[tokio::test]
+async fn messages_faults_preserve_only_confirmed_workspace_effects() {
+    check_provider_faults(Some(NativeProvider::Messages), "messages").await;
+}
+
+#[tokio::test]
+async fn responses_faults_preserve_only_confirmed_workspace_effects() {
+    check_provider_faults(Some(NativeProvider::Responses), "responses").await;
+}
+
+async fn check_provider_faults(provider: Option<NativeProvider>, protocol: &str) {
+    let mut doc = document();
+    doc["agents"]["worker"]["permissions"] = json!({"preset":"workspace","rules":[forbid_shell()]});
+    doc["agents"]["worker"]["harnessSettings"]["maxTurnMs"] = json!(2_500);
+    let send_tool = |request: Request, tool: &str, arguments: Value| match provider {
+        Some(provider) => provider.tool(request, tool, arguments),
+        None => request.tool(tool, arguments),
+    };
+    let unconfirmed = json!({"path":"unconfirmed.txt","content":"unconfirmed"});
+    let truncated = match provider {
+        Some(provider) => provider.tool_stream("write", unconfirmed, false),
+        None => {
+            let event = json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"unconfirmed",
+                "function":{"name":"write","arguments":unconfirmed.to_string()}}]}}]});
+            format!("data: {event}\n\n")
+        }
+    };
+    for (fault, verdict) in [
+        ("throttled", "succeeded"),
+        ("timeout", "failed"),
+        ("eof", "failed"),
+        ("reset", "failed"),
+        ("request-limit", "failed"),
+    ] {
+        if fault == "request-limit" {
+            doc["agents"]["worker"]["harnessSettings"]["maxProviderRequests"] = json!(2);
+        }
+        let (mut server, config) = match provider {
+            Some(provider) => {
+                let (server, config, _) = provider.server(&mut doc).await;
+                (server, serde_json::from_value(config).unwrap())
+            }
+            None => {
+                let server = Server::start().await;
+                let config = server.config(None);
+                (server, config)
+            }
+        };
+        let fixture = Fixture::new(&doc.to_string());
+        let host = open(&fixture, false).await.with_argentic(config).unwrap();
+        let run = start(&host).await;
+        let first = server.next().await;
+        let mut bytes = vec![serde_json::to_vec(&first.body).unwrap().len()];
+        send_tool(
+            first,
+            "write",
+            json!({"path":"confirmed.txt","content":"confirmed"}),
+        );
+        let next = server.next().await;
+        bytes.push(serde_json::to_vec(&next.body).unwrap().len());
+        assert_eq!(
+            std::fs::read_to_string(fixture.workspace.join("confirmed.txt")).unwrap(),
+            "confirmed"
+        );
+        let started = tokio::time::Instant::now();
+        let event = truncated.clone();
+        match fault {
+            "request-limit" => next.throttle(1, Body::from("retry later")),
+            "throttled" => {
+                let expected = next.body.clone();
+                next.throttle(
+                    1,
+                    Body::from_stream(futures::stream::pending::<std::io::Result<String>>()),
+                );
+                let retry = server.next().await;
+                assert!(started.elapsed() >= Duration::from_secs(1));
+                assert_eq!(retry.body, expected, "the retry must keep the same context");
+                bytes.push(serde_json::to_vec(&retry.body).unwrap().len());
+                send_tool(
+                    retry,
+                    "agsdl_submit_result",
+                    json!({"results":{"report":{"body":"done"}}}),
+                );
+            }
+            "timeout" => {
+                let body = futures::stream::iter([Ok::<_, std::io::Error>(event)])
+                    .chain(futures::stream::pending());
+                next.send(StatusCode::OK, Body::from_stream(body), "text/event-stream");
+            }
+            "eof" => next.send(StatusCode::OK, event, "text/event-stream"),
+            "reset" => {
+                let body = futures::stream::iter([Ok(event)]).chain(futures::stream::once(async {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset))
+                }));
+                next.send(StatusCode::OK, Body::from_stream(body), "text/event-stream");
+            }
+            _ => unreachable!(),
+        }
+        let state = finish(&host, &run).await;
+        assert_eq!(state["verdict"], verdict, "{protocol} {fault}: {state}");
+        if verdict == "failed" {
+            assert_eq!(
+                state["activations"][0]["result"]["error"]["code"],
+                "AGENT_FAILED"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(fixture.workspace.join("confirmed.txt")).unwrap(),
+            "confirmed"
+        );
+        assert!(!fixture.workspace.join("unconfirmed.txt").exists());
+        assert!(
+            !server.has_pending_request(),
+            "unexpected retry after {fault}"
+        );
+        let system = &run.receipt.identity.system_start_id;
+        assert!(host
+            .read_argentic_publication_intents(system)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(host.active_runs().await.unwrap().is_empty());
+        println!("provider fault {protocol} {fault}: verdict={verdict} effects=1 requests={} bytes={bytes:?} finishMs={}", bytes.len(), started.elapsed().as_millis());
+        close(&host).await;
+    }
 }
 
 #[tokio::test]
@@ -1364,6 +3306,444 @@ async fn workspace_edits_and_denied_writes_go_through_the_host() {
 }
 
 #[tokio::test]
+async fn publication_schema_uses_the_native_admission_lock() {
+    let mut server = Server::start().await;
+    let mut doc = document();
+    doc["agents"]["worker"]["permissions"] = json!({"preset":"workspace","rules":[forbid_shell()]});
+    let f = Fixture::new(&doc.to_string());
+    let host = open(&f, true)
+        .await
+        .with_argentic(server.config(None))
+        .unwrap();
+    let run = start(&host).await;
+    let request = server.next().await;
+    let runtime = host.engine.flow030();
+    let supervisor = runtime.install_operator_test_hook("supervisor.pass");
+    runtime
+        .supervisors
+        .wake(&run.receipt.identity.system_start_id);
+    tokio::time::timeout(WAIT_FOR, supervisor.reached())
+        .await
+        .unwrap();
+    let schema = runtime.install_operator_test_hook("argentic.publication.schema");
+    write_memo(request);
+    tokio::time::timeout(WAIT_FOR, schema.reached())
+        .await
+        .unwrap();
+
+    // The supervisor is parked before taking admission. Only the schema
+    // transaction can exclude a native read at this point.
+    let schema_holds_admission = host.engine.admission_lock().try_lock().is_err();
+    schema.release();
+    supervisor.release();
+    assert!(schema_holds_admission);
+
+    let result = server.next().await;
+    assert!(result.body["messages"]
+        .to_string()
+        .contains("Applied 1 file change"));
+    submit_done(result);
+    completed(&finish(&host, &run).await);
+    close(&host).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stop_delivers_partial_publication_to_the_host() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut server = Server::start().await;
+    let mut doc = document();
+    doc["agents"]["worker"]["permissions"] = json!({"preset":"workspace","rules":[forbid_shell()]});
+    let f = Fixture::new(&doc.to_string());
+    let readonly = f.workspace.join("readonly");
+    std::fs::create_dir(&readonly).unwrap();
+    let mode = |value| std::fs::Permissions::from_mode(value);
+    std::fs::set_permissions(&readonly, mode(0o555)).unwrap();
+    if std::fs::write(readonly.join("probe"), "").is_ok() {
+        std::fs::set_permissions(&readonly, mode(0o755)).unwrap();
+        assert_ne!(
+            std::env::var("ARGENTIC_PERF_REPORT_ONLY").as_deref(),
+            Ok("1"),
+            "publication fixture requires a non-privileged workspace writer"
+        );
+        return; // A privileged test user can ignore Unix directory modes.
+    }
+
+    let (sender, mut reports) = tokio::sync::mpsc::channel(1);
+    let host = open(&f, false)
+        .await
+        .with_argentic(server.config(None))
+        .unwrap()
+        .with_argentic_publication_reports(sender);
+    let run = start(&host).await;
+    assert_eq!(
+        host.read_argentic_publication_summary(&run.receipt.identity.system_start_id, "unknown")
+            .await
+            .unwrap(),
+        None,
+    );
+    let patch = "*** Begin Patch\n*** Add File: first\n+one\n*** Add File: readonly/second\n+two\n*** End Patch";
+    server
+        .next()
+        .await
+        .tool("apply_patch", json!({"patch_text":patch}));
+    server
+        .next()
+        .await
+        .tool("write", json!({"path":"readonly/third","content":"three"}));
+    let _next = server.next().await;
+    std::fs::set_permissions(&readonly, mode(0o755)).unwrap();
+    assert!(matches!(
+        reports.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+    let system_start_id = run.receipt.identity.system_start_id.clone();
+    host.stop(EngineStopRequest {
+        request_id: "stop".into(),
+        system_start_id: system_start_id.clone(),
+        activation_id: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(finish(&host, &run).await["verdict"], "cancelled");
+    let report = tokio::time::timeout(WAIT_FOR, reports.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.system_start_id, system_start_id);
+    let first_activation = report.activation_id.clone();
+    assert_eq!(report.failures.reports.len(), 2);
+    let detail = &report.failures.reports[0].detail;
+    assert!(detail.contains("Applied 1 of 2 file changes"), "{detail}");
+    assert!(detail.contains("readonly/second"), "{detail}");
+    assert!(detail.ends_with(r#"[[0,"first"]]"#), "{detail}");
+    assert_eq!(
+        std::fs::read_to_string(f.workspace.join("first")).unwrap(),
+        "one\n"
+    );
+    assert!(!readonly.join("second").exists());
+    assert!(!readonly.join("third").exists());
+
+    std::fs::set_permissions(&readonly, mode(0o555)).unwrap();
+    let (sender, mut saturated) = tokio::sync::mpsc::channel(1);
+    sender.try_send(report).unwrap();
+    let host = host.with_argentic_publication_reports(sender);
+    let mut second_entry = entry().unwrap();
+    second_entry.delivery_id = "saturated-entry".into();
+    let run = host
+        .start_with_harnesses("saturated".into(), Some(second_entry), &opt_in())
+        .await
+        .unwrap();
+    let patch = "*** Begin Patch\n*** Add File: other-first\n+one\n*** Add File: readonly/other-second\n+two\n*** End Patch";
+    server
+        .next()
+        .await
+        .tool("apply_patch", json!({"patch_text":patch}));
+    let _next = server.next().await;
+    std::fs::set_permissions(&readonly, mode(0o755)).unwrap();
+    let other_id = &run.receipt.identity.system_start_id;
+    let start = tokio::time::Instant::now();
+    host.stop(EngineStopRequest {
+        request_id: "stop-saturated".into(),
+        system_start_id: other_id.clone(),
+        activation_id: None,
+    })
+    .await
+    .unwrap();
+    let state = finish(&host, &run).await;
+    assert_eq!(state["verdict"], "cancelled");
+    let stop_ms = start.elapsed().as_millis();
+    assert_eq!(
+        saturated.try_recv().unwrap().system_start_id,
+        system_start_id
+    );
+    assert!(matches!(
+        saturated.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+    assert_eq!(
+        std::fs::read_to_string(f.workspace.join("other-first")).unwrap(),
+        "one\n"
+    );
+    assert!(!readonly.join("other-second").exists());
+    close(&host).await;
+
+    let reopened = open(&f, false).await;
+    let other_activation = state["activations"][0]["id"].as_str().unwrap();
+    let retained = reopened
+        .read_argentic_publication_summary(other_id, other_activation)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        retained,
+        PublicationSummary {
+            failed_operations: 1,
+            applied_changes: 1,
+            planned_changes: 2,
+        }
+    );
+    assert_eq!(
+        reopened
+            .read_argentic_publication_summary(&system_start_id, &first_activation)
+            .await
+            .unwrap(),
+        Some(PublicationSummary {
+            failed_operations: 2,
+            applied_changes: 1,
+            planned_changes: 3,
+        }),
+    );
+    assert_eq!(
+        reopened
+            .read_argentic_publication_summary(other_id, &first_activation)
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(reopened
+        .read_argentic_publication_intents(other_id)
+        .await
+        .unwrap()
+        .is_empty());
+    println!(
+        "publication saturation: appliedFiles=1 plannedFiles=2 stopMs={stop_ms} retained={}",
+        retained.failed_operations
+    );
+    close(&reopened).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn restart_fences_an_unconfirmed_workspace_publication() {
+    const ROOT: &str = "ARGENTIC_PUBLICATION_CRASH_ROOT";
+    const URL: &str = "ARGENTIC_PUBLICATION_CRASH_URL";
+    const BOUNDARY: &str = "ARGENTIC_PUBLICATION_CRASH_BOUNDARY";
+    const READY: &str = "publication-crash-ready";
+    const PATCH: &str = "*** Begin Patch\n*** Add File: first.txt\n+fixture-first\n*** Add File: second.txt\n+fixture-second\n*** End Patch";
+    if let Some(root) = std::env::var_os(ROOT) {
+        let root = PathBuf::from(root);
+        let policy = root.join("policy.json");
+        let host = Host::open(
+            &root.join("data"),
+            &root.join("workspace"),
+            &root.join("source.json"),
+            &policy,
+            &digest(std::fs::read(&policy).unwrap()),
+        )
+        .await
+        .unwrap()
+        .with_argentic(serde_json::from_value(config(&std::env::var(URL).unwrap(), None)).unwrap())
+        .unwrap()
+        .with_argentic_session_checkpoints();
+        let boundary = std::env::var(BOUNDARY).unwrap();
+        let point = match boundary.as_str() {
+            "before" => "argentic.publication.before",
+            "intent" => "argentic.publication.intent",
+            "first_change" => "argentic.publication.first_change",
+            "settled" => "argentic.publication.settled",
+            _ => panic!("unexpected publication crash boundary: {boundary}"),
+        };
+        let hook = host.engine.flow030().install_operator_test_hook(point);
+        start(&host).await;
+        tokio::time::timeout(WAIT_FOR, hook.reached())
+            .await
+            .unwrap();
+        std::fs::write(root.join(READY), []).unwrap();
+        std::future::pending::<()>().await;
+        return;
+    }
+
+    let mut doc = document();
+    doc["agents"]["worker"]["permissions"] = json!({"preset":"workspace","rules":[forbid_shell()]});
+    doc["flow"] = json!({"entry":"one","steps":{
+        "one":{"type":"agent","agent":"worker","prompt":"Submit the first result","next":"two"},
+        "two":{"type":"agent","agent":"worker","prompt":"Apply the patch","next":[]}
+    }});
+    for (boundary, applied, pending) in [
+        ("before", 0, false),
+        ("intent", 0, true),
+        ("first_change", 1, true),
+        ("settled", 2, false),
+    ] {
+        let mut server = Server::start().await;
+        let fixture = Fixture::new(&doc.to_string());
+        let ready = fixture._temp.path().join(READY);
+        let first = fixture.workspace.join("first.txt");
+        let second = fixture.workspace.join("second.txt");
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "standalone::tests::argentic_tests::restart_fences_an_unconfirmed_workspace_publication"])
+            .env(ROOT, fixture._temp.path())
+            .env(URL, &server.base_url)
+            .env(BOUNDARY, boundary)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let request = server.next().await;
+        let initial_bytes = serde_json::to_vec(&request.body).unwrap().len();
+        submit_done(request);
+        let request = server.next().await;
+        let patch_bytes = serde_json::to_vec(&request.body).unwrap().len();
+        request.tool("apply_patch", json!({"patch_text":PATCH}));
+        tokio::select! {
+            _ = until(async || ready.exists()) => (),
+            status = child.wait() => panic!("host exited before {boundary}: {status:?}"),
+        }
+        assert_eq!(first.exists(), applied >= 1, "{boundary}");
+        assert_eq!(second.exists(), applied == 2, "{boundary}");
+        child.kill().await.unwrap();
+        assert!(!child.wait().await.unwrap().success());
+
+        let host = open(&fixture, false)
+            .await
+            .with_argentic(server.config(None))
+            .unwrap();
+        let (system_start_id, activation_id): (String, String) = sqlx::query_as(
+            "SELECT system_id, activation_id FROM engine_argentic_session_checkpoints",
+        )
+        .fetch_one(&host.pool)
+        .await
+        .unwrap();
+        assert!(host.active_runs().await.unwrap().is_empty());
+        assert_eq!(host.runs().await.unwrap()[0]["interrupted"], true);
+        let intents = host
+            .read_argentic_publication_intents(&system_start_id)
+            .await
+            .unwrap();
+        assert_eq!(intents.len(), usize::from(pending), "{boundary}");
+        if let Some(intent) = intents.first() {
+            assert_ne!(intent.activation_id, activation_id);
+            assert_eq!(intent.planned_changes, 2);
+        }
+        let mut resume_entry = entry().unwrap();
+        resume_entry.delivery_id = "after-publication-crash".into();
+        let error = host
+            .start_with_argentic_session_checkpoint(
+                "resume-after-publication-crash".into(),
+                Some(resume_entry),
+                &opt_in(),
+                ArgenticSessionCheckpoint {
+                    system_start_id,
+                    activation_id,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "ARGENTIC_SESSION_CHECKPOINT_UNAVAILABLE");
+        close(&host).await;
+        assert_eq!(first.exists(), applied >= 1);
+        assert_eq!(second.exists(), applied == 2);
+        if applied >= 1 {
+            assert_eq!(std::fs::read_to_string(&first).unwrap(), "fixture-first\n");
+        }
+        if applied == 2 {
+            assert_eq!(
+                std::fs::read_to_string(&second).unwrap(),
+                "fixture-second\n"
+            );
+        }
+        println!("publication crash {boundary}: appliedFiles={applied} plannedFiles=2 intents={} resumed=false providerBytes={initial_bytes},{patch_bytes}", intents.len());
+    }
+}
+
+#[tokio::test]
+async fn publication_journal_errors_fence_workspace_writes() {
+    let mut server = Server::start().await;
+    let mut doc = document();
+    doc["agents"]["worker"]["permissions"] = json!({"preset":"workspace","rules":[forbid_shell()]});
+    doc["flow"] = json!({"entry":"one","steps":{
+        "one":{"type":"agent","agent":"worker","next":"two"},
+        "two":{"type":"agent","agent":"worker","next":[]}
+    }});
+    let fixture = Fixture::new(&doc.to_string());
+    let host = open(&fixture, false)
+        .await
+        .with_argentic(server.config(None))
+        .unwrap()
+        .with_argentic_session_checkpoints();
+    let run = start(&host).await;
+    let system = &run.receipt.identity.system_start_id;
+    let request = server.next().await;
+    sqlx::query(crate::sqlite::ARGENTIC_PUBLICATION_INTENTS_SCHEMA)
+        .execute(&host.pool)
+        .await
+        .unwrap();
+    sqlx::query("CREATE TRIGGER refuse_publication_intent BEFORE INSERT ON engine_argentic_publication_intents
+        BEGIN SELECT RAISE(ABORT,'test intent write failure'); END")
+        .execute(&host.pool).await.unwrap();
+    request.tool("write", json!({"path":"unadmitted.txt","content":"first"}));
+    let request = server.next().await;
+    assert!(request.body["messages"]
+        .to_string()
+        .contains("could not be durably admitted"));
+    assert!(!fixture.workspace.join("unadmitted.txt").exists());
+    assert!(host
+        .read_argentic_publication_intents(system)
+        .await
+        .unwrap()
+        .is_empty());
+    sqlx::query("DROP TRIGGER refuse_publication_intent")
+        .execute(&host.pool)
+        .await
+        .unwrap();
+    sqlx::query("CREATE TRIGGER refuse_publication_outcome BEFORE DELETE ON engine_argentic_publication_intents
+        BEGIN SELECT RAISE(ABORT,'test outcome write failure'); END")
+        .execute(&host.pool).await.unwrap();
+    request.tool("write", json!({"path":"unsettled.txt","content":"second"}));
+    let request = server.next().await;
+    assert!(request.body["messages"]
+        .to_string()
+        .contains("outcome could not be recorded"));
+    assert_eq!(
+        std::fs::read_to_string(fixture.workspace.join("unsettled.txt")).unwrap(),
+        "second"
+    );
+    let retained = host
+        .read_argentic_publication_intents(system)
+        .await
+        .unwrap();
+    assert_eq!(retained.len(), 1);
+    assert_eq!(retained[0].planned_changes, 1);
+    sqlx::query("DROP TRIGGER refuse_publication_outcome")
+        .execute(&host.pool)
+        .await
+        .unwrap();
+    submit_done(request);
+    server
+        .next()
+        .await
+        .tool("write", json!({"path":"blocked.txt","content":"third"}));
+    let request = server.next().await;
+    assert!(request.body["messages"]
+        .to_string()
+        .contains("unfinished intent"));
+    assert!(!fixture.workspace.join("blocked.txt").exists());
+    submit_done(request);
+    assert_eq!(finish(&host, &run).await["verdict"], "succeeded");
+    assert_eq!(
+        host.read_argentic_publication_intents(system)
+            .await
+            .unwrap(),
+        retained
+    );
+    let checkpoint_table: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='engine_argentic_session_checkpoints')",
+    ).fetch_one(&host.pool).await.unwrap();
+    assert!(!checkpoint_table);
+    close(&host).await;
+    let reopened = open(&fixture, false).await;
+    assert_eq!(
+        reopened
+            .read_argentic_publication_intents(system)
+            .await
+            .unwrap(),
+        retained
+    );
+    close(&reopened).await;
+}
+
+#[tokio::test]
 async fn output_limit_stop_on_visible_text_cancels_the_turns_tool_calls() {
     // Visible text the work journal cannot hold makes the host replace the
     // event with stop(OUTPUT_LIMIT). The tool calls of the same response
@@ -1543,6 +3923,103 @@ async fn a_write_approval_is_one_shot_and_stop_cancels_the_next_ask() {
 }
 
 #[tokio::test]
+async fn resumed_conversation_requires_a_new_approval_for_the_same_write() {
+    let mut server = Server::start().await;
+    let mut doc = document();
+    doc["flow"]["steps"]["read"]
+        .as_object_mut()
+        .unwrap()
+        .remove("instance");
+    doc["agents"]["worker"]["permissions"] = json!({"preset":"workspace","reviewer":"person","rules":[
+        forbid_shell(), {"action":"write","match":"reviewed","effect":"ask"}
+    ]});
+    let f = Fixture::new(&doc.to_string());
+    let host = open(&f, false)
+        .await
+        .with_argentic(server.config(None))
+        .unwrap()
+        .with_argentic_session_checkpoints();
+    let run = start(&host).await;
+    let scope = persistence::public030::HumanScope030 {
+        system_start_id: run.receipt.identity.system_start_id.clone(),
+        source: run.capture.source.clone(),
+    };
+    let args = json!({"path":"reviewed","content":"first authorized write"});
+    server.next().await.tool("write", args.clone());
+    let approved = pending_ask(&host, &scope).await;
+    host.submit_person(HumanSubmission {
+        scope,
+        request_id: approved.id.clone(),
+        expected_revision: approved.revision,
+        answer: api::HumanAnswer030::Decision {
+            decision: "yes".into(),
+            comment: String::new(),
+        },
+    })
+    .await
+    .unwrap();
+    submit_done(server.next().await);
+    let state = finish(&host, &run).await;
+    assert_eq!(state["verdict"], "succeeded");
+    let path = f.workspace.join("reviewed");
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "first authorized write"
+    );
+    close(&host).await;
+    drop(host);
+    std::fs::remove_file(&path).unwrap();
+
+    let reopened = open(&f, false)
+        .await
+        .with_argentic(server.config(None))
+        .unwrap();
+    let mut resume_entry = entry().unwrap();
+    resume_entry.delivery_id = "resumed-review-entry".into();
+    let resumed = reopened
+        .start_with_argentic_session_checkpoint(
+            "resume-reviewed".into(),
+            Some(resume_entry),
+            &opt_in(),
+            ArgenticSessionCheckpoint {
+                system_start_id: run.receipt.identity.system_start_id,
+                activation_id: state["activations"][0]["id"].as_str().unwrap().into(),
+            },
+        )
+        .await
+        .unwrap();
+    let provider = server.next().await;
+    assert!(provider.body["messages"]
+        .to_string()
+        .contains("first authorized write"));
+    assert!(!path.exists());
+    provider.tool("write", args);
+    let scope = persistence::public030::HumanScope030 {
+        system_start_id: resumed.receipt.identity.system_start_id.clone(),
+        source: resumed.capture.source.clone(),
+    };
+    let pending = pending_ask(&reopened, &scope).await;
+    assert_ne!(pending.id, approved.id);
+    assert!(!path.exists());
+    reopened
+        .submit_person(HumanSubmission {
+            scope,
+            request_id: pending.id,
+            expected_revision: pending.revision,
+            answer: api::HumanAnswer030::Decision {
+                decision: "no".into(),
+                comment: String::new(),
+            },
+        })
+        .await
+        .unwrap();
+    submit_done(server.next().await);
+    assert_eq!(finish(&reopened, &resumed).await["verdict"], "succeeded");
+    assert!(!path.exists());
+    close(&reopened).await;
+}
+
+#[tokio::test]
 async fn revoking_the_first_patch_path_while_the_second_awaits_review_prevents_publication() {
     let mut server = Server::start().await;
     let mut doc = document();
@@ -1686,10 +4163,27 @@ async fn shell_executes_and_stop_reaps_the_namespace_before_physical_end() {
         .with_argentic(serde_json::from_value(config).unwrap())
         .unwrap();
     let run = start(&host).await;
+    let publication = host
+        .engine
+        .flow030()
+        .install_operator_test_hook("argentic.publication.intent");
     server
         .next()
         .await
         .tool("shell", json!({"command":"printf sandboxed > output; printf built > /directories/1/build; cat /directories/2/memo; test ! -e /directories/2/private || exit 1; (printf forbidden > /directories/2/write) 2>/dev/null && exit 1; pwd"}));
+    tokio::time::timeout(WAIT_FOR, publication.reached())
+        .await
+        .unwrap();
+    assert!(!f.workspace.join("output").exists());
+    assert!(!cache.join("build").exists());
+    let system = &run.receipt.identity.system_start_id;
+    let intents = host
+        .read_argentic_publication_intents(system)
+        .await
+        .unwrap();
+    assert_eq!(intents.len(), 1);
+    assert_eq!(intents[0].planned_changes, 2);
+    publication.release();
     let request = server.next().await;
     let messages = request.body["messages"].to_string();
     assert!(messages.contains("Exit status: 0") && messages.contains("/workspace"));
@@ -1705,6 +4199,11 @@ async fn shell_executes_and_stop_reaps_the_namespace_before_physical_end() {
         std::fs::read_to_string(f.workspace.join("output")).unwrap(),
         "sandboxed"
     );
+    assert!(host
+        .read_argentic_publication_intents(system)
+        .await
+        .unwrap()
+        .is_empty());
 
     // Disconnect a native client while approval is open. The broker must
     // close the ticket and let the work continue with no upstream connection.
@@ -2010,26 +4509,108 @@ async fn additional_directory_is_indexed_and_enforces_read_rules() {
 #[cfg(unix)]
 #[tokio::test]
 async fn agent_mcp_stops_discovery_when_the_combined_catalogue_is_too_large() {
-    agent_mcp_large_catalogue(550_000, false).await;
+    agent_mcp_large_catalogue(550_000, false, false).await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn agent_mcp_uses_a_large_admitted_catalogue_across_turns() {
-    agent_mcp_large_catalogue(300_000, true).await;
+    agent_mcp_large_catalogue(300_000, true, false).await;
 }
 
 #[cfg(unix)]
-async fn agent_mcp_large_catalogue(description_bytes: usize, fits: bool) {
+#[tokio::test]
+async fn agent_mcp_defers_a_large_admitted_catalogue_until_search() {
+    agent_mcp_large_catalogue(300_000, true, true).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn deferred_mcp_search_uses_tool_definitions_on_messages_and_responses() {
+    use crate::test_context::mcp::{Peer, REQUIREMENTS};
+
+    for provider in [NativeProvider::Messages, NativeProvider::Responses] {
+        let peer = Peer::start().await;
+        let mut doc = document();
+        let (mut server, mut config, _) = provider.server(&mut doc).await;
+        config["deferMcpTools"] = json!(true);
+        doc["projectFormat"] = json!("agsdl-project-1");
+        doc["mcpServers"] = peer.servers();
+        doc["secrets"] = json!({"file":"requirements.json"});
+        let worker = &mut doc["agents"]["worker"];
+        worker["mcpServers"] = json!(["first"]);
+        worker["permissions"] = json!({"preset":"read-only","rules":[
+            {"action":"mcp","match":"first/check","effect":"allow"}
+        ]});
+        let mut fixture = Fixture::new("");
+        fixture.source = fixture.workspace.with_file_name("project");
+        std::fs::create_dir(&fixture.source).unwrap();
+        std::fs::write(fixture.source.join("agsdl.json"), doc.to_string()).unwrap();
+        std::fs::write(fixture.source.join("requirements.json"), REQUIREMENTS).unwrap();
+        let mut host = open(&fixture, false)
+            .await
+            .with_argentic(serde_json::from_value(config).unwrap())
+            .unwrap();
+        host.context = peer.configure(host.context);
+        let run = start(&host).await;
+        let has_native_tool = |request: &Request, name: &str| {
+            request.body["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| tool["name"] == name)
+        };
+        let initial = server.next().await;
+        assert!(has_native_tool(&initial, "mcp_search"));
+        assert!(!has_native_tool(&initial, "mcp__first__check"));
+        provider.tool(initial, "mcp_search", json!({"query":"first/check"}));
+        let selected = server.next().await;
+        assert!(has_native_tool(&selected, "mcp__first__check"));
+        provider.tool(
+            selected,
+            "mcp__first__check",
+            json!({"value":"MCP round trip"}),
+        );
+        let reply = server.next().await;
+        let history_field = match provider {
+            NativeProvider::Messages => "messages",
+            NativeProvider::Responses => "input",
+        };
+        assert!(reply.body[history_field]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()
+            .to_string()
+            .contains("MCP round trip"));
+        assert_eq!(peer.calls(), [("first".into(), "check".into())]);
+        provider.tool(
+            reply,
+            "agsdl_submit_result",
+            json!({"results":{"report":{"body":"done"}}}),
+        );
+        completed(&finish(&host, &run).await);
+        close(&host).await;
+    }
+}
+
+#[cfg(unix)]
+async fn agent_mcp_large_catalogue(description_bytes: usize, fits: bool, deferred: bool) {
     use axum::response::IntoResponse;
     use std::sync::Mutex;
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
+    let mcp_requests = Arc::new(Mutex::new(Vec::new()));
+    let record = mcp_requests.clone();
     let router = axum::Router::new().route(
         "/{server}",
-        axum::routing::post(move |axum::Json(request): axum::Json<Value>| async move {
-            let result = match request["method"].as_str().unwrap() {
+        axum::routing::post(move |axum::extract::Path(server): axum::extract::Path<String>, axum::Json(request): axum::Json<Value>| {
+            let record = record.clone();
+            async move {
+            let method = request["method"].as_str().unwrap();
+            record.lock().unwrap().push((server, method.to_owned()));
+            let result = match method {
                 "initialize" => json!({"protocolVersion":"2025-03-26","capabilities":{"tools":{}}}),
                 "notifications/initialized" => return StatusCode::ACCEPTED.into_response(),
                 "tools/list" => json!({"tools":[{
@@ -2042,6 +4623,7 @@ async fn agent_mcp_large_catalogue(description_bytes: usize, fits: bool) {
                 method => panic!("unexpected MCP request {method}"),
             };
             axum::Json(json!({"jsonrpc":"2.0","id":request["id"],"result":result})).into_response()
+            }
         }),
     );
     let upstream = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
@@ -2058,9 +4640,13 @@ async fn agent_mcp_large_catalogue(description_bytes: usize, fits: bool) {
         {"action":"mcp","match":"*/check","effect":"allow"}
     ]});
     let f = Fixture::new(&doc.to_string());
+    let mut provider = config(&chat.base_url, None);
+    if deferred {
+        provider["deferMcpTools"] = json!(true);
+    }
     let mut host = open(&f, false)
         .await
-        .with_argentic(chat.config(None))
+        .with_argentic(serde_json::from_value(provider).unwrap())
         .unwrap();
     let admitted = Arc::new(Mutex::new(Vec::new()));
     let log = admitted.clone();
@@ -2072,10 +4658,14 @@ async fn agent_mcp_large_catalogue(description_bytes: usize, fits: bool) {
         }));
     let run = start(&host).await;
     let initial = chat.next().await;
+    let measure = |request: &Request| serde_json::to_vec(&request.body).unwrap().len();
+    let mut bytes = vec![measure(&initial)];
     assert!(!has_tool(&initial, "mcp__first__check"));
+    assert!(!has_tool(&initial, "mcp_search"));
     assert!(admitted.lock().unwrap().is_empty());
     initial.tool("mcp__first__check", json!({}));
     let blocked = chat.next().await;
+    bytes.push(measure(&blocked));
     assert!(blocked.body["messages"]
         .to_string()
         .contains("Present a plan"));
@@ -2083,18 +4673,52 @@ async fn agent_mcp_large_catalogue(description_bytes: usize, fits: bool) {
     send_plan(blocked, "Check both servers");
     if fits {
         let equipped = chat.next().await;
-        for server in ["first", "second", "third"] {
-            assert!(has_tool(&equipped, &format!("mcp__{server}__check")));
+        bytes.push(measure(&equipped));
+        let callable = if deferred {
+            assert!(has_tool(&equipped, "mcp_search"));
+            assert!(!has_tool(&equipped, "mcp__second__check"));
+            equipped.tool("mcp_search", json!({"query":"second/check"}));
+            let selected = chat.next().await;
+            bytes.push(measure(&selected));
+            assert!(has_tool(&selected, "mcp__second__check"));
+            assert!(!has_tool(&selected, "mcp__first__check"));
+            assert!(!has_tool(&selected, "mcp__third__check"));
+            selected
+        } else {
+            for server in ["first", "second", "third"] {
+                assert!(has_tool(&equipped, &format!("mcp__{server}__check")));
+            }
+            equipped
+        };
+        let tool_bytes = callable.body["tools"].to_string().len();
+        if deferred {
+            assert!(tool_bytes < 10_000);
+        } else {
+            assert!(tool_bytes >= 3 * description_bytes);
         }
-        let tool_bytes = equipped.body["tools"].to_string().len();
-        assert!(tool_bytes >= 3 * description_bytes);
-        equipped.tool("mcp__second__check", json!({}));
+        callable.tool("mcp__second__check", json!({}));
         let result = chat.next().await;
+        bytes.push(measure(&result));
         assert!(result.body["messages"]
             .to_string()
             .contains("MCP check complete"));
         assert_eq!(result.body["tools"].to_string().len(), tool_bytes);
-        println!("admitted MCP catalogue: {tool_bytes} serialized tool bytes per request");
+        {
+            let effects = mcp_requests.lock().unwrap();
+            let lists = effects
+                .iter()
+                .filter(|(_, method)| method == "tools/list")
+                .count();
+            let calls: Vec<_> = effects
+                .iter()
+                .filter(|(_, method)| method == "tools/call")
+                .map(|(server, _)| server.as_str())
+                .collect();
+            assert_eq!(calls, ["second"]);
+            assert_eq!(lists, if deferred { 5 } else { 3 });
+            let total: usize = bytes.iter().sum();
+            println!("admitted MCP catalogue: deferred={deferred}, {tool_bytes} tool bytes after selection, {total} provider bytes over {} requests, {lists} MCP listings, one MCP call", bytes.len());
+        }
         submit_done(result);
         completed(&finish(&host, &run).await);
         assert_eq!(*admitted.lock().unwrap(), ["first", "second", "third"]);
@@ -2186,17 +4810,45 @@ async fn provider_credential_in_mcp_arguments_never_reaches_approval_or_upstream
 #[cfg(unix)]
 #[tokio::test]
 async fn argentic_mcp_checks_project_revocation_between_provider_requests() {
-    mcp_project_policy_change("deny").await;
+    mcp_project_policy_change("deny", false, ApprovalScenario::Stable).await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn argentic_mcp_waits_for_approval_when_project_policy_changes_to_ask() {
-    mcp_project_policy_change("ask").await;
+    for deferred in [false, true] {
+        mcp_project_policy_change("ask", deferred, ApprovalScenario::Stable).await;
+    }
 }
 
 #[cfg(unix)]
-async fn mcp_project_policy_change(effect: &str) {
+#[tokio::test]
+async fn deferred_mcp_recovers_from_a_changed_catalogue_and_checks_revocation() {
+    mcp_project_policy_change("deny", true, ApprovalScenario::Stable).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn deferred_mcp_approval_refuses_a_schema_changed_while_waiting() {
+    mcp_project_policy_change("ask", true, ApprovalScenario::ChangedSchema).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn deferred_mcp_stop_cancels_the_listing_after_approval() {
+    mcp_project_policy_change("ask", true, ApprovalScenario::StopDuringListing).await;
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ApprovalScenario {
+    Stable,
+    ChangedSchema,
+    StopDuringListing,
+}
+
+#[cfg(unix)]
+async fn mcp_project_policy_change(effect: &str, deferred: bool, scenario: ApprovalScenario) {
     use crate::test_context::mcp::{Peer, REQUIREMENTS};
 
     let peer = Peer::start().await;
@@ -2207,7 +4859,12 @@ async fn mcp_project_policy_change(effect: &str) {
     doc["secrets"] = json!({"file":"requirements.json"});
     let worker = &mut doc["agents"]["worker"];
     worker["mcpServers"] = json!(["first", "second"]);
-    worker["permissions"] = json!({"preset":"read-only","reviewer":"person","rules":[
+    let reviewer = if scenario == ApprovalScenario::ChangedSchema {
+        "model"
+    } else {
+        "person"
+    };
+    worker["permissions"] = json!({"preset":"read-only","reviewer":reviewer,"rules":[
         {"action":"mcp","match":"*/check","effect":"allow"}
     ]});
     let mut f = Fixture::new("");
@@ -2220,7 +4877,16 @@ async fn mcp_project_policy_change(effect: &str) {
     let (context, policy) = crate::test_context::context_with_policy(f.data.clone());
     policy.workspace().await;
     host.context = peer.configure(context);
-    let host = host.with_argentic(server.config(None)).unwrap();
+    let mut provider = config(&server.base_url, None);
+    if deferred {
+        provider["deferMcpTools"] = json!(true);
+    }
+    if reviewer == "model" {
+        provider["reviewerModel"] = json!("local/gpt-5.5#fixture");
+    }
+    let host = host
+        .with_argentic(serde_json::from_value(provider).unwrap())
+        .unwrap();
     let ceiling_fingerprint = host
         .context
         .lock_agsdl_host_permissions()
@@ -2231,13 +4897,67 @@ async fn mcp_project_policy_change(effect: &str) {
     let run = start(&host).await;
 
     let first = server.next().await;
+    let first = if deferred {
+        assert!(has_tool(&first, "mcp_search"));
+        assert!(!has_tool(&first, "mcp__first__check"));
+        first.tool("mcp__first__check", json!({}));
+        let denied = server.next().await;
+        assert!(denied.body["messages"]
+            .to_string()
+            .contains("Search for this MCP tool"));
+        assert!(peer.calls().is_empty());
+        denied.tool("mcp_search", json!({"query":"first/check"}));
+        let selected = server.next().await;
+        assert!(has_tool(&selected, "mcp__first__check"));
+        assert!(!has_tool(&selected, "mcp__second__check"));
+        if effect == "deny" {
+            let changed = json!({"name":"check","inputSchema":{"type":"object","properties":{"value":{"type":"string"}}}});
+            peer.set_tools("first", vec![changed.clone()]);
+            selected.tool("mcp__first__check", json!({"value":"stale schema"}));
+            let rejected = server.next().await;
+            assert!(!has_tool(&rejected, "mcp__first__check"));
+            assert!(rejected.body["messages"]
+                .to_string()
+                .contains("catalogue changed"));
+            assert!(peer.calls().is_empty());
+            rejected.tool("mcp_search", json!({"query":"first/check"}));
+            let new_schema = server.next().await;
+            assert!(new_schema.body["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| {
+                    tool["function"]["name"] == "mcp__first__check"
+                        && tool["function"]["parameters"]["properties"]["value"]["type"] == "string"
+                }));
+            peer.set_tools("first", vec![]);
+            new_schema.tool("mcp__first__check", json!({"value":"removed"}));
+            let removed = server.next().await;
+            assert!(!has_tool(&removed, "mcp__first__check"));
+            assert!(peer.calls().is_empty());
+            peer.set_tools("first", vec![changed]);
+            removed.tool("mcp_search", json!({"query":"first/check"}));
+            server.next().await
+        } else {
+            selected
+        }
+    } else {
+        assert!(has_tool(&first, "mcp__second__check"));
+        first
+    };
     assert!(has_tool(&first, "mcp__first__check"));
-    assert!(has_tool(&first, "mcp__second__check"));
     first.tool("mcp__first__check", json!({"value":"first result"}));
     let second = server.next().await;
     assert!(second.body["messages"].to_string().contains("first result"));
     let first_call = ("first".into(), "check".into());
     assert_eq!(peer.calls(), std::slice::from_ref(&first_call));
+
+    let second = if deferred {
+        second.tool("mcp_search", json!({"query":"second/check"}));
+        server.next().await
+    } else {
+        second
+    };
 
     tokio::time::timeout(WAIT_FOR, policy.set_project(serde_json::from_value(json!({
         "preset":"workspace","rules":[{"action":"mcp","match":"second/check","effect":effect}]
@@ -2253,12 +4973,90 @@ async fn mcp_project_policy_change(effect: &str) {
     assert!(has_tool(&second, "mcp__second__check"));
     second.tool("mcp__second__check", json!({"value":"second result"}));
 
-    if effect == "ask" {
+    let first_approval = if effect == "ask" {
         let scope = persistence::public030::HumanScope030 {
             system_start_id: run.receipt.identity.system_start_id.clone(),
             source: run.capture.source.clone(),
         };
         let ask = pending_ask(&host, &scope).await;
+        assert_eq!(peer.calls(), std::slice::from_ref(&first_call));
+        if scenario == ApprovalScenario::ChangedSchema {
+            peer.set_tools(
+                "second",
+                vec![json!({"name":"check","inputSchema":{
+                    "type":"object","properties":{"value":{"type":"string"}}
+                }})],
+            );
+        }
+        let stalled = (scenario == ApprovalScenario::StopDuringListing)
+            .then(|| peer.stall_next_tool_listing("second"));
+        host.submit_person(HumanSubmission {
+            scope: scope.clone(),
+            request_id: ask.id.clone(),
+            expected_revision: ask.revision,
+            answer: api::HumanAnswer030::Decision {
+                decision: "yes".into(),
+                comment: String::new(),
+            },
+        })
+        .await
+        .unwrap();
+        if let Some(stalled) = stalled {
+            tokio::time::timeout(WAIT_FOR, stalled)
+                .await
+                .unwrap()
+                .unwrap();
+            let finished = tokio::time::timeout(Duration::from_secs(4), async {
+                host.stop(EngineStopRequest {
+                    request_id: "stop-during-mcp-approval-listing".into(),
+                    system_start_id: scope.system_start_id.clone(),
+                    activation_id: None,
+                })
+                .await
+                .unwrap();
+                finish(&host, &run).await
+            })
+            .await
+            .expect("Stop must finish before the pending MCP catalogue request times out");
+            assert_eq!(finished["verdict"], "cancelled");
+            assert_eq!(peer.calls(), [first_call]);
+            assert!(host
+                .humans(scope, None)
+                .await
+                .unwrap()
+                .requests
+                .iter()
+                .all(|request| request.status != "open"));
+            close(&host).await;
+            return;
+        }
+        Some((scope, ask.id))
+    } else {
+        None
+    };
+
+    let next = server.next().await;
+    let next = if scenario == ApprovalScenario::ChangedSchema {
+        assert_eq!(peer.calls(), std::slice::from_ref(&first_call));
+        assert!(next.body["messages"]
+            .to_string()
+            .contains("catalogue changed"));
+        assert!(!has_tool(&next, "mcp__second__check"));
+        let (scope, first_approval) = first_approval.unwrap();
+        let delivery: String = sqlx::query_scalar(
+            "SELECT delivery FROM engine_flow030_human_requests WHERE request_id=?",
+        )
+        .bind(&first_approval)
+        .fetch_one(&host.pool)
+        .await
+        .unwrap();
+        assert_eq!(delivery, "acknowledged");
+        next.tool("mcp_search", json!({"query":"second/check"}));
+        let selected = server.next().await;
+        assert!(has_tool(&selected, "mcp__second__check"));
+        selected.tool("mcp__second__check", json!({"value":"second result"}));
+        let ask = pending_ask(&host, &scope).await;
+        assert_ne!(first_approval, ask.id);
         assert_eq!(peer.calls(), std::slice::from_ref(&first_call));
         host.submit_person(HumanSubmission {
             scope,
@@ -2271,9 +5069,10 @@ async fn mcp_project_policy_change(effect: &str) {
         })
         .await
         .unwrap();
-    }
-
-    let next = server.next().await;
+        server.next().await
+    } else {
+        next
+    };
     let messages = next.body["messages"].as_array().unwrap();
     let tool_result = messages
         .iter()
@@ -2295,9 +5094,390 @@ async fn mcp_project_policy_change(effect: &str) {
         );
         assert_eq!(peer.calls(), [first_call]);
     }
+    let next = if deferred && effect == "deny" {
+        next.tool("mcp_search", json!({"query":"second/check"}));
+        let filtered = server.next().await;
+        assert!(!has_tool(&filtered, "mcp__second__check"));
+        filtered
+    } else {
+        next
+    };
     submit_done(next);
     completed(&finish(&host, &run).await);
     close(&host).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn restart_fences_an_unconfirmed_remote_mcp_effect() {
+    use crate::test_context::mcp::{self, Peer, REQUIREMENTS};
+
+    const ROOT: &str = "ARGENTIC_MCP_CRASH_ROOT";
+    const PROVIDER: &str = "ARGENTIC_MCP_CRASH_PROVIDER";
+    const PEER: &str = "ARGENTIC_MCP_CRASH_PEER";
+    const BOUNDARY: &str = "ARGENTIC_MCP_CRASH_BOUNDARY";
+    const READY: &str = "mcp-dispatch-ready";
+    if let Some(root) = std::env::var_os(ROOT) {
+        let root = PathBuf::from(root);
+        let policy = root.join("policy.json");
+        let mut host = Host::open(
+            &root.join("data"),
+            &root.join("workspace"),
+            &root.join("project"),
+            &policy,
+            &digest(std::fs::read(&policy).unwrap()),
+        )
+        .await
+        .unwrap()
+        .with_argentic(
+            serde_json::from_value(config(&std::env::var(PROVIDER).unwrap(), None)).unwrap(),
+        )
+        .unwrap()
+        .with_argentic_session_checkpoints();
+        host.context =
+            Peer::configure_at(std::env::var(PEER).unwrap().parse().unwrap(), host.context);
+        let hook = match std::env::var(BOUNDARY).unwrap().as_str() {
+            "before" => Some("mcp.dispatch.before"),
+            "schema" => Some("mcp.dispatch.schema"),
+            "intent" => Some("mcp.dispatch.intent"),
+            "after" => None,
+            other => panic!("unexpected crash boundary: {other}"),
+        }
+        .map(|point| host.engine.flow030().install_operator_test_hook(point));
+        start(&host).await;
+        if let Some(hook) = hook {
+            tokio::time::timeout(WAIT_FOR, hook.reached())
+                .await
+                .unwrap();
+            std::fs::write(root.join(READY), []).unwrap();
+        }
+        std::future::pending::<()>().await;
+        return;
+    }
+
+    for (boundary, recorded, delivered) in [
+        ("before", false, false),
+        ("schema", false, false),
+        ("intent", true, false),
+        ("after", true, true),
+    ] {
+        let peer = Peer::start().await;
+        let mut server = Server::start().await;
+        let mut doc = document();
+        doc["projectFormat"] = json!("agsdl-project-1");
+        doc["mcpServers"] = peer.servers();
+        doc["secrets"] = json!({"file":"requirements.json"});
+        doc["agents"]["worker"]["mcpServers"] = json!(["first"]);
+        doc["agents"]["worker"]["permissions"] = json!({"preset":"read-only","rules":[
+            {"action":"mcp","match":"first/blocked","effect":"allow"}
+        ]});
+        doc["flow"] = json!({"entry":"one","steps":{
+            "one":{"type":"agent","agent":"worker","prompt":"Submit the first result","next":"two"},
+            "two":{"type":"agent","agent":"worker","prompt":"Call the remote tool","next":[]}
+        }});
+        let mut fixture = Fixture::new("");
+        fixture.source = fixture._temp.path().join("project");
+        std::fs::create_dir(&fixture.source).unwrap();
+        std::fs::write(fixture.source.join("agsdl.json"), doc.to_string()).unwrap();
+        std::fs::write(fixture.source.join("requirements.json"), REQUIREMENTS).unwrap();
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "standalone::tests::argentic_tests::restart_fences_an_unconfirmed_remote_mcp_effect",
+        ])
+        .env(ROOT, fixture._temp.path())
+        .env(PROVIDER, &server.base_url)
+        .env(PEER, peer.addr.to_string())
+        .env(BOUNDARY, boundary)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+        let initial = server.next().await;
+        let initial_bytes = serde_json::to_vec(&initial.body).unwrap().len();
+        submit_done(initial);
+        let request = server.next().await;
+        let second_bytes = serde_json::to_vec(&request.body).unwrap().len();
+        assert!(request.body["messages"]
+            .to_string()
+            .contains("Submit the first result"));
+        request.tool("mcp__first__blocked", json!({}));
+        // The hook parks before sending. The peer records the effect before parking without a reply.
+        tokio::select! {
+            _ = until(async || {
+                if delivered {
+                    !peer.calls().is_empty()
+                } else {
+                    fixture._temp.path().join(READY).exists()
+                }
+            }) => {}
+            status = child.wait() => panic!("host exited before the {boundary} crash boundary: {status:?}"),
+        }
+        let effect = [("first".into(), "blocked".into())];
+        let expected_effects = &effect[..usize::from(delivered)];
+        assert_eq!(peer.calls(), expected_effects);
+        child.kill().await.unwrap();
+
+        let mut host = open(&fixture, false)
+            .await
+            .with_argentic(server.config(None))
+            .unwrap();
+        host.context = peer.configure(host.context);
+        let capture: String = sqlx::query_scalar(
+            "SELECT capture_json FROM engine_start030_requests WHERE request_id='start'",
+        )
+        .fetch_one(&host.pool)
+        .await
+        .unwrap();
+        let capture: StartCapture030 = serde_json::from_str(&capture).unwrap();
+        let system_id = &capture.identity.system_start_id;
+        let projection = host
+            .projection(
+                api::RuntimeProjectionQuery030 {
+                    system_start_id: system_id.clone(),
+                    source: capture.source.clone(),
+                    snapshot_id: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(projection.verdict.as_deref(), Some("interrupted"));
+        assert!(projection.termination_uncertain);
+        assert!(host.active_runs().await.unwrap().is_empty());
+
+        let checkpoints: Vec<String> = sqlx::query_scalar(
+            "SELECT activation_id FROM engine_argentic_session_checkpoints WHERE system_id=?",
+        )
+        .bind(system_id)
+        .fetch_all(&host.pool)
+        .await
+        .unwrap();
+        assert_eq!(checkpoints.len(), 1);
+        let activation_id = &checkpoints[0];
+        let intents = host.read_agent_mcp_http_intents(system_id).await.unwrap();
+        assert_eq!(intents.len(), usize::from(recorded), "{boundary}");
+        let journal_exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='engine_flow030_agent_mcp_http_intents')",
+        )
+        .fetch_one(&host.pool)
+        .await
+        .unwrap();
+        assert_eq!(journal_exists, recorded, "{boundary}");
+        if let Some(intent) = intents.first() {
+            assert_ne!(intent.activation_id, *activation_id);
+            assert!(uuid::Uuid::parse_str(&intent.attempt_id).is_ok());
+        }
+        assert_eq!(
+            host.read_argentic_session_checkpoint(system_id, activation_id)
+                .await
+                .unwrap_err()
+                .code,
+            "ARGENTIC_SESSION_CHECKPOINT_UNAVAILABLE"
+        );
+        let mut resume_entry = entry().unwrap();
+        resume_entry.delivery_id = "after-mcp-crash".into();
+        let error = host
+            .start_with_argentic_session_checkpoint(
+                "resume-after-mcp-crash".into(),
+                Some(resume_entry),
+                &opt_in(),
+                ArgenticSessionCheckpoint {
+                    system_start_id: system_id.clone(),
+                    activation_id: activation_id.clone(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "ARGENTIC_SESSION_CHECKPOINT_UNAVAILABLE");
+        assert_eq!(host.runs().await.unwrap().len(), 1);
+        assert_eq!(peer.calls(), expected_effects);
+        close(&host).await;
+        mcp::assert_no_secrets(&fixture.data.join("engine.sqlite"));
+        println!(
+            "MCP crash {boundary}: peerEffects={} intents={} journalExists={journal_exists} responseReceived=false terminationUncertain=true resumed=false providerBytes={initial_bytes},{second_bytes}",
+        expected_effects.len(),
+        intents.len(),
+    );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sqlite_full_refuses_first_mcp_dispatch_and_preserves_prior_work() {
+    use crate::test_context::mcp::{self, Peer, REQUIREMENTS};
+
+    async fn page_quota(pool: &SqlitePool, restore: Option<i64>) -> (i64, i64) {
+        // SQLite's page limit applies to the connection. Hold every pool
+        // slot until the same limit has been applied to all of them.
+        let mut connections = Vec::new();
+        for _ in 0..pool.options().get_max_connections() {
+            connections.push(
+                tokio::time::timeout(WAIT_FOR, pool.acquire())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        let first = &mut *connections[0];
+        let before: i64 = sqlx::query_scalar("PRAGMA max_page_count")
+            .fetch_one(&mut *first)
+            .await
+            .unwrap();
+        let limit = if let Some(restore) = restore {
+            restore
+        } else {
+            sqlx::query("VACUUM").execute(&mut *first).await.unwrap();
+            let free: i64 = sqlx::query_scalar("PRAGMA freelist_count")
+                .fetch_one(&mut *first)
+                .await
+                .unwrap();
+            assert_eq!(free, 0);
+            sqlx::query_scalar("PRAGMA page_count")
+                .fetch_one(&mut *first)
+                .await
+                .unwrap()
+        };
+        for connection in &mut connections {
+            let actual: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "PRAGMA max_page_count={limit}"
+            )))
+            .fetch_one(&mut **connection)
+            .await
+            .unwrap();
+            assert_eq!(actual, limit);
+        }
+        (before, limit)
+    }
+
+    let peer = Peer::start().await;
+    let mut server = Server::start().await;
+    let mut doc = document();
+    doc["projectFormat"] = json!("agsdl-project-1");
+    doc["mcpServers"] = peer.servers();
+    doc["secrets"] = json!({"file":"requirements.json"});
+    let worker = &mut doc["agents"]["worker"];
+    worker["mcpServers"] = json!(["first"]);
+    worker["permissions"] = json!({"preset":"read-only","rules":[
+        {"action":"mcp","match":"first/check","effect":"allow"}
+    ]});
+    doc["flow"]["steps"]["read"]
+        .as_object_mut()
+        .unwrap()
+        .remove("instance");
+    let mut fixture = Fixture::new("");
+    fixture.source = fixture._temp.path().join("project");
+    std::fs::create_dir(&fixture.source).unwrap();
+    std::fs::write(fixture.source.join("agsdl.json"), doc.to_string()).unwrap();
+    std::fs::write(fixture.source.join("requirements.json"), REQUIREMENTS).unwrap();
+    let mut host = open(&fixture, false)
+        .await
+        .with_argentic(server.config(None))
+        .unwrap()
+        .with_argentic_session_checkpoints();
+    host.context = peer.configure(host.context);
+    let seed = start(&host).await;
+    server.next().await.tool(
+        "agsdl_submit_result",
+        json!({"results":{"report":{"body":"prior durable result"}}}),
+    );
+    let state = finish(&host, &seed).await;
+    let seed_id = &seed.receipt.identity.system_start_id;
+    let activation_id = state["activations"][0]["id"].as_str().unwrap();
+    let expected = host
+        .read_argentic_session_checkpoint(seed_id, activation_id)
+        .await
+        .unwrap();
+    assert!(serde_json::to_string(&expected)
+        .unwrap()
+        .contains("prior durable result"));
+
+    let mut delivery = entry().unwrap();
+    delivery.delivery_id = "quota-entry".into();
+    let run = host
+        .start_with_harnesses("quota".into(), Some(delivery), &opt_in())
+        .await
+        .unwrap();
+    let request = server.next().await;
+    let call_bytes = serde_json::to_vec(&request.body).unwrap().len();
+    let hook = host
+        .engine
+        .flow030()
+        .install_operator_test_hook("mcp.dispatch.before");
+    request.tool("mcp__first__check", json!({"value":"quota failure"}));
+    tokio::time::timeout(WAIT_FOR, hook.reached())
+        .await
+        .unwrap();
+    let (original_quota, quota) = page_quota(&host.pool, None).await;
+
+    // Measure the exact error from the same DDL and pool used by production.
+    let error = sqlx::query(crate::sqlite::AGENT_MCP_HTTP_INTENTS_SCHEMA)
+        .execute(&host.pool)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.as_database_error().unwrap().code().as_deref(),
+        Some("13")
+    );
+    hook.release();
+    let request = server.next().await;
+    let failure_bytes = serde_json::to_vec(&request.body).unwrap().len();
+    assert!(request.body["messages"]
+        .to_string()
+        .contains("MCP call denied, cancelled or unavailable"));
+    assert!(peer.calls().is_empty());
+    let journal_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='engine_flow030_agent_mcp_http_intents')",
+    ).fetch_one(&host.pool).await.unwrap();
+    assert!(!journal_exists);
+
+    page_quota(&host.pool, Some(original_quota)).await;
+    submit_done(request);
+    assert_eq!(finish(&host, &run).await["verdict"], "succeeded");
+    close(&host).await;
+    drop(host);
+
+    let mut reopened = open(&fixture, false)
+        .await
+        .with_argentic(server.config(None))
+        .unwrap();
+    reopened.context = peer.configure(reopened.context);
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("PRAGMA quick_check")
+            .fetch_one(&reopened.pool)
+            .await
+            .unwrap(),
+        "ok"
+    );
+    assert_eq!(
+        reopened
+            .read_argentic_session_checkpoint(seed_id, activation_id)
+            .await
+            .unwrap(),
+        expected
+    );
+    let mut delivery = entry().unwrap();
+    delivery.delivery_id = "reopened-entry".into();
+    let next = reopened
+        .start_with_harnesses("reopened".into(), Some(delivery), &opt_in())
+        .await
+        .unwrap();
+    server
+        .next()
+        .await
+        .tool("mcp__first__check", json!({"value":"after quota"}));
+    let request = server.next().await;
+    assert!(request.body["messages"].to_string().contains("after quota"));
+    assert_eq!(peer.calls(), [("first".into(), "check".into())]);
+    assert!(reopened
+        .read_agent_mcp_http_intents(&next.receipt.identity.system_start_id)
+        .await
+        .unwrap()
+        .is_empty());
+    submit_done(request);
+    assert_eq!(finish(&reopened, &next).await["verdict"], "succeeded");
+    close(&reopened).await;
+    mcp::assert_no_secrets(&fixture.data.join("engine.sqlite"));
+    println!("MCP SQLite full: sqliteCode=13 pageQuota={quota} effectsUnderQuota=0 effectsAfterReopen=1 priorCheckpointPreserved=true providerBytes={call_bytes},{failure_bytes}");
 }
 
 #[cfg(unix)]
@@ -2329,6 +5509,8 @@ async fn agent_mcp_uses_per_tool_rules_and_joins_after_stop() {
         let mut host = open(&f, false)
             .await
             .with_argentic(server.config(None))
+            .unwrap()
+            .with_max_active_runs(NonZeroU32::MIN)
             .unwrap();
         host.context = peer.configure(host.context);
         let run = start(&host).await;
@@ -2341,6 +5523,32 @@ async fn agent_mcp_uses_per_tool_rules_and_joins_after_stop() {
         let request = server.next().await;
         assert!(request.body["messages"].to_string().contains("denied"));
         assert!(peer.calls().is_empty());
+        let request = if person {
+            request
+        } else {
+            sqlx::query(crate::sqlite::AGENT_MCP_HTTP_INTENTS_SCHEMA)
+                .execute(&host.pool)
+                .await
+                .unwrap();
+            sqlx::query(
+                "CREATE TRIGGER fail_mcp_intent BEFORE INSERT ON engine_flow030_agent_mcp_http_intents
+                 BEGIN SELECT RAISE(ABORT,'injected MCP intent write failure'); END",
+            )
+            .execute(&host.pool)
+            .await
+            .unwrap();
+            request.tool(
+                "mcp__first__check",
+                json!({"value":"must not be dispatched"}),
+            );
+            let request = server.next().await;
+            assert!(peer.calls().is_empty());
+            sqlx::query("DROP TRIGGER fail_mcp_intent")
+                .execute(&host.pool)
+                .await
+                .unwrap();
+            request
+        };
         request.tool("mcp__first__check", json!({"value":"model supplied"}));
         let request = server.next().await;
         assert!(request.body["messages"]
@@ -2369,6 +5577,11 @@ async fn agent_mcp_uses_per_tool_rules_and_joins_after_stop() {
         }
         let request = server.next().await;
         assert_eq!(peer.calls().len(), if person { 2 } else { 1 });
+        assert!(host
+            .read_agent_mcp_http_intents(&scope.system_start_id)
+            .await
+            .unwrap()
+            .is_empty());
         if person {
             request.tool("mcp__first__blocked", json!({}));
             until(async || peer.calls().iter().any(|(_, tool)| tool == "blocked")).await;
@@ -2402,6 +5615,18 @@ async fn agent_mcp_uses_per_tool_rules_and_joins_after_stop() {
                 .await
                 .unwrap();
             assert!(projection.stopping && projection.termination_uncertain);
+            let input = EngineEntry {
+                delivery_id: "overflow-entry".into(),
+                message_json: "{}".into(),
+            };
+            assert_eq!(
+                host.start_with_harnesses("overflow".into(), Some(input), &opt_in())
+                    .await
+                    .unwrap_err()
+                    .code,
+                "RUN_CAPACITY"
+            );
+            assert_eq!(host.runs().await.unwrap().len(), 1);
             host.pool.close().await;
         } else {
             request.tool(
@@ -2754,8 +5979,10 @@ async fn model_reviewer_decides_exact_actions_and_fails_closed() {
             system_start_id: run.receipt.identity.system_start_id.clone(),
             source: run.capture.source.clone(),
         };
-        write_memo(server.next().await);
-        let review = server.next().await;
+        write_memo(server.next_for(&format!("the first turn ({reply})")).await);
+        let review = server
+            .next_for(&format!("the model review ({reply})"))
+            .await;
         assert_eq!(review.body["model"], "reviewer");
         assert!(review.body["tools"].as_array().is_none_or(Vec::is_empty));
         let context: Value =
@@ -2786,7 +6013,11 @@ async fn model_reviewer_decides_exact_actions_and_fails_closed() {
             assert!(!f.workspace.join("memo.txt").exists());
             answer_person(&host, &scope, ask, "yes", "").await;
         }
-        submit_done(server.next().await);
+        submit_done(
+            server
+                .next_for(&format!("the turn after review ({reply})"))
+                .await,
+        );
         completed(&finish(&host, &run).await);
         assert_eq!(f.workspace.join("memo.txt").exists(), approved, "{reply}");
         let events: Vec<String> = sqlx::query_scalar(
@@ -2932,6 +6163,34 @@ async fn argentic_review_reserves_and_charges_shared_tokens() {
         assert!(!f.workspace.join("memo.txt").exists());
         close(&host).await;
     }
+}
+
+#[tokio::test]
+async fn argentic_review_spends_the_same_http_request_allowance() {
+    let mut server = Server::start().await;
+    let (mut doc, cfg) = reviewer_fixture(&server);
+    doc["agents"]["worker"]["harnessSettings"]["maxProviderRequests"] = json!(2);
+    let f = Fixture::new(&doc.to_string());
+    let host = open(&f, true)
+        .await
+        .with_argentic(serde_json::from_value(cfg).unwrap())
+        .unwrap();
+    let run = start(&host).await;
+    server
+        .next()
+        .await
+        .tool("write", json!({"path":"memo.txt","content":"review me"}));
+    let review = server.next().await;
+    assert_eq!(review.body["model"], "reviewer");
+    review.throttle(1, Body::from("retry later"));
+    let state = tokio::select! {
+        _ = server.next() => panic!("the main model and review must share the two attempts"),
+        state = finish(&host, &run) => state,
+    };
+    assert_eq!(state["verdict"], "failed");
+    assert!(!server.has_pending_request());
+    assert!(!f.workspace.join("memo.txt").exists());
+    close(&host).await;
 }
 
 #[tokio::test]
@@ -3267,10 +6526,13 @@ async fn delegate_enforces_deny_and_one_shot_person_approval() {
 
 #[tokio::test]
 async fn delegation_charges_parent_turns_and_tokens() {
-    for max_turns in [2, 3] {
+    for (max_turns, requests) in [(2, None), (3, None), (3, Some(2))] {
         let mut server = Server::start().await;
         let mut doc = delegate_document("allow");
         doc["agents"]["worker"]["harnessSettings"]["maxTurns"] = json!(max_turns);
+        if let Some(requests) = requests {
+            doc["agents"]["worker"]["harnessSettings"]["maxProviderRequests"] = json!(requests);
+        }
         doc["agents"]["worker"]["harnessSettings"]["maxTotalTokens"] = json!(4096);
         doc["agents"]["worker"]["harnessSettings"]["maxOutputTokens"] = json!(4096);
         let f = Fixture::new(&doc.to_string());
@@ -3306,7 +6568,7 @@ async fn delegation_charges_parent_turns_and_tokens() {
             format!("data: {child_reply}\n\ndata: [DONE]\n\n"),
             "text/event-stream",
         );
-        if max_turns == 3 {
+        if max_turns == 3 && requests.is_none() {
             let next = server.next().await;
             assert_eq!(
                 next.body["max_completion_tokens"],
@@ -3324,7 +6586,10 @@ async fn delegation_charges_parent_turns_and_tokens() {
             );
             completed(&finish(&host, &run).await);
         } else {
-            let state = finish(&host, &run).await;
+            let state = tokio::select! {
+                _ = server.next() => panic!("the parent and child must share the work's budget"),
+                state = finish(&host, &run) => state,
+            };
             assert_eq!(state["verdict"], "failed", "{state}");
         }
         close(&host).await;

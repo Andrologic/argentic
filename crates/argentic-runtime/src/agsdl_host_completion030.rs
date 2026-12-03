@@ -241,6 +241,9 @@ pub(crate) async fn execute(
             "Work stopped before check launch",
         ));
     }
+    let owner = tasks
+        .cleanup_owner030(&parent)
+        .map_err(|detail| failure("UNCERTAIN", "completionCheck", &detail))?;
     let child = grant
         .sandbox
         .spawn(
@@ -256,32 +259,31 @@ pub(crate) async fn execute(
     };
     let stop_on_drop = control.stop.clone().drop_guard();
     let (send, receive) = tokio::sync::oneshot::channel();
-    let worker = tokio::spawn(async move {
-        let result = calls::run_command(
-            child,
-            &grant.sandbox,
-            &control,
-            Some((output_limit, Duration::from_millis(limit_ms))),
-        )
-        .await;
-        let joined = matches!(
-            &result.2,
-            PhysicalEvidence::Local {
-                leader_reaped: true,
-                tree_termination_succeeded: true,
-                streams_joined: true,
-                ..
+    owner
+        .spawn(async move {
+            let result = calls::run_command(
+                child,
+                &grant.sandbox,
+                &control,
+                Some((output_limit, Duration::from_millis(limit_ms))),
+            )
+            .await;
+            let joined = matches!(
+                &result.2,
+                PhysicalEvidence::Local {
+                    leader_reaped: true,
+                    tree_termination_succeeded: true,
+                    streams_joined: true,
+                    ..
+                }
+            );
+            let _ = send.send(result);
+            if joined {
+                Ok(())
+            } else {
+                Err("Completion-check physical end is uncertain".into())
             }
-        );
-        let _ = send.send(result);
-        if joined {
-            Ok(())
-        } else {
-            Err("Completion-check physical end is uncertain".into())
-        }
-    });
-    tasks
-        .attach_cleanup030(&parent, worker)
+        })
         .map_err(|detail| failure("UNCERTAIN", "completionCheck", &detail))?;
     drop(db);
     drop(gate);

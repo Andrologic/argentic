@@ -19,7 +19,11 @@ impl Instance<'_> {
         }
 
         let start = self.protected_prefix;
-        let end = self.mission_index.unwrap_or(work.messages.len()).max(start);
+        let end = self
+            .mission
+            .as_ref()
+            .map_or(work.messages.len(), |mission| mission.start)
+            .max(start);
         let old = &work.messages[start..end];
         let mut after_bytes = before_bytes;
         for (index, message) in old.iter().enumerate() {
@@ -33,8 +37,9 @@ impl Instance<'_> {
             if after_bytes <= MAX_HISTORY_BYTES && boundary {
                 let dropped_messages = index + 1;
                 work.messages.drain(start..start + dropped_messages);
-                if let Some(mission) = &mut self.mission_index {
-                    *mission -= dropped_messages;
+                if let Some(mission) = &mut self.mission {
+                    mission.start -= dropped_messages;
+                    mission.end -= dropped_messages;
                 }
                 self.history_end = work.messages.len();
                 return self
@@ -72,7 +77,8 @@ impl Instance<'_> {
             .map(|s| s.message.len() + s.reference.as_ref().map_or(0, String::len) + 32)
             .sum();
         let fixed_bytes = tool_bytes.saturating_add(steer_bytes);
-        let estimate = |messages: &[Message]| estimated_input_tokens(messages, fixed_bytes);
+        let estimate =
+            |messages: &[Message]| estimated_input_tokens(history_bytes(messages), fixed_bytes);
         let before = estimate(&work.messages);
         let Some(window) = self
             .harness
@@ -93,7 +99,7 @@ impl Instance<'_> {
         let ranges = older_ranges(
             &work.messages,
             self.protected_prefix,
-            self.mission_index,
+            self.mission.as_ref(),
             self.correction_start,
             settings.compaction.keep_recent_turns,
         );
@@ -156,13 +162,20 @@ impl Instance<'_> {
                 summarized += range.len();
                 work.messages.splice(range.clone(), [replacement]);
                 let removed = range.len() - 1;
-                for index in [&mut self.mission_index, &mut self.correction_start]
-                    .into_iter()
-                    .flatten()
+                if let Some(mission) = self
+                    .mission
+                    .as_mut()
+                    .filter(|mission| mission.start >= range.end)
                 {
-                    if *index >= range.end {
-                        *index -= removed;
-                    }
+                    mission.start -= removed;
+                    mission.end -= removed;
+                }
+                if let Some(index) = self
+                    .correction_start
+                    .as_mut()
+                    .filter(|index| **index >= range.end)
+                {
+                    *index -= removed;
                 }
                 for (_, later) in &mut candidates[candidate + 1..] {
                     if later.start >= range.end {
@@ -249,7 +262,7 @@ impl Instance<'_> {
                         tool_choice_rejected: None,
                         max_output_tokens: output_tokens,
                         limits,
-                        delivery: Default::default(),
+                        delivery: self.delivery.fresh(),
                     },
                     self.cancel.child_token(),
                 )
@@ -325,7 +338,7 @@ pub(super) fn prefix_len(messages: &[Message]) -> usize {
 fn older_ranges(
     messages: &[Message],
     prefix: usize,
-    mission: Option<usize>,
+    mission: Option<&Range<usize>>,
     correction: Option<usize>,
     recent: usize,
 ) -> Vec<Range<usize>> {
@@ -355,7 +368,9 @@ fn older_ranges(
                 ranges.push(start..index);
             }
             start = exchange.end;
-        } else if Some(index) == mission || matches!(message, Message::System(_)) {
+        } else if mission.is_some_and(|mission| mission.contains(&index))
+            || matches!(message, Message::System(_))
+        {
             if start < index {
                 ranges.push(start..index);
             }
@@ -503,10 +518,8 @@ pub fn history_bytes(messages: &[Message]) -> usize {
     messages.iter().map(message_bytes).sum()
 }
 
-pub(super) fn estimated_input_tokens(messages: &[Message], tool_bytes: usize) -> usize {
-    history_bytes(messages)
-        .saturating_add(tool_bytes)
-        .div_ceil(4)
+pub(super) fn estimated_input_tokens(message_bytes: usize, tool_bytes: usize) -> usize {
+    message_bytes.saturating_add(tool_bytes).div_ceil(4)
 }
 
 pub(super) fn tool_bytes(definitions: &[ToolDefinition]) -> usize {

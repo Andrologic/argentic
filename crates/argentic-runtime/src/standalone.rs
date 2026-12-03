@@ -2,6 +2,7 @@
 //! Loading inputs never starts a provider. Only explicit preflight/Start may
 //! observe a registered harness with the caller's explicit opt-in.
 use crate::{
+    agsdl_host_argentic030::session::{prepare_resume, SessionResume},
     api::{self, HumanSubmission, StartSession, StreamTasks},
     host::{
         ActionPolicyLease, ActionPolicySource, HostContext, HostPolicyLease, PolicyFuture,
@@ -27,10 +28,23 @@ use std::{
     collections::BTreeSet,
     fs::File,
     io::{self, Read},
+    num::{NonZeroU32, NonZeroU64},
     path::{Path, PathBuf},
     sync::{atomic::AtomicBool, Arc, Mutex},
 };
-use tokio::sync::{oneshot, OwnedRwLockReadGuard, RwLock};
+use tokio::sync::{oneshot, OwnedRwLockReadGuard, RwLock, Semaphore};
+
+pub use crate::agsdl_host_argentic030::{
+    publication::ArgenticPublicationIntent, session::ArgenticSessionCheckpoint,
+};
+pub use argentic_harness::tools::PublicationSummary;
+
+/// A durable HTTP tool dispatch intent without locally confirmed settlement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentMcpHttpIntent {
+    pub activation_id: String,
+    pub attempt_id: String,
+}
 
 #[cfg(windows)]
 pub(crate) mod windows_storage;
@@ -374,8 +388,52 @@ pub struct Host {
     context: HostContext,
     database_lock: Arc<Mutex<DatabaseLock>>,
     shutdown_complete: Arc<AtomicBool>,
+    start_slots: Option<Arc<Semaphore>>,
 }
 impl Host {
+    /// Limit outstanding Start attempts, including commit readback and attachment.
+    /// At capacity, a new attempt returns `START_BUSY` before it opens a session.
+    pub fn with_max_in_flight_starts(mut self, limit: NonZeroU32) -> Result<Self> {
+        let slots = limit.get() as usize;
+        if slots > Semaphore::MAX_PERMITS {
+            return Err(failure(
+                "INPUT_LIMIT",
+                "maxInFlightStarts",
+                "Start limit exceeds host capacity",
+            ));
+        }
+        self.start_slots = Some(Arc::new(Semaphore::new(slots)));
+        Ok(self)
+    }
+
+    /// Limit new run admissions before the first reservation. Existing Start
+    /// receipts can still be replayed at capacity. A supervisor with unconfirmed
+    /// termination keeps its slot for this host's lifetime.
+    pub fn with_max_active_runs(self, limit: NonZeroU32) -> Result<Self> {
+        self.engine
+            .flow030()
+            .supervisors
+            .set_max_active_runs(limit.get())?;
+        Ok(self)
+    }
+
+    /// Bounds active native work separately for each newly attached run.
+    pub fn with_max_active_work_per_run(mut self, limit: NonZeroU32) -> Self {
+        self.context = self.context.with_max_active_work_per_run(limit);
+        self
+    }
+
+    /// Limit unprocessed external messages and their payload bytes per run.
+    pub fn with_delivery_backlog_limits(
+        self,
+        messages: NonZeroU32,
+        message_bytes: NonZeroU64,
+    ) -> Result<Self> {
+        self.engine
+            .set_delivery_backlog_limits(messages, message_bytes)?;
+        Ok(self)
+    }
+
     /// Native host configuration, before preflight/Start. Never a document input.
     pub fn with_harnesses(mut self, harnesses: crate::harness::HarnessRegistry030) -> Self {
         self.context = self.context.with_harnesses(harnesses);
@@ -402,6 +460,105 @@ impl Host {
         self.context = self.context.with_mcp_http(authorize);
         self
     }
+    /// Subscribe to best-effort publication reports after the Argentic
+    /// workers join, including when a Stop interrupts the model's turn.
+    pub fn with_argentic_publication_reports(
+        mut self,
+        sender: tokio::sync::mpsc::Sender<crate::host::ArgenticPublicationReport>,
+    ) -> Self {
+        self.context = self.context.with_argentic_publication_reports(sender);
+        self
+    }
+    /// Retain checkpoint candidates for continuous Argentic sessions in the
+    /// private runtime database. Candidates do not resume runs or effects.
+    pub fn with_argentic_session_checkpoints(mut self) -> Self {
+        self.context.argentic_session_checkpoints = true;
+        self
+    }
+
+    /// Read a terminal checkpoint for the current captured source. The
+    /// returned transcript contains workspace data. Reading it does not
+    /// start work, replay effects or import an approval.
+    pub async fn read_argentic_session_checkpoint(
+        &self,
+        system_start_id: &str,
+        activation_id: &str,
+    ) -> Result<Vec<argentic_harness::providers::Message>> {
+        crate::agsdl_host_argentic030::session::read_checkpoint(
+            &self.pool,
+            &self.source().await,
+            system_start_id,
+            activation_id,
+        )
+        .await
+    }
+
+    /// Reads the retained counts for failed workspace publications by this work.
+    /// `None` means this database has no recorded summary for the requested work.
+    pub async fn read_argentic_publication_summary(
+        &self,
+        system_start_id: &str,
+        activation_id: &str,
+    ) -> Result<Option<PublicationSummary>> {
+        let identity = self.current_run_identity(system_start_id).await?;
+        crate::agsdl_host_argentic030::publication::read(&self.pool, &identity, activation_id).await
+    }
+
+    /// Reads the current source's retained MCP HTTP dispatch intents. An intent
+    /// means delivery was possible and the local outcome was not recorded.
+    /// Runs predating intent recording may lack evidence.
+    pub async fn read_agent_mcp_http_intents(
+        &self,
+        system_start_id: &str,
+    ) -> Result<Vec<AgentMcpHttpIntent>> {
+        self.current_run_identity(system_start_id).await?;
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='engine_flow030_agent_mcp_http_intents')",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        if !exists {
+            return Ok(Vec::new());
+        }
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT activation_id,attempt_id FROM engine_flow030_agent_mcp_http_intents
+             WHERE system_id=? ORDER BY activation_id,attempt_id",
+        )
+        .bind(system_start_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(activation_id, attempt_id)| AgentMcpHttpIntent {
+                activation_id,
+                attempt_id,
+            })
+            .collect())
+    }
+
+    async fn current_run_identity(&self, system_start_id: &str) -> Result<FlowIdentity030> {
+        let capture: Option<String> = sqlx::query_scalar(
+            "SELECT capture_json FROM engine_start030_requests WHERE system_id=?",
+        )
+        .bind(system_start_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let capture = capture
+            .map(|raw| serde_json::from_str::<StartCapture030>(&raw))
+            .transpose()?;
+        let source = self.source().await;
+        capture
+            .filter(|capture| capture.source == source)
+            .map(|capture| capture.identity)
+            .ok_or_else(|| {
+                failure(
+                    "CORRELATION",
+                    "projection",
+                    "Run does not belong to the current source",
+                )
+            })
+    }
+
     /// Opens only this runtime's standalone schema. The data directory must be
     /// outside the workspace. One process owns it; a second open is refused.
     /// Fences previous runs and reconciles any persisted whole-run stop.
@@ -547,6 +704,7 @@ impl Host {
             context,
             database_lock: Arc::new(Mutex::new(lock)),
             shutdown_complete: Arc::new(AtomicBool::new(false)),
+            start_slots: None,
         })
     }
     /// Returns the source revision authenticated at open, including exact bytes' digest.
@@ -714,6 +872,15 @@ impl Host {
             .await
     }
 
+    /// Reads workspace publications whose final outcome was not recorded.
+    pub async fn read_argentic_publication_intents(
+        &self,
+        system_start_id: &str,
+    ) -> Result<Vec<ArgenticPublicationIntent>> {
+        let identity = self.current_run_identity(system_start_id).await?;
+        crate::agsdl_host_argentic030::publication::read_intents(&self.pool, &identity).await
+    }
+
     pub async fn preflight_with_harnesses(
         &self,
         entry: Option<&EngineEntry>,
@@ -739,6 +906,42 @@ impl Host {
         entry: Option<EngineEntry>,
         allowed_harnesses: &BTreeSet<String>,
     ) -> Result<RetainedStart030> {
+        self.start_with_context(request_id, entry, allowed_harnesses, None)
+            .await
+    }
+
+    /// Start a new run with conversation context for the first matching
+    /// continuous Argentic instance. The checkpoint must belong to this
+    /// source and the captured scope, policy and harness catalogue must match.
+    /// The work checks the provider credential before sending the transcript.
+    /// Retries with the same request ID must name the same checkpoint.
+    pub async fn start_with_argentic_session_checkpoint(
+        &self,
+        request_id: String,
+        entry: Option<EngineEntry>,
+        allowed_harnesses: &BTreeSet<String>,
+        checkpoint: ArgenticSessionCheckpoint,
+    ) -> Result<RetainedStart030> {
+        self.start_with_context(request_id, entry, allowed_harnesses, Some(checkpoint))
+            .await
+    }
+
+    async fn start_with_context(
+        &self,
+        request_id: String,
+        entry: Option<EngineEntry>,
+        allowed_harnesses: &BTreeSet<String>,
+        checkpoint: Option<ArgenticSessionCheckpoint>,
+    ) -> Result<RetainedStart030> {
+        let permit = self
+            .start_slots
+            .as_ref()
+            .map(|slots| {
+                slots.clone().try_acquire_owned().map_err(|_| {
+                    failure("START_BUSY", "start", "Too many concurrent Start attempts")
+                })
+            })
+            .transpose()?;
         // The worker owns the lock and the Start session through COMMIT and
         // supervisor attachment, even when the caller drops the reply future.
         let owner = Self {
@@ -749,13 +952,21 @@ impl Host {
             context: self.context.clone(),
             database_lock: self.database_lock.clone(),
             shutdown_complete: self.shutdown_complete.clone(),
+            start_slots: None,
         };
         let allowed_harnesses = allowed_harnesses.clone();
         let (mut reply, result) = oneshot::channel();
         tokio::spawn(async move {
             let outcome = owner
-                .start_owned(request_id, entry, &allowed_harnesses, &mut reply)
+                .start_owned(
+                    request_id,
+                    entry,
+                    &allowed_harnesses,
+                    checkpoint,
+                    &mut reply,
+                )
                 .await;
+            drop(permit);
             let _ = reply.send(outcome);
         });
         result.await.map_err(|_| {
@@ -772,6 +983,7 @@ impl Host {
         request_id: String,
         entry: Option<EngineEntry>,
         allowed_harnesses: &BTreeSet<String>,
+        checkpoint: Option<ArgenticSessionCheckpoint>,
         reply: &mut oneshot::Sender<Result<RetainedStart030>>,
     ) -> Result<RetainedStart030> {
         let session = self.engine.begin_start().await?;
@@ -789,6 +1001,7 @@ impl Host {
             capture: Mutex::new(None),
             committing: Mutex::new(None),
             allowed_harnesses,
+            checkpoint,
         };
         let reconciled = if self
             .engine
@@ -807,8 +1020,13 @@ impl Host {
                             .resume_start_reservation(&identity.system_start_id)?;
                         Some(StartOutcome030::Created(retained))
                     }
-                    Some(retained) => Some(StartOutcome030::Replayed(retained)),
-                    None => None,
+                    settled => {
+                        self.engine
+                            .flow030()
+                            .supervisors
+                            .release_unattached_capacity(&identity.system_start_id);
+                        settled.map(StartOutcome030::Replayed)
+                    }
                 };
                 session.commit_acknowledged(&request, &identity);
                 outcome
@@ -853,7 +1071,13 @@ impl Host {
                         settled => {
                             session.fail_reservation(&identity.system_start_id, error.clone());
                             match settled {
-                                Ok(None) => session.commit_acknowledged(&request, &identity),
+                                Ok(None) => {
+                                    self.engine
+                                        .flow030()
+                                        .supervisors
+                                        .release_unattached_capacity(&identity.system_start_id);
+                                    session.commit_acknowledged(&request, &identity);
+                                }
                                 _ => self
                                     .engine
                                     .flow030()
@@ -882,11 +1106,7 @@ impl Host {
         );
         if let Err(e) = matched {
             if fresh {
-                // Release the reservation even if interruption fails.
-                let id = &retained.receipt.identity.system_start_id;
-                let interrupted = session.interrupt_run(&self.pool, id).await;
-                session.fail_reservation(id, e.clone());
-                interrupted?;
+                self.fail_unattached_start(&session, &retained, &e).await?;
             }
             return Err(e);
         }
@@ -902,14 +1122,28 @@ impl Host {
                 )
                 .await
             {
-                let id = &retained.receipt.identity.system_start_id;
-                let interrupted = session.interrupt_run(&self.pool, id).await;
-                session.fail_reservation(id, e.clone());
-                interrupted?;
+                self.fail_unattached_start(&session, &retained, &e).await?;
                 return Err(e);
             }
         }
         Ok(retained)
+    }
+
+    async fn fail_unattached_start(
+        &self,
+        session: &StartSession<'_>,
+        retained: &RetainedStart030,
+        error: &persistence::dto::EngineFailure,
+    ) -> Result<()> {
+        let id = &retained.receipt.identity.system_start_id;
+        let interrupted = session.interrupt_run(&self.pool, id).await;
+        session.fail_reservation(id, error.clone());
+        interrupted?;
+        self.engine
+            .flow030()
+            .supervisors
+            .release_unattached_capacity(id);
+        Ok(())
     }
     /// Captured source identities and receipts, including interrupted earlier runs.
     pub async fn runs(&self) -> Result<Vec<Value>> {
@@ -1010,6 +1244,7 @@ struct Start<'a> {
     capture: Mutex<Option<StartCapture030>>,
     committing: Mutex<Option<FlowIdentity030>>,
     allowed_harnesses: &'a BTreeSet<String>,
+    checkpoint: Option<ArgenticSessionCheckpoint>,
 }
 impl Start<'_> {
     async fn read_settled(&self, request: &EngineStartRequest) -> Result<Option<RetainedStart030>> {
@@ -1088,6 +1323,18 @@ impl StartAuthority030 for Start<'_> {
     fn commit_acknowledged(&self, r: &EngineStartRequest, id: &FlowIdentity030) {
         self.session.commit_acknowledged(r, id)
     }
+    fn verify_retained(&self, capture: &StartCapture030) -> Result<()> {
+        let private: Value = serde_json::from_str(&capture.private_capture_json)?;
+        let retained = SessionResume::from_capture(&private)?;
+        if self.checkpoint.as_ref() != retained.as_ref().map(|resume| &resume.checkpoint) {
+            return Err(failure(
+                "CORRELATION",
+                "requestId",
+                "Conflicting Argentic checkpoint for retained Start request",
+            ));
+        }
+        Ok(())
+    }
     async fn capture(&self, r: &EngineStartRequest) -> Result<StartCapture030> {
         let p = self
             .host
@@ -1105,13 +1352,29 @@ impl StartAuthority030 for Start<'_> {
             .as_str()
             .ok_or_else(|| failure("CORRELATION", "plan", "Compiled plan absent"))?;
         let plan_value: Value = serde_json::from_str(plan)?;
-        let capture=StartCapture030 {
-            identity:FlowIdentity030 {system_start_id:uuid::Uuid::new_v4().to_string(),flow_invocation_id:uuid::Uuid::new_v4().to_string(),snapshot_id:uuid::Uuid::new_v4().to_string(),epoch:uuid::Uuid::new_v4().to_string()},
-            source:inputs.source.clone(),versions:serde_json::from_value(plan_value["versions"].clone())?,authored_source:inputs.opened.authored_json().to_owned(),compiled_plan_json:plan.into(),
-            registry_json:p.result["capturedRegistryJson"].as_str().ok_or_else(||failure("CORRELATION","registry","Captured registry absent"))?.into(),
-            private_capture_json:json!({"format":"macro-native-flow-capture/030","generation":p.generation,
-                "callScopeJson":p.scope.to_string(),"callPermissionsJson":p.permissions.to_string(),"nativeCatalogueJson":p.observation.to_string(),
-                "displayCardsJson":"[]","associations":r.associations,"entryUnassessed":p.result["entryValidation"]["unassessed"]}).to_string(),
+        let mut private = json!({"format":"macro-native-flow-capture/030","generation":p.generation,
+            "callScopeJson":p.scope.to_string(),"callPermissionsJson":p.permissions.to_string(),"nativeCatalogueJson":p.observation.to_string(),
+            "displayCardsJson":"[]","associations":r.associations,"entryUnassessed":p.result["entryValidation"]["unassessed"]});
+        if let Some(checkpoint) = &self.checkpoint {
+            let resume = prepare_resume(&self.host.pool, &r.source, &private, checkpoint).await?;
+            private[SessionResume::CAPTURE_KEY] = serde_json::to_value(resume)?;
+        }
+        let capture = StartCapture030 {
+            identity: FlowIdentity030 {
+                system_start_id: uuid::Uuid::new_v4().to_string(),
+                flow_invocation_id: uuid::Uuid::new_v4().to_string(),
+                snapshot_id: uuid::Uuid::new_v4().to_string(),
+                epoch: uuid::Uuid::new_v4().to_string(),
+            },
+            source: inputs.source.clone(),
+            versions: serde_json::from_value(plan_value["versions"].clone())?,
+            authored_source: inputs.opened.authored_json().to_owned(),
+            compiled_plan_json: plan.into(),
+            registry_json: p.result["capturedRegistryJson"]
+                .as_str()
+                .ok_or_else(|| failure("CORRELATION", "registry", "Captured registry absent"))?
+                .into(),
+            private_capture_json: private.to_string(),
         };
         start030::validate_capture(r, &capture)?;
         *self
@@ -1169,6 +1432,11 @@ impl StartAuthority030 for Start<'_> {
         _: &EngineStartRequest,
         c: &StartCapture030,
     ) -> Result<()> {
+        self.host
+            .engine
+            .flow030()
+            .supervisors
+            .check_active_capacity()?;
         self.session.bind_capture_tx(db, c).await
     }
 }
@@ -1359,9 +1627,180 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn start_burst_is_bounded_until_a_detached_start_attaches() {
+        let f = Fixture::new(WAIT);
+        let host = f
+            .open()
+            .await
+            .unwrap()
+            .with_max_in_flight_starts(NonZeroU32::MIN)
+            .unwrap();
+        let hook = host
+            .engine
+            .flow030()
+            .install_operator_test_hook("start.attach");
+        let mut pending = Box::pin(host.start("saved".into(), entry(), false));
+        tokio::select! {
+            _ = hook.reached() => (),
+            result = &mut pending => panic!("Start returned before attachment: {result:?}"),
+        }
+        drop(pending);
+        let started = tokio::time::Instant::now();
+        let burst = futures::future::join_all(
+            (0..64).map(|id| host.start(format!("busy-{id}"), entry(), false)),
+        );
+        for result in tokio::time::timeout(std::time::Duration::from_secs(3), burst)
+            .await
+            .unwrap()
+        {
+            assert_eq!(result.unwrap_err().code, "START_BUSY");
+        }
+        let refuse_ms = started.elapsed().as_millis();
+        assert_eq!(
+            host.start("saved".into(), entry(), false)
+                .await
+                .unwrap_err()
+                .code,
+            "START_BUSY"
+        );
+        assert_eq!(host.runs().await.unwrap().len(), 1);
+        hook.release();
+        let retained = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                match host.start("saved".into(), entry(), false).await {
+                    Err(error) if error.code == "START_BUSY" => tokio::task::yield_now().await,
+                    result => break result.unwrap(),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(host.runs().await.unwrap().len(), 1);
+        let id = retained.receipt.identity.system_start_id;
+        assert_eq!(host.active_runs().await.unwrap(), std::slice::from_ref(&id));
+        host.shutdown(&[id]).await.unwrap();
+        host.close().await.unwrap();
+        println!("start burst: admitted=1 refused=64 refusalMs={refuse_ms} retained=1");
+    }
+
+    #[tokio::test]
+    async fn run_capacity_holds_through_start_and_releases_at_supervisor_completion() {
+        let fixture = Fixture::new(WAIT);
+        let host = fixture
+            .open()
+            .await
+            .unwrap()
+            .with_max_active_runs(NonZeroU32::MIN)
+            .unwrap();
+        let runtime = host.engine.flow030();
+        let attach = runtime.install_operator_test_hook("start.attach");
+        let start_run = |key: String| {
+            let entry = EngineEntry {
+                delivery_id: format!("entry-{key}"),
+                message_json: "{}".into(),
+            };
+            host.start(key, Some(entry), false)
+        };
+        let mut first = Box::pin(start_run("first".into()));
+        tokio::select! {
+            _ = attach.reached() => (),
+            result = &mut first => panic!("Start returned before attachment: {result:?}"),
+        }
+        let deadline = std::time::Duration::from_secs(8);
+        let started = tokio::time::Instant::now();
+        let overflow =
+            futures::future::join_all((0..16).map(|id| start_run(format!("overflow-{id}"))));
+        for result in tokio::time::timeout(deadline, overflow).await.unwrap() {
+            assert_eq!(result.unwrap_err().code, "RUN_CAPACITY");
+        }
+        let refuse_ms = started.elapsed().as_millis();
+        let replay = start_run("first".into()).await.unwrap();
+        assert_eq!(host.runs().await.unwrap().len(), 1);
+        attach.release();
+        assert_eq!(first.await.unwrap().receipt, replay.receipt);
+        let id = replay.receipt.identity.system_start_id;
+
+        let finish = runtime.install_operator_test_hook("supervisor.finish");
+        let stop_started = tokio::time::Instant::now();
+        let request = EngineStopRequest {
+            request_id: "stop-first".into(),
+            system_start_id: id,
+            activation_id: None,
+        };
+        let mut stop = Box::pin(host.stop(request));
+        tokio::time::timeout(deadline, async {
+            tokio::select! {
+                _ = finish.reached() => (),
+                result = &mut stop => panic!("Stop returned before completion: {result:?}"),
+            }
+        })
+        .await
+        .unwrap();
+        assert!(host.active_runs().await.unwrap().is_empty());
+        assert_eq!(
+            start_run("overflow-0".into()).await.unwrap_err().code,
+            "RUN_CAPACITY"
+        );
+        finish.release();
+        tokio::time::timeout(deadline, stop).await.unwrap().unwrap();
+        let stop_ms = stop_started.elapsed().as_millis();
+        let next = start_run("overflow-0".into()).await.unwrap();
+        assert_eq!(host.runs().await.unwrap().len(), 2);
+        host.shutdown(&[next.receipt.identity.system_start_id])
+            .await
+            .unwrap();
+        host.close().await.unwrap();
+        println!(
+            "run capacity: capacity=1 refused=16 refusalMs={refuse_ms} stopMs={stop_ms} retained=2"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_capacity_is_returned_after_start_commit_rolls_back() {
+        let fixture = Fixture::new(WAIT);
+        let host = fixture
+            .open()
+            .await
+            .unwrap()
+            .with_max_active_runs(NonZeroU32::MIN)
+            .unwrap();
+        sqlx::raw_sql(
+            "CREATE TABLE commit_fixture_parent(id INTEGER PRIMARY KEY);
+             CREATE TABLE commit_fixture_child(parent INTEGER NOT NULL
+                 REFERENCES commit_fixture_parent(id) DEFERRABLE INITIALLY DEFERRED);
+             CREATE TRIGGER break_start_commit AFTER INSERT ON engine_start030_requests
+             BEGIN INSERT INTO commit_fixture_child VALUES (1); END;",
+        )
+        .execute(&host.pool)
+        .await
+        .unwrap();
+        let error = host
+            .start("rollback".into(), entry(), false)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "UNCERTAIN");
+        assert!(host.runs().await.unwrap().is_empty());
+        sqlx::query("DROP TRIGGER break_start_commit")
+            .execute(&host.pool)
+            .await
+            .unwrap();
+        let run = host.start("rollback".into(), entry(), false).await.unwrap();
+        assert_eq!(host.runs().await.unwrap().len(), 1);
+        host.shutdown(&[run.receipt.identity.system_start_id])
+            .await
+            .unwrap();
+        host.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn start_retry_reconciles_after_commit_and_readback_fail() {
         let f = Fixture::new(WAIT);
-        let host = f.open().await.unwrap();
+        let host = f
+            .open()
+            .await
+            .unwrap()
+            .with_max_active_runs(NonZeroU32::MIN)
+            .unwrap();
         let commit = host
             .engine
             .flow030()
@@ -1385,6 +1824,13 @@ mod tests {
 
         let recorded = host.runs().await.unwrap();
         assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            host.start("separate".into(), entry(), false)
+                .await
+                .unwrap_err()
+                .code,
+            "RUN_CAPACITY"
+        );
         let mut wrong = entry().unwrap();
         wrong.message_json = "{} ".into();
         assert!(host

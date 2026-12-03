@@ -1,7 +1,7 @@
 //! Production human waits and the flow-owned monotone clock.
 use crate::{
     agsdl_host::HostState,
-    agsdl_host_flow030::{self as flow, NativeFlowInspection030},
+    agsdl_host_flow030::{self as flow, NativeDispatchInspection030},
     agsdl_host_runtime030::{HostExecutor030, RuntimeClock030},
     persistence::{
         failure,
@@ -25,7 +25,7 @@ impl HostExecutor030 for HumanExecutor030 {
     fn start(
         &self,
         app: HostState,
-        inspection: NativeFlowInspection030,
+        inspection: NativeDispatchInspection030,
         effect: FlowEffect030,
         _cancel: CancellationToken,
     ) -> BoxFuture<'static, Result<Option<crate::agsdl_host_call_executor030::StartedCall030>>>

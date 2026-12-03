@@ -1,8 +1,8 @@
 use crate::{
     agsdl_host_action_approval030::permits_model_review,
     harness::{
-        AgentOperator030, CommandApprovals030, FlowWorkAttempt030, Respond030, RespondArgentic030,
-        WorkEventSink030,
+        AgentOperator030, CommandApprovals030, FlowWorkAttempt030, PrepareAction030, Respond030,
+        RespondArgentic030, WorkEventSink030,
     },
     persistence::{failure, Result},
 };
@@ -100,7 +100,7 @@ impl ModelReviewer {
                         tool_choice_rejected: None,
                         max_output_tokens: REVIEW_OUTPUT_TOKENS,
                         limits,
-                        delivery: Default::default(),
+                        delivery: reservation.delivery(),
                     },
                     cancel.child_token(),
                 )
@@ -209,14 +209,44 @@ impl CommandApprovals030 for ModelReviewer {
     fn answer_argentic<'a>(
         &'a self,
         work: &'a FlowWorkAttempt030,
+        payload: Value,
+        cancel: &'a CancellationToken,
+        respond: RespondArgentic030<'a>,
+    ) -> BoxFuture<'a, Result<()>> {
+        self.review_action(work, payload, cancel, None, respond)
+    }
+
+    fn answer_prepared<'a>(
+        &'a self,
+        work: &'a FlowWorkAttempt030,
+        payload: Value,
+        cancel: &'a CancellationToken,
+        prepare: PrepareAction030<'a>,
+        respond: Respond030<'a>,
+    ) -> BoxFuture<'a, Result<()>> {
+        self.review_action(
+            work,
+            payload,
+            cancel,
+            Some(prepare),
+            Box::new(move |source| respond(source.is_some())),
+        )
+    }
+}
+
+impl ModelReviewer {
+    fn review_action<'a>(
+        &'a self,
+        work: &'a FlowWorkAttempt030,
         mut payload: Value,
         cancel: &'a CancellationToken,
+        prepare: Option<PrepareAction030<'a>>,
         respond: RespondArgentic030<'a>,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let native = &payload["nativeRequest"];
             let method = native["method"].as_str().unwrap_or_default();
-            let (decision, source) = if !permits_model_review(native) {
+            let (decision, source) = if prepare.is_some() || !permits_model_review(native) {
                 (Verdict::Escalate, "personFloor")
             } else if let Some(verdict) = self.verdict(&payload, cancel).await {
                 (verdict, "model")
@@ -272,15 +302,24 @@ impl CommandApprovals030 for ModelReviewer {
                 allowed = yes;
                 respond(yes.then_some(approved_by))
             });
-            let result = match (decision, &self.person) {
-                (Verdict::Approve, _) => {
+            let result = match (decision, &self.person, prepare) {
+                (Verdict::Approve, _, None) => {
                     payload["reviewer"] = json!("model");
                     self.authorization
                         .answer_model(work, payload, &self.operator, cancel, respond)
                         .await
                 }
-                (Verdict::Escalate, Some(person)) => {
+                (Verdict::Escalate, Some(person), None) => {
                     person.answer(work, payload, cancel, respond).await
+                }
+                (Verdict::Escalate, Some(person), Some(prepare)) => {
+                    // Reborrow the preparation for this delivery so the
+                    // response can record its decision in the local journal.
+                    let prepare: PrepareAction030<'_> =
+                        Box::new(move || Box::pin(async move { prepare().await }));
+                    person
+                        .answer_prepared(work, payload, cancel, prepare, respond)
+                        .await
                 }
                 _ => respond(false).await,
             };

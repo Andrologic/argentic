@@ -1,13 +1,17 @@
 //! Filtered per-work MCP sessions. The Codex adapter also uses a private loopback listener.
-use crate::{agsdl_host_action_approval030::CommandApprovals030, harness::AgentWork030};
+use crate::{
+    agsdl_host_action_approval030::{CommandApprovals030, PrepareAction030, Respond030},
+    harness::AgentWork030,
+};
 use crate::{
     agsdl_host_call_executor030::{agent_mcp_grant, mcp_server, remote_mcp, NoHuman},
     agsdl_host_calls::{raw_mcp, CallIdentity, Control, PhysicalEvidence},
     agsdl_host_flow030::FlowWorkAttempt030,
     host::{HostContext, HostPolicyLease, ProjectPolicyLease},
     permissions::{
-        evaluate_effective, evaluate_requested, may_equip_mcp, normalize_requested, ActionRequest,
-        Effect, ExecutionPurpose, PathContext,
+        evaluate_effective, evaluate_requested, may_equip_mcp, normalize_requested,
+        requested_may_equip_mcp, ActionRequest, Effect, EffectivePolicy, ExecutionPurpose,
+        PathContext,
     },
     persistence::{failure, Result},
 };
@@ -20,6 +24,7 @@ use axum::{
     Json, Router,
 };
 use serde_json::{json, Value};
+use sqlx::Connection;
 use std::{
     collections::BTreeMap,
     sync::{
@@ -72,6 +77,7 @@ struct Bridge {
     host: HostContext,
     project_id: String,
     paths: PathContext,
+    captured_policy: EffectivePolicy,
     remote_tool_budget: Option<Duration>,
     approvals: Option<Arc<dyn CommandApprovals030>>,
     admission: crate::agsdl_host_flow030::operator030::AgentOperator030,
@@ -80,12 +86,83 @@ struct Bridge {
 
 struct Upstream {
     session: Mutex<UpstreamSession>,
-    tools: BTreeMap<String, (Effect, Value)>,
+    tools: ToolCatalogue,
     identity: CallIdentity,
 }
 
+type ToolCatalogue = BTreeMap<String, (Effect, Value)>;
+
+#[derive(Default)]
+struct CatalogueBudget {
+    tools: usize,
+    bytes: usize,
+}
+
+fn tool_effect(
+    policy: &EffectivePolicy,
+    server: &str,
+    tool: &str,
+    has_approval: bool,
+    missing_approval: MissingApproval,
+) -> Result<Option<Effect>> {
+    let request = ActionRequest::Mcp {
+        server: server.to_owned(),
+        tool: Some(tool.to_owned()),
+    };
+    let decision = evaluate_effective(policy, &request, ExecutionPurpose::Agent)
+        .map_err(|_| mcp_error("MCP_TOOL_LIST", "MCP tool name or schema is invalid"))?;
+    match decision.effect {
+        Effect::Deny => Ok(None),
+        Effect::Ask if !has_approval => match missing_approval {
+            MissingApproval::OmitTool => Ok(None),
+            MissingApproval::FailDiscovery => Err(mcp_error(
+                "MCP_APPROVAL_UNAVAILABLE",
+                "Host MCP action approvals are unavailable",
+            )),
+        },
+        effect => Ok(Some(effect)),
+    }
+}
+
+fn admit_catalogue(
+    policy: &EffectivePolicy,
+    server: &str,
+    listed: Vec<Value>,
+    has_approval: bool,
+    missing_approval: MissingApproval,
+    budget: &mut CatalogueBudget,
+) -> Result<ToolCatalogue> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut catalogue = BTreeMap::new();
+    for tool in listed {
+        let invalid = || mcp_error("MCP_TOOL_LIST", "MCP tool name or schema is invalid");
+        let name = tool["name"].as_str().ok_or_else(invalid)?;
+        if !seen.insert(name.to_owned()) || !tool["inputSchema"].is_object() {
+            return Err(invalid());
+        }
+        let Some(effect) = tool_effect(policy, server, name, has_approval, missing_approval)?
+        else {
+            continue;
+        };
+        budget.tools += 1;
+        budget.bytes += tool.to_string().len();
+        if budget.tools > MAX_CATALOGUE_TOOLS || budget.bytes > MAX_CATALOGUE_BYTES {
+            return Err(mcp_error(
+                "MCP_TOOL_LIST",
+                "The combined MCP tool catalogue exceeds the provider input bound",
+            ));
+        }
+        catalogue.insert(name.to_owned(), (effect, tool));
+    }
+    Ok(catalogue)
+}
+
 enum Dispatch {
-    HandedOff(raw_mcp::PendingToolCall, Option<Instant>),
+    HandedOff {
+        pending: raw_mcp::PendingToolCall,
+        deadline: Option<Instant>,
+        intent: Option<String>,
+    },
     BudgetExpired(Value),
     StdioDeliveryTimedOut,
 }
@@ -160,8 +237,7 @@ impl Equipment {
             String::new(),
         );
         let result = async {
-            let mut catalogue_tools = 0;
-            let mut catalogue_bytes = 0;
+            let mut budget = CatalogueBudget::default();
             for name in agent["mcpServers"].as_array().into_iter().flatten() {
                 let name = name.as_str().ok_or_else(|| {
                     mcp_error("MCP_CORRELATION", "Invalid captured MCP server name")
@@ -204,48 +280,14 @@ impl Equipment {
                     .list_tools(&NoHuman, &upstream.identity, &control)
                     .await
                     .map_err(transport_error)?;
-                let mut seen = std::collections::BTreeSet::new();
-                for tool in listed {
-                    let invalid =
-                        || mcp_error("MCP_TOOL_LIST", "MCP tool name or schema is invalid");
-                    let tool_name = tool["name"].as_str().ok_or_else(invalid)?;
-                    if !seen.insert(tool_name.to_owned()) || !tool["inputSchema"].is_object() {
-                        return Err(invalid());
-                    }
-                    let request = ActionRequest::Mcp {
-                        server: name.to_owned(),
-                        tool: Some(tool_name.to_owned()),
-                    };
-                    let decision =
-                        evaluate_effective(&work.policy, &request, ExecutionPurpose::Agent)
-                            .map_err(|_| invalid())?;
-                    match decision.effect {
-                        Effect::Deny => continue,
-                        Effect::Ask if state.approvals.is_none() => match missing_approval {
-                            MissingApproval::OmitTool => continue,
-                            MissingApproval::FailDiscovery => {
-                                return Err(mcp_error(
-                                    "MCP_APPROVAL_UNAVAILABLE",
-                                    "Host MCP action approvals are unavailable",
-                                ));
-                            }
-                        },
-                        Effect::Allow | Effect::Ask => {}
-                    }
-                    catalogue_tools += 1;
-                    catalogue_bytes += tool.to_string().len();
-                    if catalogue_tools > MAX_CATALOGUE_TOOLS
-                        || catalogue_bytes > MAX_CATALOGUE_BYTES
-                    {
-                        return Err(mcp_error(
-                            "MCP_TOOL_LIST",
-                            "The combined MCP tool catalogue exceeds the provider input bound",
-                        ));
-                    }
-                    upstream
-                        .tools
-                        .insert(tool_name.to_owned(), (decision.effect, tool));
-                }
+                upstream.tools = admit_catalogue(
+                    &work.policy,
+                    name,
+                    listed,
+                    state.approvals.is_some(),
+                    missing_approval,
+                    &mut budget,
+                )?;
             }
             Ok(())
         }
@@ -271,13 +313,90 @@ impl Equipment {
         })
     }
 
-    pub(crate) async fn call(&self, server: &str, tool: &str, arguments: Value) -> Option<Value> {
+    pub(crate) fn has_servers(&self) -> bool {
+        !self.state.upstreams.is_empty()
+    }
+
+    pub(crate) async fn search_tools(
+        &self,
+        only_server: Option<&str>,
+        matches: impl Fn(&str, &str, &Value) -> bool,
+        limit: usize,
+    ) -> Result<Vec<(String, String, Value)>> {
+        let mut budget = CatalogueBudget::default();
+        let mut results = Vec::new();
+        let control = self.state.control();
+        for (server, upstream) in &self.state.upstreams {
+            if only_server.is_some_and(|name| !server.eq_ignore_ascii_case(name)) {
+                continue;
+            }
+            let (ceiling, project) = tokio::select! {
+                biased;
+                error = control.cancelled() => return Err(transport_error(error)),
+                result = self.state.host.lock_ceiling_and_project(&self.state.project_id) => result?,
+            };
+            let invalid = |_| mcp_error("MCP_POLICY", "Invalid current MCP policy");
+            if !requested_may_equip_mcp(ceiling.permissions(), server).map_err(invalid)?
+                || !requested_may_equip_mcp(&project.agsdl_host_permissions, server)
+                    .map_err(invalid)?
+            {
+                continue;
+            }
+            drop((ceiling, project));
+            drop(self.state.admit(&control).await?);
+            let listed = {
+                let mut session = tokio::select! {
+                    biased;
+                    error = control.cancelled() => return Err(transport_error(error)),
+                    guard = upstream.session.lock() => guard,
+                };
+                let Some(wire) = session.wire.as_mut() else {
+                    continue;
+                };
+                wire.list_tools(&NoHuman, &upstream.identity, &control)
+                    .await
+                    .map_err(transport_error)?
+            };
+            let admitted = admit_catalogue(
+                &self.state.captured_policy,
+                server,
+                listed,
+                self.state.approvals.is_some(),
+                MissingApproval::OmitTool,
+                &mut budget,
+            )?;
+            for (name, (effect, definition)) in admitted {
+                if results.len() == limit || !matches(server, &name, &definition) {
+                    continue;
+                }
+                let (live, _) = tokio::select! {
+                    biased;
+                    error = control.cancelled() => return Err(transport_error(error)),
+                    policy = lock_tool_policy(&self.state.host, &self.state.project_id, &self.state.paths, server, &name, effect) => policy?,
+                };
+                if live == Effect::Allow || (live == Effect::Ask && self.state.approvals.is_some())
+                {
+                    results.push((server.clone(), name, definition));
+                }
+            }
+        }
+        Ok(results)
+    }
+
+    pub(crate) async fn call(
+        &self,
+        server: &str,
+        tool: &str,
+        arguments: Value,
+        selected: Option<(&Value, &AtomicBool)>,
+    ) -> Option<Value> {
         let upstream = self.state.upstreams.get(server)?;
         self.state
             .call(
                 upstream,
                 server,
                 &json!({"name":tool,"arguments":arguments}),
+                selected,
             )
             .await
     }
@@ -469,6 +588,7 @@ impl Bridge {
                 .expect("captured agent policy")
                 .context()
                 .clone(),
+            captured_policy: work.policy.clone(),
             remote_tool_budget,
             approvals,
             admission: work.operator.clone(),
@@ -506,7 +626,31 @@ impl Bridge {
             .and_then(|budget| Instant::now().checked_add(budget));
         #[cfg(test)]
         self.admission.test_yield("mcp.dispatch.before").await;
-        let pending = match wire.dispatch_tool(tool, args, control, deadline).await {
+        let intent = wire.is_remote().then(|| uuid::Uuid::new_v4().to_string());
+        let handoff_deadline = Instant::now() + raw_mcp::TOOL_HANDOFF_TIMEOUT;
+        let preparation = intent.as_deref().map(|intent| raw_mcp::PrepareHttpHandoff {
+            deadline: handoff_deadline,
+            record: Box::pin(async move {
+                self.record_http_intent(intent).await.map_err(|_| {
+                    crate::agsdl_host_calls::CallError::new(
+                        "MCP_INTENT_UNAVAILABLE",
+                        "Could not record the MCP HTTP tool dispatch",
+                    )
+                })?;
+                #[cfg(test)]
+                self.admission.test_yield("mcp.dispatch.intent").await;
+                Ok(())
+            }),
+        });
+        let sent = wire
+            .dispatch_tool(tool, args, control, deadline, preparation)
+            .await;
+        if sent.is_err() && !wire.tool_in_flight() {
+            if let Some(intent) = &intent {
+                self.clear_http_intent(intent, handoff_deadline).await;
+            }
+        }
+        let pending = match sent {
             Ok(pending) => pending,
             Err(error) if error.code == raw_mcp::TOOL_BUDGET_EXPIRED => {
                 return Ok(Dispatch::BudgetExpired(self.budget_expired(wire)));
@@ -525,7 +669,65 @@ impl Bridge {
         };
         #[cfg(test)]
         self.admission.test_yield("mcp.dispatch.handed_off").await;
-        Ok(Dispatch::HandedOff(pending, deadline))
+        Ok(Dispatch::HandedOff {
+            pending,
+            deadline,
+            intent,
+        })
+    }
+
+    async fn record_http_intent(&self, intent: &str) -> Result<()> {
+        let pool = self.admission.work_store();
+        let mut connection = pool.acquire().await?;
+        sqlx::query("PRAGMA synchronous=FULL")
+            .execute(&mut *connection)
+            .await?;
+        let mut tx = connection.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query(crate::sqlite::AGENT_MCP_HTTP_INTENTS_SCHEMA)
+            .execute(&mut *tx)
+            .await?;
+        #[cfg(test)]
+        self.admission.test_yield("mcp.dispatch.schema").await;
+        let identity = self.work.identity();
+        let inserted = sqlx::query(
+            "INSERT INTO engine_flow030_agent_mcp_http_intents
+                (system_id,invocation_id,activation_id,attempt_id)
+             SELECT system_id,invocation_id,?,?
+             FROM engine_flow030_owners WHERE system_id=? AND invocation_id=?
+                AND owner_epoch=? AND generation=? AND status='live'",
+        )
+        .bind(&self.work.work().activation_id)
+        .bind(intent)
+        .bind(&identity.system_start_id)
+        .bind(&identity.flow_invocation_id)
+        .bind(&self.work.owner().owner_epoch)
+        .bind(self.work.generation())
+        .execute(&mut *tx)
+        .await?;
+        if inserted.rows_affected() != 1 {
+            return Err(mcp_error(
+                "MCP_INTENT_UNAVAILABLE",
+                "Remote MCP work is no longer live",
+            ));
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn clear_http_intent(&self, intent: &str, deadline: Instant) {
+        let pool = self.admission.work_store();
+        let identity = self.work.identity();
+        let clear = sqlx::query(
+            "DELETE FROM engine_flow030_agent_mcp_http_intents
+             WHERE system_id=? AND invocation_id=? AND activation_id=? AND attempt_id=?",
+        )
+        .bind(&identity.system_start_id)
+        .bind(&identity.flow_invocation_id)
+        .bind(&self.work.work().activation_id)
+        .bind(intent)
+        .execute(&pool);
+        // A failed cleanup leaves conservative evidence. It does not retry the tool.
+        let _ = tokio::time::timeout_at(deadline, clear).await;
     }
 
     fn stop_if_remote_uncertain(&self, session: &raw_mcp::Session) -> bool {
@@ -547,11 +749,54 @@ impl Bridge {
         mcp_tool_error(message)
     }
 
-    async fn call(&self, upstream: &Upstream, server: &str, params: &Value) -> Option<Value> {
+    async fn matches_selection(
+        &self,
+        upstream: &Upstream,
+        session: &mut UpstreamSession,
+        tool: &str,
+        (advertised, stale): (&Value, &AtomicBool),
+        control: &Control,
+    ) -> bool {
+        let Ok(admission) = self.admit(control).await else {
+            return false;
+        };
+        drop(admission);
+        let Some(wire) = session.wire.as_mut() else {
+            return false;
+        };
+        let listed = wire.list_tools(&NoHuman, &upstream.identity, control).await;
+        let matches = listed.is_ok_and(|tools| {
+            let mut matching = tools.iter().filter(|definition| definition["name"] == tool);
+            matching.next() == Some(advertised) && matching.next().is_none()
+        });
+        if !matches {
+            stale.store(true, Ordering::Relaxed);
+        }
+        matches
+    }
+
+    async fn call(
+        &self,
+        upstream: &Upstream,
+        server: &str,
+        params: &Value,
+        selected: Option<(&Value, &AtomicBool)>,
+    ) -> Option<Value> {
         let control = self.control();
         control.check().ok()?;
         let tool = params["name"].as_str()?;
-        let (effect, _) = upstream.tools.get(tool)?;
+        let effect = if selected.is_some() {
+            tool_effect(
+                &self.captured_policy,
+                server,
+                tool,
+                self.approvals.is_some(),
+                MissingApproval::OmitTool,
+            )
+            .ok()??
+        } else {
+            upstream.tools.get(tool)?.0
+        };
         let arguments = params
             .get("arguments")
             .cloned()
@@ -571,10 +816,38 @@ impl Bridge {
         if wire.tool_in_flight() || wire.guard_secrets(&arguments_json).is_err() {
             return None;
         }
+        let current_policy = || {
+            lock_tool_policy(
+                &self.host,
+                &self.project_id,
+                &self.paths,
+                server,
+                tool,
+                effect,
+            )
+        };
+        if let Some(selection @ (_, stale)) = selected {
+            let (live, leases) = tokio::select! {
+                biased;
+                _ = self.stop.cancelled() => return None,
+                policy = current_policy() => policy.ok()?,
+            };
+            if live == Effect::Deny || (live == Effect::Ask && self.approvals.is_none()) {
+                stale.store(true, Ordering::Relaxed);
+                return None;
+            }
+            drop(leases);
+            if !self
+                .matches_selection(upstream, &mut session, tool, selection, &control)
+                .await
+            {
+                return Some(stale_selection());
+            }
+        }
         let (effect, policy) = tokio::select! {
             biased;
             _ = self.stop.cancelled() => return None,
-            policy = lock_tool_policy(&self.host, &self.project_id, &self.paths, server, tool, *effect) => policy.ok()?,
+            policy = current_policy() => policy.ok()?,
         };
         if effect == Effect::Deny {
             return None;
@@ -592,22 +865,52 @@ impl Bridge {
                 "method":"mcp/tool/requestApproval",
                 "params":{"reason":format!("Allow MCP tool {server}/{tool}?"),"server":server,"tool":tool,"arguments":arguments}
             }});
-            let answer = approvals.answer(
-                &self.work,
-                payload,
-                &self.stop,
-                Box::new(move |yes| {
+            // The preparation and delivery callbacks share this owned session.
+            // Only a successful refresh unlocks a selected tool for delivery.
+            let session = std::sync::Mutex::new(Some((session, selected.is_none())));
+            let slot = &session;
+            let prepare = selected.map(|selection| -> PrepareAction030<'_> {
+                Box::new(move || {
                     Box::pin(async move {
-                        // The broker holds the policy lease and Stop's gate
-                        // while handing off the approved request.
-                        if yes {
+                        let Some((mut session, _)) = slot.lock().unwrap().take() else {
+                            return false;
+                        };
+                        let Ok((live, leases)) = current_policy().await else {
+                            return false;
+                        };
+                        drop(leases);
+                        if live == Effect::Deny {
+                            selection.1.store(true, Ordering::Relaxed);
+                            return false;
+                        }
+                        let ready = self
+                            .matches_selection(upstream, &mut session, tool, selection, control)
+                            .await;
+                        *slot.lock().unwrap() = Some((session, ready));
+                        ready
+                    })
+                })
+            });
+            let respond: Respond030<'_> = Box::new(move |yes| {
+                Box::pin(async move {
+                    // The broker holds the policy lease and Stop's gate for the
+                    // final handoff. No catalogue round trip runs under that gate.
+                    if yes {
+                        let prepared = slot.lock().unwrap().take();
+                        if let Some((mut session, true)) = prepared {
                             let dispatch = self.dispatch(&mut session, tool, args, control).await?;
                             let _ = handed_off.send((session, dispatch));
                         }
-                        Ok(())
-                    })
-                }),
-            );
+                    }
+                    Ok(())
+                })
+            });
+            let answer = match prepare {
+                Some(prepare) => {
+                    approvals.answer_prepared(&self.work, payload, &self.stop, prepare, respond)
+                }
+                None => approvals.answer(&self.work, payload, &self.stop, respond),
+            };
             #[cfg(test)]
             let answer = async {
                 let result = answer.await;
@@ -623,6 +926,9 @@ impl Bridge {
             // acknowledgement. Hold the session lock until both futures settle.
             let (answer, received) = tokio::join!(answer, reply);
             answer.ok()?;
+            if selected.is_some_and(|(_, stale)| stale.load(Ordering::Relaxed)) {
+                return Some(stale_selection());
+            }
             let (_session, reply) = received?;
             return reply;
         }
@@ -646,8 +952,12 @@ impl Bridge {
         dispatch: Dispatch,
         control: &Control,
     ) -> Option<Value> {
-        let (pending, deadline) = match dispatch {
-            Dispatch::HandedOff(pending, deadline) => (pending, deadline),
+        let (pending, deadline, intent) = match dispatch {
+            Dispatch::HandedOff {
+                pending,
+                deadline,
+                intent,
+            } => (pending, deadline, intent),
             Dispatch::BudgetExpired(error) => return Some(error),
             Dispatch::StdioDeliveryTimedOut => return Some(self.retirement_result(session).await),
         };
@@ -666,6 +976,12 @@ impl Bridge {
         } else {
             result.await
         };
+        if let Some(intent) = &intent {
+            if !wire.tool_in_flight() {
+                self.clear_http_intent(intent, Instant::now() + raw_mcp::TOOL_HANDOFF_TIMEOUT)
+                    .await;
+            }
+        }
         match receipt {
             Ok(receipt) => serde_json::from_str(&receipt.raw_result_json).ok(),
             Err(error) if stdio_delivery_timed_out(wire, &error) => {
@@ -701,6 +1017,12 @@ fn stdio_delivery_timed_out(
 
 fn mcp_tool_error(message: &str) -> Value {
     json!({"isError":true,"content":[{"type":"text","text":message}]})
+}
+
+fn stale_selection() -> Value {
+    mcp_tool_error(
+        "MCP tool catalogue changed or is unavailable. Search again before calling this tool.",
+    )
 }
 
 async fn lock_tool_policy(
@@ -782,7 +1104,7 @@ async fn handle(
         "resources/list" => Some(json!({"resources":[]})),
         "resources/templates/list" => Some(json!({"resourceTemplates":[]})),
         "prompts/list" => Some(json!({"prompts":[]})),
-        "tools/call" => Some(state.call(upstream, &server, &message["params"]).await
+        "tools/call" => Some(state.call(upstream, &server, &message["params"], None).await
             .unwrap_or_else(|| json!({"isError":true,"content":[{"type":"text","text":"MCP call refused or unavailable"}]}))),
         _ => None,
     };
@@ -863,6 +1185,7 @@ pub(crate) async fn call_test_session(
             upstream,
             "issues",
             &json!({"name":"check","arguments":arguments}),
+            None,
         )
         .await;
     let retired = {

@@ -48,6 +48,10 @@ struct PendingSteer {
 }
 
 impl Port {
+    pub(super) fn attempt(&self) -> &FlowWorkAttempt030 {
+        &self.0.attempt
+    }
+
     pub(super) fn new(
         events: WorkEventSink030,
         work: &AgentWork030,

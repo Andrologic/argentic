@@ -1,6 +1,9 @@
 //! Private SQL-only evidence for path failures. Never accepts helper/IPC events.
 use super::*;
-use crate::persistence::flow030::{reduce, Activation030, Failure030, FlowIdentity030};
+use crate::persistence::{
+    flow030::{reduce, Activation030, Failure030, FlowIdentity030},
+    flow_store030,
+};
 
 pub(super) enum PathFailureOrigin030 {
     AgentWork,
@@ -403,13 +406,19 @@ pub(super) async fn verify_reduced_failure_tx(
             .ok_or(StoreError030::Authority)?;
         require(
             row.try_get::<&str, _>("event_id")? == event.event_id
-                && record.event_json == raw
-                && record.receipt == receipt,
+                && flow_store030::retained_event_matches(record, raw, &receipt)?,
         )?;
         let transition = reduce(&plan, &state, &event).map_err(|_| StoreError030::Authority)?;
         require(transition.receipt == receipt)?;
         found += transition.effects.iter().filter(|e| *e == failure).count();
         state = transition.state;
+        if flow_store030::is_input_event_fingerprint(&record.event_json) {
+            state
+                .events
+                .get_mut(&event.event_id)
+                .ok_or(StoreError030::Authority)?
+                .event_json = record.event_json.clone();
+        }
     }
     require(found == 1 && state == *retained)
 }

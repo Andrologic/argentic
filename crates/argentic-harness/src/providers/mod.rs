@@ -15,7 +15,14 @@ pub use http::HttpClient;
 pub use openai_responses::OpenAiResponses;
 pub use reasoning::{reasoning_capability, ReasoningCapability};
 
-use std::{collections::VecDeque, str::FromStr, sync::Mutex};
+use std::{
+    collections::VecDeque,
+    str::FromStr,
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Arc, Mutex,
+    },
+};
 
 use async_trait::async_trait;
 use futures::{stream, stream::BoxStream};
@@ -258,14 +265,69 @@ pub enum DeliveryStatus {
     Accepted,
 }
 
+/// A request allowance shared across the native works of one host run.
+#[derive(Clone)]
+pub struct RunRequestBudget(Arc<Mutex<u32>>);
+
+impl RunRequestBudget {
+    pub fn new(limit: std::num::NonZeroU32) -> Self {
+        Self(Arc::new(Mutex::new(limit.get())))
+    }
+}
+
 /// Reports whether the provider received this turn, independently of whether
 /// the response body succeeds. Once accepted, later errors cannot undo it.
 #[derive(Clone, Default)]
-pub struct DeliveryProgress(tokio::sync::watch::Sender<DeliveryStatus>);
+pub struct DeliveryProgress {
+    status: tokio::sync::watch::Sender<DeliveryStatus>,
+    remaining_attempts: Option<Arc<AtomicU32>>,
+    run_attempts: Option<RunRequestBudget>,
+}
 
 impl DeliveryProgress {
+    pub(crate) fn with_attempts(
+        remaining_attempts: Option<Arc<AtomicU32>>,
+        run_attempts: Option<RunRequestBudget>,
+    ) -> Self {
+        Self {
+            remaining_attempts,
+            run_attempts,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn fresh(&self) -> Self {
+        Self::with_attempts(self.remaining_attempts.clone(), self.run_attempts.clone())
+    }
+
+    pub(super) fn limits_attempts(&self) -> bool {
+        self.remaining_attempts.is_some() || self.run_attempts.is_some()
+    }
+
+    pub(super) fn charge_attempt(&self) -> Result<(), ProviderError> {
+        let mut run = self
+            .run_attempts
+            .as_ref()
+            .map(|budget| budget.0.lock().map_err(|_| ProviderError::RequestLimit))
+            .transpose()?;
+        if run.as_deref() == Some(&0) {
+            return Err(ProviderError::RequestLimit);
+        }
+        if let Some(remaining) = &self.remaining_attempts {
+            remaining
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                    value.checked_sub(1)
+                })
+                .map_err(|_| ProviderError::RequestLimit)?;
+        }
+        if let Some(remaining) = run.as_deref_mut() {
+            *remaining -= 1;
+        }
+        Ok(())
+    }
+
     pub fn report(&self, status: DeliveryStatus) {
-        self.0.send_if_modified(|current| {
+        self.status.send_if_modified(|current| {
             if *current == DeliveryStatus::Accepted || *current == status {
                 return false;
             }
@@ -275,12 +337,12 @@ impl DeliveryProgress {
     }
 
     pub fn status(&self) -> DeliveryStatus {
-        *self.0.borrow()
+        *self.status.borrow()
     }
 
     pub(crate) async fn accepted(&self) {
         let _ = self
-            .0
+            .status
             .subscribe()
             .wait_for(|status| *status == DeliveryStatus::Accepted)
             .await;
@@ -354,6 +416,8 @@ pub enum ProviderError {
     Stream { status: u16, message: &'static str },
     #[error("Provider turn deadline exceeded")]
     TurnTimeout,
+    #[error("Provider request budget exhausted")]
+    RequestLimit,
     #[error("Provider turn response byte budget exceeded")]
     ResponseTooLarge,
     #[error("Provider request cancelled")]
@@ -454,4 +518,44 @@ fn emit_items(
     }
     output.push_back(Chunk::End { finish, usage });
     Ok(())
+}
+
+#[cfg(test)]
+mod request_budget_tests {
+    use super::*;
+
+    #[test]
+    fn simultaneous_works_share_the_run_limit_without_spending_rejected_attempts() {
+        let run = RunRequestBudget::new(std::num::NonZeroU32::MIN.saturating_add(2));
+        let depleted_work =
+            DeliveryProgress::with_attempts(Some(Arc::new(AtomicU32::new(0))), Some(run.clone()));
+        assert_eq!(
+            depleted_work.charge_attempt(),
+            Err(ProviderError::RequestLimit)
+        );
+
+        let barrier = std::sync::Barrier::new(8);
+        let accepted = AtomicU32::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    let work = Arc::new(AtomicU32::new(1));
+                    let delivery =
+                        DeliveryProgress::with_attempts(Some(work.clone()), Some(run.clone()));
+                    barrier.wait();
+                    match delivery.charge_attempt() {
+                        Ok(()) => {
+                            accepted.fetch_add(1, Ordering::Relaxed);
+                            assert_eq!(work.load(Ordering::Relaxed), 0);
+                        }
+                        Err(error) => {
+                            assert_eq!(error, ProviderError::RequestLimit);
+                            assert_eq!(work.load(Ordering::Relaxed), 1);
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(accepted.load(Ordering::Relaxed), 3);
+    }
 }

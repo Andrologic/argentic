@@ -7,7 +7,7 @@ use serde_json::Value;
 use std::{
     collections::BTreeMap,
     future::Future,
-    num::NonZeroU64,
+    num::{NonZeroU32, NonZeroU64},
     path::{Path, PathBuf},
     pin::Pin,
     sync::Arc,
@@ -104,6 +104,15 @@ pub type McpHttpAuthorizer = dyn Fn(
     + Send
     + Sync;
 
+/// File publication failures observed after the Argentic workers have joined.
+/// Details can contain workspace paths and belong in an operator-only sink.
+#[derive(Debug)]
+pub struct ArgenticPublicationReport {
+    pub system_start_id: String,
+    pub activation_id: String,
+    pub failures: argentic_harness::tools::PublicationFailures,
+}
+
 #[derive(Clone)]
 pub struct HostContext {
     root: PathBuf,
@@ -114,6 +123,9 @@ pub struct HostContext {
     mcp_secrets: Option<Arc<McpSecretProvider>>,
     mcp_http: Option<Arc<McpHttpAuthorizer>>,
     remote_mcp_tool_budget_ms: NonZeroU64,
+    pub(crate) max_active_work_per_run: Option<NonZeroU32>,
+    argentic_publication_reports: Option<tokio::sync::mpsc::Sender<ArgenticPublicationReport>>,
+    pub(crate) argentic_session_checkpoints: bool,
 }
 impl HostContext {
     pub(crate) const DEFAULT_REMOTE_MCP_TOOL_BUDGET_MS: NonZeroU64 =
@@ -129,10 +141,20 @@ impl HostContext {
             mcp_secrets: None,
             mcp_http: None,
             remote_mcp_tool_budget_ms: Self::DEFAULT_REMOTE_MCP_TOOL_BUDGET_MS,
+            max_active_work_per_run: None,
+            argentic_publication_reports: None,
+            argentic_session_checkpoints: false,
         }
     }
     pub fn with_harnesses(mut self, harnesses: crate::harness::HarnessRegistry030) -> Self {
         self.harnesses = harnesses;
+        self
+    }
+
+    /// Bounds active native agent, call and approval work in each run.
+    /// Unclaimed Starts wait in the outbox until the supervisor retires work.
+    pub fn with_max_active_work_per_run(mut self, limit: NonZeroU32) -> Self {
+        self.max_active_work_per_run = Some(limit);
         self
     }
     pub fn harnesses(&self) -> &crate::harness::HarnessRegistry030 {
@@ -166,6 +188,37 @@ impl HostContext {
     pub fn with_mcp_http(mut self, authorize: Arc<McpHttpAuthorizer>) -> Self {
         self.mcp_http = Some(authorize);
         self
+    }
+    /// Opt in to publication reports. A full or closed channel never delays
+    /// Stop or grants authority to replay a write.
+    pub fn with_argentic_publication_reports(
+        mut self,
+        sender: tokio::sync::mpsc::Sender<ArgenticPublicationReport>,
+    ) -> Self {
+        self.argentic_publication_reports = Some(sender);
+        self
+    }
+
+    pub(crate) fn report_argentic_publication(
+        &self,
+        attempt: &crate::agsdl_host_flow030::FlowWorkAttempt030,
+        report: &argentic_harness::r#loop::RunReport,
+    ) {
+        let Some(sender) = &self.argentic_publication_reports else {
+            return;
+        };
+        let Ok(permit) = sender.try_reserve() else {
+            return;
+        };
+        let failures = report.publication_failures();
+        if failures.reports.is_empty() && failures.omitted == 0 {
+            return;
+        }
+        permit.send(ArgenticPublicationReport {
+            system_start_id: attempt.identity().system_start_id.clone(),
+            activation_id: attempt.work().activation_id.clone(),
+            failures,
+        });
     }
     /// Sets the remote MCP machine budget in milliseconds for work without an
     /// authored timeoutMs. The default is 60 seconds.

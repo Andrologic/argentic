@@ -11,6 +11,8 @@ use std::{
 use serde::Serialize;
 use tempfile::NamedTempFile;
 
+use super::mutation::FailedPublication;
+
 const MAX_LINES: usize = 2000;
 const MAX_BYTES: usize = 50 * 1024;
 const MAX_ARTIFACT_BYTES_PER_WORK: usize = 64 * 1024 * 1024;
@@ -108,6 +110,13 @@ impl PublicationReportStore {
             .unwrap_or_else(|error| error.into_inner())
             .clone()
     }
+
+    pub(crate) fn summary(&self) -> PublicationSummary {
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .summary
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -121,6 +130,15 @@ pub struct PublicationFailures {
     pub reports: Vec<PublicationFailure>,
     pub omitted: usize,
     bytes: usize,
+    summary: PublicationSummary,
+}
+
+/// Counts from failed workspace publications, including details that exceeded the report budget.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PublicationSummary {
+    pub failed_operations: i64,
+    pub applied_changes: i64,
+    pub planned_changes: i64,
 }
 
 impl ToolOutput {
@@ -136,12 +154,18 @@ impl ToolOutput {
         self.publication_failures.clone()
     }
 
-    pub(super) fn publication_error(&self, call_id: &str, mut detail: String) -> String {
+    pub(super) fn publication_error(&self, call_id: &str, failure: FailedPublication) -> String {
+        let FailedPublication {
+            mut detail,
+            applied,
+            planned,
+            ..
+        } = failure;
         let screened = self.screen_publication_field(&detail);
         if let Some(replacement) = screened {
             detail = replacement.into();
         }
-        self.record_publication_failure(call_id, &detail);
+        self.record_publication_failure(call_id, &detail, applied, planned);
         const NOTE: &str = "\n[See the work's publication report for the full list if retained.]";
         if detail.len() > MAX_BYTES {
             detail.truncate(preview_end(&detail, MAX_LINES - 1, MAX_BYTES - NOTE.len()));
@@ -157,16 +181,30 @@ impl ToolOutput {
             .map(|_| "[Publication detail removed]")
     }
 
-    fn record_publication_failure(&self, call_id: &str, detail: &str) {
+    fn record_publication_failure(
+        &self,
+        call_id: &str,
+        detail: &str,
+        applied: usize,
+        planned: usize,
+    ) {
         let Some(failures) = &self.publication_failures else {
             return;
         };
         let mut failures = failures.0.lock().unwrap_or_else(|error| error.into_inner());
+        let summary = &mut failures.summary;
+        summary.failed_operations = summary.failed_operations.saturating_add(1);
+        summary.applied_changes = summary
+            .applied_changes
+            .saturating_add(i64::try_from(applied).unwrap_or(i64::MAX));
+        summary.planned_changes = summary
+            .planned_changes
+            .saturating_add(i64::try_from(planned).unwrap_or(i64::MAX));
         let bytes = failures
             .bytes
             .saturating_add(call_id.len() + detail.len() + 64);
         if bytes > MAX_ARTIFACT_BYTES_PER_WORK {
-            failures.omitted += 1;
+            failures.omitted = failures.omitted.saturating_add(1);
             return;
         }
         failures.bytes = bytes;
@@ -326,17 +364,38 @@ mod tests {
         let worker = output.clone();
         drop(output);
         let detail = format!("Partial publication\n{}", "é".repeat(MAX_BYTES));
-        let preview = worker.publication_error("patch", detail.clone());
+        let failure = |detail, applied, planned| FailedPublication {
+            detail,
+            applied,
+            planned,
+            durability_uncertain: false,
+        };
+        let preview = worker.publication_error("patch", failure(detail.clone(), 1, 2));
         assert!(preview.len() <= MAX_BYTES);
         assert!(preview.contains("full list"));
-        let secret = worker.publication_error("patch-secret", format!("{detail}{KEY}"));
+        let secret =
+            worker.publication_error("patch-secret", failure(format!("{detail}{KEY}"), 0, 1));
         assert_eq!(secret, "[Publication detail removed]");
+        store
+            .0
+            .lock()
+            .map_err(|_| io::Error::other("publication report store is poisoned"))?
+            .bytes = MAX_ARTIFACT_BYTES_PER_WORK;
+        worker.publication_error("patch-omitted", failure("unretained".into(), 2, 3));
         drop(worker);
         let retained = store.snapshot();
         assert_eq!(retained.reports[0].call_id, "patch");
         assert_eq!(retained.reports[0].detail, detail);
         assert_eq!(retained.reports[1].detail, secret);
-        assert_eq!(retained.omitted, 0);
+        assert_eq!(retained.omitted, 1);
+        assert_eq!(
+            store.summary(),
+            PublicationSummary {
+                failed_operations: 3,
+                applied_changes: 3,
+                planned_changes: 6,
+            }
+        );
         Ok(())
     }
 

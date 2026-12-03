@@ -111,6 +111,9 @@ impl ResolvedHumanDecision030 {
     pub(crate) fn resolution(&self) -> &Value {
         &self.resolution
     }
+    pub(crate) fn permits_delivery(&self) -> bool {
+        self.resolution["expired"] != true && self.resolution["answer"]["decision"] == "yes"
+    }
     #[cfg(test)]
     pub(crate) fn payload(&self) -> &Value {
         &self.payload
@@ -1493,14 +1496,11 @@ impl HumanBroker030 {
         self.reserve_resolution(&mut tx, &decision.request_id)
             .await?;
         tx.commit().await?;
+        drop(connection);
         lease.ensure_live()?;
         #[cfg(test)]
         let gate = host.flow030().track_mcp_gate(gate);
-        deliver(
-            decision.resolution["expired"] != true
-                && decision.resolution["answer"]["decision"] == "yes",
-        )
-        .await?;
+        deliver(decision.permits_delivery()).await?;
         drop(gate);
         drop(lease);
         self.acknowledge(host, decision).await

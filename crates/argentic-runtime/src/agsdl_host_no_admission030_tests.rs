@@ -744,7 +744,8 @@ async fn exercise(mode: u8) {
             .unwrap();
         assert_eq!(count, 0);
         let tasks = crate::tasks::StreamTasks::default();
-        let mut dropped = None;
+        let request_id = format!("flow030:system:{}", start.start_effect_id);
+        let mut cleanup = None;
         if mode == 2 {
             struct OnDrop(Option<tokio::sync::oneshot::Sender<()>>);
             impl Drop for OnDrop {
@@ -757,26 +758,38 @@ async fn exercise(mode: u8) {
             let (started, ready) = tokio::sync::oneshot::channel();
             let (finished, confirmed) = tokio::sync::oneshot::channel();
             tasks
-                .start(
-                    format!("flow030:system:{}", start.start_effect_id),
-                    async move {
-                        let _guard = OnDrop(Some(finished));
-                        let _ = started.send(());
-                        std::future::pending::<()>().await;
-                    },
-                )
+                .start(request_id.clone(), async move {
+                    let _guard = OnDrop(Some(finished));
+                    let _ = started.send(());
+                    std::future::pending::<()>().await;
+                })
                 .unwrap();
             ready.await.unwrap();
-            dropped = Some(confirmed);
+            let (release, wait) = tokio::sync::oneshot::channel();
+            tasks
+                .attach_cleanup030(
+                    &request_id,
+                    tokio::spawn(async move { wait.await.map_err(|error| error.to_string()) }),
+                )
+                .unwrap();
+            cleanup = Some((confirmed, release));
         }
-        assert!(
-            crate::agsdl_host_stop030::reconcile(&runtime, &pool, &tasks, &control)
-                .await
-                .unwrap()
-        );
-        if let Some(confirmed) = dropped {
-            confirmed.await.unwrap();
-        }
+        let mut recovery = Box::pin(crate::agsdl_host_stop030::reconcile(
+            &runtime, &pool, &tasks, &control,
+        ));
+        let deadline = std::time::Duration::from_secs(5);
+        tokio::time::timeout(deadline, async {
+            if let Some((confirmed, release)) = cleanup {
+                tokio::select! {
+                    result = &mut recovery => panic!("Stop returned before joining cleanup: {result:?}"),
+                    dropped = confirmed => dropped.unwrap(),
+                }
+                assert!(futures::poll!(&mut recovery).is_pending());
+                release.send(()).unwrap();
+            }
+            assert!(recovery.await.unwrap());
+        }).await.unwrap();
+        assert!(tasks.start(request_id, async {}).is_err());
         return;
     }
     sqlx::query("CREATE TRIGGER reject_proof BEFORE INSERT ON engine_flow030_no_admissions BEGIN SELECT RAISE(ABORT,'test rollback'); END")
@@ -1362,7 +1375,7 @@ async fn dispatch_stop_waits_for_registered_cleanup_and_rejects_late_result() {
         wait_cleanup.await.map_err(|error| error.to_string())?;
         Ok(())
     });
-    tasks.attach_test_cleanup030(&request_id, cleanup).unwrap();
+    tasks.attach_cleanup030(&request_id, cleanup).unwrap();
     let stop_future = crate::agsdl_host_dispatch030::dispatch_stop_work030(
         &host, &pool, &tasks, &owner, &effect, &attempt,
     );
@@ -2249,7 +2262,7 @@ async fn exercise_real_group_stop(revoke_during_join: bool) {
     ready.await.unwrap();
     let (release, wait) = tokio::sync::oneshot::channel::<()>();
     tasks
-        .attach_test_cleanup030(
+        .attach_cleanup030(
             &request_id,
             tokio::spawn(async move {
                 wait.await.map_err(|e| e.to_string())?;

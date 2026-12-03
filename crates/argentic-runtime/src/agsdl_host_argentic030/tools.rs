@@ -7,7 +7,14 @@ use futures::FutureExt;
 use serde::{ser::SerializeMap, Deserialize, Serialize, Serializer};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, panic::AssertUnwindSafe, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    panic::AssertUnwindSafe,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
 use tokio::sync::{Mutex, OnceCell};
 use tokio_util::sync::CancellationToken;
 
@@ -24,6 +31,7 @@ pub(super) struct Tools {
     loaded: Mutex<BTreeMap<String, LoadedSkill>>,
     setup: Mutex<Option<Setup>>,
     mcp: OnceCell<McpTools>,
+    deferred: Option<std::sync::Mutex<DeferredCatalogue>>,
     failure: std::sync::Mutex<Option<crate::persistence::dto::EngineFailure>>,
     cancel: CancellationToken,
     credential: Option<String>,
@@ -43,6 +51,36 @@ struct McpTool {
     server: String,
     name: String,
     definition: ToolDefinition,
+}
+
+#[derive(Default)]
+struct DeferredCatalogue {
+    pending: Option<Vec<Arc<SelectedTool>>>,
+    shown: Vec<Arc<SelectedTool>>,
+}
+
+struct SelectedTool {
+    tool: McpTool,
+    advertised: Value,
+    stale: AtomicBool,
+}
+
+const MCP_SEARCH: &str = "mcp_search";
+const MCP_SEARCH_LIMIT: usize = 4;
+const MCP_DESCRIPTION_BYTES: usize = 768;
+
+fn search_definition() -> ToolDefinition {
+    ToolDefinition {
+        name: MCP_SEARCH.into(),
+        description: "Find up to four MCP tools by name, description, or exact server/tool. Matching tool schemas become available in the next request. Search again if a tool disappears or changes.".into(),
+        parameters: json!({"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false}),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SearchArguments {
+    query: String,
 }
 
 fn mcp_alias(server: &str, tool: &str) -> String {
@@ -216,9 +254,16 @@ impl Tools {
         setup: futures::future::BoxFuture<'static, HostResult<Equipment>>,
         cancel: CancellationToken,
         credential: Option<String>,
+        defer_mcp_tools: bool,
     ) -> Self {
         let discovery = async move {
             let equipment = setup.await?;
+            if defer_mcp_tools {
+                return Ok(McpTools {
+                    equipment,
+                    catalogue: BTreeMap::new(),
+                });
+            }
             match Self::catalogue_mcp(&equipment) {
                 Ok(catalogue) => Ok(McpTools {
                     equipment,
@@ -253,6 +298,7 @@ impl Tools {
                 future,
             })),
             mcp: OnceCell::new(),
+            deferred: defer_mcp_tools.then(std::sync::Mutex::default),
             failure: std::sync::Mutex::new(None),
             cancel,
             credential,
@@ -298,6 +344,71 @@ impl Tools {
             );
         }
         Ok(mcp)
+    }
+
+    async fn search_mcp(&self, mcp: &McpTools, arguments: &str) -> Result<Page, String> {
+        let deferred = self.deferred.as_ref().ok_or("MCP search is unavailable")?;
+        let args: SearchArguments =
+            serde_json::from_str(arguments).map_err(|_| "Invalid MCP search arguments")?;
+        let query = args.query.trim().to_ascii_lowercase();
+        if query.is_empty() || query.len() > 256 {
+            return Err("The MCP search query must contain between 1 and 256 bytes".into());
+        }
+        let matches = |server: &str, name: &str, tool: &Value| {
+            let matched = if query.contains('/') {
+                format!("{server}/{name}").eq_ignore_ascii_case(&query)
+            } else {
+                name.to_ascii_lowercase().contains(&query)
+                    || tool["description"].as_str().is_some_and(|description| {
+                        description.to_ascii_lowercase().contains(&query)
+                    })
+            };
+            matched
+                && !self
+                    .credential
+                    .as_deref()
+                    .is_some_and(|key| contains_credential(&tool.to_string(), key))
+        };
+        let mut results = Vec::new();
+        let only_server = query.split_once('/').map(|(server, _)| server);
+        for (server, name, advertised) in mcp
+            .equipment
+            .search_tools(only_server, matches, MCP_SEARCH_LIMIT)
+            .await
+            .map_err(|error| error.code)?
+        {
+            let alias = mcp_alias(&server, &name);
+            let description = advertised["description"].as_str().unwrap_or_default();
+            let mut description = format!(
+                "MCP {server}/{name}. {}",
+                &description[..description.floor_char_boundary(MCP_DESCRIPTION_BYTES)]
+            );
+            description.truncate(description.floor_char_boundary(MCP_DESCRIPTION_BYTES));
+            results.push(Arc::new(SelectedTool {
+                tool: McpTool {
+                    server,
+                    name,
+                    definition: ToolDefinition {
+                        name: alias,
+                        description,
+                        parameters: advertised["inputSchema"].clone(),
+                    },
+                },
+                advertised,
+                stale: AtomicBool::new(false),
+            }));
+        }
+        let aliases: Vec<_> = results
+            .iter()
+            .map(|selected| &selected.tool.definition.name)
+            .collect();
+        let text = json!({"matchingTools":aliases,"note":"Matching tool schemas are available in the next request."}).to_string();
+        deferred.lock().unwrap().pending = Some(results);
+        Ok(Page {
+            text,
+            next_cursor: None,
+            overflow: None,
+        })
     }
 
     fn catalogue(&self) -> Vec<Value> {
@@ -351,12 +462,40 @@ impl Extensions for Tools {
     }
 
     fn definitions(&self) -> Vec<ToolDefinition> {
+        if let Some(deferred) = &self.deferred {
+            if !self
+                .mcp
+                .get()
+                .is_some_and(|mcp| mcp.equipment.has_servers())
+            {
+                return Vec::new();
+            }
+            let mut catalogue = deferred.lock().unwrap();
+            if let Some(next) = catalogue.pending.take() {
+                catalogue.shown = next;
+            }
+            catalogue
+                .shown
+                .retain(|selected| !selected.stale.load(Ordering::Relaxed));
+            return std::iter::once(search_definition())
+                .chain(
+                    catalogue
+                        .shown
+                        .iter()
+                        .map(|selected| selected.tool.definition.clone()),
+                )
+                .collect();
+        }
         self.mcp
             .get()
             .into_iter()
             .flat_map(|mcp| mcp.catalogue.values())
             .map(|tool| tool.definition.clone())
             .collect()
+    }
+
+    fn definitions_change_between_turns(&self) -> bool {
+        self.deferred.is_some()
     }
 
     async fn execute(
@@ -374,15 +513,39 @@ impl Extensions for Tools {
                 return Err("MCP arguments contain a configured provider credential".into());
             }
             let mcp = self.mcp.get().ok_or("MCP equipment is unavailable")?;
-            let tool = mcp
-                .catalogue
-                .get(&call.name)
-                .ok_or("Unknown or denied MCP tool")?;
+            if call.name == MCP_SEARCH {
+                return self.search_mcp(mcp, &call.arguments).await;
+            }
+            let selection = self.deferred.as_ref().and_then(|deferred| {
+                deferred
+                    .lock()
+                    .unwrap()
+                    .shown
+                    .iter()
+                    .find(|selected| {
+                        selected.tool.definition.name == call.name
+                            && !selected.stale.load(Ordering::Relaxed)
+                    })
+                    .cloned()
+            });
+            let tool = if self.deferred.is_some() {
+                &selection
+                    .as_ref()
+                    .ok_or("Search for this MCP tool before calling it")?
+                    .tool
+            } else {
+                mcp.catalogue
+                    .get(&call.name)
+                    .ok_or("Unknown or denied MCP tool")?
+            };
             let arguments =
                 serde_json::from_str(&call.arguments).map_err(|_| "Invalid MCP arguments")?;
+            let verified = selection
+                .as_ref()
+                .map(|selected| (&selected.advertised, &selected.stale));
             let reply = mcp
                 .equipment
-                .call(&tool.server, &tool.name, arguments)
+                .call(&tool.server, &tool.name, arguments, verified)
                 .await;
             if mcp.equipment.turn_cancel().is_cancelled() {
                 self.cancel.cancel();
@@ -505,7 +668,14 @@ mod tests {
         .unwrap();
         let private = root.join("private");
         let sources = Sources030::from_context(context, document, root, private).unwrap();
-        Tools::new(Arc::new(Mutex::new(sources)), vec![], setup, cancel, None)
+        Tools::new(
+            Arc::new(Mutex::new(sources)),
+            vec![],
+            setup,
+            cancel,
+            None,
+            false,
+        )
     }
 
     #[tokio::test]

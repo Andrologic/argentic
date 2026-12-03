@@ -13,7 +13,9 @@ mod confined;
 mod output;
 mod submission;
 pub(crate) use output::PublicationReportStore;
-pub use output::{OverflowFile, Page, PublicationFailure, PublicationFailures, ToolOutput};
+pub use output::{
+    OverflowFile, Page, PublicationFailure, PublicationFailures, PublicationSummary, ToolOutput,
+};
 
 use std::{
     io::{self, Read},
@@ -74,9 +76,21 @@ pub struct Registry {
     authorizer: Option<Arc<dyn Authorizer>>,
     approval_prompts: bool,
     extensions: Option<Arc<dyn Extensions>>,
+    publication_journal: Option<Arc<dyn PublicationJournal>>,
     shell_staging_directory: Option<PathBuf>,
     shell_network: ShellNetwork,
     root_gates: Vec<Arc<tokio::sync::RwLock<()>>>,
+}
+
+/// A host's durable record for one workspace publication at a time.
+/// Called from a tracked blocking worker after dispatch is authorized.
+#[async_trait::async_trait]
+pub trait PublicationJournal: Send + Sync {
+    async fn begin(&self, planned_changes: usize) -> Result<(), String>;
+    async fn settle(&self, failure: Option<PublicationSummary>) -> Result<(), String>;
+
+    #[doc(hidden)]
+    fn after_change(&self, _applied_changes: usize) {}
 }
 
 /// Tool schemas, compiled once for registries with the same submission contract.
@@ -294,6 +308,11 @@ pub trait Extensions: Send + Sync {
         Vec::new()
     }
 
+    /// Definitions can change after executing a tool during this work.
+    fn definitions_change_between_turns(&self) -> bool {
+        false
+    }
+
     /// Use `output` to bound responses and charge overflow files to this work.
     async fn execute(
         &self,
@@ -361,6 +380,7 @@ impl Registry {
             authorizer: None,
             approval_prompts: true,
             extensions: None,
+            publication_journal: None,
             shell_staging_directory: None,
             shell_network: ShellNetwork::default(),
             root_gates,
@@ -389,6 +409,11 @@ impl Registry {
 
     pub fn with_writes(mut self) -> Self {
         self.toolbox = self.toolbox.with_writes();
+        self
+    }
+
+    pub fn with_publication_journal(mut self, journal: Arc<dyn PublicationJournal>) -> Self {
+        self.publication_journal = Some(journal);
         self
     }
 
@@ -604,6 +629,12 @@ impl Registry {
             .map_or_else(Vec::new, |tools| tools.definitions())
     }
 
+    pub(crate) fn extension_definitions_change_between_turns(&self) -> bool {
+        self.extensions
+            .as_ref()
+            .is_some_and(|tools| tools.definitions_change_between_turns())
+    }
+
     pub fn validate_submission(&self, arguments: &str) -> Result<Value, String> {
         submission::validate(&self.toolbox.submission, arguments)
     }
@@ -714,9 +745,13 @@ impl Registry {
         tracker
             .spawn_blocking(move || {
                 let (_guards, _workspace, _policy) = (guards, workspace, policy);
-                let text = mutation.run(&registry.roots[index], index, &cancel, |error| {
-                    output.publication_error(&call.id, error)
-                })?;
+                let text = mutation.run(
+                    &registry.roots[index],
+                    index,
+                    &cancel,
+                    registry.publication_journal.as_deref(),
+                    |error| output.publication_error(&call.id, error),
+                )?;
                 output
                     .paginate(&text, &call.id, None, None)
                     .map_err(|error| error.to_string())

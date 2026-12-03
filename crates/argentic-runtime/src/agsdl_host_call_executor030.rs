@@ -7,7 +7,7 @@ use crate::{
         self as calls, CallAttempt030, CallEvent030, JoinedCall030, PreparedCall030,
     },
     agsdl_host_confinement::{FileAccess, OsCeiling, PathScope, SandboxPolicy},
-    agsdl_host_flow030::{self as flow, NativeFlowInspection030},
+    agsdl_host_flow030::{self as flow, NativeDispatchInspection030},
     agsdl_host_mcp_http::{self as http, RemoteMcp},
     agsdl_host_runtime030::HostExecutor030,
     host::{HostContext, HostPolicyLease, ProjectPolicyLease},
@@ -45,7 +45,7 @@ impl HostExecutor030 for CallExecutor030 {
     fn start(
         &self,
         app: HostState,
-        inspection: NativeFlowInspection030,
+        inspection: NativeDispatchInspection030,
         effect: FlowEffect030,
         cancel: CancellationToken,
     ) -> BoxFuture<'static, Result<Option<StartedCall030>>> {
