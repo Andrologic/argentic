@@ -1563,8 +1563,25 @@ async fn replay_after_restart(
     Ok(view)
 }
 
-#[tokio::test]
-async fn agsdl040_published_runs() {
+#[test]
+fn agsdl040_published_runs() {
+    // The full native timeline builds large futures in debug mode. Reserve
+    // stack for this test alone, including on Windows' smaller test threads.
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(check_agsdl040_published_runs());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+async fn check_agsdl040_published_runs() {
     let only = std::env::var("ARGENTIC_SCENARIO").ok();
     let mut failures = Vec::new();
     for &(name, raw) in scenarios::SCENARIOS_040 {
