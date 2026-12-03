@@ -160,23 +160,6 @@ pub fn validate_capture(
     let source_json = serde_json::to_string(&capture.source)?;
     let registry = argentic_core::durable_json::value(&capture.registry_json)?;
     let authored = argentic_core::durable_json::value(&capture.authored_source)?;
-    if plan.format != "macro-agsdl-compiled-plan/2"
-        || serde_json::to_value(&plan.versions)? != serde_json::to_value(&capture.versions)?
-        || !argentic_core::durable_json::equal(&serde_json::to_string(&plan.source)?, &source_json)?
-        || !document_tokens_equal(&plan.document_json, &capture.authored_source)?
-        || authored.get("contract").and_then(|v| v.as_str())
-            != Some(capture.versions.contract.as_str())
-        || registry.get("format").and_then(|v| v.as_str()) != Some("macro-agsdl-registry/030")
-        || registry.get("version").and_then(|v| v.as_str())
-            != Some(capture.versions.registry.as_str())
-        || plan.entry.is_some() != request.entry.is_some()
-    {
-        return Err(failure(
-            "CORRELATION",
-            "compiler",
-            "Compiled plan does not match the authenticated capture",
-        ));
-    }
     if capture.versions.contract == argentic_core::RUN_INPUT_PROTOTYPE {
         let input = argentic_core::accept_run_input(
             &capture.authored_source,
@@ -199,6 +182,23 @@ pub fn validate_capture(
             "CORRELATION",
             "/entry",
             "Unexpected compiled run input",
+        ));
+    }
+    if plan.format != "macro-agsdl-compiled-plan/2"
+        || serde_json::to_value(&plan.versions)? != serde_json::to_value(&capture.versions)?
+        || !argentic_core::durable_json::equal(&serde_json::to_string(&plan.source)?, &source_json)?
+        || !document_tokens_equal(&plan.document_json, &capture.authored_source)?
+        || authored.get("contract").and_then(|v| v.as_str())
+            != Some(capture.versions.contract.as_str())
+        || registry.get("format").and_then(|v| v.as_str()) != Some("macro-agsdl-registry/030")
+        || registry.get("version").and_then(|v| v.as_str())
+            != Some(capture.versions.registry.as_str())
+        || plan.entry.is_some() != request.entry.is_some()
+    {
+        return Err(failure(
+            "CORRELATION",
+            "compiler",
+            "Compiled plan does not match the authenticated capture",
         ));
     }
     crate::capture::verify_model_overrides(&plan, &registry)?;

@@ -1586,6 +1586,8 @@ mod tests {
             (error.code.as_str(), error.pointer.as_str()),
             ("INPUT_INVALID", "/city")
         );
+        let missing = host.start("missing".into(), None, false).await.unwrap_err();
+        assert_eq!(missing.code, "INPUT_INVALID");
         assert!(host.runs().await.unwrap().is_empty());
         let started = host
             .start("good".into(), launch(json!("Paris")), false)
