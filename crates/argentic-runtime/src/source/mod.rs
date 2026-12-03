@@ -70,6 +70,7 @@ pub struct SelectedFile<'a> {
 /// Host-owned input. For an uploaded archive use [Self::open_archive_bytes].
 /// Retain a project under the host's private storage before admitting a run.
 pub struct OpenedSource {
+    archive_format: Option<&'static str>,
     authored: String,
     origin: Option<PathBuf>,
     project: Option<project::Project>,
@@ -167,6 +168,7 @@ impl OpenedSource {
         validate_source_syntax(&authored, name.to_str().unwrap_or(""), &budget)?;
         verify_source_origin(&path, &origin, &opened)?;
         Ok(Self {
+            archive_format: None,
             authored,
             origin: Some(origin),
             project: None,
@@ -190,18 +192,26 @@ impl OpenedSource {
     }
 
     fn open_archive(input: impl Read + std::io::Seek, budget: SourceBudget) -> Result<Self> {
-        let (files, presentation, history) = archive::read_with_budget(input, &budget)?;
+        let (files, archive_format, history) = archive::read_with_budget(input, &budget)?;
         let project = project::assemble_archive(files, budget)?;
-        if (project.presentation && !presentation)
-            || (presentation && !project.presentation && !history)
-        {
+        let compatible = match archive_format {
+            archive::FORMAT => project.format == project::FORMAT,
+            archive::PROTOTYPE_FORMAT => {
+                project.format == project::PROTOTYPE_FORMAT
+                    || (project.format == project::FORMAT && history)
+            }
+            _ => true,
+        };
+        if !compatible {
             return Err(invalid(
                 MANIFEST,
                 "/projectFormat",
                 "Archive and project formats differ",
             ));
         }
-        Self::assembled(project)
+        let mut source = Self::assembled(project)?;
+        source.archive_format = Some(archive_format);
+        Ok(source)
     }
 
     fn assembled(mut project: project::Project) -> Result<Self> {
@@ -216,8 +226,11 @@ impl OpenedSource {
         }
         // A folder accepts only what its archive could list, which also bounds
         // the retained index that a later run reopens.
-        if archive::inventory_size(&project.files, &project.budget, project.presentation)?
-            > archive::INDEX_LIMIT
+        if archive::inventory_size(
+            &project.files,
+            &project.budget,
+            snapshot_format(project.format),
+        )? > archive::INDEX_LIMIT
         {
             return Err(invalid(
                 MANIFEST,
@@ -227,6 +240,7 @@ impl OpenedSource {
         }
         let authored = encode_document(&std::mem::take(&mut project.document), &project.budget)?;
         Ok(Self {
+            archive_format: None,
             authored,
             origin: None,
             project: Some(project),
@@ -277,24 +291,26 @@ impl OpenedSource {
 
     /// Return the format of the opened project, if any.
     pub fn project_format(&self) -> Option<&'static str> {
-        self.project.as_ref().map(|project| {
-            if project.presentation {
-                project::PRESENTATION_FORMAT
-            } else {
-                "agsdl-project-1"
-            }
-        })
+        self.project.as_ref().map(|project| project.format)
+    }
+
+    /// Whether this project declares host presentation files.
+    pub fn has_presentation(&self) -> bool {
+        self.project
+            .as_ref()
+            .is_some_and(|project| project.presentation)
+    }
+
+    /// Return the format of the opened archive, if any.
+    pub fn archive_format(&self) -> Option<&'static str> {
+        self.archive_format
     }
 
     /// Return the format used when writing this project without history.
     pub fn snapshot_format(&self) -> Option<&'static str> {
-        self.project.as_ref().map(|project| {
-            if project.presentation {
-                archive::PRESENTATION_FORMAT
-            } else {
-                archive::FORMAT
-            }
-        })
+        self.project
+            .as_ref()
+            .map(|project| snapshot_format(project.format))
     }
 
     /// Write a deterministic project archive snapshot to an empty sink.
@@ -308,7 +324,11 @@ impl OpenedSource {
             .project
             .as_ref()
             .ok_or_else(|| invalid(MANIFEST, "", "Source is not an AgSDL project"))?;
-        archive::write(&project.files, &mut *output, project.presentation)?;
+        archive::write(
+            &project.files,
+            &mut *output,
+            snapshot_format(project.format),
+        )?;
         output.flush().map_err(|error| {
             failure(
                 "STORAGE",
@@ -414,6 +434,14 @@ fn project_failure(
         kind,
     }));
     error
+}
+
+fn snapshot_format(project_format: &str) -> &'static str {
+    if project_format == project::FORMAT {
+        archive::FORMAT
+    } else {
+        archive::FORMAT_2
+    }
 }
 
 fn source_unavailable() -> EngineFailure {

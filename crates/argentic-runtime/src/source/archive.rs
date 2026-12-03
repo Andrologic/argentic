@@ -1,4 +1,4 @@
-//! AgSDL archive format 1. Read or write one bounded ZIP32 member at a time.
+//! AgSDL portable archives. Read or write one bounded ZIP32 member at a time.
 use super::{
     invalid, parse_json, sha256, source_limit, Files, ProjectFile, SourceBudget, MANIFEST,
     MAX_FILES, MAX_TOTAL,
@@ -15,7 +15,8 @@ use unicode_normalization::UnicodeNormalization;
 pub(super) const INDEX_LIMIT: u64 = 2 * 1024 * 1024;
 const DIRECTORY_LIMIT: u64 = 8 * 1024 * 1024;
 pub(super) const FORMAT: &str = "agsdl-archive-1";
-pub(super) const PRESENTATION_FORMAT: &str = "agsdl-archive-prototype-host-settings";
+pub(super) const FORMAT_2: &str = "agsdl-archive-2";
+pub(super) const PROTOTYPE_FORMAT: &str = "agsdl-archive-prototype-host-settings";
 const INDEX_NAME: &str = "archive.json";
 const PROJECT_PREFIX: &str = "project/";
 
@@ -91,13 +92,9 @@ impl serde::Serialize for ExportFiles<'_> {
     }
 }
 
-fn export_index(files: &Files, presentation: bool) -> ExportIndex<'_> {
+fn export_index<'a>(files: &'a Files, archive_format: &'static str) -> ExportIndex<'a> {
     ExportIndex {
-        archive_format: if presentation {
-            PRESENTATION_FORMAT
-        } else {
-            FORMAT
-        },
+        archive_format,
         files: ExportFiles(files),
     }
 }
@@ -105,7 +102,7 @@ fn export_index(files: &Files, presentation: bool) -> ExportIndex<'_> {
 pub(super) fn inventory_size(
     files: &Files,
     budget: &SourceBudget,
-    presentation: bool,
+    archive_format: &'static str,
 ) -> Result<u64> {
     let mut size = 1;
     // The portable path rules exclude all characters escaped by serde_json.
@@ -125,7 +122,7 @@ pub(super) fn inventory_size(
             .work(16 + name.len().div_ceil(8), "")
             .map_err(|e| source_limit(MANIFEST, e))?;
     }
-    serde_json::to_writer(Size(&mut size), &export_index(files, presentation))?;
+    serde_json::to_writer(Size(&mut size), &export_index(files, archive_format))?;
     Ok(size)
 }
 
@@ -145,7 +142,7 @@ fn check_export_limits(files: usize, total: u64, index: u64, directory: u64) -> 
 }
 
 /// Package the already validated selection from an opened project.
-pub(super) fn write(files: &Files, output: impl Write, presentation: bool) -> Result<()> {
+pub(super) fn write(files: &Files, output: impl Write, archive_format: &'static str) -> Result<()> {
     if !files.contains_key(MANIFEST) {
         return Err(invalid(
             MANIFEST,
@@ -153,7 +150,7 @@ pub(super) fn write(files: &Files, output: impl Write, presentation: bool) -> Re
             "No selected project files to archive",
         ));
     }
-    let mut index = serde_json::to_vec(&export_index(files, presentation))?;
+    let mut index = serde_json::to_vec(&export_index(files, archive_format))?;
     index.push(b'\n');
     let total = files.values().map(|file| file.bytes.len() as u64).sum();
     let directory = 46
@@ -597,7 +594,7 @@ pub(super) fn read(input: impl Read + Seek) -> Result<Files> {
 pub(super) fn read_with_budget(
     mut input: impl Read + Seek,
     budget: &super::SourceBudget,
-) -> Result<(Files, bool, bool)> {
+) -> Result<(Files, &'static str, bool)> {
     let mut entries = members(&mut input, budget)?;
     let manifest = entries
         .remove(INDEX_NAME)
@@ -635,13 +632,20 @@ pub(super) fn read_with_budget(
     }
     let index: Inventory =
         serde_json::from_value(value).map_err(|e| invalid("archive.json", "", &e.to_string()))?;
-    let presentation = index.archive_format == PRESENTATION_FORMAT;
-    if (!presentation && index.archive_format != FORMAT) || !index.files.contains_key(MANIFEST) {
-        return Err(invalid(
-            "archive.json",
-            "",
-            "Expected archive format 1 and project/agsdl.json",
-        ));
+    let archive_format = match index.archive_format.as_str() {
+        FORMAT => FORMAT,
+        FORMAT_2 => FORMAT_2,
+        PROTOTYPE_FORMAT => PROTOTYPE_FORMAT,
+        _ => {
+            return Err(invalid(
+                INDEX_NAME,
+                "/archiveFormat",
+                "Unsupported archive format",
+            ))
+        }
+    };
+    if !index.files.contains_key(MANIFEST) {
+        return Err(invalid("archive.json", "", "Expected project/agsdl.json"));
     }
     let mut spellings = BTreeMap::new();
     for name in index.files.keys() {
@@ -721,7 +725,7 @@ pub(super) fn read_with_budget(
             "ZIP member absent from inventory",
         ));
     }
-    Ok((files, presentation, has_history))
+    Ok((files, archive_format, has_history))
 }
 
 #[cfg(test)]
