@@ -597,7 +597,7 @@ fn folder_sidecar_round_trip_preserves_archive_modes() {
     let mut original = archive::read(input).unwrap();
     original.values_mut().next_back().unwrap().executable = true;
     let mut zipped = Vec::new();
-    archive::write(&original, &mut zipped).unwrap();
+    archive::write(&original, &mut zipped, false).unwrap();
     let original = OpenedSource::open_archive_bytes(&zipped).unwrap();
     let temp = tempfile::tempdir().unwrap();
     let selected = original.selected_files().unwrap();

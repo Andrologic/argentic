@@ -14,7 +14,8 @@ use unicode_normalization::UnicodeNormalization;
 
 pub(super) const INDEX_LIMIT: u64 = 2 * 1024 * 1024;
 const DIRECTORY_LIMIT: u64 = 8 * 1024 * 1024;
-const FORMAT: &str = "agsdl-archive-1";
+pub(super) const FORMAT: &str = "agsdl-archive-1";
+pub(super) const PRESENTATION_FORMAT: &str = "agsdl-archive-prototype-host-settings";
 const INDEX_NAME: &str = "archive.json";
 const PROJECT_PREFIX: &str = "project/";
 
@@ -90,14 +91,22 @@ impl serde::Serialize for ExportFiles<'_> {
     }
 }
 
-fn export_index(files: &Files) -> ExportIndex<'_> {
+fn export_index(files: &Files, presentation: bool) -> ExportIndex<'_> {
     ExportIndex {
-        archive_format: FORMAT,
+        archive_format: if presentation {
+            PRESENTATION_FORMAT
+        } else {
+            FORMAT
+        },
         files: ExportFiles(files),
     }
 }
 
-pub(super) fn inventory_size(files: &Files, budget: &SourceBudget) -> Result<u64> {
+pub(super) fn inventory_size(
+    files: &Files,
+    budget: &SourceBudget,
+    presentation: bool,
+) -> Result<u64> {
     let mut size = 1;
     // The portable path rules exclude all characters escaped by serde_json.
     // Count the exact encoded index using the same serializer as export.
@@ -116,7 +125,7 @@ pub(super) fn inventory_size(files: &Files, budget: &SourceBudget) -> Result<u64
             .work(16 + name.len().div_ceil(8), "")
             .map_err(|e| source_limit(MANIFEST, e))?;
     }
-    serde_json::to_writer(Size(&mut size), &export_index(files))?;
+    serde_json::to_writer(Size(&mut size), &export_index(files, presentation))?;
     Ok(size)
 }
 
@@ -136,7 +145,7 @@ fn check_export_limits(files: usize, total: u64, index: u64, directory: u64) -> 
 }
 
 /// Package the already validated selection from an opened project.
-pub(super) fn write(files: &Files, output: impl Write) -> Result<()> {
+pub(super) fn write(files: &Files, output: impl Write, presentation: bool) -> Result<()> {
     if !files.contains_key(MANIFEST) {
         return Err(invalid(
             MANIFEST,
@@ -144,7 +153,7 @@ pub(super) fn write(files: &Files, output: impl Write) -> Result<()> {
             "No selected project files to archive",
         ));
     }
-    let mut index = serde_json::to_vec(&export_index(files))?;
+    let mut index = serde_json::to_vec(&export_index(files, presentation))?;
     index.push(b'\n');
     let total = files.values().map(|file| file.bytes.len() as u64).sum();
     let directory = 46
@@ -582,13 +591,13 @@ fn members(
 
 #[cfg(test)]
 pub(super) fn read(input: impl Read + Seek) -> Result<Files> {
-    read_with_budget(input, &super::SourceBudget::default())
+    read_with_budget(input, &super::SourceBudget::default()).map(|(files, _, _)| files)
 }
 
 pub(super) fn read_with_budget(
     mut input: impl Read + Seek,
     budget: &super::SourceBudget,
-) -> Result<Files> {
+) -> Result<(Files, bool, bool)> {
     let mut entries = members(&mut input, budget)?;
     let manifest = entries
         .remove(INDEX_NAME)
@@ -626,7 +635,8 @@ pub(super) fn read_with_budget(
     }
     let index: Inventory =
         serde_json::from_value(value).map_err(|e| invalid("archive.json", "", &e.to_string()))?;
-    if index.archive_format != FORMAT || !index.files.contains_key(MANIFEST) {
+    let presentation = index.archive_format == PRESENTATION_FORMAT;
+    if (!presentation && index.archive_format != FORMAT) || !index.files.contains_key(MANIFEST) {
         return Err(invalid(
             "archive.json",
             "",
@@ -681,6 +691,7 @@ pub(super) fn read_with_budget(
         }
         Ok(bytes)
     };
+    let has_history = index.history.is_some();
     if let Some(history) = index.history {
         if !hex(&history.commit, 40) {
             return Err(invalid(
@@ -710,7 +721,7 @@ pub(super) fn read_with_budget(
             "ZIP member absent from inventory",
         ));
     }
-    Ok(files)
+    Ok((files, presentation, has_history))
 }
 
 #[cfg(test)]

@@ -23,7 +23,10 @@ const MODE_HEADER: &[u8] = b"AgSDL executable paths v1\n";
 
 const SECTIONS: &[&str] = &["agents", "compositions", "content", "skills", "mcpServers"];
 
+pub(super) const PRESENTATION_FORMAT: &str = "agsdl-project-prototype-host-settings";
+
 pub(super) struct Project {
+    pub presentation: bool,
     pub document: Value,
     pub(super) budget: SourceBudget,
     pub secrets: BTreeMap<String, Vec<String>>,
@@ -67,6 +70,7 @@ struct Reader<'a> {
     selected: BTreeSet<String>,
     skills: BTreeSet<String>,
     spellings: BTreeMap<String, String>,
+    presentation: bool,
     json_total: u64,
     total: u64,
 }
@@ -195,6 +199,7 @@ impl<'a> Reader<'a> {
             selected: BTreeSet::new(),
             skills: BTreeSet::new(),
             spellings: BTreeMap::new(),
+            presentation: false,
             json_total: 0,
             total: 0,
         }
@@ -346,6 +351,14 @@ impl<'a> Reader<'a> {
         if path.is_empty() {
             return Err(error("Expected a file inside the project"));
         }
+        if self.presentation
+            && path
+                .split('/')
+                .next()
+                .is_some_and(|part| part.eq_ignore_ascii_case("hosts"))
+        {
+            return Err(error("Project reference into presentation files"));
+        }
         if self.dir.is_none() && !self.files.contains_key(&path) {
             return Err(error("File absent from archive inventory"));
         }
@@ -407,7 +420,9 @@ impl<'a> Reader<'a> {
         let entry = self.resolve(MANIFEST, MANIFEST, "")?;
         let config = self.json(&entry)?;
         let mut manifest = object(config, MANIFEST, "")?;
-        if manifest.remove("projectFormat") != Some(Value::from("agsdl-project-1")) {
+        let format = manifest.remove("projectFormat");
+        let presentation = format.as_ref().and_then(Value::as_str) == Some(PRESENTATION_FORMAT);
+        if !presentation && format.as_ref().and_then(Value::as_str) != Some("agsdl-project-1") {
             return Err(invalid(
                 MANIFEST,
                 "/projectFormat",
@@ -424,10 +439,56 @@ impl<'a> Reader<'a> {
         if let Some(schema) = manifest.remove("$schema") {
             string(&schema, MANIFEST, "/$schema")?;
         }
+        if presentation {
+            let hosts = manifest.remove("presentationHosts");
+            let hosts = hosts
+                .as_ref()
+                .and_then(Value::as_array)
+                .filter(|hosts| (1..=64).contains(&hosts.len()))
+                .ok_or_else(|| {
+                    invalid(
+                        MANIFEST,
+                        "/presentationHosts",
+                        "Expected one to 64 host IDs",
+                    )
+                })?;
+            let mut seen = BTreeSet::new();
+            for host in hosts {
+                let host = string(host, MANIFEST, "/presentationHosts")?;
+                let valid = host.len() <= 255
+                    && host.contains('.')
+                    && host.split('.').all(|label| {
+                        let mut groups = label.split('-');
+                        let first = groups.next().unwrap_or_default();
+                        first.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+                            && std::iter::once(first).chain(groups).all(|group| {
+                                !group.is_empty()
+                                    && group
+                                        .bytes()
+                                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+                            })
+                    });
+                if !valid || !seen.insert(host) {
+                    return Err(invalid(
+                        MANIFEST,
+                        "/presentationHosts",
+                        "Invalid or duplicate host ID",
+                    ));
+                }
+                let filename = format!("hosts/{host}/presentation.json");
+                let path = self.resolve(MANIFEST, &filename, "/presentationHosts")?;
+                self.select(&path, MAX_TOTAL)?;
+                if self.files[&path].executable {
+                    return Err(invalid(&path, "", "Presentation file is executable"));
+                }
+            }
+        }
+        self.presentation = presentation;
         let settings = take_map(&mut manifest, "settingsFiles")?;
         let mcp = take_map(&mut manifest, "mcpFiles")?;
         let secrets = manifest.remove("secrets");
         let mut project = Project {
+            presentation,
             document: Value::Null,
             budget: self.budget.clone(),
             secrets: BTreeMap::new(),
