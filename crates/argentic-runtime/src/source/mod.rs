@@ -205,6 +205,15 @@ impl OpenedSource {
     }
 
     fn assembled(mut project: project::Project) -> Result<Self> {
+        if project.presentation {
+            if let Some((path, _)) = project
+                .files
+                .iter()
+                .find(|(path, file)| path.starts_with("hosts/") && file.executable)
+            {
+                return Err(invalid(path, "", "Presentation file is executable"));
+            }
+        }
         // A folder accepts only what its archive could list, which also bounds
         // the retained index that a later run reopens.
         if archive::inventory_size(&project.files, &project.budget, project.presentation)?

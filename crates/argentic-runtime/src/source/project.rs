@@ -478,9 +478,6 @@ impl<'a> Reader<'a> {
                 let filename = format!("hosts/{host}/presentation.json");
                 let path = self.resolve(MANIFEST, &filename, "/presentationHosts")?;
                 self.select(&path, MAX_TOTAL)?;
-                if self.files[&path].executable {
-                    return Err(invalid(&path, "", "Presentation file is executable"));
-                }
             }
         }
         self.presentation = presentation;

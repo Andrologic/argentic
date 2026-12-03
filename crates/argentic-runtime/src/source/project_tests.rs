@@ -749,3 +749,30 @@ fn project_open_locates_secret_names_reserved_by_the_mcp_launcher() {
     .unwrap();
     OpenedSource::open_path(temp.path()).unwrap();
 }
+
+#[test]
+fn restored_executable_modes_cannot_mark_presentation_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let path = "hosts/com.macro.desktop/presentation.json";
+    write(
+        root,
+        MANIFEST,
+        json!({
+            "projectFormat": "agsdl-project-prototype-host-settings",
+            "contract": "agsdl-0.4.0", "id": "test", "agents": {},
+            "presentationHosts": ["com.macro.desktop"]
+        })
+        .to_string(),
+    );
+    write(root, path, "{}");
+    write(
+        root,
+        ".agsdl-executables",
+        format!("AgSDL executable paths v1\n{path}\n"),
+    );
+    let dir = open_project_root(root).unwrap();
+    let assembled = project::assemble_folder(dir, None, false).unwrap();
+    let error = OpenedSource::assembled(assembled).err().unwrap();
+    assert!(error.message.contains("Presentation file is executable"));
+}
