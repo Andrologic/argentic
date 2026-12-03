@@ -190,14 +190,35 @@ impl OpenedSource {
     }
 
     fn open_archive(input: impl Read + std::io::Seek, budget: SourceBudget) -> Result<Self> {
-        let files = archive::read_with_budget(input, &budget)?;
-        Self::assembled(project::assemble_archive(files, budget)?)
+        let (files, presentation, history) = archive::read_with_budget(input, &budget)?;
+        let project = project::assemble_archive(files, budget)?;
+        if (project.presentation && !presentation)
+            || (presentation && !project.presentation && !history)
+        {
+            return Err(invalid(
+                MANIFEST,
+                "/projectFormat",
+                "Archive and project formats differ",
+            ));
+        }
+        Self::assembled(project)
     }
 
     fn assembled(mut project: project::Project) -> Result<Self> {
+        if project.presentation {
+            if let Some((path, _)) = project
+                .files
+                .iter()
+                .find(|(path, file)| path.starts_with("hosts/") && file.executable)
+            {
+                return Err(invalid(path, "", "Presentation file is executable"));
+            }
+        }
         // A folder accepts only what its archive could list, which also bounds
         // the retained index that a later run reopens.
-        if archive::inventory_size(&project.files, &project.budget)? > archive::INDEX_LIMIT {
+        if archive::inventory_size(&project.files, &project.budget, project.presentation)?
+            > archive::INDEX_LIMIT
+        {
             return Err(invalid(
                 MANIFEST,
                 "",
@@ -254,7 +275,29 @@ impl OpenedSource {
         })
     }
 
-    /// Write a deterministic `agsdl-archive-1` snapshot to an empty sink.
+    /// Return the format of the opened project, if any.
+    pub fn project_format(&self) -> Option<&'static str> {
+        self.project.as_ref().map(|project| {
+            if project.presentation {
+                project::PRESENTATION_FORMAT
+            } else {
+                "agsdl-project-1"
+            }
+        })
+    }
+
+    /// Return the format used when writing this project without history.
+    pub fn snapshot_format(&self) -> Option<&'static str> {
+        self.project.as_ref().map(|project| {
+            if project.presentation {
+                archive::PRESENTATION_FORMAT
+            } else {
+                archive::FORMAT
+            }
+        })
+    }
+
+    /// Write a deterministic project archive snapshot to an empty sink.
     /// Exports the opened project files without Git history.
     /// Returns a `PROJECT` error for a plain JSON document or an archive limit
     /// violation before writing any bytes. A write or flush failure returns
@@ -265,7 +308,7 @@ impl OpenedSource {
             .project
             .as_ref()
             .ok_or_else(|| invalid(MANIFEST, "", "Source is not an AgSDL project"))?;
-        archive::write(&project.files, &mut *output)?;
+        archive::write(&project.files, &mut *output, project.presentation)?;
         output.flush().map_err(|error| {
             failure(
                 "STORAGE",
