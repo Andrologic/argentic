@@ -136,7 +136,7 @@ fn create_directory(path: &Path, sddl: &str) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn open_directory(path: &Path) -> super::Result<(PathBuf, File)> {
+pub(crate) fn open_directory(path: &Path) -> super::Result<(PathBuf, File)> {
     let path = std::path::absolute(path).map_err(super::io_error)?;
     let path = match path.canonicalize() {
         Ok(path) => path,

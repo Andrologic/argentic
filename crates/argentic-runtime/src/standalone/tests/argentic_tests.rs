@@ -5937,8 +5937,10 @@ async fn model_reviewer_decides_exact_actions_and_fails_closed() {
             system_start_id: run.receipt.identity.system_start_id.clone(),
             source: run.capture.source.clone(),
         };
-        write_memo(server.next().await);
-        let review = server.next().await;
+        write_memo(server.next_for(&format!("the first turn ({reply})")).await);
+        let review = server
+            .next_for(&format!("the model review ({reply})"))
+            .await;
         assert_eq!(review.body["model"], "reviewer");
         assert!(review.body["tools"].as_array().is_none_or(Vec::is_empty));
         let context: Value =
@@ -5969,7 +5971,11 @@ async fn model_reviewer_decides_exact_actions_and_fails_closed() {
             assert!(!f.workspace.join("memo.txt").exists());
             answer_person(&host, &scope, ask, "yes", "").await;
         }
-        submit_done(server.next().await);
+        submit_done(
+            server
+                .next_for(&format!("the turn after review ({reply})"))
+                .await,
+        );
         completed(&finish(&host, &run).await);
         assert_eq!(f.workspace.join("memo.txt").exists(), approved, "{reply}");
         let events: Vec<String> = sqlx::query_scalar(

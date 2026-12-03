@@ -100,9 +100,13 @@ impl Server {
     }
 
     pub async fn next(&mut self) -> Request {
+        self.next_for("provider request").await
+    }
+
+    pub async fn next_for(&mut self, step: &str) -> Request {
         tokio::time::timeout(WAIT_FOR, self.requests.recv())
             .await
-            .expect("provider request timed out")
+            .unwrap_or_else(|_| panic!("Timed out waiting for {step}"))
             .unwrap()
     }
 

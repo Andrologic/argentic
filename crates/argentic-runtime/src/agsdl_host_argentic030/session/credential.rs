@@ -156,9 +156,16 @@ mod tests {
 
     #[test]
     fn a_binding_requires_its_original_key_and_checkpoint() {
-        let root = tempfile::tempdir().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        #[cfg(windows)]
+        let (root, _directory) =
+            crate::standalone::windows_storage::open_directory(&temp.path().join("data")).unwrap();
+        #[cfg(windows)]
+        let root = root.as_path();
+        #[cfg(not(windows))]
+        let root = temp.path();
         let provider = ProviderCredential {
-            root: root.path(),
+            root,
             value: Some("fixture"),
         };
         let binding = provider.bind("run", "activation").unwrap();
@@ -170,7 +177,7 @@ mod tests {
                 .code,
             "ARGENTIC_SESSION_PROVIDER_CHANGED"
         );
-        let path = root.path().join(KEY_FILE);
+        let path = root.join(KEY_FILE);
         std::fs::remove_file(&path).unwrap();
         assert_eq!(
             provider
