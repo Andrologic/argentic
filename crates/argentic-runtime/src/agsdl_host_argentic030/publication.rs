@@ -1,8 +1,9 @@
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use argentic_harness::tools::{PublicationJournal, PublicationSummary};
 use serde_json::json;
 use sqlx::{pool::PoolConnection, Connection, Sqlite, SqliteConnection, SqlitePool};
+use tokio::sync::Mutex;
 
 use crate::{
     harness::{AgentWork030, FlowWorkAttempt030},
@@ -13,6 +14,7 @@ const JOURNAL_WAIT: Duration = Duration::from_secs(1);
 
 pub(super) struct Journal {
     pool: SqlitePool,
+    admission: Arc<Mutex<()>>,
     attempt: FlowWorkAttempt030,
     #[cfg(test)]
     operator: crate::agsdl_host_flow030::operator030::AgentOperator030,
@@ -22,6 +24,7 @@ impl Journal {
     pub(super) fn new(work: &AgentWork030) -> Self {
         Self {
             pool: work.operator.work_store(),
+            admission: work.operator.admission_lock(),
             attempt: work.attempt.clone(),
             #[cfg(test)]
             operator: work.operator.clone(),
@@ -37,11 +40,17 @@ impl Journal {
     }
 
     async fn record_intent(&self, planned_changes: i64) -> Result<bool> {
+        // Lazy schema creation must exclude native reads of shared-cache SQLite.
+        let _admission = self.admission.lock().await;
         let mut connection = self.writable_connection().await?;
         let mut tx = connection.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query(crate::sqlite::ARGENTIC_PUBLICATION_INTENTS_SCHEMA)
             .execute(&mut *tx)
             .await?;
+        #[cfg(test)]
+        self.operator
+            .test_yield("argentic.publication.schema")
+            .await;
         let identity = self.attempt.identity();
         let work = self.attempt.work();
         // The instance key fences subsequent work even if its activation changed.
@@ -69,6 +78,7 @@ impl Journal {
     }
 
     async fn record_outcome(&self, failure: Option<PublicationSummary>) -> Result<bool> {
+        let _admission = self.admission.lock().await;
         let mut connection = self.writable_connection().await?;
         let mut tx = connection.begin_with("BEGIN IMMEDIATE").await?;
         let identity = self.attempt.identity();

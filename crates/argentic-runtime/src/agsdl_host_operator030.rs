@@ -270,6 +270,10 @@ impl AgentOperator030 {
         self.pool.clone()
     }
 
+    pub(crate) fn admission_lock(&self) -> Arc<tokio::sync::Mutex<()>> {
+        self.host.admission_lock()
+    }
+
     pub(crate) fn new(
         host: HostState,
         pool: SqlitePool,

@@ -3305,6 +3305,48 @@ async fn workspace_edits_and_denied_writes_go_through_the_host() {
     close(&host).await;
 }
 
+#[tokio::test]
+async fn publication_schema_uses_the_native_admission_lock() {
+    let mut server = Server::start().await;
+    let mut doc = document();
+    doc["agents"]["worker"]["permissions"] = json!({"preset":"workspace","rules":[forbid_shell()]});
+    let f = Fixture::new(&doc.to_string());
+    let host = open(&f, true)
+        .await
+        .with_argentic(server.config(None))
+        .unwrap();
+    let run = start(&host).await;
+    let request = server.next().await;
+    let runtime = host.engine.flow030();
+    let supervisor = runtime.install_operator_test_hook("supervisor.pass");
+    runtime
+        .supervisors
+        .wake(&run.receipt.identity.system_start_id);
+    tokio::time::timeout(WAIT_FOR, supervisor.reached())
+        .await
+        .unwrap();
+    let schema = runtime.install_operator_test_hook("argentic.publication.schema");
+    write_memo(request);
+    tokio::time::timeout(WAIT_FOR, schema.reached())
+        .await
+        .unwrap();
+
+    // The supervisor is parked before taking admission. Only the schema
+    // transaction can exclude a native read at this point.
+    let schema_holds_admission = host.engine.admission_lock().try_lock().is_err();
+    schema.release();
+    supervisor.release();
+    assert!(schema_holds_admission);
+
+    let result = server.next().await;
+    assert!(result.body["messages"]
+        .to_string()
+        .contains("Applied 1 file change"));
+    submit_done(result);
+    completed(&finish(&host, &run).await);
+    close(&host).await;
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn stop_delivers_partial_publication_to_the_host() {
