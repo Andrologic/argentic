@@ -31,26 +31,29 @@ jobs:
     if: inputs.suite != 'reader'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 15
-    env:
-      RUSTUP_TOOLCHAIN: '1.97.1'
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
       - name: Install cargo-audit
         run: |
-          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
-          cargo install cargo-audit --version 0.23.0 --locked
+          version=0.23.0
+          asset="cargo-audit-aarch64-unknown-linux-gnu-v$version"
+          archive="$RUNNER_TEMP/$asset.tgz"
+          curl --fail --silent --show-error --location --retry 3 \
+            --output "$archive" "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v$version/$asset.tgz"
+          echo "00eff3158429b9629abe8748e971f29f99ee53d4cff54a25072cbb15167bdda8  $archive" | sha256sum --check
+          tar -xzf "$archive" -C "$RUNNER_TEMP" --strip-components=1 "$asset/cargo-audit"
       - name: Audit each crate
         run: |
           status=0
           for lockfile in crates/*/Cargo.lock; do
-            cargo audit --deny unsound --file "$lockfile" || status=1
+            "$RUNNER_TEMP/cargo-audit" audit --deny unsound --file "$lockfile" || status=1
           done
           exit "$status"
 
   cargo:
-    name: Cargo (${{ matrix.platform }})
+    name: ${{ matrix.lane == 'runtime' && 'Cargo' || 'Cargo support' }} (${{ matrix.platform }})
     runs-on: >-
       ${{ matrix.platform == 'Linux ARM64' && 'ubuntu-24.04-arm'
           || matrix.platform == 'macOS ARM64' && 'macos-15'
@@ -62,6 +65,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        lane: ${{ fromJSON(inputs.suite == 'reader' && '["runtime"]' || '["runtime", "support"]') }}
         platform: >-
           ${{ fromJSON((!inputs.platform || inputs.platform == 'all')
               && '["Linux ARM64", "macOS ARM64", "Windows x64"]'
@@ -70,6 +74,7 @@ jobs:
       RUSTUP_TOOLCHAIN: '1.97.1'
       CARGO_INCREMENTAL: '0'
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      CARGO_PROFILE_DEV_DEBUG: ${{ matrix.platform != 'Linux ARM64' && inputs.suite != 'reader' && '0' || '2' }}
       ARGENTIC_REQUIRE_NATIVE_READER: '1'
 
     steps:
@@ -82,14 +87,39 @@ jobs:
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
           rustc -Vv
 
-      - name: Check Rust formatting and Clippy
-        if: runner.os == 'Linux' && inputs.suite != 'reader'
+      - name: Optimize Cargo dependencies on macOS and Windows
+        if: runner.os != 'Linux' && inputs.suite != 'reader'
+        run: |
+          mkdir -p .cargo
+          cat > .cargo/config.toml <<'EOF'
+          [profile.dev.package."*"]
+          opt-level = 1
+          EOF
+
+      - name: Check Rust formatting
+        if: runner.os == 'Linux' && matrix.lane == 'support'
         run: |
           rustup component add rustfmt clippy
           for crate in argentic-harness argentic-core argentic-runtime; do
+            cargo fmt --manifest-path "crates/$crate/Cargo.toml" --all --check
+          done
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # The runtime depends on the other two crates. All three builds share target/.
+          workspaces: crates/argentic-runtime -> ../../target
+          key: ${{ matrix.lane }}-${{ hashFiles('crates/*/Cargo.lock', 'crates/*/Cargo.toml', '.github/workflows/ci.yml') }}
+          cache-bin: false
+          # PR caches are scoped to their merge ref. Main has a separate cache.
+          save-if: ${{ inputs.suite != 'reader' && (github.event_name == 'pull_request' || github.event_name == 'push') }}
+
+      - name: Run Clippy
+        if: runner.os == 'Linux' && matrix.lane == 'support'
+        run: |
+          for crate in argentic-harness argentic-core argentic-runtime; do
             (
               cd "crates/$crate"
-              cargo fmt --all --check
               cargo clippy --locked --all-targets -- -D warnings
             )
           done
@@ -106,37 +136,43 @@ jobs:
       - name: Install Bubblewrap and enable unprivileged user namespaces
         if: runner.os == 'Linux' && inputs.suite != 'reader'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y bubblewrap curl
+          if ! command -v bwrap >/dev/null || ! command -v curl >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y bubblewrap curl
+          fi
           if [[ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]]; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
           echo "ARGENTIC_REQUIRE_BWRAP=1" >> "$GITHUB_ENV"
 
       - name: Test argentic-harness
-        if: inputs.suite != 'reader'
+        if: matrix.lane == 'support'
         working-directory: crates/argentic-harness
         run: cargo test --locked --all-targets
 
       # Timing thresholds are meaningful on controlled runners only; hosted
       # runners report the numbers but still fail on functional errors.
       - name: Measure Argentic staging
-        if: runner.os == 'Linux' && inputs.suite != 'reader'
+        if: runner.os == 'Linux' && matrix.lane == 'support'
         env:
           ARGENTIC_PERF_REPORT_ONLY: "1"
         working-directory: crates/argentic-harness
         run: cargo test --locked --lib shell_staging -- --ignored --nocapture
 
       - name: Measure Argentic turn latency
-        if: runner.os == 'Linux' && inputs.suite != 'reader'
+        if: runner.os == 'Linux' && matrix.lane == 'support'
         env:
           ARGENTIC_PERF_REPORT_ONLY: "1"
         working-directory: crates/argentic-harness
         run: cargo test --locked --test engine scripted_turn_overhead -- --ignored --nocapture
 
       - name: Test argentic-core
-        if: inputs.suite != 'reader'
+        if: matrix.lane == 'support'
         working-directory: crates/argentic-core
+        # Reduce CPU time in the large fixtures while retaining debug assertions.
+        env:
+          CARGO_PROFILE_TEST_OPT_LEVEL: '1'
+          CARGO_PROFILE_TEST_DEBUG: line-tables-only
         run: |
           cargo test --locked --all-targets -- --test-threads=1
           cargo test --locked --doc
@@ -147,7 +183,7 @@ jobs:
         run: cargo test --locked --test content_reader
 
       - name: Test macOS content reader QA in release with debug assertions
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && (inputs.suite == 'reader' || matrix.lane == 'support')
         working-directory: crates/argentic-runtime
         env:
           CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS: 'true'
@@ -155,13 +191,19 @@ jobs:
         run: cargo test --locked --release --features agsdl-content-qa --test content_reader
 
       - name: Test argentic-runtime
-        if: inputs.suite != 'reader'
+        if: inputs.suite != 'reader' && matrix.lane == 'runtime'
         working-directory: crates/argentic-runtime
+        env: &runtime-tests
+          # Windows conformance scenarios can hit the timeline deadline with an unoptimized runtime.
+          CARGO_PROFILE_TEST_OPT_LEVEL: ${{ (runner.os == 'Linux' || (runner.os == 'Windows' && matrix.lane == 'runtime')) && '1' || '0' }}
+          CARGO_PROFILE_TEST_DEBUG: ${{ runner.os == 'Linux' && 'line-tables-only' || '0' }}
         run: |
           cargo_args=(--locked --all-targets)
           test_args=(--test-threads=1)
           if [[ "$RUNNER_OS" == Linux ]]; then
             cargo_args+=(--features agsdl-engine-qa)
+            # Run this test in the measurement step to expose its output.
+            test_args+=(--skip idle_history_round_trips_provider_replay)
           fi
           if [[ "$RUNNER_OS" != Windows ]]; then
             # The no-Bun test already runs all 37 scenarios in both storage modes.
@@ -171,16 +213,18 @@ jobs:
           cargo test --locked --doc
 
       - name: Measure idle Argentic instance memory
-        if: runner.os == 'Linux' && inputs.suite != 'reader'
+        if: runner.os == 'Linux' && inputs.suite != 'reader' && matrix.lane == 'runtime'
         working-directory: crates/argentic-runtime
+        env: *runtime-tests
         run: cargo test --locked --features agsdl-engine-qa --lib idle_history_round_trips_provider_replay -- --nocapture
 
       - name: Build standalone host
-        if: inputs.suite != 'reader'
+        if: matrix.lane == 'support'
         working-directory: crates/argentic-runtime
         run: cargo build --locked --example argentic-host
 
       - name: Test approval boundary
-        if: inputs.suite != 'reader'
+        if: matrix.lane == 'support'
         working-directory: crates/argentic-runtime
+        env: *runtime-tests
         run: cargo test --locked --features dev-support --test approval_boundary -- --test-threads=1
