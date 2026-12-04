@@ -3243,3 +3243,132 @@ async fn visible_text_that_overflows_the_final_output_fails_the_work_not_the_run
         work_failed_with_output_limit()
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn follow_up_reopening_does_not_repeat_a_returned_mcp_call() {
+    use crate::test_context::mcp::{Peer, REQUIREMENTS};
+    use std::time::Duration;
+
+    for (boundary, status, verdict) in [
+        ("call.tool_returned", "launched", "interrupted"),
+        ("call.received", "received", "interrupted"),
+        ("call.terminal", "terminal", "succeeded"),
+    ] {
+        let peer = Peer::start().await;
+        let project = tempfile::tempdir().unwrap();
+        let document = json!({
+            "projectFormat": crate::source::PROJECT_FORMAT_2,
+            "contract": argentic_core::AGSDL_050,
+            "id": "application-follow-up",
+            "agents": {},
+            "mcpServers": peer.servers(),
+            "secrets": {"file":"requirements.json"},
+            "flow": {
+                "input":{"type":"object","properties":{"receipt":{"type":"string"}},"required":["receipt"]},
+                "entry":"followUp",
+                "steps":{"followUp":{"type":"call","mcp":{"server":"first","tool":"check"},
+                    "arguments":{"value":{"input":["receipt"]}}}}
+            }
+        });
+        std::fs::write(project.path().join("agsdl.json"), document.to_string()).unwrap();
+        std::fs::write(project.path().join("requirements.json"), REQUIREMENTS).unwrap();
+        let fixture = json!({"entry":{"resources":{"input":{
+            "value":{"receipt":"application-42"},"mediaType":"application/json"
+        }}},"timeline":[]});
+        let f = Fixture::new_with_project(&fixture.to_string(), false, Some(project.path())).await;
+        let runtime = f.host.flow030();
+        let hook = runtime.install_operator_test_hook(boundary);
+        let config = peer.configure(f.config.clone());
+        let _tasks = start_calls(
+            &f,
+            config.clone(),
+            Arc::new(crate::agsdl_host_call_executor030::NativeCallTransport030 {
+                config,
+                humans: None,
+            }),
+        );
+        tokio::time::timeout(Duration::from_secs(25), hook.reached())
+            .await
+            .unwrap_or_else(|_| panic!("follow-up did not reach {boundary}"));
+        let expected_calls = [("first".into(), "check".into())];
+        assert_eq!(peer.calls(), expected_calls, "{boundary}");
+        let stored_call = || {
+            sqlx::query_as::<_, (String, String, Option<String>, Option<String>)>(
+                "SELECT call_id,status,received_json,receipt_json FROM engine_flow030_calls",
+            )
+        };
+        let calls = stored_call().fetch_all(&f.pool).await.unwrap();
+        let [(_, stored_status, received, receipt)] = calls.as_slice() else {
+            panic!("{boundary}: expected one stored call, got {calls:?}");
+        };
+        assert_eq!(stored_status, status, "{boundary}");
+        assert_eq!(received.is_some(), status != "launched", "{boundary}");
+        assert_eq!(receipt.is_some(), status == "terminal", "{boundary}");
+        if let Some(received) = received {
+            let received: Value = serde_json::from_str(received).unwrap();
+            let event: crate::agsdl_host_calls030::CallEvent030 =
+                serde_json::from_value(received["end"]["event"].clone()).unwrap();
+            let crate::agsdl_host_calls030::CallEvent030::ToolReturned {
+                is_error: false,
+                structured_content_json: Some(content),
+                ..
+            } = event
+            else {
+                panic!("{boundary}: unexpected response {event:?}");
+            };
+            assert_eq!(
+                serde_json::from_str::<Value>(&content).unwrap(),
+                json!({"checked":"first","value":"application-42"}),
+                "{boundary}"
+            );
+        }
+        runtime
+            .supervisors
+            .crash_operator_fixture(&f.identity.system_start_id)
+            .await;
+        f.pool.close().await;
+
+        let path = f._temp.path().join("run.db");
+        for _ in 0..2 {
+            let reopened = crate::sqlite::open_file(&path).await.unwrap();
+            crate::api::interrupt_previous_runs(&reopened)
+                .await
+                .unwrap();
+            let projection = HostState::new()
+                .runtime_projection(
+                    &reopened,
+                    crate::api::RuntimeProjectionQuery030 {
+                        system_start_id: f.owner.system_start_id.clone(),
+                        source: serde_json::from_value(f.plan.source.clone()).unwrap(),
+                        snapshot_id: Some(f.identity.snapshot_id.clone()),
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(projection.verdict.as_deref(), Some(verdict), "{boundary}");
+            assert_eq!(
+                stored_call().fetch_all(&reopened).await.unwrap(),
+                calls,
+                "{boundary}"
+            );
+            let owner_status: String =
+                sqlx::query_scalar("SELECT status FROM engine_flow030_owners WHERE system_id=?")
+                    .bind(&f.identity.system_start_id)
+                    .fetch_one(&reopened)
+                    .await
+                    .unwrap();
+            assert_eq!(owner_status, "revoked", "{boundary}");
+            assert_eq!(peer.calls(), expected_calls, "{boundary}");
+            reopened.close().await;
+        }
+        let replay = crate::persistence::replay_verify030::verify_path030(
+            &path,
+            &f.identity.system_start_id,
+            &f.identity.flow_invocation_id,
+        )
+        .await;
+        assert!(replay.ok, "{boundary}: {:?}", replay.divergence);
+    }
+}

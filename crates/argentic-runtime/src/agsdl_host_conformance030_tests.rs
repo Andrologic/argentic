@@ -301,6 +301,13 @@ impl Fixture {
             "sha256:{:x}",
             Sha256::digest(registry.to_string().as_bytes())
         ));
+        let entry = json!({
+            "deliveryId":"delivery",
+            "messageJson":fields.get("entry").map(|v| v.get()).unwrap_or("{}"),
+        });
+        if document.pointer("/flow/input").is_some() {
+            registry["startEntry"] = entry.clone();
+        }
         let owner = EngineOwner {
             system_start_id: "system".into(),
             owner_epoch: "owner".into(),
@@ -365,8 +372,7 @@ impl Fixture {
                 .await
                 .unwrap()
         };
-        let entry = fields.get("entry").map(|v| v.get()).unwrap_or("{}");
-        let request = serde_json::from_value(json!({"source":source,"profile":"macro-agsdl-030-v1", "associations":{}, "requestId":"request", "entry": if plan.entry.is_some() { json!({"deliveryId":"delivery", "messageJson":entry}) } else { Value::Null }})).unwrap();
+        let request = serde_json::from_value(json!({"source":source,"profile":"macro-agsdl-030-v1", "associations":{}, "requestId":"request", "entry": if plan.entry.is_some() { entry } else { Value::Null }})).unwrap();
         crate::persistence::start030::start_linked(
             &pool,
             &request,
