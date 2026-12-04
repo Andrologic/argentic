@@ -1,4 +1,4 @@
-//! Admission and selection of the experimental run input.
+//! Admission and selection of the declared run input.
 use crate::{
     calculation::Failure,
     exact::{self, Object, Value},
@@ -18,13 +18,19 @@ pub(crate) fn accept(
     message_json: Option<&str>,
     budget: &SourceBudget,
 ) -> Result<Option<String>, Failure> {
-    if document.get("contract").and_then(Value::as_str) != Some(crate::RUN_INPUT_PROTOTYPE) {
+    let contract = document.get("contract").and_then(Value::as_str);
+    if !contract.is_some_and(crate::supports_run_input) {
         return Ok(None);
     }
     let schema = document
         .get("flow")
         .and_then(Value::as_object)
         .and_then(|flow| flow.get("input"));
+    // With no declaration the official contract reserves no resource name
+    // in the ordinary entry message.
+    if schema.is_none() && contract == Some(crate::AGSDL_050) {
+        return Ok(None);
+    }
     let message = message_json
         .map(|raw| {
             budget.json_input(raw.as_bytes(), "/entry")?;
@@ -46,6 +52,10 @@ pub(crate) fn accept(
     };
     let value = input
         .and_then(Value::as_object)
+        .filter(|resource| {
+            contract != Some(crate::AGSDL_050)
+                || resource.get("mediaType").and_then(Value::as_str) == Some("application/json")
+        })
         .and_then(|resource| resource.get("value"))
         .ok_or_else(|| invalid("", "flow input is required as an inline entry resource"))?;
     validate(value, schema, budget).map(Some)
@@ -91,4 +101,19 @@ pub fn accept_run_input(
         .as_object()
         .ok_or_else(|| invalid("/source", "expected a document"))?;
     accept(document, message_json, budget)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ordinary_entry_resource_is_allowed_without_a_run_input_declaration() {
+        let document = r#"{"contract":"agsdl-0.5.0","id":"ordinary","agents":{}}"#;
+        let entry = r#"{"resources":{"input":{"value":"ordinary resource"}}}"#;
+        assert_eq!(
+            accept_run_input(document, Some(entry), &SourceBudget::default()).unwrap(),
+            None
+        );
+    }
 }

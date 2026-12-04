@@ -1040,24 +1040,24 @@ async fn transition_inner(
         .pointer("/decision/kind")
         .and_then(serde_json::Value::as_str);
     let clock = if matches!(decision_kind, Some("accepted" | "finished")) {
-        let clocked_040: bool = sqlx::query_scalar(
-            "SELECT EXISTS (
-                SELECT 1 FROM engine_flow030_clock_works clock
+        let contract: Option<String> = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT start.capture_json ->> '$.versions.contract'
+                FROM engine_flow030_clock_works clock
                 JOIN engine_start030_requests start
                   ON start.system_id=clock.system_id AND start.invocation_id=clock.invocation_id
                 WHERE clock.system_id=? AND clock.invocation_id=? AND clock.activation_id=?
-                  AND clock.kind='agent' AND clock.retired=0
-                  AND start.capture_json ->> '$.versions.contract' IN (?, ?)
-            )",
+                  AND clock.kind='agent' AND clock.retired=0",
         )
         .bind(&id.system_start_id)
         .bind(&id.flow_invocation_id)
         .bind(&input.context.work.activation_id)
-        .bind(argentic_core::AGSDL_040)
-        .bind(argentic_core::RUN_INPUT_PROTOTYPE)
-        .fetch_one(pool)
-        .await?;
-        if clocked_040 {
+        .fetch_optional(pool)
+        .await?
+        .flatten();
+        if contract
+            .as_deref()
+            .is_some_and(argentic_core::uses_040_flow)
+        {
             Some(host.flow030().humans.broker(host, pool, id).await?)
         } else {
             None

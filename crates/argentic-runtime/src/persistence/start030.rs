@@ -160,7 +160,7 @@ pub fn validate_capture(
     let source_json = serde_json::to_string(&capture.source)?;
     let registry = argentic_core::durable_json::value(&capture.registry_json)?;
     let authored = argentic_core::durable_json::value(&capture.authored_source)?;
-    if capture.versions.contract == argentic_core::RUN_INPUT_PROTOTYPE {
+    if argentic_core::supports_run_input(&capture.versions.contract) {
         let input = argentic_core::accept_run_input(
             &capture.authored_source,
             request

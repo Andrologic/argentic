@@ -1,6 +1,6 @@
 # Argentic core
 
-Pure AgSDL 0.3.0 and 0.4.0 calculations and flow types. This crate has no storage driver,
+Pure AgSDL 0.3.0 through 0.5.0 calculations and flow types. This crate has no storage driver,
 process execution, application or Tauri dependency. It embeds the descriptive
 harness modules and preserves the integrated exact JSON codec.
 

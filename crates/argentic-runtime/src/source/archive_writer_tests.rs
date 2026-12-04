@@ -356,3 +356,39 @@ fn legacy_presentation_reexports_as_format_2_without_rewriting_manifest() {
     let selected = files(&upgraded);
     assert_eq!(selected, files(&imported));
 }
+
+#[test]
+fn official_run_input_and_legacy_snapshot_share_archive_format_2() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    project(root);
+    let entry = root.join(MANIFEST);
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(&entry).unwrap()).unwrap();
+    manifest["contract"] = argentic_core::AGSDL_050.into();
+    fs::write(&entry, manifest.to_string()).unwrap();
+    assert!(OpenedSource::open_path(root).is_err());
+
+    manifest["projectFormat"] = super::PROJECT_FORMAT_2.into();
+    fs::write(&entry, manifest.to_string()).unwrap();
+    let official = OpenedSource::open_path(root).unwrap();
+    let restored = OpenedSource::open_archive_bytes(&archive(&official)).unwrap();
+    assert_eq!(restored.archive_format(), Some(super::ARCHIVE_FORMAT_2));
+    assert_eq!(files(&restored), files(&official));
+
+    manifest["projectFormat"] = super::RUN_INPUT_PROJECT_FORMAT.into();
+    manifest["contract"] = argentic_core::RUN_INPUT_PROTOTYPE.into();
+    fs::write(&entry, manifest.to_string()).unwrap();
+    let prototype = OpenedSource::open_path(root).unwrap();
+    let mut legacy = Vec::new();
+    super::archive::write(
+        &prototype.project.as_ref().unwrap().files,
+        &mut legacy,
+        super::RUN_INPUT_ARCHIVE_FORMAT,
+    )
+    .unwrap();
+    let restored = OpenedSource::open_archive_bytes(&legacy).unwrap();
+    let repacked = OpenedSource::open_archive_bytes(&archive(&restored)).unwrap();
+    assert_eq!(repacked.archive_format(), Some(super::ARCHIVE_FORMAT_2));
+    assert_eq!(files(&repacked), files(&prototype));
+}

@@ -440,16 +440,20 @@ impl<'a> Reader<'a> {
                 ))
             }
         };
-        let contract = if format == super::RUN_INPUT_PROJECT_FORMAT {
-            argentic_core::RUN_INPUT_PROTOTYPE
-        } else {
-            argentic_core::AGSDL_040
+        let contract = manifest.get("contract").and_then(Value::as_str);
+        let accepted = match format {
+            super::RUN_INPUT_PROJECT_FORMAT => contract == Some(argentic_core::RUN_INPUT_PROTOTYPE),
+            FORMAT_2 => matches!(
+                contract,
+                Some(argentic_core::AGSDL_040 | argentic_core::AGSDL_050)
+            ),
+            _ => contract == Some(argentic_core::AGSDL_040),
         };
-        if manifest.get("contract").and_then(Value::as_str) != Some(contract) {
+        if !accepted {
             return Err(invalid(
                 MANIFEST,
                 "/contract",
-                &format!("Project requires {contract}"),
+                "Document contract does not match the project format",
             ));
         }
         if let Some(schema) = manifest.remove("$schema") {

@@ -426,6 +426,15 @@ struct CheckClock {
 
 #[tokio::test]
 async fn accepted_040_result_survives_deadline_during_physical_cleanup() {
+    accepted_result_survives_deadline_during_physical_cleanup(argentic_core::AGSDL_040).await;
+}
+
+#[tokio::test]
+async fn accepted_050_result_survives_deadline_during_physical_cleanup() {
+    accepted_result_survives_deadline_during_physical_cleanup(argentic_core::AGSDL_050).await;
+}
+
+async fn accepted_result_survives_deadline_during_physical_cleanup(contract: &str) {
     struct PendingCleanup {
         host: Arc<HostState>,
         committed: tokio::sync::mpsc::Sender<Arc<flow::CommitTestHook030>>,
@@ -484,7 +493,7 @@ async fn accepted_040_result_survives_deadline_during_physical_cleanup() {
     }
 
     let f = Fixture::with_document(json!({
-        "contract": argentic_core::AGSDL_040, "id":"clock-after-result",
+        "contract": contract, "id":"clock-after-result",
         "agents":{"worker":{"harness":"codex","permissions":"read-only"}},
         "flow":{"entry":"work","steps":{"work":{"type":"agent","agent":"worker","timeoutMs":1}}}
     }))

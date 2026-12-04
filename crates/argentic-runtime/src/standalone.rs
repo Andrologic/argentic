@@ -1561,7 +1561,7 @@ mod tests {
     #[tokio::test]
     async fn declared_input_is_checked_before_start_and_retained_in_the_plan() {
         let doc = json!({
-            "contract": argentic_core::RUN_INPUT_PROTOTYPE,
+            "contract": argentic_core::AGSDL_050,
             "id": "venue", "agents": {},
             "flow": {
                 "input": {"type":"object","properties":{"city":{"type":"string"}},"required":["city"]},
@@ -1588,6 +1588,17 @@ mod tests {
         );
         let missing = host.start("missing".into(), None, false).await.unwrap_err();
         assert_eq!(missing.code, "INPUT_INVALID");
+        let wrong_media = Some(EngineEntry {
+            delivery_id: "entry".into(),
+            message_json:
+                r#"{"resources":{"input":{"value":{"city":"Paris"},"mediaType":"text/plain"}}}"#
+                    .into(),
+        });
+        let error = host
+            .start("wrong-media".into(), wrong_media, false)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "INPUT_INVALID");
         assert!(host.runs().await.unwrap().is_empty());
         let started = host
             .start("good".into(), launch(json!("Paris")), false)
@@ -2908,7 +2919,11 @@ mod tests {
                 }) => panic!("Stop reached its reply before the commit hook: {result:?}"),
             }
         }
-        for contract in [argentic_core::AGSDL_040, argentic_core::RUN_INPUT_PROTOTYPE] {
+        for contract in [
+            argentic_core::AGSDL_040,
+            argentic_core::RUN_INPUT_PROTOTYPE,
+            argentic_core::AGSDL_050,
+        ] {
             verify_reopened_approval_stop(contract, CHILD).await;
         }
     }

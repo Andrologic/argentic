@@ -1,4 +1,4 @@
-//! Pure Argentic engine logic for AgSDL 0.3.0 and 0.4.0.
+//! Pure Argentic engine logic for AgSDL 0.3.0 through 0.5.0.
 //!
 //! This crate validates and compiles authored documents, and calculates route,
 //! work and human-clock transitions from captured data. The runtime owns I/O,
@@ -27,11 +27,17 @@ pub fn is_json_media(media: &str) -> bool {
 }
 
 pub const AGSDL_040: &str = "agsdl-0.4.0";
+pub const AGSDL_050: &str = "agsdl-0.5.0";
 pub const RUN_INPUT_PROTOTYPE: &str = "agsdl-prototype-run-input";
 
 /// Contracts that use the 0.4 flow lifecycle and host rules.
 pub fn uses_040_flow(contract: &str) -> bool {
-    matches!(contract, AGSDL_040 | RUN_INPUT_PROTOTYPE)
+    contract == AGSDL_040 || supports_run_input(contract)
+}
+
+/// Contracts that support declared run input.
+pub fn supports_run_input(contract: &str) -> bool {
+    matches!(contract, AGSDL_050 | RUN_INPUT_PROTOTYPE)
 }
 
 /// Document contracts understood by the reader and runtime.

@@ -67,9 +67,13 @@ pub struct SelectedFile<'a> {
     pub executable: bool,
 }
 
-/// Project manifest for the AgSDL declared run-input experiment.
+/// Project format for AgSDL 0.5.0 documents.
+pub const PROJECT_FORMAT_2: &str = project::FORMAT_2;
+/// Portable archive format for AgSDL 0.5.0 projects.
+pub const ARCHIVE_FORMAT_2: &str = archive::FORMAT_2;
+/// Legacy project manifest for the AgSDL declared run-input experiment.
 pub const RUN_INPUT_PROJECT_FORMAT: &str = "agsdl-project-prototype-run-input";
-/// Snapshot archive for an experimental run-input project.
+/// Legacy snapshot archive for an experimental run-input project.
 pub const RUN_INPUT_ARCHIVE_FORMAT: &str = "agsdl-archive-prototype-run-input";
 
 /// Host-owned input. For an uploaded archive use [Self::open_archive_bytes].
@@ -206,7 +210,7 @@ impl OpenedSource {
                     || (project.format == project::FORMAT && history)
             }
             RUN_INPUT_ARCHIVE_FORMAT => project.format == RUN_INPUT_PROJECT_FORMAT && !history,
-            _ => project.format != RUN_INPUT_PROJECT_FORMAT,
+            _ => true,
         };
         if !compatible {
             return Err(invalid(
@@ -445,7 +449,6 @@ fn project_failure(
 fn snapshot_format(project_format: &str) -> &'static str {
     match project_format {
         project::FORMAT => archive::FORMAT,
-        RUN_INPUT_PROJECT_FORMAT => RUN_INPUT_ARCHIVE_FORMAT,
         _ => archive::FORMAT_2,
     }
 }
