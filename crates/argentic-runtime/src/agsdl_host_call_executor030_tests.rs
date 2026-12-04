@@ -3246,13 +3246,14 @@ async fn visible_text_that_overflows_the_final_output_fails_the_work_not_the_run
 
 #[cfg(unix)]
 #[tokio::test]
-async fn scheduled_follow_up_reopening_does_not_repeat_a_returned_mcp_call() {
+async fn follow_up_reopening_does_not_repeat_a_returned_mcp_call() {
     use crate::test_context::mcp::{Peer, REQUIREMENTS};
     use std::time::Duration;
 
-    for (boundary, verdict, receipt_committed) in [
-        ("call.tool_returned", "interrupted", false),
-        ("call.terminal", "succeeded", true),
+    for (boundary, status, verdict) in [
+        ("call.tool_returned", "launched", "interrupted"),
+        ("call.received", "received", "interrupted"),
+        ("call.terminal", "terminal", "succeeded"),
     ] {
         let peer = Peer::start().await;
         let project = tempfile::tempdir().unwrap();
@@ -3287,18 +3288,41 @@ async fn scheduled_follow_up_reopening_does_not_repeat_a_returned_mcp_call() {
                 humans: None,
             }),
         );
-        tokio::time::timeout(Duration::from_secs(15), hook.reached())
+        tokio::time::timeout(Duration::from_secs(25), hook.reached())
             .await
-            .expect("follow-up did not reach the crash boundary");
+            .unwrap_or_else(|_| panic!("follow-up did not reach {boundary}"));
         let expected_calls = [("first".into(), "check".into())];
-        assert_eq!(peer.calls(), expected_calls);
-        let committed: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM engine_flow030_calls WHERE receipt_json IS NOT NULL",
-        )
-        .fetch_one(&f.pool)
-        .await
-        .unwrap();
-        assert_eq!(committed, i64::from(receipt_committed));
+        assert_eq!(peer.calls(), expected_calls, "{boundary}");
+        let stored_call = || {
+            sqlx::query_as::<_, (String, String, Option<String>, Option<String>)>(
+                "SELECT call_id,status,received_json,receipt_json FROM engine_flow030_calls",
+            )
+        };
+        let calls = stored_call().fetch_all(&f.pool).await.unwrap();
+        let [(_, stored_status, received, receipt)] = calls.as_slice() else {
+            panic!("{boundary}: expected one stored call, got {calls:?}");
+        };
+        assert_eq!(stored_status, status, "{boundary}");
+        assert_eq!(received.is_some(), status != "launched", "{boundary}");
+        assert_eq!(receipt.is_some(), status == "terminal", "{boundary}");
+        if let Some(received) = received {
+            let received: Value = serde_json::from_str(received).unwrap();
+            let event: crate::agsdl_host_calls030::CallEvent030 =
+                serde_json::from_value(received["end"]["event"].clone()).unwrap();
+            let crate::agsdl_host_calls030::CallEvent030::ToolReturned {
+                is_error: false,
+                structured_content_json: Some(content),
+                ..
+            } = event
+            else {
+                panic!("{boundary}: unexpected response {event:?}");
+            };
+            assert_eq!(
+                serde_json::from_str::<Value>(&content).unwrap(),
+                json!({"checked":"first","value":"application-42"}),
+                "{boundary}"
+            );
+        }
         runtime
             .supervisors
             .crash_operator_fixture(&f.identity.system_start_id)
@@ -3324,17 +3348,19 @@ async fn scheduled_follow_up_reopening_does_not_repeat_a_returned_mcp_call() {
                 .await
                 .unwrap();
             assert_eq!(projection.verdict.as_deref(), Some(verdict), "{boundary}");
-            let receipts: Vec<String> = sqlx::query_scalar(
-                "SELECT received_json FROM engine_flow030_calls WHERE receipt_json IS NOT NULL",
-            )
-            .fetch_all(&reopened)
-            .await
-            .unwrap();
-            assert_eq!(receipts.len(), usize::from(receipt_committed));
-            if receipt_committed {
-                assert!(receipts[0].contains("application-42"), "{receipts:?}");
-            }
-            assert_eq!(peer.calls(), expected_calls);
+            assert_eq!(
+                stored_call().fetch_all(&reopened).await.unwrap(),
+                calls,
+                "{boundary}"
+            );
+            let owner_status: String =
+                sqlx::query_scalar("SELECT status FROM engine_flow030_owners WHERE system_id=?")
+                    .bind(&f.identity.system_start_id)
+                    .fetch_one(&reopened)
+                    .await
+                    .unwrap();
+            assert_eq!(owner_status, "revoked", "{boundary}");
+            assert_eq!(peer.calls(), expected_calls, "{boundary}");
             reopened.close().await;
         }
         let replay = crate::persistence::replay_verify030::verify_path030(

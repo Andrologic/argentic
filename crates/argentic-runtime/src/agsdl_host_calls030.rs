@@ -680,6 +680,10 @@ pub(crate) async fn finish_joined_call030<A: CallAuthority030>(
         commit_call_tx(tx, authority, joined.attempt()).await?;
         prepared
     };
+    #[cfg(test)]
+    if let Some((host, _)) = clock {
+        host.flow030().operator_test_yield("call.received").await;
+    }
     let result = match joined.end() {
         protocol::CallEnd030::Returned { event } => tokio::select! { biased;
             _ = joined.stopped() => Err(protocol::denied("Native call stop signalled")),
