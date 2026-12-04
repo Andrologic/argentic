@@ -707,9 +707,15 @@ pub(crate) fn edition_schema(
         .as_object()
         .and_then(|object| object.get("contract"))
         .and_then(Value::as_str);
+    if !module && contract == Some(crate::AGSDL_050) {
+        static CELL: OnceLock<Result<SchemaChecker, SchemaError>> = OnceLock::new();
+        return pinned(&CELL, || {
+            parse_pinned("agsdl-050.schema.json", RUN_INPUT_SCHEMA_JSON)
+        });
+    }
     if !module && contract == Some(crate::RUN_INPUT_PROTOTYPE) {
         static CELL: OnceLock<Result<SchemaChecker, SchemaError>> = OnceLock::new();
-        return pinned(&CELL, run_input_schema);
+        return pinned(&CELL, run_input_prototype_schema);
     }
     let current = contract == Some(crate::AGSDL_040);
     match (current, module) {
@@ -736,26 +742,13 @@ pub(crate) fn edition_schema(
     }
 }
 
-fn run_input_schema() -> Result<Value, SchemaError> {
-    use serde_json::{json, Value as Json};
-    let mut schema: Json =
-        serde_json::from_str(include_str!("../../assets/schema/agsdl.schema.json"))
-            .expect("pinned AgSDL 0.4 schema");
-    schema["properties"]["contract"]["const"] = json!(crate::RUN_INPUT_PROTOTYPE);
-    schema["properties"]["flow"]["properties"]["input"] = json!({"$ref":"#/$defs/valueSchema"});
-    let selector = json!({"type":"object", "required":["input"], "additionalProperties":false,
-        "properties":{"input":{"$ref":"#/$defs/path"}}});
-    schema["$defs"]["operand"]["oneOf"]
-        .as_array_mut()
-        .expect("operand union")
-        .push(selector.clone());
-    let mut resource = selector;
-    resource["properties"]["mediaType"] = json!({"$ref":"#/$defs/mediaType"});
-    schema["$defs"]["message"]["properties"]["resources"]["additionalProperties"]["oneOf"]
-        .as_array_mut()
-        .expect("message resource union")
-        .push(resource);
-    parse_pinned("run-input schema", &schema.to_string())
+const RUN_INPUT_SCHEMA_JSON: &str = include_str!("../../assets/schema/agsdl-050.schema.json");
+
+fn run_input_prototype_schema() -> Result<Value, SchemaError> {
+    let mut schema: serde_json::Value =
+        serde_json::from_str(RUN_INPUT_SCHEMA_JSON).expect("pinned AgSDL 0.5 schema");
+    schema["properties"]["contract"]["const"] = serde_json::json!(crate::RUN_INPUT_PROTOTYPE);
+    parse_pinned("run-input prototype schema", &schema.to_string())
 }
 
 /// The document schema root, `agsdl.schema.json`.

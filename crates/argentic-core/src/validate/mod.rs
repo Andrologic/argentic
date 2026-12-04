@@ -189,7 +189,7 @@ const DIAGNOSTIC_OVERHEAD: usize = 64;
 #[derive(Default)]
 pub(crate) struct Report {
     current_edition: bool,
-    run_input_prototype: bool,
+    report_contract: Option<&'static str>,
     budget: SourceBudget,
     pub(crate) diagnostics: Vec<Diagnostic>,
     pub(crate) joins: OrderedMap<String, ReportJoin>,
@@ -388,13 +388,7 @@ impl Report {
             write!(
                 out,
                 "{{\"contract\":\"{}\",\"valid\":{},\"diagnostics\":[",
-                if self.run_input_prototype {
-                    crate::RUN_INPUT_PROTOTYPE
-                } else if self.current_edition {
-                    crate::AGSDL_040
-                } else {
-                    CONTRACT
-                },
+                self.report_contract.unwrap_or(CONTRACT),
                 self.valid()
             )?;
             for (index, item) in self.diagnostics.iter().enumerate() {
@@ -508,7 +502,12 @@ fn validate_into(
     report: &mut Report,
 ) -> Result<(), Internal> {
     let contract = member(Some(document), "contract").and_then(Value::as_str);
-    report.run_input_prototype = contract == Some(crate::RUN_INPUT_PROTOTYPE);
+    report.report_contract = match contract {
+        Some(crate::AGSDL_050) => Some(crate::AGSDL_050),
+        Some(crate::RUN_INPUT_PROTOTYPE) => Some(crate::RUN_INPUT_PROTOTYPE),
+        Some(crate::AGSDL_040) => Some(crate::AGSDL_040),
+        _ => None,
+    };
     report.current_edition = contract.is_some_and(crate::uses_040_flow);
     let problems =
         schema::edition_schema(document, false)?.check_with_budget(document, &report.budget)?;
@@ -524,7 +523,7 @@ fn validate_into(
     let Value::Object(document) = document else {
         return internal("a shape-valid document is an object");
     };
-    if report.run_input_prototype {
+    if contract.is_some_and(crate::supports_run_input) {
         check_run_inputs(document, report)?;
     }
     Checker::new(document, modules, report)?.run()

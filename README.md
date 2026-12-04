@@ -97,18 +97,16 @@ cargo test --locked --manifest-path crates/argentic-runtime/Cargo.toml \
 
 La première livraison proposée tient dans deux bibliothèques et un exécutable. Le service HTTP mutualisé, les files distribuées, de nouveaux fournisseurs et un SDK par langage peuvent attendre un besoin observé chez un consommateur. La première mesure de performance sert à choisir où intervenir après cette livraison.
 
-## Entrées de lancement expérimentales
+## Entrées de lancement AgSDL 0.5.0
 
-Le contrat `agsdl-prototype-run-input` reprend le cycle de vie d’AgSDL 0.4.0.
 `flow.input` déclare le schéma de la valeur. L’hôte fournit cette valeur dans
 la ressource `input` du message d’entrée, avec `mediaType: "application/json"`.
 Argentic valide la valeur avant de créer le run et la conserve dans le plan
-enregistré. Un sélecteur `{"input":["city"]}` lit cette valeur initiale, y
-compris dans un appel qui suit un agent. Un sélecteur `path` lit la sortie
-de l’étape précédente.
+enregistré. Un sélecteur `{"input":["city"]}` lit la valeur de lancement.
+Un sélecteur `path` lit la sortie de l’étape précédente.
 
-Un projet expérimental ajoute `"projectFormat":"agsdl-project-prototype-run-input"`
-à son manifeste. Argentic l’exporte sous le marqueur
-`agsdl-archive-prototype-run-input`, dans une archive instantanée.
-Les formats publiés gardent leurs propres marqueurs.
-Voir [AgSDL #23](https://github.com/Andrologic/AgSDL/issues/23).
+Les nouveaux projets utilisent `agsdl-project-2` et le contrat `agsdl-0.5.0`.
+Leurs archives utilisent `agsdl-archive-2`. Argentic continue à ouvrir les
+documents, projets et archives créés avec les marqueurs expérimentaux.
+Réexporter un ancien projet utilise le format d’archive 2 et préserve le
+manifeste. Voir [AgSDL #23](https://github.com/Andrologic/AgSDL/issues/23).
