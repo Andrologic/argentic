@@ -1777,6 +1777,15 @@ pub(crate) async fn supervise_with_steer_port030(
             },
             Some((key, joined)) = driver.call_joins.next(), if !driver.call_joins.is_empty() => {
                 if let Some(joined) = joined? {
+                    #[cfg(test)]
+                    if matches!(
+                        joined.end(),
+                        crate::persistence::call_protocol030::CallEnd030::Returned {
+                            event: crate::agsdl_host_calls030::CallEvent030::ToolReturned { is_error: false, .. }
+                        }
+                    ) {
+                        host.flow030().operator_test_yield("call.tool_returned").await;
+                    }
                     let authority = crate::agsdl_host_call_authority030::NativeCallAuthority030::capture(host, owner).await?;
                     let broker = host.start_lease().await?.call_data030()?;
                     let clock = if executors.clock.as_ref().is_some_and(|clock| clock.tracks_humans()) {

@@ -3243,3 +3243,106 @@ async fn visible_text_that_overflows_the_final_output_fails_the_work_not_the_run
         work_failed_with_output_limit()
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn scheduled_follow_up_reopening_does_not_repeat_a_returned_mcp_call() {
+    use crate::test_context::mcp::{Peer, REQUIREMENTS};
+    use std::time::Duration;
+
+    for (boundary, verdict, receipt_committed) in [
+        ("call.tool_returned", "interrupted", false),
+        ("call.terminal", "succeeded", true),
+    ] {
+        let peer = Peer::start().await;
+        let project = tempfile::tempdir().unwrap();
+        let document = json!({
+            "projectFormat": crate::source::PROJECT_FORMAT_2,
+            "contract": argentic_core::AGSDL_050,
+            "id": "application-follow-up",
+            "agents": {},
+            "mcpServers": peer.servers(),
+            "secrets": {"file":"requirements.json"},
+            "flow": {
+                "input":{"type":"object","properties":{"receipt":{"type":"string"}},"required":["receipt"]},
+                "entry":"followUp",
+                "steps":{"followUp":{"type":"call","mcp":{"server":"first","tool":"check"},
+                    "arguments":{"value":{"input":["receipt"]}}}}
+            }
+        });
+        std::fs::write(project.path().join("agsdl.json"), document.to_string()).unwrap();
+        std::fs::write(project.path().join("requirements.json"), REQUIREMENTS).unwrap();
+        let fixture = json!({"entry":{"resources":{"input":{
+            "value":{"receipt":"application-42"},"mediaType":"application/json"
+        }}},"timeline":[]});
+        let f = Fixture::new_with_project(&fixture.to_string(), false, Some(project.path())).await;
+        let runtime = f.host.flow030();
+        let hook = runtime.install_operator_test_hook(boundary);
+        let config = peer.configure(f.config.clone());
+        let _tasks = start_calls(
+            &f,
+            config.clone(),
+            Arc::new(crate::agsdl_host_call_executor030::NativeCallTransport030 {
+                config,
+                humans: None,
+            }),
+        );
+        tokio::time::timeout(Duration::from_secs(15), hook.reached())
+            .await
+            .expect("follow-up did not reach the crash boundary");
+        let expected_calls = [("first".into(), "check".into())];
+        assert_eq!(peer.calls(), expected_calls);
+        let committed: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM engine_flow030_calls WHERE receipt_json IS NOT NULL",
+        )
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        assert_eq!(committed, i64::from(receipt_committed));
+        runtime
+            .supervisors
+            .crash_operator_fixture(&f.identity.system_start_id)
+            .await;
+        f.pool.close().await;
+
+        let path = f._temp.path().join("run.db");
+        for _ in 0..2 {
+            let reopened = crate::sqlite::open_file(&path).await.unwrap();
+            crate::api::interrupt_previous_runs(&reopened)
+                .await
+                .unwrap();
+            let projection = HostState::new()
+                .runtime_projection(
+                    &reopened,
+                    crate::api::RuntimeProjectionQuery030 {
+                        system_start_id: f.owner.system_start_id.clone(),
+                        source: serde_json::from_value(f.plan.source.clone()).unwrap(),
+                        snapshot_id: Some(f.identity.snapshot_id.clone()),
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(projection.verdict.as_deref(), Some(verdict), "{boundary}");
+            let receipts: Vec<String> = sqlx::query_scalar(
+                "SELECT received_json FROM engine_flow030_calls WHERE receipt_json IS NOT NULL",
+            )
+            .fetch_all(&reopened)
+            .await
+            .unwrap();
+            assert_eq!(receipts.len(), usize::from(receipt_committed));
+            if receipt_committed {
+                assert!(receipts[0].contains("application-42"), "{receipts:?}");
+            }
+            assert_eq!(peer.calls(), expected_calls);
+            reopened.close().await;
+        }
+        let replay = crate::persistence::replay_verify030::verify_path030(
+            &path,
+            &f.identity.system_start_id,
+            &f.identity.flow_invocation_id,
+        )
+        .await;
+        assert!(replay.ok, "{boundary}: {:?}", replay.divergence);
+    }
+}
