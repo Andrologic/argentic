@@ -1,114 +1,13 @@
 //! Explicit JSON-lines operator for the standalone host. See ../HOST.md.
 use argentic_runtime::{
-    api::*,
-    persistence::{self, dto::*, public030::*},
-    standalone::Host,
+    persistence::{self, dto::EngineStopRequest},
+    standalone::{stdio::*, Host},
 };
-use serde::Deserialize;
-use serde_json::{json, Value};
 use std::{collections::BTreeSet, future::Future, io, path::PathBuf, time::Duration};
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt},
     sync::{mpsc, oneshot},
 };
-
-#[derive(Deserialize)]
-#[serde(
-    tag = "op",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase",
-    deny_unknown_fields
-)]
-enum Command {
-    Preflight {
-        entry: Option<EngineEntry>,
-    },
-    Start {
-        request_id: String,
-        entry: Option<EngineEntry>,
-    },
-    Runs {
-        page: Option<RunPageQuery>,
-    },
-    Inspect {
-        query: RuntimeProjectionQuery030,
-        continuation: Option<RuntimeProjectionContinuation030>,
-    },
-    Humans {
-        scope: HumanScope030,
-        continuation: Option<HumanContinuation030>,
-    },
-    Answer {
-        input: HumanSubmission,
-    },
-    ControlRun {
-        input: OperatorRequest,
-    },
-    Deliver {
-        input: DeliveryRequest030,
-    },
-    Stop {
-        system_start_id: String,
-        request_id: String,
-    },
-    Shutdown {
-        approved: Vec<String>,
-    },
-    Quit {
-        approved: Vec<String>,
-    },
-}
-impl Command {
-    fn interrupted(&self) -> Value {
-        let (op, system_start_id, request_id, delivery_id) = match self {
-            Self::Preflight { .. } => ("preflight", None, None, None),
-            Self::Start { request_id, .. } => ("start", None, Some(request_id), None),
-            Self::Runs { .. } => ("runs", None, None, None),
-            Self::Inspect { query, .. } => ("inspect", Some(&query.system_start_id), None, None),
-            Self::Humans { scope, .. } => ("humans", Some(&scope.system_start_id), None, None),
-            Self::Answer { input } => (
-                "answer",
-                Some(&input.scope.system_start_id),
-                Some(&input.request_id),
-                None,
-            ),
-            Self::ControlRun { input } => (
-                "controlRun",
-                Some(&input.scope.system_start_id),
-                Some(&input.request_id),
-                None,
-            ),
-            Self::Deliver { input } => (
-                "deliver",
-                Some(&input.scope.system_start_id),
-                None,
-                Some(&input.delivery_id),
-            ),
-            Self::Stop {
-                system_start_id,
-                request_id,
-            } => ("stop", Some(system_start_id), Some(request_id), None),
-            Self::Shutdown { .. } => ("shutdown", None, None, None),
-            Self::Quit { .. } => ("quit", None, None, None),
-        };
-        let mut interrupted = json!({"op":op,"outcome":"uncertain"});
-        for (field, value) in [
-            ("systemStartId", system_start_id),
-            ("requestId", request_id),
-            ("deliveryId", delivery_id),
-        ] {
-            if let Some(value) = value {
-                interrupted[field] = json!(value);
-            }
-        }
-        json!({"interrupted":interrupted})
-    }
-}
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RunPageQuery {
-    after_request_id: Option<String>,
-}
 
 async fn retire(host: &Host, approved: &[String]) -> persistence::Result<()> {
     tokio::time::timeout(std::time::Duration::from_secs(10), host.shutdown(approved))
@@ -125,57 +24,71 @@ async fn execute(
     host: &Host,
     command: Command,
     allowed: &BTreeSet<String>,
-) -> persistence::Result<(Value, bool)> {
+) -> persistence::Result<(CommandResult, bool)> {
     let result = match command {
-        Command::Preflight { entry } => {
+        Command::Preflight { entry } => CommandResult::Preflight(Box::new(
             host.preflight_with_harnesses(entry.as_ref(), allowed)
-                .await?
-        }
+                .await
+                .map_err(|error| error.into_failure())?,
+        )),
         Command::Start { request_id, entry } => {
             let run = host
                 .start_with_harnesses(request_id, entry, allowed)
                 .await?;
-            json!({"receipt":run.receipt,"source":run.capture.source})
+            CommandResult::Start(StartResult {
+                receipt: run.receipt,
+                source: run.capture.source,
+            })
         }
-        Command::Runs { page: None } => json!(host.runs().await?),
+        Command::Runs { page: None } => CommandResult::Runs(host.runs().await?),
         Command::Runs { page: Some(page) } => {
-            serde_json::to_value(host.runs_page(page.after_request_id.as_deref()).await?)?
+            CommandResult::RunsPage(host.runs_page(page.after_request_id.as_deref()).await?)
         }
         Command::Inspect {
             query,
             continuation,
-        } => serde_json::to_value(host.projection(query, continuation).await?)?,
+        } => CommandResult::Inspect(host.projection(query, continuation).await?),
         Command::Humans {
             scope,
             continuation,
-        } => serde_json::to_value(host.humans(scope, continuation).await?)?,
-        Command::Answer { input } => json!({"receipt":host.submit_person(input).await?}),
-        Command::ControlRun { input } => serde_json::to_value(host.control_run(input).await?)?,
-        Command::Deliver { input } => serde_json::to_value(host.deliver(input).await?)?,
+        } => CommandResult::Humans(host.humans(scope, continuation).await?),
+        Command::Answer { input } => CommandResult::Answer(host.submit_person(input).await?),
+        Command::ControlRun { input } => CommandResult::ControlRun(host.control_run(input).await?),
+        Command::Deliver { input } => CommandResult::Deliver(host.deliver(input).await?),
         Command::Stop {
             system_start_id,
             request_id,
         } => {
-            let stopped=tokio::time::timeout(std::time::Duration::from_secs(10),host.stop(EngineStopRequest {system_start_id,request_id,activation_id:None})).await
-                .map_err(|_|persistence::failure("STOP_PENDING","host","Stop is committed or unresolved. Inspect and retry; no physical receipt is implied."))??;
-            serde_json::to_value(stopped)?
+            let request = EngineStopRequest {
+                system_start_id,
+                request_id,
+                activation_id: None,
+            };
+            let stopped = tokio::time::timeout(Duration::from_secs(10), host.stop(request)).await
+                .map_err(|_| persistence::failure("STOP_PENDING", "host",
+                    "Stop is committed or unresolved. Inspect and retry; no physical receipt is implied."))??;
+            CommandResult::Stop(stopped)
         }
         Command::Shutdown { approved } => {
             retire(host, &approved).await?;
-            json!({"drained":true})
+            CommandResult::Drained(Drained { drained: true })
         }
         Command::Quit { approved } => {
             retire(host, &approved).await?;
             host.close().await?;
-            return Ok((json!({"drained":true}), true));
+            return Ok((CommandResult::Drained(Drained { drained: true }), true));
         }
     };
     Ok((result, false))
 }
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
+    if args == ["--schema"] {
+        println!("{}", serde_json::to_string_pretty(&schema())?);
+        return Ok(());
+    }
     if args.is_empty() || args.iter().any(|a| a == "--help") {
-        println!("argentic-host --data DIR --workspace DIR --source FILE_OR_PROJECT --policy FILE --approve-policy SHA256 --stop-on-exit [--codex] [--codex-auth-file FILE] [--argentic-config FILE]\nJSON-lines commands: preflight, start, runs, inspect, humans, answer, controlRun, deliver, stop, shutdown, quit.\n--codex opts into the Codex harness for preflight and start.\n--argentic-config FILE loads the Argentic provider configuration and opts into the Argentic harness for preflight and start.\n--codex-auth-file opts into native, memory-only reuse of an existing ChatGPT file session, without its configuration or refresh writes.\n--stop-on-exit consents to native Stop/drain of this process's runs on EOF, Ctrl-C, Unix SIGTERM or output disconnection.");
+        println!("argentic-host --data DIR --workspace DIR --source FILE_OR_PROJECT --policy FILE --approve-policy SHA256 --stop-on-exit [--codex] [--codex-auth-file FILE] [--argentic-config FILE]\nJSON-lines commands: preflight, start, runs, inspect, humans, answer, controlRun, deliver, stop, shutdown, quit.\n--schema prints the JSON-lines protocol schema.\n--codex opts into the Codex harness for preflight and start.\n--argentic-config FILE loads the Argentic provider configuration and opts into the Argentic harness for preflight and start.\n--codex-auth-file opts into native, memory-only reuse of an existing ChatGPT file session, without its configuration or refresh writes.\n--stop-on-exit consents to native Stop/drain of this process's runs on EOF, Ctrl-C, Unix SIGTERM or output disconnection.");
         return Ok(());
     }
     let mut data = None;
@@ -248,7 +161,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         tokio::io::BufReader::new(tokio::io::stdin()),
         move |value| {
             use std::io::Write;
-            writeln!(io::stdout().lock(), "{value}").is_ok()
+            value
+                .to_line()
+                .is_ok_and(|line| writeln!(io::stdout().lock(), "{line}").is_ok())
         },
         wait_for_interrupt(),
         |command| execute(&host, command, &allowed),
@@ -270,27 +185,27 @@ async fn wait_for_interrupt() -> io::Result<()> {
     tokio::signal::ctrl_c().await
 }
 
-type Output = mpsc::Sender<(Value, oneshot::Sender<bool>)>;
+type Output = mpsc::Sender<(Reply, oneshot::Sender<bool>)>;
 
-async fn write_output(output: &Output, value: Value) -> bool {
+async fn write_output(output: &Output, value: Reply) -> bool {
     let (written, receipt) = oneshot::channel();
     output.send((value, written)).await.is_ok() && receipt.await.unwrap_or(false)
 }
 
 // The final drain or quit response is best-effort. A blocked stdout write can
 // leave a partial record when the process exits.
-async fn write_final_output(output: &Output, value: Value) {
+async fn write_final_output(output: &Output, value: Reply) {
     let _ = tokio::time::timeout(Duration::from_secs(1), write_output(output, value)).await;
 }
 
-async fn serve<F: Future<Output = persistence::Result<(Value, bool)>>>(
+async fn serve<F: Future<Output = persistence::Result<(CommandResult, bool)>>>(
     host: &Host,
     mut input: impl AsyncBufRead + Unpin,
-    mut write: impl FnMut(Value) -> bool + Send + 'static,
+    mut write: impl FnMut(Reply) -> bool + Send + 'static,
     interrupt: impl Future<Output = io::Result<()>>,
     mut execute_command: impl FnMut(Command) -> F,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (output, mut pending) = mpsc::channel::<(Value, oneshot::Sender<bool>)>(1);
+    let (output, mut pending) = mpsc::channel::<(Reply, oneshot::Sender<bool>)>(1);
     // Keep the writer outside Tokio's blocking pool. It may stay in write()
     // until the process exits. If the thread cannot start, the channel closes.
     let _writer = std::thread::Builder::new()
@@ -308,11 +223,12 @@ async fn serve<F: Future<Output = persistence::Result<(Value, bool)>>>(
     let closing_notice = 'commands: {
         let ready = async {
             let page = host.runs_page(None).await?;
-            let mut response = json!({"ready":true,"source":host.source().await,"runs":page.runs});
-            if let Some(next) = page.next_page {
-                response["runsNextPage"] = json!(next);
-            }
-            Ok::<_, persistence::dto::EngineFailure>(response)
+            Ok::<_, persistence::dto::EngineFailure>(Reply::Ready(Ready {
+                ready: true,
+                source: host.source().await,
+                runs: page.runs,
+                runs_next_page: page.next_page,
+            }))
         };
         let mut response = tokio::select! {
             biased;
@@ -345,20 +261,26 @@ async fn serve<F: Future<Output = persistence::Result<(Value, bool)>>>(
                 Ok(0) => break 'commands None,
                 Ok(_) => (),
                 Err(_) => {
-                    break 'commands Some(
-                        json!({"error":{"code":"INPUT_ERROR","message":"Input error. Closing input and draining owned runs."}}),
-                    )
+                    break 'commands Some(protocol_error(
+                        ProtocolErrorCode::InputError,
+                        "Input error. Closing input and draining owned runs.",
+                        None,
+                    ))
                 }
             }
             if line.len() > 8 * 1024 * 1024 {
-                break 'commands Some(
-                    json!({"error":{"code":"INPUT_LIMIT","message":"Command exceeds 8 MiB; closing input and draining owned runs."}}),
-                );
+                break 'commands Some(protocol_error(
+                    ProtocolErrorCode::InputLimit,
+                    "Command exceeds 8 MiB; closing input and draining owned runs.",
+                    None,
+                ));
             }
             response = match serde_json::from_str::<Command>(&line) {
-                Err(e) => {
-                    json!({"error":{"code":"INVALID_COMMAND","message":e.to_string()},"shutdownStarted":host.shutdown_started()})
-                }
+                Err(e) => protocol_error(
+                    ProtocolErrorCode::InvalidCommand,
+                    e.to_string(),
+                    Some(host.shutdown_started()),
+                ),
                 Ok(command) => {
                     let interrupted = command.interrupted();
                     match tokio::select! {
@@ -372,11 +294,23 @@ async fn serve<F: Future<Output = persistence::Result<(Value, bool)>>>(
                         }
                     } {
                         Ok((value, true)) => {
-                            write_final_output(&output, json!({"result":value})).await;
+                            write_final_output(
+                                &output,
+                                Reply::Result {
+                                    result: Box::new(value),
+                                },
+                            )
+                            .await;
                             return Ok(());
                         }
-                        Ok((value, false)) => json!({"result":value}),
-                        Err(e) => json!({"error":e,"shutdownStarted":host.shutdown_started()}),
+                        Ok((value, false)) => Reply::Result {
+                            result: Box::new(value),
+                        },
+                        Err(e) => Reply::Error {
+                            error: ReplyError::Engine(e),
+                            shutdown_started: Some(host.shutdown_started()),
+                            retrying_drain: None,
+                        },
                     }
                 }
             };
@@ -390,12 +324,16 @@ async fn serve<F: Future<Output = persistence::Result<(Value, bool)>>>(
     loop {
         match host.drain_on_disconnect().await {
             Ok(()) => {
-                write_final_output(&output, json!({"drained":true})).await;
+                write_final_output(&output, Reply::Drained(Drained { drained: true })).await;
                 return Ok(());
             }
             Err(e) => {
                 let _ = output.try_send((
-                    json!({"error":e,"shutdownStarted":host.shutdown_started(),"retryingDrain":true}),
+                    Reply::Error {
+                        error: ReplyError::Engine(e),
+                        shutdown_started: Some(host.shutdown_started()),
+                        retrying_drain: Some(true),
+                    },
                     oneshot::channel().0,
                 ));
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
@@ -404,8 +342,27 @@ async fn serve<F: Future<Output = persistence::Result<(Value, bool)>>>(
     }
 }
 
-fn signal_listener_error() -> Value {
-    json!({"error":{"code":"SIGNAL_LISTENER_FAILED","message":"Signal listener failed. Closing input and draining owned runs."}})
+fn protocol_error(
+    code: ProtocolErrorCode,
+    message: impl Into<String>,
+    shutdown_started: Option<bool>,
+) -> Reply {
+    Reply::Error {
+        error: ReplyError::Protocol(ProtocolError {
+            code,
+            message: message.into(),
+        }),
+        shutdown_started,
+        retrying_drain: None,
+    }
+}
+
+fn signal_listener_error() -> Reply {
+    protocol_error(
+        ProtocolErrorCode::SignalListenerFailed,
+        "Signal listener failed. Closing input and draining owned runs.",
+        None,
+    )
 }
 
 fn main() {
@@ -512,6 +469,8 @@ mod tests {
 #[cfg(test)]
 mod output_tests {
     use super::*;
+    use argentic_runtime::api::RuntimeProjectionItem030;
+    use serde_json::json;
     use sha2::{Digest, Sha256};
     use std::path::Path;
     use tokio::io::AsyncWriteExt;
@@ -554,7 +513,7 @@ mod output_tests {
             serve(
                 &host,
                 tokio::io::BufReader::new(&[0xff, b'\n'][..]),
-                move |value| send.send(value).is_ok(),
+                move |value| send.send(json!(value)).is_ok(),
                 async move {
                     if signal_error {
                         return Err(io::Error::other("signal fixture"));
@@ -592,9 +551,9 @@ mod output_tests {
                 &host,
                 tokio::io::BufReader::new(read),
                 move |value| {
-                    if value["ready"] != true {
+                    if !matches!(value, Reply::Ready(_)) {
                         if let Some(writing) = writing.take() {
-                            let _ = writing.send(value);
+                            let _ = writing.send(json!(value));
                             let _ = blocked.recv();
                         }
                     }
@@ -637,15 +596,17 @@ mod output_tests {
         let serve = serve(
             &host,
             tokio::io::BufReader::new(START.as_bytes()),
-            move |value| send.send(value).is_ok(),
+            move |value| send.send(json!(value)).is_ok(),
             async { interrupted.await.map_err(io::Error::other) },
             |command| {
                 let started = started.take().unwrap();
                 let command = execute(&host, command, &allowed);
                 async move {
                     let (result, _) = command.await?;
-                    assert!(result["receipt"].is_object());
-                    started.send(result["receipt"].clone()).unwrap();
+                    let CommandResult::Start(result) = result else {
+                        panic!("Expected Start")
+                    };
+                    started.send(result.receipt).unwrap();
                     std::future::pending().await
                 }
             },
@@ -673,11 +634,11 @@ mod output_tests {
         assert_eq!(retry.unwrap_err().code, "AUTHORITY");
         let inventory = reopened.runs_page(None).await.unwrap();
         assert_eq!(inventory.runs.len(), 1);
-        assert_eq!(inventory.runs[0]["requestId"], "start-1");
-        assert_eq!(inventory.runs[0]["receipt"], retained);
+        assert_eq!(inventory.runs[0].request_id, "start-1");
+        assert_eq!(inventory.runs[0].run.receipt, retained);
         let query = serde_json::from_value(json!({
-            "systemStartId":retained["identity"]["systemStartId"],
-            "source":inventory.runs[0]["source"],
+            "systemStartId":retained.identity.system_start_id,
+            "source":inventory.runs[0].run.source,
         }))
         .unwrap();
         let page = reopened.projection(query, None).await.unwrap();
@@ -711,7 +672,7 @@ mod output_tests {
             let serving = serve(
                 &host,
                 tokio::io::BufReader::new(command.as_bytes()),
-                move |value| send.send(value).is_ok(),
+                move |value| send.send(json!(value)).is_ok(),
                 async { interrupted.await.map_err(io::Error::other) },
                 |command| {
                     let (ready, reply) = gate.take().unwrap();

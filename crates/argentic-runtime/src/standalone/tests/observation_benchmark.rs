@@ -123,15 +123,12 @@ async fn inventory_and_human_pages_seek_and_keep_the_latest_submission() {
     assert_eq!(second.runs.len(), 2);
     assert_eq!(second.next_page, None);
     assert_eq!(first.next_page.as_deref(), Some("run-0099"));
-    assert_eq!(second.runs[0]["requestId"], "run-0100");
-    assert_eq!(second.runs[1]["requestId"], "seed");
+    assert_eq!(second.runs[0].request_id, "run-0100");
+    assert_eq!(second.runs[1].request_id, "seed");
     let runs = [first.runs, second.runs]
         .concat()
         .into_iter()
-        .map(|mut run| {
-            run.as_object_mut().unwrap().remove("requestId");
-            run
-        })
+        .map(|entry| entry.run)
         .collect::<Vec<_>>();
     assert_eq!(runs, host.runs().await.unwrap());
 
@@ -174,9 +171,12 @@ async fn inventory_and_human_pages_seek_and_keep_the_latest_submission() {
     assert_eq!(second.requests.len(), 1);
     let request = &second.requests[0];
     assert_eq!(request.id, "human-0064");
-    let facts: Value = serde_json::from_str(request.flow_json.as_deref().unwrap()).unwrap();
-    assert_eq!(facts["state"]["receiptId"], "human-0064:last");
-    assert_eq!(facts["state"]["answer"]["answer"]["choice"], "yes");
+    let facts = request.flow_facts().unwrap().unwrap();
+    let api::HumanFlowState::Submitted { receipt_id, answer } = facts.state else {
+        panic!("Expected a retained submission");
+    };
+    assert_eq!(receipt_id, "human-0064:last");
+    assert_eq!(answer.answer.as_str(), r#"{"choice":"yes"}"#);
     assert!(second.next_page.is_none());
 
     sqlx::query("UPDATE engine_flow030_human_submissions SET accepted=1 WHERE request_id='human-0064' AND received_ms='2'")

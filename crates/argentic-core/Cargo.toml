@@ -5,7 +5,11 @@ edition = "2021"
 license = "AGPL-3.0-or-later"
 description = "Pure AgSDL engine calculations"
 
+[features]
+schema = ["dep:schemars"]
+
 [dependencies]
+schemars = { version = "0.8", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value", "arbitrary_precision"] }
 sha2 = "0.10"

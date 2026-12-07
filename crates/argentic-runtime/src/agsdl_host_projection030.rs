@@ -18,7 +18,7 @@ use std::collections::BTreeSet;
 
 const PAGE_SIZE: usize = 100;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RuntimeProjectionScope030 {
     pub system_start_id: String,
@@ -27,7 +27,7 @@ pub struct RuntimeProjectionScope030 {
 }
 
 /// The first page obtains the snapshot identity from the authenticated capture.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RuntimeProjectionQuery030 {
     pub system_start_id: String,
@@ -36,7 +36,7 @@ pub struct RuntimeProjectionQuery030 {
 }
 
 /// Cursor returned by the previous projection page.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RuntimeProjectionContinuation030 {
     pub scope: RuntimeProjectionScope030,
@@ -50,7 +50,7 @@ pub struct RuntimeProjectionContinuation030 {
     pub snapshot_version: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 #[allow(
     clippy::large_enum_variant,
@@ -63,7 +63,7 @@ pub enum RuntimeProjectionItem030 {
     Path { value: RuntimePath030 },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub enum OperatorWorkState {
     Holding,
@@ -71,7 +71,7 @@ pub enum OperatorWorkState {
     Interrupted { code: String },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RuntimeProjectionPage030 {
     pub scope: RuntimeProjectionScope030,

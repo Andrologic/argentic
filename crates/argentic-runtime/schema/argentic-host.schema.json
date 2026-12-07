@@ -1,0 +1,3406 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "HostLine",
+  "anyOf": [
+    {
+      "$ref": "#/definitions/Command"
+    },
+    {
+      "$ref": "#/definitions/Reply"
+    }
+  ],
+  "definitions": {
+    "Branch030": {
+      "type": "object",
+      "required": [
+        "fanout",
+        "members",
+        "name",
+        "target"
+      ],
+      "properties": {
+        "fanout": {
+          "type": "boolean"
+        },
+        "members": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "name": {
+          "type": "string"
+        },
+        "target": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "CallValidation": {
+      "description": "Correlation with a native call ticket. Native routing prepares actual calls.",
+      "type": "object",
+      "required": [
+        "input"
+      ],
+      "properties": {
+        "input": {
+          "description": "Opaque ticket echoed from the native call adapter."
+        },
+        "prepared": {
+          "description": "Placeholder left null by the compiler.",
+          "type": "null"
+        }
+      }
+    },
+    "Command": {
+      "description": "One command sent to the host on stdin.",
+      "oneOf": [
+        {
+          "description": "Compile and qualify a source without starting work.",
+          "type": "object",
+          "required": [
+            "op"
+          ],
+          "properties": {
+            "entry": {
+              "description": "Entry delivery, when the flow has an entry.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/EngineEntry"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "preflight"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Admit a run under a caller-supplied request ID.",
+          "type": "object",
+          "required": [
+            "op",
+            "requestId"
+          ],
+          "properties": {
+            "entry": {
+              "description": "Entry delivery, when the flow has an entry.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/EngineEntry"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "start"
+              ]
+            },
+            "requestId": {
+              "description": "Caller-supplied idempotency key.",
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "List retained Starts.",
+          "type": "object",
+          "required": [
+            "op"
+          ],
+          "properties": {
+            "op": {
+              "type": "string",
+              "enum": [
+                "runs"
+              ]
+            },
+            "page": {
+              "description": "Page query. Omit it for an unpaged inventory.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/RunPageQuery"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Read a page of a retained run projection.",
+          "type": "object",
+          "required": [
+            "op",
+            "query"
+          ],
+          "properties": {
+            "continuation": {
+              "description": "Cursor received from the previous page.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/RuntimeProjectionContinuation030"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "inspect"
+              ]
+            },
+            "query": {
+              "description": "Captured run identity.",
+              "allOf": [
+                {
+                  "$ref": "#/definitions/RuntimeProjectionQuery030"
+                }
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Read a page of attested human requests.",
+          "type": "object",
+          "required": [
+            "op",
+            "scope"
+          ],
+          "properties": {
+            "continuation": {
+              "description": "Cursor received from the previous page.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/HumanContinuation030"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "humans"
+              ]
+            },
+            "scope": {
+              "description": "Run and source identity.",
+              "allOf": [
+                {
+                  "$ref": "#/definitions/HumanScope030"
+                }
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Submit an answer from a person.",
+          "type": "object",
+          "required": [
+            "input",
+            "op"
+          ],
+          "properties": {
+            "input": {
+              "description": "Correlated input for this operation.",
+              "allOf": [
+                {
+                  "$ref": "#/definitions/HumanSubmission"
+                }
+              ]
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "answer"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Apply an operator hold, resume, pause or unpause.",
+          "type": "object",
+          "required": [
+            "input",
+            "op"
+          ],
+          "properties": {
+            "input": {
+              "description": "Correlated input for this operation.",
+              "allOf": [
+                {
+                  "$ref": "#/definitions/OperatorRequest"
+                }
+              ]
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "controlRun"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Deliver a message to an eligible agent.",
+          "type": "object",
+          "required": [
+            "input",
+            "op"
+          ],
+          "properties": {
+            "input": {
+              "description": "Correlated input for this operation.",
+              "allOf": [
+                {
+                  "$ref": "#/definitions/DeliveryRequest030"
+                }
+              ]
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "deliver"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Request retirement of a run.",
+          "type": "object",
+          "required": [
+            "op",
+            "requestId",
+            "systemStartId"
+          ],
+          "properties": {
+            "op": {
+              "type": "string",
+              "enum": [
+                "stop"
+              ]
+            },
+            "requestId": {
+              "description": "Caller-supplied idempotency key.",
+              "type": "string"
+            },
+            "systemStartId": {
+              "description": "Run identifier returned by Start.",
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Retire the approved runs and leave inspection available.",
+          "type": "object",
+          "required": [
+            "approved",
+            "op"
+          ],
+          "properties": {
+            "approved": {
+              "description": "Run identities the caller consents to stop.",
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "shutdown"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Retire the approved runs and close the host.",
+          "type": "object",
+          "required": [
+            "approved",
+            "op"
+          ],
+          "properties": {
+            "approved": {
+              "description": "Run identities the caller consents to stop.",
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "quit"
+              ]
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "CommandResult": {
+      "description": "Successful result in a command response. The input command selects the result type.",
+      "anyOf": [
+        {
+          "description": "Preflight report.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/PreflightReport"
+            }
+          ]
+        },
+        {
+          "description": "Retained Start.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/StartResult"
+            }
+          ]
+        },
+        {
+          "description": "Complete run inventory for an unpaged request.",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/RunRecord"
+          }
+        },
+        {
+          "description": "Run inventory page.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/RunInventoryPage"
+            }
+          ]
+        },
+        {
+          "description": "Retained runtime state.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/RuntimeProjectionPage030"
+            }
+          ]
+        },
+        {
+          "description": "Attested human requests.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/HumanPage030"
+            }
+          ]
+        },
+        {
+          "description": "Durable answer receipt.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/HumanSubmissionReceipt"
+            }
+          ]
+        },
+        {
+          "description": "Durable operator transition receipt.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/FlowReceipt030"
+            }
+          ]
+        },
+        {
+          "description": "Durable delivery receipt.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/DeliveryReceipt030"
+            }
+          ]
+        },
+        {
+          "description": "Stop state.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/PublicStopState"
+            }
+          ]
+        },
+        {
+          "description": "Successful shutdown or quit.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/Drained"
+            }
+          ]
+        }
+      ]
+    },
+    "CompileDiagnostic": {
+      "description": "A compiler finding with an authored location when available.",
+      "type": "object",
+      "required": [
+        "code",
+        "message"
+      ],
+      "properties": {
+        "code": {
+          "description": "Stable compiler diagnostic code.",
+          "type": "string"
+        },
+        "message": {
+          "description": "Human-readable diagnostic text.",
+          "type": "string"
+        },
+        "path": {
+          "description": "Source path, when the compiler reports a path instead of a pointer.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pointer": {
+          "description": "Assembled JSON pointer, when supplied by the compiler.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "severity": {
+          "description": "Reported severity. Some runtime diagnostics omit it.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/DiagnosticSeverity"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "step": {
+          "description": "Flow step address, when the finding concerns a step.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "CompiledAgent": {
+      "description": "A qualified agent with the model resolved during compilation.",
+      "type": "object",
+      "required": [
+        "adapterId",
+        "agentDeclarationJson",
+        "agentName",
+        "evidenceJson",
+        "harness",
+        "harnessVersion",
+        "modelName",
+        "permissionsJson",
+        "provenanceJson",
+        "scopeJson",
+        "settingsJson"
+      ],
+      "properties": {
+        "adapterId": {
+          "description": "Qualified native adapter.",
+          "type": "string"
+        },
+        "agentDeclarationJson": {
+          "description": "Authored agent declaration, bound by exact comparison.",
+          "type": "string"
+        },
+        "agentName": {
+          "description": "Authored agent name.",
+          "type": "string"
+        },
+        "evidenceJson": {
+          "description": "Adapter-specific qualification evidence.",
+          "type": "string"
+        },
+        "harness": {
+          "description": "Observed harness identifier.",
+          "type": "string"
+        },
+        "harnessVersion": {
+          "description": "Installed harness version.",
+          "type": "string"
+        },
+        "modelEffort": {
+          "description": "Effective model effort, when supported.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "modelName": {
+          "description": "Effective model name.",
+          "type": "string"
+        },
+        "modelOverride": {
+          "description": "Optional model chosen by the host for this run.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ModelOverride"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "permissionsJson": {
+          "description": "Captured permissions receipt.",
+          "type": "string"
+        },
+        "provenanceJson": {
+          "description": "Capture provenance receipt.",
+          "type": "string"
+        },
+        "scopeJson": {
+          "description": "Captured workspace scope receipt.",
+          "type": "string"
+        },
+        "settingsJson": {
+          "description": "Harness-specific settings, excluding credentials.",
+          "type": "string"
+        }
+      }
+    },
+    "CompiledPlan": {
+      "description": "An assembled compiled plan with typed source, edition, agents and graph.",
+      "type": "object",
+      "required": [
+        "agents",
+        "documentJson",
+        "format",
+        "graphlessSubmissionContracts",
+        "handlers",
+        "joins",
+        "routes",
+        "scopes",
+        "source",
+        "steps",
+        "versions"
+      ],
+      "properties": {
+        "agents": {
+          "description": "Effective model and harness observations for the plan's agents.",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/CompiledAgent"
+          }
+        },
+        "documentJson": {
+          "description": "Authored document as captured by the compiler.",
+          "type": "string"
+        },
+        "entry": {
+          "description": "Entry step, when the document declares a flow.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "format": {
+          "description": "Native compiled plan format identifier.",
+          "type": "string"
+        },
+        "graphlessSubmissionContracts": {
+          "description": "Exact schema contracts for graphless agent submission, keyed by agent name.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "handlers": {
+          "description": "Failure handlers.",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Handler030"
+          }
+        },
+        "joins": {
+          "description": "Join definitions.",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Join030"
+          }
+        },
+        "routes": {
+          "description": "Compiled graph routes in reduction order.",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Route030"
+          }
+        },
+        "runInputJson": {
+          "description": "Captured schema-bound run input, if the authored edition declares one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scopes": {
+          "description": "Compiled flow and composition scopes.",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Scope030"
+          }
+        },
+        "source": {
+          "description": "Authenticated input revision.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/EngineSourceRevision"
+            }
+          ]
+        },
+        "steps": {
+          "description": "Compiled steps.",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Step030"
+          }
+        },
+        "versions": {
+          "description": "AgSDL contract and native component versions.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/EngineVersions"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "DeliveryReceipt030": {
+      "type": "object",
+      "required": [
+        "deliveryId",
+        "eventId",
+        "revision",
+        "scope"
+      ],
+      "properties": {
+        "deliveryId": {
+          "type": "string"
+        },
+        "eventId": {
+          "type": "string"
+        },
+        "revision": {
+          "type": "string"
+        },
+        "scope": {
+          "$ref": "#/definitions/RuntimeProjectionScope030"
+        }
+      },
+      "additionalProperties": false
+    },
+    "DeliveryRequest030": {
+      "type": "object",
+      "required": [
+        "agentName",
+        "delivery",
+        "deliveryId",
+        "messageJson",
+        "scope"
+      ],
+      "properties": {
+        "agentName": {
+          "type": "string"
+        },
+        "delivery": {
+          "type": "string"
+        },
+        "deliveryId": {
+          "type": "string"
+        },
+        "instance": {
+          "description": "Absent selects the shared instance. A name selects an existing or new named instance.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "messageJson": {
+          "type": "string"
+        },
+        "scope": {
+          "$ref": "#/definitions/RuntimeProjectionScope030"
+        }
+      },
+      "additionalProperties": false
+    },
+    "DeliveryValidation": {
+      "description": "Compile-time validation of a native delivery.",
+      "type": "object",
+      "required": [
+        "input",
+        "valid"
+      ],
+      "properties": {
+        "input": {
+          "description": "Native delivery ticket echoed for correlation.\n\nThe raw compiler entry point also echoes malformed tickets."
+        },
+        "shapeValid": {
+          "description": "Whether the message matches the required shape.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "unassessed": {
+          "description": "Checks left to native admission, if assessed.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "valid": {
+          "description": "Whether the delivery passed the compile-time checks.",
+          "type": "boolean"
+        }
+      }
+    },
+    "Diagnostic": {
+      "type": "object",
+      "required": [
+        "code",
+        "message",
+        "pointer"
+      ],
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "pointer": {
+          "type": "string"
+        }
+      }
+    },
+    "DiagnosticSeverity": {
+      "description": "Compiler diagnostic severity.",
+      "oneOf": [
+        {
+          "description": "Blocks validation or qualification.",
+          "type": "string",
+          "enum": [
+            "error"
+          ]
+        },
+        {
+          "description": "A finding that allows compilation to continue.",
+          "type": "string",
+          "enum": [
+            "warning"
+          ]
+        }
+      ]
+    },
+    "Drained": {
+      "description": "Notification that retirement finished.",
+      "type": "object",
+      "required": [
+        "drained"
+      ],
+      "properties": {
+        "drained": {
+          "description": "Retirement flag, always true when emitted.",
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "EngineEntry": {
+      "type": "object",
+      "required": [
+        "deliveryId",
+        "messageJson"
+      ],
+      "properties": {
+        "deliveryId": {
+          "type": "string"
+        },
+        "messageJson": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "EngineFailure": {
+      "description": "Failure from a native engine operation. The wire code stays open to compiler, source and harness-specific diagnostics.",
+      "type": "object",
+      "required": [
+        "code",
+        "message",
+        "pointer"
+      ],
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "pointer": {
+          "type": "string"
+        },
+        "source": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SourceDiagnostic"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "work": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/EngineWork"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "EngineSourceOwner": {
+      "type": "object",
+      "required": [
+        "branch",
+        "planId",
+        "projectId"
+      ],
+      "properties": {
+        "branch": {
+          "type": "string"
+        },
+        "planId": {
+          "type": "string"
+        },
+        "projectId": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "EngineSourceRevision": {
+      "type": "object",
+      "required": [
+        "owner",
+        "revision",
+        "sourceSha256"
+      ],
+      "properties": {
+        "owner": {
+          "$ref": "#/definitions/EngineSourceOwner"
+        },
+        "revision": {
+          "type": "string"
+        },
+        "sourceSha256": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "EngineVersions": {
+      "type": "object",
+      "required": [
+        "compiler",
+        "contract",
+        "profile",
+        "registry",
+        "runtime",
+        "snapshot"
+      ],
+      "properties": {
+        "compiler": {
+          "type": "string"
+        },
+        "contract": {
+          "type": "string"
+        },
+        "profile": {
+          "type": "string"
+        },
+        "registry": {
+          "type": "string"
+        },
+        "runtime": {
+          "type": "string"
+        },
+        "snapshot": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "EngineWork": {
+      "type": "object",
+      "required": [
+        "activationId",
+        "flowInvocationId",
+        "systemStartId"
+      ],
+      "properties": {
+        "activationId": {
+          "type": "string"
+        },
+        "agentInstanceId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "flowInvocationId": {
+          "type": "string"
+        },
+        "step": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "systemStartId": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "EntryValidation": {
+      "description": "Validation of a Start entry message.",
+      "type": "object",
+      "required": [
+        "valid"
+      ],
+      "properties": {
+        "messageJson": {
+          "description": "Original message text, if an entry was supplied.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "shapeValid": {
+          "description": "Whether the entry matches the required message shape.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "unassessed": {
+          "description": "Checks left to native admission. Absent on a bounded refusal report.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "valid": {
+          "description": "Whether the entry passed the compile-time checks.",
+          "type": "boolean"
+        }
+      }
+    },
+    "FlowIdentity030": {
+      "type": "object",
+      "required": [
+        "epoch",
+        "flowInvocationId",
+        "snapshotId",
+        "systemStartId"
+      ],
+      "properties": {
+        "epoch": {
+          "type": "string"
+        },
+        "flowInvocationId": {
+          "type": "string"
+        },
+        "snapshotId": {
+          "type": "string"
+        },
+        "systemStartId": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "FlowReceipt030": {
+      "type": "object",
+      "required": [
+        "effectIds",
+        "eventId",
+        "revision"
+      ],
+      "properties": {
+        "effectIds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "eventId": {
+          "type": "string"
+        },
+        "revision": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "Handler030": {
+      "type": "object",
+      "required": [
+        "address",
+        "flow",
+        "joins",
+        "local",
+        "scope"
+      ],
+      "properties": {
+        "address": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "flow": {
+          "type": "boolean"
+        },
+        "joins": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/HandlerJoin030"
+          }
+        },
+        "local": {
+          "type": "boolean"
+        },
+        "scope": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "HandlerJoin030": {
+      "type": "object",
+      "required": [
+        "branch",
+        "join"
+      ],
+      "properties": {
+        "branch": {
+          "type": "string"
+        },
+        "join": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "HumanAnswer030": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "comment",
+            "decision",
+            "kind"
+          ],
+          "properties": {
+            "comment": {
+              "type": "string"
+            },
+            "decision": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "decision"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "choice",
+            "comment",
+            "kind"
+          ],
+          "properties": {
+            "choice": {
+              "type": "string"
+            },
+            "comment": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "approval"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "The Call adapter must validate the exact answer against its attested protocol schema before delivering; a JSON object is not that proof.",
+          "type": "object",
+          "required": [
+            "answerJson",
+            "kind"
+          ],
+          "properties": {
+            "answerJson": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "question"
+              ]
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "HumanContent030": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "choices",
+            "description",
+            "kind",
+            "message",
+            "title"
+          ],
+          "properties": {
+            "choices": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "description": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "approval"
+              ]
+            },
+            "message": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "plan"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "plan"
+              ]
+            },
+            "plan": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "expectedResponse",
+            "kind",
+            "question"
+          ],
+          "properties": {
+            "expectedResponse": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "question"
+              ]
+            },
+            "question": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "HumanContinuation030": {
+      "description": "A continuation must be bound to both the scope and a native snapshot token.",
+      "type": "object",
+      "required": [
+        "cursor",
+        "offset",
+        "scope"
+      ],
+      "properties": {
+        "cursor": {
+          "type": "string"
+        },
+        "offset": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "scope": {
+          "$ref": "#/definitions/HumanScope030"
+        }
+      },
+      "additionalProperties": false
+    },
+    "HumanPage030": {
+      "type": "object",
+      "required": [
+        "cursor",
+        "requests",
+        "scope",
+        "total"
+      ],
+      "properties": {
+        "cursor": {
+          "type": "string"
+        },
+        "nextPage": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/HumanContinuation030"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "requests": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/PublicHumanRequest030"
+          }
+        },
+        "scope": {
+          "$ref": "#/definitions/HumanScope030"
+        },
+        "total": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "HumanScope030": {
+      "type": "object",
+      "required": [
+        "source",
+        "systemStartId"
+      ],
+      "properties": {
+        "source": {
+          "$ref": "#/definitions/EngineSourceRevision"
+        },
+        "systemStartId": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "HumanSubmission": {
+      "description": "A person's answer to an attested, versioned human request.",
+      "type": "object",
+      "required": [
+        "answer",
+        "expectedRevision",
+        "requestId",
+        "scope"
+      ],
+      "properties": {
+        "answer": {
+          "description": "Answer supplied by the person.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/HumanAnswer030"
+            }
+          ]
+        },
+        "expectedRevision": {
+          "description": "Revision originally read by the caller.",
+          "type": "string"
+        },
+        "requestId": {
+          "description": "Identity of the attested human request.",
+          "type": "string"
+        },
+        "scope": {
+          "description": "Run and source identity of the human request.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/HumanScope030"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "HumanSubmissionReceipt": {
+      "description": "Durable identity of a human submission.",
+      "type": "object",
+      "required": [
+        "receipt"
+      ],
+      "properties": {
+        "receipt": {
+          "description": "Opaque receipt identifier.",
+          "type": "string"
+        }
+      }
+    },
+    "Instance030": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "shared"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "name"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "named"
+              ]
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "new"
+              ]
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "Interrupted": {
+      "description": "Structured data the host can report for an interrupted command.",
+      "type": "object",
+      "required": [
+        "op",
+        "outcome"
+      ],
+      "properties": {
+        "deliveryId": {
+          "description": "Delivery identity when present on the command.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "op": {
+          "description": "Operation in flight when the host was interrupted.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/Operation"
+            }
+          ]
+        },
+        "outcome": {
+          "description": "Whether the command may have committed.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/InterruptedOutcome"
+            }
+          ]
+        },
+        "requestId": {
+          "description": "Request identity when present on the command.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "systemStartId": {
+          "description": "Run identity when present on the command.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "InterruptedOutcome": {
+      "description": "Outcome reported when the host was interrupted before a reply was ready.",
+      "oneOf": [
+        {
+          "description": "The caller must reconcile the original request before retrying.",
+          "type": "string",
+          "enum": [
+            "uncertain"
+          ]
+        }
+      ]
+    },
+    "Join030": {
+      "type": "object",
+      "required": [
+        "accept",
+        "address",
+        "branches",
+        "failures",
+        "mode",
+        "origin",
+        "remaining",
+        "scope"
+      ],
+      "properties": {
+        "accept": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "address": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "branches": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Branch030"
+          }
+        },
+        "failures": {
+          "type": "string"
+        },
+        "maxFailuresJson": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mode": {
+          "type": "string"
+        },
+        "origin": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "quorumCountJson": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "remaining": {
+          "type": "string"
+        },
+        "scope": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "McpServerQualification": {
+      "type": "object",
+      "required": [
+        "agentEquipment",
+        "directCallSteps"
+      ],
+      "properties": {
+        "agentEquipment": {
+          "description": "Names of agents eligible to discover this server.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "diagnostic": {
+          "description": "Endpoint or transport availability diagnostic, if any.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Diagnostic"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "directCallSteps": {
+          "description": "Authored JSON pointers to call steps, including composition definitions.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "ModelOverride": {
+      "description": "A host-selected model and optional effort for one agent in a run.",
+      "type": "object",
+      "required": [
+        "name"
+      ],
+      "properties": {
+        "effort": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "Operation": {
+      "description": "Command name reported with an uncertain outcome.",
+      "oneOf": [
+        {
+          "description": "Compile and qualify a source without starting work.",
+          "type": "string",
+          "enum": [
+            "preflight"
+          ]
+        },
+        {
+          "description": "Admit a run under a caller-supplied request ID.",
+          "type": "string",
+          "enum": [
+            "start"
+          ]
+        },
+        {
+          "description": "List retained Starts.",
+          "type": "string",
+          "enum": [
+            "runs"
+          ]
+        },
+        {
+          "description": "Read a page of a retained run projection.",
+          "type": "string",
+          "enum": [
+            "inspect"
+          ]
+        },
+        {
+          "description": "Read a page of attested human requests.",
+          "type": "string",
+          "enum": [
+            "humans"
+          ]
+        },
+        {
+          "description": "Submit an answer from a person.",
+          "type": "string",
+          "enum": [
+            "answer"
+          ]
+        },
+        {
+          "description": "Apply an operator hold, resume, pause or unpause.",
+          "type": "string",
+          "enum": [
+            "controlRun"
+          ]
+        },
+        {
+          "description": "Deliver a message to an eligible agent.",
+          "type": "string",
+          "enum": [
+            "deliver"
+          ]
+        },
+        {
+          "description": "Request retirement of a run.",
+          "type": "string",
+          "enum": [
+            "stop"
+          ]
+        },
+        {
+          "description": "Retire the approved runs and leave inspection available.",
+          "type": "string",
+          "enum": [
+            "shutdown"
+          ]
+        },
+        {
+          "description": "Retire the approved runs and close the host.",
+          "type": "string",
+          "enum": [
+            "quit"
+          ]
+        }
+      ]
+    },
+    "OperatorAction": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "activationId",
+            "kind"
+          ],
+          "properties": {
+            "activationId": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "interruptWork"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "activationId",
+            "kind"
+          ],
+          "properties": {
+            "activationId": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "resumeWork"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "pauseRun"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "resumeRun"
+              ]
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "OperatorRequest": {
+      "type": "object",
+      "required": [
+        "action",
+        "requestId",
+        "scope"
+      ],
+      "properties": {
+        "action": {
+          "$ref": "#/definitions/OperatorAction"
+        },
+        "requestId": {
+          "type": "string"
+        },
+        "scope": {
+          "$ref": "#/definitions/RuntimeProjectionScope030"
+        }
+      },
+      "additionalProperties": false
+    },
+    "OperatorWorkState": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "holding"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "held"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "code",
+            "kind"
+          ],
+          "properties": {
+            "code": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "interrupted"
+              ]
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "PreflightReport": {
+      "description": "The standalone host's compile result with descriptive MCP qualification.",
+      "type": "object",
+      "required": [
+        "mcpQualification",
+        "productRuntimeAvailable",
+        "runtime",
+        "static"
+      ],
+      "properties": {
+        "callValidation": {
+          "description": "Correlation with a native call ticket, when supplied.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/CallValidation"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "capturedRegistryJson": {
+          "description": "Exact input registry encoding retained for native Start.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "compiledPlanJson": {
+          "description": "Exact compiler encoding used for the native capture.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "deliveryValidation": {
+          "description": "Validation of a native delivery ticket, when supplied.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/DeliveryValidation"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "entryValidation": {
+          "description": "Validation for an explicitly supplied Start entry.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/EntryValidation"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "mcpQualification": {
+          "description": "Server qualification by authored MCP server name.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/McpServerQualification"
+          }
+        },
+        "plan": {
+          "description": "Compiled graph, when compilation reached that stage.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/CompiledPlan"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "productRuntimeAvailable": {
+          "description": "Whether the registered native product runtime can execute the plan.",
+          "type": "boolean"
+        },
+        "runtime": {
+          "description": "Qualification against the captured registry.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/RuntimeAssessment"
+            }
+          ]
+        },
+        "static": {
+          "description": "Authored document validity.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/StaticAssessment"
+            }
+          ]
+        }
+      }
+    },
+    "ProtocolError": {
+      "description": "Failure to read or decode stdio input, or to listen for shutdown signals.",
+      "type": "object",
+      "required": [
+        "code",
+        "message"
+      ],
+      "properties": {
+        "code": {
+          "description": "Stable protocol failure code.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/ProtocolErrorCode"
+            }
+          ]
+        },
+        "message": {
+          "description": "Human-readable failure message.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "ProtocolErrorCode": {
+      "description": "Error codes issued by the stdio loop itself.",
+      "oneOf": [
+        {
+          "description": "A line was not a supported command.",
+          "type": "string",
+          "enum": [
+            "INVALID_COMMAND"
+          ]
+        },
+        {
+          "description": "A line exceeded the input byte limit.",
+          "type": "string",
+          "enum": [
+            "INPUT_LIMIT"
+          ]
+        },
+        {
+          "description": "Reading stdin failed.",
+          "type": "string",
+          "enum": [
+            "INPUT_ERROR"
+          ]
+        },
+        {
+          "description": "Listening for shutdown signals failed.",
+          "type": "string",
+          "enum": [
+            "SIGNAL_LISTENER_FAILED"
+          ]
+        }
+      ]
+    },
+    "PublicHumanRequest030": {
+      "description": "Only these explicitly public fields may be exposed after native attestation.",
+      "type": "object",
+      "required": [
+        "content",
+        "id",
+        "revision",
+        "status",
+        "workIds"
+      ],
+      "properties": {
+        "content": {
+          "$ref": "#/definitions/HumanContent030"
+        },
+        "flowJson": {
+          "description": "True-flow facts. Absent on the historical projection.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "revision": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        },
+        "workIds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "PublicStopState": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "none"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "requestId"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "requested"
+              ]
+            },
+            "requestId": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "requestId"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "uncertain"
+              ]
+            },
+            "requestId": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "requestId"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "confirmed"
+              ]
+            },
+            "requestId": {
+              "type": "string"
+            }
+          }
+        }
+      ]
+    },
+    "Ready": {
+      "description": "The initial record from an open host.",
+      "type": "object",
+      "required": [
+        "ready",
+        "runs",
+        "source"
+      ],
+      "properties": {
+        "ready": {
+          "description": "Readiness flag, always true when emitted.",
+          "type": "boolean"
+        },
+        "runs": {
+          "description": "First page of previously retained Starts.",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/RunInventoryEntry"
+          }
+        },
+        "runsNextPage": {
+          "description": "Exclusive cursor for more Starts, omitted on the last page.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source": {
+          "description": "Currently available source.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/EngineSourceRevision"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Reply": {
+      "description": "One line emitted by the host. A command receives at most one result or interrupted record. Readiness and disconnect notices are independent of commands.",
+      "anyOf": [
+        {
+          "description": "The host has opened its retained storage and can accept commands.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/Ready"
+            }
+          ]
+        },
+        {
+          "description": "A command completed.",
+          "type": "object",
+          "required": [
+            "result"
+          ],
+          "properties": {
+            "result": {
+              "description": "Command-specific output.",
+              "allOf": [
+                {
+                  "$ref": "#/definitions/CommandResult"
+                }
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "A command outcome is uncertain.",
+          "type": "object",
+          "required": [
+            "interrupted"
+          ],
+          "properties": {
+            "interrupted": {
+              "description": "Identity of the in-flight command.",
+              "allOf": [
+                {
+                  "$ref": "#/definitions/Interrupted"
+                }
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "A command failed, or the host encountered an I/O or drain error.",
+          "type": "object",
+          "required": [
+            "error"
+          ],
+          "properties": {
+            "error": {
+              "description": "Diagnostic details.",
+              "allOf": [
+                {
+                  "$ref": "#/definitions/ReplyError"
+                }
+              ]
+            },
+            "retryingDrain": {
+              "description": "True when the host will retry drainage after a failure.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "shutdownStarted": {
+              "description": "Whether the host has stopped admitting work, when reported.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Disconnect retirement and storage closure completed.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/Drained"
+            }
+          ]
+        }
+      ]
+    },
+    "ReplyError": {
+      "description": "Failure reported on stdout.",
+      "anyOf": [
+        {
+          "description": "Native failure, including correlation and optional source location.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/EngineFailure"
+            }
+          ]
+        },
+        {
+          "description": "Stdio loop failure.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/ProtocolError"
+            }
+          ]
+        }
+      ]
+    },
+    "Route030": {
+      "type": "object",
+      "required": [
+        "declarationJson",
+        "inherited",
+        "kind",
+        "source",
+        "targets"
+      ],
+      "properties": {
+        "declarationJson": {
+          "type": "string"
+        },
+        "inherited": {
+          "type": "boolean"
+        },
+        "key": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "type": "string"
+        },
+        "source": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "targets": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Target030"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "RunInventoryEntry": {
+      "description": "A retained Start with its caller-supplied request ID.",
+      "type": "object",
+      "required": [
+        "interrupted",
+        "receipt",
+        "requestId",
+        "source"
+      ],
+      "properties": {
+        "interrupted": {
+          "description": "Whether a previous native owner was interrupted.",
+          "type": "boolean"
+        },
+        "receipt": {
+          "description": "The durable Start receipt.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/StartReceipt030"
+            }
+          ]
+        },
+        "requestId": {
+          "description": "The idempotency key supplied by the Start caller.",
+          "type": "string"
+        },
+        "source": {
+          "description": "Identity of the source captured at Start.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/EngineSourceRevision"
+            }
+          ]
+        }
+      }
+    },
+    "RunInventoryPage": {
+      "description": "One page of retained Starts, ordered by Start request ID.",
+      "type": "object",
+      "required": [
+        "runs"
+      ],
+      "properties": {
+        "nextPage": {
+          "description": "Exclusive cursor for the next page, when more records exist.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "runs": {
+          "description": "Retained Starts in this page.",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/RunInventoryEntry"
+          }
+        }
+      }
+    },
+    "RunPageQuery": {
+      "description": "Cursor for the paged inventory command.",
+      "type": "object",
+      "properties": {
+        "afterRequestId": {
+          "description": "Start request ID after which the next page begins.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "RunRecord": {
+      "description": "A retained Start and its source.",
+      "type": "object",
+      "required": [
+        "interrupted",
+        "receipt",
+        "source"
+      ],
+      "properties": {
+        "interrupted": {
+          "description": "Whether a previous native owner was interrupted.",
+          "type": "boolean"
+        },
+        "receipt": {
+          "description": "The durable Start receipt.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/StartReceipt030"
+            }
+          ]
+        },
+        "source": {
+          "description": "Identity of the source captured at Start.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/EngineSourceRevision"
+            }
+          ]
+        }
+      }
+    },
+    "RuntimeActivation030": {
+      "type": "object",
+      "required": [
+        "composeActivationIds",
+        "context",
+        "id",
+        "pathIds",
+        "phase",
+        "physical",
+        "physicalWaitGroupIds",
+        "stopRequested"
+      ],
+      "properties": {
+        "agent": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "callResultJson": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "composeActivationIds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "context": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/RuntimeFrame030"
+          }
+        },
+        "id": {
+          "type": "string"
+        },
+        "instanceId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "message": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuntimeMessage030"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "nearestFanoutIndex": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pathIds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "phase": {
+          "type": "string"
+        },
+        "physical": {
+          "type": "boolean"
+        },
+        "physicalWaitGroupIds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "step": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "stopRequested": {
+          "type": "boolean"
+        },
+        "workText": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "RuntimeAssessment": {
+      "description": "Native qualification of a document against a registry.",
+      "type": "object",
+      "required": [
+        "diagnostics",
+        "profile",
+        "source",
+        "supported",
+        "unassessed"
+      ],
+      "properties": {
+        "diagnostics": {
+          "description": "Capability diagnostics in report order.",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/CompileDiagnostic"
+          }
+        },
+        "profile": {
+          "description": "Runtime profile identifier.",
+          "type": "string"
+        },
+        "registryVersion": {
+          "description": "Version of the observed registry.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source": {
+          "description": "Identity of the source assessed by the compiler.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/EngineSourceRevision"
+            }
+          ]
+        },
+        "supported": {
+          "description": "Whether the runtime can support the plan.",
+          "type": "boolean"
+        },
+        "unassessed": {
+          "description": "Checks deferred to native admission.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "RuntimeBranch030": {
+      "type": "object",
+      "required": [
+        "fanout",
+        "name",
+        "pathIds"
+      ],
+      "properties": {
+        "fanout": {
+          "type": "boolean"
+        },
+        "name": {
+          "type": "string"
+        },
+        "pathIds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "RuntimeFrame030": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "activationId",
+            "kind"
+          ],
+          "properties": {
+            "activationId": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "compose"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "departedGroups",
+            "kind",
+            "pathId"
+          ],
+          "properties": {
+            "departedGroups": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "path"
+              ]
+            },
+            "pathId": {
+              "type": "string"
+            }
+          }
+        }
+      ]
+    },
+    "RuntimeGroup030": {
+      "type": "object",
+      "required": [
+        "activationId",
+        "branches",
+        "context",
+        "id",
+        "join",
+        "originActivationId",
+        "parentPathIds",
+        "released"
+      ],
+      "properties": {
+        "activationId": {
+          "type": "string"
+        },
+        "branches": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/RuntimeBranch030"
+          }
+        },
+        "context": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/RuntimeFrame030"
+          }
+        },
+        "decision": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "join": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "originActivationId": {
+          "type": "string"
+        },
+        "parentPathIds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "released": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "RuntimeInstance030": {
+      "type": "object",
+      "required": [
+        "agent",
+        "discarded",
+        "id",
+        "queueActivationIds",
+        "selectorKind"
+      ],
+      "properties": {
+        "agent": {
+          "type": "string"
+        },
+        "currentActivationId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "discarded": {
+          "type": "boolean"
+        },
+        "id": {
+          "type": "string"
+        },
+        "queueActivationIds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "selectorKind": {
+          "type": "string"
+        },
+        "selectorName": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "RuntimeMembership030": {
+      "type": "object",
+      "required": [
+        "accepted",
+        "branch",
+        "failed",
+        "groupId",
+        "phase"
+      ],
+      "properties": {
+        "accepted": {
+          "type": "boolean"
+        },
+        "branch": {
+          "type": "string"
+        },
+        "failed": {
+          "type": "boolean"
+        },
+        "groupId": {
+          "type": "string"
+        },
+        "phase": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "RuntimeMessage030": {
+      "type": "object",
+      "required": [
+        "delivery",
+        "messageJson",
+        "sender",
+        "sequence",
+        "statuses"
+      ],
+      "properties": {
+        "delivery": {
+          "type": "string"
+        },
+        "messageJson": {
+          "type": "string"
+        },
+        "sender": {
+          "type": "string"
+        },
+        "sequence": {
+          "type": "string"
+        },
+        "statuses": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "steerFailure": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "targetActivationId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "RuntimePath030": {
+      "type": "object",
+      "required": [
+        "context",
+        "id",
+        "memberships",
+        "phase"
+      ],
+      "properties": {
+        "batchId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "context": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/RuntimeFrame030"
+          }
+        },
+        "id": {
+          "type": "string"
+        },
+        "memberships": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/RuntimeMembership030"
+          }
+        },
+        "nearestFanoutIndex": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "phase": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "RuntimeProjectionContinuation030": {
+      "description": "Cursor returned by the previous projection page.",
+      "type": "object",
+      "required": [
+        "offset",
+        "revision",
+        "scope"
+      ],
+      "properties": {
+        "offset": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "revision": {
+          "type": "string"
+        },
+        "scope": {
+          "$ref": "#/definitions/RuntimeProjectionScope030"
+        },
+        "snapshotVersion": {
+          "description": "Binds an AgSDL 0.4 cursor to the external projection facts. Rust struct literals must now provide this field. A 0.4 cursor issued without it returns `CONFLICT`; request page one to get a new cursor. AgSDL 0.3 cursor JSON remains compatible and omits this field.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "RuntimeProjectionItem030": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "value"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "instance"
+              ]
+            },
+            "value": {
+              "$ref": "#/definitions/RuntimeInstance030"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "value"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "activation"
+              ]
+            },
+            "value": {
+              "$ref": "#/definitions/RuntimeActivation030"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "value"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "group"
+              ]
+            },
+            "value": {
+              "$ref": "#/definitions/RuntimeGroup030"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "value"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "path"
+              ]
+            },
+            "value": {
+              "$ref": "#/definitions/RuntimePath030"
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "RuntimeProjectionPage030": {
+      "type": "object",
+      "required": [
+        "flowInvocationId",
+        "items",
+        "revision",
+        "scope",
+        "stopping",
+        "total"
+      ],
+      "properties": {
+        "flowInvocationId": {
+          "type": "string"
+        },
+        "interruptedWhilePaused": {
+          "type": "boolean"
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/RuntimeProjectionItem030"
+          }
+        },
+        "modelOverrides": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/ModelOverride"
+          }
+        },
+        "nextPage": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RuntimeProjectionContinuation030"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "operatorWorks": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/OperatorWorkState"
+          }
+        },
+        "paused": {
+          "type": "boolean"
+        },
+        "revision": {
+          "type": "string"
+        },
+        "scope": {
+          "$ref": "#/definitions/RuntimeProjectionScope030"
+        },
+        "stopping": {
+          "type": "boolean"
+        },
+        "terminationUncertain": {
+          "type": "boolean"
+        },
+        "total": {
+          "type": "string"
+        },
+        "verdict": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "RuntimeProjectionQuery030": {
+      "description": "The first page obtains the snapshot identity from the authenticated capture.",
+      "type": "object",
+      "required": [
+        "source",
+        "systemStartId"
+      ],
+      "properties": {
+        "snapshotId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source": {
+          "$ref": "#/definitions/EngineSourceRevision"
+        },
+        "systemStartId": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "RuntimeProjectionScope030": {
+      "type": "object",
+      "required": [
+        "snapshotId",
+        "source",
+        "systemStartId"
+      ],
+      "properties": {
+        "snapshotId": {
+          "type": "string"
+        },
+        "source": {
+          "$ref": "#/definitions/EngineSourceRevision"
+        },
+        "systemStartId": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "Scope030": {
+      "type": "object",
+      "required": [
+        "address",
+        "agents",
+        "entry",
+        "outputs"
+      ],
+      "properties": {
+        "address": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "agents": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "composition": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "entry": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "outputs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "parent": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "SourceDiagnostic": {
+      "type": "object",
+      "required": [
+        "kind",
+        "path",
+        "pointer"
+      ],
+      "properties": {
+        "kind": {
+          "$ref": "#/definitions/SourceErrorKind"
+        },
+        "path": {
+          "type": "string"
+        },
+        "pointer": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "SourceErrorKind": {
+      "type": "string",
+      "enum": [
+        "io",
+        "invalidContent"
+      ]
+    },
+    "StartReceipt030": {
+      "type": "object",
+      "required": [
+        "identity"
+      ],
+      "properties": {
+        "enter": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/FlowReceipt030"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "identity": {
+          "$ref": "#/definitions/FlowIdentity030"
+        }
+      },
+      "additionalProperties": false
+    },
+    "StartResult": {
+      "description": "The portion of the Start receipt and capture disclosed to the operator.",
+      "type": "object",
+      "required": [
+        "receipt",
+        "source"
+      ],
+      "properties": {
+        "receipt": {
+          "description": "Durable Start receipt.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/StartReceipt030"
+            }
+          ]
+        },
+        "source": {
+          "description": "Authenticated source identity.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/EngineSourceRevision"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "StaticAssessment": {
+      "description": "Static validation of an authored document.",
+      "type": "object",
+      "required": [
+        "diagnostics",
+        "valid"
+      ],
+      "properties": {
+        "diagnostics": {
+          "description": "The compiler's diagnostics in report order.",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/CompileDiagnostic"
+          }
+        },
+        "valid": {
+          "description": "Whether the document passed validation.",
+          "type": "boolean"
+        }
+      }
+    },
+    "Step030": {
+      "type": "object",
+      "required": [
+        "address",
+        "declarationJson",
+        "scope",
+        "type"
+      ],
+      "properties": {
+        "address": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "agent": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "declarationJson": {
+          "type": "string"
+        },
+        "delivery": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "instance": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Instance030"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "maxVisitsJson": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scope": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "submissionContractJson": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "timeoutMsJson": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "type": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "Target030": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "address",
+            "kind"
+          ],
+          "properties": {
+            "address": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "concurrencyJson": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "eachPathJson": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "step"
+              ]
+            },
+            "maxJson": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "messageJson": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "name",
+            "scope"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "output"
+              ]
+            },
+            "name": {
+              "type": "string"
+            },
+            "scope": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    }
+  }
+}

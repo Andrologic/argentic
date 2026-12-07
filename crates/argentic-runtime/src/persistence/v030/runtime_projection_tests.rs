@@ -453,6 +453,35 @@ fn message_projection_distinguishes_queue_consumption_and_steer_fallback() {
 }
 
 #[test]
+fn stopped_projection_rejects_malformed_retained_event_json() {
+    use super::super::flow030::{EventRecord030, FlowReceipt030};
+
+    let (mut plan, mut state) = setup();
+    plan.versions.contract = argentic_core::AGSDL_040.into();
+    state.stopping = true;
+    state
+        .activations
+        .push(activation("delivery", vec![], "running", true));
+    state.events.insert("ack".into(), EventRecord030 {
+        event_json: r#"{"kind":{"SteerConsumed":{"delivery_activation_id":"delivery"}},"metadata":1e9999}"#.into(),
+        receipt: FlowReceipt030 { event_id: "ack".into(), revision: "1".into(), effect_ids: vec![] },
+    });
+    let view = project_runtime030(&plan, &state, &Default::default()).unwrap();
+    assert!(view.activations[0]
+        .message
+        .as_ref()
+        .unwrap()
+        .statuses
+        .iter()
+        .any(|status| status == "consumed"));
+    state.events.get_mut("ack").unwrap().event_json = "{".into();
+    assert_eq!(
+        project_runtime030(&plan, &state, &Default::default()),
+        Err(ProjectionError030::InvalidState),
+    );
+}
+
+#[test]
 fn proposed_start_is_not_a_delivery_in_040() {
     let (mut plan, mut state) = setup();
     plan.versions.contract = argentic_core::AGSDL_040.into();

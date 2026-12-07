@@ -99,7 +99,7 @@ impl BacklogLimits {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DeliveryRequest030 {
     pub scope: RuntimeProjectionScope030,
@@ -110,7 +110,7 @@ pub struct DeliveryRequest030 {
     pub delivery: String,
     pub message_json: String,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DeliveryReceipt030 {
     pub scope: RuntimeProjectionScope030,

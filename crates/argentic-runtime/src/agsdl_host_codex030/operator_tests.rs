@@ -674,7 +674,7 @@ async fn interrupt_codex_ask(plan: Option<&str>, answer_first: bool, expire_on_h
         let accepted: bool = sqlx::query_scalar(
             "SELECT accepted FROM engine_flow030_human_submissions WHERE receipt_id=?",
         )
-        .bind(receipt)
+        .bind(receipt.receipt)
         .fetch_one(&f.pool)
         .await
         .unwrap();
@@ -1114,7 +1114,7 @@ async fn check_operator_pause_approval(answer: bool) {
             let accepted: bool = sqlx::query_scalar(
                 "SELECT accepted FROM engine_flow030_human_submissions WHERE receipt_id=?",
             )
-            .bind(receipt)
+            .bind(receipt.receipt)
             .fetch_one(&f.pool)
             .await
             .unwrap();
@@ -1690,7 +1690,7 @@ async fn operator_stop_preserves_an_accepted_approval_that_has_not_routed() {
     let accepted: bool = sqlx::query_scalar(
         "SELECT accepted FROM engine_flow030_human_submissions WHERE receipt_id=?",
     )
-    .bind(receipt)
+    .bind(receipt.receipt)
     .fetch_one(&f.pool)
     .await
     .unwrap();

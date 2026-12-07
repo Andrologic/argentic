@@ -36,7 +36,7 @@ impl From<EngineStartReceipt> for PublicStartReceipt {
         }
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Serialize, Deserialize)]
 #[serde(
     tag = "kind",
     rename_all = "camelCase",
@@ -44,9 +44,18 @@ impl From<EngineStartReceipt> for PublicStartReceipt {
 )]
 pub enum PublicStopState {
     None,
-    Requested { request_id: String },
-    Uncertain { request_id: String },
-    Confirmed { request_id: String },
+    Requested {
+        #[serde(rename = "requestId")]
+        request_id: String,
+    },
+    Uncertain {
+        #[serde(rename = "requestId")]
+        request_id: String,
+    },
+    Confirmed {
+        #[serde(rename = "requestId")]
+        request_id: String,
+    },
 }
 impl From<EngineStopState> for PublicStopState {
     fn from(s: EngineStopState) -> Self {

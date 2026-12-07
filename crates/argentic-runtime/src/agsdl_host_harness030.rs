@@ -1,9 +1,9 @@
 //! Local installation observations only. No model request or qualification.
+use crate::api::HarnessCatalogue;
+#[cfg(unix)]
+use crate::api::HarnessInstallation;
 #[cfg(unix)]
 use crate::process::{background_contained_tokio_command, ContainedBackgroundProcess};
-#[cfg(unix)]
-use serde_json::json;
-use serde_json::Value;
 #[cfg(unix)]
 use std::{ffi::OsStr, io, path::PathBuf, process::Stdio, time::Duration};
 #[cfg(unix)]
@@ -37,16 +37,12 @@ fn reported_version(output: &[u8]) -> Option<String> {
 /// `None` means the environment could not be assessed. The returned harness
 /// remains unqualified and has no adapter, capabilities, models or grants.
 #[cfg(unix)]
-pub(crate) async fn observe(name: &str) -> Option<Value> {
+pub(crate) async fn observe(name: &str) -> Option<HarnessCatalogue> {
     let (executable, argument) = argentic_core::harness_version_probe(name)?;
     let path = std::env::var_os("PATH")?;
     let executable = match executable_in_path(executable, &path).ok()? {
         Some(executable) => executable,
-        None => {
-            return Some(
-                json!({"harness":name,"version":null,"installation":"missing", "adapterId":null,"qualified":false,"capabilities":[],"models":[],"defaultModel":null}),
-            )
-        }
+        None => return Some(unqualified(name, None)),
     };
     let mut command = background_contained_tokio_command(executable);
     command
@@ -76,13 +72,29 @@ pub(crate) async fn observe(name: &str) -> Option<Value> {
         return None;
     }
     let version = reported_version(&bytes)?;
-    Some(
-        json!({"harness":name,"version":version,"installation":"available", "adapterId":null,"qualified":false,"capabilities":[],"models":[],"defaultModel":null}),
-    )
+    Some(unqualified(name, Some(version)))
+}
+
+#[cfg(unix)]
+fn unqualified(name: &str, version: Option<String>) -> HarnessCatalogue {
+    HarnessCatalogue {
+        harness: name.into(),
+        installation: if version.is_some() {
+            HarnessInstallation::Available
+        } else {
+            HarnessInstallation::Missing
+        },
+        version,
+        adapter_id: None,
+        qualified: false,
+        capabilities: Vec::new(),
+        models: Vec::new(),
+        default_model: None,
+    }
 }
 
 #[cfg(not(unix))]
-pub(crate) async fn observe(_: &str) -> Option<Value> {
+pub(crate) async fn observe(_: &str) -> Option<HarnessCatalogue> {
     None
 }
 

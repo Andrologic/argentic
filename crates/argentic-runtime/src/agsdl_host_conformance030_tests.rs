@@ -2394,14 +2394,14 @@ async fn model_override_is_admitted_projected_and_replay_checked() {
         }
         let result = f
             .host
-            .compile_document(
+            .compile_document_json(
                 capture.source.clone(),
                 capture.authored_source.clone(),
                 registry.to_string(),
             )
             .await
             .unwrap();
-        let report: Value = serde_json::from_str(&result.result_json).unwrap();
+        let report: Value = serde_json::to_value(&result.report).unwrap();
         assert_eq!(report["runtime"]["diagnostics"][0]["code"], diagnostic);
     }
 

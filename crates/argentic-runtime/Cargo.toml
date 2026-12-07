@@ -15,7 +15,7 @@ agsdl-content-qa = []
 axum = "0.8"
 tempfile = "3"
 argentic-harness = { version = "0.1.0", path = "../argentic-harness" }
-argentic-core = { version = "0.1.0", path = "../argentic-core" }
+argentic-core = { version = "0.1.0", path = "../argentic-core", features = ["schema"] }
 serde_json = { version = "1", features = ["raw_value", "arbitrary_precision"] }
 schemars = "0.8"
 jsonschema = { version = "0.46", default-features = false, features = ["arbitrary-precision"] }

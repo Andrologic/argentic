@@ -55,20 +55,111 @@ project and archive markers in the table have the prefix `agsdl-`.
   scope of the native profile, including the omitted ordinary-resume cases
   and adapted steer-message expectations.
 
-## Embedding Argentic
+## Integrating from Rust
 
-In the native host, open a trusted local path with `OpenedSource::open_path`.
-Pass a directory, its `agsdl.json` manifest, a `.agsdl` archive, or the
-ordinary JSON document. For an archive uploaded by a remote client, pass the
-bytes to `OpenedSource::open_archive_bytes`. A client path describes files on
-the client's machine. It must never become an argument to `open_path` in
-the host process. As in the archive format, a file whose name ends in
-`.agsdl`, in any case, is read as an archive. A storage failure while
-retaining a project returns `STORAGE` without host paths.
+Use `standalone::Host` when the runtime owns storage and execution. Create a
+private data directory, prepare a trusted workspace and source, and approve the
+exact bytes of the policy file. The approval digest is the hex SHA-256 of those
+bytes. Register and explicitly allow any harness the source needs.
 
 ```rust
-use argentic_runtime::{persistence::{dto::EngineSourceRevision, Result},
-    source::OpenedSource, Engine};
+use argentic_runtime::{api::EngineEntry, persistence::Result, standalone::Host};
+use std::path::Path;
+
+async fn run(approved_digest: &str) -> Result<()> {
+    let host = Host::open(
+        Path::new("private-data"), Path::new("workspace"),
+        Path::new("plan.json"), Path::new("policy.json"), approved_digest,
+    ).await?;
+    let entry = EngineEntry { delivery_id: "entry-1".into(), message_json: "{}".into() };
+    let report = host.preflight(Some(&entry), false).await.map_err(|error| {
+        if let Some(report) = error.report() {
+            for diagnostic in &report.static_assessment.diagnostics {
+                eprintln!("{} {} {}", diagnostic.code, diagnostic.location(), diagnostic.message);
+            }
+        }
+        error.into_failure()
+    })?;
+    assert!(report.compilation.runtime.supported);
+    let run = host.start("start-1".into(), Some(entry), false).await?;
+    host.shutdown(&[run.receipt.identity.system_start_id]).await?;
+    host.close().await
+}
+```
+
+This example uses an entry that accepts an empty message and requires no
+harness. A live operator should keep the host alive through shutdown and
+closure, including when a command fails. Use `EngineFailure::kind()` to
+match stable error codes. Preflight errors expose the compiler report directly
+when compilation reached static or runtime assessment.
+
+### Rust entry points
+
+Fallible operations return an `EngineFailure`, except preflight, which also
+returns its compiler report when available. Start, delivery, control and Stop
+take caller-supplied request or delivery IDs for correlation. Treat returned
+receipt IDs, revisions and cursors as opaque.
+
+| Standalone `Host` | Input | Result |
+| --- | --- | --- |
+| `open`, `source` | Local data, workspace, source and policy paths plus the approved policy digest for open | Owned host or its current `EngineSourceRevision` |
+| `preflight`, `preflight_with_harnesses` | Optional `EngineEntry`, Codex opt-in or allowed harness names | `PreflightReport` or `PreflightError` |
+| `start`, `start_with_harnesses`, `start_with_argentic_session_checkpoint` | Request ID, optional entry, harness opt-in and optional explicit checkpoint through the checkpoint method | `RetainedStart030` with receipt and native capture |
+| `runs`, `runs_page` | No arguments or an exclusive Start request-ID cursor | `Vec<RunRecord>` or `RunInventoryPage` |
+| `projection`, `humans` | Run query or human scope, with the corresponding optional continuation | `RuntimeProjectionPage030` or `HumanPage030` |
+| `submit_person`, `control_run`, `deliver`, `stop` | `HumanSubmission`, `OperatorRequest`, `DeliveryRequest030` or `EngineStopRequest` | `HumanSubmissionReceipt`, `FlowReceipt030`, `DeliveryReceipt030` or `PublicStopState`, respectively |
+| `active_runs`, `shutdown_started` | No arguments | Run IDs that need shutdown consent or whether admission has closed |
+| `shutdown`, `drain_on_disconnect`, `close` | An approved run-ID list for shutdown. Disconnect drainage uses the caller's prior consent. | Completion or failure |
+| `read_argentic_session_checkpoint`, `read_argentic_publication_summary` | Run and activation IDs | Optional eligible checkpoint or publication summary |
+| `read_argentic_publication_intents`, `read_agent_mcp_http_intents` | Run ID | Unsettled publication or HTTP intent records |
+| `with_max_in_flight_starts`, `with_max_active_runs`, `with_max_active_work_per_run`, `with_delivery_backlog_limits` | Positive admission, work or backlog limits | Configured host |
+| `with_harnesses`, `with_argentic`, `with_codex_auth_file` | Harness registry, Argentic configuration or native auth-file path | Configured host |
+| `with_mcp_secrets`, `with_mcp_http`, `with_argentic_publication_reports`, `with_argentic_session_checkpoints` | Secret provider, endpoint authorizer, report channel or explicit checkpoint opt-in | Configured host |
+
+| Lower-level Rust host | Input | Result |
+| --- | --- | --- |
+| `Engine::compile_document*` | Source revision, exact authored text and typed or encoded registry. The harness-aware entry points also take the native harness registry. | `Compilation` with the engine generation and `CompileReport` |
+| `Engine::request_stop`, `ensure_stop` | Host pool and stream tasks with a Stop request or run ID | Public Stop state |
+| `Engine::runtime_projection`, `human_page`, `submit_person`, `control_run`, `deliver_message` | Host pool with the same operation inputs as the standalone methods | The corresponding read page or receipt |
+| `Engine::begin_start`, `inspect_start_session` | Current native engine | `StartSession` with a generation lease |
+| `StartSession::generation`, `ensure_live`, `require_clear`, `lock_admission` | Held session, with the Start request for `require_clear` | Generation, lifecycle or admission check, or admission guard |
+| `StartSession::begin_commit`, `commit_acknowledged`, `check_owner_tx`, `bind_capture_tx` | Start request and flow identity for commit operations, or connection and identity/capture for transaction operations | Native commitment, ownership or capture bookkeeping |
+| `StartSession::attach_committed_start`, `fail_reservation`, `interrupt_run` | Committed identity, capture and execution dependencies, or the failed run ID | Attachment to the native supervisor or retirement bookkeeping |
+| `api::interrupt_previous_runs` | Application-owned pool | Fences previous native owners |
+| `api::codex_status`, `observe_codex`, `qualified_codex_version`, `codex_module`, `observe_harness` | Host context and captured scope, version, or harness name as applicable | Status, screened catalogue, qualification flag or exact module text |
+| `api::validate_codex_document`, `validate_codex_permissions`, `codex_read_only`, `qualify_skill_folders`, `declared_steps` | Edition-specific authored document or permission node, effective policy or skill root as applicable | Validation, read-only decision or iterator over step pointers and authored nodes |
+| `api::qualify_product`, `qualify_product_with_harnesses`, `product_slice` | Authored document, optional compiled-plan text and optional approved ceiling or harness registry as applicable | Product qualification or first blocking diagnostic |
+| `HostContext::new`, `root`, `network`, `harnesses` | Native root and policy source for construction | Configuration or its root, network or registry |
+| `HostContext::with_harnesses`, `with_network`, `with_codex_auth_file`, `with_max_active_work_per_run`, `with_remote_mcp_tool_budget_ms`, `with_mcp_secrets`, `with_mcp_http`, `with_argentic_publication_reports` | Native configuration, limits, callbacks or report channel | Configured context |
+| `HostContext::lock_execution_tools`, `lock_agsdl_host_permissions` and `PolicySource::lock_project`, `lock_ceiling`, `lock_ceiling_and_project` | Project ID for project lookups | Locked project, ceiling or paired policy leases |
+| `ActionPolicySource::lock_current` | Native capture and harness-specific approval payload | Guarded action-policy decision |
+| `ProjectPolicyLease::new`, `HostPolicyLease::new`, `ActionPolicyLease::new`, `with_argentic_policy` | Typed policy decision or scope with its native guard | Lease retained through the corresponding operation |
+
+The JSON text fields on a native capture or stdio command carry authored data,
+adapter receipts or compiled artifacts with their original bytes. For example,
+`EngineEntry::message_json` and `DeliveryRequest030::message_json` carry the
+edition's message syntax, and the answer to a call-defined question follows
+that call's schema. Use `PublicHumanRequest030::flow_facts()` to read the
+typed content, state and clock behind the `flowJson` wire field. Preserve
+authored bytes when retrying an operation. Rust
+callers can use `JsonText::fragment()` for exact inspection without decoding
+numbers to floating point.
+
+### Embedding with application-owned storage
+
+In a native host that owns its own storage, open a trusted local path with
+`OpenedSource::open_path`. Pass a directory, its `agsdl.json` manifest, a
+`.agsdl` archive, or the ordinary JSON document. For an archive uploaded by
+a remote client, pass the bytes to `OpenedSource::open_archive_bytes`.
+Client paths describe files on the client's machine and must stay there.
+File names ending in `.agsdl`, in any case, are read as archives. A storage
+failure while retaining a project returns `STORAGE` without host paths.
+
+```rust
+use argentic_runtime::{
+    api::{CompileRegistry, CompileReport, EngineSourceRevision},
+    persistence::Result, source::OpenedSource, Engine,
+};
 use serde_json::Value;
 use std::path::Path;
 
@@ -78,27 +169,26 @@ async fn compile_project(
     project_path: &Path,
     mut revision: EngineSourceRevision,
     scope: &mut Value,
-    build_registry: impl FnOnce(&OpenedSource, &EngineSourceRevision, &Value) -> Result<String>,
-) -> Result<String> {
+    build_registry: impl FnOnce(&OpenedSource, &EngineSourceRevision, &Value)
+        -> Result<CompileRegistry>,
+) -> Result<CompileReport> {
     let input = OpenedSource::open_path(project_path)?;
     let retained = input.retain(host_data)?;
     retained.bind_scope(scope)?;
     revision.source_sha256 = input.source_sha256();
-    let registry_json = build_registry(&input, &revision, scope)?;
-    let result = engine
-        .compile_document(revision, input.authored_json().to_owned(), registry_json)
+    let registry = build_registry(&input, &revision, scope)?;
+    let result = engine.compile_document(revision, input.authored_json().to_owned(), &registry)
         .await
         .map_err(|error| input.locate_error(error))?;
-    Ok(result.result_json)
+    Ok(result.report)
 }
 ```
 
-`locate_error` adds a component location when a failure has an assembled
-JSON pointer. Compiler diagnostics arrive in `result_json` under
-`/static/diagnostics` or `/runtime/diagnostics`. Pass each diagnostic's code,
-pointer and message to `persistence::failure`, then pass that failure to
-`locate_error`. The standalone host locates the first error and appends the
-full compile report.
+Read `static_assessment.diagnostics` and `runtime.diagnostics` on the report.
+Use a diagnostic's `location()` with `component_origin` to find the original
+source component. `OpenedSource::locate_error` adds the same location to a
+native failure. The standalone host includes the full report in the
+legacy stdio error message when validation fails.
 
 For a project folder or an opened archive, `selected_files()` returns a
 borrowed iterator in ascending path order over the original selected files.
@@ -877,6 +967,81 @@ profile without stored auth. See [authentication limits and
 diagnostics](https://github.com/Andrologic/Macro/blob/develop/docs/agsdl-codex-native.md#explicit-existing-file-authentication).
 Do not expose credentials in operator input/output, logs or evidence. A status
 login or synthetic peer does not qualify this opt-in for product use.
+
+## Integrating over stdio
+
+Build the example as shown in [Build and open](#build-and-open). Start the host
+with the approved policy digest and `--stop-on-exit`. This authorizes drainage
+on disconnect, so run the child with only the source and workspace it owns.
+Keep stderr inherited or drain it independently. Send one command at a time
+and read the complete response before sending the next one.
+
+```python
+import json
+import subprocess
+
+with subprocess.Popen(
+    ["/path/to/argentic-host", "--data", "private-data", "--workspace", "workspace",
+     "--source", "plan.json", "--policy", "policy.json",
+     "--approve-policy", approved_digest, "--stop-on-exit"],
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8",
+) as host:
+    def receive():
+        line = host.stdout.readline()
+        if not line.endswith("\n"):
+            raise RuntimeError("Host disconnected before a complete reply")
+        return json.loads(line)
+
+    def call(op, **fields):
+        host.stdin.write(json.dumps({"op": op, **fields}) + "\n")
+        host.stdin.flush()
+        reply = receive()
+        if "interrupted" in reply:
+            raise RuntimeError(reply["interrupted"])
+        if "error" in reply:
+            raise RuntimeError(reply["error"])
+        return reply["result"]
+
+    assert receive()["ready"]
+    page = call("runs", page={})
+    # This read-only example owns no active runs.
+    assert call("quit", approved=[])["drained"]
+    assert host.wait() == 0
+```
+
+The [JSON Schema](schema/argentic-host.schema.json) describes lines in both
+directions. `Command` and `Reply` in its definitions validate each direction
+independently. Regenerate it with
+`cargo run --locked --example argentic-host -- --schema > schema/argentic-host.schema.json`
+from this crate.
+
+### Error codes
+
+Match the code and use the message for display. Native failures also include
+`pointer`, `work` and, for located source errors, `source`. Compiler, source
+reader and harness-specific codes pass through unchanged.
+
+| Code | Meaning or operator action |
+| --- | --- |
+| `AUTHORITY` | The run has no current native owner. Inspect retained state. |
+| `CANCELLED` | The Start caller disconnected before native commit. |
+| `CAPTURE_CHANGED`, `SOURCE_UNAVAILABLE` | The approved capture changed or can no longer be read. |
+| `CODEX_OPT_IN_REQUIRED`, `HARNESS_OPT_IN_REQUIRED` | The named harness needs explicit operator consent. |
+| `CONFLICT` | The cursor or revision is stale. Refresh from the first page. |
+| `CORRELATION` | The request, stored identities or evidence disagree. |
+| `DELIVERY_BUSY`, `RUN_CAPACITY`, `START_BUSY` | The configured backlog, active run count or concurrent Start limit was reached. |
+| `HOST_CAPABILITY`, `UNSUPPORTED`, `UNSUPPORTED_EDITION` | A requested capability, source or edition is outside native support. |
+| `INPUT_CONSTRAINT`, `INPUT_INVALID` | The request or authored input is invalid. The pointer identifies the failing field when available. |
+| `INVALID_COMMAND` | Stdio could not decode the command. Correct the line and resend. |
+| `INPUT_LIMIT` | An input exceeded a resource limit. A line over 8 MiB ends the command loop and starts drainage. |
+| `INPUT_ERROR`, `SIGNAL_LISTENER_FAILED` | Stdio input or signal supervision failed. The host drains its runs. |
+| `NOT_FOUND` | No retained record matches the supplied identity. |
+| `OPERATOR_TRANSITION` | The current run or work state does not allow the requested transition. |
+| `PERMISSION` | The approved host policy refused the operation. |
+| `RUNTIME_UNAVAILABLE`, `STORAGE` | Native ownership or execution storage is unavailable. |
+| `SHUTDOWN_ACTIVITY_CHANGED`, `SHUTDOWN_ACTIVITY_UNSTABLE` | The active inventory changed during drainage. Refresh the active runs before retrying. |
+| `SHUTDOWN_PENDING`, `STOP_PENDING` | Retirement has not completed. Inspect and retry the same operation. |
+| `UNCERTAIN` | The engine has not established the operation's outcome. Reconcile using its original identity. |
 
 ## Commands
 

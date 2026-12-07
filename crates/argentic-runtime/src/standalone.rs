@@ -1,12 +1,38 @@
 //! Single-process host using the production Start transaction and supervisor.
 //! Loading inputs never starts a provider. Only explicit preflight/Start may
 //! observe a registered harness with the caller's explicit opt-in.
+//!
+//! Open the host with an approved SHA-256 policy digest and reuse a Start's
+//! request ID if its outcome is uncertain.
+//!
+//! ```no_run
+//! # use std::path::Path;
+//! # use argentic_runtime::{api::EngineEntry, persistence::Result, standalone::Host};
+//! # async fn run(policy_digest: &str) -> Result<()> {
+//! let host = Host::open(
+//!     Path::new("private-data"), Path::new("workspace"),
+//!     Path::new("plan.json"), Path::new("policy.json"), policy_digest,
+//! ).await?;
+//! let entry = EngineEntry { delivery_id: "entry-1".into(), message_json: "{}".into() };
+//! host.preflight(Some(&entry), false).await.map_err(|error| error.into_failure())?;
+//! let run = host.start("start-1".into(), Some(entry), false).await?;
+//! let id = run.receipt.identity.system_start_id;
+//! host.shutdown(&[id]).await?;
+//! host.close().await?;
+//! # Ok(())
+//! # }
+//! ```
+#![deny(missing_docs)]
+
+/// JSON-lines command and response records for the standalone executable.
+pub mod stdio;
+
 use crate::{
     agsdl_host_argentic030::session::{prepare_resume, SessionResume},
     api::{self, HumanSubmission, StartSession, StreamTasks},
     host::{
         ActionPolicyLease, ActionPolicySource, HostContext, HostPolicyLease, PolicyFuture,
-        PolicySource, ProjectPolicyLease,
+        PolicySource, ProjectPolicyLease, ProjectToolPolicy,
     },
     persistence::{
         self,
@@ -42,7 +68,9 @@ pub use argentic_harness::tools::PublicationSummary;
 /// A durable HTTP tool dispatch intent without locally confirmed settlement.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentMcpHttpIntent {
+    /// Work activation that issued the MCP request.
     pub activation_id: String,
+    /// Host-generated attempt identifier.
     pub attempt_id: String,
 }
 
@@ -60,9 +88,13 @@ pub async fn flush_diagnostics() {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Policy {
+    /// Project, plan and branch approved by the host.
     pub owner: EngineSourceOwner,
+    /// Source revision declared by the host.
     pub source_revision: String,
+    /// Maximum approved AgSDL permissions.
     pub permissions: crate::permissions::RequestedPermissions,
+    /// Force read-only native execution when enabled.
     pub read_only: bool,
 }
 fn digest(bytes: impl AsRef<[u8]>) -> String {
@@ -213,7 +245,7 @@ impl PolicySource for Policies {
 fn project_policy(
     project: &str,
     inputs: &Inputs,
-) -> Result<(Value, crate::permissions::RequestedPermissions)> {
+) -> Result<(ProjectToolPolicy, crate::permissions::RequestedPermissions)> {
     if project != inputs.policy.owner.project_id {
         return Err(failure(
             "PERMISSION",
@@ -222,7 +254,7 @@ fn project_policy(
         ));
     }
     Ok((
-        json!({"riskLevel":"strict"}),
+        ProjectToolPolicy::default(),
         inputs.policy.permissions.clone(),
     ))
 }
@@ -393,12 +425,89 @@ pub struct Host {
 
 const RUN_INVENTORY_PAGE_SIZE: i64 = 100;
 
-/// A page of retained Starts ordered by their original request ids.
-#[derive(Debug, Serialize)]
+/// A retained Start and its source.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct RunRecord {
+    /// The durable Start receipt.
+    pub receipt: start030::StartReceipt030,
+    /// Identity of the source captured at Start.
+    pub source: EngineSourceRevision,
+    /// Whether a previous native owner was interrupted.
+    pub interrupted: bool,
+}
+
+/// A retained Start with its caller-supplied request ID.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RunInventoryEntry {
+    /// The idempotency key supplied by the Start caller.
+    pub request_id: String,
+    /// Receipt and retained source.
+    #[serde(flatten)]
+    pub run: RunRecord,
+}
+
+/// One page of retained Starts, ordered by Start request ID.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RunInventoryPage {
-    pub runs: Vec<Value>,
+    /// Retained Starts in this page.
+    pub runs: Vec<RunInventoryEntry>,
+    /// Exclusive cursor for the next page, when more records exist.
     pub next_page: Option<String>,
+}
+
+/// A preflight refusal and its optional compiler report.
+#[derive(Debug)]
+pub struct PreflightError {
+    failure: Box<EngineFailure>,
+    report: Option<Box<api::CompileReport>>,
+    edition: Option<String>,
+}
+impl PreflightError {
+    /// Error details, including the original operator code and source location.
+    pub fn failure(&self) -> &EngineFailure {
+        &self.failure
+    }
+
+    /// The compiler report when static validation or runtime qualification failed.
+    pub fn report(&self) -> Option<&api::CompileReport> {
+        self.report.as_deref()
+    }
+
+    /// AgSDL contract assessed when the compiler returned a refusal.
+    pub fn edition(&self) -> Option<&str> {
+        self.edition.as_deref()
+    }
+
+    /// Consume the error, preserving the original operator error envelope.
+    pub fn into_failure(self) -> EngineFailure {
+        *self.failure
+    }
+}
+impl From<EngineFailure> for PreflightError {
+    fn from(failure: EngineFailure) -> Self {
+        Self {
+            failure: Box::new(failure),
+            report: None,
+            edition: None,
+        }
+    }
+}
+impl From<serde_json::Error> for PreflightError {
+    fn from(error: serde_json::Error) -> Self {
+        EngineFailure::from(error).into()
+    }
+}
+impl std::fmt::Display for PreflightError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.failure, f)
+    }
+}
+impl std::error::Error for PreflightError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.failure.as_ref())
+    }
 }
 
 impl Host {
@@ -459,14 +568,17 @@ impl Host {
         Ok(self)
     }
 
+    /// Enable memory-only reuse of the native Codex authentication file.
     pub fn with_codex_auth_file(mut self, path: PathBuf) -> Self {
         self.context = self.context.with_codex_auth_file(path);
         self
     }
+    /// Resolve declared MCP secret names just before connecting or spawning.
     pub fn with_mcp_secrets(mut self, provider: Arc<crate::host::McpSecretProvider>) -> Self {
         self.context = self.context.with_mcp_secrets(provider);
         self
     }
+    /// Authorize each remote MCP connection and choose how to send its secrets.
     pub fn with_mcp_http(mut self, authorize: Arc<crate::host::McpHttpAuthorizer>) -> Self {
         self.context = self.context.with_mcp_http(authorize);
         self
@@ -720,6 +832,7 @@ impl Host {
         })
     }
     /// Returns the source revision authenticated at open, including exact bytes' digest.
+    /// Read the currently captured source revision.
     pub async fn source(&self) -> EngineSourceRevision {
         self.policies.0.read().await.source.clone()
     }
@@ -727,7 +840,7 @@ impl Host {
         &self,
         entry: Option<&EngineEntry>,
         allowed_harnesses: &BTreeSet<String>,
-    ) -> Result<Prepared> {
+    ) -> std::result::Result<Prepared, PreflightError> {
         let inputs = self.policies.acquire().await?;
         let doc = argentic_core::durable_json::value(inputs.opened.authored_json())?;
         if !doc["contract"]
@@ -741,7 +854,8 @@ impl Host {
                     "Standalone host accepts these AgSDL contracts: {}",
                     argentic_core::SUPPORTED_CONTRACTS.join(", ")
                 ),
-            ));
+            )
+            .into());
         }
         let registered = self.context.harnesses();
         let qualification = api::qualify_product_with_harnesses(
@@ -754,14 +868,16 @@ impl Host {
         if let Some(d) = qualification.blocking_diagnostic() {
             return Err(inputs
                 .opened
-                .locate_error(failure(&d.code, &d.pointer, &d.message)));
+                .locate_error(failure(&d.code, &d.pointer, &d.message))
+                .into());
         }
         if api::declared_steps(&doc).any(|(_, step)| step["type"] == "call") {
             return Err(failure(
                 "UNSUPPORTED",
                 "source",
                 "Standalone host does not support host calls",
-            ));
+            )
+            .into());
         }
         let used: BTreeSet<_> = doc["agents"]
             .as_object()
@@ -776,7 +892,7 @@ impl Host {
         for id in &used {
             let adapter = registered.get(id).expect("harness qualified above");
             if !allowed_harnesses.contains(*id) {
-                return Err(adapter.opt_in_error());
+                return Err(adapter.opt_in_error().into());
             }
             supports_approval &= adapter.supports_host_approval();
         }
@@ -830,51 +946,45 @@ impl Host {
         registry["startEntry"] = serde_json::to_value(entry)?;
         let compiled = self
             .engine
-            .compile_document_with_harnesses(
+            .compile_document_json_with_harnesses(
                 inputs.source.clone(),
                 inputs.opened.authored_json().to_owned(),
                 registry.to_string(),
                 registered,
             )
             .await?;
-        let mut result: Value = argentic_core::durable_json::value(&compiled.result_json)?;
-        if result.pointer("/static/valid") != Some(&json!(true))
-            || result.pointer("/runtime/supported") != Some(&json!(true))
-        {
-            if !inputs.opened.is_document() {
-                if let Some(diagnostic) = ["/static/diagnostics", "/runtime/diagnostics"]
-                    .into_iter()
-                    .filter_map(|pointer| result.pointer(pointer).and_then(Value::as_array))
-                    .flatten()
-                    .find(|diagnostic| diagnostic["severity"] == "error")
-                {
-                    let pointer = diagnostic["pointer"]
-                        .as_str()
-                        .or_else(|| diagnostic["path"].as_str())
-                        .unwrap_or("");
-                    // Keep the JSON input's code. The message locates the first
-                    // error in its component file, then carries the full
-                    // compile report that a JSON source receives.
-                    let message = format!(
-                        "{}: {}. Compile report: {result}",
-                        diagnostic["code"].as_str().unwrap_or("UNSUPPORTED"),
-                        diagnostic["message"]
-                            .as_str()
-                            .unwrap_or("Source is unsupported")
-                            .trim_end_matches('.')
-                    );
-                    return Err(inputs.opened.locate_error(failure(
-                        "UNSUPPORTED",
-                        pointer,
-                        &message,
-                    )));
-                }
-            }
-            return Err(failure("UNSUPPORTED", "source", &result.to_string()));
+        let report = compiled.report;
+        if !report.static_assessment.valid || !report.runtime.supported {
+            let encoded = serde_json::to_value(&report)?;
+            let diagnostic = report
+                .static_assessment
+                .diagnostics
+                .iter()
+                .chain(&report.runtime.diagnostics)
+                .find(|diagnostic| diagnostic.severity == Some(api::DiagnosticSeverity::Error));
+            let failure = match diagnostic.filter(|_| !inputs.opened.is_document()) {
+                Some(diagnostic) => inputs.opened.locate_error(failure(
+                    "UNSUPPORTED",
+                    diagnostic.location(),
+                    &format!(
+                        "{}: {}. Compile report: {encoded}",
+                        diagnostic.code,
+                        diagnostic.message.trim_end_matches('.')
+                    ),
+                )),
+                None => failure("UNSUPPORTED", "source", &encoded.to_string()),
+            };
+            return Err(PreflightError {
+                failure: Box::new(failure),
+                report: Some(Box::new(report)),
+                edition: doc["contract"].as_str().map(str::to_owned),
+            });
         }
-        result["mcpQualification"] = serde_json::to_value(qualification.mcp_servers)?;
         Ok(Prepared {
-            result,
+            result: api::PreflightReport {
+                compilation: report,
+                mcp_qualification: qualification.mcp_servers,
+            },
             observation,
             scope: inputs.scope.clone(),
             permissions: inputs.permissions(),
@@ -882,7 +992,11 @@ impl Host {
         })
     }
     /// Explicitly observes Codex when needed; does not admit or start any work.
-    pub async fn preflight(&self, entry: Option<&EngineEntry>, allow_codex: bool) -> Result<Value> {
+    pub async fn preflight(
+        &self,
+        entry: Option<&EngineEntry>,
+        allow_codex: bool,
+    ) -> std::result::Result<api::PreflightReport, PreflightError> {
         self.preflight_with_harnesses(entry, &codex_opt_in(allow_codex))
             .await
     }
@@ -896,11 +1010,12 @@ impl Host {
         crate::agsdl_host_argentic030::publication::read_intents(&self.pool, &identity).await
     }
 
+    /// Compile and qualify under the explicitly allowed harness names.
     pub async fn preflight_with_harnesses(
         &self,
         entry: Option<&EngineEntry>,
         allowed_harnesses: &BTreeSet<String>,
-    ) -> Result<Value> {
+    ) -> std::result::Result<api::PreflightReport, PreflightError> {
         Ok(self.prepare(entry, allowed_harnesses).await?.result)
     }
     /// Idempotent native Start. The private adapter retains real source/policy
@@ -915,6 +1030,7 @@ impl Host {
             .await
     }
 
+    /// Start a run with explicit opt-in for the named harnesses.
     pub async fn start_with_harnesses(
         &self,
         request_id: String,
@@ -1161,8 +1277,14 @@ impl Host {
         Ok(())
     }
     /// Captured source identities and receipts, including interrupted earlier runs.
-    pub async fn runs(&self) -> Result<Vec<Value>> {
-        self.run_inventory(None, -1).await.map(|page| page.runs)
+    pub async fn runs(&self) -> Result<Vec<RunRecord>> {
+        Ok(self
+            .run_inventory(None, -1)
+            .await?
+            .runs
+            .into_iter()
+            .map(|entry| entry.run)
+            .collect())
     }
 
     /// Fetch at most 100 retained Starts. Pass back `next_page` unchanged.
@@ -1199,17 +1321,19 @@ impl Host {
             .into_iter()
             .take(len)
             .map(|(request_id, receipt, source, interrupted)| {
-                let source: EngineSourceRevision = serde_json::from_str(&source)?;
-                let receipt = argentic_core::durable_json::value(&receipt)?;
-                let mut run = json!({"receipt":receipt,"source":source,"interrupted":interrupted});
-                if limit >= 0 {
-                    run["requestId"] = json!(request_id);
-                }
-                Ok(run)
+                Ok(RunInventoryEntry {
+                    request_id,
+                    run: RunRecord {
+                        source: serde_json::from_str(&source)?,
+                        receipt: serde_json::from_str(&receipt)?,
+                        interrupted,
+                    },
+                })
             })
             .collect::<Result<_>>()?;
         Ok(RunInventoryPage { runs, next_page })
     }
+    /// Read a page of a retained run projection. Pass back its cursor unchanged.
     pub async fn projection(
         &self,
         query: api::RuntimeProjectionQuery030,
@@ -1219,6 +1343,7 @@ impl Host {
             .runtime_projection(&self.pool, query, next)
             .await
     }
+    /// Read a page of attested human requests for a retained run.
     pub async fn humans(
         &self,
         scope: persistence::public030::HumanScope030,
@@ -1226,18 +1351,25 @@ impl Host {
     ) -> Result<persistence::public030::HumanPage030> {
         self.engine.human_page(&self.pool, scope, next).await
     }
-    pub async fn submit_person(&self, answer: HumanSubmission) -> Result<String> {
+    /// Submit a correlated answer and return the durable submission receipt.
+    pub async fn submit_person(
+        &self,
+        answer: HumanSubmission,
+    ) -> Result<api::HumanSubmissionReceipt> {
         self.engine.submit_person(&self.pool, answer).await
     }
+    /// Apply a live run or work control to its authenticated scope.
     pub async fn control_run(
         &self,
         input: api::OperatorRequest,
     ) -> Result<persistence::flow030::FlowReceipt030> {
         self.engine.control_run(&self.pool, input).await
     }
+    /// Queue or steer an agent message according to the retained delivery policy.
     pub async fn deliver(&self, input: api::DeliveryRequest030) -> Result<api::DeliveryReceipt030> {
         self.engine.deliver_message(&self.pool, input).await
     }
+    /// Request Stop for the given run and return the observed physical retirement state.
     pub async fn stop(
         &self,
         request: EngineStopRequest,
@@ -1246,9 +1378,11 @@ impl Host {
             .request_stop(&self.pool, &self.tasks, &request)
             .await
     }
+    /// List native runs that still require consent to shut down.
     pub async fn active_runs(&self) -> Result<Vec<String>> {
         self.engine.shutdown_active_runs(&self.pool).await
     }
+    /// Report whether admission has closed for retirement.
     pub fn shutdown_started(&self) -> bool {
         self.engine.shutdown_started()
     }
@@ -1312,7 +1446,7 @@ impl Host {
     }
 }
 struct Prepared {
-    result: Value,
+    result: api::PreflightReport,
     observation: Value,
     scope: Value,
     permissions: Value,
@@ -1424,7 +1558,8 @@ impl StartAuthority030 for Start<'_> {
         let p = self
             .host
             .prepare(r.entry.as_ref(), self.allowed_harnesses)
-            .await?;
+            .await
+            .map_err(PreflightError::into_failure)?;
         let inputs = self.host.policies.acquire().await?;
         if r.source != inputs.source || p.generation != self.session.generation() {
             return Err(failure(
@@ -1433,13 +1568,24 @@ impl StartAuthority030 for Start<'_> {
                 "Source or engine changed",
             ));
         }
-        let plan = p.result["compiledPlanJson"]
-            .as_str()
+        let report = &p.result.compilation;
+        let plan = report
+            .compiled_plan_json
+            .as_ref()
+            .map(api::JsonText::as_str)
             .ok_or_else(|| failure("CORRELATION", "plan", "Compiled plan absent"))?;
-        let plan_value: Value = argentic_core::durable_json::value(plan)?;
+        let versions = &report
+            .plan
+            .as_ref()
+            .ok_or_else(|| failure("CORRELATION", "plan", "Compiled plan absent"))?
+            .versions;
+        let entry_unassessed = report
+            .entry_validation
+            .as_ref()
+            .and_then(|entry| entry.unassessed.as_ref());
         let mut private = json!({"format":"macro-native-flow-capture/030","generation":p.generation,
             "callScopeJson":p.scope.to_string(),"callPermissionsJson":p.permissions.to_string(),"nativeCatalogueJson":p.observation.to_string(),
-            "displayCardsJson":"[]","associations":r.associations,"entryUnassessed":p.result["entryValidation"]["unassessed"]});
+            "displayCardsJson":"[]","associations":r.associations,"entryUnassessed":entry_unassessed});
         if let Some(checkpoint) = &self.checkpoint {
             let resume = prepare_resume(&self.host.pool, &r.source, &private, checkpoint).await?;
             private[SessionResume::CAPTURE_KEY] = serde_json::to_value(resume)?;
@@ -1452,11 +1598,13 @@ impl StartAuthority030 for Start<'_> {
                 epoch: uuid::Uuid::new_v4().to_string(),
             },
             source: inputs.source.clone(),
-            versions: serde_json::from_value(plan_value["versions"].clone())?,
+            versions: versions.clone(),
             authored_source: inputs.opened.authored_json().to_owned(),
             compiled_plan_json: plan.into(),
-            registry_json: p.result["capturedRegistryJson"]
-                .as_str()
+            registry_json: report
+                .captured_registry_json
+                .as_ref()
+                .map(api::JsonText::as_str)
                 .ok_or_else(|| failure("CORRELATION", "registry", "Captured registry absent"))?
                 .into(),
             private_capture_json: private.to_string(),
@@ -1484,7 +1632,8 @@ impl StartAuthority030 for Start<'_> {
         let current = self
             .host
             .prepare(r.entry.as_ref(), self.allowed_harnesses)
-            .await?;
+            .await
+            .map_err(PreflightError::into_failure)?;
         let guard = self.host.policies.acquire().await?;
         {
             let old = self
@@ -1607,6 +1756,29 @@ mod tests {
 
     const WAIT: &str = r#"{"contract":"agsdl-0.3.0","id":"standalone","agents":{},"flow":{"entry":"wait","steps":{"wait":{"type":"approval","title":"Continue?","timeoutMs":86400000,"next":{"yes":[],"no":[]}}}}}"#;
     #[tokio::test]
+    async fn preflight_exposes_refusal_edition_and_diagnostics() {
+        let f = Fixture::new(
+            r#"{"contract":"agsdl-0.3.0","id":"bad","agents":{},"flow":{"entry":"missing","steps":{}}}"#,
+        );
+        let host = f.open().await.unwrap();
+        let error = host.preflight(entry().as_ref(), false).await.unwrap_err();
+        assert_eq!(error.failure().kind(), api::HostErrorCode::Unsupported);
+        assert_eq!(error.edition(), Some("agsdl-0.3.0"));
+        let report = error.report().unwrap();
+        assert!(!report.static_assessment.valid);
+        let diagnostic = report.static_assessment.diagnostics.first().unwrap();
+        assert_eq!(diagnostic.severity, Some(api::DiagnosticSeverity::Error));
+        assert!(diagnostic.location().starts_with("/flow"));
+        assert!(!diagnostic.code.is_empty());
+        assert_eq!(
+            argentic_core::durable_json::value(&error.failure().message).unwrap(),
+            serde_json::to_value(report).unwrap(),
+        );
+        host.shutdown(&[]).await.unwrap();
+        host.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn captures_the_source_location_independently_of_the_workspace() {
         let mut f = Fixture::new(WAIT);
         let directory = f.workspace.join("plans");
@@ -1649,7 +1821,11 @@ mod tests {
     async fn unsupported_edition_lists_every_contract_accepted_by_core() {
         let fixture = Fixture::new(&WAIT.replace("agsdl-0.3.0", "agsdl-1.0.0"));
         let host = fixture.open().await.unwrap();
-        let error = host.preflight(None, false).await.unwrap_err();
+        let error = host
+            .preflight(None, false)
+            .await
+            .unwrap_err()
+            .into_failure();
         assert_eq!(error.code, "UNSUPPORTED_EDITION");
         assert_eq!(error.pointer, "/contract");
         for contract in argentic_core::SUPPORTED_CONTRACTS {
@@ -2014,10 +2190,7 @@ mod tests {
             .is_err());
 
         let retry = host.start("retry".into(), entry(), false).await.unwrap();
-        assert_eq!(
-            serde_json::to_value(&retry.receipt).unwrap(),
-            recorded[0]["receipt"]
-        );
+        assert_eq!(retry.receipt, recorded[0].receipt);
         let system = retry.receipt.identity.system_start_id;
         assert!(host.engine.flow030().supervisors.has_task(&system).unwrap());
         assert_eq!(
@@ -2061,13 +2234,13 @@ mod tests {
             let retry = reopened.start("start".into(), entry(), false).await;
             assert_eq!(retry.unwrap_err().code, "AUTHORITY");
             let retained = &reopened.runs_page(None).await.unwrap().runs[0];
-            assert_eq!(retained["requestId"], "start");
-            assert_eq!(retained["receipt"], runs[0]["receipt"]);
+            assert_eq!(retained.request_id, "start");
+            assert_eq!(retained.run.receipt, runs[0].receipt);
             let page = reopened
                 .projection(
                     serde_json::from_value(json!({
-                        "systemStartId":retained["receipt"]["identity"]["systemStartId"],
-                        "source":retained["source"],
+                        "systemStartId":retained.run.receipt.identity.system_start_id,
+                        "source":retained.run.source,
                     }))
                     .unwrap(),
                     None,
@@ -2374,6 +2547,7 @@ mod tests {
             host.preflight(entry().as_ref(), false)
                 .await
                 .unwrap_err()
+                .failure()
                 .code,
             "CAPTURE_CHANGED"
         );
@@ -2412,6 +2586,7 @@ mod tests {
                 host.preflight(entry().as_ref(), false)
                     .await
                     .unwrap_err()
+                    .failure()
                     .code,
                 expected
             );
@@ -2528,7 +2703,8 @@ mod tests {
         let error = host
             .preflight_with_harnesses(entry().as_ref(), &allowed)
             .await
-            .unwrap_err();
+            .unwrap_err()
+            .into_failure();
         assert_eq!(error.code, "UNSUPPORTED_030_FEATURE");
         assert_eq!(error.pointer, "/agents/writer/harness");
         assert!(error
@@ -2539,7 +2715,7 @@ mod tests {
         let runs = Arc::new(Mutex::new(Vec::new()));
         for (id, adapter_id) in [("codex", api::CODEX_ADAPTER), ("argentic", "routing-test")] {
             let module = if id == "codex" {
-                api::codex_module()
+                api::codex_module().into_string()
             } else {
                 let mut module: Value =
                     serde_json::from_str(argentic_core::harness_module(id).unwrap()).unwrap();
@@ -2565,7 +2741,8 @@ mod tests {
         let error = host
             .preflight_with_harnesses(entry().as_ref(), &allowed)
             .await
-            .unwrap_err();
+            .unwrap_err()
+            .into_failure();
         assert_eq!(error.code, "HARNESS_OPT_IN_REQUIRED");
         assert!(error.message.contains("argentic"));
         assert!(runs.lock().unwrap().is_empty());
@@ -2575,10 +2752,7 @@ mod tests {
             .preflight_with_harnesses(entry().as_ref(), &allowed)
             .await
             .unwrap();
-        assert_eq!(
-            preflight.pointer("/productRuntimeAvailable"),
-            Some(&json!(true))
-        );
+        assert!(preflight.compilation.product_runtime_available);
         let started = host
             .start_with_harnesses("mixed".into(), entry(), &allowed)
             .await
@@ -2611,11 +2785,14 @@ mod tests {
         let f = Fixture::new(&document.to_string());
         let host = f.open().await.unwrap();
         let result = host.preflight(entry().as_ref(), false).await.unwrap();
-        assert_eq!(result["runtime"]["supported"], true);
-        let unused = &result["mcpQualification"]["unused"];
-        assert_eq!(unused["diagnostic"]["code"], "MCP_ENDPOINT_UNSUPPORTED");
-        assert_eq!(unused["directCallSteps"], json!([]));
-        assert_eq!(unused["agentEquipment"], json!([]));
+        assert!(result.compilation.runtime.supported);
+        let unused = &result.mcp_qualification["unused"];
+        assert_eq!(
+            unused.diagnostic.as_ref().unwrap().code,
+            "MCP_ENDPOINT_UNSUPPORTED"
+        );
+        assert!(unused.direct_call_steps.is_empty());
+        assert!(unused.agent_equipment.is_empty());
         let started = host.start("start".into(), entry(), false).await.unwrap();
         let replay = host.start("start".into(), entry(), false).await.unwrap();
         assert_eq!(started.receipt, replay.receipt);
@@ -3153,10 +3330,7 @@ mod tests {
             let host = f.open().await.unwrap();
             let runs = host.runs().await.unwrap();
             let query = api::RuntimeProjectionQuery030 {
-                system_start_id: runs[0]["receipt"]["identity"]["systemStartId"]
-                    .as_str()
-                    .unwrap()
-                    .into(),
+                system_start_id: runs[0].receipt.identity.system_start_id.as_str().into(),
                 source: host.source().await,
                 snapshot_id: None,
             };
@@ -3325,14 +3499,16 @@ mod tests {
             let host = f.open().await.unwrap();
             let runs = host.runs().await.unwrap();
             assert_eq!(runs.len(), 1);
-            assert_eq!(runs[0]["interrupted"], true);
+            assert!(runs[0].interrupted);
             if contract == argentic_core::AGSDL_040 {
                 let page = host
                     .projection(
                         api::RuntimeProjectionQuery030 {
-                            system_start_id: runs[0]["receipt"]["identity"]["systemStartId"]
+                            system_start_id: runs[0]
+                                .receipt
+                                .identity
+                                .system_start_id
                                 .as_str()
-                                .unwrap()
                                 .into(),
                             source: host.source().await,
                             snapshot_id: None,

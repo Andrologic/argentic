@@ -616,7 +616,7 @@ impl Executor {
             .lock_execution_tools(&work.capture.source.owner.project_id)
             .await?;
         let writable = !crate::tool_policy::agsdl_native_read_only(&captured_tools)
-            && project.tools["readOnly"] != true;
+            && !project.tools.read_only;
         drop(project);
         let policies = self.policies(&work.policy)?;
         let reviewer = work.policy.reviewer();

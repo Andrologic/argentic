@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
     tag = "kind",
     rename_all = "camelCase",
@@ -16,13 +16,19 @@ use tokio_util::sync::CancellationToken;
     deny_unknown_fields
 )]
 pub enum OperatorAction {
-    InterruptWork { activation_id: String },
-    ResumeWork { activation_id: String },
+    InterruptWork {
+        #[serde(rename = "activationId")]
+        activation_id: String,
+    },
+    ResumeWork {
+        #[serde(rename = "activationId")]
+        activation_id: String,
+    },
     PauseRun,
     ResumeRun,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OperatorRequest {
     pub scope: RuntimeProjectionScope030,

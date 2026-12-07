@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 macro_rules! dto {
     ($visibility:vis $name:ident { $($(#[$field_attr:meta])* $field:ident : $ty:ty),* $(,)? }) => {
-        #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+        #[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
         $visibility struct $name { $($(#[$field_attr])* pub $field: $ty),* }
     };
@@ -27,7 +27,7 @@ dto!(pub RuntimeMembership030 {
     failed: bool
 });
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
     tag = "kind",
     rename_all = "camelCase",
@@ -35,10 +35,13 @@ dto!(pub RuntimeMembership030 {
 )]
 pub enum RuntimeFrame030 {
     Compose {
+        #[serde(rename = "activationId")]
         activation_id: String,
     },
     Path {
+        #[serde(rename = "pathId")]
         path_id: String,
+        #[serde(rename = "departedGroups")]
         departed_groups: Vec<String>,
     },
 }
@@ -209,17 +212,20 @@ pub(crate) fn project_runtime_page030(
             .iter()
             .any(|(_, a)| a.message_json.is_some() && a.agent.is_some())
     {
-        state
-            .events
-            .values()
-            .filter_map(|record| {
-                let event: serde_json::Value = serde_json::from_str(&record.event_json).ok()?;
-                event
-                    .pointer("/kind/SteerConsumed/delivery_activation_id")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned)
-            })
-            .collect::<std::collections::BTreeSet<_>>()
+        let mut deliveries = std::collections::BTreeSet::new();
+        for record in state.events.values() {
+            if let Some(id) = argentic_core::durable_json::at_path(
+                &record.event_json,
+                &["kind", "SteerConsumed", "delivery_activation_id"],
+            )
+            .map_err(|_| ProjectionError030::InvalidState)?
+            {
+                let id = serde_json::from_str::<String>(id.get())
+                    .map_err(|_| ProjectionError030::InvalidState)?;
+                deliveries.insert(id);
+            }
+        }
+        deliveries
     } else {
         Default::default()
     };
