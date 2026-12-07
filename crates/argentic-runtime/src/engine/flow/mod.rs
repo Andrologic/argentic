@@ -1004,8 +1004,8 @@ async fn begin_run_inspection(
     if lease.owner(&owner.system_start_id)? != *owner {
         return Err(refused());
     }
-    // Keep admission through the read snapshot to order it with lazy schema
-    // creation and other native writes.
+    // Keep admission through the read snapshot to order it with this run's
+    // writes, and with all writes on single-gate (in-memory/embedded) hosts.
     let gate = host
         .run_admission_lock(&owner.system_start_id)
         .lock_owned()

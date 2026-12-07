@@ -148,6 +148,10 @@ pub(crate) async fn interrupt_previous_runs030(pool: &SqlitePool) -> Result<()> 
 }
 
 /// Recover cleanup authority after exclusive reopening of a stopped 0.4 run.
+///
+/// Runs only at open, before any dispatcher exists: candidate rows are read
+/// before each run's shard is taken. A runtime caller must re-read them under
+/// the shard.
 pub(crate) async fn recover_pending_stops030(host: &HostState, pool: &SqlitePool) -> Result<()> {
     let rows = sqlx::query(
         "SELECT o.system_id,o.invocation_id,o.owner_epoch,o.generation,c.capture_json,s.request_json,
