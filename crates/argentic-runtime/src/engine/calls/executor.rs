@@ -662,6 +662,43 @@ fn retained_mcp(
         .map_err(|error| transport::CallError::new(&error.code, error.message))
 }
 
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+pub(crate) fn stage_linux_mcp_assets(
+    config: &HostContext,
+    capture: &StartCapture030,
+    server: &str,
+) -> transport::Result<Option<(tempfile::TempDir, PathBuf)>> {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(project) = retained_mcp(config, capture, server)? else {
+        return Ok(None);
+    };
+    let failed = |_| transport::CallError::transport("Cannot stage retained MCP assets");
+    let directory = tempfile::tempdir().map_err(failed)?;
+    for (name, path) in &project.files {
+        project
+            .snapshot
+            .verify_member(name)
+            .map_err(|error| transport::CallError::new(&error.code, error.message))?;
+        let destination = directory.path().join(name);
+        if let Some(parent) = destination.parent() {
+            std::fs::create_dir_all(parent).map_err(failed)?;
+        }
+        // The retained tree is immutable and owner-controlled through spawn.
+        std::fs::copy(path, &destination).map_err(failed)?;
+        let mode = if project.snapshot.executable(path) {
+            0o500
+        } else {
+            0o400
+        };
+        std::fs::set_permissions(destination, std::fs::Permissions::from_mode(mode))
+            .map_err(failed)?;
+    }
+    Ok(Some((directory, project.snapshot.root)))
+}
+
 pub(crate) fn remote_mcp(
     config: &HostContext,
     capture: &StartCapture030,

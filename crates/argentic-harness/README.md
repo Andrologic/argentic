@@ -135,6 +135,10 @@ ends, send `{"op":"quit","approved":[]}`. EOF requests Stop for active runs.
   `apiKeyEnv` in the host file. Leave the key in the host environment.
   Set `maxTotalTokens` or `maxProviderRequests` to bound one work.
   [Provider reference](REFERENCE.md#providers)
+- **Local MCP servers.** Argentic agents can use stdio on Linux ARM64 and
+  x86-64 with Bubblewrap, seccomp, pidfds and Landlock, or on macOS ARM64
+  with Seatbelt.
+  [Local MCP configuration](../argentic-runtime/HOST.md#local-mcp-stdio)
 
 ## Direct tools
 

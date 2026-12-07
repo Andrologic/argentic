@@ -11,8 +11,7 @@ use ::ignore::{
 };
 
 use super::{
-    check_cancel, confined, Action, CancellationToken, DispatchPolicy, Effect, Registry, Root,
-    SkippedPaths,
+    check_cancel, confined, Action, CancellationToken, Effect, Policy, Registry, Root, SkippedPaths,
 };
 
 const MAX_RULE_FILE_BYTES: usize = 64 * 1024;
@@ -85,7 +84,7 @@ impl DirectoryRules {
 }
 
 pub(super) struct IgnoreFiles<'a> {
-    access: Option<(&'a Registry, &'a DispatchPolicy)>,
+    access: Option<(&'a Registry, &'a [Policy])>,
     root: &'a Root,
     cancel: &'a CancellationToken,
     bytes: usize,
@@ -95,14 +94,20 @@ pub(super) struct IgnoreFiles<'a> {
     pub skipped: SkippedPaths,
 }
 
+fn live_allows_read(registry: &Registry, live: &[Policy], path: &Path) -> bool {
+    let zone = registry.base_zone(path);
+    live.iter()
+        .all(|policy| policy.path_effect(Action::Read, path, zone) == Effect::Allow)
+}
+
 impl<'a> IgnoreFiles<'a> {
     pub fn new(
         registry: &'a Registry,
         root: &'a Root,
-        policy: &'a DispatchPolicy,
+        live: &'a [Policy],
         cancel: &'a CancellationToken,
     ) -> Self {
-        Self::with_access(root, cancel, Some((registry, policy)))
+        Self::with_access(root, cancel, Some((registry, live)))
     }
 
     #[cfg(all(
@@ -122,7 +127,7 @@ impl<'a> IgnoreFiles<'a> {
     fn with_access(
         root: &'a Root,
         cancel: &'a CancellationToken,
-        access: Option<(&'a Registry, &'a DispatchPolicy)>,
+        access: Option<(&'a Registry, &'a [Policy])>,
     ) -> Self {
         Self {
             access,
@@ -212,9 +217,10 @@ impl<'a> IgnoreFiles<'a> {
     }
 
     pub fn can_read(&self, path: &Path) -> bool {
-        self.access.is_none_or(|(registry, policy)| {
-            registry.live_path_effect(policy, self.root, Action::Read, &self.root.path.join(path))
-                == Effect::Allow
+        let absolute = self.root.path.join(path);
+        self.access.is_none_or(|(registry, live)| {
+            registry.path_effect(self.root, Action::Read, &absolute) == Effect::Allow
+                && live_allows_read(registry, live, &absolute)
         })
     }
 
@@ -233,12 +239,9 @@ impl<'a> IgnoreFiles<'a> {
 
     fn metadata_allowed(&self, file: &Path) -> bool {
         let absolute = self.root.path.join(file);
-        self.access.is_none_or(|(registry, policy)| {
+        self.access.is_none_or(|(registry, live)| {
             registry.captured_path_effect(Action::Read, &absolute) == Effect::Allow
-                && policy.policy.as_ref().is_none_or(|policy| {
-                    policy.path_effect(Action::Read, &absolute, registry.base_zone(&absolute))
-                        == Effect::Allow
-                })
+                && live_allows_read(registry, live, &absolute)
         })
     }
 

@@ -545,7 +545,7 @@ impl Extensions for Tools {
                 .map(|selected| (&selected.advertised, &selected.stale));
             let reply = mcp
                 .equipment
-                .call(&tool.server, &tool.name, arguments, verified)
+                .call(&tool.server, &tool.name, arguments, verified, call)
                 .await;
             if mcp.equipment.turn_cancel().is_cancelled() {
                 self.cancel.cancel();

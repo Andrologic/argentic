@@ -3,6 +3,11 @@
 mod mutation;
 mod patch;
 mod shell;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+pub use shell::mcp as linux_mcp;
 pub use shell::{preflight as shell_preflight, preflight_network as shell_network_preflight};
 pub use shell::{
     shell_network_allowed, shell_read_conflict, ShellNetwork, ShellReadConflict,
@@ -995,7 +1000,8 @@ impl Registry {
         let directory = confined::directory(&root.directory, path)?;
         root.verify_location(path, confined::location(&directory)?)?;
         let mut stack = vec![(path.to_path_buf(), directory.entries()?, directory)];
-        let mut ignore_files = ignore::IgnoreFiles::new(self, root, policy, cancel);
+        let mut ignore_files =
+            ignore::IgnoreFiles::new(self, root, policy.policy.as_slice(), cancel);
         let mut rules = Vec::new();
         let mut match_budget = ignore::MatchBudget::default();
         if !include_ignored {

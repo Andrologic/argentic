@@ -35,7 +35,7 @@ engine module. Missing values inherit the previous layer.
 | `shellStageFileMiB` | 32 MiB | Individual source and publishable files |
 | `shellScratchMiB` | 2 GiB | Reusable scratch and generated exclusions per root, independently |
 | `shellFileMiB` | 512 MiB | Process file-size limit, including build outputs |
-| `shellTmpMiB` | 64 MiB | Private `/tmp` on Linux or sampled temporary directory on macOS |
+| `shellTmpMiB` | 64 MiB | Each private Linux tmpfs at `/tmp` and `/dev/shm`, or the sampled temporary directory on macOS |
 | `shellExcludes` | [built-in patterns](#staging-and-publication) | Additional additive staging exclusions |
 
 The project layer can lower inherited numeric limits. In the crate API,
@@ -652,22 +652,23 @@ budgets the baseline store and call-local Git metadata separately, at
 up to 512 MiB each per root. Each is also capped by `shellStageMiB`.
 At the defaults, a writable Git-enabled root can use up to 3.5 GiB
 across the snapshot, generated exclusions and both Git budgets.
-A call can use another 2 GiB in shared build
-scratch and 64 MiB in temporary storage. When the staging volume reports
-`tmpfs` or `ramfs`, Argentic warns in the tool result, caps individual
-staging, exclusion and Git trees at 128 MiB, and disables reusable build
-scratch. For large output, use disk-backed staging and scratch.
+A call can use another 2 GiB in shared build scratch and 64 MiB in each
+Linux temporary mount or in the sampled macOS temporary directory. When the
+staging volume reports `tmpfs` or `ramfs`, Argentic warns in the tool result,
+caps individual staging, exclusion and Git trees at 128 MiB, and disables
+reusable build scratch. For large output, use disk-backed staging and scratch.
 
 The launcher samples writable trees about every 50 ms and after all sandbox
 processes exit. It counts the greater of logical size and allocated blocks
 for regular files, and allocated blocks for other entries. Breaching a budget
 aborts the call without publication. Kernel ceilings also cap open files at
-256 and processes at 1,024, subject to Linux real-UID accounting. Lower
-inherited process limits still apply. Sampling can miss transient growth and
-storage held by open, unlinked files. For a hard disk ceiling, set the host's
-top-level `shellStagingDirectory` to an existing absolute directory outside
-every workspace root on a volume with byte and inode quotas. The default is
-the host's temporary directory.
+256 and processes at 4,096 on Linux or 1,024 on macOS. Linux counts processes
+and threads for the real UID across the host. The ceiling leaves room for
+concurrent work. Lower inherited process limits still apply.
+Sampling can miss transient growth and storage held by open, unlinked files.
+For a hard disk ceiling, set the host's top-level `shellStagingDirectory`
+to an existing absolute directory outside every workspace root, on a volume
+with byte and inode quotas. The default is the host's temporary directory.
 
 After a writable run, the host compares file bytes and modes with the
 originals. It checks read and write permission for each proposed change
@@ -790,11 +791,27 @@ an explicit refusal as a filtered finish.
   provider-safe names, typically `mcp__server__tool`. Permissions apply to the
   original `server/tool` name. An `ask` requires a person and never grants
   lasting access. MCP arguments containing the provider credential are refused
-  before approval or dispatch. For local stdio qualification, see the [host guide](../argentic-runtime/HOST.md). Remote servers use the
-  Host's authorized Streamable HTTP transport. Stop closes admission and
+  before approval or dispatch. Remote servers use the Host's authorized
+  Streamable HTTP transport. Stop closes admission and
   joins local sessions. A dispatched remote call whose termination cannot be
   confirmed yields `MCP_TERMINATION_UNCERTAIN`. Operator Hold is unavailable
   for runs that select MCP servers.
+- On Linux ARM64 and x86-64, local stdio servers use the shell's Bubblewrap,
+  seccomp, Landlock and network relay. Qualification requires pidfds and
+  probes both the isolated sandbox and the relay with Landlock required.
+  Either probe failing produces `MCP_SANDBOX_UNAVAILABLE`. Servers see
+  filtered read-only snapshots at `/workspace` and `/directories/<index>`,
+  and verified project assets at `/mcp`. Temporary writes stay in private
+  `/tmp` and `/dev/shm` mounts, each capped by `shellTmpMiB`. The host reaps the PID
+  namespace when the agent work ends.
+  [Staging rules](#staging-and-publication)
+- Linux stdio uses the shell's `shellNetwork` mode. Egress opens only
+  during an active tool call. Each call gets up to 128 proxy connections,
+  64 MiB of traffic across both directions and 128 approval prompts.
+  Connections close at the end of the call. Exceeding a budget returns
+  a network-budget error and retires the server for the rest of the attempt.
+  macOS ARM64 uses Seatbelt for local stdio.
+  [Local MCP platform requirements and configuration](../argentic-runtime/HOST.md#local-mcp-stdio)
 - File tools use `root: 0` for the workspace and positive indices for up to
   eight additional roots. Shell commands see filtered snapshots under
   `/directories/<index>` on Linux and through `ARGENTIC_DIRECTORY_<index>` on

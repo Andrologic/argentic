@@ -8,6 +8,13 @@ use mock_chat::{config, document, Request, Server, WAIT_FOR};
 use std::{collections::BTreeMap, time::Duration};
 use tokio::sync::oneshot;
 
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+#[path = "argentic_mcp_stdio_linux.rs"]
+mod linux_mcp_stdio;
+
 fn opt_in() -> BTreeSet<String> {
     BTreeSet::from(["argentic".into()])
 }

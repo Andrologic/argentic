@@ -278,11 +278,29 @@ permissions donnent accès. La compaction conserve l’échange d’activation.
 Argentic et Codex partagent la découverte et l’exécution des outils MCP. Argentic
 associe chaque nom exposé au modèle au couple `serveur/outil` du document.
 Une règle `ask` suspend l’appel jusqu’à la décision d’une personne. Sans
-relecteur humain, l’appel est refusé. Le transport stdio confiné reste qualifié
+relecteur humain, l’appel est refusé. Le transport stdio local utilise Seatbelt
 sur macOS ARM64. Streamable HTTP utilise l’autorisation du Host et son délai
 d’appel. Lors d’un Stop, un appel distant déjà transmis et dont la fin ne peut
 être attestée produit `MCP_TERMINATION_UNCERTAIN`. La mise en pause opérateur
 est indisponible pour les runs qui sélectionnent des serveurs MCP.
+
+Sur Linux ARM64 et x86-64, les agents Argentic lancent les serveurs stdio
+locaux avec Bubblewrap, seccomp, Landlock et le relais réseau du shell.
+La qualification exige les pidfds et vérifie le bac à sable isolé et le relais
+avec Landlock obligatoire. Si l’un des tests échoue, elle renvoie
+`MCP_SANDBOX_UNAVAILABLE`. Le serveur accède en lecture seule aux copies
+filtrées sous `/workspace` et `/directories/<indice>`, ainsi qu’à ses fichiers
+de projet vérifiés sous `/mcp`. Les écritures restent dans les montages
+privés `/tmp` et `/dev/shm`, chacun borné par `shellTmpMiB`. Le Host attend
+la fin de l’espace de noms PID avant de terminer le travail de l’agent.
+
+Le relais applique le réglage `shellNetwork` et ouvre l’accès au réseau
+pendant un appel d’outil. Chaque appel dispose de 128 connexions, de 64 Mio
+de trafic cumulé dans les deux sens et de 128 demandes d’approbation au
+maximum. Le relais ferme les connexions à la fin de l’appel. Si l’appel
+dépasse un plafond, le Host renvoie une erreur de budget réseau et retire
+le serveur pour le reste de la tentative.
+[Configuration des serveurs stdio locaux](../crates/argentic-runtime/HOST.md#local-mcp-stdio)
 
 Le workspace conserve l’indice 0. Les autres répertoires autorisés sont
 accessibles par indice dans les outils fichiers et montés sous
@@ -484,7 +502,7 @@ copie utilisable et produit un avis.
 | `shellStageFileMiB` | 32 Mio par fichier source ou publié |
 | `shellScratchMiB` | 2 Gio pour le cache de compilation et, séparément, pour les chemins exclus de chaque copie |
 | `shellFileMiB` | 512 Mio par fichier créé par un processus |
-| `shellTmpMiB` | 64 Mio pour le stockage temporaire privé |
+| `shellTmpMiB` | 64 Mio par montage privé `/tmp` et `/dev/shm` sur Linux, ou pour le répertoire temporaire échantillonné sur macOS |
 
 Les paramètres numériques de staging se règlent dans la configuration de
 l’hôte natif. L’API du harnais permet aussi aux couches utilisateur et projet
@@ -492,6 +510,9 @@ de les abaisser. Sur Linux, la référence Git et les métadonnées Git de
 l’appel ont chacune un plafond de 512 Mio, lui-même borné par
 `shellStageMiB`. Sur `tmpfs` ou `ramfs`, le Host plafonne les arbres à
 128 Mio chacun et désactive la réutilisation du répertoire de compilation.
+Le lanceur limite les descripteurs ouverts à 256 et le nombre de processus
+à 4 096 sur Linux ou à 1 024 sur macOS. Linux compte aussi les threads du
+même UID réel sur tout l’hôte. Un plafond hérité plus bas reste prioritaire.
 [Réglages et publication](../crates/argentic-harness/REFERENCE.md#staging-and-publication)
 
 Le rapport CI `Measure Argentic staging` distingue une référence froide,

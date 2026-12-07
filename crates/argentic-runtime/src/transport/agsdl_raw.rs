@@ -376,11 +376,25 @@ pub(crate) struct Session {
     tool_in_flight: bool,
     tool_admission: Option<ToolAdmission>,
     secret_values: Vec<String>,
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    linux_read_scope: Option<serde_json::Value>,
     wire: Wire,
 }
+enum StdioProcess {
+    Native(ContainedBackgroundProcess),
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    Linux(argentic_harness::tools::linux_mcp::Process),
+}
+
 enum Wire {
     Stdio {
-        process: ContainedBackgroundProcess,
+        process: StdioProcess,
         stdin: tokio::process::ChildStdin,
         stdout: BufReader<tokio::process::ChildStdout>,
         stderr: tokio::task::JoinHandle<std::io::Result<()>>,
@@ -493,23 +507,14 @@ fn start_with_stdio(
             let mut process = ContainedBackgroundProcess::spawn(command)
                 .map_err(|e| CallError::transport(e.to_string()))?;
             let stdin = process.take_stdin().expect("piped MCP stdin");
-            let stdout = BufReader::new(process.take_stdout().expect("piped MCP stdout"));
-            let mut stderr = process.take_stderr().expect("piped MCP stderr");
-            let stderr = tokio::spawn(async move {
-                // Server diagnostics are not normative tool results; drain without
-                // retaining secrets or unbounded unrelated log output.
-                let mut buffer = [0; 8192];
-                while stderr.read(&mut buffer).await? != 0 {}
-                Ok(())
-            });
-            Wire::Stdio {
-                process,
-                stdin,
-                stdout,
-                stderr,
-                policy_digest: policy.policy_digest().into(),
-                profile_digest: policy.profile_digest().into(),
-            }
+            let stdout = process.take_stdout().expect("piped MCP stdout");
+            let stderr = process.take_stderr().expect("piped MCP stderr");
+            stdio_wire(
+                StdioProcess::Native(process),
+                (stdin, stdout, stderr),
+                policy.policy_digest().into(),
+                policy.profile_digest().into(),
+            )
         }
         ServerTransport::Http(config) => {
             if !matches!(config.url.scheme(), "http" | "https")
@@ -596,15 +601,71 @@ fn start_with_stdio(
             })
         }
     };
-    Ok(Session {
-        server: server.document_name,
-        protocol: server.protocol,
-        next_id: 1,
-        tool_in_flight: false,
-        tool_admission: None,
+    Ok(Session::new(
+        server.document_name,
+        server.protocol,
         secret_values,
         wire,
-    })
+    ))
+}
+
+fn stdio_wire(
+    process: StdioProcess,
+    (stdin, stdout, mut diagnostics): (
+        tokio::process::ChildStdin,
+        tokio::process::ChildStdout,
+        tokio::process::ChildStderr,
+    ),
+    policy_digest: String,
+    profile_digest: String,
+) -> Wire {
+    let stderr = tokio::spawn(async move {
+        // Drain diagnostics without retaining secrets or server log output.
+        let mut buffer = [0; 8192];
+        while diagnostics.read(&mut buffer).await? != 0 {}
+        Ok(())
+    });
+    Wire::Stdio {
+        process,
+        stdin,
+        stdout: BufReader::new(stdout),
+        stderr,
+        policy_digest,
+        profile_digest,
+    }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+pub(crate) fn start_linux_stdio(
+    mut process: argentic_harness::tools::linux_mcp::Process,
+    server: String,
+    protocol: Protocol,
+    secret_values: Vec<String>,
+    policy_digest: String,
+    read_scope: serde_json::Value,
+) -> Result<Session> {
+    use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
+    let pipes = (|| {
+        let (stdin, stdout, stderr) = process.take_pipes()?;
+        Ok::<_, std::io::Error>((
+            ChildStdin::from_std(stdin)?,
+            ChildStdout::from_std(stdout)?,
+            ChildStderr::from_std(stderr)?,
+        ))
+    })()
+    .map_err(|error| CallError::transport(error.to_string()))?;
+    let wire = stdio_wire(
+        StdioProcess::Linux(process),
+        pipes,
+        policy_digest,
+        "argentic-linux-bwrap-seccomp-landlock".into(),
+    );
+    let mut session = Session::new(server, protocol, secret_values, wire);
+    session.linux_read_scope = Some(read_scope);
+    Ok(session)
 }
 
 pub(crate) fn can_set_header(name: &reqwest::header::HeaderName) -> bool {
@@ -638,6 +699,93 @@ async fn discovery<T>(
 }
 
 impl Session {
+    fn new(server: String, protocol: Protocol, secret_values: Vec<String>, wire: Wire) -> Self {
+        Self {
+            server,
+            protocol,
+            next_id: 1,
+            tool_in_flight: false,
+            tool_admission: None,
+            secret_values,
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            ))]
+            linux_read_scope: None,
+            wire,
+        }
+    }
+
+    pub(crate) fn is_linux_stdio(&self) -> bool {
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ))]
+        return matches!(
+            self.wire,
+            Wire::Stdio {
+                process: StdioProcess::Linux(_),
+                ..
+            }
+        );
+        #[cfg(not(all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        )))]
+        false
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    pub(crate) fn begin_linux_tool(
+        &self,
+        call: &argentic_harness::providers::ToolCall,
+    ) -> Option<argentic_harness::tools::linux_mcp::ToolNetwork> {
+        match &self.wire {
+            Wire::Stdio {
+                process: StdioProcess::Linux(process),
+                ..
+            } => process.begin_tool(call),
+            _ => None,
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    pub(crate) fn linux_read_scope(&self) -> Option<&serde_json::Value> {
+        self.linux_read_scope.as_ref()
+    }
+
+    async fn attest_stdio(&mut self) -> std::io::Result<()> {
+        let Wire::Stdio {
+            process, stdout, ..
+        } = &mut self.wire
+        else {
+            return Ok(());
+        };
+        match process {
+            StdioProcess::Native(_) => crate::agsdl_host_confinement::attest(stdout).await,
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            ))]
+            StdioProcess::Linux(_) => {
+                let mut marker = [0; b"Landlock: applied\n".len()];
+                stdout.read_exact(&mut marker).await?;
+                if marker != *b"Landlock: applied\n" {
+                    return Err(std::io::Error::other(
+                        "Linux Landlock startup attestation mismatch",
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+
     pub(crate) async fn initialize(
         &mut self,
         host: std::sync::Arc<dyn HostPort>,
@@ -657,12 +805,10 @@ impl Session {
         identity: &CallIdentity,
         control: &Control,
     ) -> Result<()> {
-        if let Wire::Stdio { stdout, .. } = &mut self.wire {
-            tokio::select! {
-                biased;
-                error = control.cancelled() => return Err(error),
-                result = crate::agsdl_host_confinement::attest(stdout) => result.map_err(|error| CallError::transport(format!("Sandbox startup not attested: {error}")))?,
-            }
+        tokio::select! {
+            biased;
+            error = control.cancelled() => return Err(error),
+            result = self.attest_stdio() => result.map_err(|error| CallError::transport(format!("Sandbox startup not attested: {error}")))?,
         }
         let startup = match self.protocol {
             Protocol::Legacy => {
@@ -1265,7 +1411,7 @@ impl Session {
                 )
             }
             Wire::Stdio {
-                mut process,
+                process,
                 stdin,
                 stdout,
                 mut stderr,
@@ -1274,7 +1420,16 @@ impl Session {
             } => {
                 drop(stdin);
                 drop(stdout);
-                let ended = process.terminate_bounded().await;
+                let ended = match process {
+                    StdioProcess::Native(mut process) => {
+                        process.terminate_bounded().await.map(|_| ())
+                    }
+                    #[cfg(all(
+                        target_os = "linux",
+                        any(target_arch = "aarch64", target_arch = "x86_64")
+                    ))]
+                    StdioProcess::Linux(process) => process.close().await,
+                };
                 let drained = tokio::time::timeout(Duration::from_secs(5), &mut stderr).await;
                 let streams_joined = matches!(drained, Ok(Ok(Ok(()))));
                 if !streams_joined {
@@ -1878,6 +2033,9 @@ impl Wire {
     async fn send(&mut self, message: &str) -> Result<()> {
         match self {
             Wire::Stdio { stdin, .. } => {
+                if message.len() >= MAX_MCP_MESSAGE_BYTES {
+                    return Err(CallError::transport("MCP outbound frame exceeds 16 MiB"));
+                }
                 stdin
                     .write_all(message.as_bytes())
                     .await

@@ -18,6 +18,11 @@ mod ignore;
 mod linux;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod macos;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+pub mod mcp;
 #[cfg(any(
     all(
         target_os = "linux",
@@ -512,7 +517,12 @@ fn run(
                     limits,
                     cancel,
                 },
-                super::ignore::IgnoreFiles::new(&registry, root, &admission, cancel),
+                super::ignore::IgnoreFiles::new(
+                    &registry,
+                    root,
+                    admission.policy.as_slice(),
+                    cancel,
+                ),
             )
             .map_err(|error| error.to_string())?;
             #[cfg(target_os = "linux")]
