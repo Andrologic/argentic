@@ -653,7 +653,7 @@ mod output_tests {
         let result = drain_disconnect(
             &output,
             || true,
-            || std::future::pending::<persistence::Result<()>>(),
+            std::future::pending::<persistence::Result<()>>,
         )
         .await;
         drop(output);
