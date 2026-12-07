@@ -26,7 +26,7 @@ pub struct StartCapture030 {
     pub private_capture_json: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StartReceipt030 {
     pub identity: FlowIdentity030,

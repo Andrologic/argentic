@@ -497,7 +497,7 @@ impl PolicyLeases030 {
         self.ceiling.fingerprint()
     }
 
-    pub(crate) fn project_tools(&self) -> &serde_json::Value {
+    pub(crate) fn project_tools(&self) -> &crate::host::ProjectToolPolicy {
         &self.project.tools
     }
 

@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 macro_rules! dto {
     ($visibility:vis $name:ident { $($(#[$field_attr:meta])* $field:ident : $ty:ty),* $(,)? }) => {
-        #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+        #[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
         $visibility struct $name { $($(#[$field_attr])* pub $field: $ty),* }
     };
@@ -27,26 +27,34 @@ dto!(pub RuntimeMembership030 {
     failed: bool
 });
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
     tag = "kind",
     rename_all = "camelCase",
     rename_all_fields = "camelCase"
 )]
+#[schemars(deny_unknown_fields)]
 pub enum RuntimeFrame030 {
     Compose {
+        #[serde(rename = "activationId")]
         activation_id: String,
     },
     Path {
+        #[serde(rename = "pathId")]
         path_id: String,
+        #[serde(rename = "departedGroups")]
         departed_groups: Vec<String>,
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum ProjectionError030 {
+    #[error("Captured flow projection is invalid")]
     PlanMismatch,
+    #[error("Captured flow projection is invalid")]
     InvalidState,
+    #[error("Captured flow projection is invalid at event {id:?} (revision {revision})")]
+    InvalidEvent { id: String, revision: String },
 }
 
 fn path_ids(context: &[Frame030]) -> Vec<String> {
@@ -209,17 +217,23 @@ pub(crate) fn project_runtime_page030(
             .iter()
             .any(|(_, a)| a.message_json.is_some() && a.agent.is_some())
     {
-        state
-            .events
-            .values()
-            .filter_map(|record| {
-                let event: serde_json::Value = serde_json::from_str(&record.event_json).ok()?;
-                event
-                    .pointer("/kind/SteerConsumed/delivery_activation_id")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned)
-            })
-            .collect::<std::collections::BTreeSet<_>>()
+        let mut deliveries = std::collections::BTreeSet::new();
+        for (event_id, record) in &state.events {
+            let invalid_event = || ProjectionError030::InvalidEvent {
+                id: event_id.clone(),
+                revision: record.receipt.revision.clone(),
+            };
+            if let Some(id) = argentic_core::durable_json::at_path(
+                &record.event_json,
+                &["kind", "SteerConsumed", "delivery_activation_id"],
+            )
+            .map_err(|_| invalid_event())?
+            {
+                let id = serde_json::from_str::<String>(id.get()).map_err(|_| invalid_event())?;
+                deliveries.insert(id);
+            }
+        }
+        deliveries
     } else {
         Default::default()
     };

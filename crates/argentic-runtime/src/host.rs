@@ -1,4 +1,6 @@
 //! Approved host policy inputs. These leases freeze inputs, never grant work.
+#![deny(missing_docs)]
+
 use crate::{
     permissions::RequestedPermissions,
     persistence::{dto::EngineSourceRevision, Result},
@@ -13,17 +15,38 @@ use std::{
     sync::Arc,
 };
 
+/// A deferred native policy lookup that retains the provider’s borrowed state.
 pub type PolicyFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
+
+/// Host-specific tooling ceiling used by native checks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectToolPolicy {
+    /// Whether native tools must operate in read-only mode.
+    #[serde(default)]
+    pub read_only: bool,
+}
+
+impl From<&Value> for ProjectToolPolicy {
+    fn from(legacy: &Value) -> Self {
+        Self {
+            read_only: legacy.get("readOnly").and_then(Value::as_bool) == Some(true),
+        }
+    }
+}
 
 /// Retains the host's actual approval/configuration locks until admission ends.
 pub struct ProjectPolicyLease {
-    pub tools: Value,
+    /// Approved project tooling ceiling.
+    pub tools: ProjectToolPolicy,
+    /// Approved permissions for the project’s AgSDL execution.
     pub agsdl_host_permissions: RequestedPermissions,
     _guard: Box<dyn Send + Sync>,
 }
 impl ProjectPolicyLease {
+    /// Freeze project tools and permissions while retaining the actual guard.
     pub fn new(
-        tools: Value,
+        tools: ProjectToolPolicy,
         agsdl_host_permissions: RequestedPermissions,
         guard: impl Send + Sync + 'static,
     ) -> Self {
@@ -34,12 +57,14 @@ impl ProjectPolicyLease {
         }
     }
 }
+/// An approved host permission ceiling held under its original guard.
 pub struct HostPolicyLease {
     permissions: RequestedPermissions,
     fingerprint: String,
     _guard: Box<dyn Send + Sync>,
 }
 impl HostPolicyLease {
+    /// Freeze the approved ceiling while retaining its actual guard.
     pub fn new(
         permissions: RequestedPermissions,
         fingerprint: String,
@@ -51,9 +76,11 @@ impl HostPolicyLease {
             _guard: Box::new(guard),
         }
     }
+    /// Borrow the approved host permission ceiling.
     pub fn permissions(&self) -> &RequestedPermissions {
         &self.permissions
     }
+    /// Borrow the opaque fingerprint of the locked policy.
     pub fn fingerprint(&self) -> &str {
         &self.fingerprint
     }
@@ -62,7 +89,9 @@ impl HostPolicyLease {
 /// Native host implementations return only approved policy projections and
 /// retain their real locks. They expose neither provider configuration nor secrets.
 pub trait PolicySource: Send + Sync {
+    /// Lock and return the approved project tools and permissions.
     fn lock_project<'a>(&'a self, project: &'a str) -> PolicyFuture<'a, ProjectPolicyLease>;
+    /// Lock and return the approved host permission ceiling.
     fn lock_ceiling(&self) -> PolicyFuture<'_, HostPolicyLease>;
 
     /// Retains both policy projections through one admission. Sources that
@@ -88,7 +117,9 @@ pub type McpSecretProvider = dyn Fn(&EngineSourceRevision, &str, &[String]) -> O
 /// Where to send one declared secret on a remote MCP connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum McpHttpSecret {
+    /// Use the Authorization header with a Bearer scheme.
     Bearer,
+    /// Use the specified dedicated header.
     Header(String),
 }
 
@@ -108,12 +139,16 @@ pub type McpHttpAuthorizer = dyn Fn(
 /// Details can contain workspace paths and belong in an operator-only sink.
 #[derive(Debug)]
 pub struct ArgenticPublicationReport {
+    /// Run containing the affected work.
     pub system_start_id: String,
+    /// Affected work activation.
     pub activation_id: String,
+    /// Native publication failures after worker join.
     pub failures: argentic_harness::tools::PublicationFailures,
 }
 
 #[derive(Clone)]
+/// Native host configuration shared with harness executors.
 pub struct HostContext {
     root: PathBuf,
     policy: Arc<dyn PolicySource>,
@@ -131,6 +166,7 @@ impl HostContext {
     pub(crate) const DEFAULT_REMOTE_MCP_TOOL_BUDGET_MS: NonZeroU64 =
         NonZeroU64::new(60_000).unwrap();
 
+    /// Create a host configuration for a native workspace and policy source.
     pub fn new(root: PathBuf, policy: Arc<dyn PolicySource>) -> Self {
         Self {
             root,
@@ -146,6 +182,7 @@ impl HostContext {
             argentic_session_checkpoints: false,
         }
     }
+    /// Install the native harness registry available to this host.
     pub fn with_harnesses(mut self, harnesses: crate::harness::HarnessRegistry030) -> Self {
         self.harnesses = harnesses;
         self
@@ -157,9 +194,11 @@ impl HostContext {
         self.max_active_work_per_run = Some(limit);
         self
     }
+    /// Borrow the registered native harness adapters.
     pub fn harnesses(&self) -> &crate::harness::HarnessRegistry030 {
         &self.harnesses
     }
+    /// Supply the approved transport for content and network calls.
     pub fn with_network(
         mut self,
         network: Arc<dyn crate::content_network::ContentNetwork>,
@@ -167,6 +206,7 @@ impl HostContext {
         self.network = network;
         self
     }
+    /// Clone the approved content transport.
     pub fn network(&self) -> Arc<dyn crate::content_network::ContentNetwork> {
         self.network.clone()
     }
@@ -180,6 +220,7 @@ impl HostContext {
     pub(crate) fn codex_auth_file(&self) -> Option<&Path> {
         self.codex_auth_file.as_deref()
     }
+    /// Set the provider that resolves declared MCP secret names on demand.
     pub fn with_mcp_secrets(mut self, provider: Arc<McpSecretProvider>) -> Self {
         self.mcp_secrets = Some(provider);
         self
@@ -240,12 +281,15 @@ impl HostContext {
     ) -> Option<BTreeMap<String, String>> {
         self.mcp_secrets.as_ref()?(source, server, names)
     }
+    /// Borrow the native workspace root.
     pub fn root(&self) -> &Path {
         &self.root
     }
+    /// Acquire the actual project policy guard and its tool ceiling.
     pub async fn lock_execution_tools(&self, project: &str) -> Result<ProjectPolicyLease> {
         self.policy.lock_project(project).await
     }
+    /// Acquire the actual host policy guard and its permission ceiling.
     pub async fn lock_agsdl_host_permissions(&self) -> Result<HostPolicyLease> {
         self.policy.lock_ceiling().await
     }
@@ -260,6 +304,7 @@ impl HostContext {
 /// Current source/policy checks only. A policy result never replaces the
 /// runtime's reserved human decision or permits a physical response by itself.
 pub trait ActionPolicySource: Send + Sync {
+    /// Lock the current policy against a captured run and a native action payload.
     fn lock_current<'a>(
         &'a self,
         capture: &'a crate::persistence::start030::StartCapture030,
@@ -273,6 +318,7 @@ pub struct ActionPolicyLease {
     _guard: Box<dyn Send + Sync>,
 }
 impl ActionPolicyLease {
+    /// Retain the native guard with the host policy’s current decision.
     pub fn new(allowed: bool, guard: impl Send + Sync + 'static) -> Self {
         Self {
             allowed,

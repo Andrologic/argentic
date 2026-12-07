@@ -212,11 +212,7 @@ pub(crate) async fn execute(
         .ok_or_else(|| failure("CORRELATION", "completionCheck", "Missing command"))?;
     let captured_permissions: Value = serde_json::from_str(&context.permissions_json)?;
     let project_read_only = crate::tool_policy::agsdl_native_read_only(&captured_permissions)
-        || policies
-            .project_tools()
-            .get("readOnly")
-            .and_then(Value::as_bool)
-            == Some(true);
+        || policies.project_tools().read_only;
     let grant = grant_scoped(&policy, command, project_read_only)?;
     let limit_ms = request["timeoutMs"]
         .as_str()

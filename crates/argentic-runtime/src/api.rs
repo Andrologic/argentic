@@ -1,4 +1,11 @@
 //! Host operations over one engine. Ownership, leases and registries stay private.
+#![deny(missing_docs)]
+
+mod compilation;
+mod error;
+mod human;
+
+pub use crate::persistence::dto::{EngineEntry, EngineSourceOwner, EngineSourceRevision};
 use crate::{
     agsdl_host::{HostStartLease, HostState},
     agsdl_host_flow030 as flow,
@@ -7,6 +14,9 @@ use crate::{
         self, dto::*, failure, flow030::FlowIdentity030, start030::StartCapture030, Result,
     },
 };
+pub use compilation::*;
+pub use error::HostErrorCode;
+pub use human::*;
 use serde_json::Value;
 use sqlx::{SqliteConnection, SqlitePool};
 use std::sync::Arc;
@@ -22,9 +32,52 @@ pub use crate::agsdl_host_projection030::{
 };
 pub use crate::tasks::StreamTasks;
 
-pub struct Compilation {
-    pub generation: String,
-    pub result_json: String,
+/// JSON carried as text by the native capture or stdio protocol.
+///
+/// This type preserves the input bytes. Use [Self::fragment] for syntax-checked
+/// access to exact number lexemes and object member names.
+#[derive(
+    Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
+#[serde(transparent)]
+pub struct JsonText(String);
+
+impl JsonText {
+    /// Borrow the original text, including whitespace and number lexemes.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Validate the text as JSON and borrow its exact fragment.
+    pub fn fragment(&self) -> serde_json::Result<argentic_core::durable_json::JsonFragment<'_>> {
+        argentic_core::durable_json::at_path(&self.0, &[])?
+            .ok_or_else(|| serde::de::Error::custom("Missing JSON fragment"))
+    }
+
+    /// Return the original text without parsing or rewriting it.
+    pub fn into_string(self) -> String {
+        self.0
+    }
+}
+impl From<String> for JsonText {
+    fn from(text: String) -> Self {
+        Self(text)
+    }
+}
+impl From<&str> for JsonText {
+    fn from(text: &str) -> Self {
+        Self(text.into())
+    }
+}
+
+/// Durable identity of a human submission.
+#[derive(
+    Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
+#[serde(deny_unknown_fields)]
+pub struct HumanSubmissionReceipt {
+    /// Opaque receipt identifier.
+    pub receipt: String,
 }
 /// Holds the original native lifecycle lease and, for Start, admission guard.
 /// Its constructor cannot install or adopt an existing run.
@@ -34,6 +87,7 @@ pub struct StartSession<'a> {
     _start: Option<tokio::sync::RwLockReadGuard<'a, ()>>,
 }
 impl HostState {
+    /// Acquire a live generation lease and hold Start admission open.
     pub async fn begin_start(&self) -> Result<StartSession<'_>> {
         let gate = self.flow030().start_admission_guard().await;
         let lease = self.start_lease().await?;
@@ -44,6 +98,7 @@ impl HostState {
             _start: Some(gate),
         })
     }
+    /// Acquire a generation lease for inspecting an existing Start.
     pub async fn inspect_start_session(&self) -> Result<StartSession<'_>> {
         Ok(StartSession {
             engine: self,
@@ -51,7 +106,40 @@ impl HostState {
             _start: None,
         })
     }
+    /// Compile under the default native harness registry.
     pub async fn compile_document(
+        &self,
+        source: EngineSourceRevision,
+        authored: String,
+        registry: &CompileRegistry,
+    ) -> Result<Compilation> {
+        self.compile_document_json(source, authored, serde_json::to_string(registry)?)
+            .await
+    }
+
+    /// Compile with a caller-provided registry and optional entry or delivery checks.
+    pub async fn compile_document_with_harnesses(
+        &self,
+        source: EngineSourceRevision,
+        authored: String,
+        registry: &CompileRegistry,
+        checks: &CompileChecks,
+        harnesses: &crate::harness::HarnessRegistry030,
+    ) -> Result<Compilation> {
+        #[derive(serde::Serialize)]
+        struct CheckedRegistry<'a> {
+            #[serde(flatten)]
+            registry: &'a CompileRegistry,
+            #[serde(flatten)]
+            checks: &'a CompileChecks,
+        }
+        let registry = serde_json::to_string(&CheckedRegistry { registry, checks })?;
+        self.compile_document_json_with_harnesses(source, authored, registry, harnesses)
+            .await
+    }
+
+    /// Compile an already-encoded registry without rewriting its input bytes.
+    pub async fn compile_document_json(
         &self,
         source: EngineSourceRevision,
         authored: String,
@@ -65,12 +153,11 @@ impl HostState {
                 argentic_core::calculation::default_available_harnesses(),
             )
             .await?;
-        Ok(Compilation {
-            generation: result.generation,
-            result_json: result.result_json,
-        })
+        compilation(result)
     }
-    pub async fn compile_document_with_harnesses(
+
+    /// Compile an already-encoded registry with the caller's registered native harnesses.
+    pub async fn compile_document_json_with_harnesses(
         &self,
         source: EngineSourceRevision,
         authored: String,
@@ -80,11 +167,9 @@ impl HostState {
         let result = self
             .compile(source, authored, registry, harnesses.available())
             .await?;
-        Ok(Compilation {
-            generation: result.generation,
-            result_json: result.result_json,
-        })
+        compilation(result)
     }
+    /// Request a correlated Stop and return its public retirement state.
     pub async fn request_stop(
         &self,
         pool: &SqlitePool,
@@ -125,6 +210,7 @@ impl HostState {
         }
         Ok(result)
     }
+    /// Wake and join the supervisor for a previously requested Stop.
     pub async fn ensure_stop(
         &self,
         pool: &SqlitePool,
@@ -146,6 +232,7 @@ impl HostState {
         }
         Ok(result)
     }
+    /// Read a page of retained reducer state using its authenticated scope.
     pub async fn runtime_projection(
         &self,
         pool: &SqlitePool,
@@ -162,6 +249,7 @@ impl HostState {
     ) -> Result<persistence::flow030::FlowReceipt030> {
         flow::operator030::control(self, pool, request).await
     }
+    /// Commit an external message delivery under the retained run scope.
     pub async fn deliver_message(
         &self,
         pool: &SqlitePool,
@@ -169,6 +257,7 @@ impl HostState {
     ) -> Result<DeliveryReceipt030> {
         flow::deliver030(self, pool, request).await
     }
+    /// Read a page of attested human requests for a captured run.
     pub async fn human_page(
         &self,
         pool: &SqlitePool,
@@ -177,7 +266,12 @@ impl HostState {
     ) -> Result<persistence::public030::HumanPage030> {
         crate::agsdl_host_human_projection030::read(self, pool, scope, continuation).await
     }
-    pub async fn submit_person(&self, pool: &SqlitePool, input: HumanSubmission) -> Result<String> {
+    /// Submit a correlated answer from a person and return its durable receipt.
+    pub async fn submit_person(
+        &self,
+        pool: &SqlitePool,
+        input: HumanSubmission,
+    ) -> Result<HumanSubmissionReceipt> {
         let owner = {
             let lease = self.start_lease().await?;
             lease.owner(&input.scope.system_start_id)?
@@ -210,31 +304,64 @@ impl HostState {
             .await?;
         broker.pump(self, &CancellationToken::new()).await?;
         self.flow030().supervisors.wake(&owner.system_start_id);
-        Ok(receipt)
+        Ok(HumanSubmissionReceipt { receipt })
     }
 }
-#[derive(serde::Deserialize)]
+fn compilation(result: crate::engine::compiler::CompileReceipt) -> Result<Compilation> {
+    let mut encoded = argentic_core::durable_json::value(&result.result_json)?;
+    // The raw compiler entry point can echo arbitrary ticket data. Keep those
+    // values out of Serde's Value visitor, which interprets reserved map keys.
+    let delivery_input = encoded
+        .pointer_mut("/deliveryValidation/input")
+        .map(Value::take);
+    let call_input = encoded
+        .pointer_mut("/callValidation/input")
+        .map(Value::take);
+    let mut report: CompileReport = serde_json::from_value(encoded)?;
+    if let (Some(validation), Some(input)) = (&mut report.delivery_validation, delivery_input) {
+        validation.input = input;
+    }
+    if let (Some(validation), Some(input)) = (&mut report.call_validation, call_input) {
+        validation.input = input;
+    }
+    Ok(Compilation {
+        generation: result.generation,
+        report,
+    })
+}
+
+/// A person's answer to an attested, versioned human request.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HumanSubmission {
+    /// Run and source identity of the human request.
     pub scope: persistence::public030::HumanScope030,
+    /// Identity of the attested human request.
     pub request_id: String,
+    /// Revision originally read by the caller.
     pub expected_revision: String,
+    /// Answer supplied by the person.
     pub answer: HumanAnswer030,
 }
 impl StartSession<'_> {
+    /// Return the opaque engine generation held by this session.
     pub fn generation(&self) -> &str {
         self.lease.generation()
     }
+    /// Check that this session still owns its native generation.
     pub fn ensure_live(&self) -> Result<()> {
         self.lease.ensure_live()
     }
+    /// Check for conflicting Start admission or unresolved commit state.
     pub fn require_clear(&self, request: &EngineStartRequest) -> Result<()> {
         self.lease.ensure_live()?;
         self.engine.flow030().require_start_clear(request)
     }
+    /// Serialize native admission while checking and committing ownership.
     pub async fn lock_admission(&self) -> tokio::sync::OwnedMutexGuard<()> {
         self.engine.admission_lock().lock_owned().await
     }
+    /// Reserve the native run identity and optional supervisor before committing.
     pub fn begin_commit(
         &self,
         request: &EngineStartRequest,
@@ -249,9 +376,11 @@ impl StartSession<'_> {
             reserve_supervisor,
         )
     }
+    /// Acknowledge the native commit for this exact request and identity.
     pub fn commit_acknowledged(&self, request: &EngineStartRequest, identity: &FlowIdentity030) {
         self.engine.flow030().acknowledge(request, identity)
     }
+    /// Verify the native owner or creating capture inside the caller’s transaction.
     pub async fn check_owner_tx(
         &self,
         db: &mut SqliteConnection,
@@ -262,6 +391,7 @@ impl StartSession<'_> {
             .await
             .map(|_| ())
     }
+    /// Attach the current native generation to the new capture in the transaction.
     pub async fn bind_capture_tx(
         &self,
         db: &mut SqliteConnection,
@@ -273,9 +403,11 @@ impl StartSession<'_> {
             .bind(self.lease.generation()).bind(flow::digest(capture)?).execute(db).await?;
         Ok(())
     }
+    /// Report an attachment failure to the reserved supervisor.
     pub fn fail_reservation(&self, system: &str, error: EngineFailure) {
         self.engine.flow030().fail_start_reservation(system, error)
     }
+    /// Fence a retained run that could not attach to its native owner.
     pub async fn interrupt_run(&self, pool: &SqlitePool, system: &str) -> Result<()> {
         flow::interrupt_run030(pool, system).await
     }
@@ -285,69 +417,92 @@ pub async fn interrupt_previous_runs(pool: &SqlitePool) -> Result<()> {
     flow::interrupt_previous_runs030(pool).await
 }
 
+/// Native adapter identifier used in captured Codex observations.
 pub const CODEX_ADAPTER: &str = crate::agsdl_host_codex::ADAPTER;
 #[derive(Clone)]
+/// Identity and digest of an observed native Codex profile.
 pub struct ObservedProfile {
+    /// Opaque digest of the observed profile.
     pub digest: String,
     identity: String,
 }
 impl ObservedProfile {
+    /// Return the opaque identity of the observed profile.
     pub fn identity(&self) -> String {
         self.identity.clone()
     }
 }
 #[derive(Clone)]
+/// Screened Codex catalogue and correlation metadata.
 pub struct CodexObservation {
+    /// Profile from which the catalogue was observed.
     pub profile: ObservedProfile,
+    /// Version reported by the running Codex executable.
     pub version: String,
-    pub models: Vec<Value>,
+    /// Models and effort levels exposed by that profile.
+    pub models: Vec<HarnessModel>,
+    /// Screened correlation digest of the observed account.
     pub account_digest: String,
 }
-impl From<crate::agsdl_host_codex::CodexObservation030> for CodexObservation {
-    fn from(value: crate::agsdl_host_codex::CodexObservation030) -> Self {
-        Self {
+impl TryFrom<crate::agsdl_host_codex::CodexObservation030> for CodexObservation {
+    type Error = EngineFailure;
+
+    fn try_from(value: crate::agsdl_host_codex::CodexObservation030) -> Result<Self> {
+        Ok(Self {
             profile: ObservedProfile {
                 identity: value.profile.identity(),
                 digest: value.profile.digest,
             },
             version: value.version,
-            models: value.models,
+            models: value
+                .models
+                .into_iter()
+                .map(serde_json::from_value)
+                .collect::<serde_json::Result<_>>()?,
             account_digest: value.account_digest,
-        }
+        })
     }
 }
+/// Check the availability of the configured private Codex profile.
 pub async fn codex_status(context: &HostContext) -> CodexStatus {
     crate::agsdl_host_codex::profile_status(context).await
 }
+/// Observe the private Codex catalogue for an authenticated native scope.
 pub async fn observe_codex(
     context: &HostContext,
     scope: &Value,
     read_only: bool,
 ) -> Result<Option<CodexObservation>> {
-    Ok(
-        crate::agsdl_host_codex::observe_catalogue030(context, scope, read_only)
-            .await?
-            .map(Into::into),
-    )
+    crate::agsdl_host_codex::observe_catalogue030(context, scope, read_only)
+        .await?
+        .map(TryInto::try_into)
+        .transpose()
 }
+/// Check whether a version is qualified for the native adapter.
 pub fn qualified_codex_version(version: &str) -> bool {
     crate::agsdl_host_codex::qualified_version030(version)
 }
-pub fn codex_module() -> String {
-    crate::agsdl_host_codex030::approvals::module030()
+/// Return the exact edition-specific Codex module declaration.
+pub fn codex_module() -> JsonText {
+    crate::agsdl_host_codex030::approvals::module030().into()
 }
+/// Validate edition-specific authored fields for Codex admission.
 pub fn validate_codex_document(document: &Value) -> Result<()> {
     crate::agsdl_host_codex030::admission::validate_codex_document030(document)
 }
+/// Validate an authored permission node and report its JSON pointer.
 pub fn validate_codex_permissions(value: &Value, pointer: &str) -> Result<()> {
     crate::agsdl_host_codex030::admission::codex_permissions030(value, pointer)
 }
+/// Determine whether the approved effective policy requires native read-only mode.
 pub fn codex_read_only(policy: &crate::permissions::EffectivePolicy) -> Result<bool> {
     crate::agsdl_host_codex030::admission::codex_read_only030(policy)
 }
+/// Check local skill folders referenced by an authored document.
 pub fn qualify_skill_folders(document: &Value, root: &std::path::Path) -> Result<()> {
     crate::agsdl_host_content030::qualify_skill_folders(document, root, None)
 }
+/// Iterate authored flow and composition steps with their JSON pointers.
 pub fn declared_steps(document: &Value) -> impl Iterator<Item = (String, &Value)> {
     crate::agsdl_host_qualification030::declared_steps030(document)
 }
@@ -373,7 +528,9 @@ pub fn qualify_product(
     )
 }
 
-/// Like [qualify_product], with the embedding's registered harnesses.
+/// Check an authored document against the supplied registered harnesses and policy ceiling.
+/// Linux local MCP qualification probes Bubblewrap synchronously. Async
+/// callers should run it on a blocking worker.
 pub fn qualify_product_with_harnesses(
     document: &Value,
     compiled: Option<&str>,
@@ -523,7 +680,7 @@ impl StartSession<'_> {
 }
 
 /// Observe the version of an installed descriptive harness; never grants execution.
-pub async fn observe_harness(name: &str) -> Option<Value> {
+pub async fn observe_harness(name: &str) -> Option<HarnessCatalogue> {
     crate::agsdl_host_harness030::observe(name).await
 }
 
@@ -538,9 +695,12 @@ pub fn synthetic_codex_observation() -> CodexObservation {
             digest: "synthetic-profile".into(),
         },
         version: "0.167.0".into(),
-        models: vec![
-            serde_json::json!({"name":"fixture","efforts":["medium","high"],"defaultEffort":"medium","isDefault":true}),
-        ],
+        models: vec![HarnessModel {
+            name: "fixture".into(),
+            efforts: vec!["medium".into(), "high".into()],
+            default_effort: Some("medium".into()),
+            is_default: Some(true),
+        }],
         account_digest: "synthetic-account".into(),
     }
 }

@@ -1,0 +1,522 @@
+use super::{RunInventoryEntry, RunInventoryPage, RunRecord};
+use crate::{
+    api::{
+        DeliveryReceipt030, DeliveryRequest030, EngineEntry, EngineSourceRevision, HumanSubmission,
+        HumanSubmissionReceipt, OperatorRequest, PreflightReport, RuntimeProjectionContinuation030,
+        RuntimeProjectionPage030, RuntimeProjectionQuery030,
+    },
+    persistence::{
+        dto::EngineFailure,
+        flow030::FlowReceipt030,
+        public::PublicStopState,
+        public030::{HumanContinuation030, HumanPage030, HumanScope030},
+        start030::StartReceipt030,
+    },
+};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+/// One command sent to the host on stdin.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "op",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum Command {
+    /// Compile and qualify a source without starting work.
+    Preflight {
+        /// Entry delivery, when the flow has an entry.
+        entry: Option<EngineEntry>,
+    },
+    /// Admit a run under a caller-supplied request ID.
+    Start {
+        /// Caller-supplied idempotency key.
+        #[serde(rename = "requestId")]
+        request_id: String,
+        /// Entry delivery, when the flow has an entry.
+        entry: Option<EngineEntry>,
+    },
+    /// List retained Starts.
+    Runs {
+        /// Page query. Omit it for an unpaged inventory.
+        page: Option<RunPageQuery>,
+    },
+    /// Read a page of a retained run projection.
+    Inspect {
+        /// Captured run identity.
+        query: RuntimeProjectionQuery030,
+        /// Cursor received from the previous page.
+        continuation: Option<RuntimeProjectionContinuation030>,
+    },
+    /// Read a page of attested human requests.
+    Humans {
+        /// Run and source identity.
+        scope: HumanScope030,
+        /// Cursor received from the previous page.
+        continuation: Option<HumanContinuation030>,
+    },
+    /// Submit an answer from a person.
+    Answer {
+        /// Correlated input for this operation.
+        input: HumanSubmission,
+    },
+    /// Apply an operator hold, resume, pause or unpause.
+    ControlRun {
+        /// Correlated input for this operation.
+        input: OperatorRequest,
+    },
+    /// Deliver a message to an eligible agent.
+    Deliver {
+        /// Correlated input for this operation.
+        input: DeliveryRequest030,
+    },
+    /// Request retirement of a run.
+    Stop {
+        /// Run identifier returned by Start.
+        #[serde(rename = "systemStartId")]
+        system_start_id: String,
+        /// Caller-supplied idempotency key.
+        #[serde(rename = "requestId")]
+        request_id: String,
+    },
+    /// Retire the approved runs and leave inspection available.
+    Shutdown {
+        /// Run identities the caller consents to stop.
+        approved: Vec<String>,
+    },
+    /// Retire the approved runs and close the host.
+    Quit {
+        /// Run identities the caller consents to stop.
+        approved: Vec<String>,
+    },
+}
+impl Command {
+    /// Describe the command if the host loses its ability to report a definite outcome.
+    pub fn interrupted(&self) -> Reply {
+        let (op, system_start_id, request_id, delivery_id) = match self {
+            Self::Preflight { .. } => (Operation::Preflight, None, None, None),
+            Self::Start { request_id, .. } => (Operation::Start, None, Some(request_id), None),
+            Self::Runs { .. } => (Operation::Runs, None, None, None),
+            Self::Inspect { query, .. } => {
+                (Operation::Inspect, Some(&query.system_start_id), None, None)
+            }
+            Self::Humans { scope, .. } => {
+                (Operation::Humans, Some(&scope.system_start_id), None, None)
+            }
+            Self::Answer { input } => (
+                Operation::Answer,
+                Some(&input.scope.system_start_id),
+                Some(&input.request_id),
+                None,
+            ),
+            Self::ControlRun { input } => (
+                Operation::ControlRun,
+                Some(&input.scope.system_start_id),
+                Some(&input.request_id),
+                None,
+            ),
+            Self::Deliver { input } => (
+                Operation::Deliver,
+                Some(&input.scope.system_start_id),
+                None,
+                Some(&input.delivery_id),
+            ),
+            Self::Stop {
+                system_start_id,
+                request_id,
+            } => (
+                Operation::Stop,
+                Some(system_start_id),
+                Some(request_id),
+                None,
+            ),
+            Self::Shutdown { .. } => (Operation::Shutdown, None, None, None),
+            Self::Quit { .. } => (Operation::Quit, None, None, None),
+        };
+        Reply::Interrupted {
+            interrupted: Interrupted {
+                op,
+                outcome: InterruptedOutcome::Uncertain,
+                system_start_id: system_start_id.cloned(),
+                request_id: request_id.cloned(),
+                delivery_id: delivery_id.cloned(),
+            },
+        }
+    }
+}
+
+/// Command name reported with an uncertain outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum Operation {
+    /// Compile and qualify a source without starting work.
+    Preflight,
+    /// Admit a run under a caller-supplied request ID.
+    Start,
+    /// List retained Starts.
+    Runs,
+    /// Read a page of a retained run projection.
+    Inspect,
+    /// Read a page of attested human requests.
+    Humans,
+    /// Submit an answer from a person.
+    Answer,
+    /// Apply an operator hold, resume, pause or unpause.
+    ControlRun,
+    /// Deliver a message to an eligible agent.
+    Deliver,
+    /// Request retirement of a run.
+    Stop,
+    /// Retire the approved runs and leave inspection available.
+    Shutdown,
+    /// Retire the approved runs and close the host.
+    Quit,
+}
+
+/// Cursor for the paged inventory command.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RunPageQuery {
+    /// Start request ID after which the next page begins.
+    pub after_request_id: Option<String>,
+}
+
+/// The initial record from an open host.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Ready {
+    /// Readiness flag, always true when emitted.
+    #[schemars(schema_with = "true_schema")]
+    pub ready: bool,
+    /// Currently available source.
+    pub source: EngineSourceRevision,
+    /// First page of previously retained Starts.
+    pub runs: Vec<RunInventoryEntry>,
+    /// Exclusive cursor for more Starts, omitted on the last page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runs_next_page: Option<String>,
+}
+
+/// The portion of the Start receipt and capture disclosed to the operator.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StartResult {
+    /// Durable Start receipt.
+    pub receipt: StartReceipt030,
+    /// Authenticated source identity.
+    pub source: EngineSourceRevision,
+}
+
+/// Notification that retirement finished.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Drained {
+    /// Retirement flag, always true when emitted.
+    #[schemars(schema_with = "true_schema")]
+    pub drained: bool,
+}
+
+fn true_schema(_: &mut schemars::gen::SchemaGenerator) -> schemars::schema::Schema {
+    schemars::schema::SchemaObject {
+        const_value: Some(true.into()),
+        ..Default::default()
+    }
+    .into()
+}
+
+/// Structured data the host can report for an interrupted command.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Interrupted {
+    /// Operation in flight when the host was interrupted.
+    pub op: Operation,
+    /// Whether the command may have committed.
+    pub outcome: InterruptedOutcome,
+    /// Run identity when present on the command.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub system_start_id: Option<String>,
+    /// Request identity when present on the command.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    /// Delivery identity when present on the command.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delivery_id: Option<String>,
+}
+
+fn interrupt_correlation_schema() -> Vec<schemars::schema::Schema> {
+    use schemars::schema::{InstanceType, Schema, SchemaObject};
+    use Operation::*;
+
+    let fields = ["systemStartId", "requestId", "deliveryId"];
+    let cases: [(&[Operation], &[&str]); 5] = [
+        (&[Preflight, Runs, Shutdown, Quit], &[]),
+        (&[Start], &["requestId"]),
+        (&[Inspect, Humans], &["systemStartId"]),
+        (&[Answer, ControlRun, Stop], &["systemStartId", "requestId"]),
+        (&[Deliver], &["systemStartId", "deliveryId"]),
+    ];
+    cases
+        .into_iter()
+        .map(|(operations, expected)| {
+            let mut variant = SchemaObject::default();
+            let object = variant.object();
+            object.properties.insert(
+                "op".into(),
+                SchemaObject {
+                    enum_values: Some(
+                        operations
+                            .iter()
+                            .map(|op| serde_json::to_value(op).unwrap())
+                            .collect(),
+                    ),
+                    ..Default::default()
+                }
+                .into(),
+            );
+            for field in fields {
+                let schema = if expected.contains(&field) {
+                    object.required.insert(field.into());
+                    SchemaObject {
+                        instance_type: Some(InstanceType::String.into()),
+                        ..Default::default()
+                    }
+                    .into()
+                } else {
+                    Schema::Bool(false)
+                };
+                object.properties.insert(field.into(), schema);
+            }
+            variant.into()
+        })
+        .collect()
+}
+
+/// Outcome reported when the host was interrupted before a reply was ready.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum InterruptedOutcome {
+    /// The caller must reconcile the original request before retrying.
+    Uncertain,
+}
+
+/// Failure to read or decode stdio input, or to listen for shutdown signals.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProtocolError {
+    /// Stable protocol failure code.
+    pub code: ProtocolErrorCode,
+    /// Human-readable failure message.
+    pub message: String,
+}
+
+/// Error codes issued by the stdio loop itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ProtocolErrorCode {
+    /// A line was not a supported command.
+    InvalidCommand,
+    /// A line exceeded the input byte limit.
+    InputLimit,
+    /// Reading stdin failed.
+    InputError,
+    /// Listening for shutdown signals failed.
+    SignalListenerFailed,
+}
+
+/// Failure reported on stdout.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum ReplyError {
+    /// Native failure, including correlation and optional source location.
+    Engine(EngineFailure),
+    /// Stdio loop failure.
+    Protocol(ProtocolError),
+}
+
+/// Successful result in a command response. The input command selects the result type.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum CommandResult {
+    /// Preflight report.
+    Preflight(Box<PreflightReport>),
+    /// Retained Start.
+    Start(StartResult),
+    /// Complete run inventory for an unpaged request.
+    Runs(Vec<RunRecord>),
+    /// Run inventory page.
+    RunsPage(RunInventoryPage),
+    /// Retained runtime state.
+    Inspect(RuntimeProjectionPage030),
+    /// Attested human requests.
+    Humans(HumanPage030),
+    /// Durable answer receipt.
+    Answer(HumanSubmissionReceipt),
+    /// Durable operator transition receipt.
+    ControlRun(FlowReceipt030),
+    /// Durable delivery receipt.
+    Deliver(DeliveryReceipt030),
+    /// Stop state.
+    Stop(PublicStopState),
+    /// Successful shutdown or quit.
+    Drained(Drained),
+}
+
+/// One line emitted by the host. A command receives at most one result or
+/// interrupted record. Readiness and disconnect notices are independent of commands.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum Reply {
+    /// The host has opened its retained storage and can accept commands.
+    Ready(Ready),
+    /// A command completed.
+    Result {
+        /// Command-specific output.
+        result: Box<CommandResult>,
+    },
+    /// A command outcome is uncertain.
+    Interrupted {
+        /// Identity of the in-flight command.
+        interrupted: Interrupted,
+    },
+    /// A command failed, or the host encountered an I/O or drain error.
+    Error {
+        /// Diagnostic details.
+        error: ReplyError,
+        /// Whether the host has stopped admitting work, when reported.
+        #[serde(rename = "shutdownStarted", skip_serializing_if = "Option::is_none")]
+        shutdown_started: Option<bool>,
+        /// True when the host will retry drainage after a failure.
+        #[serde(rename = "retryingDrain", skip_serializing_if = "Option::is_none")]
+        retrying_drain: Option<bool>,
+    },
+    /// Disconnect retirement and storage closure completed.
+    Drained(Drained),
+}
+
+impl Reply {
+    /// Encode the compact, sorted JSON bytes used on stdout, before the newline.
+    pub fn to_line(&self) -> serde_json::Result<String> {
+        let mut value = serde_json::to_value(self)?;
+        value.sort_all_objects();
+        serde_json::to_string(&value)
+    }
+}
+
+/// Generate the schema for both directions of the JSON-lines protocol.
+/// A single line validates against the root. Commands and interruption records
+/// carry an operation name. Clients match successful result shapes to the
+/// outstanding command.
+pub fn schema() -> schemars::schema::RootSchema {
+    #[derive(JsonSchema)]
+    #[serde(untagged)]
+    #[allow(dead_code)]
+    enum HostLine {
+        Command(Command),
+        Reply(Reply),
+    }
+    let mut schema = schemars::schema_for!(HostLine);
+    // Closed result objects have distinct shapes. Require exactly one match.
+    let schemars::schema::Schema::Object(result) = schema
+        .definitions
+        .get_mut("CommandResult")
+        .expect("result schema")
+    else {
+        unreachable!("CommandResult is an enum schema");
+    };
+    let choices = result.subschemas();
+    choices.one_of = choices.any_of.take();
+    let schemars::schema::Schema::Object(interrupted) = schema
+        .definitions
+        .get_mut("Interrupted")
+        .expect("interrupted schema")
+    else {
+        unreachable!("Interrupted is an object schema");
+    };
+    interrupted.subschemas().one_of = Some(interrupt_correlation_schema());
+    schema
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    #[test]
+    fn schema_matches_protocol_dtos() {
+        let expected = include_str!("../../schema/argentic-host.schema.json").replace("\r\n", "\n");
+        let actual = serde_json::to_string_pretty(&schema()).unwrap();
+        assert_eq!(format!("{actual}\n"), expected);
+    }
+
+    #[test]
+    fn wire_commands_and_replies_match_the_schema() {
+        let schema = serde_json::to_value(schema()).unwrap();
+        let for_type = |name| json!({"$schema":schema["$schema"], "$ref":name, "definitions":schema["definitions"]});
+        let request = jsonschema::validator_for(&for_type("#/definitions/Command")).unwrap();
+        let reply = jsonschema::validator_for(&for_type("#/definitions/Reply")).unwrap();
+        for line in include_str!("../../tests/fixtures/host-commands.jsonl").lines() {
+            let raw: Value = serde_json::from_str(line).unwrap();
+            request
+                .validate(&raw)
+                .unwrap_or_else(|e| panic!("{e}: {line}"));
+            let command: Command = serde_json::from_str(line).unwrap();
+            let interrupted = serde_json::to_value(command.interrupted()).unwrap();
+            reply.validate(&interrupted).unwrap();
+            let encoded = serde_json::to_value(command).unwrap();
+            // The input protocol permits omission of optional fields.
+            for (key, value) in raw.as_object().unwrap() {
+                assert_eq!(&encoded[key], value, "{line}");
+            }
+        }
+        let replies = [
+            include_str!("../../tests/fixtures/host-replies.jsonl"),
+            include_str!("../../tests/fixtures/host-stdio-030.jsonl"),
+            include_str!("../../tests/fixtures/host-stdio-040.jsonl"),
+            include_str!("../../tests/fixtures/host-stdio-050.jsonl"),
+        ];
+        for line in replies.into_iter().flat_map(str::lines) {
+            let raw: Value = serde_json::from_str(line).unwrap();
+            reply
+                .validate(&raw)
+                .unwrap_or_else(|e| panic!("{e}: {line}"));
+            let message: Reply = serde_json::from_str(line).unwrap();
+            assert_eq!(message.to_line().unwrap(), line);
+            if raw["result"].get("static").is_some() {
+                let mut invalid = raw;
+                invalid["result"]["extra"] = json!(true);
+                assert!(!reply.is_valid(&invalid));
+            }
+        }
+
+        for invalid in [
+            json!({"result":{"receipt":"answer-1","extra":true}}),
+            json!({"result":{"receipt":"answer-1","runs":[]}}),
+            json!({"result":{"runs":[],"nextPage":null,"extra":true}}),
+            json!({"result":{"kind":"confirmed","requestId":"stop-1","extra":true}}),
+            json!({"result":{"drained":false}}),
+            json!({"interrupted":{"op":"start","outcome":"uncertain"}}),
+            json!({"interrupted":{"op":"start","outcome":"uncertain","requestId":"r","deliveryId":"d"}}),
+            json!({"interrupted":{"op":"deliver","outcome":"uncertain","systemStartId":"run","deliveryId":null}}),
+        ] {
+            assert!(!reply.is_valid(&invalid), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn interruption_echoes_request_and_delivery_ids() {
+        let replies: Vec<_> = include_str!("../../tests/fixtures/host-replies.jsonl")
+            .lines()
+            .collect();
+        let commands = include_str!("../../tests/fixtures/host-commands.jsonl");
+        for (command_index, reply_index) in [(1, 13), (6, 14)] {
+            let command: Command =
+                serde_json::from_str(commands.lines().nth(command_index).unwrap()).unwrap();
+            assert_eq!(
+                command.interrupted().to_line().unwrap(),
+                replies[reply_index]
+            );
+        }
+    }
+}
