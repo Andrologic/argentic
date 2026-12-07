@@ -1161,6 +1161,7 @@ impl Instance<'_> {
                             self.cancel.child_token(),
                             self.tracker,
                             &self.output,
+                            &self.harness.settings,
                         )
                     })
                     .buffered(batch.len())
