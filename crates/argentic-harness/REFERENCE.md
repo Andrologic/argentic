@@ -37,6 +37,8 @@ engine module. Missing values inherit the previous layer.
 | `shellFileMiB` | 512 MiB | Process file-size limit, including build outputs |
 | `shellTmpMiB` | 64 MiB | Each private Linux tmpfs at `/tmp` and `/dev/shm`, or the sampled temporary directory on macOS |
 | `shellExcludes` | [built-in patterns](#staging-and-publication) | Additional additive staging exclusions |
+| `shellToolchainMounts` | `[]` | Host-only Linux toolchain files or directories to mount read-only |
+| `shellToolchainPath` | `[]` | Host-only Linux directories to prepend to the sandbox `PATH` |
 
 The project layer can lower inherited numeric limits. In the crate API,
 the user layer can override non-shell numeric limits, and can only lower
@@ -441,11 +443,37 @@ They drop capabilities, and seccomp blocks tracing and other privileged
 interfaces. The filter keeps a deny-list so programs can use ordinary Linux
 syscalls across distributions and libc versions.
 
+Bubblewrap starts a new session and passes pipes for output. No host terminal
+is available for `TIOCSTI` input injection. `setsid` and `setpgid` support
+GNU `timeout` and detached subprocesses. Session changes leave the PID and
+mount namespaces, seccomp and Landlock restrictions in force. Stop and
+cancellation signal namespace PID 1 with `SIGKILL` through its pidfd and
+wait for it to exit. Normal command completion exits PID 1 as well. Linux
+then kills every remaining process in the namespace, including children
+that ignore `SIGTERM`. The host process-group signal only cleans up the
+Bubblewrap supervisor.
+[Linux PID namespaces](https://man7.org/linux/man-pages/man7/pid_namespaces.7.html)
+
+Seccomp still blocks `ptrace`, `process_vm_readv`, `process_vm_writev` and
+`pidfd_getfd` to restrict access to other processes' memory and descriptors.
+It blocks `bpf` and `perf_event_open` to limit access to kernel state, the
+three `io_uring` syscalls to keep operations subject to the syscall filter,
+and `userfaultfd` to prevent userspace handling of kernel page faults.
+`keyctl`, `add_key` and `request_key` are blocked to protect host keyrings.
+`open_by_handle_at` is blocked to enforce pathname checks. Offline calls
+block `socket()`. They allow only unnamed, connected Unix stream and
+sequenced-packet socket pairs, which Node and Rust use for subprocess setup.
+The pair has no address through which to reach the host. With networking,
+direct sockets are limited to Unix sockets and IPv4 streams in the private
+namespace.
+
 Linux shell and local MCP stdio also mount `/usr/libexec`, `/usr/include`,
-`/usr/share/pkgconfig`, `/usr/share/locale` and `/usr/share/zoneinfo` read-only
-when present. With network access they include the system CA certificates in
-`/etc/ssl/certs` and `/usr/share/ca-certificates`. Keep host application data
-and secrets outside the mounted system directories.
+and `/usr/share/pkgconfig` read-only for compiler helpers, headers and package
+metadata. They mount `/etc/alternatives` for distro symlinks such as `cc`, and
+`/usr/share/locale` and `/usr/share/zoneinfo` for locale and time zone data.
+These mounts are optional when absent. With network access, they include the
+system CA certificates in `/etc/ssl/certs` and `/usr/share/ca-certificates`.
+Keep host application data and secrets outside the mounted system directories.
 
 The embedded Linux helper adds Landlock restrictions before starting Bash.
 It limits file access to staged roots, private scratch space and required
@@ -471,6 +499,53 @@ a list of system commands, including curl. Bash starts in the staged workspace a
 other staged roots as `ARGENTIC_DIRECTORY_<index>`. Windows refuses shell at
 qualification. To use file mutations without shell, declare a global `shell`
 denial.
+
+### Host toolchains on Linux
+
+In the native `--argentic-config` file, put the arrays in the top-level
+`settings` object. Library embeddings pass the same arrays in the host layer
+of `Settings::resolve`. Both arrays default to empty. The user and project
+layers cannot set them.
+
+```json
+{
+  "settings": {
+    "shellToolchainMounts": [
+      "/home/build/.rustup/toolchains/stable-x86_64-unknown-linux-gnu",
+      "/home/build/.nvm/versions/node/v24.0.0",
+      "/home/build/.local/bin/uv"
+    ],
+    "shellToolchainPath": [
+      "/home/build/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin",
+      "/home/build/.nvm/versions/node/v24.0.0/bin",
+      "/home/build/.local/bin"
+    ]
+  }
+}
+```
+
+Use the installed Rust toolchain directory reported by `rustc --print sysroot`
+so `cargo` and `rustc` run directly. For npm, add an installed Node version
+directory that contains both `bin/node` and the npm package. A single-file
+mount makes only that file visible, even when its parent is on `PATH`.
+The host `HOME` and environment remain outside the shell. Toolchains can
+write build output and caches only to the sandbox's writable locations.
+
+Use absolute, canonical paths to dedicated installations owned and maintained
+by the operator. Argentic checks the live workspace policies before mounting
+the paths at their original locations. A read `ask` or `deny` that overlaps a
+toolchain mount prevents launch. Mounts also cannot overlap a workspace or
+replace a sandbox runtime path. An entry on `shellToolchainPath` must fall
+within a system or configured directory mount, or be the parent of a
+configured file mount.
+
+Argentic refuses a mount that contains credential locations such as `.ssh`,
+`.gnupg`, `.aws`, `.config/gcloud`, `.docker`, `.netrc`, `.git-credentials`,
+`keyrings`, `.env` or `.env.*`. It also refuses symlinks out of the selected
+tree, special files and multiply linked files. Keep the installation and its
+parent directories under operator control, and keep private files and service
+sockets elsewhere. The checks run at launch. Update toolchains between runs.
+The same mount validation and read-only access apply to Linux MCP stdio.
 
 ### Command rules
 

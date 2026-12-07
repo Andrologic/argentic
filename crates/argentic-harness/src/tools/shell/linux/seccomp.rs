@@ -38,36 +38,43 @@ pub(super) fn write_filter(file: &mut std::fs::File, network: bool) -> io::Resul
         emit(JGT, 1, 0, 547)?;
         emit(RET, 0, 0, KILL_PROCESS)?;
     }
+    // Session and process-group changes stay within the PID namespace.
+    // Stop signals the namespace init through a pidfd. The kernel kills all
+    // remaining processes when init exits, including detached descendants.
     for call in [
+        // Cross-process memory and descriptor access.
         libc::SYS_ptrace,
         libc::SYS_process_vm_readv,
         libc::SYS_process_vm_writev,
         libc::SYS_pidfd_getfd,
+        // Kernel programs and performance counters expose kernel state.
         libc::SYS_bpf,
         libc::SYS_perf_event_open,
+        // io_uring operations would bypass the syscall filter.
         libc::SYS_io_uring_setup,
         libc::SYS_io_uring_enter,
         libc::SYS_io_uring_register,
+        // Omit userspace handling of kernel page faults.
         libc::SYS_userfaultfd,
+        // Keyrings may contain host credentials.
         libc::SYS_keyctl,
         libc::SYS_add_key,
         libc::SYS_request_key,
+        // Keep file access subject to pathname and mount checks.
         libc::SYS_open_by_handle_at,
-        libc::SYS_setsid,
-        libc::SYS_setpgid,
     ] {
         emit(JEQ, 0, 1, call as u32)?;
         emit(RET, 0, 0, ERRNO)?;
     }
+    let argument_offset = if cfg!(target_endian = "little") {
+        16
+    } else {
+        20
+    };
     if network {
         // The private namespace has only loopback. Allow IPv4 stream
         // sockets for the loopback bridge and Unix sockets for its one
         // mounted endpoint. socketpair cannot connect to a host socket.
-        let argument_offset = if cfg!(target_endian = "little") {
-            16
-        } else {
-            20
-        };
         emit(JEQ, 0, 7, libc::SYS_socket as u32)?;
         emit(LD_WORD_ABS, 0, 0, argument_offset)?; // domain
         emit(JEQ, 5, 0, libc::AF_UNIX as u32)?;
@@ -77,10 +84,18 @@ pub(super) fn write_filter(file: &mut std::fs::File, network: bool) -> io::Resul
         emit(JEQ, 1, 0, libc::SOCK_STREAM as u32)?;
         emit(RET, 0, 0, ERRNO)?;
     } else {
-        for call in [libc::SYS_socket, libc::SYS_socketpair] {
-            emit(JEQ, 0, 1, call as u32)?;
-            emit(RET, 0, 0, ERRNO)?;
-        }
+        emit(JEQ, 0, 1, libc::SYS_socket as u32)?;
+        emit(RET, 0, 0, ERRNO)?;
+        // Node and Rust use connected, unnamed Unix pairs for subprocess
+        // setup. They provide no address for host network or socket access.
+        emit(JEQ, 0, 7, libc::SYS_socketpair as u32)?;
+        emit(LD_WORD_ABS, 0, 0, argument_offset)?;
+        emit(JEQ, 0, 4, libc::AF_UNIX as u32)?;
+        emit(LD_WORD_ABS, 0, 0, argument_offset + 8)?;
+        emit(AND, 0, 0, 0xf)?;
+        emit(JEQ, 2, 0, libc::SOCK_STREAM as u32)?;
+        emit(JEQ, 1, 0, libc::SOCK_SEQPACKET as u32)?;
+        emit(RET, 0, 0, ERRNO)?;
     }
     emit(RET, 0, 0, ALLOW)?;
     file.rewind()

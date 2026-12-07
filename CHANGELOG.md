@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- The Linux shell supports `timeout` and detached subprocesses. Stop and
+  normal teardown still reap the entire PID namespace. Offline subprocesses
+  can use unnamed Unix socket pairs for local IPC. Shell and MCP stdio
+  mount `/etc/alternatives` read-only so distro compiler symlinks resolve.
+  Hosts can add read-only toolchains and `PATH` entries through
+  `shellToolchainMounts` and `shellToolchainPath`. Mounts that overlap read
+  restrictions or contain known credential locations are refused.
 - Argentic's Linux shell and MCP stdio expose system headers, compiler helpers
   and selected toolchain data read-only. Under `/usr/share`, the toolchain
   mounts cover only `pkgconfig`, `locale` and `zoneinfo`. Shell qualification
