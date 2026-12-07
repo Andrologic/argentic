@@ -2965,12 +2965,12 @@ async fn last_argentic_turn_uses_the_captured_submission_contract() {
             .unwrap();
         let run = start(&host).await;
         let request = server.next().await;
-        assert_eq!(
-            request.body["messages"]
-                .to_string()
-                .contains("Few requests remain"),
-            required
-        );
+        let last = request.body["messages"].as_array().unwrap().last().unwrap();
+        assert_eq!(last["role"], "user");
+        assert!(last["content"]
+            .as_str()
+            .unwrap()
+            .ends_with("Read memo.txt and submit its content."));
         if required {
             assert_eq!(
                 request.body["tool_choice"]["function"]["name"],
