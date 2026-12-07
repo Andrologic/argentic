@@ -36,6 +36,7 @@ pub(crate) struct FlowHost030 {
     pub(crate) start_admission: tokio::sync::RwLock<()>,
     delivery_backlog_limits: OnceLock<delivery::BacklogLimits>,
     pub(crate) supervisors: crate::engine::runtime::RuntimeRegistry030,
+    pub(crate) argentic_reapers: tokio_util::task::TaskTracker,
     pub(crate) humans: crate::engine::human::HumanRuntime030,
     committing: Mutex<BTreeMap<String, StartCommit030>>,
     pub(crate) call_commits: crate::engine::calls::CallCommitFence030,

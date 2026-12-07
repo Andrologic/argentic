@@ -1386,13 +1386,20 @@ impl Host {
             .collect::<Result<_>>()?;
         Ok(RunInventoryPage { runs, next_page })
     }
-    /// Number of retained runs whose Stop recovery needs operator attention.
+    /// Number of quarantined Stops found when this host opened its storage.
     pub fn quarantined_stops(&self) -> u32 {
         self.quarantined
     }
 
     async fn stop_recovery_quarantined(&self, system: &str) -> Result<bool> {
-        if self.quarantined == 0 {
+        if self.quarantined == 0
+            && self
+                .engine
+                .flow030()
+                .supervisors
+                .check_argentic_stop(system)
+                .is_ok()
+        {
             return Ok(false);
         }
         Ok(sqlx::query_scalar(

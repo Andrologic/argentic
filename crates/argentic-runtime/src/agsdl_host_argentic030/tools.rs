@@ -305,16 +305,17 @@ impl Tools {
         }
     }
 
-    pub async fn close(self) -> HostResult<()> {
-        if let Some(setup) = self.setup.into_inner().filter(|setup| setup.started) {
+    pub async fn close(&self) -> HostResult<()> {
+        let setup = self.setup.lock().await.take().filter(|setup| setup.started);
+        if let Some(setup) = setup {
             // Stop dropped prepare before discovery completed. Resume the
             // cancelled discovery so it can close and join any sessions it opened.
             self.cancel.cancel();
             return setup.future.await?.equipment.close().await;
         }
-        match self.mcp.into_inner() {
-            Some(mcp) => mcp.equipment.close().await,
-            None => self.failure.into_inner().unwrap().map_or(Ok(()), Err),
+        match self.mcp.get() {
+            Some(mcp) => mcp.equipment.stop_sessions().await,
+            None => self.failure.lock().unwrap().clone().map_or(Ok(()), Err),
         }
     }
 
@@ -375,7 +376,13 @@ impl Tools {
             .equipment
             .search_tools(only_server, matches, MCP_SEARCH_LIMIT)
             .await
-            .map_err(|error| error.code)?
+            .map_err(|error| {
+                if argentic_harness::tools::ResourceError::from_message(&error.message).is_some() {
+                    error.message
+                } else {
+                    error.code
+                }
+            })?
         {
             let alias = mcp_alias(&server, &name);
             let description = advertised["description"].as_str().unwrap_or_default();

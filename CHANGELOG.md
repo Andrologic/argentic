@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Linux Argentic shell, synthetic Git and MCP stdio share per-work cgroup v2
+  limits of 2 GiB memory, 512 processes and threads, and two logical CPUs.
+  Staging reserves up to 16 GiB by default. Shared hosts can require cgroups
+  and dedicated staging mounts. See the [operator setup](crates/argentic-harness/REFERENCE.md#per-work-resource-isolation-on-linux).
+- Argentic caps Stop cleanup at five seconds by default. If workers or MCP
+  sessions outlast the deadline, the host quarantines the run and reports
+  `ARGENTIC_STOP_CLEANUP_UNCERTAIN`. Host shutdown joins tracked reapers
+  or reports that cleanup is still pending.
+
 - Argentic's Linux shell and MCP stdio expose system headers, compiler helpers
   and selected toolchain data read-only. Under `/usr/share`, the toolchain
   mounts cover only `pkgconfig`, `locale` and `zoneinfo`. Shell qualification

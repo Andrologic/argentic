@@ -106,7 +106,11 @@ pub(super) async fn mark_interrupted_tx(
     Ok(())
 }
 
-pub(crate) async fn interrupt_run030(pool: &SqlitePool, system: &str) -> Result<()> {
+pub(crate) async fn interrupt_run030(
+    pool: &SqlitePool,
+    system: &str,
+    quarantine: bool,
+) -> Result<()> {
     let mut db = pool.acquire().await?;
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
     mark_interrupted_tx(&mut tx, None, Some(system)).await?;
@@ -116,6 +120,16 @@ pub(crate) async fn interrupt_run030(pool: &SqlitePool, system: &str) -> Result<
     .bind(system)
     .execute(&mut *tx)
     .await?;
+    if quarantine {
+        sqlx::query(
+            "INSERT INTO engine_stop_quarantine
+             SELECT system_id, invocation_id FROM engine_flow030_owners WHERE system_id=?
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(system)
+        .execute(&mut *tx)
+        .await?;
+    }
     tx.commit().await?;
     Ok(())
 }

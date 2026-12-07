@@ -9,6 +9,12 @@ native receipt. Default tests use synthetic inputs only.
 For documents with `harness: "argentic"`, pass `--argentic-config FILE` to
 register the Argentic harness with a provider configuration and opt into it
 for preflight and Start. Follow the [Argentic configuration recipe](../argentic-harness/README.md#try-it).
+Shared Linux installations can require [per-work CPU, memory, PID and staging
+limits](../argentic-harness/REFERENCE.md#per-work-resource-isolation-on-linux).
+Set the top-level `stopCleanupMs` to change Argentic's five-second Stop
+cleanup deadline. If it expires, the host reports
+`ARGENTIC_STOP_CLEANUP_UNCERTAIN` and the run projection records a Stop
+quarantine. Other runs can still execute.
 
 AgSDL 0.5.0 projects use `agsdl-project-2` and portable archives use
 `agsdl-archive-2`. The assembled document retains `agsdl-0.5.0`, including

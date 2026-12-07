@@ -3570,6 +3570,155 @@ async fn publication_schema_exists_before_the_first_dispatch() {
     close(&host).await;
 }
 
+async fn assert_argentic_stop_uncertain(host: &Host, run: &RetainedStart030) {
+    let system = &run.receipt.identity.system_start_id;
+    let error = tokio::time::timeout(
+        Duration::from_secs(2),
+        host.engine.flow030().supervisors.wait(system),
+    )
+    .await
+    .expect("Stop waited for stuck cleanup")
+    .unwrap_err();
+    assert_eq!(error.code, "ARGENTIC_STOP_CLEANUP_UNCERTAIN");
+    let projection = host
+        .projection(
+            api::RuntimeProjectionQuery030 {
+                system_start_id: system.clone(),
+                source: run.capture.source.clone(),
+                snapshot_id: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(projection.termination_uncertain && projection.stop_recovery_quarantined);
+    assert!(!host.engine.flow030().argentic_reapers.is_empty());
+}
+
+struct ReleaseCleanupHook(Arc<crate::engine::flow::CommitTestHook030>);
+
+impl Drop for ReleaseCleanupHook {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+#[tokio::test]
+async fn argentic_stop_deadline_fences_a_blocked_native_worker() {
+    let mut server = Server::start().await;
+    let mut doc = document();
+    doc["agents"]["worker"]["permissions"] = json!({"preset":"workspace","rules":[forbid_shell()]});
+    let fixture = Fixture::new(&doc.to_string());
+    let mut cfg = config(&server.base_url, None);
+    cfg["stopCleanupMs"] = json!(60);
+    let host = open(&fixture, false)
+        .await
+        .with_argentic(serde_json::from_value(cfg).unwrap())
+        .unwrap();
+    let block = ReleaseCleanupHook(
+        host.engine
+            .flow030()
+            .install_operator_test_hook("argentic.publication.first_change"),
+    );
+    let run = start(&host).await;
+    let patch =
+        "*** Begin Patch\n*** Add File: first\n+one\n*** Add File: second\n+two\n*** End Patch";
+    server
+        .next()
+        .await
+        .tool("apply_patch", json!({"patch_text":patch}));
+    tokio::time::timeout(WAIT_FOR, block.0.reached())
+        .await
+        .unwrap();
+    let system = run.receipt.identity.system_start_id.clone();
+    let request = EngineStopRequest {
+        request_id: "stuck-native".into(),
+        system_start_id: system.clone(),
+        activation_id: None,
+    };
+    host.stop(request.clone()).await.unwrap();
+    assert_argentic_stop_uncertain(&host, &run).await;
+    drop(block);
+    host.shutdown(std::slice::from_ref(&system)).await.unwrap();
+    assert!(host.engine.flow030().argentic_reapers.is_empty());
+    assert!(fixture.workspace.join("first").exists());
+    assert!(!fixture.workspace.join("second").exists());
+    host.close().await.unwrap();
+    drop(host);
+    let reopened = open(&fixture, false).await;
+    assert_eq!(
+        reopened.stop(request).await.unwrap_err().code,
+        "STOP_RECOVERY_QUARANTINED"
+    );
+    assert!(reopened.stop_recovery_quarantined(&system).await.unwrap());
+    close(&reopened).await;
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+#[tokio::test]
+async fn argentic_stop_deadline_covers_a_stalled_shell_tree_join() {
+    if let Err(error) = argentic_harness::tools::shell_preflight() {
+        assert_ne!(
+            std::env::var("ARGENTIC_REQUIRE_BWRAP").as_deref(),
+            Ok("1"),
+            "{error}"
+        );
+        return;
+    }
+    let mut server = Server::start().await;
+    let mut doc = document();
+    doc["agents"]["worker"]["permissions"] = json!("workspace");
+    let fixture = Fixture::new(&doc.to_string());
+    let staging = fixture.workspace.with_file_name("staging");
+    std::fs::create_dir(&staging).unwrap();
+    let mut cfg = config(&server.base_url, None);
+    cfg["stopCleanupMs"] = json!(60);
+    cfg["shellStagingDirectory"] = json!(staging);
+    let host = open(&fixture, false)
+        .await
+        .with_argentic(serde_json::from_value(cfg).unwrap())
+        .unwrap();
+    // Hold physical cleanup across the deadline, as a Linux wait can do
+    // while a killed child is still in uninterruptible sleep.
+    let block = ReleaseCleanupHook(
+        host.engine
+            .flow030()
+            .install_operator_test_hook("argentic.cleanup.workers"),
+    );
+    let run = start(&host).await;
+    server.next().await.tool(
+        "shell",
+        json!({"command":"printf ready > worker-running; sleep 120 & wait"}),
+    );
+    until(async || {
+        std::fs::read_dir(&staging)
+            .unwrap()
+            .flatten()
+            .any(|entry| entry.path().join("worker-running").exists())
+    })
+    .await;
+    let system = run.receipt.identity.system_start_id.clone();
+    host.stop(EngineStopRequest {
+        request_id: "stuck-shell".into(),
+        system_start_id: system.clone(),
+        activation_id: None,
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(WAIT_FOR, block.0.reached())
+        .await
+        .unwrap();
+    assert_argentic_stop_uncertain(&host, &run).await;
+    drop(block);
+    host.shutdown(&[system]).await.unwrap();
+    assert!(host.engine.flow030().argentic_reapers.is_empty());
+    assert!(!fixture.workspace.join("worker-running").exists());
+    host.close().await.unwrap();
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn stop_delivers_partial_publication_to_the_host() {
