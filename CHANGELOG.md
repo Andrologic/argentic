@@ -2,6 +2,38 @@
 
 ## Unreleased
 
+- Shell staging updates the synthetic Git index and objects in place, keeping
+  only objects from the current snapshot. Set `shellGit: false` to skip Git
+  setup and avoid content hashing on read-only shell roots.
+
+- Shell snapshots and direct searches share confined ignore matching. Shell
+  staging freezes local `.ignore`, `.gitignore` and permitted
+  `.git/info/exclude` rules for sampling and publication. It accepts rule
+  files up to 1 MiB and scales matching work with the staging entry limit and
+  active rules. Incomplete rules or an exhausted matching budget prevent
+  shell execution on writable roots. Read-only roots report partial
+  snapshots. Publication has no work-unit cap and rejects the whole batch
+  if a matching timeout or publication size limit prevents a complete scan.
+- The harness guide leads with a local-model quick start. Its reference
+  collects settings, provider configuration, tools and the shell sandbox.
+- Document shell command-rule limits and the open AgSDL question about
+  how command text rules apply to descendants.
+- A context error without input counts caps only the retry at 4,096 output
+  tokens. Explicit output-limit rejections still cap later requests.
+- Document when deeply nested ignore rules exhaust the search work budget.
+  The bounded-scan regression test now requires the deterministic limit.
+- Runtime provider-fault tests advance the turn deadline after streaming
+  begins. The one-shot write approval test synchronizes with the committed ask.
+- Argentic agents on Linux can use local stdio MCP servers with the shell's
+  Bubblewrap, seccomp, Landlock and network relay. Servers read filtered
+  workspace snapshots, and Stop cancels staging and joins their PID namespaces
+  before the work ends. The launcher caps shared memory as well as temporary
+  files. Network approvals and budgets apply per tool call. Live permission
+  revocation can discard an in-flight reply. Servers stay alive when Tokio
+  retires idle blocking threads.
+- Standalone runs store flow event records separately after 64 transitions.
+  New human-clock journals write one decision at a time and checkpoint every
+  32 decisions. Existing journals remain readable and replayable.
 - The runtime groups its AgSDL host code by responsibility. Stop recovery uses
   the core's edition rules. The standalone host checks Codex-specific
   permissions during preparation when the run uses the Codex executor.

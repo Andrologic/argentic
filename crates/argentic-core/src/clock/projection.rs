@@ -1,4 +1,5 @@
 use super::*;
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Approval {
     work: Value,
     opened: Value,
@@ -7,16 +8,19 @@ struct Approval {
     resolution: Option<Value>,
     ack: bool,
 }
+// Serialized by the native v2 journal. Changes to the serialized projection
+// require a new checkpoint version or a reader for old checkpoints.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct Projection {
     registry: HumanWaitRegistry,
+    #[serde(skip)]
     clocks: Keyed<SharedClock>,
     retired: Keyed<Value>,
     requests: Keyed<Value>,
     answers: Keyed<Value>,
     signatures: Keyed<String>,
-    accepted: HashSet<Text>,
     /// The first accepted native answer of each request.
-    accepted_answers: HashMap<Text, Value>,
+    accepted_answers: Keyed<Value>,
     approvals: Keyed<Approval>,
     last: Option<BigInteger>,
     slice: Value,
@@ -30,14 +34,16 @@ impl Projection {
             requests: Keyed::default(),
             answers: Keyed::default(),
             signatures: Keyed::default(),
-            accepted: HashSet::new(),
-            accepted_answers: HashMap::new(),
+            accepted_answers: Keyed::default(),
             approvals: Keyed::default(),
             last: None,
             slice,
         }
     }
-    pub(super) fn dispatch(&mut self, input: &Value) -> Result<Value> {
+    pub(super) fn restore_clocks(&mut self) {
+        self.clocks = self.registry.active_clocks();
+    }
+    pub(super) fn dispatch(&mut self, input: &Value, compact: bool) -> Result<Value> {
         let now_raw = input.get("nowMs");
         let now = monotone(now_raw)?;
         let event = input.get("event");
@@ -134,7 +140,7 @@ impl Projection {
                 )?;
                 let accepted = !already
                     && !resolution.get("expired").truthy()
-                    && !has_text(&self.accepted, event.get("requestId"));
+                    && find(&self.accepted_answers, event.get("requestId")).is_none();
                 if accepted {
                     self.accept(event.get("requestId"), native_id);
                 }
@@ -277,20 +283,34 @@ impl Projection {
                 ])
             })
             .collect();
+        let mentioned = |id: &Text| {
+            let id = s(id.clone());
+            strict_equal(event.get("requestId"), &id)
+                || event
+                    .get("cancelAsks")
+                    .array()
+                    .is_some_and(|ids| contains(ids, &id))
+        };
         let mut requests = self
             .requests
             .iter()
+            .filter(|(id, _)| !compact || self.registry.request_is_live(id) || mentioned(id))
             .map(|(id, _)| self.registry.request(&s(id.clone())))
             .collect::<Result<Vec<_>>>()?;
-        requests.extend(self.approvals.iter().map(|(id, approval)| {
-            o([
-                ("requestId", s(id.clone())),
-                ("kind", s("approval")),
-                ("workIds", a([approval.work.clone()])),
-                ("openedAtMs", approval.opened.clone()),
-                ("answerTimeoutMs", optional_integer(&approval.timeout)),
-            ])
-        }));
+        requests.extend(
+            self.approvals
+                .iter()
+                .filter(|(id, approval)| !compact || !approval.ack || mentioned(id))
+                .map(|(id, approval)| {
+                    o([
+                        ("requestId", s(id.clone())),
+                        ("kind", s("approval")),
+                        ("workIds", a([approval.work.clone()])),
+                        ("openedAtMs", approval.opened.clone()),
+                        ("answerTimeoutMs", optional_integer(&approval.timeout)),
+                    ])
+                }),
+        );
         let pending = self.registry.pending_resolutions();
         let mut pending = pending
             .array()
@@ -309,14 +329,19 @@ impl Projection {
                 .unwrap()
                 .cmp(&monotone(b.get("resolvedAtMs")).unwrap())
         });
+        let retired = std::mem::take(&mut self.retired);
+        let answers = std::mem::take(&mut self.answers);
+        let retired_clocks = a(retired
+            .iter()
+            .map(|(id, snapshot)| o([("workId", s(id.clone())), ("snapshot", snapshot.clone())])));
+        let native_answers = a(answers.iter().map(|(_, v)| v.clone()));
+        if !compact {
+            self.retired = retired;
+            self.answers = answers;
+        }
         Ok(o([
             ("requests", a(requests)),
-            (
-                "retiredClocks",
-                a(self.retired.iter().map(|(id, snapshot)| {
-                    o([("workId", s(id.clone())), ("snapshot", snapshot.clone())])
-                })),
-            ),
+            ("retiredClocks", retired_clocks),
             ("clocks", a(clocks.clone())),
             (
                 "expiredWorkIds",
@@ -326,20 +351,15 @@ impl Projection {
                     .map(|c| c.get("workId").clone())),
             ),
             ("pendingResolutions", a(pending)),
-            (
-                "nativeAnswers",
-                a(self.answers.iter().map(|(_, v)| v.clone())),
-            ),
+            ("nativeAnswers", native_answers),
             ("nextWakeMs", delay(next)),
         ]))
     }
     /// Only question and action answers; approvals keep their own resolution.
     fn accept(&mut self, request: &Value, native_id: &Value) {
-        let request = request.text().unwrap().clone();
-        self.accepted.insert(request.clone());
-        self.accepted_answers
-            .entry(request)
-            .or_insert_with(|| native_id.clone());
+        if find(&self.accepted_answers, request).is_none() {
+            put(&mut self.accepted_answers, request, native_id.clone());
+        }
     }
     fn expire_approvals(&mut self, now_raw: &Value) -> Result<()> {
         let now = monotone(now_raw)?;
@@ -378,12 +398,12 @@ impl Projection {
             if raw.get("expired").truthy() {
                 o([("kind", s("expired"))])
             } else {
-                let Some(native_id) = id.text().and_then(|id| self.accepted_answers.get(id)) else {
+                let Some(index) = find(&self.accepted_answers, id) else {
                     return plain("question resolution lacks a native receipt.");
                 };
                 o([
                     ("kind", s("native")),
-                    ("nativeReceiptId", native_id.clone()),
+                    ("nativeReceiptId", self.accepted_answers[index].1.clone()),
                 ])
             }
         } else {

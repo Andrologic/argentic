@@ -52,10 +52,18 @@ Ses défauts expliquent pourquoi on le refait plutôt que de le restaurer :
 | --- | --- |
 | `read`, `write` | `harness` pour `allow`, `sandbox` pour `ask` et `deny`. Le module déclare aussi `read.outside` en mode `sandbox`. |
 | `network` | `sandbox` pour `allow`, `ask` et `deny`. Le proxy réseau peut demander une approbation lorsque le shell vise un hôte soumis à `ask`. |
-| `shell` | `harness`, comparaison du texte complet de chaque sous-commande. |
+| `shell` | `harness`, règles sur le texte soumis. Voir la question de spécification ci-dessous. |
 | `mcp`, `delegate` | `harness`. |
 | `model.effort` | `approximate`. Si le fournisseur refuse le réglage d’effort, la tentative de travail se poursuit sans ce paramètre. |
 | Autres propriétés déclarées | `native`, y compris `resources` (canal d’information distinct des instructions), `planFirst.ask` (verrou appliqué comme une permission), `reviewer.model` et `delivery.steer` (preuve de réception liée au work). |
+
+Les modules déclarent l’effet `shell.deny` comme `harness`. La spécification
+AgSDL 0.4.0 indique qu’un refus ainsi déclaré vaut pour chaque règle de
+l’action, sous réserve de l’exception `match: prefix`. Le sens de cette
+exigence reste à préciser pour le shell. La règle porte-t-elle sur l’action
+soumise au harnais ou aussi sur les commandes que ses descendants
+sélectionnent à l’exécution ?
+[AgSDL, application des permissions](https://github.com/Andrologic/AgSDL/blob/v0.4.0/spec/harnesses.md#permission-enforcement)
 
 Les exigences hors module s’appliquent aussi (`spec/agents.md`, `spec/flow.md`) :
 
@@ -67,15 +75,12 @@ Les exigences hors module s’appliquent aussi (`spec/agents.md`, `spec/flow.md`
 - arrêt avec preuve de terminaison physique ;
 - `harnessSettings` validés contre le schéma du module.
 
-En lot 2, les outils de fichiers peuvent écrire dans le workspace. Une
-demande `reviewer.person` passe par le port d’approbation du moteur. Le shell
-Linux utilise Bubblewrap et seccomp. Il reçoit une copie des fichiers lisibles
-et republie les modifications de fichiers ordinaires seulement quand tous les
-plafonds autorisent la lecture et l’écriture de tout le workspace. Le réseau
-exige une autorisation générale. Les chemins en dehors du workspace et les
-répertoires supplémentaires ne sont pas exposés au shell. Les contraintes
-d’installation et de publication sont détaillées dans le
-[guide du harnais](../crates/argentic-harness/README.md#linux-shell).
+Les outils de fichiers appliquent la politique à chaque chemin. Une demande
+`reviewer.person` passe par le port d’approbation du moteur. Le shell reçoit
+une copie filtrée de la racine principale et des racines supplémentaires
+admises. La publication exige une autorisation générale de lecture et
+d’écriture pour la racine. Le proxy applique les règles réseau en mode
+`blanket` ou `intercept`. [Référence du bac à sable](../crates/argentic-harness/REFERENCE.md#shell-sandbox)
 
 ## Architecture
 
@@ -157,6 +162,9 @@ définitions d’outils, le plan et les messages de pilotage admis. Le réglage
 réponse. Argentic garde les quatre derniers tours par défaut. En cas de
 dépassement du contexte, il essaie une compaction plus poussée et ne rejoue
 la requête que si l’historique est plus court.
+Sans fenêtre connue, le fournisseur peut rejeter une première requête avant
+qu’Argentic puisse réduire la réponse ou compacter l’historique. Cette
+tentative compte dans `maxProviderRequests`.
 L’historique retenu a un plafond de 32 Mio, même si la compaction est désactivée.
 L’événement `argentic.contextCompaction` indique la réduction obtenue.
 
@@ -270,11 +278,29 @@ permissions donnent accès. La compaction conserve l’échange d’activation.
 Argentic et Codex partagent la découverte et l’exécution des outils MCP. Argentic
 associe chaque nom exposé au modèle au couple `serveur/outil` du document.
 Une règle `ask` suspend l’appel jusqu’à la décision d’une personne. Sans
-relecteur humain, l’appel est refusé. Le transport stdio confiné reste qualifié
+relecteur humain, l’appel est refusé. Le transport stdio local utilise Seatbelt
 sur macOS ARM64. Streamable HTTP utilise l’autorisation du Host et son délai
 d’appel. Lors d’un Stop, un appel distant déjà transmis et dont la fin ne peut
 être attestée produit `MCP_TERMINATION_UNCERTAIN`. La mise en pause opérateur
 est indisponible pour les runs qui sélectionnent des serveurs MCP.
+
+Sur Linux ARM64 et x86-64, les agents Argentic lancent les serveurs stdio
+locaux avec Bubblewrap, seccomp, Landlock et le relais réseau du shell.
+La qualification exige les pidfds et vérifie le bac à sable isolé et le relais
+avec Landlock obligatoire. Si l’un des tests échoue, elle renvoie
+`MCP_SANDBOX_UNAVAILABLE`. Le serveur accède en lecture seule aux copies
+filtrées sous `/workspace` et `/directories/<indice>`, ainsi qu’à ses fichiers
+de projet vérifiés sous `/mcp`. Les écritures restent dans les montages
+privés `/tmp` et `/dev/shm`, chacun borné par `shellTmpMiB`. Le Host attend
+la fin de l’espace de noms PID avant de terminer le travail de l’agent.
+
+Le relais applique le réglage `shellNetwork` et ouvre l’accès au réseau
+pendant un appel d’outil. Chaque appel dispose de 128 connexions, de 64 Mio
+de trafic cumulé dans les deux sens et de 128 demandes d’approbation au
+maximum. Le relais ferme les connexions à la fin de l’appel. Si l’appel
+dépasse un plafond, le Host renvoie une erreur de budget réseau et retire
+le serveur pour le reste de la tentative.
+[Configuration des serveurs stdio locaux](../crates/argentic-runtime/HOST.md#local-mcp-stdio)
 
 Le workspace conserve l’indice 0. Les autres répertoires autorisés sont
 accessibles par indice dans les outils fichiers et montés sous
@@ -390,68 +416,113 @@ leur code.
 
 ### Lot 6
 
-Bubblewrap installe l’exécutable Rust embarqué sur sa racine en lecture seule.
-Avant de lancer Bash, l’exécutable applique une politique Landlock aux
-copies de travail, aux répertoires temporaires et aux chemins système
-nécessaires. La liste des répertoires du bac à sable reste accessible.
-La lecture des fichiers exige un droit distinct. Le répertoire privé
-`/dev/shm` permet d’utiliser les sémaphores et la mémoire partagée POSIX.
-Les racines modifiables et `/tmp` acceptent aussi les fichiers exécutables.
+Sur Linux ARM64 et x86-64, Bubblewrap isole les processus, les montages et le
+réseau. Le shell part d’un environnement vide, avec Bash et les bibliothèques
+système nécessaires. Seccomp bloque les appels système sensibles.
+Sur macOS ARM64, Seatbelt limite de plus les exécutables à une liste de
+commandes système. La qualification refuse le shell sur les autres plateformes.
 
-L’ABI 1 de Landlock refuse les renommages entre répertoires, même dans
-l’espace de travail. Bubblewrap et seccomp assurent le confinement lorsqu’un
-noyau ne prend pas en charge Landlock. La sortie du shell indique si
-Landlock a été appliqué. `ARGENTIC_REQUIRE_LANDLOCK=1` rend son usage
-obligatoire. Une erreur de configuration empêche Bash de démarrer. Cela
-inclut le retour `EPERM` de `landlock_create_ruleset` si le profil seccomp
-du conteneur bloque cet appel système.
-Lorsque le réseau est autorisé, l’exécutable ouvre le relais TCP sur
-l’interface de loopback privée vers le socket Unix du proxy hôte. La fin
-du namespace ferme les connexions restantes.
+Avant de lancer Bash, l’exécutable Rust embarqué ajoute les droits Landlock
+disponibles sur le noyau. Les répertoires visibles restent listables.
+L’ouverture de fichiers dépend des droits de chaque montage. Landlock couvre
+les copies, `/tmp`, le `/dev/shm` privé, le répertoire `/scratch` lorsqu’il
+est monté et les chemins système nécessaires. Il ouvre en lecture seule
+les objets Git synthétiques et les fichiers `/etc/passwd` et `/etc/group`
+générés pour le bac à sable. L’ABI 1 refuse les renommages et les liens
+physiques entre répertoires. Si Landlock est indisponible, Bubblewrap et
+seccomp assurent le confinement. `ARGENTIC_REQUIRE_LANDLOCK=1` rend Landlock
+obligatoire. Une erreur de configuration Landlock empêche le lancement,
+y compris un retour `EPERM` de `landlock_create_ruleset`.
+Lorsque le réseau est autorisé, le relais privé rejoint le socket Unix du
+proxy hôte. La fin du namespace ferme les connexions restantes.
 
-Chaque commande reçoit des inodes privés. Linux utilise `FICLONE` quand le
-système de fichiers permet de partager les blocs avec la source. Le repli
-copie les données avec jusqu’à quatre travailleurs et une file bornée.
-Pour le shell, le Host revérifie la commande après la prise des verrous
-des racines et maintient le verrou de politique pendant la préparation des
-copies. Il le libère pendant l’exécution de Bash. Avant la publication, il
-prend un nouveau verrou et revérifie la commande et chaque changement.
+Chaque commande reçoit des inodes privés. Linux utilise `FICLONE` si le système
+de fichiers le permet. La copie de repli utilise jusqu’à quatre travailleurs
+et une file bornée. Le Host vérifie la commande après la prise des verrous
+des racines. Il tient le verrou de politique pendant la préparation des
+copies, le libère pendant l’exécution, puis revérifie la commande et chaque
+changement sous un nouveau verrou avant publication.
 
-Les règles shell portent sur le texte soumis au harnais. Les exécutables
-renommés et les scripts d’un projet peuvent lancer des commandes dont le
-nom est absent de ce texte. Les restrictions de chemin et de réseau du bac
-à sable s’appliquent à tous les processus descendants.
+Le harnais applique les règles de commande au texte fourni par l’agent,
+aux noms d’exécutables et aux commandes visibles dans certains lanceurs.
+Il applique les restrictions explicites les plus fortes aux constructions
+opaques reconnues. Les règles de chemin et de réseau du bac à sable
+s’appliquent à tous les descendants.
 
-La copie omet les chemins exclus par les fichiers `.gitignore` lisibles ou
-par `shellExcludes`, qui complète les exclusions intégrées comme `target/`,
-`node_modules/` et `.venv/`. Ces chemins sont absents au démarrage. Les fichiers
-que le shell y crée sont temporaires et ne sont jamais publiés. Le résultat
-indique les chemins ignorés à cause de leur taille ou de leur type pendant
-la publication. Les fichiers sources trop volumineux sont omis et signalés.
+Cette analyse ne détermine pas de manière fiable quel programme est choisi
+par le transport d’envoi de `git send-email`, par `uv run` ou par un autre
+gestionnaire de paquets. Elle ne reconnaît pas non plus le nom d’origine
+d’un binaire renommé. [Limites des règles de commande](../crates/argentic-harness/REFERENCE.md#command-rules)
+
+La préparation partage avec les outils de recherche les règles confinées
+de `.ignore`, `.gitignore` et, si la politique le permet, `.git/info/exclude`.
+Le shell fige ces règles jusqu’à la publication et accepte des fichiers de
+règles jusqu’à 1 Mio chacun. Son budget de comparaison dépend du nombre
+d’entrées autorisées et des règles actives. Une limite atteinte interrompt le
+parcours et le résultat signale les omissions. Pendant l’exécution, les
+chemins que les règles n’ont pas pu classer comptent à la fois dans le budget
+de l’espace de travail et dans celui des chemins exclus.
+`shellExcludes` ajoute des exclusions aux motifs intégrés, dont `target/`,
+`node_modules/` et `.venv/`.
+Les fichiers `.env` et `.env.*` lisibles restent disponibles malgré les règles
+locales. Les limites de taille et les exclusions du shell s’appliquent aussi
+à ces fichiers. Les chemins exclus peuvent être créés dans une copie
+modifiable. Le résultat signale les changements écartés. Le Host publie
+les autres changements admissibles.
+
+Cinq niveaux de `.gitignore` d’environ 90 règles chacun peuvent épuiser le
+budget de 8 millions d’unités sur 20 000 entrées. Une entrée sans
+correspondance coûte environ 455 unités pour ces cinq niveaux. Les outils
+de recherche renvoient alors les résultats partiels et indiquent la limite
+atteinte.
 
 Si toutes les racines admettent la lecture sans restriction et que la racine
 principale admet l’écriture, les appels partagent un répertoire de compilation
-privé. Linux le monte sur `/scratch`. `ARGENTIC_SCRATCH` fournit son chemin sur
-les deux systèmes et `CARGO_TARGET_DIR` désigne son sous-répertoire `target`.
-Les copies conservent les dates de modification des sources, ce qui permet
-aux compilations incrémentales de réutiliser les fichiers du cache. Seatbelt
-conserve sa liste de commandes système et ses restrictions sur l’exécution
-des fichiers du workspace.
+privé hors de l’espace de travail publié. Linux le monte sur `/scratch`.
+`ARGENTIC_SCRATCH` indique son chemin sur les deux systèmes et
+`CARGO_TARGET_DIR` désigne son sous-répertoire `target`. Les fichiers copiés
+gardent leur date de modification pour les compilations incrémentales.
 
-Le shell Linux peut lire l’index, les références et les objets Git d’un dépôt
-SHA-1 standard lorsque la politique permet la lecture de toute la racine.
-Ces métadonnées sont en lecture seule. La configuration et les hooks de
-l’hôte restent privés. Une restriction sur une partie de la racine désactive
-cette vue, car les objets Git peuvent contenir des chemins interdits.
-Linux fournit aussi des fichiers `/etc/passwd` et `/etc/group` synthétiques.
+Sur Linux, un dépôt ou worktree dont les métadonnées Git sont lisibles peut
+recevoir un commit `baseline` synthétique en SHA-256. Ce commit contient
+les fichiers ordinaires admis dans la copie. Le dépôt hôte, son historique
+et sa configuration restent privés. `git status` et `git diff` comparent la
+copie à cette référence. Dans une copie modifiable, l’index de l’appel est
+modifiable. L’index de référence réutilise les objets courants, retire les
+objets obsolètes et met à jour les chemins modifiés. Le shell monte les
+objets de la référence en lecture seule. `shellGit: false` désactive cette
+préparation et évite le calcul d’empreintes sur les racines en lecture seule.
+Une limite de stockage atteinte ou un binaire Git indisponible laisse la
+copie utilisable et produit un avis.
 
-Chaque racine accepte par défaut 50 000 entrées et 512 Mio, avec 32 Mio par
-fichier source ou publié. Les sorties exclues et le répertoire de compilation
-ont chacun un plafond de 4 Gio. La taille maximale d’un fichier produit par
-un processus est de 2 Gio, et le stockage temporaire privé a un plafond de
-2 Gio. L’hôte peut régler ces limites avec `shellStageEntries`, `shellStageMiB`,
-`shellStageFileMiB`, `shellScratchMiB`, `shellFileMiB` et `shellTmpMiB`. Les
-couches utilisateur et projet peuvent les abaisser.
+| Réglage | Valeur par défaut |
+| --- | ---: |
+| `shellStageEntries` | 50 000 entrées par racine ou répertoire de compilation |
+| `shellStageMiB` | 512 Mio par copie |
+| `shellStageFileMiB` | 32 Mio par fichier source ou publié |
+| `shellScratchMiB` | 2 Gio pour le cache de compilation et, séparément, pour les chemins exclus de chaque copie |
+| `shellFileMiB` | 512 Mio par fichier créé par un processus |
+| `shellTmpMiB` | 64 Mio par montage privé `/tmp` et `/dev/shm` sur Linux, ou pour le répertoire temporaire échantillonné sur macOS |
+
+Les paramètres numériques de staging se règlent dans la configuration de
+l’hôte natif. L’API du harnais permet aussi aux couches utilisateur et projet
+de les abaisser. Sur Linux, la référence Git et les métadonnées Git de
+l’appel ont chacune un plafond de 512 Mio, lui-même borné par
+`shellStageMiB`. Sur `tmpfs` ou `ramfs`, le Host plafonne les arbres à
+128 Mio chacun et désactive la réutilisation du répertoire de compilation.
+Le lanceur limite les descripteurs ouverts à 256 et le nombre de processus
+à 4 096 sur Linux ou à 1 024 sur macOS. Linux compte aussi les threads du
+même UID réel sur tout l’hôte. Un plafond hérité plus bas reste prioritaire.
+[Réglages et publication](../crates/argentic-harness/REFERENCE.md#staging-and-publication)
+
+Le rapport CI `Measure Argentic staging` distingue une référence froide,
+une copie inchangée et la modification d’un fichier. Mesures locales de
+la préparation Git seule en mode test, sur 20 000 fichiers.
+
+| Objets | À froid avant → après | Inchangé avant → après | Un fichier modifié, médiane avant → après |
+| --- | ---: | ---: | ---: |
+| Contenu identique | 69 → 98 ms | 15 → 5 ms | 72 → 71 ms |
+| Contenu unique | 1 094 → 1 029 ms | 15 → 5 ms | 464 → 161 ms |
 
 `write` et `apply_patch` créent les parents manquants de leurs destinations
 sous réserve d’une autorisation d’écriture pour chaque répertoire. Le shell

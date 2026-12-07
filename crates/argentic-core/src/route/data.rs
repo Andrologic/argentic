@@ -7,7 +7,11 @@ use crate::argentic_core::{
     route::preparation,
     work,
 };
-pub(crate) fn evaluate(input_json: &Text, decoder: &impl native::JsonDecoder) -> Result<Value> {
+pub(crate) fn evaluate(
+    input_json: &Text,
+    decoder: &impl native::JsonDecoder,
+    clock_checkpoint: bool,
+) -> Result<Value> {
     let evaluated = (|| {
         let parsed = decoder.parse(input_json)?;
         if !matches!(parsed, Value::Object(_) | Value::Array(_)) {
@@ -18,6 +22,9 @@ pub(crate) fn evaluate(input_json: &Text, decoder: &impl native::JsonDecoder) ->
             let result = (|| -> work::Result<Value> {
                 work::access(input, "input.owner")?;
                 let options = work::parse(decoder, input.get("optionsJson"))?;
+                if clock_checkpoint {
+                    return clock::evaluate_checkpoint(input, &parsed, &options, decoder);
+                }
                 clock::evaluate_host(
                     input.get("owner"),
                     input.get("eventId"),

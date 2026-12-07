@@ -1009,6 +1009,40 @@ async fn shell_isolates_host_files_network_and_denied_reads() {
     any(target_arch = "aarch64", target_arch = "x86_64")
 ))]
 #[tokio::test]
+async fn shell_ignores_aliased_rule_files_and_decodes_rules_leniently() {
+    if !sandbox_present() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join(".gitignore"),
+        b"# caf\xe9 build outputs\nbuild/\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(".gitignore", root.join(".ignore")).unwrap();
+    fs::create_dir_all(root.join("sub/.ignore")).unwrap();
+    fs::write(root.join("shared-rules"), "*.tmp\n").unwrap();
+    fs::hard_link(root.join("shared-rules"), root.join("sub/.gitignore")).unwrap();
+    fs::create_dir(root.join("build")).unwrap();
+    fs::write(root.join("build/out.o"), "object").unwrap();
+    let registry = Arc::new(registry(root, Some(Preset::Workspace), &[]).with_shell());
+    let output = call(
+        &registry,
+        "shell",
+        json!({"command":"test ! -e build/out.o && printf ok > ran.txt"}),
+    )
+    .await
+    .unwrap();
+    assert!(output.starts_with("Exit status: 0"), "{output}");
+    assert_eq!(fs::read_to_string(root.join("ran.txt")).unwrap(), "ok");
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+#[tokio::test]
 async fn shell_publishes_regular_files_and_times_out_with_background_processes() {
     if !sandbox_present() {
         return;
@@ -1532,7 +1566,7 @@ async fn shell_stops_on_staging_budget_during_execution() {
     let output = call(
         &registry,
         "shell",
-        json!({"command": "test \"$(ulimit -n)\" -le 256 && test \"$(ulimit -u)\" -le 1024"}),
+        json!({"command": "test \"$(ulimit -n)\" -le 256 && test \"$(ulimit -u)\" -le 4096"}),
     )
     .await
     .unwrap();

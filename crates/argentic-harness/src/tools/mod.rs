@@ -3,6 +3,11 @@
 mod mutation;
 mod patch;
 mod shell;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+pub use shell::mcp as linux_mcp;
 pub use shell::{preflight as shell_preflight, preflight_network as shell_network_preflight};
 pub use shell::{
     shell_network_allowed, shell_read_conflict, ShellNetwork, ShellReadConflict,
@@ -11,7 +16,7 @@ pub use shell::{
 
 mod confined;
 mod edit;
-mod ignore;
+pub(crate) mod ignore;
 mod output;
 mod submission;
 pub(crate) use output::PublicationReportStore;
@@ -995,8 +1000,10 @@ impl Registry {
         let directory = confined::directory(&root.directory, path)?;
         root.verify_location(path, confined::location(&directory)?)?;
         let mut stack = vec![(path.to_path_buf(), directory.entries()?, directory)];
-        let mut ignore_files = ignore::IgnoreFiles::new(self, root, policy, cancel);
+        let mut ignore_files =
+            ignore::IgnoreFiles::new(self, root, policy.policy.as_slice(), cancel);
         let mut rules = Vec::new();
+        let mut match_budget = ignore::MatchBudget::default();
         if !include_ignored {
             // Explicit search roots start their own ignore scope.
             rules.push(ignore_files.load(path, None)?);
@@ -1047,15 +1054,11 @@ impl Registry {
                     continue;
                 }
                 let hidden = recursive && name.starts_with('.');
-                match ignore_files.ignored(&rules, &absolute, kind.is_dir(), hidden) {
+                match match_budget.ignored(rules.iter().rev(), &child, kind.is_dir(), hidden) {
                     Ok(true) => continue,
                     Ok(false) => {}
                     Err(limit) => {
-                        let reason = match limit {
-                            ignore::MatchLimit::Work => "ignore rule matching work budget",
-                            ignore::MatchLimit::Time => "5-second ignore rule matching backstop",
-                        };
-                        stopped = Some((reason, "entry"));
+                        stopped = Some((limit.reason(), "entry"));
                         break;
                     }
                 }

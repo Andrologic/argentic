@@ -131,14 +131,32 @@ pub fn work(input_json: &str, number: NativeNumber) -> Result<String, Failure> {
 
 /// Prepare routes, call data or human-clock data through the existing protocol.
 pub fn route(input_json: &str, number: NativeNumber) -> Result<String, Failure> {
-    crate::argentic_core::route::data::evaluate(&Text::from(input_json), &Decoder(number))
-        .map(|v| v.stringify())
-        .map_err(|e| match e {
-            crate::argentic_core::calls_data::Error::Failure(e) => e.into(),
-            crate::argentic_core::calls_data::Error::Exception { name, message } => Failure {
-                code: name.lossy(),
-                pointer: String::new(),
-                message: message.lossy(),
-            },
-        })
+    route_job(input_json, number, false)
+}
+
+/// Evaluate a native clock suffix from a checkpoint authenticated by the
+/// storage host. The public route protocol still uses its legacy journal.
+pub fn clock_checkpoint(input_json: &str, number: NativeNumber) -> Result<String, Failure> {
+    route_job(input_json, number, true)
+}
+
+fn route_job(
+    input_json: &str,
+    number: NativeNumber,
+    clock_checkpoint: bool,
+) -> Result<String, Failure> {
+    crate::argentic_core::route::data::evaluate(
+        &Text::from(input_json),
+        &Decoder(number),
+        clock_checkpoint,
+    )
+    .map(|v| v.stringify())
+    .map_err(|e| match e {
+        crate::argentic_core::calls_data::Error::Failure(e) => e.into(),
+        crate::argentic_core::calls_data::Error::Exception { name, message } => Failure {
+            code: name.lossy(),
+            pointer: String::new(),
+            message: message.lossy(),
+        },
+    })
 }

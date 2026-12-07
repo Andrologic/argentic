@@ -329,20 +329,20 @@ one past the depth limit) with the title `Content unavailable` and no
 choices. A source output or
 fan-out item with 128 or more levels fails preparation with `INPUT_LIMIT`.
 
-Each flow invocation keeps one human-clock journal. Every agent, call and
-approval work is admitted to it and retired from it, and every receipt
-repeats the retired work clocks, requests and native answers recorded so far.
-The journal therefore grows quadratically with the number of works. A
-transition that would make it exceed
-`argentic_core::MAX_HUMAN_CLOCK_JOURNAL_BYTES` (7,500,000 bytes encoded as the
-clock input's `stateJson`) fails with `INPUT_LIMIT` at `/stateJson`, and the
-journal keeps its previous revision. This leaves room for the next event
-within the 8,000,000-byte clock input. With an admission, two clock ticks and
-a retirement per work and 36-character work identities, the limit is reached
-after about 145 works in one flow invocation (about 580 transitions). Each
-human request or approval adds to every later receipt: with one question per
-work the ceiling drops to about 50 works. Later clock transitions of that invocation are
-refused, so split longer flows across several invocations.
+New standalone human clocks commit one ticket, receipt and revision per
+decision. Receipts cover live clocks and waits, the current retirement or
+answer, and the next wake. Every 32 decisions the host saves a versioned
+projection checkpoint in the same transaction. The next calculation reads
+that checkpoint and at most 31 committed events. A pending ticket remains
+separate until its decision commits. Forensic replay starts at the first
+event and checks the decisions, native proofs, and retained checkpoint.
+
+The total journal has no `/stateJson` byte ceiling in this layout. A checkpoint
+has a 6,000,000-byte limit when encoded as a JSON string. The existing
+8,000,000-byte native route job and result limits apply to the checkpoint,
+suffix and current event or receipt. A calculation that exceeds these limits
+returns `INPUT_LIMIT` without committing a clock decision. Legacy clock
+journals retain their 7,500,000-byte `/stateJson` limit and can still be replayed.
 
 Expansion allows 8,192 graph nodes, 32,768 route targets and 32 nested
 composition bodies. Join analysis allows 131,072 branch and membership
@@ -382,18 +382,24 @@ server. `mcp_files()` returns its file paths relative to
 `RetainedSource::resource_root()`. Opening and retaining the project works
 offline with a closed vault.
 
+### Local MCP stdio
+
 For MCP in a native embedding, configure Macro's `HostContext` with the same
 private data root passed to `OpenedSource::retain`. Call
 `retained.bind_scope(&mut scope)?` before preparing the registry and persist that
 scope unchanged in `callScopeJson`. It binds the retained root, the declared
 paths and the secret names. For an approved MCP call step, report the native
 `call.mcp` capability in the registry. Direct calls require the existing
-workspace host and project permissions. Local stdio uses Seatbelt on macOS
-ARM64. An agent with a grant for local stdio on another platform receives
-`MCP_STDIO_UNAVAILABLE`.
+workspace host and project permissions. macOS ARM64 uses Seatbelt for local
+stdio. On Linux ARM64 and x86-64, local stdio is available to Argentic agents
+and requires Bubblewrap, seccomp, pidfds and Landlock. Qualification probes
+both the isolated sandbox and the network relay and reports
+`MCP_SANDBOX_UNAVAILABLE` if either mode fails. Startup diagnostics stay in
+the host's debug logs.
+Direct call steps and the Codex adapter still require macOS ARM64 for local
+stdio. Windows reports `MCP_STDIO_UNAVAILABLE`.
 
-The process runs with the captured workspace (`scope.root`) as its working
-directory. An AgSDL project selects its program by a relative path or bare
+An AgSDL project selects its program by a relative path or bare
 name listed in that server's `mcpFiles`. Argentic verifies the retained bytes
 at launch and requires the executable flag. A retained executable with a
 shebang must name an absolute interpreter path. The system allowlist consists of
@@ -403,6 +409,39 @@ retained path for the script and for other arguments that match declared
 paths. Remaining arguments pass through as written. Plain JSON sources can
 still use absolute programs, workspace-relative program paths and bare
 programs from `/usr/bin:/bin`.
+
+On Linux, the working directory is `/workspace`. It holds a read-only
+snapshot of the captured workspace (`scope.root`). Additional admitted
+roots appear at `/directories/<index>`. Argentic stages only paths with
+unconditional read access and skips private project paths and unsupported
+file types. Each server's verified `mcpFiles` appear under `/mcp`, and
+standalone absolute arguments within admitted roots are mapped to their
+sandbox paths. The system runtime mounts match the shell's mounts. An
+explicit read restriction that overlaps a required runtime mount refuses
+startup. The server can write to private `/tmp` and `/dev/shm` mounts, each
+limited by the shell's `shellTmpMiB` setting. It never publishes filesystem
+changes to the host. Linux uses the lower of the inherited process limit
+and 4,096 real-UID processes and threads. This leaves room for concurrent
+host work while retaining a ceiling. CPU and total memory use remain
+subject to the host's limits. On macOS, the working directory is the
+captured workspace path.
+
+The Linux namespace uses the shell's relay and `shellNetwork` host setting.
+Use `intercept` for host-specific rules. The proxy checks current network
+policy throughout the session. Egress is available only during an active
+tool call, and any `ask` prompt identifies that call. Each call gets up to
+128 proxy connections, 64 MiB of traffic in both directions combined,
+and 128 approval prompts. Connections close when the call ends.
+Exceeding a limit returns a network-budget error and retires the server
+for the rest of the attempt. The process starts with
+sandbox defaults, proxy settings where applicable, and only the server's
+declared secrets from the host callback. Argentic opens one session per
+equipped server for the agent work attempt. It checks MCP permissions on
+each tool call and again before returning the reply. A change to the live
+read policy invalidates the snapshot and discards any reply in flight.
+Linux limits stdio frames to 16 MiB and tool replies to
+30 seconds. On Stop, the host waits for PID namespace termination and
+joins the stdio session before recording physical end.
 
 Set the callbacks on the context passed to `StartSession::attach_committed_start`.
 
@@ -1191,6 +1230,53 @@ DROP TABLE engine_human_observation;
 COMMIT;
 ```
 
+### Journal format and rollback
+
+Opening standalone storage adds the flow event and clock checkpoint tables,
+indexes and triggers in one SQLite transaction. Existing clock journals
+keep their original format. A flow with 64 inline event records migrates on
+its next accepted transition. The host checks those records against their
+journal rows before moving them. Each later accepted event adds one
+independently retained digest and receipt. The reducer still reads and writes
+the current operational state, whose size depends on the activations, paths,
+and other facts the flow retains.
+
+Earlier hosts reject the added schema objects, and opening a directory with
+this host adds them even when nothing is written in the new formats. Back up
+the private data directory before upgrading if you need to run an earlier
+host. Restore that backup to roll back after a flow has moved its inline
+events or a new clock has used the checkpoint format: dropping the new tables
+after such writes would discard the evidence required for replay.
+
+### Roll back journal tables
+
+If no write used the new formats, stop the host and check that both counts
+are zero:
+
+```sql
+SELECT (SELECT COUNT(*) FROM engine_flow030_event_records_v1),
+       (SELECT COUNT(*) FROM engine_flow030_clock_deltas_v1);
+```
+
+Then remove the added objects in one transaction. Any other result means
+the directory must be restored from its backup instead.
+
+```sql
+BEGIN IMMEDIATE;
+DROP TRIGGER IF EXISTS engine_flow030_event_record_v1_immutable;
+DROP TRIGGER IF EXISTS engine_flow030_event_record_v1_retained;
+DROP TRIGGER IF EXISTS engine_flow030_clock_delta_v1_immutable;
+DROP TRIGGER IF EXISTS engine_flow030_clock_delta_v1_retained;
+DROP INDEX IF EXISTS engine_flow030_diagnostics_v1;
+DROP INDEX IF EXISTS engine_flow030_live_clock_works_v1;
+DROP INDEX IF EXISTS engine_flow030_live_clock_requests_v1;
+DROP INDEX IF EXISTS engine_flow030_clock_answers_v1;
+DROP TABLE IF EXISTS engine_flow030_event_records_v1;
+DROP TABLE IF EXISTS engine_flow030_clock_checkpoints_v1;
+DROP TABLE IF EXISTS engine_flow030_clock_deltas_v1;
+COMMIT;
+```
+
 ## Observation benchmark
 
 The report uses a file-backed SQLite WAL with 1,000 synthetic inventory rows
@@ -1214,9 +1300,8 @@ one committed transaction. The baseline is `806454b`.
 
 Inventory queries read the existing source identity and receipt columns.
 Human pages use indexes for the request order and newest submission. Runtime
-inspection constructs only the requested items. SQLite still reads the
-current state document, and inspection of a stopping run can need retained
-events to determine which messages were consumed.
+inspection constructs only the requested items and reads retained steer
+proofs when needed for a stopping run.
 
 Run the same report locally with the command below. Linux CI prints the report
 and checks fixture correctness without enforcing timing thresholds.
@@ -1224,6 +1309,40 @@ and checks fixture correctness without enforcing timing thresholds.
 ```sh
 cargo test --locked --manifest-path crates/argentic-runtime/Cargo.toml \
   --features agsdl-engine-qa --lib host_observation_report -- --ignored --nocapture
+```
+
+### Journal storage results
+
+The same file fixture on Linux ARM64 with Rust 1.97.0 in release mode,
+using `f835be3` as the append and encoding baseline.
+Each Stop append includes one committed transaction with SQLite WAL and
+`synchronous=FULL`. The two reopen measurements use the same binary and
+include SQLite schema validation and loading operational state. Timings
+vary with competing disk activity.
+
+| Operation | Inline journal | Separate event records |
+| --- | ---: | ---: |
+| Stop append after about 4,000 events | 25.94 ms | 12.93 ms |
+| Encode the large run document | 1.48 ms | 0.87 ms |
+| Reopen and load the large run | 27.00 ms | 21.27 ms |
+| Large run document | 3,526,534 bytes | 939,642 bytes |
+
+Seven compact operator appends had a median of 10.66 ms. The host also
+completed 520 sequential approvals in one invocation. It committed 1,559
+clock decisions in 182.88 s, with a median of 508.82 ms per late approval
+cycle. Opening that database and restoring the clock through a probe tick
+took 33.95 ms median. Full forensic replay took 8.11 s.
+
+A separate benchmark measures only the native clock calculation. It admits,
+ticks twice, and retires each work. Near work 100 the median fell from
+105.81 ms to 0.26 ms. Near work 500 it was 0.50 ms. The legacy layout hit
+`INPUT_LIMIT` after 146 completed works and 586 decisions. The checkpoint
+layout completed 520 works and 2,080 decisions.
+
+```sh
+cargo test --locked --manifest-path crates/argentic-runtime/Cargo.toml \
+  --release --features agsdl-engine-qa --lib observation_benchmark \
+  -- --include-ignored --nocapture --test-threads=1
 ```
 
 Authored JSON bytes and numeric lexemes use the existing exact codec. Keep JSON

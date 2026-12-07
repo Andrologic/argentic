@@ -1,34 +1,56 @@
-use super::super::{confined, Root};
-use cap_fs_ext::MetadataExt;
-use ignore::gitignore::{Gitignore, GitignoreBuilder};
+use super::super::ignore::{
+    rule_count, shell_exclusions, DirectoryRules, IgnoreFiles, MatchBudget, MatchLimit,
+};
+use ::ignore::gitignore::Gitignore;
 use std::{
+    cell::Cell,
     collections::HashMap,
-    io::{self, Read},
+    io,
     path::{Path, PathBuf},
 };
 
-const MAX_RULE_BYTES: u64 = 1024 * 1024;
+const MAX_SHELL_MATCH_WORK: u64 = 128_000_000;
 
+/// Keep only rules that affect descendants. Publication and budget sampling
+/// reuse these host rules, even if a command edits the staged ignore files.
 pub(super) struct Excludes {
     configured: Gitignore,
-    workspace: HashMap<PathBuf, Gitignore>,
+    workspace: HashMap<PathBuf, DirectoryRules>,
+    entries: u64,
+    max_chain_cost: u64,
+    pub(super) sampling_limit: Cell<Option<&'static str>>,
 }
 
 impl Excludes {
-    pub(super) fn new(patterns: &[String]) -> io::Result<Self> {
-        let mut builder = GitignoreBuilder::new("");
-        for pattern in patterns {
-            builder.add_line(None, pattern).map_err(io::Error::other)?;
-        }
+    pub(super) fn new(patterns: &[String], entries: usize) -> io::Result<Self> {
         Ok(Self {
-            configured: builder.build().map_err(io::Error::other)?,
+            configured: shell_exclusions(patterns).map_err(io::Error::other)?,
             workspace: HashMap::new(),
+            entries: entries as u64,
+            max_chain_cost: 0,
+            sampling_limit: Cell::new(None),
         })
     }
 
-    pub(super) fn matches(&self, path: &Path, is_dir: bool) -> bool {
-        if self.configured.matched(path, is_dir).is_ignore() {
-            return true;
+    pub(super) fn matches(
+        &self,
+        budget: &mut MatchBudget,
+        path: &Path,
+        is_dir: bool,
+    ) -> Result<bool, MatchLimit> {
+        let cost = self.max_chain_cost + rule_count(&self.configured) + 1;
+        // Excluded paths also consume matching work. Leave room for them
+        // without allowing a large rule chain to raise the hard ceiling.
+        budget.set_work_limit(
+            self.entries
+                .saturating_mul(2 * cost)
+                .min(MAX_SHELL_MATCH_WORK),
+        );
+        if budget
+            .matched(Some(&self.configured), path, is_dir)?
+            .is_ignore()
+        {
+            return Ok(true);
         }
         // Common local configuration is part of the readable workspace even
         // when Git ignores it. Explicit shell exclusions still take precedence.
@@ -38,61 +60,23 @@ impl Excludes {
                 .and_then(|name| name.to_str())
                 .is_some_and(|name| name == ".env" || name.starts_with(".env."))
         {
-            return false;
+            return Ok(false);
         }
-        for parent in path.ancestors().skip(1) {
-            if let Some(rules) = self.workspace.get(parent) {
-                let found = rules.matched(path, is_dir);
-                if !found.is_none() {
-                    return found.is_ignore();
-                }
-            }
-        }
-        false
+        budget.ignored(self.ancestors(path), path, is_dir, false)
     }
 
-    pub(super) fn load(
-        &mut self,
-        root: &Root,
-        directory: &cap_std::fs::Dir,
-        relative: &Path,
-        limit: u64,
-    ) -> io::Result<Option<&'static str>> {
-        let name = Path::new(".gitignore");
-        match directory.symlink_metadata(name) {
-            Ok(metadata) if metadata.is_file() && metadata.nlink() == 1 => {}
-            Ok(_) => return Ok(None),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
+    pub(super) fn load(&mut self, source: &mut IgnoreFiles<'_>, path: &Path) -> io::Result<()> {
+        let rules = source.load(path, self.ancestors(path).next())?;
+        self.max_chain_cost = self.max_chain_cost.max(rules.match_cost());
+        if rules.affects_descendants() {
+            self.workspace.insert(path.to_owned(), rules);
         }
-        let path = relative.join(name);
-        let mut file = confined::file(directory, name)?;
-        let metadata = file.metadata()?;
-        root.verify_location(&path, confined::location(&file)?)?;
-        let limit = limit.min(MAX_RULE_BYTES);
-        if metadata.len() > limit {
-            return Ok(Some("ignore rules exceed the parsing limit"));
-        }
-        let mut content = Vec::new();
-        (&mut file).take(limit + 1).read_to_end(&mut content)?;
-        super::workspace::verify_file(root, &path, &file, &metadata)?;
-        if content.len() as u64 != metadata.len() {
-            return Err(io::Error::other(
-                "Shell ignore rules changed during staging",
-            ));
-        }
-        let Ok(content) = std::str::from_utf8(&content) else {
-            return Ok(Some("ignore rules are not UTF-8"));
-        };
-        let mut builder = GitignoreBuilder::new(relative);
-        let mut invalid = false;
-        for line in content.trim_start_matches('\u{feff}').lines() {
-            invalid |= builder.add_line(None, line).is_err();
-        }
-        let rules = builder.build().map_err(io::Error::other)?;
-        if !rules.is_empty() {
-            self.workspace.insert(relative.to_owned(), rules);
-        }
-        Ok(invalid.then_some("invalid ignore rules were skipped"))
+        Ok(())
+    }
+
+    fn ancestors<'a>(&'a self, path: &'a Path) -> impl Iterator<Item = &'a DirectoryRules> + Clone {
+        path.ancestors()
+            .skip(1)
+            .filter_map(|path| self.workspace.get(path))
     }
 }
