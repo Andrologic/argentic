@@ -697,6 +697,7 @@ async fn completion_check_stop_and_machine_deadline_join_the_actual_command() {
             .parse()
             .unwrap();
         assert_ne!(
+            // SAFETY: Signal zero checks the fixture PID without delivering a signal.
             unsafe { libc::kill(pid, 0) },
             0,
             "check descendant survived physical completion"
@@ -942,7 +943,6 @@ async fn codex_authorized_missions_keep_permanent_instructions_permissions_and_d
         .is_some_and(|message| message.contains("UNAUTHORIZED_MISSION"))));
 }
 
-#[path = "operator_tests.rs"]
 mod operator;
 
 struct ScriptedReviewer;
@@ -1127,6 +1127,7 @@ async fn codex_mcp_enforces_tool_grants_and_routes_ask_through_the_human_broker(
                 .submit_person(
                     &f.pool,
                     crate::api::HumanSubmission {
+                        answer_id: None,
                         scope: crate::persistence::public030::HumanScope030 {
                             system_start_id: f.identity.system_start_id.clone(),
                             source: capture.source,

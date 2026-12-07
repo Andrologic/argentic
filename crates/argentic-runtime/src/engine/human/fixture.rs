@@ -287,6 +287,7 @@ pub(super) fn submission(
     answer: HumanAnswer030,
 ) -> HumanSubmission030 {
     HumanSubmission030 {
+        key: None,
         scope: f.scope.clone(),
         request_id: id.into(),
         expected_revision: revision.into(),

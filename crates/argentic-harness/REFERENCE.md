@@ -238,9 +238,12 @@ Missing usage on a completed response still fails a token-limited work. A
 provider can charge more than the estimate for a request it has already taken.
 
 `maxProviderRequests` limits native HTTP attempts per work. Retries,
-summaries, model reviews and delegated agents share that limit. The native
-Argentic host also accepts `maxRunProviderRequests` in its adapter
-configuration, shared by all Argentic activations of one run.
+summaries, model reviews and delegated agents share that limit. A recognized
+HTTP 400 or 422 tool-choice rejection is refunded before trying the fallback.
+The harness remembers that fallback for the provider and wire model ID in
+the session. The native host shares the fallback across a run's activations.
+The optional `maxRunProviderRequests` cap still counts every HTTP attempt
+across the run.
 
 Three consecutive tool turns with identical calls and results, or identical
 error batches, prompt the model to change its approach. Five identical

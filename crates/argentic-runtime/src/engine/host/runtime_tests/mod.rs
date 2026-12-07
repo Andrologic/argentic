@@ -16,7 +16,7 @@ use tokio::sync::{watch, Notify};
 use tokio_util::sync::CancellationToken;
 
 #[cfg(unix)]
-#[path = "../../../agsdl_host_codex030/continuity_tests.rs"]
+#[path = "../../executors/codex/continuity_tests/mod.rs"]
 mod codex_continuity;
 
 mod parallel;
@@ -1183,6 +1183,7 @@ async fn native_flow_choices_preserve_received_prompt_through_entry_and_route() 
                 .submit(
                     host,
                     HumanSubmission030 {
+                        key: None,
                         scope: crate::persistence::public030::HumanScope030 {
                             source: source.source,
                             system_start_id: identity.system_start_id.clone(),

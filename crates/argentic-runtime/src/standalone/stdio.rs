@@ -190,6 +190,9 @@ pub struct Ready {
     /// Readiness flag, always true when emitted.
     #[schemars(schema_with = "true_schema")]
     pub ready: bool,
+    /// Number of retained Stops needing operator attention, across all pages.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub quarantined_stops: u32,
     /// Currently available source.
     pub source: EngineSourceRevision,
     /// First page of previously retained Starts.
@@ -216,6 +219,10 @@ pub struct Drained {
     /// Retirement flag, always true when emitted.
     #[schemars(schema_with = "true_schema")]
     pub drained: bool,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 fn true_schema(_: &mut schemars::gen::SchemaGenerator) -> schemars::schema::Schema {

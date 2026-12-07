@@ -1,3 +1,5 @@
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 //! Dedicated binary so the allocator measures pulls through the public source
 //! and calculation APIs without instrumenting the library or other tests.
 use argentic_core::{
@@ -33,8 +35,11 @@ fn allocated(size: usize) {
     }
 }
 
+// SAFETY: The wrapper delegates every allocation operation to System with the original arguments
+// and uses atomics for accounting.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: The caller supplies a valid allocation layout, passed unchanged to System.
         let ptr = unsafe { System.alloc(layout) };
         if !ptr.is_null() {
             allocated(layout.size());
@@ -43,6 +48,8 @@ unsafe impl GlobalAlloc for Counting {
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: The caller supplies a valid layout for a zeroed allocation, passed unchanged to
+        // System.
         let ptr = unsafe { System.alloc_zeroed(layout) };
         if !ptr.is_null() {
             allocated(layout.size());
@@ -51,6 +58,8 @@ unsafe impl GlobalAlloc for Counting {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        // SAFETY: The caller supplies a live System allocation, its original layout and a valid new
+        // size.
         let ptr = unsafe { System.realloc(ptr, layout, size) };
         if !ptr.is_null() {
             // Count the whole request and allow for a moving realloc holding
@@ -63,14 +72,17 @@ unsafe impl GlobalAlloc for Counting {
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         LIVE.fetch_sub(layout.size(), Relaxed);
+        // SAFETY: The caller supplies the live System allocation and its matching layout.
         unsafe { System.dealloc(ptr, layout) };
     }
 }
 
 #[cfg(unix)]
 fn cpu_now() -> Duration {
+    // SAFETY: libc::timespec consists of integer fields for which zero is valid.
     let mut time: libc::timespec = unsafe { std::mem::zeroed() };
     assert_eq!(
+        // SAFETY: time is writable storage for the process clock's timespec result.
         unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut time) },
         0
     );
@@ -87,6 +99,7 @@ fn cpu_now() -> Duration {
     };
     let mut cycles = 0u64;
     assert_ne!(
+        // SAFETY: The current process pseudohandle is valid and cycles is writable output storage.
         unsafe { QueryProcessCycleTime(GetCurrentProcess(), &mut cycles) },
         0
     );

@@ -450,6 +450,7 @@ fn linux_mcp_stdio_survives_blocking_pool_retirement_and_enforces_tool_timeout()
         .thread_keep_alive(Duration::from_millis(100))
         .on_thread_start({
             let blocking_tid = blocking_tid.clone();
+            // SAFETY: gettid takes no arguments and returns the calling thread ID.
             move || blocking_tid.store(unsafe { libc::gettid() }, Ordering::Relaxed)
         })
         .build()

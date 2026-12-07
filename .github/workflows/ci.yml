@@ -133,7 +133,7 @@ jobs:
             cargo clippy --locked --all-targets -- -D warnings
             cargo clippy --locked --all-targets --features agsdl-engine-qa -- -D warnings
           fi
-          # Includes the native host example and approval boundary tests on every platform.
+          # Includes the native host binary and approval boundary tests on every platform.
           cargo clippy --locked --all-targets --features dev-support -- -D warnings
 
       - name: Check the macOS ARM64 runner
@@ -263,7 +263,7 @@ jobs:
       - name: Build standalone host
         if: matrix.lane == 'support'
         working-directory: crates/argentic-runtime
-        run: cargo build --locked --example argentic-host
+        run: cargo build --locked --bin argentic-host
 
       - name: Test approval boundary
         if: matrix.lane == 'support'

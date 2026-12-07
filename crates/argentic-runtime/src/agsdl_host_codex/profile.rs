@@ -208,6 +208,8 @@ fn bootstrap(directory: &Path, context: &Path) -> Result<PathBuf> {
     if saved.path != context
         || !metadata.is_dir()
         || metadata.file_type().is_symlink()
+        // SAFETY: geteuid takes no arguments and returns the effective UID used for this ownership
+        // check.
         || metadata.uid() != unsafe { libc::geteuid() }
         || metadata.mode() & 0o777 != 0o700
         || metadata.dev() != saved.device
@@ -272,6 +274,8 @@ fn private_directory(path: &Path) -> Result<()> {
         let metadata = path.symlink_metadata().map_err(context_io)?;
         if !metadata.is_dir()
             || metadata.file_type().is_symlink()
+            // SAFETY: geteuid takes no arguments and returns the effective UID used for this
+            // ownership check.
             || metadata.uid() != unsafe { libc::geteuid() }
             || metadata.mode() & 0o777 != 0o700
             || path.canonicalize().map_err(context_io)? != path
