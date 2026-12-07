@@ -51,7 +51,7 @@ project and archive markers in the table have the prefix `agsdl-`.
   Human-only flows need no provider opt-in. Both `standalone::Host` and stdio
   refuse `call` steps. Lower-level `Engine` integrations can admit qualified
   native calls with the appropriate host context.
-- The [0.4.0 scenario tests](src/agsdl_host_conformance030_tests.rs) record the
+- The [0.4.0 scenario tests](src/engine/host/conformance/mod.rs) record the
   scope of the native profile, including the omitted ordinary-resume cases
   and adapted steer-message expectations.
 
