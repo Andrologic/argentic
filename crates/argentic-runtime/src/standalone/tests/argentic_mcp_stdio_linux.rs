@@ -579,10 +579,22 @@ async fn linux_mcp_stdio_stop_cancels_snapshot_staging() {
         })
     })
     .await;
-    assert!(
-        host.engine.admission_lock().try_lock().is_ok(),
-        "snapshot staging held the Stop admission gate"
-    );
+    // Other host operations can hold the admission gate for a few
+    // milliseconds. Staging itself must not hold it: once the gate is free,
+    // the copy must still be in progress and no server may have started.
+    let gate = host.engine.admission_lock();
+    let guard = tokio::time::timeout(Duration::from_secs(1), gate.lock())
+        .await
+        .expect("snapshot staging held the Stop admission gate");
+    let copied: usize = std::fs::read_dir(&staging)
+        .unwrap()
+        .flatten()
+        .filter_map(|entry| std::fs::read_dir(entry.path().join("many-files")).ok())
+        .map(|files| files.count())
+        .sum();
+    assert!(copied < 8000, "staging finished before the gate check");
+    assert_eq!(fixture_processes(&tag), 0);
+    drop(guard);
     host.stop(EngineStopRequest {
         request_id: "stop-during-mcp-snapshot".into(),
         system_start_id: run.receipt.identity.system_start_id.clone(),
