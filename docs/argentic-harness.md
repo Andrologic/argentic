@@ -358,12 +358,44 @@ des racines et maintient le verrou de politique pendant la préparation des
 copies. Il le libère pendant l’exécution de Bash. Avant la publication, il
 prend un nouveau verrou et revérifie la commande et chaque changement.
 
-Le contrôle de publication conserve les empreintes des fichiers au lieu
-de leur contenu initial. Avant chaque écriture, il compare aussi le `ctime`
-et le SHA-256 du fichier hôte. Une écriture d’un autre processus entre ce
-contrôle et le renommage final reste possible, faute de verrou commun. Chaque racine de shell accepte 50 000 entrées et
-256 Mio, avec 8 Mio par fichier source ou publié. Le contrôle périodique
-du shell écrivable applique les mêmes plafonds d’entrées et de taille totale.
+La copie omet les chemins exclus par les fichiers `.gitignore` lisibles ou
+par `shellExcludes`, qui complète les exclusions intégrées comme `target/`,
+`node_modules/` et `.venv/`. Ces chemins sont absents au démarrage. Les fichiers
+que le shell y crée sont temporaires et ne sont jamais publiés. Le résultat
+indique les chemins ignorés à cause de leur taille ou de leur type pendant
+la publication. Les fichiers sources trop volumineux sont omis et signalés.
+
+Si toutes les racines admettent la lecture sans restriction et que la racine
+principale admet l’écriture, les appels partagent un répertoire de compilation
+privé. Linux le monte sur `/scratch`. `ARGENTIC_SCRATCH` fournit son chemin sur
+les deux systèmes et `CARGO_TARGET_DIR` désigne son sous-répertoire `target`.
+Les copies conservent les dates de modification des sources, ce qui permet
+aux compilations incrémentales de réutiliser les fichiers du cache. Seatbelt
+conserve sa liste de commandes système et ses restrictions sur l’exécution
+des fichiers du workspace.
+
+Le shell Linux peut lire l’index, les références et les objets Git d’un dépôt
+SHA-1 standard lorsque la politique permet la lecture de toute la racine.
+Ces métadonnées sont en lecture seule. La configuration et les hooks de
+l’hôte restent privés. Une restriction sur une partie de la racine désactive
+cette vue, car les objets Git peuvent contenir des chemins interdits.
+Linux fournit aussi des fichiers `/etc/passwd` et `/etc/group` synthétiques.
+
+Chaque racine accepte par défaut 50 000 entrées et 512 Mio, avec 32 Mio par
+fichier source ou publié. Les sorties exclues et le répertoire de compilation
+ont chacun un plafond de 4 Gio. La taille maximale d’un fichier produit par
+un processus est de 2 Gio, et le stockage temporaire privé a un plafond de
+2 Gio. L’hôte peut régler ces limites avec `shellStageEntries`, `shellStageMiB`,
+`shellStageFileMiB`, `shellScratchMiB`, `shellFileMiB` et `shellTmpMiB`. Les
+couches utilisateur et projet peuvent les abaisser.
+
+`write` et `apply_patch` créent les parents manquants de leurs destinations
+sous réserve d’une autorisation d’écriture pour chaque répertoire. Le shell
+publie aussi les nouveaux répertoires, même vides. Le contrôle de publication
+conserve les empreintes des fichiers au lieu de leur contenu initial. Avant
+chaque écriture, il compare aussi le `ctime` et le SHA-256 du fichier hôte.
+Une écriture d’un autre processus entre ce contrôle et le renommage final
+reste possible, faute de verrou commun.
 
 Les fournisseurs partagent un client HTTP dont les connexions sont séparées
 par origine. Le client négocie HTTP/2 avec les serveurs compatibles. Chaque
@@ -407,6 +439,12 @@ octets de la conversation et ceux que sa représentation conserve en mémoire.
 | Préparation du dépôt Argentic | 22 ms | 26 ms |
 | Tour scripté | 96 µs | 80 µs |
 | Historique au repos, fixture compressible | 123 108 octets d’historique | 1 083 octets retenus |
+
+La reprise de cette mesure pour les exclusions et le cache de compilation
+a exécuté les deux versions l’une après l’autre sur le même hôte Linux ARM64.
+La médiane passe de 1 106 à 1 058 ms pour les 20 000 fichiers de 10 000 octets,
+et de 73 à 123 ms pour le dépôt Argentic. La mesure porte sur la copie des
+sources, sans la vue Git ni le lancement du shell.
 
 La CI Linux affiche les mesures avec `shell_staging`,
 `scripted_turn_overhead` et `idle_history_round_trips_provider_replay`.
