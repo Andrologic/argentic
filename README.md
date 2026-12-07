@@ -21,7 +21,7 @@ mkdir "$demo/workspace"
 fixtures="$PWD/crates/argentic-runtime/examples/fixtures"
 argentic-host --data "$demo/data" --workspace "$demo/workspace" \
   --source "$fixtures/human-only.json" --policy "$fixtures/policy.json" \
-  --approve-policy "$(shasum -a 256 "$fixtures/policy.json" | cut -d ' ' -f 1)" \
+  --approve-policy "$(sha256sum "$fixtures/policy.json" | cut -d ' ' -f 1)" \
   --stop-on-exit
 ```
 

@@ -556,6 +556,69 @@ pub(crate) fn human_observation_rollback_sql() -> &'static str {
 mod tests {
     use super::*;
 
+    // Existing data directories record these checksums. Editing a migration's
+    // SQL makes every upgraded directory fail with "migration ledger differs",
+    // so a change here must come with a new migration instead.
+    const PINNED_MIGRATION_CHECKSUMS: &[(&str, &str)] = &[
+        (
+            "001-post-042",
+            "222af9120fc510cbf7b350b3e859a7fd3245610241fa9eeb09d096ce2f339373",
+        ),
+        (
+            "002-interruption-clock",
+            "724875f56cd3000cae95427b3034bd21a6372c8ee2a34e9f9abd94d616a80dd3",
+        ),
+        (
+            "003-session-checkpoints",
+            "a7646e430a14feb38ee7e0cb4a620f07b5523873db860808923086cc8492cc96",
+        ),
+        (
+            "004-agent-mcp-http-intents",
+            "4a686c2eed29bec3e3b79d6140e3c750b207c29e962bf9496dc171db3ad9c68b",
+        ),
+        (
+            "005-publication-summaries",
+            "4f2749ca969f2d5455155f329dc25ae90ef2e41c88d314e5d8f6f62e9a0d335b",
+        ),
+        (
+            "006-publication-intents",
+            "0a7e7a8cf7a6f0a6de70169b4899b031a5f567fc7f16b367ccf282314294d725",
+        ),
+        (
+            "007-human-observation",
+            "ba7effc9dcb2a774367656f85fcd58e4933d050c135a3e5df51ab7edc1522260",
+        ),
+        (
+            "008-flow-event-records",
+            "f203b5c8483e700aa51491f62a763c092937a4500816c6e58aea56757d4e7010",
+        ),
+        (
+            "009-clock-checkpoints",
+            "12a7e6ee41ce7b3ed783f0e05bb0df56b95916d8a7cc87d0d4d88a5783cc38a0",
+        ),
+        (
+            "010-human-answer-ids",
+            "52beee1ff25382bf0cdc76a02d044bc93e5e2b0def5593a74c48020e5d436afc",
+        ),
+        (
+            "011-stop-quarantine",
+            "9c1b8b45273fc2c3a0a3f6cd9a222b632698974ca92a579e796343e5a07fd8e4",
+        ),
+    ];
+
+    #[test]
+    fn migration_checksums_are_pinned() {
+        let actual: Vec<(&str, String)> = MIGRATIONS
+            .iter()
+            .map(|migration| (migration.id, migration.checksum()))
+            .collect();
+        let pinned: Vec<(&str, String)> = PINNED_MIGRATION_CHECKSUMS
+            .iter()
+            .map(|(id, checksum)| (*id, checksum.to_string()))
+            .collect();
+        assert_eq!(actual, pinned);
+    }
+
     async fn legacy_file(path: &Path) -> SqlitePool {
         // Keep the legacy fixture independent of the current initializer.
         let pool = connect(options().filename(path).create_if_missing(true))

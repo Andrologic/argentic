@@ -329,33 +329,52 @@ async fn serve<F: Future<Output = persistence::Result<(CommandResult, bool)>>>(
     .await
 }
 
+/// A single retirement attempt may wait on engine deadlines (for example a
+/// 60 s remote MCP call or a 30 s app-server turn confirmation), so a timed
+/// out attempt is retried while the drain is still making progress.
+const DRAIN_ATTEMPT_LIMIT: Duration = Duration::from_secs(10);
+/// Longer than the longest documented engine termination deadline.
+const DRAIN_DEADLINE: Duration = Duration::from_secs(300);
+
 async fn drain_disconnect<F: Future<Output = persistence::Result<()>>>(
     output: &Output,
     shutdown_started: impl Fn() -> bool,
     mut drain: impl FnMut() -> F,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // Give retirement three attempts. A persistent storage or join failure
-    // must release the process lock so another host can recover the run.
+    // Give retirement three attempts after hard errors. A persistent storage
+    // or join failure must release the process lock so another host can
+    // recover the run. Attempts that only time out keep the physical owners
+    // attached and retry until the overall deadline.
     let delays = [
         Duration::ZERO,
         Duration::from_millis(250),
         Duration::from_secs(1),
     ];
-    for (attempt, delay) in delays.into_iter().enumerate() {
-        if !delay.is_zero() {
-            tokio::time::sleep(delay).await;
-        }
-        let error = match tokio::time::timeout(Duration::from_secs(10), drain()).await {
+    let deadline = tokio::time::Instant::now() + DRAIN_DEADLINE;
+    let mut failures = 0;
+    loop {
+        let error = match tokio::time::timeout(DRAIN_ATTEMPT_LIMIT, drain()).await {
             Ok(Ok(())) => {
                 write_final_output(output, Reply::Drained(Drained { drained: true })).await;
                 return Ok(());
             }
-            Ok(Err(error)) => error,
-            Err(_) => {
+            Ok(Err(error)) => {
+                failures += 1;
+                error
+            }
+            Err(_) if tokio::time::Instant::now() < deadline => {
                 persistence::failure("SHUTDOWN_PENDING", "host", "Retirement attempt timed out")
             }
+            Err(_) => {
+                failures = delays.len();
+                persistence::failure(
+                    "SHUTDOWN_PENDING",
+                    "host",
+                    "Retirement did not finish before the drain deadline",
+                )
+            }
         };
-        if attempt + 1 == delays.len() {
+        if failures == delays.len() {
             let message = format!(
                 "Drain failed after {} attempts ({}). Reopen the data directory to inspect interrupted or uncertain runs.",
                 delays.len(), error.code,
@@ -383,8 +402,11 @@ async fn drain_disconnect<F: Future<Output = persistence::Result<()>>>(
             },
             oneshot::channel().0,
         ));
+        let delay = delays[failures];
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
     }
-    unreachable!("the final attempt returns")
 }
 
 fn protocol_error(
@@ -576,6 +598,74 @@ mod output_tests {
         assert_eq!(replies[2]["error"]["code"], "DRAIN_FAILED");
         assert_eq!(replies[2]["retryingDrain"], false);
         assert_eq!(replies[2]["shutdownStarted"], true);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_retirement_keeps_draining_until_it_finishes() {
+        let (output, mut pending) = mpsc::channel::<(Reply, oneshot::Sender<bool>)>(8);
+        let reader = tokio::spawn(async move {
+            let mut replies = Vec::new();
+            while let Some((reply, ack)) = pending.recv().await {
+                replies.push(serde_json::to_value(reply).unwrap());
+                let _ = ack.send(true);
+            }
+            replies
+        });
+        let calls = std::cell::Cell::new(0);
+        let result = drain_disconnect(
+            &output,
+            || true,
+            || {
+                calls.set(calls.get() + 1);
+                let slow = calls.get() <= 6;
+                async move {
+                    if slow {
+                        // Longer than one attempt, as a 60 s MCP reply would be.
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                    }
+                    Ok(())
+                }
+            },
+        )
+        .await;
+        drop(output);
+        result.unwrap();
+        assert_eq!(calls.get(), 7);
+        let replies = reader.await.unwrap();
+        assert!(replies[..6]
+            .iter()
+            .all(|reply| reply["retryingDrain"] == true));
+        assert_eq!(replies[6]["drained"], true);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stuck_retirement_fails_after_the_drain_deadline() {
+        let (output, mut pending) = mpsc::channel::<(Reply, oneshot::Sender<bool>)>(64);
+        let reader = tokio::spawn(async move {
+            let mut replies = Vec::new();
+            while let Some((reply, ack)) = pending.recv().await {
+                replies.push(serde_json::to_value(reply).unwrap());
+                let _ = ack.send(true);
+            }
+            replies
+        });
+        let start = tokio::time::Instant::now();
+        let result = drain_disconnect(
+            &output,
+            || true,
+            || std::future::pending::<persistence::Result<()>>(),
+        )
+        .await;
+        drop(output);
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("Drain failed after 3 attempts"));
+        assert!(start.elapsed() >= DRAIN_DEADLINE);
+        let replies = reader.await.unwrap();
+        let last = replies.last().unwrap();
+        assert_eq!(last["error"]["code"], "DRAIN_FAILED");
+        assert_eq!(last["retryingDrain"], false);
     }
 
     async fn waiting_host(dir: &Path) -> Host {

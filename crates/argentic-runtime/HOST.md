@@ -1195,11 +1195,13 @@ at EOF.
 
 Wait for successful drainage to confirm physical termination. Retry the same
 retirement after a Stop or shutdown waiter deadline. Once shutdown starts,
-admissions stay closed and physical owners stay attached until drainage
-finishes. On disconnect, the host refreshes the active run inventory if a
+admissions stay closed and physical owners stay attached while drainage
+is in progress. On disconnect, the host refreshes the active run inventory if a
 concurrent Start changes it. Three successive inventory changes report
-`SHUTDOWN_ACTIVITY_UNSTABLE`. The CLI allows up to 10 seconds per attempt.
-It retries twice, after 250 milliseconds and then one second. Retry errors
+`SHUTDOWN_ACTIVITY_UNSTABLE`. The CLI allows up to 10 seconds per attempt and keeps retrying attempts that
+only time out, since retirement can wait on engine deadlines such as a 60 s
+remote MCP call, for at most five minutes in total. After a hard error it
+retries twice, after 250 milliseconds and then one second. Retry errors
 carry `retryingDrain: true`. If all attempts fail, it emits a final
 `DRAIN_FAILED` record with `retryingDrain: false` and exits with status 1.
 Reopen the directory to fence old owners and inspect interrupted or
@@ -1382,7 +1384,10 @@ keeps the run inspectable and continues opening other runs. Take a backup
 before investigating the retained Stop evidence. A quarantined run has
 uncertain termination and explicitly refuses Stop. The report
 `{"kind":"argentic.stopRecoveryQuarantined","count":N}` goes to stderr on open.
-A database-level read or write failure still aborts open.
+A database-level read or write failure, or a retained Stop whose capture,
+plan or request no longer decodes, still aborts open. Recovery may already
+have settled some activations of a run before quarantining it. A quarantine
+is permanent: restore a backup to retry recovery.
 
 Upgrade note for work journals. Each transition replays the work's journal
 and requires every recorded receipt to be the one the current engine gives.
