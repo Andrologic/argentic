@@ -2,6 +2,7 @@ use super::*;
 use std::{
     os::unix::fs::{symlink, PermissionsExt},
     path::Path,
+    sync::atomic::{AtomicI32, Ordering},
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -164,18 +165,33 @@ async fn fixture(server: &Server, tag: &str) -> (Fixture, Host, RetainedStart030
     (f, host, run)
 }
 
-fn fixture_processes(tag: &str) -> usize {
+fn fixture_pids(tag: &str) -> impl Iterator<Item = u32> + '_ {
     std::fs::read_dir("/proc")
         .unwrap()
         .flatten()
-        .filter_map(|entry| std::fs::read(entry.path().join("cmdline")).ok())
-        .filter(|command| {
-            command.starts_with(b"/usr/bin/python3\0")
+        .filter_map(move |entry| {
+            let pid = entry.file_name().to_str()?.parse().ok()?;
+            let command = std::fs::read(entry.path().join("cmdline")).ok()?;
+            let tagged = command.starts_with(b"/usr/bin/python3\0")
                 && command
                     .split(|&byte| byte == 0)
-                    .any(|arg| arg == tag.as_bytes())
+                    .any(|arg| arg == tag.as_bytes());
+            tagged.then_some(pid)
         })
-        .count()
+}
+
+fn fixture_processes(tag: &str) -> usize {
+    fixture_pids(tag).count()
+}
+
+fn parent_pid(pid: u32) -> Option<u32> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("PPid:"))?
+        .trim()
+        .parse()
+        .ok()
 }
 
 fn tool_result(request: &Request) -> Value {
@@ -417,34 +433,73 @@ async fn linux_mcp_stdio_renews_network_budgets_and_reports_exhaustion() {
     close(&host).await;
 }
 
-#[tokio::test]
-async fn linux_mcp_stdio_times_out_after_thirty_seconds_and_retires() {
+#[test]
+fn linux_mcp_stdio_survives_blocking_pool_retirement_and_enforces_tool_timeout() {
     if !require_sandbox() {
         return;
     }
-    let mut server = Server::start().await;
-    let tag = uuid::Uuid::new_v4().to_string();
-    let (_f, host, run) = fixture(&server, &tag).await;
-    let request = server.next().await;
-    let started = tokio::time::Instant::now();
-    request.tool("mcp__local__block", json!({}));
-    until(async || fixture_processes(&tag) == 2).await;
-    tokio::time::timeout(Duration::from_secs(40), async {
-        while !server.has_pending_request() {
-            tokio::time::sleep(Duration::from_millis(25)).await;
+    let blocking_tid = Arc::new(AtomicI32::new(0));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .thread_keep_alive(Duration::from_millis(100))
+        .on_thread_start({
+            let blocking_tid = blocking_tid.clone();
+            move || blocking_tid.store(unsafe { libc::gettid() }, Ordering::Relaxed)
+        })
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut server = Server::start().await;
+        let tag = uuid::Uuid::new_v4().to_string();
+        let (_f, host, run) = fixture(&server, &tag).await;
+        let first = server.next().await;
+        let tid = blocking_tid.load(Ordering::Relaxed);
+        assert!(tid > 0);
+        let worker = format!("/proc/self/task/{tid}");
+        until(async || !Path::new(&worker).exists()).await;
+        // The MCP peer is a child of the namespace relay, which Bubblewrap
+        // supervises. A surviving peer alone would also match an orphan.
+        let host_pid = fixture_pids(&tag)
+            .next()
+            .and_then(parent_pid)
+            .and_then(parent_pid)
+            .and_then(parent_pid);
+        assert_eq!(
+            host_pid,
+            Some(std::process::id()),
+            "Bubblewrap supervisor must survive idle blocking thread retirement"
+        );
+
+        let armed = host
+            .engine
+            .flow030()
+            .install_operator_test_hook("mcp.dispatch.timeout_armed");
+        first.tool("mcp__local__block", json!({}));
+        tokio::select! {
+            _ = armed.reached() => {}
+            reply = server.next() => panic!("MCP tool ended before its deadline was armed: {}", tool_result(&reply)),
         }
-    })
-    .await
-    .unwrap();
-    assert!(started.elapsed() >= Duration::from_secs(30));
-    let reply = server.next().await;
-    assert!(tool_result(&reply)
-        .to_string()
-        .contains("Local MCP tool timed out"));
-    assert_eq!(fixture_processes(&tag), 0);
-    submit_done(reply);
-    completed(&finish(&host, &run).await);
-    close(&host).await;
+        until(async || fixture_processes(&tag) == 2).await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(30)).await;
+        tokio::time::resume();
+        armed.release();
+
+        let reply = server.next().await;
+        let result = tool_result(&reply);
+        assert_eq!(result["isError"], true, "{result}");
+        assert_eq!(result["content"][0]["text"], "Local MCP tool timed out", "{result}");
+        assert_eq!(fixture_processes(&tag), 0);
+        reply.tool("mcp__local__snapshot", json!({}));
+        let done = server.next().await;
+        let result = tool_result(&done);
+        assert_eq!(result["content"][0]["text"], "MCP server is unavailable", "{result}");
+        assert_eq!(fixture_processes(&tag), 0);
+        submit_done(done);
+        completed(&finish(&host, &run).await);
+        close(&host).await;
+    });
 }
 
 #[tokio::test]

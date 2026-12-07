@@ -1160,12 +1160,17 @@ impl Bridge {
                 _ => return Some(self.budget_expired(wire)),
             }
         } else if linux {
+            let result = tokio::time::timeout(LINUX_STDIO_TOOL_TIMEOUT, result);
+            #[cfg(test)]
+            self.admission
+                .test_yield("mcp.dispatch.timeout_armed")
+                .await;
             tokio::select! {
                 biased;
                 _ = exhausted.cancelled() => Err(crate::agsdl_host_calls::CallError::new(
                     "MCP_NETWORK_BUDGET", NETWORK_BUDGET_EXHAUSTED,
                 )),
-                result = tokio::time::timeout(LINUX_STDIO_TOOL_TIMEOUT, result) => result
+                result = result => result
                     .unwrap_or_else(|_| Err(crate::agsdl_host_calls::CallError::new(
                         "TIMEOUT", "Local MCP tool timed out",
                     ))),

@@ -13,9 +13,11 @@ use std::{
     io,
     path::{Path, PathBuf},
     process::{ChildStderr, ChildStdin, ChildStdout},
-    sync::Arc,
+    sync::{mpsc, Arc},
+    thread,
     time::Instant,
 };
+use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 pub use super::proxy::ToolNetwork;
@@ -46,8 +48,14 @@ pub struct Command {
 }
 
 pub struct Process {
-    sandbox: linux::launcher::Sandbox,
+    sandbox: Sandbox,
     proxy: Option<Proxy>,
+    // Drop after the sandbox so Bubblewrap can be joined while its parent lives.
+    _launch_thread: mpsc::Sender<()>,
+}
+
+struct Sandbox {
+    process: linux::launcher::Sandbox,
     _roots: Vec<workspace::Snapshot>,
     _assets: Option<tempfile::TempDir>,
 }
@@ -58,7 +66,7 @@ impl Process {
     }
 
     pub fn take_pipes(&mut self) -> io::Result<(ChildStdin, ChildStdout, ChildStderr)> {
-        let child = &mut self.sandbox.supervisor;
+        let child = &mut self.sandbox.process.supervisor;
         let missing = || io::Error::other("Missing MCP stdio pipe");
         Ok((
             child.stdin.take().ok_or_else(missing)?,
@@ -67,10 +75,14 @@ impl Process {
         ))
     }
 
-    pub async fn close(mut self) -> io::Result<()> {
+    pub async fn close(self) -> io::Result<()> {
         tokio::task::spawn_blocking(move || {
-            let sandbox = self.sandbox.close();
-            let proxy = self.proxy.take().map_or(Ok(()), |mut proxy| proxy.join());
+            let mut process = self;
+            let sandbox = process.sandbox.process.close();
+            let proxy = process
+                .proxy
+                .take()
+                .map_or(Ok(()), |mut proxy| proxy.join());
             sandbox.and(proxy)
         })
         .await?
@@ -132,20 +144,36 @@ impl Registry {
             .then(|| Proxy::mcp(registry.clone(), refresh, &cancel))
             .transpose()
             .map_err(|error| error.to_string())?;
-        tokio::task::spawn_blocking(move || {
-            let _guard = live.guard;
-            registry.launch_mcp(
-                command,
-                settings.shell(),
-                &live.policies,
-                proxy,
-                &cancel,
-                before_start,
-            )
-        })
-        .await
-        .map_err(|error| error.to_string())?
-        .map_err(|error| error.to_string())
+        let (ready, launched) = oneshot::channel();
+        let (keep_alive, dropped) = mpsc::channel();
+        // Bubblewrap's --die-with-parent watches the spawning OS thread.
+        // Keep that thread alive for the session, including sandbox cleanup.
+        thread::Builder::new()
+            .name("argentic-mcp".into())
+            .spawn(move || {
+                let sandbox = registry.launch_mcp(
+                    command,
+                    settings.shell(),
+                    &live.policies,
+                    proxy.as_ref(),
+                    &cancel,
+                    before_start,
+                );
+                drop(live.guard);
+                let process = sandbox.map(|sandbox| Process {
+                    sandbox,
+                    proxy,
+                    _launch_thread: keep_alive,
+                });
+                if ready.send(process).is_ok() {
+                    let _ = dropped.recv();
+                }
+            })
+            .map_err(|error| error.to_string())?;
+        launched
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())
     }
 
     fn launch_mcp<Guard>(
@@ -153,10 +181,10 @@ impl Registry {
         command: Command,
         mut limits: ShellSettings,
         live: &[Policy],
-        proxy: Option<Proxy>,
+        proxy: Option<&Proxy>,
         cancel: &CancellationToken,
         before_start: impl FnOnce() -> io::Result<Guard>,
-    ) -> io::Result<Process> {
+    ) -> io::Result<Sandbox> {
         super::super::check_cancel(cancel)?;
         let parent = self
             .shell_staging_directory
@@ -207,15 +235,15 @@ impl Registry {
                 .iter()
                 .map(|argument| self.sandbox_path(Path::new(argument))),
         );
-        let sandbox = linux::launcher::launch(
+        let process = linux::launcher::launch(
             linux::binary().map_err(io::Error::other)?,
             &Filesystem {
                 mounts: &mounts,
                 scratch: None,
                 limits: &limits,
             },
-            proxy.as_ref().map(|proxy| proxy.socket.as_path()),
-            proxy.as_ref(),
+            proxy.map(|proxy| proxy.socket.as_path()),
+            proxy,
             linux::launcher::Options {
                 arguments: &arguments,
                 environment: Some(&command.environment),
@@ -225,9 +253,8 @@ impl Registry {
             cancel,
             before_start,
         )?;
-        Ok(Process {
-            sandbox,
-            proxy,
+        Ok(Sandbox {
+            process,
             _roots: roots,
             _assets: command.assets,
         })
