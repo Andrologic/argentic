@@ -11,6 +11,8 @@
   and permitted `.git/info/exclude` rules before freezing them for publication.
 - The harness guide leads with a local-model quick start. Its reference
   collects settings, provider configuration, tools and the shell sandbox.
+- Document shell command-rule limits and the open AgSDL question about
+  how command text rules apply to descendants.
 - Argentic now includes coding and workspace guidance in the native agent
   prompt. The host can replace or extend the base prompt. Root-level
   repository instructions pass through the confined read policy, with

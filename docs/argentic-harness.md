@@ -52,10 +52,18 @@ Ses défauts expliquent pourquoi on le refait plutôt que de le restaurer :
 | --- | --- |
 | `read`, `write` | `harness` pour `allow`, `sandbox` pour `ask` et `deny`. Le module déclare aussi `read.outside` en mode `sandbox`. |
 | `network` | `sandbox` pour `allow`, `ask` et `deny`. Le proxy réseau peut demander une approbation lorsque le shell vise un hôte soumis à `ask`. |
-| `shell` | `harness`, comparaison du texte complet de chaque sous-commande. |
+| `shell` | `harness`, règles sur le texte soumis. Voir la question de spécification ci-dessous. |
 | `mcp`, `delegate` | `harness`. |
 | `model.effort` | `approximate`. Si le fournisseur refuse le réglage d’effort, la tentative de travail se poursuit sans ce paramètre. |
 | Autres propriétés déclarées | `native`, y compris `resources` (canal d’information distinct des instructions), `planFirst.ask` (verrou appliqué comme une permission), `reviewer.model` et `delivery.steer` (preuve de réception liée au work). |
+
+Les modules déclarent l’effet `shell.deny` comme `harness`. La spécification
+AgSDL 0.4.0 indique qu’un refus ainsi déclaré vaut pour chaque règle de
+l’action, sous réserve de l’exception `match: prefix`. Le sens de cette
+exigence reste à préciser pour le shell. La règle porte-t-elle sur l’action
+soumise au harnais ou aussi sur les commandes que ses descendants
+sélectionnent à l’exécution ?
+[AgSDL, application des permissions](https://github.com/Andrologic/AgSDL/blob/v0.4.0/spec/harnesses.md#permission-enforcement)
 
 Les exigences hors module s’appliquent aussi (`spec/agents.md`, `spec/flow.md`) :
 
@@ -419,6 +427,11 @@ aux noms d’exécutables et aux commandes visibles dans certains lanceurs.
 Il applique les restrictions explicites les plus fortes aux constructions
 opaques reconnues. Les règles de chemin et de réseau du bac à sable
 s’appliquent à tous les descendants.
+
+Cette analyse ne détermine pas de manière fiable quel programme est choisi
+par le transport d’envoi de `git send-email`, par `uv run` ou par un autre
+gestionnaire de paquets. Elle ne reconnaît pas non plus le nom d’origine
+d’un binaire renommé. [Limites des règles de commande](../crates/argentic-harness/REFERENCE.md#command-rules)
 
 La préparation partage avec les outils de recherche les règles confinées
 de `.ignore`, `.gitignore` et, si la politique le permet, `.git/info/exclude`.

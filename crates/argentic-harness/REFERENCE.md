@@ -316,36 +316,6 @@ preset and its zone. When several rules match, the strictest effect wins, in
 the order `deny`, `ask`, `allow`. The registry checks each ceiling separately
 and denies an `ask` without a reviewer.
 
-Shell rules match the original text of each parsed Bash subcommand, including
-its spaces, quoting and redirections. Patterns match the entire text. A `*`
-matches any text, and a final ` *` also matches zero arguments. For example,
-`git push * --force` is a valid pattern. Argentic's module uses AgSDL's text
-matching mode. It rejects invalid Bash syntax.
-
-Shell restrictions also check executable basenames and visible targets of
-wrappers such as `env` and `timeout`. Dynamic command words, inline code,
-known launchers and other constructs that can execute hidden commands take
-the strictest explicit shell `deny` or `ask` in each policy layer.
-
-The classifier treats known interpreters as opaque when they have no script,
-use stdin as the script, or receive a pipe, here-document or here-string.
-An explicit inline Awk or Sed program can still consume piped data. The
-classifier also recognizes Git's command-bearing options and `git am` hooks,
-indirect Bash expansions, and arithmetic that can evaluate variable contents.
-Literal arithmetic and simple C-style loops with a literal counter and a body
-limited to output and status builtins can pass under unrelated rules. Arithmetic
-with other variables stays opaque even after a literal assignment earlier in the
-script. Git author and committer metadata, `GIT_TERMINAL_PROMPT`, and literal
-`GIT_PAGER=cat` or an empty pager are allowed. All `PATH` assignments are opaque.
-
-These are best-effort checks on submitted Bash text. The classifier does
-not resolve renamed executables, track values through the script, or model
-every option spelling, interactive command or program-specific syntax.
-It does not inspect configuration on disk, including Git hooks, or project
-code run by commands such as `make test`, `cargo test`, `npm test` and
-`python3 script.py`. Use sandbox-enforced path and network policy when a
-restriction must hold for every descendant.
-
 The engine can enable `write`, `edit` and `apply_patch` for paths relative to
 the selected root. Edits and patch updates require read and write permission.
 For `edit`, copy the file text without line number prefixes. An ambiguous
@@ -474,6 +444,43 @@ a list of system commands, including curl. Bash starts in the staged workspace a
 other staged roots as `ARGENTIC_DIRECTORY_<index>`. Windows refuses shell at
 qualification. To use file mutations without shell, declare a global `shell`
 denial.
+
+### Command rules
+
+Shell rules match the original text of each parsed Bash subcommand, including
+its spaces, quoting and redirections. Patterns match the entire text. A `*`
+matches any text, and a final ` *` also matches zero arguments. For example,
+`git push * --force` is a valid pattern. Argentic's module uses AgSDL's text
+matching mode. It rejects invalid Bash syntax.
+
+Shell restrictions also check executable basenames and visible targets of
+wrappers such as `env` and `timeout`. Dynamic command words, inline code,
+known launchers and other constructs that can execute hidden commands take
+the strictest explicit shell `deny` or `ask` in each policy layer.
+
+The classifier treats known interpreters as opaque when they have no script,
+use stdin as the script, or receive a pipe, here-document or here-string.
+An explicit inline Awk or Sed program can still consume piped data. The
+classifier also recognizes Git's command-bearing options and `git am` hooks,
+indirect Bash expansions, and arithmetic that can evaluate variable contents.
+Literal arithmetic and simple C-style loops with a literal counter and a body
+limited to output and status builtins can pass under unrelated rules. Arithmetic
+with other variables stays opaque even after a literal assignment earlier in the
+script. Git author and committer metadata, `GIT_TERMINAL_PROMPT`, and literal
+`GIT_PAGER=cat` or an empty pager are allowed. All `PATH` assignments are opaque.
+
+These checks are best effort. They cover command text and recognized syntax.
+Coverage is incomplete for Git configuration and hooks, the mail helper
+selected by Git's `send-email`, commands dispatched by `uv run` or other
+package runners, project scripts and renamed binaries. Filesystem and
+network sandbox restrictions apply to descendants.
+
+Both Argentic modules declare the shell `deny` effect as `harness`.
+AgSDL 0.4.0 says that a `harness` denial holds for every rule of its action,
+outside the specified `match: prefix` exception. Open specification question.
+Does a command-text rule apply to the submitted shell action, or must it
+also identify commands selected at runtime by descendants?
+[AgSDL permission enforcement](https://github.com/Andrologic/AgSDL/blob/v0.4.0/spec/harnesses.md#permission-enforcement)
 
 ### Shell networking
 
