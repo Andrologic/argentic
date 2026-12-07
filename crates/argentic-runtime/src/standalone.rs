@@ -629,16 +629,6 @@ impl Host {
         persistence::decimal(&policy_value.source_revision)?;
         let source_path = std::path::absolute(source).map_err(io_error)?;
         let opened = OpenedSource::open_path(&source_path)?;
-        let document: Value = argentic_core::durable_json::value(opened.authored_json())?;
-        let argentic_only = document["agents"].as_object().is_some_and(|agents| {
-            !agents.is_empty() && agents.values().all(|agent| agent["harness"] == "argentic")
-        });
-        if !argentic_only {
-            api::validate_codex_permissions(
-                &serde_json::to_value(&policy_value.permissions)?,
-                "policy.permissions",
-            )?;
-        }
         let lock_path = data.join("engine.lock");
         let mut lock_options = File::options();
         #[cfg(windows)]
@@ -803,6 +793,12 @@ impl Host {
             let adapter = registered.get(id).expect("harness qualified above");
             if !allowed_harnesses.contains(*id) {
                 return Err(adapter.opt_in_error());
+            }
+            if adapter.adapter_id() == api::CODEX_ADAPTER {
+                api::validate_codex_permissions(
+                    &serde_json::to_value(&inputs.policy.permissions)?,
+                    "policy.permissions",
+                )?;
             }
             supports_approval &= adapter.supports_host_approval();
         }
@@ -2418,11 +2414,9 @@ mod tests {
     }
     #[tokio::test]
     async fn codex_requires_explicit_opt_in_and_other_harnesses_and_calls_stay_refused() {
+        const CODEX: &str = r#"{"contract":"agsdl-0.3.0","id":"optin","agents":{"worker":{"harness":"codex","permissions":"workspace"}},"flow":{"entry":"work","steps":{"work":{"type":"agent","agent":"worker","next":[]}}}}"#;
         for (source, expected) in [
-            (
-                r#"{"contract":"agsdl-0.3.0","id":"optin","agents":{"worker":{"harness":"codex","permissions":"workspace"}},"flow":{"entry":"work","steps":{"work":{"type":"agent","agent":"worker","next":[]}}}}"#,
-                "CODEX_OPT_IN_REQUIRED",
-            ),
+            (CODEX, "CODEX_OPT_IN_REQUIRED"),
             (
                 r#"{"contract":"agsdl-0.3.0","id":"other","agents":{"worker":{"harness":"pi"}},"flow":{"entry":"work","steps":{"work":{"type":"agent","agent":"worker"}}}}"#,
                 "UNSUPPORTED_030_FEATURE",
@@ -2442,6 +2436,31 @@ mod tests {
                 expected
             );
             assert!(host.runs().await.unwrap().is_empty());
+            host.shutdown(&[]).await.unwrap();
+            host.close().await.unwrap();
+        }
+
+        for (source, uses_codex) in [(WAIT, false), (CODEX, true)] {
+            let mut fixture = Fixture::new(source);
+            let mut policy: Value =
+                serde_json::from_slice(&read(&fixture.policy).unwrap()).unwrap();
+            policy["permissions"] = json!({
+                "preset": "workspace",
+                "rules": [{"action": "shell", "effect": "deny"}],
+            });
+            let bytes = serde_json::to_vec(&policy).unwrap();
+            std::fs::write(&fixture.policy, &bytes).unwrap();
+            fixture.digest = digest(&bytes);
+
+            let host = fixture.open().await.unwrap();
+            let preflight = host.preflight(entry().as_ref(), true).await;
+            if uses_codex {
+                let error = preflight.unwrap_err();
+                assert_eq!(error.code, "HARNESS_CAPABILITY");
+                assert_eq!(error.pointer, "policy.permissions");
+            } else {
+                preflight.unwrap();
+            }
             host.shutdown(&[]).await.unwrap();
             host.close().await.unwrap();
         }
@@ -3128,11 +3147,7 @@ mod tests {
                 }) => panic!("Stop reached its reply before the commit hook: {result:?}"),
             }
         }
-        for contract in [
-            argentic_core::AGSDL_040,
-            argentic_core::RUN_INPUT_PROTOTYPE,
-            argentic_core::AGSDL_050,
-        ] {
+        for &contract in argentic_core::SUPPORTED_CONTRACTS {
             verify_reopened_approval_stop(contract, CHILD).await;
         }
     }
@@ -3167,6 +3182,18 @@ mod tests {
             .await
             .unwrap();
         pool.close().await;
+        if !argentic_core::uses_040_flow(contract) {
+            let host = f.open().await.unwrap();
+            let interrupted: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM engine_flow030_interruptions")
+                    .fetch_one(&host.pool)
+                    .await
+                    .unwrap();
+            assert_eq!(interrupted, 1, "{contract}");
+            host.shutdown(&[]).await.unwrap();
+            host.close().await.unwrap();
+            return;
+        }
         assert_eq!(f.open().await.err().unwrap().code, "STORAGE");
         let pool = crate::sqlite::open_file(&path).await.unwrap();
         sqlx::query("UPDATE engine_flow030_owners SET generation=?")

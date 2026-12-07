@@ -9,6 +9,9 @@
   files. Network approvals and budgets apply per tool call. Live permission
   revocation can discard an in-flight reply. Servers stay alive when Tokio
   retires idle blocking threads.
+- The runtime groups its AgSDL host code by responsibility. Stop recovery uses
+  the core's edition rules. The standalone host checks Codex-specific
+  permissions during preparation when the run uses the Codex executor.
 - Argentic now includes coding and workspace guidance in the native agent
   prompt. The host can replace or extend the base prompt. Root-level
   repository instructions pass through the confined read policy, with

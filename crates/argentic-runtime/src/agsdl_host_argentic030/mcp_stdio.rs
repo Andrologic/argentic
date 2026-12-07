@@ -1,7 +1,8 @@
 use super::admission::compile_layer;
 use crate::{
-    agsdl_host_call_executor030::stage_linux_mcp_assets,
-    agsdl_host_calls::{raw_mcp, CallError},
+    engine::calls::executor::stage_linux_mcp_assets,
+    engine::calls::native::{raw_mcp, CallError},
+    engine::flow::operator::AgentOperator030,
     host::{HostContext, HostPolicyLease, ProjectPolicyLease},
     permissions::{
         normalize_requested, requested_may_equip_mcp, Action, NormalizedPolicy, PathContext,
@@ -81,7 +82,7 @@ impl Launcher {
         policy_digest: String,
         guards: PolicyGuards,
         cancel: CancellationToken,
-        admission: crate::agsdl_host_flow030::operator030::AgentOperator030,
+        admission: AgentOperator030,
     ) -> Result<raw_mcp::Session, CallError> {
         let raw_mcp::ServerTransport::Stdio(config) = &mut captured.transport else {
             return Err(CallError::transport("Expected a captured stdio MCP server"));
