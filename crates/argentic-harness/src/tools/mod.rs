@@ -757,6 +757,46 @@ impl Registry {
         output
     }
 
+    /// List visible names in root zero under the supplied live policy lease.
+    pub async fn workspace_names(
+        self: &Arc<Self>,
+        policy: DispatchPolicy,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Vec<String>>, String> {
+        let root = &self.roots[0];
+        if self.live_path_effect(&policy, root, Action::Read, &root.path) != Effect::Allow {
+            return Ok(None);
+        }
+        let registry = self.clone();
+        let cancel = cancel.clone();
+        tokio::task::spawn_blocking(move || {
+            let scan = registry
+                .scan(
+                    &registry.roots[0],
+                    Path::new(""),
+                    &Search::List,
+                    false,
+                    &cancel,
+                    &policy,
+                )
+                .map_err(|error| error.to_string())?;
+            // Omit the overview if the scan or its ignore rules were incomplete.
+            if !scan.notice.is_empty() {
+                return Ok(None);
+            }
+            let mut names: Vec<_> = scan
+                .results
+                .records
+                .into_iter()
+                .map(|record| record.0)
+                .collect();
+            names.sort_unstable();
+            Ok(Some(names))
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+
     pub(crate) async fn execute(
         self: &Arc<Self>,
         call: ToolCall,
@@ -965,7 +1005,13 @@ impl Registry {
             let scan = self
                 .scan(root, path, &search, args.include_ignored, cancel, policy)
                 .map_err(|error| error.to_string())?;
-            (scan.text, None, scan.notice)
+            (
+                scan.results
+                    .render(cancel)
+                    .map_err(|error| error.to_string())?,
+                None,
+                scan.notice,
+            )
         };
         check_cancel(cancel).map_err(|error| error.to_string())?;
         output
@@ -1173,7 +1219,7 @@ impl Registry {
             notices.push(format!("[No glob matches. {GLOB_HINT}]"));
         }
         Ok(ScanResult {
-            text: results.render(cancel)?,
+            results,
             notice: notices.join("\n"),
         })
     }
@@ -1507,7 +1553,7 @@ impl GrepSearch {
 }
 
 struct ScanResult {
-    text: String,
+    results: ScanResults,
     notice: String,
 }
 
@@ -1744,11 +1790,15 @@ mod tests {
         };
 
         let complete = scan(50);
-        assert_eq!(complete.text.lines().count(), 64);
+        let cancel = CancellationToken::new();
+        assert_eq!(
+            complete.results.render(&cancel).unwrap().lines().count(),
+            64
+        );
         assert!(complete.notice.is_empty(), "{}", complete.notice);
 
         let partial = scan(100);
-        assert!(partial.text.lines().count() < 64);
+        assert!(partial.results.render(&cancel).unwrap().lines().count() < 64);
         assert!(partial
             .notice
             .contains("5-second ignore rule matching backstop reached"));

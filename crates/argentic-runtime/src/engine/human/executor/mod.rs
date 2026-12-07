@@ -99,7 +99,7 @@ impl RuntimeClock030 for HumanClockRuntime030 {
     }
     fn tick(&self) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
-            let result = async {
+            let result: Result<()> = async {
                 let host = self.app.clone();
                 let broker = host
                     .flow030()
@@ -122,7 +122,7 @@ impl RuntimeClock030 for HumanClockRuntime030 {
                 Ok(())
             }
             .await;
-            if result.is_err() {
+            if result.as_ref().is_err_and(|error| error.code != "STORAGE") {
                 let state: String = sqlx::query_scalar("SELECT state_json FROM engine_flow030_runs WHERE system_id=? AND invocation_id=?")
                     .bind(&self.identity.system_start_id).bind(&self.identity.flow_invocation_id).fetch_one(&self.pool).await?;
                 let state: crate::persistence::flow030::FlowState030 =

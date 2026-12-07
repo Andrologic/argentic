@@ -198,6 +198,30 @@ pub(crate) async fn has_clock_checkpoints(db: &mut SqliteConnection) -> Result<b
     .await
 }
 
+// Embedded hosts run this at startup, before any work or clock tick can read
+// the schema. Standalone pools get these tables from the migration ledger.
+pub(crate) async fn prepare_argentic_publication(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    let mut connection = pool.acquire().await?;
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN (
+            'engine_argentic_publication_intents', 'engine_argentic_publication_summaries'
+         )",
+    )
+    .fetch_one(&mut *connection)
+    .await?;
+    if count != 2 {
+        let mut tx = connection.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query(ARGENTIC_PUBLICATION_INTENTS_SCHEMA)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(ARGENTIC_PUBLICATION_SUMMARIES_SCHEMA)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+    }
+    Ok(())
+}
+
 pub(crate) async fn has_human_observation(db: &mut SqliteConnection) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='engine_human_observation')",
