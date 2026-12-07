@@ -37,7 +37,8 @@ def probe(port):
         "denied_network": denied_code,
         "denied_dispatched": pathlib.Path("/tmp/denied-called").exists(),
         "host_env": "ARGENTIC_REQUIRE_LANDLOCK" in os.environ,
-        "snapshot_entries": [name for name in ("link", ".git", ".macro", "auth.json")
+        "snapshot_entries": [name for name in ("link", ".git", ".macro", "auth.json",
+                                                ".ignore", "ignored")
                              if os.path.lexists(name)],
         "shm_capacity": shm.f_frsize * shm.f_blocks,
     }
@@ -116,6 +117,7 @@ fn local_document(tag: &str) -> Value {
         {"action":"network","match":"127.0.0.1","effect":"allow"},
         {"action":"network","match":"127.0.0.2","effect":"deny"},
         {"action":"read","match":"restricted","effect":"deny"},
+        {"action":"read","match":".ignore","effect":"deny"},
         {"action":"mcp","match":"local/*","effect":"allow"},
         {"action":"mcp","match":"local/denied","effect":"deny"}
     ]});
@@ -129,6 +131,9 @@ async fn unstarted_fixture(server: &Server, tag: &str) -> (Fixture, Host) {
         ("peer.py", PEER),
         ("allowed", "workspace-read"),
         ("restricted", "hidden"),
+        (".ignore", "allowed\n"),
+        (".gitignore", "ignored\n"),
+        ("ignored", "excluded from the snapshot"),
     ] {
         std::fs::write(f.workspace.join(name), contents).unwrap();
     }

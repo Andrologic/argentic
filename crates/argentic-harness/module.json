@@ -120,6 +120,7 @@
       "maxTurnBytes": {
         "type": "integer"
       },
+      "shellGit": { "type": "boolean", "description": "Enable the synthetic Git baseline for Linux checkouts. Defaults to true. A lower layer cannot re-enable it." },
       "shellStageEntries": { "type": "integer", "minimum": 1, "description": "Maximum entries per staged root or scratch tree." },
       "shellStageMiB": { "type": "integer", "minimum": 1, "description": "Maximum MiB per staged workspace root." },
       "shellStageFileMiB": { "type": "integer", "minimum": 1, "description": "Maximum MiB per regular file copied or published." },

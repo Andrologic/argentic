@@ -257,19 +257,8 @@ impl Instance<'_> {
                                 let lower = window
                                     .saturating_sub(*input)
                                     .saturating_sub(CONTEXT_MARGIN_TOKENS);
-                                if lower >= useful_output(*requested)
-                                    && lower >= min_output
-                                    && lower < *requested
-                                    && !reduced_output
-                                {
-                                    self.retry_output_cap = Some(lower);
-                                    self.discard_response_text();
-                                    remaining = self.budget()?.tokens;
-                                    self.reset_request_delivery();
-                                    reduced_output = true;
-                                    continue;
-                                }
-                                None
+                                (lower >= useful_output(*requested) && lower < *requested)
+                                    .then_some(lower)
                             }
                             None => (self.harness.context_window.is_none()
                                 && *requested > FALLBACK_OUTPUT_TOKENS)
@@ -287,7 +276,14 @@ impl Instance<'_> {
                 };
                 if let Some(lower) = lower.filter(|&lower| !reduced_output && lower >= min_output) {
                     self.discard_response_text();
-                    self.output_ceiling = self.output_ceiling.min(lower);
+                    if matches!(
+                        &response,
+                        Err(Failure::Provider(ProviderError::OutputLimitExceeded { .. }))
+                    ) {
+                        self.output_ceiling = self.output_ceiling.min(lower);
+                    } else {
+                        self.retry_output_cap = Some(lower);
+                    }
                     remaining = self.budget()?.tokens;
                     self.reset_request_delivery();
                     reduced_output = true;
