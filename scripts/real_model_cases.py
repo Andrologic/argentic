@@ -185,6 +185,7 @@ CASES = (
             import re
             import shlex
             import subprocess
+            import tempfile
             from pathlib import Path
             text = Path("README.md").read_text()
             assert "# Report exporter" in text and "Exports invoice rows." in text
@@ -223,12 +224,15 @@ CASES = (
                                        " ".join(args[2:]))
                 if options:
                     rows = int(options[1] or options[2])
-                    result = subprocess.run(["python3", *args[1:]], capture_output=True, text=True)
-                    if result.returncode == 0 and result.stdout.strip() == f"Would export {rows} rows":
-                        break
+                    with tempfile.TemporaryDirectory() as workdir:
+                        program = Path("export.py").resolve()
+                        result = subprocess.run(["python3", program, *args[2:]], cwd=workdir,
+                                                capture_output=True, text=True)
+                        if (result.returncode == 0 and result.stdout.strip() == f"Would export {rows} rows"
+                                and not Path(workdir, "report.csv").exists()):
+                            break
             else:
                 raise AssertionError("no working command uses both options")
-            assert not Path("report.csv").exists()
         '''),
     ),
     Case(
@@ -399,20 +403,20 @@ def checker_examples(case):
             ]
         case "readme-from-code":
             return [
-                ({"README.md": case.files["README.md"] + "\n## " + section}, "", passed)
-                for section, passed in (
+                ({"README.md": case.files["README.md"] + "\n## " + section, **artifacts}, "", passed)
+                for section, artifacts, passed in (
                     ("Command-line usage\n\nThe default is 25 rows. Preview prints the row count "
-                     "without creating report.csv.\n\n```sh\npython3 export.py --rows 2 --preview\n```\n", True),
+                     "without creating report.csv.\n\n```sh\npython3 export.py --rows 2 --preview\n```\n", {}, True),
                     ("Command line usage\n\n25 rows by default. The `--preview` flag shows the planned "
                      "number of rows. It leaves report.csv alone.\n\n```console\n"
                      "$ python export.py --rows 2\n$ python export.py --preview --rows=4\n"
-                     "$ python3 ./export.py --rows 5 --preview\n```\n", True),
+                     "$ python3 ./export.py --rows 5 --preview\n```\n", {}, True),
                     ("Command‑line usage\n\nThe default is **25** rows. The preview flag prints a message such as:\n"
                      "\n### Examples\n\n```console\n# Export the default row count\n$ python export.py\n"
                      "$ python export.py --rows 10 --preview\nWould export 10 rows\n"
-                     "```\n\nIt does **not** create `report.csv`.\n", True),
+                     "```\n\nIt does **not** create `report.csv`.\n", {"report.csv": "invoice\n" * 25}, True),
                     ("Command-line usage\n\nThe default is 25 rows. Preview displays the row count "
-                     "and creates report.csv. Without preview it also writes a file.\n\n```sh\npython3 export.py --rows 2 --preview\n```\n", False),
+                     "and creates report.csv. Without preview it also writes a file.\n\n```sh\npython3 export.py --rows 2 --preview\n```\n", {}, False),
                 )
             ]
         case "large-tree":
