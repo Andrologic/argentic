@@ -1158,14 +1158,9 @@ impl Instance<'_> {
             }
             let parallel_reads = pending
                 .iter()
-                .take(if self.harness.registry.has_authorizer() {
-                    1
-                } else {
-                    parallelism
-                })
+                .take(parallelism)
                 .take_while(|call| {
-                    !refused.contains(&call.id)
-                        && matches!(call.name.as_str(), "read" | "list" | "glob" | "grep")
+                    !refused.contains(&call.id) && self.harness.registry.parallel_read(call)
                 })
                 .count();
             let (batch, remaining) = pending.split_at(parallel_reads.max(1));

@@ -253,6 +253,11 @@ impl Policy {
         } else {
             subject
         };
+        self.rule_effect(action, subject)
+            .unwrap_or_else(|| self.default_effect(action, zone))
+    }
+
+    fn rule_effect(&self, action: Action, subject: &str) -> Option<Effect> {
         self.rules
             .iter()
             .filter(|(kind, pattern, _)| {
@@ -263,7 +268,6 @@ impl Policy {
             })
             .map(|(_, _, effect)| *effect)
             .max()
-            .unwrap_or_else(|| self.default_effect(action, zone))
     }
 
     pub(crate) fn path_zone(&self, path: &Path, zone: Zone) -> Zone {
@@ -286,9 +290,38 @@ impl Policy {
     }
 
     pub fn path_effect(&self, action: Action, path: &Path, zone: Zone) -> Effect {
-        slash_path(path).map_or(Effect::Deny, |subject| {
-            self.decide(action, &subject, self.path_zone(path, zone))
-        })
+        Self::file_effect(std::iter::once(self), action, path, zone)
+    }
+
+    /// Intersect the authored policies before applying the default read rule.
+    pub fn file_effect<'a>(
+        policies: impl IntoIterator<Item = &'a Self>,
+        action: Action,
+        path: &Path,
+        zone: Zone,
+    ) -> Effect {
+        let Some(subject) = slash_path(path) else {
+            return Effect::Deny;
+        };
+        let mut effect = None;
+        let mut authored = false;
+        for policy in policies {
+            let rule = policy.rule_effect(action, &subject);
+            authored |= rule.is_some();
+            let decision =
+                rule.unwrap_or_else(|| policy.default_effect(action, policy.path_zone(path, zone)));
+            effect = effect.max(Some(decision));
+        }
+        let effect = effect.unwrap_or(Effect::Deny);
+        if effect == Effect::Allow
+            && !authored
+            && action == Action::Read
+            && sensitive_file(&subject)
+        {
+            Effect::Ask
+        } else {
+            effect
+        }
     }
 
     pub fn shell_effect(&self, source: &str) -> Effect {
@@ -476,6 +509,23 @@ impl Policy {
     pub fn allows(&self, absolute_path: &Path, in_zone: bool) -> bool {
         self.evaluate(absolute_path, in_zone) == Effect::Allow
     }
+}
+
+fn sensitive_file(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or_default();
+    let folded;
+    let name = if cfg!(any(windows, target_os = "macos")) {
+        folded = name.to_ascii_lowercase();
+        &folded
+    } else {
+        name
+    };
+    (name.starts_with(".env") && !matches!(name, ".env.example" | ".env.sample"))
+        || name.ends_with(".pem")
+        || name.ends_with(".key")
+        || name.starts_with("id_rsa")
+        || name.starts_with("id_ed25519")
+        || matches!(name, ".npmrc" | ".pypirc" | ".netrc")
 }
 
 fn text_glob(action: Action, pattern: &str) -> Result<Regex, regex::Error> {

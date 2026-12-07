@@ -164,6 +164,174 @@ async fn reads_and_submits_a_valid_result() {
     assert!(!report.physical_end.forced());
 }
 
+#[tokio::test]
+async fn authorized_reads_overlap_while_asks_and_mutations_stay_ordered() {
+    struct Review {
+        reads: tokio::sync::Barrier,
+        approved: Mutex<Vec<String>>,
+        path: std::path::PathBuf,
+    }
+
+    #[async_trait]
+    impl Authorizer for Review {
+        async fn approve(
+            &self,
+            call: &ToolCall,
+            _: Approval<'_>,
+            _: &CancellationToken,
+        ) -> Result<bool, String> {
+            tokio::task::yield_now().await;
+            self.approved.lock().unwrap().push(call.id.clone());
+            Ok(true)
+        }
+
+        async fn revalidate_files(
+            &self,
+            call: &ToolCall,
+            _: &[Approval<'_>],
+        ) -> Result<Box<dyn Send + Sync>, String> {
+            match call.id.as_str() {
+                "early-a" | "early-b" => {
+                    self.reads.wait().await;
+                }
+                "ask-a" => assert_eq!(*self.approved.lock().unwrap(), ["ask-a"]),
+                "ask-b" | "write" => assert_eq!(*self.approved.lock().unwrap(), ["ask-a", "ask-b"]),
+                "late" => assert_eq!(std::fs::read_to_string(&self.path).unwrap(), "after write"),
+                id => panic!("unexpected dispatch {id}"),
+            }
+            Ok(Box::new(()))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    for path in ["file", "review-a", ".env.local"] {
+        std::fs::write(root.join(path), "before write").unwrap();
+    }
+    let rules = [Rule {
+        action: Action::Read,
+        effect: Effect::Ask,
+        pattern: Some("review-*".into()),
+    }];
+    let policy =
+        ReadPolicy::compile_rules(&root, None, Some(Preset::Workspace), None, &rules).unwrap();
+    let registry = Registry::new(std::slice::from_ref(&root), policy, json!(true))
+        .unwrap()
+        .with_writes()
+        .with_authorizer(Arc::new(Review {
+            reads: tokio::sync::Barrier::new(2),
+            approved: Mutex::default(),
+            path: root.join("file"),
+        }));
+    let provider = scripted(vec![
+        vec![
+            call("early-a", "read", json!({"path":"file"})),
+            call("early-b", "list", json!({})),
+            call("ask-a", "read", json!({"path":"review-a"})),
+            call("ask-b", "read", json!({"path":".env.local"})),
+            call(
+                "write",
+                "write",
+                json!({"path":"file","content":"after write"}),
+            ),
+            call("late", "read", json!({"path":"file"})),
+            end(Finish::ToolCalls),
+        ],
+        vec![end(Finish::Stop)],
+    ]);
+    let harness = Harness::new(Arc::new(provider), Arc::new(registry), Settings::default());
+    let trace = Trace::default();
+    let (_, steer) = mpsc::channel(1);
+    let report = tokio::time::timeout(
+        Duration::from_secs(5),
+        harness.run(work(false), &trace, steer, CancellationToken::new()),
+    )
+    .await
+    .unwrap();
+    assert!(report.outcome.is_ok(), "{:?}", report.outcome);
+    let events = trace.0.lock().unwrap();
+    let ids: Vec<_> = events
+        .iter()
+        .map(|event| event.split_once(' ').unwrap().0)
+        .collect();
+    assert_eq!(
+        ids,
+        ["early-a", "early-b", "ask-a", "ask-b", "write", "late"]
+    );
+    assert!(events[0].contains("before write"));
+    assert!(events[5].contains("after write"));
+}
+
+#[tokio::test]
+async fn dynamic_tool_definitions_are_reused_until_the_catalogue_changes() {
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct Catalogue {
+        revision: AtomicU64,
+        listings: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl Extensions for Catalogue {
+        fn definitions(&self) -> Vec<argentic_harness::providers::ToolDefinition> {
+            self.listings.fetch_add(1, Ordering::Relaxed);
+            vec![argentic_harness::providers::ToolDefinition {
+                name: "discover".into(),
+                description: "Updates an extension schema once.".into(),
+                parameters: json!({"title": self.definition_revision()}),
+            }]
+        }
+
+        fn definitions_change_between_turns(&self) -> bool {
+            true
+        }
+
+        fn definition_revision(&self) -> Option<u64> {
+            Some(self.revision.load(Ordering::Relaxed))
+        }
+
+        async fn execute(
+            &self,
+            _: &ToolCall,
+            _: &CancellationToken,
+            _: &ToolOutput,
+        ) -> Result<Page, String> {
+            self.revision.store(1, Ordering::Relaxed);
+            Ok(Page {
+                text: "ready".into(),
+                next_cursor: None,
+                overflow: None,
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let policy = ReadPolicy::compile(&root, None, Some(Preset::ReadOnly), None, &[]).unwrap();
+    let catalogue = Arc::new(Catalogue::default());
+    let registry = Registry::new(&[root], policy, json!(true))
+        .unwrap()
+        .with_extensions(Vec::new(), catalogue.clone())
+        .unwrap();
+    let provider = scripted(vec![
+        vec![call("first", "list", json!({})), end(Finish::ToolCalls)],
+        vec![
+            call("discover", "discover", json!({})),
+            end(Finish::ToolCalls),
+        ],
+        vec![call("later", "list", json!({})), end(Finish::ToolCalls)],
+        vec![end(Finish::Stop)],
+    ]);
+    let harness = Harness::new(Arc::new(provider), Arc::new(registry), Settings::default());
+    let (_, steer) = mpsc::channel(1);
+    let report = harness
+        .run(work(false), &(), steer, CancellationToken::new())
+        .await;
+    assert!(report.outcome.is_ok(), "{:?}", report.outcome);
+    assert_eq!(catalogue.listings.load(Ordering::Relaxed), 2);
+}
+
 #[derive(Default)]
 struct Requests(Mutex<Vec<Vec<Message>>>);
 

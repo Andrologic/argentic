@@ -7,7 +7,7 @@ use super::super::{
     private_project_path, relative_path, Root, MAX_DEPTH,
 };
 use super::ignore::Excludes;
-use crate::config::ShellSettings;
+use crate::{config::ShellSettings, policy::Action};
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt, OsMetadataExt};
 use cap_std::{
     ambient_authority,
@@ -119,6 +119,7 @@ impl Notices {
 pub(super) struct Snapshot {
     staging: tempfile::TempDir,
     original: Original,
+    links: BTreeMap<PathBuf, PathBuf>,
     directories: BTreeMap<PathBuf, Target>,
     incomplete_directories: BTreeSet<PathBuf>,
     pub(super) excludes: Excludes,
@@ -161,6 +162,7 @@ impl Snapshot {
         ignore_files.use_shell_limits(limits.stage_file_bytes);
         let mut notices = Notices::default();
         let mut directories = BTreeMap::new();
+        let mut links = BTreeMap::new();
         let mut incomplete_directories = BTreeSet::new();
         let (original, cutoff) = std::thread::scope(|scope| {
             let workers = std::thread::available_parallelism()
@@ -219,6 +221,7 @@ impl Snapshot {
                 cancel,
                 limits,
                 ignore_files: Some(&mut ignore_files),
+                absolute_alias: None,
             }
             .run(&mut excludes, |path, entry| match entry {
                 Entry::Directory(parent, opened) => {
@@ -237,6 +240,10 @@ impl Snapshot {
                 Entry::File(file, opened, parent) => send
                     .send((path.to_owned(), file, opened, parent.clone()))
                     .map_err(|_| io::Error::other("Shell workspace copy workers stopped")),
+                Entry::Link(target) => {
+                    links.insert(path.to_owned(), target);
+                    Ok(())
+                }
                 Entry::Excluded | Entry::Hidden => {
                     mark_incomplete(path, &mut incomplete_directories);
                     Ok(())
@@ -280,9 +287,25 @@ impl Snapshot {
             }
             notices.staging_cutoff = Some(reason);
         }
+        // A readable target can still be absent from the staged view due to
+        // exclusions or staging limits. Materialize links after the file copies.
+        let mut staged_links = BTreeMap::new();
+        for (path, target) in links {
+            check_cancel(cancel)?;
+            if !staging.path().join(&target).exists() {
+                mark_incomplete(&path, &mut incomplete_directories);
+                continue;
+            }
+            std::os::unix::fs::symlink(
+                confined::relative_link(&path, &target),
+                staging.path().join(&path),
+            )?;
+            staged_links.insert(path, target);
+        }
         Ok(Self {
             staging,
             original,
+            links: staged_links,
             directories,
             incomplete_directories,
             excludes,
@@ -308,14 +331,17 @@ impl Snapshot {
         root: &Root,
         limits: &ShellSettings,
         cancel: &CancellationToken,
-        allowed: impl Fn(&Path) -> bool,
+        absolute_alias: Option<&Path>,
+        allowed: impl Fn(&Path, Action) -> bool,
     ) -> io::Result<Vec<Change>> {
+        let writable = |path: &Path| allowed(path, Action::Read) && allowed(path, Action::Write);
         let path = self.staging.path().canonicalize()?;
         let staging = Root {
             directory: Dir::open_ambient_dir(&path, ambient_authority())?,
             path,
         };
         let mut changes = Vec::new();
+        let mut new_links = BTreeMap::new();
         let mut directories = Directories::default();
         let mut skipped = BTreeSet::new();
         let mut present_directories = BTreeSet::new();
@@ -325,6 +351,7 @@ impl Snapshot {
             cancel,
             limits,
             ignore_files: None,
+            absolute_alias,
         }
         .run(&mut self.excludes, |path, entry| {
             if path
@@ -332,6 +359,14 @@ impl Snapshot {
                 .skip(1)
                 .any(|parent| skipped.contains(parent))
             {
+                return Ok(());
+            }
+            if let Some(old) = self.links.remove(path) {
+                if !matches!(&entry, Entry::Link(target) if target == &old) {
+                    skipped.insert(path.to_owned());
+                    self.notices
+                        .discard(path, "changes to an existing symlink are unsupported");
+                }
                 return Ok(());
             }
             let (mut file, opened) = match entry {
@@ -342,7 +377,7 @@ impl Snapshot {
                         present_directories.insert(path.to_owned());
                         None
                     } else {
-                        if !allowed(path) {
+                        if !writable(path) {
                             return Err(denied());
                         }
                         if directories.destination_is_occupied(root, path)? {
@@ -369,6 +404,18 @@ impl Snapshot {
                     return Ok(());
                 }
                 Entry::Hidden => return Ok(()),
+                Entry::Link(target) => {
+                    if self.original.contains_key(path) || self.directories.contains_key(path) {
+                        skipped.insert(path.to_owned());
+                        self.notices.discard(
+                            path,
+                            "replacing an existing entry with a symlink is unsupported",
+                        );
+                    } else {
+                        new_links.insert(path.to_owned(), target);
+                    }
+                    return Ok(());
+                }
                 Entry::File(file, opened, _) => (file, opened),
             };
             if self.directories.contains_key(path) {
@@ -388,7 +435,7 @@ impl Snapshot {
             }) {
                 return Ok(());
             }
-            if !allowed(path) {
+            if !writable(path) {
                 return Err(denied());
             }
             let target = match original {
@@ -419,11 +466,38 @@ impl Snapshot {
             if path.ancestors().any(|parent| skipped.contains(parent)) {
                 continue;
             }
-            if !allowed(&path) {
+            if !writable(&path) {
                 return Err(denied());
             }
             old.target.revalidate(root)?;
             changes.push(old.target.bytes(None));
+        }
+        for path in std::mem::take(&mut self.links).into_keys() {
+            skipped.insert(path.clone());
+            self.notices
+                .discard(&path, "removing an existing symlink is unsupported");
+        }
+        let mut links = Vec::new();
+        for (path, target) in new_links {
+            if !writable(&path) || !allowed(&target, Action::Read) {
+                skipped.insert(path.clone());
+                self.notices
+                    .discard(&path, "symlink path or target is restricted");
+                continue;
+            }
+            if target.ancestors().any(|parent| skipped.contains(parent))
+                || directories.destination_is_occupied(root, &path)?
+            {
+                skipped.insert(path.clone());
+                self.notices.discard(
+                    &path,
+                    "symlink destination is occupied or its target was skipped",
+                );
+                continue;
+            }
+            let destination = directories.target(root, path)?;
+            destination.require_absent()?;
+            links.push(destination.symlink(target));
         }
         for path in &skipped {
             mark_incomplete(path, &mut self.incomplete_directories);
@@ -443,14 +517,14 @@ impl Snapshot {
                     .discard(&path, "directory may still contain unstaged entries");
                 continue;
             }
-            if !allowed(&path) {
+            if !writable(&path) {
                 return Err(denied());
             }
             target.revalidate(root)?;
             changes.push(target.remove_directory());
             self.notices.removed_directories += 1;
         }
-        Ok(directories.changes().chain(changes).collect())
+        Ok(directories.changes().chain(changes).chain(links).collect())
     }
 }
 
@@ -838,6 +912,7 @@ impl<'a> Budget<'a> {
 enum Entry<'a> {
     Directory(&'a Metadata, Metadata),
     File(File, Metadata, &'a Metadata),
+    Link(PathBuf),
     Skipped(&'static str),
     Excluded,
     Hidden,
@@ -848,6 +923,7 @@ struct Walk<'a, 'rules> {
     cancel: &'a CancellationToken,
     limits: &'a ShellSettings,
     ignore_files: Option<&'a mut IgnoreFiles<'rules>>,
+    absolute_alias: Option<&'a Path>,
 }
 
 impl Walk<'_, '_> {
@@ -980,6 +1056,23 @@ impl Walk<'_, '_> {
                 }
                 usage.bytes(opened.len(), self.limits.stage_bytes, "")?;
                 visit(&path, Entry::File(file, opened, parent_metadata))?;
+            } else if kind.is_symlink() {
+                let mut restricted = false;
+                let resolved =
+                    confined::resolve_links(root, &path, self.absolute_alias, |target| {
+                        let allowed = !private_project_path(&root.path, &root.absolute(target))
+                            && self
+                                .ignore_files
+                                .as_ref()
+                                .is_none_or(|source| source.can_read(target));
+                        restricted |= !allowed;
+                        allowed
+                    });
+                match resolved {
+                    Ok((target, _)) => visit(&path, Entry::Link(target))?,
+                    Err(_) if restricted => visit(&path, Entry::Hidden)?,
+                    Err(_) => visit(&path, Entry::Skipped("symlink or special file"))?,
+                }
             } else {
                 visit(&path, Entry::Skipped("symlink or special file"))?;
             }
@@ -1045,6 +1138,7 @@ mod tests {
             cancel: &CancellationToken::new(),
             limits: &limits,
             ignore_files: None,
+            absolute_alias: None,
         }
         .run(
             &mut Excludes::new(&[], limits.stage_entries).unwrap(),
@@ -1078,6 +1172,125 @@ mod tests {
         remove_temp_dir(staging)?;
         assert!(!path.exists());
         assert!(outside.path().is_dir());
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_keeps_authorized_links_and_filters_secret_targets() -> io::Result<()> {
+        use crate::policy::{Effect, Policy, Preset, Rule};
+        use crate::tools::Registry;
+        use std::os::unix::fs::symlink;
+
+        let fixture = tempfile::tempdir()?;
+        let path = fixture.path().canonicalize()?.join("workspace");
+        fs::create_dir_all(path.join("src"))?;
+        fs::write(path.join("src/file"), "public")?;
+        fs::write(path.join(".env"), "hidden")?;
+        fs::write(path.join(".env.local"), "allowed by author")?;
+        fs::write(path.join(".env.example"), "example")?;
+        fs::write(path.join("fixture.key"), "hidden")?;
+        fs::write(fixture.path().join("outside"), "outside")?;
+        fs::write(path.join("hard"), "hardlinked")?;
+        fs::hard_link(path.join("hard"), path.join("hard-alias"))?;
+        for (target, link) in [
+            ("../src/file", "src/nested-link"),
+            ("src", "dir-link"),
+            (".env", "secret-link"),
+            ("hard", "hard-link"),
+            ("../outside", "escape"),
+            ("../missing", "dangling-escape"),
+        ] {
+            symlink(target, path.join(link))?;
+        }
+        symlink(path.join("src/file"), path.join("absolute"))?;
+        let policy = Policy::compile_rules(
+            &path,
+            None,
+            Some(Preset::Workspace),
+            None,
+            &[Rule {
+                action: Action::Read,
+                pattern: Some(".env.local".into()),
+                effect: Effect::Allow,
+            }],
+        )
+        .unwrap();
+        let registry =
+            Registry::new(std::slice::from_ref(&path), policy, serde_json::json!(true)).unwrap();
+        let root = &registry.roots[0];
+        let cancel = CancellationToken::new();
+        let limits = Settings::default().shell();
+        let mut snapshot = Snapshot::new(
+            root,
+            Admission {
+                staging_parent: None,
+                writable: true,
+                hash_for_git: false,
+                limits: &limits,
+                cancel: &cancel,
+            },
+            IgnoreFiles::new(&registry, root, &[], &cancel),
+        )?;
+
+        let stage = snapshot.path();
+        for link in ["src/nested-link", "absolute", "dir-link"] {
+            assert!(
+                fs::symlink_metadata(stage.join(link))?.is_symlink(),
+                "{link}"
+            );
+        }
+        assert_eq!(fs::read_to_string(stage.join("dir-link/file"))?, "public");
+        assert_eq!(fs::read_to_string(stage.join("absolute"))?, "public");
+        assert_eq!(
+            fs::read_to_string(stage.join(".env.local"))?,
+            "allowed by author"
+        );
+        assert_eq!(fs::read_to_string(stage.join(".env.example"))?, "example");
+        for name in [
+            ".env",
+            "fixture.key",
+            "secret-link",
+            "hard",
+            "hard-link",
+            "escape",
+            "dangling-escape",
+        ] {
+            assert!(stage.join(name).symlink_metadata().is_err(), "{name}");
+        }
+
+        fs::write(stage.join("new"), "new file")?;
+        symlink("/workspace/new", stage.join("new-link"))?;
+        symlink("/workspace/src", stage.join("new-directory-link"))?;
+        symlink("../missing", stage.join("new-escape"))?;
+        symlink("src/file", stage.join("denied-link"))?;
+        symlink(".env.local", stage.join("new-secret-link"))?;
+        // Simulate live read revocation after staging.
+        let changes = snapshot.changes(
+            root,
+            &limits,
+            &cancel,
+            Some(Path::new("/workspace")),
+            |file, action| {
+                !matches!(file.to_str(), Some("denied-link" | ".env.local"))
+                    && registry.path_effect(root, action, &root.absolute(file)) == Effect::Allow
+            },
+        )?;
+        publish_changes(
+            changes.iter().map(|change| (0, root, change)),
+            &cancel,
+            None,
+        )
+        .map_err(|error| io::Error::other(error.detail))?;
+        assert_eq!(fs::read_link(path.join("new-link"))?, Path::new("new"));
+        assert_eq!(fs::read_to_string(path.join("new-link"))?, "new file");
+        assert_eq!(
+            fs::read_to_string(path.join("new-directory-link/file"))?,
+            "public"
+        );
+        assert_eq!(fs::read_link(path.join("absolute"))?, path.join("src/file"));
+        for name in ["new-escape", "denied-link", "new-secret-link"] {
+            assert!(path.join(name).symlink_metadata().is_err(), "{name}");
+        }
         Ok(())
     }
 
@@ -1156,7 +1369,7 @@ mod tests {
             fs::write(snapshot.path().join(format!("new-{i}")), "").unwrap();
         }
         let previous = TEST_MATCH_TIME.replace(Some(Duration::from_secs(2)));
-        let result = snapshot.changes(&root, &limits, &cancel, |_| true);
+        let result = snapshot.changes(&root, &limits, &cancel, None, |_, _| true);
         TEST_MATCH_TIME.set(previous);
         let error = result.err().unwrap().to_string();
         assert!(error.contains("5-second ignore rule matching backstop"));
@@ -1193,7 +1406,9 @@ mod tests {
         )
         .unwrap();
         fs::write(snapshot.path().join("file"), "new").unwrap();
-        let changes = snapshot.changes(&root, &limits, &cancel, |_| true).unwrap();
+        let changes = snapshot
+            .changes(&root, &limits, &cancel, None, |_, _| true)
+            .unwrap();
         assert_eq!(changes.len(), 1);
 
         fs::write(&file, "ext").unwrap();

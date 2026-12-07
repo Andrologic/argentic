@@ -608,6 +608,28 @@ impl Target {
             content,
             mode,
             directory: false,
+            #[cfg(any(
+                all(
+                    target_os = "linux",
+                    any(target_arch = "aarch64", target_arch = "x86_64")
+                ),
+                all(target_os = "macos", target_arch = "aarch64")
+            ))]
+            link: None,
+        }
+    }
+
+    #[cfg(any(
+        all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ),
+        all(target_os = "macos", target_arch = "aarch64")
+    ))]
+    pub(super) fn symlink(self, target: PathBuf) -> Change {
+        Change {
+            link: Some(target),
+            ..self.bytes(None)
         }
     }
 
@@ -702,6 +724,14 @@ pub(super) struct Change {
     content: Option<Vec<u8>>,
     pub(super) mode: Option<cap_std::fs::Permissions>,
     directory: bool,
+    #[cfg(any(
+        all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ),
+        all(target_os = "macos", target_arch = "aarch64")
+    ))]
+    link: Option<PathBuf>,
 }
 
 pub(super) struct FailedPublication {
@@ -906,6 +936,35 @@ impl Change {
             .map_err(|reason| PublicationError::AfterCommit {
                 reason,
                 stage: "directory verification failed after creation",
+            });
+        }
+        #[cfg(any(
+            all(
+                target_os = "linux",
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            ),
+            all(target_os = "macos", target_arch = "aarch64")
+        ))]
+        if let Some(link) = &self.link {
+            let (resolved, is_dir) =
+                confined::resolve_links(root, link, None, |path| path == link)?;
+            if &resolved != link {
+                return Err(denied().into());
+            }
+            let actual = if is_dir {
+                confined::location(&confined::directory(&root.directory, link)?)?
+            } else {
+                confined::location(&confined::file(&root.directory, link)?)?
+            };
+            root.verify_location(link, actual)?;
+            root.verify_location(parent_path, confined::location(&parent)?)?;
+            check_cancel(cancel)?;
+            parent.symlink_contents(confined::relative_link(&target.relative, link), name)?;
+            return sync_parent().map(|()| None).map_err(|reason| {
+                PublicationError::DirectorySync {
+                    reason,
+                    applied: true,
+                }
             });
         }
         let Some(content) = &self.content else {
