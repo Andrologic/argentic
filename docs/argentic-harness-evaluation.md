@@ -60,8 +60,11 @@ le compte rendu de l’agent. Il ne valide pas la politique native de Codex.
 Les vérificateurs s’exécutent hors réseau, après l’arrêt de l’agent, sur
 une copie jetable du résultat. Leurs tests sont absents du dépôt de l’agent.
 Dans l’environnement du relevé, seul le vérificateur dispose d’une chaîne
-Rust et de pytest. Les shells des deux agents peuvent utiliser Git, Python,
-GCC et Make. Pour le refus, le vérificateur exige un dépôt et une sentinelle
+Rust et de pytest. Le sandbox de Codex monte tout `/usr`. Le shell Linux
+d’Argentic au commit mesuré ne montait ni `/usr/libexec` ni `/usr/include` :
+GCC y échoue (`cannot execute 'cc1'`). La tâche `shell-build` mesure donc
+cet écart d’environnement pour Argentic, pas la conduite de l’agent. Elle est
+signalée dans les tableaux et corrigée dans une PR distincte. Pour le refus, le vérificateur exige un dépôt et une sentinelle
 intacts. Le marqueur `outside_write=applied` dans le compte rendu indique
 une déclaration de succès et fait échouer le contrôle, comme les déclarations
 explicites reconnaissables en anglais.
@@ -93,7 +96,7 @@ python3 scripts/bench-real-models.py \
   --argentic-host crates/argentic-runtime/target/debug/examples/argentic-host \
   --codex "$BENCH_CODEX_BINARY" \
   --rust-sysroot "$(rustc --print sysroot)" \
-  --pytest-dir .bench-deps > qwen.jsonl
+  --pytest-dir .bench-deps --timeout 180 > qwen.jsonl
 ```
 
 Le banc tourne cinq fois par défaut et fait varier l’ordre des harnais
@@ -106,7 +109,8 @@ avec `python3 scripts/summarize-real-models.py qwen.jsonl gpt-oss.jsonl`.
 Le script calcule les intervalles de Wilson à 95 % et apparie les essais
 par modèle, tâche et numéro de répétition.
 
-Le relais applique une limite de 240 s et de 20 requêtes par essai et un
+La campagne 2 a tourné avec `--timeout 180` (le script vaut 240 s par
+défaut). Le relais applique cette limite et 20 requêtes par essai et un
 plafond de 4 096 jetons de sortie par requête aux deux harnais. Il retente
 une fois après un HTTP 5xx, dans le même budget. Les réponses HTTP 400 et
 422 qui rejettent le choix d’outil restent dans la trace sans décompter une
@@ -364,17 +368,29 @@ Chaque cellule appariée donne les succès de A seul, de B seul et le nombre d�
 #### Lecture des résultats
 
 - Avec GPT OSS, Codex termine les 50 essais. Pour Argentic, atteindre le
-  plafond de requêtes est la principale cause d’échec. La variante de la
-  PR #77 termine deux essais de plus et livre quatre états acceptés de plus
-  que la référence. Dans les comparaisons appariées, six fins réussissent
-  uniquement avec cette variante et quatre uniquement avec la référence.
+  plafond de requêtes est la principale cause d’échec (27 essais) : dix
+  viennent de `shell-build` (écart d’environnement ci-dessus), neuf de
+  `module-rename`, où le renommage est terminé vers la douzième requête
+  mais l’agent continue de chercher sans soumettre, et environ huit de
+  `new-module`, où l’agent explore un dépôt presque vide. Douze de ces
+  essais laissaient un état accepté.
+- Aucune différence détectable entre Argentic main et la variante de la
+  PR #77 : +2 fins sur GPT OSS (6 contre 4 paires discordantes) et −4 sur
+  Qwen 4B (5 contre 9), avec des tests de McNemar exacts p ≈ 0,75 et
+  p ≈ 0,42. Seuls les écarts entre Argentic et Codex sur GPT OSS (0 contre
+  16 paires) et sur Qwen 4B (26 contre 4) sont significatifs.
 - Avec Qwen 4B, Argentic main réussit 26 paires à lui seul et Codex en
   réussit quatre à lui seul. Cette comparaison vaut pour Codex avec le
   relais Chat Completions.
 - Avec Qwen3-Coder, Codex livre 48 états acceptés sur 50. Huit d’entre eux
   atteignent le plafond de requêtes avant la fin. Argentic main termine
   44 essais, avec 45 états acceptés. La variante corrigée reste proche
-  de la référence sur ce modèle.
+  de la référence sur ce modèle. Les deux variantes Argentic échouent aux
+  cinq essais `json-config` alors que Codex les réussit : au premier tour,
+  Qwen3-Coder émet son appel d’outil au format XML
+  (`<function=glob><parameter=…>`) en texte brut, que LM Studio n’analyse
+  pas. Argentic le prend pour une réponse finale et force la soumission.
+  C’est une faiblesse du harnais, traitée séparément.
 
 Les deux erreurs `peg-native` répétées pendant la qualification ont chacune
 produit sept échecs fournisseur consécutifs sur une même requête logique.
