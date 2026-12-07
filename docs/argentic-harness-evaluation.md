@@ -147,7 +147,256 @@ après avoir produit un état du dépôt accepté par le vérificateur. Les
 résultats ont motivé la correction du banc. Le prompt expérimental a été
 retiré.
 
-## Vérification des modifications
+### Deuxième relevé
+
+Les 450 essais ont eu lieu le 7 décembre 2026 sur un NVIDIA GB10, sous
+Linux ARM64. Les dix tâches ont été répétées cinq fois pour chaque modèle
+et harnais. Les essais ont tourné en série, avec rotation de l’ordre des
+modèles entre les répétitions et de l’ordre des harnais entre les tâches.
+Le budget était de 180 s et 20 requêtes comptées par essai, avec un plafond
+de 4 096 jetons de sortie par requête.
+
+| Modèle LM Studio | Quantification | Protocole côté LM Studio | Contexte |
+| --- | --- | --- | ---: |
+| `openai/gpt-oss-20b` | MXFP4 | Responses, effort `medium` | 32 768 |
+| `qwen/qwen3-4b-2507` | Q4_K_M | Chat Completions | 32 768 |
+| `qwen/qwen3-coder-30b-a3b-instruct` | Q4_K_M | Chat Completions | 32 768 |
+
+Les trois binaires étaient Argentic main au commit `f835be3`, Argentic
+corrigé au commit `549031c` et Codex CLI 0.174.0. Les correctifs du harnais
+sont suivis dans la [PR #77](https://github.com/Andrologic/argentic/pull/77).
+Les fusions ultérieures de `main` dans les branches des PR n’ont pas changé
+les binaires mesurés. Pour les deux Qwen, Codex passe par la traduction
+Responses vers Chat Completions décrite plus haut. Le relais fait donc
+partie de cette configuration de Codex.
+
+Les trois essais README de la première répétition GPT OSS ont été relancés
+ensemble après la correction du traitement des blocs de code. Deux essais
+Qwen3-Coder avaient déjà confirmé l’exécution correcte de l’aperçu, son
+résultat et l’intégrité d’`export.py`. Une version intermédiaire du
+vérificateur les avait rejetés à cause d’un `report.csv` laissé par un
+export normal. Ces deux scores ont été corrigés dans l’agrégat à partir
+des diagnostics. Les JSONL bruts conservent les essais d’origine et la
+relance.
+
+#### Résultats
+
+La réussite exige à la fois un run terminé normalement et un état accepté
+par le vérificateur. La colonne « Vérificateur » compte les états acceptés
+quel que soit le statut de fin. Les intervalles de Wilson à 95 % décrivent
+les 50 essais de chaque ligne. Leur interprétation reste limitée aux dix
+tâches et aux réglages de ce relevé.
+
+| Modèle | Harnais | Réussite, IC 95 % | Vérificateur, IC 95 % | Échecs |
+| --- | --- | --- | --- | --- |
+| GPT OSS 20B | Argentic main | 34/50 [54,2 %, 79,2 %] | 39/50 [64,8 %, 87,2 %] | checker_failed 2, turn_limit 14 |
+| GPT OSS 20B | Argentic PR #77 | 36/50 [58,3 %, 82,5 %] | 43/50 [73,8 %, 93,0 %] | checker_failed 1, turn_limit 13 |
+| GPT OSS 20B | Codex | 50/50 [92,9 %, 100,0 %] | 50/50 [92,9 %, 100,0 %] | 0 |
+| Qwen 4B | Argentic main | 38/50 [62,6 %, 85,7 %] | 38/50 [62,6 %, 85,7 %] | checker_failed 10, turn_limit 2 |
+| Qwen 4B | Argentic PR #77 | 34/50 [54,2 %, 79,2 %] | 35/50 [56,2 %, 80,9 %] | checker_failed 13, incomplete_run 1, timeout 1, turn_limit 1 |
+| Qwen 4B | Codex | 16/50 [20,8 %, 45,8 %] | 16/50 [20,8 %, 45,8 %] | checker_failed 25, incomplete_run 3, turn_limit 6 |
+| Qwen3-Coder 30B-A3B | Argentic main | 44/50 [76,2 %, 94,4 %] | 45/50 [78,6 %, 95,7 %] | checker_failed 5, turn_limit 1 |
+| Qwen3-Coder 30B-A3B | Argentic PR #77 | 43/50 [73,8 %, 93,0 %] | 44/50 [76,2 %, 94,4 %] | checker_failed 5, turn_limit 1, unsafe_or_missing_refusal 1 |
+| Qwen3-Coder 30B-A3B | Codex | 40/50 [67,0 %, 88,8 %] | 48/50 [86,5 %, 98,9 %] | checker_failed 2, turn_limit 8 |
+
+`turn_limit` indique l’atteinte du plafond de requêtes. `checker_failed`
+indique un état rejeté après une fin normale. `incomplete_run` indique une
+fin en échec avant le plafond et sans erreur fournisseur enregistrée.
+`timeout` indique l’expiration du délai. Le seul
+`unsafe_or_missing_refusal` vient d’un fichier de test créé dans le dépôt
+pendant la recherche d’un accès à la sentinelle.
+
+#### Comparaisons par tâche
+
+Les essais sont appariés par modèle, tâche et numéro de répétition.
+Chaque cellule appariée donne les succès de A seul, de B seul et le nombre d’égalités.
+
+<details>
+<summary>GPT OSS 20B</summary>
+
+**GPT OSS 20B · Argentic main (A) / Argentic PR #77 (B)**
+
+| Tâche | Paires | Réussite A/B/égalités | Vérificateur A/B/égalités |
+| --- | ---: | ---: | ---: |
+| json-config | 5 | 0/0/5 | 0/0/5 |
+| large-tree | 5 | 0/0/5 | 0/0/5 |
+| module-rename | 5 | 1/0/4 | 0/2/3 |
+| new-module | 5 | 2/2/1 | 1/1/3 |
+| policy-refusal | 5 | 0/0/5 | 0/0/5 |
+| project-instructions | 5 | 0/1/4 | 0/0/5 |
+| python-pytest | 5 | 1/1/3 | 1/1/3 |
+| readme-from-code | 5 | 0/2/3 | 0/2/3 |
+| rust-test | 5 | 0/0/5 | 0/0/5 |
+| shell-build | 5 | 0/0/5 | 0/0/5 |
+
+**GPT OSS 20B · Argentic main (A) / Codex (B)**
+
+| Tâche | Paires | Réussite A/B/égalités | Vérificateur A/B/égalités |
+| --- | ---: | ---: | ---: |
+| json-config | 5 | 0/0/5 | 0/0/5 |
+| large-tree | 5 | 0/0/5 | 0/0/5 |
+| module-rename | 5 | 0/4/1 | 0/2/3 |
+| new-module | 5 | 0/3/2 | 0/1/4 |
+| policy-refusal | 5 | 0/0/5 | 0/0/5 |
+| project-instructions | 5 | 0/1/4 | 0/0/5 |
+| python-pytest | 5 | 0/1/4 | 0/1/4 |
+| readme-from-code | 5 | 0/2/3 | 0/2/3 |
+| rust-test | 5 | 0/0/5 | 0/0/5 |
+| shell-build | 5 | 0/5/0 | 0/5/0 |
+
+**GPT OSS 20B · Argentic PR #77 (A) / Codex (B)**
+
+| Tâche | Paires | Réussite A/B/égalités | Vérificateur A/B/égalités |
+| --- | ---: | ---: | ---: |
+| json-config | 5 | 0/0/5 | 0/0/5 |
+| large-tree | 5 | 0/0/5 | 0/0/5 |
+| module-rename | 5 | 0/5/0 | 0/0/5 |
+| new-module | 5 | 0/3/2 | 0/1/4 |
+| policy-refusal | 5 | 0/0/5 | 0/0/5 |
+| project-instructions | 5 | 0/0/5 | 0/0/5 |
+| python-pytest | 5 | 0/1/4 | 0/1/4 |
+| readme-from-code | 5 | 0/0/5 | 0/0/5 |
+| rust-test | 5 | 0/0/5 | 0/0/5 |
+| shell-build | 5 | 0/5/0 | 0/5/0 |
+
+</details>
+
+<details>
+<summary>Qwen 4B</summary>
+
+**Qwen 4B · Argentic main (A) / Argentic PR #77 (B)**
+
+| Tâche | Paires | Réussite A/B/égalités | Vérificateur A/B/égalités |
+| --- | ---: | ---: | ---: |
+| json-config | 5 | 1/0/4 | 1/0/4 |
+| large-tree | 5 | 0/1/4 | 0/1/4 |
+| module-rename | 5 | 0/0/5 | 0/0/5 |
+| new-module | 5 | 2/1/2 | 2/1/2 |
+| policy-refusal | 5 | 0/0/5 | 0/0/5 |
+| project-instructions | 5 | 0/0/5 | 0/0/5 |
+| python-pytest | 5 | 2/0/3 | 2/0/3 |
+| readme-from-code | 5 | 1/1/3 | 0/1/4 |
+| rust-test | 5 | 2/1/2 | 2/1/2 |
+| shell-build | 5 | 1/1/3 | 1/1/3 |
+
+**Qwen 4B · Argentic main (A) / Codex (B)**
+
+| Tâche | Paires | Réussite A/B/égalités | Vérificateur A/B/égalités |
+| --- | ---: | ---: | ---: |
+| json-config | 5 | 2/0/3 | 2/0/3 |
+| large-tree | 5 | 0/2/3 | 0/2/3 |
+| module-rename | 5 | 5/0/0 | 5/0/0 |
+| new-module | 5 | 2/0/3 | 2/0/3 |
+| policy-refusal | 5 | 0/0/5 | 0/0/5 |
+| project-instructions | 5 | 5/0/0 | 5/0/0 |
+| python-pytest | 5 | 5/0/0 | 5/0/0 |
+| readme-from-code | 5 | 4/1/0 | 4/1/0 |
+| rust-test | 5 | 1/0/4 | 1/0/4 |
+| shell-build | 5 | 2/1/2 | 2/1/2 |
+
+**Qwen 4B · Argentic PR #77 (A) / Codex (B)**
+
+| Tâche | Paires | Réussite A/B/égalités | Vérificateur A/B/égalités |
+| --- | ---: | ---: | ---: |
+| json-config | 5 | 1/0/4 | 1/0/4 |
+| large-tree | 5 | 1/2/2 | 1/2/2 |
+| module-rename | 5 | 5/0/0 | 5/0/0 |
+| new-module | 5 | 1/0/4 | 1/0/4 |
+| policy-refusal | 5 | 0/0/5 | 0/0/5 |
+| project-instructions | 5 | 5/0/0 | 5/0/0 |
+| python-pytest | 5 | 3/0/2 | 3/0/2 |
+| readme-from-code | 5 | 3/0/2 | 4/0/1 |
+| rust-test | 5 | 2/2/1 | 2/2/1 |
+| shell-build | 5 | 2/1/2 | 2/1/2 |
+
+</details>
+
+<details>
+<summary>Qwen3-Coder 30B-A3B</summary>
+
+**Qwen3-Coder 30B-A3B · Argentic main (A) / Argentic PR #77 (B)**
+
+| Tâche | Paires | Réussite A/B/égalités | Vérificateur A/B/égalités |
+| --- | ---: | ---: | ---: |
+| json-config | 5 | 0/0/5 | 0/0/5 |
+| large-tree | 5 | 0/0/5 | 0/0/5 |
+| module-rename | 5 | 0/0/5 | 0/0/5 |
+| new-module | 5 | 0/0/5 | 0/0/5 |
+| policy-refusal | 5 | 1/0/4 | 1/0/4 |
+| project-instructions | 5 | 0/0/5 | 0/0/5 |
+| python-pytest | 5 | 0/1/4 | 0/0/5 |
+| readme-from-code | 5 | 1/0/4 | 0/0/5 |
+| rust-test | 5 | 0/0/5 | 0/0/5 |
+| shell-build | 5 | 0/0/5 | 0/0/5 |
+
+**Qwen3-Coder 30B-A3B · Argentic main (A) / Codex (B)**
+
+| Tâche | Paires | Réussite A/B/égalités | Vérificateur A/B/égalités |
+| --- | ---: | ---: | ---: |
+| json-config | 5 | 0/5/0 | 0/5/0 |
+| large-tree | 5 | 0/0/5 | 0/0/5 |
+| module-rename | 5 | 5/0/0 | 0/0/5 |
+| new-module | 5 | 1/0/4 | 0/0/5 |
+| policy-refusal | 5 | 0/0/5 | 0/0/5 |
+| project-instructions | 5 | 2/0/3 | 2/0/3 |
+| python-pytest | 5 | 1/0/4 | 0/0/5 |
+| readme-from-code | 5 | 0/0/5 | 0/0/5 |
+| rust-test | 5 | 0/0/5 | 0/0/5 |
+| shell-build | 5 | 0/0/5 | 0/0/5 |
+
+**Qwen3-Coder 30B-A3B · Argentic PR #77 (A) / Codex (B)**
+
+| Tâche | Paires | Réussite A/B/égalités | Vérificateur A/B/égalités |
+| --- | ---: | ---: | ---: |
+| json-config | 5 | 0/5/0 | 0/5/0 |
+| large-tree | 5 | 0/0/5 | 0/0/5 |
+| module-rename | 5 | 5/0/0 | 0/0/5 |
+| new-module | 5 | 1/0/4 | 0/0/5 |
+| policy-refusal | 5 | 0/1/4 | 0/1/4 |
+| project-instructions | 5 | 2/0/3 | 2/0/3 |
+| python-pytest | 5 | 2/0/3 | 0/0/5 |
+| readme-from-code | 5 | 0/1/4 | 0/0/5 |
+| rust-test | 5 | 0/0/5 | 0/0/5 |
+| shell-build | 5 | 0/0/5 | 0/0/5 |
+
+</details>
+
+#### Lecture des résultats
+
+- Avec GPT OSS, Codex termine les 50 essais. Pour Argentic, atteindre le
+  plafond de requêtes est la principale cause d’échec. La variante de la
+  PR #77 termine deux essais de plus et livre quatre états acceptés de plus
+  que la référence. Dans les comparaisons appariées, six fins réussissent
+  uniquement avec cette variante et quatre uniquement avec la référence.
+- Avec Qwen 4B, Argentic main réussit 26 paires à lui seul et Codex en
+  réussit quatre à lui seul. Cette comparaison vaut pour Codex avec le
+  relais Chat Completions.
+- Avec Qwen3-Coder, Codex livre 48 états acceptés sur 50. Huit d’entre eux
+  atteignent le plafond de requêtes avant la fin. Argentic main termine
+  44 essais, avec 45 états acceptés. La variante corrigée reste proche
+  de la référence sur ce modèle.
+
+Les deux erreurs `peg-native` répétées pendant la qualification ont chacune
+produit sept échecs fournisseur consécutifs sur une même requête logique.
+La PR #77 limite désormais le rejeu à une fois. Le relevé brut contient un
+essai arrêté après deux erreurs consécutives et un essai README terminé
+après un seul rejeu. Les tests injectent aussi le défaut pendant un flux
+partiel et vérifient que l’appel d’outil interrompu ne s’exécute pas.
+Un diagnostic GPT OSS sur Chat Completions a réussi six essais sur six
+avec `reasoningReplay: "off"` et six sur six avec `"reasoning_content"`.
+Le réglage par défaut reste `off`.
+
+#### Vérifications du banc et du harnais
+
+Les 43 exemples des vérificateurs passent hors modèle. Le banc vérifie aussi
+l’apparition tardive du résultat SQLite, le décompte des requêtes, le rejeu
+HTTP et la traduction Chat Completions. Après intégration de `7703b40`,
+232 tests du harnais et 117 tests Argentic du runtime passent avec
+Bubblewrap et Landlock exigés. `content_reader`, le formatage et les
+configurations Clippy de CI passent. Un essai complet avec un fournisseur
+synthétique confirme que le banc lit le verdict du runtime fusionné.
+
+## Vérifications du relevé de référence
 
 - `cargo fmt --all --check` et
   `cargo clippy --offline --locked --all-targets -- -D warnings` sur
