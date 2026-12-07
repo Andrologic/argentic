@@ -13,6 +13,8 @@
   collects settings, provider configuration, tools and the shell sandbox.
 - Document shell command-rule limits and the open AgSDL question about
   how command text rules apply to descendants.
+- A context error without input counts caps only the retry at 4,096 output
+  tokens. Explicit output-limit rejections still cap later requests.
 - Argentic now includes coding and workspace guidance in the native agent
   prompt. The host can replace or extend the base prompt. Root-level
   repository instructions pass through the confined read policy, with

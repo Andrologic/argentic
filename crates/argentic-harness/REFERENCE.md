@@ -718,13 +718,20 @@ Argentic estimates the assembled prompt, including tool definitions, plan
 context and admitted steer, at one token per three UTF-8 bytes. A configured
 window lets Argentic reduce the requested output to fit. With an unknown
 window, a provider rejection without token counts can prompt one retry
-at 4,096 output tokens if the requested allowance was higher. When the prompt
-still does not fit, Argentic compacts and retries once if the retained history
+at 4,096 output tokens if the requested allowance was higher. This cap
+applies to that request only. Later requests use the configured allowance,
+subject to the reported window if one is available. When the prompt still
+does not fit, Argentic compacts and retries once if the retained history
 shrinks. It keeps the mission and the latest tool exchange paired and can
 shorten large tool results. Recovery summaries use the reported context
 window when available. With a 32,768-token estimate and a smaller actual
 window, a summary can itself exceed the provider's limit. Set the context
 window for such endpoints. Disabling compaction disables the history retry.
+OpenRouter can report a count described as "of text input". That count
+excludes image tokens. The Chat Completions adapter sends text inputs, so
+the current recovery can use that count. If image inputs are added, the
+recovery calculation also needs to account for them.
+
 Credential screening covers provider keys of at least 16 bytes. Short local
 placeholders such as `lm-studio` can still authenticate a request. The
 harness masks literal echoes in assistant text and reasoning across stream
