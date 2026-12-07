@@ -327,6 +327,8 @@ time.sleep(30)
         }
         if close_parent {
             if let Some(pid) = native_parent {
+                // SAFETY: pid identifies the spawned fixture parent. kill takes only a PID and
+                // signal.
                 unsafe {
                     libc::kill(pid, libc::SIGKILL);
                 }

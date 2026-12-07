@@ -79,7 +79,7 @@ pub async fn read_confined(
     cancel: &tokio_util::sync::CancellationToken,
     owner: Option<super::ContentResourceOwner>,
 ) -> std::io::Result<Vec<u8>> {
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::fd::AsFd;
 
     if !content_chain_enabled() {
         return Err(std::io::Error::other(
@@ -90,11 +90,7 @@ pub async fn read_confined(
         .get()
         .cloned()
         .ok_or_else(|| std::io::Error::other("Native content helper is not registered"))?;
-    let fd = unsafe { libc::fcntl(parent.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let directory = unsafe { OwnedFd::from_raw_fd(fd) };
+    let directory = parent.as_fd().try_clone_to_owned()?;
     let name = name.to_path_buf();
     let child_cancel = cancel.child_token();
     let guard = child_cancel.clone().drop_guard();
@@ -156,7 +152,7 @@ async fn read_linux(
     }
     validate_file_name(&name)?;
     let fd = parent.as_raw_fd();
-    let owner_pid = unsafe { libc::getpid() };
+    let owner_pid = std::process::id() as libc::pid_t;
     let zero: libc::c_ulong = 0;
     // This procfs link identifies the forked child's inherited image until
     // exec. Replacing the executable's installation path cannot change it.
@@ -170,6 +166,8 @@ async fn read_linux(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    // SAFETY: The directory fd stays open through spawn. The child hook uses only prctl, fcntl,
+    // getppid and errno operations.
     unsafe {
         command.as_std_mut().pre_exec(move || {
             if libc::prctl(
@@ -352,12 +350,15 @@ pub fn dispatch(args: &[OsString]) -> Option<i32> {
 fn guard_qa() -> std::io::Result<()> {
     start_control_monitor()?;
     install_guard()?;
+    // SAFETY: The unexpected child branch only calls _exit, so it does not touch inherited locks.
     let child = unsafe { libc::fork() };
     if child == 0 {
+        // SAFETY: This is the forked QA child. _exit skips inherited process cleanup.
         unsafe { libc::_exit(42) }
     }
     if child > 0 {
         let mut status = 0;
+        // SAFETY: child is the positive PID returned by fork and status is writable output storage.
         unsafe { libc::waitpid(child, &mut status, 0) };
         return Err(std::io::Error::other("Sandbox permitted fork"));
     }
@@ -371,6 +372,8 @@ fn guard_qa() -> std::io::Result<()> {
     let argv = [path.as_ptr().cast_mut(), std::ptr::null_mut()];
     let environment = [std::ptr::null_mut()];
     let mut pid = 0;
+    // SAFETY: path, argv and environment are NUL-terminated. pid is writable and null spawn options
+    // select defaults.
     let result = unsafe {
         libc::posix_spawn(
             &mut pid,
@@ -383,6 +386,7 @@ fn guard_qa() -> std::io::Result<()> {
     };
     if result == 0 {
         let mut status = 0;
+        // SAFETY: posix_spawn succeeded and supplied pid. status is writable until waitpid returns.
         unsafe { libc::waitpid(pid, &mut status, 0) };
         return Err(std::io::Error::other("Sandbox permitted process launch"));
     }
@@ -419,6 +423,8 @@ fn read(args: &[OsString]) -> std::io::Result<()> {
     }
 
     #[cfg(target_os = "macos")]
+    // SAFETY: The name is a live C string, and openat checks the inherited fd. No creation flag
+    // needs a mode argument.
     let fd = unsafe {
         libc::openat(
             parent,
@@ -427,6 +433,8 @@ fn read(args: &[OsString]) -> std::io::Result<()> {
         )
     };
     #[cfg(target_os = "linux")]
+    // SAFETY: The name is a live C string, and openat checks the inherited fd. No creation flag
+    // needs a mode argument.
     let fd = unsafe {
         libc::openat(
             parent,
@@ -437,6 +445,7 @@ fn read(args: &[OsString]) -> std::io::Result<()> {
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
     }
+    // SAFETY: Successful openat returned a new descriptor owned by this helper.
     let pinned = unsafe { OwnedFd::from_raw_fd(fd) };
     let stat = std::fs::File::from(pinned);
     let metadata = super::single_link_metadata(&stat)?;
@@ -476,18 +485,22 @@ fn start_control_monitor() -> std::io::Result<()> {
     use std::time::{Duration, Instant};
 
     const CONTROL: RawFd = libc::STDERR_FILENO;
+    // SAFETY: F_GETFL takes only the numeric descriptor and reports a closed fd as an error.
     let flags = unsafe { libc::fcntl(CONTROL, libc::F_GETFL) };
     let mut info = std::mem::MaybeUninit::<libc::stat>::uninit();
     if flags < 0
         || flags & libc::O_ACCMODE != libc::O_RDONLY
+        // SAFETY: info is writable storage for one stat result.
         || unsafe { libc::fstat(CONTROL, info.as_mut_ptr()) } != 0
     {
         return Err(std::io::Error::other("Missing helper control pipe"));
     }
+    // SAFETY: The preceding condition can succeed only when fstat initialized info.
     let info = unsafe { info.assume_init() };
     if info.st_mode & libc::S_IFMT != libc::S_IFIFO {
         return Err(std::io::Error::other("Invalid helper control pipe"));
     }
+    // SAFETY: F_SETFL takes integer flags and the control descriptor is still open.
     if unsafe { libc::fcntl(CONTROL, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
         return Err(std::io::Error::last_os_error());
     }
@@ -509,33 +522,46 @@ fn start_control_monitor() -> std::io::Result<()> {
                     events: libc::POLLIN,
                     revents: 0,
                 };
+                // SAFETY: event points to one live, writable pollfd for the inherited control
+                // descriptor.
                 let result = unsafe { libc::poll(&mut event, 1, timeout) };
                 if result < 0 {
                     if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
                         continue;
                     }
+                    // SAFETY: The dedicated helper must exit without waiting on further I/O or
+                    // running exit handlers.
                     unsafe { libc::_exit(126) }
                 }
                 // Darwin can leave poll asleep after the last writer of an
                 // unlinked FIFO closes. A nonblocking read distinguishes EOF
                 // from a live writer even when no POLLHUP was reported.
                 let mut byte = 0u8;
+                // SAFETY: byte is writable, and read is limited to one byte on the live control
+                // pipe.
                 let count = unsafe { libc::read(CONTROL, (&mut byte as *mut u8).cast(), 1) };
                 if count >= 0 {
+                    // SAFETY: The helper exits immediately when the control protocol closes or
+                    // sends data.
                     unsafe { libc::_exit(125) }
                 }
                 let error = std::io::Error::last_os_error();
                 if error.kind() != std::io::ErrorKind::WouldBlock
                     && error.kind() != std::io::ErrorKind::Interrupted
                 {
+                    // SAFETY: The helper exits immediately on a failed control read.
                     unsafe { libc::_exit(126) }
                 }
                 if first {
                     if ready.send(()).is_err() {
+                        // SAFETY: The helper exits immediately when initialization loses its
+                        // waiter.
                         unsafe { libc::_exit(126) }
                     }
                     first = false;
                 } else if Instant::now() >= deadline {
+                    // SAFETY: The helper exits immediately on expiry, including while its reader is
+                    // blocked.
                     unsafe { libc::_exit(124) }
                 }
             }
@@ -559,8 +585,11 @@ fn install_guard() -> std::io::Result<()> {
         )
     })?;
     let mut error = std::ptr::null_mut();
+    // SAFETY: profile is a NUL-terminated C string and error is a writable output slot.
     let result = unsafe { sandbox_init(profile.as_ptr(), 0, &mut error) };
     if !error.is_null() {
+        // SAFETY: A non-null error pointer came from sandbox_init and must be released with
+        // sandbox_free_error.
         unsafe { sandbox_free_error(error) };
     }
     if result != 0 {

@@ -34,10 +34,12 @@ fn open_relative(parent: &Dir, name: &Path, directory: bool) -> io::Result<std::
         flags | libc::O_RDONLY | libc::O_NONBLOCK
     };
     // The argument is a single validated component and the parent outlives openat.
+    // SAFETY: parent is live and name is NUL-terminated. The flags do not create a file.
     let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: openat succeeded and ownership of the new fd transfers to File exactly once.
     Ok(unsafe { std::fs::File::from_raw_fd(fd) })
 }
 

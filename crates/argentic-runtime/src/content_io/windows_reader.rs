@@ -55,6 +55,7 @@ async fn read(parent: Dir, name: PathBuf, cancel: CancellationToken) -> io::Resu
             // Cancellation may race with the thread entering a new I/O call.
             // Keep requesting cancellation until the thread actually stops.
             while !reader.is_finished() {
+                // SAFETY: reader owns a live thread handle throughout cancellation.
                 unsafe { CancelSynchronousIo(reader.as_raw_handle()) };
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -78,6 +79,7 @@ fn read_file(parent: Dir, name: &Path, cancel: &CancellationToken) -> io::Result
     let metadata = super::single_link_metadata(&file)?;
     if !metadata.is_file()
         || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        // SAFETY: file owns the handle and GetFileType only borrows it for this call.
         || unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_DISK
     {
         return Err(io::Error::new(
@@ -136,6 +138,8 @@ pub(crate) fn open_relative(parent: &Dir, name: &Path, directory: bool) -> io::R
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         )
     };
+    // SAFETY: The pinned parent and UTF-16 backing buffer outlive NtOpenFile. handle and status are
+    // writable outputs.
     let result = unsafe {
         NtOpenFile(
             &mut handle,
@@ -148,8 +152,10 @@ pub(crate) fn open_relative(parent: &Dir, name: &Path, directory: bool) -> io::R
     };
     if result != 0 {
         return Err(io::Error::from_raw_os_error(
+            // SAFETY: RtlNtStatusToDosError takes only the returned NTSTATUS value.
             unsafe { RtlNtStatusToDosError(result) } as i32,
         ));
     }
+    // SAFETY: Successful NtOpenFile transferred ownership of the new file handle.
     Ok(unsafe { File::from_raw_handle(handle) })
 }

@@ -1102,6 +1102,7 @@ async fn native_timeline(
                             .submit(
                                 host,
                                 crate::engine::human::HumanSubmission030 {
+                                    key: None,
                                     scope: crate::persistence::public030::HumanScope030 {
                                         system_start_id: f.identity.system_start_id.clone(),
                                         source: serde_json::from_value(f.plan.source.clone())?,
@@ -1226,6 +1227,7 @@ async fn native_timeline(
                         .submit(
                             host,
                             crate::engine::human::HumanSubmission030 {
+                                key: None,
                                 scope: crate::persistence::public030::HumanScope030 {
                                     system_start_id: f.identity.system_start_id.clone(),
                                     source: serde_json::from_value(f.plan.source.clone())?,

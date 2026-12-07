@@ -3923,10 +3923,12 @@ async fn publication_journal_errors_fence_workspace_writes() {
             .unwrap(),
         retained
     );
-    let checkpoint_table: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='engine_argentic_session_checkpoints')",
-    ).fetch_one(&host.pool).await.unwrap();
-    assert!(!checkpoint_table);
+    let checkpoints: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM engine_argentic_session_checkpoints")
+            .fetch_one(&host.pool)
+            .await
+            .unwrap();
+    assert_eq!(checkpoints, 0);
     close(&host).await;
     let reopened = open(&fixture, false).await;
     assert_eq!(
@@ -4029,6 +4031,7 @@ async fn an_argentic_project_ceiling_can_supply_the_reviewer() {
         .tool("read", json!({"path":"reviewed.txt"}));
     let ask = pending_ask(&host, &scope).await;
     host.submit_person(HumanSubmission {
+        answer_id: None,
         scope,
         request_id: ask.id,
         expected_revision: ask.revision,
@@ -4083,6 +4086,7 @@ async fn a_write_approval_is_one_shot_and_stop_cancels_the_next_ask() {
     first_open.release();
     assert!(!f.workspace.join("reviewed").exists());
     host.submit_person(HumanSubmission {
+        answer_id: None,
         scope: scope.clone(),
         request_id: first.id.clone(),
         expected_revision: first.revision,
@@ -4164,6 +4168,7 @@ async fn resumed_conversation_requires_a_new_approval_for_the_same_write() {
     server.next().await.tool("write", args.clone());
     let approved = pending_ask(&host, &scope).await;
     host.submit_person(HumanSubmission {
+        answer_id: None,
         scope,
         request_id: approved.id.clone(),
         expected_revision: approved.revision,
@@ -4219,6 +4224,7 @@ async fn resumed_conversation_requires_a_new_approval_for_the_same_write() {
     assert!(!path.exists());
     reopened
         .submit_person(HumanSubmission {
+            answer_id: None,
             scope,
             request_id: pending.id,
             expected_revision: pending.revision,
@@ -4295,6 +4301,7 @@ async fn revoking_the_first_patch_path_while_the_second_awaits_review_prevents_p
             .unwrap();
         }
         host.submit_person(HumanSubmission {
+            answer_id: None,
             scope: scope.clone(),
             request_id: ask.id,
             expected_revision: ask.revision,
@@ -4485,6 +4492,7 @@ async fn shell_executes_and_stop_reaps_the_namespace_before_physical_end() {
             .is_err()
     );
     host.submit_person(HumanSubmission {
+        answer_id: None,
         scope,
         request_id: ask.id,
         expected_revision: ask.revision,
@@ -4598,6 +4606,7 @@ mod shell_network_interactions {
         assert_eq!(facts["content"]["kind"], "actionApproval");
         assert_eq!(facts["content"]["title"], "Connect to 127.0.0.1");
         host.submit_person(HumanSubmission {
+            answer_id: None,
             scope,
             request_id: ask.id,
             expected_revision: ask.revision,
@@ -5207,6 +5216,7 @@ async fn mcp_project_policy_change(effect: &str, deferred: bool, scenario: Appro
         let stalled = (scenario == ApprovalScenario::StopDuringListing)
             .then(|| peer.stall_next_tool_listing("second"));
         host.submit_person(HumanSubmission {
+            answer_id: None,
             scope: scope.clone(),
             request_id: ask.id.clone(),
             expected_revision: ask.revision,
@@ -5275,6 +5285,7 @@ async fn mcp_project_policy_change(effect: &str, deferred: bool, scenario: Appro
         assert_ne!(first_approval, ask.id);
         assert_eq!(peer.calls(), std::slice::from_ref(&first_call));
         host.submit_person(HumanSubmission {
+            answer_id: None,
             scope,
             request_id: ask.id,
             expected_revision: ask.revision,
@@ -5472,13 +5483,6 @@ async fn restart_fences_an_unconfirmed_remote_mcp_effect() {
         let activation_id = &checkpoints[0];
         let intents = host.read_agent_mcp_http_intents(system_id).await.unwrap();
         assert_eq!(intents.len(), usize::from(recorded), "{boundary}");
-        let journal_exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='engine_flow030_agent_mcp_http_intents')",
-        )
-        .fetch_one(&host.pool)
-        .await
-        .unwrap();
-        assert_eq!(journal_exists, recorded, "{boundary}");
         if let Some(intent) = intents.first() {
             assert_ne!(intent.activation_id, *activation_id);
             assert!(uuid::Uuid::parse_str(&intent.attempt_id).is_ok());
@@ -5510,7 +5514,7 @@ async fn restart_fences_an_unconfirmed_remote_mcp_effect() {
         close(&host).await;
         mcp::assert_no_secrets(&fixture.data.join("engine.sqlite"));
         println!(
-            "MCP crash {boundary}: peerEffects={} intents={} journalExists={journal_exists} responseReceived=false terminationUncertain=true resumed=false providerBytes={initial_bytes},{second_bytes}",
+            "MCP crash {boundary}: peerEffects={} intents={} responseReceived=false terminationUncertain=true resumed=false providerBytes={initial_bytes},{second_bytes}",
         expected_effects.len(),
         intents.len(),
     );
@@ -5623,10 +5627,18 @@ async fn sqlite_full_refuses_first_mcp_dispatch_and_preserves_prior_work() {
     tokio::time::timeout(WAIT_FOR, hook.reached())
         .await
         .unwrap();
+    // Force page allocation on any intent insert, even if its own row would
+    // fit on the first page of the pre-provisioned migration table.
+    sqlx::raw_sql(
+        "CREATE TABLE intent_pressure(bytes BLOB);
+         CREATE TRIGGER exhaust_intent_quota AFTER INSERT ON engine_flow030_agent_mcp_http_intents
+         BEGIN INSERT INTO intent_pressure VALUES(zeroblob(1048576)); END;",
+    )
+    .execute(&host.pool)
+    .await
+    .unwrap();
     let (original_quota, quota) = page_quota(&host.pool, None).await;
-
-    // Measure the exact error from the same DDL and pool used by production.
-    let error = sqlx::query(crate::sqlite::AGENT_MCP_HTTP_INTENTS_SCHEMA)
+    let error = sqlx::query("INSERT INTO intent_pressure VALUES(zeroblob(1048576))")
         .execute(&host.pool)
         .await
         .unwrap_err();
@@ -5641,12 +5653,17 @@ async fn sqlite_full_refuses_first_mcp_dispatch_and_preserves_prior_work() {
         .to_string()
         .contains("MCP call denied, cancelled or unavailable"));
     assert!(peer.calls().is_empty());
-    let journal_exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='engine_flow030_agent_mcp_http_intents')",
-    ).fetch_one(&host.pool).await.unwrap();
-    assert!(!journal_exists);
+    assert!(host
+        .read_agent_mcp_http_intents(&run.receipt.identity.system_start_id)
+        .await
+        .unwrap()
+        .is_empty());
 
     page_quota(&host.pool, Some(original_quota)).await;
+    sqlx::raw_sql("DROP TRIGGER exhaust_intent_quota; DROP TABLE intent_pressure;")
+        .execute(&host.pool)
+        .await
+        .unwrap();
     submit_done(request);
     assert_eq!(finish(&host, &run).await["verdict"], "succeeded");
     close(&host).await;
@@ -5780,6 +5797,7 @@ async fn agent_mcp_uses_per_tool_rules_and_joins_after_stop() {
             let ask = pending_ask(&host, &scope).await;
             assert_eq!(peer.calls().len(), 1);
             host.submit_person(HumanSubmission {
+                answer_id: None,
                 scope: scope.clone(),
                 request_id: ask.id,
                 expected_revision: ask.revision,
@@ -6001,15 +6019,36 @@ async fn plan_first_auto_blocks_writes_until_a_plan() {
         .with_argentic(server.config(None))
         .unwrap();
     let run = start(&host).await;
-    write_memo(server.next().await);
-    let blocked = server.next().await;
-    assert!(blocked.body["messages"]
-        .to_string()
-        .contains("Present a plan"));
-    assert!(!f.workspace.join("memo.txt").exists());
-    send_plan(blocked, "Write the memo");
-    write_memo(server.next().await);
-    submit_done(server.next().await);
+    let sequence = async {
+        write_memo(server.receive().await);
+        let blocked = server.receive().await;
+        assert!(blocked.body["messages"]
+            .to_string()
+            .contains("Present a plan"));
+        assert!(!f.workspace.join("memo.txt").exists());
+        send_plan(blocked, "Write the memo");
+        write_memo(server.receive().await);
+        submit_done(server.receive().await);
+    };
+    // Advance on requests or a terminal run, with one outer deadlock guard
+    // instead of a wall-clock deadline on each loopback exchange.
+    let supervisor = host
+        .engine
+        .flow030()
+        .supervisors
+        .wait(&run.receipt.identity.system_start_id);
+    tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::select! {
+            biased;
+            () = sequence => (),
+            result = supervisor => {
+                let state = finish(&host, &run).await;
+                panic!("Run stopped before the plan exchange completed: {result:?}, {state}");
+            }
+        }
+    })
+    .await
+    .expect("plan exchange did not complete");
     completed(&finish(&host, &run).await);
     assert_eq!(
         std::fs::read_to_string(f.workspace.join("memo.txt")).unwrap(),
@@ -6151,6 +6190,7 @@ async fn answer_person(
     comment: &str,
 ) {
     host.submit_person(HumanSubmission {
+        answer_id: None,
         scope: scope.clone(),
         request_id: request.id,
         expected_revision: request.revision,
@@ -6468,6 +6508,7 @@ async fn answer_next_argentic_ask(host: &Host, run: &RetainedStart030) {
     };
     let ask = pending_ask(host, &scope).await;
     host.submit_person(HumanSubmission {
+        answer_id: None,
         scope,
         request_id: ask.id,
         expected_revision: ask.revision,

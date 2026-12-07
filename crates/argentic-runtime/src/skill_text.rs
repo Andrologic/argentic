@@ -217,6 +217,8 @@ fn scan_frontmatter(frontmatter: &str) -> Result<(), &'static str> {
     let parser = parser.as_mut_ptr();
     // The input outlives the parser. Delete each scanned token and the parser
     // on every exit. Scanning recognizes reference tokens without expanding them.
+    // SAFETY: Parser initialization is checked before use. frontmatter keeps its bytes live until
+    // deletion, and only successfully scanned tokens are read or deleted.
     unsafe {
         if yaml_parser_initialize(parser).fail {
             return Err("Cannot initialize SKILL.md frontmatter scanner.");

@@ -206,6 +206,65 @@ async fn inventory_and_human_pages_seek_and_keep_the_latest_submission() {
 }
 
 #[tokio::test]
+async fn human_page_reads_a_consistent_snapshot_during_a_memory_write() {
+    let f = Fixture::new(WAIT);
+    let mut host = f.open().await.unwrap();
+    let started = host.start("seed".into(), entry(), false).await.unwrap();
+    host.shutdown(&host.active_runs().await.unwrap())
+        .await
+        .unwrap();
+    host.pool.close().await;
+    host.pool = crate::sqlite::memory().await.unwrap();
+    seed_inventory(&host.pool, &started.capture, 1).await;
+    sqlx::query("UPDATE engine_flow030_runs SET state_json='{\"stopping\":false}'")
+        .execute(&host.pool)
+        .await
+        .unwrap();
+    seed_humans(&host.pool, "run-0000", "flow", 1).await;
+    let scope = HumanScope030 {
+        system_start_id: "run-0000".into(),
+        source: started.capture.source,
+    };
+
+    let inventory = host
+        .engine
+        .flow030()
+        .install_operator_test_hook("humans.inventory");
+    let read = host.humans(scope.clone(), None);
+    tokio::pin!(read);
+    tokio::select! {
+        _ = inventory.reached() => (),
+        result = &mut read => panic!("Human page returned before reading its inventory: {result:?}"),
+    }
+
+    // The reader has read the clock and the inventory. Lock the work clock table
+    // before it reads the page, then write the clock in the same transaction.
+    let mut write = host.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    sqlx::query("UPDATE engine_flow030_clock_works SET retired=1")
+        .execute(&mut *write)
+        .await
+        .unwrap();
+    inventory.release();
+    let (page, write) = tokio::join!(&mut read, async move {
+        sqlx::query("UPDATE engine_flow030_clock SET observed_ms='3'")
+            .execute(&mut *write)
+            .await?;
+        Ok::<_, sqlx::Error>(write)
+    });
+    let page = page.unwrap();
+    write.unwrap().commit().await.unwrap();
+
+    let after = host.humans(scope, None).await.unwrap();
+    for (page, observed) in [(page, "1"), (after, "3")] {
+        let facts: Value =
+            serde_json::from_str(page.requests[0].flow_json.as_ref().unwrap()).unwrap();
+        assert_eq!(facts["content"]["title"], "Continue?");
+        assert_eq!(facts["clock"]["value"]["observedAtMs"], observed);
+    }
+    host.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn human_pages_match_unpaged_approval_and_question_facts() {
     let f = Fixture::new(WAIT);
     let host = f.open().await.unwrap();
@@ -476,17 +535,13 @@ async fn opens_and_replays_a_pre_checkpoint_standalone_directory() {
     let doc = WAIT.replace("agsdl-0.3.0", "agsdl-0.4.0");
     let f = Fixture::new(&doc);
     let host = f.open().await.unwrap();
-    // Generate the old layout from post042.sql and the existing observation
-    // migration, then write a run using the legacy journal branches.
-    crate::sqlite::use_legacy_clock_schema(&host.pool)
-        .await
-        .unwrap();
-    sqlx::raw_sql(
-        "DROP INDEX engine_flow030_diagnostics_v1; DROP TABLE engine_flow030_event_records_v1",
-    )
-    .execute(&host.pool)
-    .await
-    .unwrap();
+    // Restore a pre-checkpoint schema before writing the legacy journals.
+    for script in [
+        crate::sqlite::ledger_rollback_sql(),
+        crate::sqlite::journal_rollback_sql(),
+    ] {
+        sqlx::raw_sql(script).execute(&host.pool).await.unwrap();
+    }
     let started = host.start("old".into(), entry(), false).await.unwrap();
     let id = started.receipt.identity;
     let scope = HumanScope030 {
@@ -560,6 +615,7 @@ async fn next_approval(pool: &SqlitePool, system: &str) -> (String, String) {
 
 async fn approve(host: &Host, scope: &HumanScope030, request: (String, String), choice: &str) {
     host.submit_person(HumanSubmission {
+        answer_id: None,
         scope: scope.clone(),
         request_id: request.0,
         expected_revision: request.1,

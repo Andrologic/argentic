@@ -134,6 +134,7 @@ async fn supervised_session(mode: &str) {
     })
     .await
     .unwrap();
+    // SAFETY: Signal zero checks the fixture PID without delivering a signal.
     assert_eq!(unsafe { libc::kill(pid, 0) }, 0);
     if mode == "cancel-auth" {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -176,6 +177,7 @@ async fn supervised_session(mode: &str) {
     .unwrap()
     .unwrap();
     assert_eq!(
+        // SAFETY: Signal zero checks the fixture PID without delivering a signal.
         unsafe { libc::kill(pid, 0) },
         -1,
         "process survived physical join"

@@ -104,10 +104,13 @@ impl Server {
     }
 
     pub async fn next_for(&mut self, step: &str) -> Request {
-        tokio::time::timeout(WAIT_FOR, self.requests.recv())
+        tokio::time::timeout(WAIT_FOR, self.receive())
             .await
             .unwrap_or_else(|_| panic!("Timed out waiting for {step}"))
-            .unwrap()
+    }
+
+    pub async fn receive(&mut self) -> Request {
+        self.requests.recv().await.expect("mock provider stopped")
     }
 
     pub fn has_pending_request(&self) -> bool {

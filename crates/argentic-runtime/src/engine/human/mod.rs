@@ -49,6 +49,38 @@ pub(crate) struct HumanSubmission030 {
     pub request_id: String,
     pub expected_revision: String,
     pub answer: HumanAnswer030,
+    #[serde(skip)]
+    pub(crate) key: Option<HumanAnswerKey>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct HumanAnswerKey {
+    pub id: String,
+    pub payload_sha256: String,
+}
+
+impl HumanAnswerKey {
+    pub(crate) async fn read_receipt(
+        &self,
+        pool: &SqlitePool,
+        system_id: &str,
+    ) -> Result<Option<String>> {
+        let stored: Option<(String, String)> =
+            sqlx::query_as("SELECT payload_sha256,receipt_id FROM engine_human_answer_ids WHERE system_id=? AND answer_id=?")
+                .bind(system_id)
+                .bind(&self.id)
+                .fetch_optional(pool)
+                .await?;
+        match stored {
+            Some((digest, receipt)) if digest == self.payload_sha256 => Ok(Some(receipt)),
+            Some(_) => Err(failure(
+                "CONFLICT",
+                "answerId",
+                "answerId was already used with a different submission",
+            )),
+            None => Ok(None),
+        }
+    }
 }
 pub(crate) use crate::persistence::human_answer030::human_comment_is_empty030;
 pub use crate::persistence::human_answer030::HumanAnswer030;
@@ -794,6 +826,16 @@ impl HumanBroker030 {
             .bind(&answer_json)
             .execute(&mut *tx)
             .await?;
+        if let Some(key) = input.key {
+            sqlx::query("INSERT INTO engine_human_answer_ids VALUES(?,?,?,?,?)")
+                .bind(&self.identity.system_start_id)
+                .bind(&self.identity.flow_invocation_id)
+                .bind(key.id)
+                .bind(key.payload_sha256)
+                .bind(&receipt_id)
+                .execute(&mut *tx)
+                .await?;
+        }
         self.reserve(&mut tx, event, &received_ms).await?;
         tx.commit().await?;
         Ok(receipt_id)
