@@ -328,6 +328,20 @@ impl DeliveryProgress {
         self.remaining_attempts.is_some() || self.run_attempts.is_some()
     }
 
+    pub(crate) fn remaining_attempts(&self) -> u32 {
+        let work = self
+            .remaining_attempts
+            .as_ref()
+            .map_or(u32::MAX, |remaining| remaining.load(Ordering::Relaxed));
+        work.min(self.remaining_run_attempts())
+    }
+
+    pub(crate) fn remaining_run_attempts(&self) -> u32 {
+        self.run_attempts
+            .as_ref()
+            .map_or(u32::MAX, |budget| budget.0.lock().map_or(0, |count| *count))
+    }
+
     pub(super) fn charge_attempt(&self) -> Result<(), ProviderError> {
         let mut run = self
             .run_attempts

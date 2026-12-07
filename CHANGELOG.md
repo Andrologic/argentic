@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Argentic's Linux shell and MCP stdio expose system headers, compiler helpers
+  and selected toolchain data read-only. Work requiring a result gets a
+  submission reminder near the turn or request limit. Repeated tool exchanges
+  prompt the agent sooner, and recognizable textual tool calls get one retry.
+  The native prompt includes a bounded listing of visible workspace entries.
+
 - Rust integration API migration. `Engine::compile_document` and its
   harness-aware counterpart take a `CompileRegistry`. Use the corresponding
   `compile_document_json*` method to pass existing encoded registry input.

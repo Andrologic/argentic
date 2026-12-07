@@ -597,7 +597,7 @@ impl Executor {
             .map(port::prompt_text)
             .transpose()?
             .unwrap_or_default();
-        let contract: Value = argentic_core::durable_json::value(&captured_work_contract030(
+        let captured_contract = captured_work_contract030(
             &CapturedWorkPlan030 {
                 system_start_id: &work.capture.identity.system_start_id,
                 source: &work.capture.source,
@@ -606,7 +606,11 @@ impl Executor {
             },
             work.attempt.work(),
             agent,
-        )?)?;
+        )?;
+        let submission_required =
+            argentic_core::calculation::work_requires_submission(&captured_contract)
+                .map_err(|error| failure(&error.code, &error.pointer, &error.message))?;
+        let contract: Value = argentic_core::durable_json::value(&captured_contract)?;
         let schema = submission_schema(&definition, &contract);
         let agent_policy = work
             .policy
@@ -856,10 +860,15 @@ impl Executor {
                 .await
                 .map_err(|error| failure("ARGENTIC_WORK_FAILED", "work", &error.to_string()))?;
         }
+        let workspace_overview = registry
+            .workspace_names(&work_cancel)
+            .await
+            .map(|names| prompt::workspace_overview(&names, &credentials));
         let system = prompt::SystemPrompt {
             config: &self.config,
             instructions: &instructions,
             workspace: &workspace,
+            workspace_overview: workspace_overview.as_deref(),
             extra_roots: &extra,
             policies: &policies,
             writes: writable,
@@ -901,7 +910,7 @@ impl Executor {
                     model,
                     reasoning_effort: frozen["modelEffort"].as_str().map(str::to_owned),
                     messages,
-                    submission_required: false,
+                    submission_required,
                     max_corrections: u32::MAX,
                 },
                 &port,

@@ -896,8 +896,17 @@ impl Instance<'_> {
         // An admitted steer may request other tools. Otherwise, force the
         // result tool by name when armed. The HTTP layer applies the fallback
         // learned in this session and keeps the full tool list to restore.
+        let final_submission = work.submission_required
+            && !self.plan_locked
+            && self.harness.settings.force_submission_on_correction
+            && (turn == self.turn_limit
+                || self.budget()?.turns == 0
+                || self.delivery.remaining_attempts() == 1);
         let tool_choice = if index == 0
-            && self.force_submission
+            && (self.force_submission || final_submission)
+            // A tool-choice rejection refunds the work cap only. Keep the
+            // last shared wire attempt available for inference.
+            && self.delivery.remaining_run_attempts() > 1
             && self.tool_choice_rejected.load(Ordering::Relaxed) < 2
         {
             ToolChoice::Named(SUBMIT_RESULT)

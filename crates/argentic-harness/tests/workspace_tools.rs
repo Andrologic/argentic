@@ -163,6 +163,40 @@ fn permissions_matrix() {
     }
 }
 
+#[tokio::test]
+async fn workspace_overview_only_lists_admitted_top_level_names() {
+    let workspace = tempfile::tempdir().unwrap();
+    fs::create_dir(workspace.path().join("src")).unwrap();
+    fs::write(workspace.path().join("src/nested.py"), "").unwrap();
+    fs::write(workspace.path().join(".gitignore"), "ignored.txt\n").unwrap();
+    for name in ["ignored.txt", "denied.txt", "ask.txt", "visible.txt"] {
+        fs::write(workspace.path().join(name), "").unwrap();
+    }
+    let registry = Arc::new(registry(
+        workspace.path(),
+        Some(Preset::Workspace),
+        &[
+            Rule {
+                action: Action::Read,
+                effect: Effect::Deny,
+                pattern: Some("denied.txt".into()),
+            },
+            Rule {
+                action: Action::Read,
+                effect: Effect::Ask,
+                pattern: Some("ask.txt".into()),
+            },
+        ],
+    ));
+    assert_eq!(
+        registry
+            .workspace_names(&CancellationToken::new())
+            .await
+            .unwrap(),
+        [".gitignore", "src", "visible.txt"]
+    );
+}
+
 #[test]
 fn bash_subcommands_use_syntax_and_original_text() {
     for (source, expected) in [
@@ -944,6 +978,31 @@ async fn linux_shell_lists_mount_parents_and_supports_posix_semaphores() {
     if Path::new("/usr/bin/python3").is_file() {
         assert!(output.contains("semaphore ready"), "{output}");
     }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+#[tokio::test]
+async fn linux_shell_can_compile_c_and_import_python_stdlib() {
+    if !sandbox_present() {
+        return;
+    }
+    let workspace = tempfile::tempdir().unwrap();
+    fs::write(
+        workspace.path().join("main.c"),
+        "#include <stdio.h>\nint main(void) { puts(\"C compiler ready\"); return 0; }\n",
+    )
+    .unwrap();
+    let registry = Arc::new(registry(workspace.path(), Some(Preset::Workspace), &[]).with_shell());
+    let output = call(&registry, "shell", json!({
+        "command": "gcc -o /tmp/hello main.c && /tmp/hello && python3 -c 'import json; print(json.dumps(\"Python stdlib ready\"))'"
+    })).await.unwrap();
+    assert!(output.starts_with("Exit status: 0\n"), "{output}");
+    assert!(output.contains("\nC compiler ready\n"), "{output}");
+    assert!(output.contains("\n\"Python stdlib ready\"\n"), "{output}");
+    assert!(!workspace.path().join("hello").exists());
 }
 
 #[cfg(all(

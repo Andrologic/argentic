@@ -2952,6 +2952,41 @@ async fn resumed_work_keeps_its_current_reference_during_compaction() {
 }
 
 #[tokio::test]
+async fn last_argentic_turn_uses_the_captured_submission_contract() {
+    for required in [true, false] {
+        let mut server = Server::start().await;
+        let mut doc = document();
+        doc["agents"]["worker"]["results"]["report"]["required"] = json!(required);
+        doc["agents"]["worker"]["harnessSettings"]["maxTurns"] = json!(1);
+        let f = Fixture::new(&doc.to_string());
+        let host = open(&f, false)
+            .await
+            .with_argentic(server.config(None))
+            .unwrap();
+        let run = start(&host).await;
+        let request = server.next().await;
+        assert_eq!(
+            request.body["messages"]
+                .to_string()
+                .contains("Few requests remain"),
+            required
+        );
+        if required {
+            assert_eq!(
+                request.body["tool_choice"]["function"]["name"],
+                "agsdl_submit_result"
+            );
+            submit_done(request);
+        } else {
+            assert!(request.body["tool_choice"].is_null());
+            send_text(request, "Done.");
+        }
+        completed(&finish(&host, &run).await);
+        close(&host).await;
+    }
+}
+
+#[tokio::test]
 async fn argentic_run_request_limit_spans_activations_and_isolates_runs() {
     for limit in [1, 2] {
         let mut server = Server::start().await;

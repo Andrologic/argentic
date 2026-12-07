@@ -119,14 +119,26 @@ pub fn work(input_json: &str, number: NativeNumber) -> Result<String, Failure> {
     let input = decoder.parse(&Text::from(input_json)).map_err(syntax)?;
     crate::argentic_core::work::evaluate_host(&input, &decoder)
         .map(|v| v.stringify())
-        .map_err(|e| match e {
-            crate::argentic_core::work::Error::Failure(e) => e.into(),
-            crate::argentic_core::work::Error::Exception { name, message } => Failure {
-                code: name.lossy(),
-                pointer: String::new(),
-                message: message.lossy(),
-            },
-        })
+        .map_err(work_failure)
+}
+
+/// Whether an admitted work's captured contract requires a structured result.
+pub fn work_requires_submission(contract_json: &str) -> Result<bool, Failure> {
+    let contract = Decoder(|number| Ok(number.to_owned()))
+        .parse(&Text::from(contract_json))
+        .map_err(syntax)?;
+    crate::argentic_core::work::requires_submission(&contract).map_err(work_failure)
+}
+
+fn work_failure(error: crate::argentic_core::work::Error) -> Failure {
+    match error {
+        crate::argentic_core::work::Error::Failure(e) => e.into(),
+        crate::argentic_core::work::Error::Exception { name, message } => Failure {
+            code: name.lossy(),
+            pointer: String::new(),
+            message: message.lossy(),
+        },
+    }
 }
 
 /// Prepare routes, call data or human-clock data through the existing protocol.

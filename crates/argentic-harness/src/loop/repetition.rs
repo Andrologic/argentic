@@ -5,8 +5,9 @@ use serde_json::Value;
 use super::{Failure, Message, SUBMIT_RESULT};
 
 const WARN_AT: u32 = 3;
+const WARN_EXCHANGE_AT: u32 = 2;
 const STOP_AT: u32 = 5;
-pub(super) const PROMPT: &str = "The last few tool turns repeated the same calls or errors. Review the latest results before repeating a call. If there is no progress, change the arguments, use a different tool, or report what is blocking the task.";
+pub(super) const PROMPT: &str = "Recent tool calls repeated the same work. Use the results you already have. If the task is complete, submit it. Otherwise take a different step or report the blocker.";
 
 #[derive(Default)]
 pub(super) struct Repetition {
@@ -100,7 +101,9 @@ impl Repetition {
         if exchange_streak >= STOP_AT {
             Err(Failure::ToolLoop)
         } else {
-            Ok(call_streak == WARN_AT || exchange_streak == WARN_AT || errors == WARN_AT)
+            Ok(exchange_streak == WARN_EXCHANGE_AT
+                || (call_streak == WARN_AT && exchange_streak < WARN_EXCHANGE_AT)
+                || (errors == WARN_AT && exchange_streak < WARN_EXCHANGE_AT))
         }
     }
 }
