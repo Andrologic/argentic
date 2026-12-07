@@ -179,7 +179,7 @@ impl HttpStream {
         }
         let mut retries = 0;
         let mut full_tools = None;
-        // An earlier request of this attempt saw the named choice refused.
+        // An earlier request in this session saw the named choice refused.
         if request
             .tool_choice_rejected
             .is_some_and(|level| level.load(Ordering::Relaxed) == 1)
@@ -338,6 +338,7 @@ impl HttpStream {
                             if let Some(shared) = request.tool_choice_rejected {
                                 shared.fetch_max(level, Ordering::Relaxed);
                             }
+                            delivery.refund_work_attempt();
                             continue;
                         }
                     }
@@ -954,6 +955,16 @@ impl DecodeError {
         if is_context_error(error) {
             return ProviderError::ContextWindowExceeded.into();
         }
+        // LM Studio can wrap an engine error in a message, leaving the
+        // typed status inside an embedded JSON object.
+        let engine_error = error
+            .as_str()
+            .or_else(|| error["message"].as_str())
+            .and_then(|message| {
+                message.strip_prefix("Engine protocol predict stream returned an error: ")
+            })
+            .and_then(|body| serde_json::from_str::<Value>(body).ok());
+        let error = engine_error.as_ref().unwrap_or(error);
         let retryable = ["type", "code"].iter().any(|field| {
             matches!(
                 error[field].as_str(),

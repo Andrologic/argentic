@@ -28,7 +28,7 @@ use crate::{
 };
 use argentic_harness::{
     providers::{HttpClient, Message, ModelName, RunRequestBudget},
-    r#loop::{Event, Failure, Harness, PlanMode, Work, WorkPort},
+    r#loop::{Event, Failure, Harness, PlanMode, ToolChoiceCache, Work, WorkPort},
     tools::Registry,
 };
 use futures::future::BoxFuture;
@@ -315,6 +315,7 @@ impl HarnessAdapter030 for ArgenticAdapter030 {
             http,
             run_requests,
             sessions: Arc::default(),
+            tool_choices: ToolChoiceCache::default(),
             resume_consumed: Arc::default(),
             policies: Arc::default(),
             toolboxes: Arc::default(),
@@ -351,6 +352,7 @@ struct Executor {
     // The Host creates one executor per run. The reducer serializes works
     // with the same instance ID and waits for the previous owner to join.
     sessions: Arc<session::IdleSessions>,
+    tool_choices: ToolChoiceCache,
     resume_consumed: Arc<AtomicBool>,
     policies: Arc<Mutex<PolicyCache>>,
     toolboxes: Arc<Mutex<ToolboxCache>>,
@@ -844,6 +846,7 @@ impl Executor {
         let context_window = self.config.context_window(&model);
         let mut harness = Harness::new(provider, registry, settings)
             .with_run_request_budget(self.run_requests.clone())
+            .with_tool_choice_cache(self.tool_choices.clone())
             .with_provider_credential(credential)
             .with_context_window(context_window)
             .with_mission_message_count(mission_messages)

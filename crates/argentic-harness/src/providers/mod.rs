@@ -273,7 +273,7 @@ pub struct Request<'a> {
     pub messages: &'a [Message],
     pub tools: &'a [ToolDefinition],
     pub tool_choice: ToolChoice<'a>,
-    /// Tool choice fallback shared by requests in one work attempt:
+    /// Tool choice fallback shared by requests for this provider/model:
     /// 0 none, 1 named choice rejected, 2 every forced choice rejected.
     pub tool_choice_rejected: Option<&'a std::sync::atomic::AtomicU8>,
     pub max_output_tokens: u32,
@@ -348,6 +348,14 @@ impl DeliveryProgress {
             *remaining -= 1;
         }
         Ok(())
+    }
+
+    /// A recognized tool-choice rejection did not run inference. Refund the
+    /// work's reservation. The optional run cap still bounds wire attempts.
+    pub(super) fn refund_work_attempt(&self) {
+        if let Some(remaining) = &self.remaining_attempts {
+            remaining.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     pub fn report(&self, status: DeliveryStatus) {

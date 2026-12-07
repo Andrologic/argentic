@@ -39,6 +39,28 @@ token. Set `reasoningCatalog` when the provider ID differs from the catalogue
 name. Preflight checks the host-configured catalogue. The first provider
 request happens when the work starts.
 
+For GPT OSS in LM Studio, use the Responses endpoint and set the catalogue
+explicitly. The provider ID is a name chosen by the host. A provider ID of
+`local` does not identify LM Studio to the catalogue.
+
+```json
+{
+  "providers": {
+    "local": {
+      "protocol": "openai-responses",
+      "baseUrl": "http://127.0.0.1:1234/v1",
+      "reasoningCatalog": "lmstudio",
+      "models": ["openai/gpt-oss-20b"],
+      "contextWindowTokens": 32768
+    }
+  },
+  "defaultModel": "local/openai/gpt-oss-20b"
+}
+```
+
+Set `model.effort` to `medium` on an agent to request medium reasoning.
+Use the context length loaded in LM Studio.
+
 Set `contextWindowTokens` to the context length actually loaded on the server.
 The example assumes an Ollama `num_ctx` of 16,384. Ollama can silently truncate
 history when the request exceeds its context length. The harness uses the
@@ -268,9 +290,12 @@ Missing usage on a completed response still fails a token-limited work. A
 provider can charge more than the estimate for a request it has already taken.
 
 `maxProviderRequests` limits native HTTP attempts per work. Retries,
-summaries, model reviews and delegated agents share that limit. The native
-Argentic host also accepts `maxRunProviderRequests` in its adapter
-configuration, shared by all Argentic activations of one run.
+summaries, model reviews and delegated agents share that limit. A recognized
+HTTP 400 or 422 tool-choice rejection is refunded before trying the fallback.
+The harness remembers that fallback for the provider and wire model ID in
+the session. The native host shares the fallback across a run's activations.
+The optional `maxRunProviderRequests` cap still counts every HTTP attempt
+across the run.
 
 Three consecutive tool turns with identical calls and results, or identical
 error batches, prompt the model to change its approach. Five identical
