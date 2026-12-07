@@ -9,6 +9,8 @@
 - Shell snapshots and direct searches share confined ignore loading and
   matching budgets. Shell staging applies local `.ignore`, `.gitignore`
   and permitted `.git/info/exclude` rules before freezing them for publication.
+- The harness guide leads with a local-model quick start. Its reference
+  collects settings, provider configuration, tools and the shell sandbox.
 - Argentic now includes coding and workspace guidance in the native agent
   prompt. The host can replace or extend the base prompt. Root-level
   repository instructions pass through the confined read policy, with
