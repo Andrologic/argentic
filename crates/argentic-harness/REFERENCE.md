@@ -60,7 +60,7 @@ The native host file also accepts these top-level fields.
 | `personReviewAvailable` | `true` | Whether the host can present person reviews |
 | `shellStagingDirectory` | System temporary directory | Existing absolute staging path outside all admitted roots |
 | `shellNetwork` | `"blanket"` | Select the proxy's blanket or intercept mode |
-| `deferMcpTools` | `false` | Discover MCP tools on demand with `mcp_search` |
+| `deferMcpTools` | Auto | Use `mcp_search` above a quarter of the configured context window, or a 32,768-token window when unset. `true` forces search and `false` forces direct exposure. |
 | `maxRunProviderRequests` | Unset | Optional request cap shared by all Argentic activations in one run |
 
 ## Providers
@@ -279,6 +279,18 @@ relative `path`. The directory tools default to the root.
   side of a match. Matches use `path:line:text` and context uses
   `path:line-text`. Results are sorted by path and line. Binary files are
   skipped and still count toward the byte budget for the bytes read.
+
+A direct read defaults to `ask` for `.env*`, `*.pem`, `*.key`, `id_rsa*`,
+`id_ed25519*`, `.npmrc`, `.pypirc` and `.netrc`. The two template names
+`.env.example` and `.env.sample` follow the ordinary preset. A matching
+authored read rule can override the default. Without a reviewer, an `ask`
+read is denied. Startup context, searches and shell staging require `allow`
+for each automatically read or listed path.
+
+Read tools accept symlinks that resolve within the selected root. Both the
+requested path and the resolved target must be authorized. To request
+approval for a target that requires `ask`, read its path directly. To search
+inside a linked directory, set the link as the starting path.
 
 Tool globs use `/` as the separator and backslash to escape the next
 character on every platform. `*` stays within a path component, `**` can
@@ -583,12 +595,18 @@ Bash starts in a private copy built from verified directory and file handles.
 On Linux the copy is mounted at `/workspace`. Up to four workers create fresh
 inodes and preserve file modification times for incremental builds. Linux uses
 copy-on-write reflinks when available and falls back to bounded copies.
-Writable staging keeps SHA-256 digests for publication checks. A policy that
-restricts reads or writes for a root makes its entire copy read-only. Direct
-file tools still operate under the policy for each individual path.
+Writable staging keeps SHA-256 digests for publication checks. Authored
+read or write restrictions make the root's copy read-only. The built-in
+secret defaults filter individual paths during staging and publication.
+Direct file tools apply the policy to each path.
 
-The snapshot omits paths without a read grant, private metadata, symlinks,
-special files and multiply linked files. Staging shares the confined
+The snapshot omits paths without a read grant, private metadata, special
+files and multiply linked files. It copies in-root symlinks whose targets
+are also staged, using relative paths within the copy. A writable snapshot
+can publish new symlinks to readable targets within the same root. The host
+checks read and write access at the link path and read access at the target
+before publication. Changes to existing symlinks are discarded.
+Staging shares the confined
 `.ignore`, `.gitignore` and `.git/info/exclude` matcher with
 [direct tools](#direct-tools). The host freezes these rules at staging
 time and uses them during budget sampling and publication. Shell rule
@@ -634,9 +652,9 @@ for use during that call. Installations into `node_modules/` or `.venv/` are
 discarded when the call ends. The tool reports the number of excluded or
 otherwise discarded change paths, with examples. The count includes an
 excluded subtree as one path. For a virtual environment to survive a later
-call, create it inside `$ARGENTIC_SCRATCH` when available. Symlinks, special
-files, multiply linked files and files over the size limit are reported when
-skipped from the readable snapshot.
+call, create it inside `$ARGENTIC_SCRATCH` when available. The tool reports
+unsupported links, special files, multiply linked files and oversized files
+when it skips them from the readable snapshot.
 
 When every admitted root has blanket read access and the primary root is
 writable, the registry keeps a build directory across calls. Use

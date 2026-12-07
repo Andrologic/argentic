@@ -37,8 +37,10 @@ def probe(port):
         "denied_network": denied_code,
         "denied_dispatched": pathlib.Path("/tmp/denied-called").exists(),
         "host_env": "ARGENTIC_REQUIRE_LANDLOCK" in os.environ,
-        "snapshot_entries": [name for name in ("link", ".git", ".macro", "auth.json",
-                                                ".ignore", "ignored")
+        "link_target": os.readlink("link"),
+        "link_content": pathlib.Path("link").read_text(),
+        "snapshot_entries": [name for name in (".git", ".macro", "auth.json",
+                                                ".ignore", "ignored", ".env", "secret-link")
                              if os.path.lexists(name)],
         "shm_capacity": shm.f_frsize * shm.f_blocks,
     }
@@ -131,6 +133,7 @@ async fn unstarted_fixture(server: &Server, tag: &str) -> (Fixture, Host) {
         ("peer.py", PEER),
         ("allowed", "workspace-read"),
         ("restricted", "hidden"),
+        (".env", "private fixture value"),
         (".ignore", "allowed\n"),
         (".gitignore", "ignored\n"),
         ("ignored", "excluded from the snapshot"),
@@ -138,6 +141,7 @@ async fn unstarted_fixture(server: &Server, tag: &str) -> (Fixture, Host) {
         std::fs::write(f.workspace.join(name), contents).unwrap();
     }
     symlink(f.workspace.join("allowed"), f.workspace.join("link")).unwrap();
+    symlink(".env", f.workspace.join("secret-link")).unwrap();
     for name in [".git", ".macro"] {
         std::fs::create_dir(f.workspace.join(name)).unwrap();
         std::fs::write(f.workspace.join(name).join("hidden"), "private").unwrap();
@@ -270,6 +274,8 @@ async fn linux_mcp_stdio_confines_the_server_and_joins_its_descendants_on_stop()
             "denied_network": 403,
             "denied_dispatched": false,
             "host_env": false,
+            "link_target": "allowed",
+            "link_content": "workspace-read",
             "snapshot_entries": [],
             "shm_capacity": 64 * 1024 * 1024
         })

@@ -844,6 +844,7 @@ impl Executor {
             )
             .await
         });
+        let context_window = self.config.context_window(&model);
         let tools = Arc::new(tools::Tools::new(
             sources,
             skills,
@@ -851,6 +852,7 @@ impl Executor {
             work_cancel.clone(),
             credential.clone(),
             self.config.defer_mcp_tools,
+            context_window,
         ));
         let registry = Arc::new(
             registry
@@ -897,7 +899,6 @@ impl Executor {
             config: &self.config,
             instructions: &instructions,
             workspace: &workspace,
-            workspace_overview: workspace_overview.as_deref(),
             extra_roots: &extra,
             policies: &policies,
             writes: writable,
@@ -907,20 +908,22 @@ impl Executor {
                 self.config.shell_network,
             ),
             plan_mode,
-            project: project.as_ref(),
             submission: &guidance,
         }
         .render();
         let mission_messages = 1 + usize::from(reference.is_some());
-        let mut messages = Vec::with_capacity(history.len() + 1 + mission_messages);
+        let repository_context =
+            prompt::repository_context(project, workspace_overview).map(Message::User);
+        let initial_context = 1 + usize::from(repository_context.is_some());
+        let mut messages = Vec::with_capacity(history.len() + initial_context + mission_messages);
         messages.push(Message::System(system));
+        messages.extend(repository_context);
         messages.extend(history);
         if let Some(reference) = reference {
             messages.push(Message::User(reference));
         }
         messages.push(Message::User(mission));
         let (_send, steer) = tokio::sync::mpsc::channel(1);
-        let context_window = self.config.context_window(&model);
         let mut harness = Harness::new(provider, registry, settings)
             .with_run_request_budget(self.run_requests.clone())
             .with_tool_choice_cache(self.tool_choices.clone())
@@ -969,7 +972,7 @@ impl Executor {
                 result = session::stage_checkpoint(
                     &work_store,
                     port.attempt(),
-                    report.messages.get(1..).unwrap_or_default(),
+                    report.messages.get(initial_context..).unwrap_or_default(),
                     &provider_credential,
                 ) => result,
             };
@@ -983,7 +986,9 @@ impl Executor {
         }
         // A failed cleanup still keeps the in-process conversation.
         if continuous {
-            let idle = session::IdleHistory::sleep(report.messages.into_iter().skip(1).collect());
+            let idle = session::IdleHistory::sleep(
+                report.messages.into_iter().skip(initial_context).collect(),
+            );
             self.sessions
                 .lock()
                 .unwrap()

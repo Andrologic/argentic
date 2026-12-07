@@ -10,11 +10,13 @@ autorise le harnais pour `preflight` et `start`. Les modules Claude Code,
 opencode et pi restent descriptifs.
 [Recette de configuration](../crates/argentic-harness/README.md#try-it)
 
-L’option `deferMcpTools` du fichier `--argentic-config` est désactivée par
-défaut. Avec `true`, le modèle commence par `mcp_search`. La recherche
-admet jusqu’à quatre outils pour la requête fournisseur suivante. Leur
-schéma et leurs permissions sont vérifiés avant l’appel. Un outil devenu
-indisponible doit être recherché à nouveau.
+Par défaut, le harnais expose les outils MCP via `mcp_search` si leurs
+définitions occupent plus du quart de la fenêtre de contexte estimée. Si la
+fenêtre est inconnue, il prend 32 768 jetons comme référence. Le réglage
+`deferMcpTools` force la recherche avec `true` et l’exposition directe avec
+`false`. La recherche rend jusqu’à quatre outils disponibles dans la requête
+suivante. Le harnais vérifie leurs schémas et leurs permissions avant
+l’appel. Si un outil devient indisponible, il faut le rechercher à nouveau.
 
 ## Origine
 
@@ -41,10 +43,9 @@ Ses défauts expliquent pourquoi on le refait plutôt que de le restaurer :
 
 | Sujet | Décision |
 | --- | --- |
-| Processus | Une crate Rust appelée dans le processus du moteur par défaut. Le même protocole est aussi exposé par un binaire stdio pour isoler le harnais ou servir d’autres hôtes. Shell et exécution tournent toujours dans un sous-processus sous sandbox. |
+| Processus | Le moteur appelle la crate Rust dans son propre processus. Le binaire de l’hôte autonome reçoit des commandes JSON sur stdio. Le shell s’exécute dans un sous-processus confiné. |
 | Fournisseurs v1 | Chat Completions (ollama, lmstudio, macro-ai, OpenRouter…), Anthropic Messages, OpenAI Responses. |
-| Sandbox OS | Linux d’abord (bwrap + seccomp, Landlock en complément), x86_64 et ARM64, pour le parcours serveur de Brigade. Extension ensuite du Seatbelt macOS existant. |
-| Base de travail | Relire et fusionner `feature/macro-host-integration` dans `main` avant le lot 0, car elle modifie les mêmes fichiers. |
+| Bac à sable | Bubblewrap et seccomp sur Linux x86-64 et ARM64, avec Landlock si disponible. Seatbelt sur macOS ARM64. |
 
 ## Profil AgSDL du module
 
@@ -84,32 +85,27 @@ d’écriture pour la racine. Le proxy applique les règles réseau en mode
 
 ## Architecture
 
-```
-crates/argentic-harness        boucle pure ; le moteur reste propriétaire de la durabilité
-  loop/        tour composé d’étapes, hooks prepareRequest, before/afterToolCall, finishTurn
-               steer consommé aux points sûrs (après les outils, en fin de tour)
-               annulation hiérarchique, délai de grâce puis arrêt forcé
-               compaction proactive et sensible au cache, contenus protégés (plan, skills)
-  providers/   trait Provider, trois protocoles, variantes provider/model#variant
-               relance sans effort à l’échelle de la tentative, prewarm, Retry-After
-  tools/       exposition Direct/Deferred avec tool_search, portail RwLock pour le parallélisme
-               file de mutation par fichier, troncature 2000 lignes / 50 KiB avec débordement en fichier
-               read, list, glob, grep, ast_grep, edit, apply_patch, shell (PTY plafonné),
-               web_fetch, plan, agsdl_submit_result, skill, subagent
-  policy/      évaluation AgSDL : règles qui correspondent → plus restrictif, puis preset, puis zone
-               motifs glob compilés une fois, shell découpé par tree-sitter
-               chaîne de relecteurs personne → modèle → hôte, issues fermées, refus par défaut
-               mode sans humain : un ask non couvert devient deny
-               délégation : intersection des politiques parent et enfant
-  sandbox/     Linux bwrap + seccomp (+ Landlock), macOS Seatbelt
-               proxy réseau local par hôte, chaque redirection réévaluée, durcissement du processus
-  mcp/         stdio et Streamable HTTP, pool partagé
-  protocol/    même processeur en mémoire et sur stdio, trames versionnées, champs inconnus tolérés
-crates/argentic-runtime/src/agsdl_host_argentic030/
-               adaptateur AgentExecutor030 : événements, steer, approbations, arrêt physique
+```text
+crates/argentic-harness/src/
+  loop/          Tours fournisseur, pilotage, compaction, plan et délégation.
+                 Les lectures autorisées peuvent s’exécuter en parallèle.
+                 Les lectures soumises à approbation et les mutations restent ordonnées.
+  providers/     Chat Completions, Anthropic Messages et OpenAI Responses.
+  tools/         read, list, glob, grep, write, edit, apply_patch, agsdl_submit_result.
+  tools/shell/   Bash, copie filtrée, publication, bac à sable et proxy réseau.
+  policy/        Règles de chemin, de shell et de réseau. La règle applicable
+                 la plus restrictive prime, puis le preset fixe le défaut.
+crates/argentic-runtime/src/
+  agsdl_host_argentic030/   Adaptation AgSDL, contexte, skills, approbations et outils MCP.
+  engine/agent_mcp.rs      Sessions MCP stdio et Streamable HTTP, inventaire et appels.
+  standalone/              Hôte autonome et protocole JSON sur stdio.
 crates/argentic-core/assets/harnesses/argentic/module.json
-               module 1.0.0, à proposer ensuite dans AgSDL
+                            Module Argentic 1.2.0 pour AgSDL 0.4.0.
 ```
+
+La boucle fournit `plan` et `delegate`. L’adaptateur fournit `skill` et, en
+mode différé, `mcp_search`. La prise en charge d’`ast_grep`, de `web_fetch`
+et d’un protocole stdio autonome propre au harnais reste sur la feuille de route.
 
 Les `harnessSettings` règlent les plafonds de tours et de jetons, la
 compaction et les ressources du harnais. La configuration garde la provenance
@@ -122,8 +118,11 @@ l’agent et le contrat de soumission AgSDL. À la racine de l’espace de trava
 (racine 0), il charge jusqu’à 8 Kio de `AGENTS.md` si la politique et le
 filtrage des secrets le permettent. Si le fichier est absent, vide ou
 exclu, il essaie `CLAUDE.md`. L’événement
-`argentic.projectInstructionsLoaded` indique le fichier chargé. L’agent lit
-les consignes présentes dans les répertoires qu’il modifie.
+`argentic.projectInstructionsLoaded` indique le fichier chargé. Les consignes
+arrivent dans un message utilisateur distinct qui nomme le fichier source.
+Elles guident les conventions et les commandes locales. La mission, le
+contrat AgSDL, les permissions et les règles de soumission priment. L’agent
+lit les consignes présentes dans les répertoires qu’il modifie.
 
 `maxTurns` vaut 96 par défaut pour laisser de la place aux cycles de
 lecture, modification et vérification. La limite de sortie par réponse,
@@ -156,7 +155,9 @@ La compaction préventive utilise la fenêtre de contexte configurée.
 Ollama, reprenez la valeur effective de `num_ctx`. Si la fenêtre est inconnue,
 Argentic attend que le fournisseur signale un dépassement du contexte.
 L’estimation utilise un jeton pour trois octets UTF-8 et inclut les
-définitions d’outils, le plan et les messages de pilotage admis. Le réglage
+définitions d’outils, le plan et les messages de pilotage admis. Le harnais
+conserve la taille estimée des définitions jusqu’à une révision du catalogue.
+Le réglage
 `harnessSettings.compaction` accepte `enabled`, `threshold` et
 `keepRecentTurns`. Le seuil par défaut est de 80 %, avec une réserve pour la
 réponse. Argentic garde les quatre derniers tours par défaut. En cas de
@@ -244,7 +245,7 @@ OS (jcode, pi).
 `permissions/enforcement.rs` contient déjà un squelette de qualification par
 action et effet, inutilisé. Il servira à prouver le profil du module.
 
-## Lots
+## Lots historiques
 
 | N° | Contenu | Résultat attendu |
 | --- | --- | --- |

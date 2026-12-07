@@ -266,7 +266,7 @@ pub(super) fn compile_layer(layer: &NormalizedPolicy) -> Result<Policy> {
             let patterns = if matches!(rule.action, Action::Read | Action::Write) {
                 let logical = rule.logical_pattern();
                 let physical = rule.physical_pattern();
-                // Tools reject aliases, so an alias cannot grant access.
+                // An alias cannot grant access to its resolved target.
                 // Restrictive rules still cover both captured names.
                 if logical == physical {
                     vec![logical]

@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- Argentic sends bounded `AGENTS.md` or `CLAUDE.md` guidance as a separate user
+  message labelled with its repository source and containing the workspace
+  filename preview. The mission, contract, permissions and submission
+  rules take precedence.
+- Native reads with a captured `allow` decision can run concurrently in work
+  with a live authorizer. Reads that require approval and mutations stay
+  ordered. Argentic estimates tool schema sizes once per catalogue revision
+  and switches to `mcp_search` when MCP definitions exceed a quarter of the
+  configured context window. Set `deferMcpTools` to force either mode.
+- Common secret files require read approval by default. An authored read
+  rule can override the default. Searches, workspace context and shell
+  staging require an explicit grant before exposing these paths.
+- File tools can read through in-root symlinks after checking their targets.
+  Shell stages authorized symlinks and can publish new in-root links.
+  Escaping links and hard-linked targets remain blocked.
+
 - Argentic's Linux shell and MCP stdio expose system headers, compiler helpers
   and selected toolchain data read-only. Under `/usr/share`, the toolchain
   mounts cover only `pkgconfig`, `locale` and `zoneinfo`. Shell qualification
