@@ -14,6 +14,7 @@ mod seccomp;
 use super::{
     process::{nonblocking, Capture},
     proxy::Proxy,
+    Filesystem,
 };
 
 pub(super) const RELAY_PORT: u16 = 18999;
@@ -45,7 +46,16 @@ pub(super) fn preflight(network: bool) -> Result<(), String> {
     run_inner(
         binary()?,
         ":",
-        &[(dir.path(), false)],
+        &Filesystem {
+            mounts: &[super::Mount {
+                path: dir.path(),
+                write: false,
+                excludes: None,
+                git_objects: None,
+            }],
+            scratch: None,
+            limits: &crate::config::Settings::default().shell(),
+        },
         network.then_some(socket.as_path()),
         None,
         5_000,
@@ -159,7 +169,7 @@ impl Drop for Sandbox {
 
 pub(super) fn run(
     command: &str,
-    mounts: &[(&Path, bool)],
+    filesystem: &Filesystem<'_>,
     proxy: Option<&Proxy>,
     timeout_ms: u64,
     cancel: &CancellationToken,
@@ -168,7 +178,7 @@ pub(super) fn run(
     run_inner(
         program,
         command,
-        mounts,
+        filesystem,
         proxy.map(|proxy| proxy.socket.as_path()),
         proxy,
         timeout_ms,
@@ -180,7 +190,7 @@ pub(super) fn run(
 fn run_inner(
     program: &Path,
     command: &str,
-    mounts: &[(&Path, bool)],
+    filesystem: &Filesystem<'_>,
     socket: Option<&Path>,
     proxy: Option<&Proxy>,
     timeout_ms: u64,
@@ -196,11 +206,7 @@ fn run_inner(
             })
         })
         .transpose()?;
-    let mut budgets = mounts
-        .iter()
-        .filter(|(_, write)| *write)
-        .map(|(path, _)| super::workspace::Budget::open(path))
-        .collect::<io::Result<Vec<_>>>()?;
+    let budgets = filesystem.budgets()?;
     let mut filter = tempfile::tempfile()?;
     seccomp::write_filter(&mut filter, socket.is_some())?;
     let (mut info, info_writer) = io::pipe()?;
@@ -215,11 +221,32 @@ fn run_inner(
         })
         .transpose()?;
     let relay_fd = relay.as_ref().map(AsRawFd::as_raw_fd);
+    // Bubblewrap uses the caller's uid and gid in the namespace by default.
+    // These records contain only the synthetic account and no host database.
+    let uid = unsafe { libc::getuid() };
+    let gid = unsafe { libc::getgid() };
+    let identity = [
+        (
+            "/etc/passwd",
+            format!("argentic:x:{uid}:{gid}:Argentic:/tmp:/bin/bash\n"),
+        ),
+        ("/etc/group", format!("argentic:x:{gid}:\n")),
+    ]
+    .map(|(path, text)| {
+        let mut file = tempfile::tempfile()?;
+        file.write_all(text.as_bytes())?;
+        file.rewind()?;
+        Ok::<_, io::Error>((path, file))
+    });
+    let [passwd, group] = identity;
+    let identity = [passwd?, group?];
     let fds = [
         filter.as_raw_fd(),
         info_writer.as_raw_fd(),
         gate_reader.as_raw_fd(),
     ];
+    let identity_fds = identity.each_ref().map(|(_, file)| file.as_raw_fd());
+    let file_limit = filesystem.limits.file_bytes;
     let mut child = Command::new(program);
     child
         .env_clear()
@@ -238,9 +265,16 @@ fn run_inner(
         "--cap-drop",
         "ALL",
     ]);
-    child.args([
-        "--dev", "/dev", "--proc", "/proc", "--size", "67108864", "--tmpfs", "/tmp",
-    ]);
+    child
+        .args(["--dev", "/dev", "--proc", "/proc", "--size"])
+        .arg(filesystem.limits.tmp_bytes.to_string())
+        .args(["--tmpfs", "/tmp"]);
+    for ((path, _), fd) in identity.iter().zip(identity_fds) {
+        child
+            .args(["--perms", "0444", "--file"])
+            .arg(fd.to_string())
+            .arg(path);
+    }
     // Explicit execution prerequisites. Hosts may not place application data
     // or secrets in these system directories.
     for &system in super::RUNTIME_DIRS.iter().chain(&[super::LOADER_CACHE]) {
@@ -267,16 +301,25 @@ fn run_inner(
             }
         }
     }
-    for (index, (path, write)) in mounts.iter().enumerate() {
+    for (index, mount) in filesystem.mounts.iter().enumerate() {
         let destination = if index == 0 {
             "/workspace".into()
         } else {
             format!("/directories/{index}")
         };
         child
-            .arg(if *write { "--bind" } else { "--ro-bind" })
-            .arg(path)
-            .arg(destination);
+            .arg(if mount.write { "--bind" } else { "--ro-bind" })
+            .arg(mount.path)
+            .arg(&destination);
+        if let Some(objects) = mount.git_objects {
+            child
+                .arg("--ro-bind")
+                .arg(objects)
+                .arg(format!("/run/argentic-git/{index}"));
+        }
+    }
+    if let Some(scratch) = filesystem.scratch {
+        child.arg("--bind").arg(scratch).arg("/scratch");
     }
     child.args([
         "--remount-ro",
@@ -293,7 +336,32 @@ fn run_inner(
         "--setenv",
         "LANG",
         "C.UTF-8",
+        "--setenv",
+        "GIT_OPTIONAL_LOCKS",
+        "0",
+        "--setenv",
+        "GIT_CONFIG_NOSYSTEM",
+        "1",
     ]);
+    if filesystem.scratch.is_some() {
+        child.args([
+            "--setenv",
+            "ARGENTIC_SCRATCH",
+            "/scratch",
+            "--setenv",
+            "CARGO_TARGET_DIR",
+            "/scratch/target",
+            "--setenv",
+            "CARGO_HOME",
+            "/scratch/cargo",
+            "--setenv",
+            "npm_config_cache",
+            "/scratch/npm",
+            "--setenv",
+            "PIP_CACHE_DIR",
+            "/scratch/pip",
+        ]);
+    }
     if let Some(proxy) = proxy {
         for (key, value) in proxy.env() {
             child.args(["--setenv", key, value]);
@@ -314,11 +382,11 @@ fn run_inner(
     // close-on-exec, and bwrap consumes the sandbox setup descriptors.
     unsafe {
         child.pre_exec(move || {
-            for fd in fds.into_iter().chain(relay_fd) {
+            for fd in fds.into_iter().chain(identity_fds).chain(relay_fd) {
                 inheritable(fd)?;
             }
             for (resource, ceiling) in [
-                (libc::RLIMIT_FSIZE, 16 * 1024 * 1024),
+                (libc::RLIMIT_FSIZE, file_limit as libc::rlim_t),
                 (libc::RLIMIT_NPROC, 1024),
                 (libc::RLIMIT_NOFILE, 256),
             ] {
@@ -344,6 +412,7 @@ fn run_inner(
     };
     drop(relay);
     drop(filter);
+    drop(identity);
     drop(info_writer);
     drop(gate_reader);
     let mut stdout = sandbox
@@ -404,7 +473,7 @@ fn run_inner(
     if Instant::now() >= deadline() {
         return Err(io::Error::other("Shell command timed out"));
     }
-    for budget in &mut budgets {
+    for budget in &budgets {
         budget.check(cancel, &deadline)?;
     }
     gate.write_all(b"1")?;
@@ -428,14 +497,14 @@ fn run_inner(
         }
         if !budgets.is_empty() && Instant::now() >= next_budget_check {
             // Returning here drops Sandbox, which kills PID 1 and waits.
-            for budget in &mut budgets {
+            for budget in &budgets {
                 budget.check(cancel, &deadline)?;
             }
             next_budget_check = Instant::now() + STAGING_CHECK_INTERVAL;
         }
         thread::sleep(Duration::from_millis(5));
     };
-    for budget in &mut budgets {
+    for budget in &budgets {
         budget.check(cancel, &deadline)?;
     }
     out.pump(&mut stdout)?;
@@ -490,7 +559,16 @@ mod tests {
             run_inner(
                 program,
                 command,
-                &[(dir.path(), false)],
+                &Filesystem {
+                    mounts: &[super::super::Mount {
+                        path: dir.path(),
+                        write: false,
+                        excludes: None,
+                        git_objects: None,
+                    }],
+                    scratch: None,
+                    limits: &crate::config::Settings::default().shell(),
+                },
                 Some(&socket),
                 None,
                 5_000,
