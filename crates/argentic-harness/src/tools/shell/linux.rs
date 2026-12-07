@@ -197,22 +197,24 @@ fn run_inner(
     cancel: &CancellationToken,
 ) -> io::Result<String> {
     super::super::check_cancel(cancel)?;
-    let relay_binary = socket
-        .map(|_| {
-            RELAY.ok_or_else(|| {
-                io::Error::other(
-                    "The shell network relay was unavailable at build time. Install a C linker and target libc development files, then run `cargo clean -p argentic-harness` and rebuild Argentic.",
-                )
-            })
-        })
-        .transpose()?;
+    let require_landlock = std::env::var("ARGENTIC_REQUIRE_LANDLOCK").as_deref() == Ok("1");
+    if require_landlock && RELAY.is_none() {
+        return Err(io::Error::other(
+            "Landlock is required but the Linux shell helper was unavailable at build time",
+        ));
+    }
+    if socket.is_some() && RELAY.is_none() {
+        return Err(io::Error::other(
+            "The shell network relay was unavailable at build time. Install a C linker and target libc development files, then run `cargo clean -p argentic-harness` and rebuild Argentic.",
+        ));
+    }
     let budgets = filesystem.budgets()?;
     let mut filter = tempfile::tempfile()?;
     seccomp::write_filter(&mut filter, socket.is_some())?;
     let (mut info, info_writer) = io::pipe()?;
     let (gate_reader, mut gate) = io::pipe()?;
     nonblocking(info.as_raw_fd())?;
-    let relay = relay_binary
+    let relay = RELAY
         .map(|bytes| -> io::Result<File> {
             let mut file = tempfile::tempfile()?;
             file.write_all(bytes)?;
@@ -276,15 +278,22 @@ fn run_inner(
             .arg(path);
     }
     // Explicit execution prerequisites. Hosts may not place application data
-    // or secrets in these system directories.
+    // or secrets in these system directories. The identity files are synthetic.
+    let mut read_only = vec!["/dev".into(), "/proc".into()];
+    read_only.extend(identity.iter().map(|(path, _)| path.to_string()));
+    // Both paths are private to the sandbox. POSIX semaphores use /dev/shm.
+    let mut writable = vec!["/tmp".into(), "/dev/shm".into()];
     for &system in super::RUNTIME_DIRS.iter().chain(&[super::LOADER_CACHE]) {
         child.args(["--ro-bind-try", system, system]);
+        read_only.push(system.into());
     }
-    if let (Some(socket), Some(relay_fd)) = (socket, relay_fd) {
+    if let Some(relay_fd) = relay_fd {
         child
             .args(["--perms", "0555", "--file"])
             .arg(relay_fd.to_string())
             .arg("/run/argentic-shell-relay");
+    }
+    if let Some(socket) = socket {
         child
             .args(["--ro-bind"])
             .arg(socket)
@@ -294,10 +303,12 @@ fn run_inner(
                 .arg("--ro-bind")
                 .arg(bundle)
                 .arg("/run/argentic-ca.pem");
+            read_only.push("/run/argentic-ca.pem".into());
         }
         for &(system, _) in super::NETWORK_MOUNTS {
             if let Ok(source) = fs::canonicalize(system) {
                 child.arg("--ro-bind").arg(source).arg(system);
+                read_only.push(system.into());
             }
         }
     }
@@ -312,14 +323,22 @@ fn run_inner(
             .arg(mount.path)
             .arg(&destination);
         if let Some(objects) = mount.git_objects {
+            let objects_destination = format!("/run/argentic-git/{index}");
             child
                 .arg("--ro-bind")
                 .arg(objects)
-                .arg(format!("/run/argentic-git/{index}"));
+                .arg(&objects_destination);
+            read_only.push(objects_destination);
+        }
+        if mount.write {
+            writable.push(destination);
+        } else {
+            read_only.push(destination);
         }
     }
     if let Some(scratch) = filesystem.scratch {
         child.arg("--bind").arg(scratch).arg("/scratch");
+        writable.push("/scratch".into());
     }
     child.args([
         "--remount-ro",
@@ -374,8 +393,19 @@ fn run_inner(
         child.arg(name).arg(fd.to_string());
     }
     child.arg("--");
-    if socket.is_some() {
-        child.args(["/run/argentic-shell-relay", &RELAY_PORT.to_string()]);
+    if relay_fd.is_some() {
+        let port = if socket.is_some() { RELAY_PORT } else { 0 };
+        child.args(["/run/argentic-shell-relay", &port.to_string()]);
+        if require_landlock {
+            child.arg("--require-landlock");
+        }
+        for path in read_only {
+            child.args(["--read-only", &path]);
+        }
+        for path in writable {
+            child.args(["--writable", &path]);
+        }
+        child.arg("--");
     }
     child.args(super::BASH_ARGS).arg(command);
     // Only the execution child gets these descriptors. Ambient host fds stay
@@ -512,9 +542,17 @@ fn run_inner(
     let status = status
         .code()
         .map_or_else(|| status.to_string(), |code| code.to_string());
+    let stdout = out.into_text();
+    let (landlock, stdout) = if relay_fd.is_some() {
+        match stdout.split_once('\n') {
+            Some((line @ ("Landlock: applied" | "Landlock: unavailable"), rest)) => (line, rest),
+            _ => ("Landlock: setup failed", stdout.as_str()),
+        }
+    } else {
+        ("Landlock: helper unavailable", stdout.as_str())
+    };
     Ok(format!(
-        "Exit status: {status}\nstdout:\n{}\nstderr:\n{}",
-        out.into_text(),
+        "Exit status: {status}\n{landlock}\nstdout:\n{stdout}\nstderr:\n{}",
         err.into_text()
     ))
 }
@@ -590,7 +628,7 @@ mod tests {
             exit 1
         "#);
         assert!(
-            output.starts_with("Exit status: 23\nstdout:\nreaped\n"),
+            output.starts_with("Exit status: 23\n") && output.contains("\nstdout:\nreaped\n"),
             "{output}"
         );
         let output = run("kill -TERM $$");

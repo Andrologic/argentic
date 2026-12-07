@@ -340,11 +340,19 @@ impl Policy {
             .commands
             .iter()
             .map(|command| self.decide(Action::Shell, command, Zone::Workspace));
-        let opaque = self.rules.iter().filter_map(|(action, _, effect)| {
-            (parsed.opaque && *action == Action::Shell && *effect != Effect::Allow)
-                .then_some(*effect)
+        let restrictions = self.rules.iter().filter_map(|(action, matcher, effect)| {
+            (*action == Action::Shell
+                && *effect != Effect::Allow
+                && (parsed.opaque
+                    || matcher.as_ref().is_some_and(|matcher| {
+                        parsed
+                            .restriction_subjects
+                            .iter()
+                            .any(|command| matcher.matches(command))
+                    })))
+            .then_some(*effect)
         });
-        commands.chain(opaque).max().unwrap_or(Effect::Deny)
+        commands.chain(restrictions).max().unwrap_or(Effect::Deny)
     }
 
     /// A whole mount needs a grant that covers every file under it.

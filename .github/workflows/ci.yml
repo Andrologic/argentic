@@ -153,6 +153,25 @@ jobs:
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
           echo "ARGENTIC_REQUIRE_BWRAP=1" >> "$GITHUB_ENV"
+          python3 - <<'PY'
+          import ctypes
+          import errno
+          import os
+
+          libc = ctypes.CDLL(None, use_errno=True)
+          libc.syscall.restype = ctypes.c_long
+          # landlock_create_ruleset(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION) on ARM64.
+          abi = libc.syscall(ctypes.c_long(444), None, ctypes.c_size_t(0), 1)
+          error = ctypes.get_errno()
+          if abi >= 1:
+              print(f"Landlock ABI {abi} is available")
+              with open(os.environ["GITHUB_ENV"], "a") as env:
+                  env.write("ARGENTIC_REQUIRE_LANDLOCK=1\n")
+          elif error in (errno.ENOSYS, errno.EOPNOTSUPP):
+              print(f"Landlock unavailable on this runner: {os.strerror(error)}")
+          else:
+              raise OSError(error, "Cannot query the runner's Landlock ABI")
+          PY
 
       - name: Test argentic-harness
         if: matrix.lane == 'support'
