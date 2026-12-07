@@ -177,6 +177,9 @@ pub enum Event<'a> {
     SteerConsumed {
         id: &'a str,
     },
+    ProjectInstructionsLoaded {
+        file: &'a str,
+    },
     Compaction {
         turn: u32,
         before_tokens: usize,
@@ -208,6 +211,7 @@ pub enum Decision {
 /// completion decisions. The guard is released before awaiting the response.
 pub enum SteerAdmission {
     Admit(Option<OwnedMutexGuard<()>>),
+    /// Omit the steer and settle it with the evidence from earlier attempts.
     Defer,
 }
 
@@ -376,11 +380,6 @@ impl Harness {
         self
     }
 
-    fn context_window(&self) -> u32 {
-        self.context_window
-            .unwrap_or(crate::config::DEFAULT_CONTEXT_WINDOW)
-    }
-
     /// Protect this many trailing user messages as the current mission and
     /// its reference data during initial pruning and context compaction.
     pub fn with_mission_message_count(mut self, count: usize) -> Self {
@@ -490,6 +489,8 @@ impl Harness {
                 host_steer_pending: false,
                 accepted_steer: Vec::new(),
                 delivery: DeliveryProgress::default(),
+                steer_uncertain: false,
+                output_ceiling: turn::settings_output_ceiling(self, &work.model),
                 plan_locked: self.plan.locked(),
                 plan_context: None,
                 budget,
@@ -744,6 +745,8 @@ struct Instance<'a> {
     host_steer_pending: bool,
     accepted_steer: Vec<Message>,
     delivery: DeliveryProgress,
+    steer_uncertain: bool,
+    output_ceiling: u32,
     plan_locked: bool,
     plan_context: Option<String>,
     budget: Arc<Mutex<Budget>>,
@@ -815,6 +818,9 @@ impl Instance<'_> {
                     index += 1;
                 }
                 SteerAdmission::Defer => {
+                    self.port
+                        .settle_steer(&steer.id, self.steer_delivery_status())
+                        .await?;
                     self.pending_steer.remove(index);
                 }
             }
@@ -826,24 +832,20 @@ impl Instance<'_> {
         if message_bytes > compaction::MAX_HISTORY_BYTES {
             return Err(Failure::HistoryLimit);
         }
-        let min_output_tokens = u64::from(self.harness.provider.min_output_tokens());
+        let min_output_tokens = self.harness.provider.min_output_tokens();
         let input = compaction::estimated_input_tokens(message_bytes, tool_bytes) as u64;
-        let room = u64::from(self.harness.context_window()).saturating_sub(input);
-        let mut output_room = u64::from(self.harness.settings.limit("maxOutputTokens"));
-        if room >= min_output_tokens {
-            output_room = output_room.min(room);
-        } else if self.harness.context_window.is_some() {
-            return Err(Failure::ContextWindowLimit);
+        let mut max_output_tokens =
+            self.output_limit(remaining.map(|limit| limit.saturating_sub(input)));
+        if let Some(window) = self.harness.context_window {
+            let room = u64::from(window).saturating_sub(input) as u32;
+            if room < min_output_tokens {
+                return Err(Failure::ContextWindowLimit);
+            }
+            max_output_tokens = max_output_tokens.min(room);
         }
-        // An unknown window is an estimate, not a provider limit. Large tool
-        // catalogues can exceed it by themselves, so let the provider decide.
-        if let Some(remaining) = remaining {
-            output_room = output_room.min(remaining.saturating_sub(input));
-        }
-        if output_room < min_output_tokens {
+        if max_output_tokens < min_output_tokens {
             return Err(Failure::TokenLimit);
         }
-        let max_output_tokens = output_room as u32;
         // An admitted steer may request other tools. Otherwise, force the
         // result tool by name when armed. The HTTP layer applies the fallback
         // reached in this attempt and keeps the full tool list to restore.
@@ -893,17 +895,17 @@ impl Instance<'_> {
         if opened.is_ok() {
             // Providers which return a stream directly have accepted the turn.
             delivery.report(DeliveryStatus::Accepted);
-        } else if matches!(opened, Err(ProviderError::ContextWindowExceeded))
-            && delivery.status() == DeliveryStatus::NotDelivered
-        {
-            // Keep the offer until the compacted request attempts admission
-            // again or the work settles an undelivered steer.
-            return Err(ProviderError::ContextWindowExceeded.into());
         }
-        self.settle_steer().await?;
+        // Keep the same offer across recovery attempts. Acceptance can still
+        // settle it immediately, including when opening the body fails.
+        if delivery.status() == DeliveryStatus::Accepted {
+            self.settle_steer().await?;
+        }
         let mut stream = match opened {
             Err(error @ ProviderError::Interrupted { .. }) => {
-                self.account(Ok(input.saturating_add(u64::from(max_output_tokens))))?;
+                if delivery.status() != DeliveryStatus::NotDelivered {
+                    self.account_interrupted(input, max_output_tokens, 0)?;
+                }
                 return Err(error.into());
             }
             other => other?,
@@ -921,10 +923,11 @@ impl Instance<'_> {
         while let Some(chunk) = stream.next().await {
             self.active()?;
             let chunk = match chunk {
-                Err(error @ ProviderError::Interrupted { .. }) => {
-                    // There is no terminal usage. Charge the admitted request ceiling
-                    // before retrying so a partial response cannot bypass a total limit.
-                    self.account(Ok(input.saturating_add(u64::from(max_output_tokens))))?;
+                Err(
+                    error @ (ProviderError::Interrupted { .. }
+                    | ProviderError::ContextWindowExceeded),
+                ) => {
+                    self.account_interrupted(input, max_output_tokens, bytes)?;
                     return Err(error.into());
                 }
                 other => other?,
@@ -1017,6 +1020,19 @@ impl Instance<'_> {
             }
         }
         Err(ProviderError::Invalid("Provider ended without a terminal chunk".into()).into())
+    }
+
+    fn account_interrupted(
+        &self,
+        input: u64,
+        max_output: u32,
+        bytes: usize,
+    ) -> Result<(), Failure> {
+        // An error before the terminal chunk carries no usage. Leave room
+        // for buffered or hidden output even when no text was received.
+        let output = (1_024 + bytes as u64 / 3).min(u64::from(max_output));
+        self.account(Ok(input.saturating_add(output)))?;
+        Ok(())
     }
 
     async fn visible_text(&mut self, turn: u32, text: &str) -> Result<(), Failure> {
@@ -1267,7 +1283,7 @@ impl Instance<'_> {
     }
 
     async fn settle_steer(&mut self) -> Result<(), Failure> {
-        let status = self.delivery.status();
+        let status = self.steer_delivery_status();
         while let Some(steer) = self.pending_steer.front() {
             self.port.settle_steer(&steer.id, status).await?;
             if let Some(steer) = self.pending_steer.pop_front() {
@@ -1281,7 +1297,21 @@ impl Instance<'_> {
             }
         }
         self.host_steer_pending = false;
+        self.steer_uncertain = false;
         Ok(())
+    }
+
+    fn steer_delivery_status(&self) -> DeliveryStatus {
+        match self.delivery.status() {
+            DeliveryStatus::NotDelivered if self.steer_uncertain => DeliveryStatus::Uncertain,
+            status => status,
+        }
+    }
+
+    fn reset_request_delivery(&mut self) {
+        self.steer_uncertain = !self.pending_steer.is_empty()
+            && self.steer_delivery_status() == DeliveryStatus::Uncertain;
+        self.delivery = self.delivery.fresh();
     }
 
     fn record_delivered_steer(&mut self, id: &str, reference: Option<String>, message: String) {

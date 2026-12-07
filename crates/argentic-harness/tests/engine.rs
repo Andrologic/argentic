@@ -106,6 +106,7 @@ impl WorkPort for Trace {
             Event::Reasoning { .. } => "reasoning".into(),
             Event::ToolResult { call, content, .. } => format!("{} {content}", call.id),
             Event::SteerConsumed { id } => format!("consumed {id}"),
+            Event::ProjectInstructionsLoaded { file } => format!("loaded {file}"),
             Event::Compaction {
                 summarized_messages,
                 truncated_tool_results,
@@ -684,7 +685,6 @@ async fn history_limit_includes_admitted_steering_before_delivery() {
     })
     .unwrap();
     let report = harness
-        .with_context_window(Some(16 * 1024 * 1024))
         .run(work, &(), steer, CancellationToken::new())
         .await;
     let request_count = {

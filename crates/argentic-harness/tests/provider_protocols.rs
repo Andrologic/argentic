@@ -457,15 +457,26 @@ async fn context_rejection_retries_once_with_smaller_history_and_preserves_steer
     for (protocol, error) in [
         (
             Protocol::Messages,
-            r#"{"error":{"type":"invalid_request_error","message":"prompt is too long: 12000 tokens"}}"#,
+            Some(
+                r#"{"error":{"type":"invalid_request_error","message":"prompt is too long: 12000 tokens"}}"#,
+            ),
         ),
         (
             Protocol::Responses,
-            r#"{"error":{"code":"context_length_exceeded","message":"private response"}}"#,
+            Some(r#"{"error":{"code":"context_length_exceeded","message":"private response"}}"#),
         ),
+        (Protocol::Messages, None),
     ] {
         for succeeds in [true, false] {
-            let rejection = || http_error(400, None, error);
+            let rejection = || {
+                if let Some(error) = error {
+                    return http_error(400, None, error);
+                }
+                sse(protocol.events(protocol.text().into_iter().chain([
+                    json!({"type":"message_delta","delta":{"stop_reason":"model_context_window_exceeded"},"usage":{"output_tokens":7}}),
+                    json!({"type":"message_stop"}),
+                ])))
+            };
             let last = if succeeds {
                 protocol.success()
             } else {
@@ -533,7 +544,7 @@ async fn context_rejection_retries_once_with_smaller_history_and_preserves_steer
                     Err(Failure::Provider(ProviderError::ContextWindowExceeded))
                 ));
             }
-            assert_eq!(receipt.await.is_ok(), succeeds);
+            assert_eq!(receipt.await.is_ok(), succeeds || error.is_none());
             let requests = mock.requests.lock().unwrap();
             assert_eq!(requests.len(), 3);
             let rejected = requests[1].1.to_string();
@@ -546,6 +557,87 @@ async fn context_rejection_retries_once_with_smaller_history_and_preserves_steer
             assert!(rejected.contains("Retain the steer"));
             assert!(retried.contains("Retain the steer"));
         }
+    }
+}
+
+#[tokio::test]
+async fn output_limit_rejection_retries_once_with_a_lower_ceiling() {
+    let protocol = Protocol::Messages;
+    for (message, expected, succeeds) in [
+        (
+            r#"{"error":{"message":"max_tokens must be less than 8,193"}}"#,
+            8192,
+            true,
+        ),
+        (
+            r#"{"error":{"message":"max_tokens is too large for this model"}}"#,
+            4096,
+            true,
+        ),
+        (
+            r#"{"error":{"message":"'max_tokens' or 'max_completion_tokens' is too large: 16384. This model's maximum context length is 4096 tokens."}}"#,
+            4096,
+            true,
+        ),
+        (
+            r#"{"error":{"message":"max_tokens exceeds the maximum allowed value: 2048"}}"#,
+            2048,
+            false,
+        ),
+    ] {
+        let rejection = || http_error(400, None, message);
+        let mock = Mock::start(
+            protocol,
+            vec![
+                rejection(),
+                if succeeds {
+                    protocol.tool_turn()
+                } else {
+                    rejection()
+                },
+                protocol.success(),
+            ],
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let policy = ReadPolicy::compile(&root, None, Some(Preset::ReadOnly), None, &[]).unwrap();
+        let registry = Registry::new(&[root], policy, json!(true)).unwrap();
+        let harness = Harness::new(
+            mock.provider.clone(),
+            Arc::new(registry),
+            Settings::default(),
+        );
+        let (_, steer) = tokio::sync::mpsc::channel(1);
+        let report = harness
+            .run(
+                Work {
+                    model: protocol.model().parse().unwrap(),
+                    reasoning_effort: None,
+                    messages: vec![Message::User("Keep the mission.".into())],
+                    submission_required: false,
+                    max_corrections: 0,
+                },
+                &(),
+                steer,
+                CancellationToken::new(),
+            )
+            .await;
+        if succeeds {
+            assert!(report.outcome.is_ok(), "{:?}", report.outcome);
+        } else {
+            assert!(matches!(
+                report.outcome,
+                Err(Failure::Provider(ProviderError::OutputLimitExceeded { .. }))
+            ));
+        }
+        let requests = mock.requests.lock().unwrap();
+        assert_eq!(requests.len(), if succeeds { 3 } else { 2 });
+        assert_eq!(requests[0].1["max_tokens"], 16_384);
+        assert!(requests[1..]
+            .iter()
+            .all(|(_, body, _)| body["max_tokens"] == expected));
+        assert_eq!(requests[0].1["messages"], requests[1].1["messages"]);
     }
 }
 

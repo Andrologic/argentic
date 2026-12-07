@@ -28,7 +28,7 @@ use crate::{
 };
 use argentic_harness::{
     providers::{HttpClient, Message, ModelName, RunRequestBudget},
-    r#loop::{Failure, Harness, PlanMode, Work},
+    r#loop::{Event, Failure, Harness, PlanMode, Work, WorkPort},
     tools::Registry,
 };
 use futures::future::BoxFuture;
@@ -809,6 +809,11 @@ impl Executor {
             &work_cancel,
         )
         .await;
+        if let Some((file, _)) = &project {
+            port.event(Event::ProjectInstructionsLoaded { file }, &work_cancel)
+                .await
+                .map_err(|error| failure("ARGENTIC_WORK_FAILED", "work", &error.to_string()))?;
+        }
         let system = prompt::SystemPrompt {
             config: &self.config,
             instructions: &instructions,
@@ -822,7 +827,7 @@ impl Executor {
                 self.config.shell_network,
             ),
             plan_mode,
-            project: &project,
+            project: project.as_ref(),
             submission: &guidance,
         }
         .render();
@@ -922,6 +927,7 @@ fn provider_failure(
         ProviderError::Transport(_) => "transport failed".into(),
         ProviderError::Invalid(_) => "returned an invalid request or response".into(),
         ProviderError::ContextWindowExceeded
+        | ProviderError::OutputLimitExceeded { .. }
         | ProviderError::Stream { .. }
         | ProviderError::Interrupted { .. }
         | ProviderError::TurnTimeout

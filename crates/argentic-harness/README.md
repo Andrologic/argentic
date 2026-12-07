@@ -206,21 +206,34 @@ that must continue after a drop belongs to the host, which must own and join it.
 
 `maxTurns` defaults to 96. A coding task can spend dozens of turns reading,
 editing, testing and correcting a result. `maxOutputTokens` defaults to 16,384
-per response. The effective allowance can be lower because the model context
-window and the remaining work budget also have to fit the request.
+per response. A configured context window and the remaining work budget
+can lower this allowance. The model catalog caps DeepSeek Chat and Claude
+3.5 Haiku at 8,192 output tokens, and GPT-4 Turbo and GPT-3.5 Turbo at 4,096.
+If an HTTP 400 identifies an excessive output limit, Argentic retries once
+in the same turn with the reported ceiling. If the reply gives no usable
+ceiling, Argentic uses 4,096 tokens or half the rejected allowance, whichever
+is lower. Later turns in the work keep the lower ceiling.
+
+At 32,000 input tokens and 16,384 output tokens per turn, 96 turns can use
+about 4.6 million tokens before summaries and retries. Larger prompts can
+cost more. Set `maxTotalTokens` to limit the work's token budget.
 
 A response that ends at its output limit is dropped, including its tool
 calls. Argentic gives the model up to two consecutive follow-up turns with
 instructions to continue from the last completed step and split large edits.
 An interrupted stream that the provider marks retryable can replay the same
 turn up to twice, with 100 ms and 200 ms delays inside the turn deadline.
-Each replay starts before any tool from that turn has run. Accepted steer
-stays in history and is acknowledged once. Streaming event consumers may
+Each replay starts before any tool from that turn has run. Steer awaiting
+provider acceptance stays pending and is readmitted for the replay. Accepted
+steer stays in history and is acknowledged once. Streaming event consumers may
 already have received text from an abandoned attempt.
 
 `maxTotalTokens` uses reported prompt and completion usage to gate tools and
-later turns. For an interrupted stream or truncated response without usage,
-Argentic charges the estimated prompt plus the requested output allowance.
+later turns. For an interrupted request without usage that may have reached
+the provider, Argentic charges the estimated prompt plus an output estimate
+of 1,024 tokens and one token per three received response bytes, bounded by
+the requested output allowance. A response that reaches its output limit
+without usage incurs the estimated prompt and full requested output allowance.
 Missing usage on a completed response still fails a token-limited work. A
 provider can charge more than the estimate for a request it has already taken.
 
@@ -229,9 +242,10 @@ summaries, model reviews and delegated agents share that limit. The native
 Argentic host also accepts `maxRunProviderRequests` in its adapter
 configuration, shared by all Argentic activations of one run.
 
-Three consecutive tool turns with identical call batches or identical error
-batches prompt the model to change its approach. Five end the work with a
-tool-loop error. Submission corrections have their own budget.
+Three consecutive tool turns with identical calls and results, or identical
+error batches, prompt the model to change its approach. Five identical
+call-and-result batches end the work with a tool-loop error. Submission
+corrections have their own budget.
 
 ## Direct tools
 
@@ -492,18 +506,19 @@ The standalone host registers the adapter when configured and requires explicit
 opt-in. Shared and named instances keep their conversation in memory for the run.
 The native host builds a compact coding prompt with the current OS, UTC
 date, admitted roots, tool and shell guidance, authored agent instructions
-and the AgSDL submission contract. Argentic reads root-level `CLAUDE.md` and
-`AGENTS.md` through the confined file tool when the path is readable without
-approval. It includes up to 8 KiB per file. `AGENTS.md` wins over
-`CLAUDE.md` at the same scope. The model can check for nested instructions
-with `read`.
+and the AgSDL submission contract. Argentic uses the confined file tool to
+load up to 8 KiB from workspace root 0. It loads `AGENTS.md` first and
+falls back to `CLAUDE.md` if `AGENTS.md` is absent, blank, unreadable without
+approval or excluded by credential screening. The
+`argentic.projectInstructionsLoaded` event names the loaded file. The model
+reads nested instructions if present in directories it edits.
 
 Set top-level `systemPrompt` in `--argentic-config` to replace the built-in
 coding method, or `appendSystemPrompt` to add instructions to that method.
 The host still includes the runtime context and AgSDL contract. These fields
 belong to the host configuration.
 
-Compaction uses a 32,768-token window when a model window is unknown. Set
+Proactive compaction requires a configured context window. Set
 `contextWindowTokens` on a provider for its default, and use
 `modelContextWindowTokens` to override it for individual entries in `models`.
 For example, `"modelContextWindowTokens": {"gpt-5.4#short": 4096}` sets the
@@ -511,11 +526,11 @@ window for that exact model variant. For Ollama, match the effective
 `num_ctx` on the server. A smaller server setting can silently clip history.
 
 Argentic estimates the assembled prompt, including tool definitions, plan
-context and admitted steer, at one token per three UTF-8 bytes. It reduces
-the requested output when possible. A configured window also enforces a
-local limit, while an unknown window leaves the final decision to the
-provider. If the provider rejects the context or a configured window leaves
-less than the protocol's minimum output,
+context and admitted steer, at one token per three UTF-8 bytes. A configured
+window lets Argentic reduce the requested output to fit. With an unknown
+window, the provider determines if the context fits. If the provider
+rejects the context or a configured window leaves less than the protocol's
+minimum output,
 Argentic tries a more aggressive compaction and resends at most once if
 the retained history shrinks. It keeps the mission and the latest tool
 exchange paired and can shorten large tool results. Disabling compaction

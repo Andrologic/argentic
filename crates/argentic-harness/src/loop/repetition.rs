@@ -10,7 +10,7 @@ pub(super) const PROMPT: &str = "The last few tool turns repeated the same calls
 
 #[derive(Default)]
 pub(super) struct Repetition {
-    calls: Streak,
+    exchanges: Streak,
     errors: Streak,
 }
 
@@ -59,7 +59,12 @@ impl Repetition {
                 Err(_) => call.arguments.hash(&mut batch),
             }
         }
-        let call_streak = self.calls.record(Some(batch.finish()));
+        for result in results {
+            if let Message::Tool { content, .. } = result {
+                content.hash(&mut batch);
+            }
+        }
+        let exchange_streak = self.exchanges.record(Some(batch.finish()));
 
         let mut failures = DefaultHasher::new();
         let all_failed = results.len() == calls.len()
@@ -90,10 +95,10 @@ impl Repetition {
                 false
             });
         let errors = self.errors.record(all_failed.then(|| failures.finish()));
-        if call_streak.max(errors) >= STOP_AT {
+        if exchange_streak >= STOP_AT {
             Err(Failure::ToolLoop)
         } else {
-            Ok(call_streak == WARN_AT || errors == WARN_AT)
+            Ok(exchange_streak == WARN_AT || errors == WARN_AT)
         }
     }
 }

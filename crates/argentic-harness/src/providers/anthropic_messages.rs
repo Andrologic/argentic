@@ -323,7 +323,10 @@ impl Events for MessagesEvents {
                     self.finish = Some(match reason {
                         "end_turn" | "stop_sequence" => Finish::Stop,
                         "tool_use" => Finish::ToolCalls,
-                        "max_tokens" | "model_context_window_exceeded" => Finish::Length,
+                        "max_tokens" => Finish::Length,
+                        "model_context_window_exceeded" => {
+                            return Err(ProviderError::ContextWindowExceeded.into())
+                        }
                         "refusal" => Finish::Filtered,
                         _ => return Err(invalid("Unsupported Messages stop reason").into()),
                     });

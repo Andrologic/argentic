@@ -124,6 +124,11 @@ impl WorkPort for Port {
         _: &CancellationToken,
     ) -> std::result::Result<(), Failure> {
         let mut entry = match event {
+            Event::ProjectInstructionsLoaded { file } => json!({
+                "kind": "argentic.projectInstructionsLoaded",
+                "root": 0,
+                "file": file,
+            }),
             Event::Compaction {
                 turn,
                 before_tokens,
@@ -343,22 +348,14 @@ impl WorkPort for Port {
         _: &str,
         _: &CancellationToken,
     ) -> std::result::Result<SteerAdmission, Failure> {
-        let mut pending = self.0.delivery.lock().await;
+        let pending = self.0.delivery.lock().await;
         let offer = pending
             .offer
             .as_ref()
             .ok_or_else(|| port_error(missing("steer")))?;
-        match offer.wire_admission().await {
+        match offer.wire_admission_with_replay().await {
             Ok(guard) => Ok(SteerAdmission::Admit(guard)),
-            Err(_) => {
-                if let Some(offer) = pending.offer.take() {
-                    offer
-                        .not_sent(&self.0.tasks, &self.0.attempt)
-                        .map_err(port_error)?;
-                }
-                pending.receipt.take();
-                Ok(SteerAdmission::Defer)
-            }
+            Err(_) => Ok(SteerAdmission::Defer),
         }
     }
 

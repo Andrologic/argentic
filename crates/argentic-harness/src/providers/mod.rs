@@ -406,6 +406,8 @@ pub enum Chunk {
 pub enum ProviderError {
     #[error("Provider refused the request because the context window was exceeded")]
     ContextWindowExceeded,
+    #[error("Provider refused the requested output token limit")]
+    OutputLimitExceeded { requested: u32, limit: Option<u32> },
     #[error("Invalid provider request or response: {0}")]
     Invalid(String),
     #[error("Provider transport: {0}")]

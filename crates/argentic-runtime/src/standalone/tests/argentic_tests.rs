@@ -86,12 +86,10 @@ async fn decisions(host: &Host) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn coding_prompt_loads_only_allowed_workspace_instructions() {
+async fn coding_prompt_prefers_agents_over_claude_at_workspace_root() {
     let mut server = Server::start().await;
     let mut doc = document();
-    doc["agents"]["worker"]["permissions"] = json!({
-        "preset":"read-only", "rules":[{"action":"read","match":"CLAUDE.md","effect":"deny"}]
-    });
+    doc["agents"]["worker"]["permissions"] = json!({"preset":"read-only"});
     let fixture = Fixture::new(&doc.to_string());
     std::fs::write(
         fixture.workspace.join("AGENTS.md"),
@@ -100,7 +98,7 @@ async fn coding_prompt_loads_only_allowed_workspace_instructions() {
     .unwrap();
     std::fs::write(
         fixture.workspace.join("CLAUDE.md"),
-        "Restricted workspace note.",
+        "Secondary workspace note.",
     )
     .unwrap();
     let mut cfg = config(&server.base_url, None);
@@ -115,7 +113,7 @@ async fn coding_prompt_loads_only_allowed_workspace_instructions() {
     assert!(system.contains("Host prompt marker."));
     assert!(system.contains("(read Allow, write Deny)"));
     assert!(system.contains("Use this workspace check."));
-    assert!(!system.contains("Restricted workspace note."));
+    assert!(!system.contains("Secondary workspace note."));
     assert!(system.contains("agsdl_submit_result"));
     submit_done(request);
     completed(&finish(&host, &run).await);

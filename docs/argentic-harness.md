@@ -113,31 +113,43 @@ de chaque valeur. Une couche de projet ne peut qu’abaisser les plafonds.
 La configuration hôte `--argentic-config` accepte `systemPrompt` pour
 remplacer la méthode de travail par défaut et `appendSystemPrompt` pour la
 compléter. Le harnais ajoute le contexte d’exécution, les instructions de
-l’agent et le contrat de soumission AgSDL. Il charge `CLAUDE.md` et
-`AGENTS.md` à la racine quand la politique permet leur lecture sans
-approbation, dans la limite de 8 Kio par fichier. À portée égale,
-`AGENTS.md` a priorité. L’agent peut lire les consignes des sous-répertoires
-avec l’outil `read`.
+l’agent et le contrat de soumission AgSDL. À la racine de l’espace de travail
+(racine 0), il charge jusqu’à 8 Kio de `AGENTS.md` si la politique et le
+filtrage des secrets le permettent. Si le fichier est absent, vide ou
+exclu, il essaie `CLAUDE.md`. L’événement
+`argentic.projectInstructionsLoaded` indique le fichier chargé. L’agent lit
+les consignes présentes dans les répertoires qu’il modifie.
 
 `maxTurns` vaut 96 par défaut pour laisser de la place aux cycles de
 lecture, modification et vérification. La limite de sortie par réponse,
-`maxOutputTokens`, vaut 16 384 jetons. L’espace disponible dans le contexte
-et le budget du travail peuvent la réduire. Une réponse tronquée déclenche
+`maxOutputTokens`, vaut 16 384 jetons. Le plafond du modèle, la fenêtre de
+contexte configurée et le budget du travail peuvent la réduire. Si une
+réponse HTTP 400 signale une limite de sortie trop élevée, Argentic réessaie
+une fois avec le plafond indiqué ou la plus petite valeur entre 4 096 et la
+moitié de la limite refusée. Avec 32 000 jetons en entrée et 16 384 en sortie
+par tour, 96 tours peuvent consommer environ 4,6 millions de jetons, hors
+résumés et relances. Réglez `maxTotalTokens` pour limiter le budget du travail.
+
+Une réponse tronquée déclenche
 jusqu’à deux tours de reprise sans exécuter ses appels d’outil. Une coupure
 de flux signalée comme réessayable déclenche jusqu’à deux rejouements du
 même tour avant tout appel d’outil, dans le délai du tour. Les relances
-comptent dans le budget de requêtes. En l’absence de consommation déclarée
-pour le flux interrompu ou tronqué, le coût imputé correspond à l’estimation
-de l’entrée et au plafond de sortie demandé. Un message de pilotage déjà
-accepté reste dans l’historique.
+comptent dans le budget de requêtes. Sans consommation déclarée, une
+interruption imputable au travail compte l’entrée estimée et 1 024 jetons
+de sortie, plus un jeton par tranche de trois octets reçus, dans la limite
+de sortie demandée. Une réponse tronquée sans consommation déclarée compte
+l’entrée estimée et le plafond de sortie. Un message de pilotage en attente
+reste admissible à la relance. Une fois accepté, il reste dans l’historique.
 
-Après trois tours consécutifs avec les mêmes appels ou les mêmes erreurs,
-Argentic demande au modèle de changer d’approche. La cinquième répétition
-met fin au travail.
+Après trois tours consécutifs avec les mêmes appels et résultats, ou les
+mêmes erreurs, Argentic demande au modèle de changer d’approche. Cinq tours
+consécutifs avec les mêmes appels et résultats mettent fin au travail.
 
-La compaction utilise une fenêtre par défaut de 32 768 jetons.
-`contextWindowTokens` la configure pour un fournisseur et
-`modelContextWindowTokens` pour un modèle ou une variante déclarée.
+La compaction préventive utilise la fenêtre de contexte configurée.
+`contextWindowTokens` la définit pour un fournisseur et
+`modelContextWindowTokens` pour un modèle ou une variante déclarée. Pour
+Ollama, reprenez la valeur effective de `num_ctx`. Si la fenêtre est inconnue,
+Argentic attend que le fournisseur signale un dépassement du contexte.
 L’estimation utilise un jeton pour trois octets UTF-8 et inclut les
 définitions d’outils, le plan et les messages de pilotage admis. Le réglage
 `harnessSettings.compaction` accepte `enabled`, `threshold` et

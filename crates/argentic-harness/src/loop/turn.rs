@@ -8,11 +8,30 @@ use super::{
     Instance, Message, Outcome, PlanMode, Proposal, ProviderError, Response, ReviewBudget, Work,
     CREDENTIAL_ARGUMENTS, PLAN_REQUIRED, SUBMIT_RESULT,
 };
-use crate::providers::ToolDefinition;
+use crate::providers::{ModelName, ToolDefinition};
 
 const MAX_INTERRUPTION_RETRIES: u32 = 2;
 const MAX_LENGTH_RETRIES: u32 = 2;
+const FALLBACK_OUTPUT_TOKENS: u32 = 4_096;
 const LENGTH_PROMPT: &str = "The previous response was cut off and none of its tool calls ran. Continue the mission from the last completed step. Keep text short and split large writes or edits into smaller tool calls.";
+
+pub(super) fn settings_output_ceiling(harness: &Harness, model: &ModelName) -> u32 {
+    let name = model.model().rsplit('/').next().unwrap_or_default();
+    let model_limit = match name {
+        "deepseek-chat" | "claude-3-5-haiku" => 8_192,
+        "gpt-4-1106-preview" | "gpt-4-0125-preview" => 4_096,
+        name if name.starts_with("claude-3-5-haiku-") => 8_192,
+        name if name == "gpt-4-turbo"
+            || name.starts_with("gpt-4-turbo-")
+            || name == "gpt-3.5-turbo"
+            || name.starts_with("gpt-3.5-turbo-") =>
+        {
+            4_096
+        }
+        _ => u32::MAX,
+    };
+    harness.settings.limit("maxOutputTokens").min(model_limit)
+}
 
 struct TurnTools<'a> {
     base: Cow<'a, [ToolDefinition]>,
@@ -147,9 +166,8 @@ impl Instance<'_> {
         Ok((budget.tokens, max_output))
     }
 
-    fn output_limit(&self, remaining: Option<u64>) -> u32 {
-        u64::from(self.harness.settings.limit("maxOutputTokens")).min(remaining.unwrap_or(u64::MAX))
-            as u32
+    pub(super) fn output_limit(&self, remaining: Option<u64>) -> u32 {
+        u64::from(self.output_ceiling).min(remaining.unwrap_or(u64::MAX)) as u32
     }
 
     fn can_continue(&self, turn: u32) -> Result<bool, Failure> {
@@ -190,6 +208,7 @@ impl Instance<'_> {
         let recovery = async {
             let mut interruptions = 0;
             let mut compacted = false;
+            let mut reduced_output = false;
             loop {
                 self.active()?;
                 if Instant::now() >= deadline {
@@ -206,13 +225,11 @@ impl Instance<'_> {
                         if !retryable || interruptions == MAX_INTERRUPTION_RETRIES {
                             return response;
                         }
-                        // The failed stream was charged in request(), where its exact
-                        // input estimate and admitted output ceiling are available.
                         remaining = self.budget()?.tokens;
                         if remaining == Some(0) {
                             return Err(Failure::TokenLimit);
                         }
-                        self.delivery = self.delivery.fresh();
+                        self.reset_request_delivery();
                         let delay = Duration::from_millis(100 << interruptions);
                         interruptions += 1;
                         tokio::select! {
@@ -221,12 +238,27 @@ impl Instance<'_> {
                             _ = time::sleep(delay) => {}
                         }
                     }
+                    Err(Failure::Provider(ProviderError::OutputLimitExceeded {
+                        requested,
+                        limit,
+                    })) if !reduced_output => {
+                        let lower = limit
+                            .filter(|&limit| limit < requested)
+                            .unwrap_or_else(|| FALLBACK_OUTPUT_TOKENS.min(requested / 2));
+                        if lower < self.harness.provider.min_output_tokens() {
+                            return response;
+                        }
+                        self.output_ceiling = self.output_ceiling.min(lower);
+                        self.reset_request_delivery();
+                        reduced_output = true;
+                    }
                     Err(
                         Failure::Provider(ProviderError::ContextWindowExceeded)
                         | Failure::ContextWindowLimit,
                     ) if !compacted => {
                         self.discard_response_text();
                         let before = compaction::history_bytes(&work.messages);
+                        remaining = self.budget()?.tokens;
                         let charged = self
                             .compact(
                                 turn,
@@ -241,7 +273,7 @@ impl Instance<'_> {
                         if compaction::history_bytes(&work.messages) >= before {
                             return response;
                         }
-                        self.delivery = self.delivery.fresh();
+                        self.reset_request_delivery();
                         compacted = true;
                     }
                     _ => return response,
