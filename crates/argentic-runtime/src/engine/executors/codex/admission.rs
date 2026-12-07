@@ -124,7 +124,7 @@ pub(crate) fn validate_codex_document030(document: &serde_json::Value) -> Result
     validate_codex_document_at030(document, None)
 }
 
-pub(crate) fn validate_codex_document_at030(
+pub(super) fn validate_codex_document_at030(
     document: &serde_json::Value,
     document_location: Option<&url::Url>,
 ) -> Result<()> {

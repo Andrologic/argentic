@@ -8,6 +8,9 @@
   prompt the agent sooner, and recognizable textual tool calls get one retry.
   The native prompt includes a bounded listing of visible workspace entries.
 
+- Organize the Codex executor under `engine/executors/codex`, with separate
+  modules for session setup, turn handling, steer receipts and work context.
+
 - Rust integration API migration. `Engine::compile_document` and its
   harness-aware counterpart take a `CompileRegistry`. Use the corresponding
   `compile_document_json*` method to pass existing encoded registry input.
@@ -65,6 +68,8 @@
 - The runtime groups its AgSDL host code by responsibility. Stop recovery uses
   the core's edition rules. The standalone host checks Codex-specific
   permissions during preparation when the run uses the Codex executor.
+- Add a local coding benchmark for Argentic and Codex with self-tested
+  checkers and JSONL traces for each attempt.
 - Argentic now includes coding and workspace guidance in the native agent
   prompt. The host can replace or extend the base prompt. Root-level
   repository instructions pass through the confined read policy, with
