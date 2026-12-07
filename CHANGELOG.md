@@ -24,6 +24,13 @@
   and rejects extra reply fields. Rust human answer facts keep their retained
   JSON bytes, preflight errors identify unsupported editions, and inspect
   diagnostics name malformed retained events.
+- Argentic agents on Linux can use local stdio MCP servers with the shell's
+  Bubblewrap, seccomp, Landlock and network relay. Servers read filtered
+  workspace snapshots, and Stop cancels staging and joins their PID namespaces
+  before the work ends. The launcher caps shared memory as well as temporary
+  files. Network approvals and budgets apply per tool call. Live permission
+  revocation can discard an in-flight reply. Servers stay alive when Tokio
+  retires idle blocking threads.
 - Standalone runs store flow event records separately after 64 transitions.
   New human-clock journals write one decision at a time and checkpoint every
   32 decisions. Existing journals remain readable and replayable.

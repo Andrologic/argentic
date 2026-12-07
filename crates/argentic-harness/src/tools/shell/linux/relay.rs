@@ -12,7 +12,7 @@ use std::{
     net::{Ipv4Addr, Shutdown, TcpListener, TcpStream},
     os::{
         fd::{AsRawFd, RawFd},
-        unix::{net::UnixStream, process::ExitStatusExt},
+        unix::{ffi::OsStrExt, net::UnixStream, process::ExitStatusExt},
     },
     process::{self, Command, ExitStatus},
     sync::Arc,
@@ -206,12 +206,17 @@ fn main() -> io::Result<()> {
     let mut read_only = Vec::new();
     let mut writable = Vec::new();
     let mut require_landlock = false;
+    let mut mcp = false;
     loop {
         let flag = args.next().ok_or(io::ErrorKind::InvalidInput)?;
         let paths = match flag.to_str() {
             Some("--") => break,
             Some("--require-landlock") => {
                 require_landlock = true;
+                continue;
+            }
+            Some("--mcp") => {
+                mcp = true;
                 continue;
             }
             Some("--read-only") => &mut read_only,
@@ -221,21 +226,46 @@ fn main() -> io::Result<()> {
         paths.push(args.next().ok_or(io::ErrorKind::InvalidInput)?);
     }
     let program = args.next().ok_or(io::ErrorKind::InvalidInput)?;
+    let mut command = Command::new(program);
+    command.args(args);
+    if mcp {
+        let mut bytes = Vec::new();
+        std::fs::File::open("/run/argentic-mcp-env")?
+            .take(128 * 1024 + 1)
+            .read_to_end(&mut bytes)?;
+        let entries = bytes.strip_suffix(b"\0").unwrap_or(&bytes);
+        if bytes.len() > 128 * 1024 {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        for entry in entries
+            .split(|&byte| byte == 0)
+            .filter(|entry| !entry.is_empty())
+        {
+            let separator = entry
+                .iter()
+                .position(|&byte| byte == b'=')
+                .ok_or(io::ErrorKind::InvalidInput)?;
+            command.env(
+                OsStr::from_bytes(&entry[..separator]),
+                OsStr::from_bytes(&entry[separator + 1..]),
+            );
+        }
+    }
     let applied = landlock::restrict(&read_only, &writable).map_err(|error| {
         io::Error::other(format!("Cannot apply shell Landlock policy: {error}"))
     })?;
     if require_landlock && !applied {
         return Err(io::Error::other("Landlock is required but unavailable"));
     }
+    if port != 0 {
+        start_relay(port)?;
+    }
     // The host consumes the first stdout line before exposing command output.
     println!(
         "Landlock: {}",
         if applied { "applied" } else { "unavailable" }
     );
-    if port != 0 {
-        start_relay(port)?;
-    }
-    run_shell(&program, args)
+    run_command(command)
 }
 
 fn start_relay(port: u16) -> io::Result<()> {
@@ -255,9 +285,9 @@ fn start_relay(port: u16) -> io::Result<()> {
     Ok(())
 }
 
-fn run_shell(program: &OsStr, args: impl Iterator<Item = std::ffi::OsString>) -> io::Result<()> {
-    let shell = Command::new(program).args(args).spawn()?;
-    let status = wait_for_shell(shell.id())?;
+fn run_command(mut command: Command) -> io::Result<()> {
+    let child = command.spawn()?;
+    let status = wait_for_shell(child.id())?;
     process::exit(
         status
             .code()

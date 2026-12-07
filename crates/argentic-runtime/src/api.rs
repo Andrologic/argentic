@@ -513,6 +513,8 @@ pub use crate::agsdl_host_qualification030::{
 /// Checks native product capabilities for an assembled AgSDL document. Supply
 /// the approved host ceiling to match Codex equipment admission. With no ceiling
 /// the report uses the agents' requested permissions alone.
+/// Linux local MCP qualification probes Bubblewrap synchronously. Async callers
+/// should run qualification on a blocking worker.
 pub fn qualify_product(
     document: &Value,
     compiled: Option<&str>,
@@ -527,6 +529,8 @@ pub fn qualify_product(
 }
 
 /// Check an authored document against the supplied registered harnesses and policy ceiling.
+/// Linux local MCP qualification probes Bubblewrap synchronously. Async
+/// callers should run it on a blocking worker.
 pub fn qualify_product_with_harnesses(
     document: &Value,
     compiled: Option<&str>,

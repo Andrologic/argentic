@@ -60,6 +60,9 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Secur
 [build-dependencies]
 serde_json = "1"
 
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+
 [[test]]
 name = "approval_boundary"
 required-features = ["dev-support"]
