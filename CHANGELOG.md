@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Update `serde_json` to 1.0.157 in the three audited lockfiles for
+  RUSTSEC-2026-0649 and RUSTSEC-2026-0650. `durable_json::at_path`
+  returns a borrowed `JsonFragment`. Its `get()` method preserves
+  the original JSON bytes, including member names used internally by Serde.
 - CI runs strict Clippy on Linux, macOS and Windows. Argentic core checks exact
   JSON, validation and routing with generated cases, with three fuzz targets
   available in a manual CI workflow.

@@ -1477,17 +1477,18 @@ fn verify_native_content(
 ) -> Verified<()> {
     argentic_core::durable_json::validate(source_json)?;
     let source: Value = serde_json::from_str(source_json)?;
-    let expanded: Box<RawValue> = if let Some(name) = source.get("ref").and_then(Value::as_str) {
+    let expanded = if let Some(name) = source.get("ref").and_then(Value::as_str) {
         require(source.as_object().is_some_and(|o| o.len() == 1))?;
         argentic_core::durable_json::at_path(document_json, &["content", name])?
             .ok_or(StoreError030::Authority)?
+            .get()
     } else {
-        serde_json::from_str(source_json)?
+        source_json
     };
     // Compare before decoding numeric values: serde_json's Value encoding may
     // normalize a number's exponent spelling even with arbitrary_precision.
-    require(exact(expanded.get(), string(receipt, "sourceJson")?)?)?;
-    let expanded: Value = serde_json::from_str(expanded.get())?;
+    require(exact(expanded, string(receipt, "sourceJson")?)?)?;
+    let expanded: Value = serde_json::from_str(expanded)?;
     let p = &native.provenance;
     require(
         p.source_json_digest == sha(source_json.as_bytes())

@@ -1,32 +1,62 @@
 //! Exact structural equality for durable receipts. Retain the first authored text.
 use serde::{
-    de::{self, MapAccess, Visitor},
-    Deserialize, Deserializer, Serialize,
+    de::{self, IgnoredAny},
+    Deserialize, Serialize,
 };
-use serde_json::{value::RawValue, Value};
-use std::{collections::BTreeMap, fmt};
+use serde_json::Value;
+use std::collections::BTreeMap;
 
-struct Fields(BTreeMap<String, Box<RawValue>>);
-impl<'de> Deserialize<'de> for Fields {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Object;
-        impl<'de> Visitor<'de> for Object {
-            type Value = Fields;
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str("JSON object with unique keys")
-            }
-            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Fields, M::Error> {
-                let mut fields = BTreeMap::new();
-                while let Some((key, value)) = map.next_entry::<String, Box<RawValue>>()? {
-                    if fields.insert(key, value).is_some() {
-                        return Err(de::Error::custom("Duplicate JSON key"));
-                    }
-                }
-                Ok(Fields(fields))
-            }
+fn whitespace(c: char) -> bool {
+    matches!(c, ' ' | '\n' | '\t' | '\r')
+}
+
+fn fragment(text: &str) -> serde_json::Result<&str> {
+    // Validate as JSON without letting serde's private RawValue token change
+    // the meaning of an ordinary object member.
+    serde_json::from_str::<IgnoredAny>(text)?;
+    Ok(text.trim_matches(whitespace))
+}
+
+fn read<'a, T: Deserialize<'a>>(remaining: &mut &'a str) -> serde_json::Result<T> {
+    let mut stream = serde_json::Deserializer::from_str(remaining).into_iter::<T>();
+    let value = stream
+        .next()
+        .transpose()?
+        .ok_or_else(|| <serde_json::Error as de::Error>::custom("Missing JSON value"))?;
+    *remaining = remaining[stream.byte_offset()..].trim_start_matches(whitespace);
+    Ok(value)
+}
+
+fn read_fragment<'a>(remaining: &mut &'a str) -> serde_json::Result<&'a str> {
+    let start = remaining.trim_start_matches(whitespace);
+    read::<IgnoredAny>(remaining)?;
+    Ok(start[..start.len() - remaining.len()].trim_end_matches(whitespace))
+}
+
+// These helpers receive complete, syntax-checked JSON objects and arrays.
+fn fields(text: &str) -> serde_json::Result<BTreeMap<String, &str>> {
+    let mut remaining = text[1..text.len() - 1].trim_matches(whitespace);
+    let mut fields = BTreeMap::new();
+    while !remaining.is_empty() {
+        let key = read::<String>(&mut remaining)?;
+        remaining = &remaining[1..]; // Skip the colon.
+        let raw = read_fragment(&mut remaining)?;
+        if fields.insert(key, raw).is_some() {
+            return Err(de::Error::custom("Duplicate JSON key"));
         }
-        deserializer.deserialize_map(Object)
+        remaining = remaining.strip_prefix(',').unwrap_or(remaining);
     }
+    Ok(fields)
+}
+
+fn items(text: &str) -> serde_json::Result<Vec<&str>> {
+    let mut remaining = text[1..text.len() - 1].trim_matches(whitespace);
+    let mut items = Vec::new();
+    while !remaining.is_empty() {
+        items.push(read_fragment(&mut remaining)?);
+        remaining = remaining.strip_prefix(',').unwrap_or(remaining);
+    }
+    Ok(items)
 }
 #[derive(PartialEq, Eq)]
 enum Exact {
@@ -39,7 +69,7 @@ enum Exact {
 }
 const MAX_JSON_DEPTH: usize = 128;
 fn parse(text: &str) -> serde_json::Result<Exact> {
-    parse_at_depth(text, 0)
+    parse_at_depth(fragment(text)?, 0)
 }
 fn parse_at_depth(text: &str, depth: usize) -> serde_json::Result<Exact> {
     if depth >= MAX_JSON_DEPTH {
@@ -47,20 +77,17 @@ fn parse_at_depth(text: &str, depth: usize) -> serde_json::Result<Exact> {
             "JSON nesting limit exceeded",
         ));
     }
-    let raw: Box<RawValue> = serde_json::from_str(text)?;
-    let text = raw.get();
     Ok(match text.as_bytes()[0] {
         b'{' => Exact::Object(
-            serde_json::from_str::<Fields>(text)?
-                .0
+            fields(text)?
                 .into_iter()
-                .map(|(key, value)| Ok((key, parse_at_depth(value.get(), depth + 1)?)))
+                .map(|(key, value)| Ok((key, parse_at_depth(value, depth + 1)?)))
                 .collect::<serde_json::Result<_>>()?,
         ),
         b'[' => Exact::Array(
-            serde_json::from_str::<Vec<Box<RawValue>>>(text)?
+            items(text)?
                 .into_iter()
-                .map(|value| parse_at_depth(value.get(), depth + 1))
+                .map(|value| parse_at_depth(value, depth + 1))
                 .collect::<serde_json::Result<_>>()?,
         ),
         b'"' => Exact::String(serde_json::from_str(text)?),
@@ -153,7 +180,7 @@ fn signed_add(exponent: &str, shift: i128) -> String {
     )
 }
 /// Decode metadata without treating user object keys as serde_json internal tokens.
-/// Use RawValue/at_path instead when retaining data for exact comparisons.
+/// Use [at_path] when retaining data for exact comparisons.
 pub fn value(text: &str) -> serde_json::Result<Value> {
     fn at_depth(text: &str, depth: usize) -> serde_json::Result<Value> {
         if depth >= MAX_JSON_DEPTH {
@@ -161,41 +188,47 @@ pub fn value(text: &str) -> serde_json::Result<Value> {
                 "JSON nesting limit exceeded",
             ));
         }
-        let raw: Box<RawValue> = serde_json::from_str(text)?;
-        let text = raw.get();
         match text.as_bytes()[0] {
             b'{' => Ok(Value::Object(
-                serde_json::from_str::<Fields>(text)?
-                    .0
+                fields(text)?
                     .into_iter()
-                    .map(|(key, raw)| Ok((key, at_depth(raw.get(), depth + 1)?)))
+                    .map(|(key, raw)| Ok((key, at_depth(raw, depth + 1)?)))
                     .collect::<serde_json::Result<_>>()?,
             )),
             b'[' => Ok(Value::Array(
-                serde_json::from_str::<Vec<Box<RawValue>>>(text)?
+                items(text)?
                     .into_iter()
-                    .map(|raw| at_depth(raw.get(), depth + 1))
+                    .map(|raw| at_depth(raw, depth + 1))
                     .collect::<serde_json::Result<_>>()?,
             )),
             _ => serde_json::from_str(text),
         }
     }
-    at_depth(text, 0)
+    at_depth(fragment(text)?, 0)
 }
-/// Select object members without interpreting serde_json's private Value tokens.
-/// Embedded values retain their authored JSON until the exact comparator reads them.
-pub fn at_path(text: &str, path: &[&str]) -> serde_json::Result<Option<Box<RawValue>>> {
-    let mut raw: Box<RawValue> = serde_json::from_str(text)?;
+/// A syntax-checked slice of the original JSON, with surrounding whitespace removed.
+#[derive(Clone, Copy, Debug)]
+pub struct JsonFragment<'a>(&'a str);
+impl<'a> JsonFragment<'a> {
+    /// Returns the original JSON bytes, including number tokens and member names.
+    pub fn get(&self) -> &'a str {
+        self.0
+    }
+}
+
+/// Select object members while preserving their original JSON bytes.
+pub fn at_path<'a>(text: &'a str, path: &[&str]) -> serde_json::Result<Option<JsonFragment<'a>>> {
+    let mut raw = fragment(text)?;
     for key in path {
-        if !raw.get().starts_with('{') {
+        if !raw.starts_with('{') {
             return Ok(None);
         }
-        let Some(value) = serde_json::from_str::<Fields>(raw.get())?.0.remove(*key) else {
+        let Some(value) = fields(raw)?.remove(*key) else {
             return Ok(None);
         };
         raw = value;
     }
-    Ok(Some(raw))
+    Ok(Some(JsonFragment(raw)))
 }
 pub fn validate(text: &str) -> serde_json::Result<()> {
     parse(text).map(|_| ())
@@ -375,13 +408,10 @@ mod counter_tests {
 /// original token. Both inputs are first checked for duplicate keys and depth.
 pub fn document_tokens_equal(a: &str, b: &str) -> serde_json::Result<bool> {
     fn compare(a: &str, b: &str) -> serde_json::Result<bool> {
-        let a: Box<RawValue> = serde_json::from_str(a)?;
-        let b: Box<RawValue> = serde_json::from_str(b)?;
-        let (a, b) = (a.get(), b.get());
         match (a.as_bytes()[0], b.as_bytes()[0]) {
             (b'{', b'{') => {
-                let a: BTreeMap<String, Box<RawValue>> = serde_json::from_str(a)?;
-                let b: BTreeMap<String, Box<RawValue>> = serde_json::from_str(b)?;
+                let a = fields(a)?;
+                let b = fields(b)?;
                 if a.len() != b.len() {
                     return Ok(false);
                 }
@@ -389,20 +419,20 @@ pub fn document_tokens_equal(a: &str, b: &str) -> serde_json::Result<bool> {
                     let Some(other) = b.get(key) else {
                         return Ok(false);
                     };
-                    if !compare(value.get(), other.get())? {
+                    if !compare(value, other)? {
                         return Ok(false);
                     }
                 }
                 Ok(true)
             }
             (b'[', b'[') => {
-                let a: Vec<Box<RawValue>> = serde_json::from_str(a)?;
-                let b: Vec<Box<RawValue>> = serde_json::from_str(b)?;
+                let a = items(a)?;
+                let b = items(b)?;
                 if a.len() != b.len() {
                     return Ok(false);
                 }
                 for (left, right) in a.iter().zip(&b) {
-                    if !compare(left.get(), right.get())? {
+                    if !compare(left, right)? {
                         return Ok(false);
                     }
                 }
@@ -416,5 +446,5 @@ pub fn document_tokens_equal(a: &str, b: &str) -> serde_json::Result<bool> {
     }
     validate(a)?;
     validate(b)?;
-    compare(a, b)
+    compare(a.trim_matches(whitespace), b.trim_matches(whitespace))
 }
