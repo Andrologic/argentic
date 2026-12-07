@@ -273,11 +273,13 @@ action from a reviewer the current policy accepts. The lease lasts through
 file I/O and publication. List, glob and grep check each discovered path
 against the policy held by the lease. A patch validates its whole plan
 before changing files.
-An I/O failure during publication can leave some files changed, and the reply
+An I/O failure during publication can leave some paths changed, and the reply
 reports the applied paths and the path at which publication stopped, with each
 root identified by its index. The same report applies to shell publication.
 If cleanup fails after a file is already published, the report includes that file
-among the applied paths. Parent directories must already exist.
+among the applied paths. `write` and patch Add File and Move to operations
+create missing parents. Each new directory needs its own write grant and
+counts as a publication operation.
 Rust hosts can read `RunReport::publication_failures()` even when Stop
 prevents delivery of a tool result. After a forced Stop, wait for the physical
 workers before reading the final list. Each report identifies the tool call.
@@ -428,41 +430,109 @@ the lease before starting Bash. Before publishing, it takes a fresh lease and
 checks the command and each proposed change against the current policy.
 
 Bash starts in a private copy built from verified directory and file handles.
-On Linux the copy is mounted at `/workspace`. Each staged root can contain up
-to 50,000 entries and 256 MiB, with an 8 MiB limit per source or published file.
-Up to four workers create fresh inodes. Linux shares data blocks through
-copy-on-write when the source and staging filesystems support reflinks. Other
-filesystems use bounded copies. Writable staging keeps SHA-256 digests for
-publication checks.
-The scan omits paths without a read grant, private metadata, symlinks, special
-files and files with multiple hard links. Any ceiling that restricts workspace
-reads or writes makes the entire copy read-only. The direct file tools can
-still change individual paths according to the policy.
+On Linux the copy is mounted at `/workspace`. Up to four workers create fresh
+inodes and preserve file modification times for incremental builds. Linux uses
+copy-on-write reflinks when available and falls back to bounded copies.
+Writable staging keeps SHA-256 digests for publication checks. A policy that
+restricts reads or writes for a root makes its entire copy read-only. Direct
+file tools still operate under the policy for each individual path.
 
-For a writable shell, the launcher checks the staging tree before starting
-Bash, approximately every 50 ms during execution, and after all sandbox
-processes exit. A sample exceeding 256 MiB, 50,000 directory entries, or the
-depth budget aborts the call without publishing. It counts the greater of
-logical size and allocated blocks per regular file, and allocated blocks
-for other entries. The kernel also limits each file to 16 MiB and open file
-descriptors to 256 per process. The process limit is 1,024, subject to Linux's
-real-UID accounting and exemptions. Lower inherited limits still apply.
+The snapshot omits paths without a read grant, private metadata, symlinks,
+special files, and multiply linked files. A readable `.gitignore` can also
+exclude files and directories. Readable `.env` and `.env.*` files are staged
+within the file-size limit and can be published under the usual write policy.
+An explicit `shellExcludes` pattern still excludes them. The default shell
+exclusions include `target/`, `node_modules/`, `.venv/`, `__pycache__/` and
+common dot-prefixed caches. `shellExcludes` accepts gitignore patterns without
+negation. Nested `.gitignore` files can override ancestor patterns. The host
+freezes the rules at staging time.
 
-Sampling can miss transient growth and storage held by open, unlinked files.
-For a hard disk budget, set the host's top-level `shellStagingDirectory` to an
-existing absolute directory outside the workspace on a volume with byte and
-inode quotas. The default is the host's temporary directory.
+Excluded paths start absent. The shell can generate them in a writable copy
+for use during that call. Installations into `node_modules/` or `.venv/` are
+discarded when the call ends. The tool reports the number of excluded or
+otherwise discarded change paths, with examples. The count includes an
+excluded subtree as one path. For a virtual environment to survive a later
+call, create it inside `$ARGENTIC_SCRATCH` when available. Symlinks, special
+files, multiply linked files and files over the size limit are reported when
+skipped from the readable snapshot.
 
-After a writable run, the host compares the staged bytes and modes with the
-originals and checks read and write permission for every changed path before
-applying any change. Only regular files and deletions are published, and their
-parent directories must already exist in the workspace. Publication uses the
-same atomic file replacement as the mutation tools. On timeout, Stop, or a
-staging budget error Linux kills PID 1 through a pidfd and joins it and the
-Bubblewrap supervisor. The kernel terminates the remaining namespace processes.
-On macOS the launcher kills the process group and checks the private session
-for remaining jobs, including processes in other job-control groups. It waits
-for the session to end before publishing.
+When every admitted root has blanket read access and the primary root is
+writable, the registry keeps a build directory across calls. Use
+`$ARGENTIC_SCRATCH` (`/scratch` on Linux) for reusable build output. It holds
+`CARGO_TARGET_DIR` under `target/` and the package caches set by
+`CARGO_HOME`, `npm_config_cache` and `PIP_CACHE_DIR`. A later call can execute
+code left there by an earlier call, including with network access when that
+mode is permitted. Files in scratch stay outside workspace publication and its
+journal. Changes to live policy or network access retire the cache. A failed
+sandbox or publication discards the current cache. The cache is removed when
+the registry is dropped. On macOS, Seatbelt grants
+access through a host-side temporary path and retains its command allowlist
+and restrictions on executing staged programs.
+
+On Linux, ordinary Git checkouts and linked worktrees can get a synthetic
+`baseline` commit containing exactly the staged regular files. `git status`,
+`git diff` and `git diff --stat` compare against that snapshot. In a writable
+copy, `git add` and `git commit` work for the duration of the call. The host
+only publishes eligible workspace file changes. The project's Git history,
+index, configuration, refs and objects stay on the host. The baseline uses
+SHA-256 regardless of the host repository format. Argentic reuses the Git
+blobs of unchanged staged content when rebuilding the baseline. The
+read-only object store supplied to each call contains only its baseline's
+objects. An unavailable Git binary, denied Git metadata access or a baseline
+that exceeds its setup budget leaves the workspace usable without Git. Setup
+failures include a notice in the result. Git is outside the macOS command
+allowlist. Linux also supplies a synthetic `argentic` account.
+
+| Setting | Default | Applies to |
+| --- | ---: | --- |
+| `shellStageEntries` | 50,000 | Entries per staged root or scratch tree |
+| `shellStageMiB` | 512 MiB | Total staged and publishable data per root |
+| `shellStageFileMiB` | 32 MiB | Individual source and publishable files |
+| `shellScratchMiB` | 2 GiB | Reusable build directory and each root's generated exclusions, separately |
+| `shellFileMiB` | 512 MiB | Process file-size limit, including build outputs |
+| `shellTmpMiB` | 64 MiB | Linux `/tmp` tmpfs or sampled macOS temporary directory |
+
+The MiB settings take positive integers. Host settings can set new limits,
+and user and project settings can only lower inherited limits. Every layer
+can add exclusion patterns. Linux Git budgets the baseline store and
+call-local Git metadata separately, at up to 512 MiB each per root. Each is
+also capped by `shellStageMiB`. At the defaults, a writable Git-enabled root
+can use up to 3.5 GiB across these four budgets. Rebuilding can briefly keep
+the previous baseline on disk. A call can use another 2 GiB in shared build
+scratch and 64 MiB in temporary storage. When the staging volume reports
+`tmpfs` or `ramfs`, Argentic warns in the tool result, caps individual
+staging, exclusion and Git trees at 128 MiB, and disables reusable build
+scratch. For large output, use disk-backed staging and scratch.
+
+The launcher samples writable trees about every 50 ms and after all sandbox
+processes exit. It counts the greater of logical size and allocated blocks
+for regular files, and allocated blocks for other entries. Breaching a budget
+aborts the call without publication. Kernel ceilings also cap open files at
+256 and processes at 1,024, subject to Linux real-UID accounting. Lower
+inherited process limits still apply. Sampling can miss transient growth and
+storage held by open, unlinked files. For a hard disk ceiling, set the host's
+top-level `shellStagingDirectory` to an existing absolute directory outside
+every workspace root on a volume with byte and inode quotas. The default is
+the host's temporary directory.
+
+After a writable run, the host compares file bytes and modes with the
+originals. It checks read and write permission for each proposed change
+before applying any. It can publish regular files, regular-file deletions
+and new directories, including empty ones. It removes directories after
+their staged children have been deleted, using nonrecursive removal and
+reporting directories retained because they contain unstaged entries.
+It refuses writes to existing paths omitted from the snapshot without
+discarding unrelated eligible writes. The result preserves Bash's exit
+status and adds a `Publication status: partial` line when some changes are
+discarded. It publishes parent directories before their
+children, using capability handles to verify each new directory. Regular
+files use the same atomic replacement as the mutation tools.
+
+On timeout, Stop, or a staging budget error Linux kills PID 1 through a
+pidfd and joins it and the Bubblewrap supervisor. The kernel terminates
+the remaining namespace processes. On macOS the launcher kills the process
+group and checks the private session for remaining jobs, including processes
+in other job-control groups. It waits for the session to end before publishing.
 
 The staging mount contains separate inodes from the host workspace. Workspace
 roots are host capabilities and should be managed by the host. Mutations
