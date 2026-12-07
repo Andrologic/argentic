@@ -147,9 +147,36 @@ pub(crate) async fn interrupt_previous_runs030(pool: &SqlitePool) -> Result<()> 
     Ok(())
 }
 
-/// Recover cleanup authority after exclusive reopening of a stopped 0.4 run.
+const STOP_RECOVERY_CANDIDATES: &str = "FROM engine_flow030_owners o
+         JOIN engine_flow030_runs r USING(system_id,invocation_id)
+         JOIN engine_flow030_system_stop_requests s USING(system_id,invocation_id)
+         WHERE o.status='revoked' AND json_extract(r.plan_json,'$.versions.contract') IN (SELECT value FROM json_each(?))
+         AND json_extract(r.state_json,'$.stopping') AND json_extract(r.state_json,'$.verdict') IS NULL
+         AND s.event_id IS NOT NULL
+         AND NOT EXISTS(SELECT 1 FROM engine_stop_quarantine q WHERE q.system_id=o.system_id)
+         AND NOT EXISTS(SELECT 1 FROM engine_flow030_stop_resolutions a WHERE a.system_id=o.system_id)";
+
+/// Recover cleanup authority after exclusive reopening. The scan lists run IDs
+/// only. Each run's recovery reads its Stop under that run's admission lock.
 pub(crate) async fn recover_pending_stops030(host: &HostState, pool: &SqlitePool) -> Result<()> {
-    recover_stops(host, pool, None).await
+    let systems: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT DISTINCT o.system_id {STOP_RECOVERY_CANDIDATES}"
+    )))
+    .bind(flow040_contracts_json()?)
+    .fetch_all(pool)
+    .await?;
+    for system in systems {
+        recover_stop030(host, pool, &system).await?;
+    }
+    // A previous host may have exited after committing proof and before unlinking.
+    #[cfg(target_os = "linux")]
+    for (system, executor) in
+        crate::persistence::call_protocol030::committed_reap_witnesses(pool, None).await?
+    {
+        let _guard = host.run_admission_lock(&system).lock_owned().await;
+        crate::persistence::call_protocol030::clean_reap_witness(&executor);
+    }
+    Ok(())
 }
 
 pub(crate) async fn recover_stop030(
@@ -157,27 +184,30 @@ pub(crate) async fn recover_stop030(
     pool: &SqlitePool,
     system: &str,
 ) -> Result<()> {
-    recover_stops(host, pool, Some(system)).await
+    let admission = host.run_admission_lock(system);
+    let _guard = admission.lock().await;
+    recover_stop_locked(host, pool, system, admission.clone()).await
 }
 
-async fn recover_stops(host: &HostState, pool: &SqlitePool, system: Option<&str>) -> Result<()> {
-    let _recovery = host.flow030().stop_recovery.lock().await;
-    let rows = sqlx::query(
-        "SELECT o.system_id,o.invocation_id,o.owner_epoch,o.generation,c.capture_json,s.request_json,
-                count(*) OVER(PARTITION BY o.system_id) AS stop_count
-         FROM engine_flow030_owners o
-         JOIN engine_flow030_runs r USING(system_id,invocation_id)
-         LEFT JOIN engine_start030_requests c USING(system_id,invocation_id)
-         JOIN engine_flow030_system_stop_requests s USING(system_id,invocation_id)
-         WHERE o.status='revoked' AND json_extract(r.plan_json,'$.versions.contract') IN (SELECT value FROM json_each(?))
-         AND json_extract(r.state_json,'$.stopping') AND json_extract(r.state_json,'$.verdict') IS NULL
-         AND s.event_id IS NOT NULL AND (?2 IS NULL OR o.system_id=?2)
-         AND NOT EXISTS(SELECT 1 FROM engine_stop_quarantine q WHERE q.system_id=o.system_id)
-         AND NOT EXISTS(SELECT 1 FROM engine_flow030_stop_resolutions a WHERE a.system_id=o.system_id)"
-    ).bind(flow040_contracts_json()?).bind(system).fetch_all(pool).await?;
-    for row in rows {
-        let system_id: &str = row.try_get("system_id")?;
-        if let Err(error) = recover_stop(host, pool, &row, system_id).await {
+pub(super) async fn recover_stop_locked(
+    host: &HostState,
+    pool: &SqlitePool,
+    system: &str,
+    admission: Arc<tokio::sync::Mutex<()>>,
+) -> Result<()> {
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT o.invocation_id,o.owner_epoch,o.generation,s.request_json,
+                (SELECT c.capture_json FROM engine_start030_requests c
+                 WHERE c.system_id=o.system_id AND c.invocation_id=o.invocation_id) AS capture_json,
+                count(*) OVER() AS stop_count
+         {STOP_RECOVERY_CANDIDATES} AND o.system_id=?2 LIMIT 1"
+    )))
+    .bind(flow040_contracts_json()?)
+    .bind(system)
+    .fetch_optional(pool)
+    .await?;
+    if let Some(row) = row {
+        if let Err(error) = recover_candidate_locked(host, pool, &row, system, admission).await {
             if !matches!(error.code.as_str(), "CORRELATION" | "AUTHORITY") {
                 return Err(error);
             }
@@ -185,16 +215,20 @@ async fn recover_stops(host: &HostState, pool: &SqlitePool, system: Option<&str>
                 .controls
                 .lock()
                 .map_err(|_| unavailable())?
-                .remove(system_id);
+                .remove(system);
             sqlx::query("INSERT INTO engine_stop_quarantine VALUES(?,?) ON CONFLICT DO NOTHING")
-                .bind(system_id)
+                .bind(system)
                 .bind(row.try_get::<&str, _>("invocation_id")?)
                 .execute(pool)
                 .await?;
         }
     }
     #[cfg(target_os = "linux")]
-    crate::persistence::call_protocol030::clean_reap_witnesses(pool, system).await?;
+    for (_, executor) in
+        crate::persistence::call_protocol030::committed_reap_witnesses(pool, Some(system)).await?
+    {
+        crate::persistence::call_protocol030::clean_reap_witness(&executor);
+    }
     Ok(())
 }
 
@@ -208,11 +242,12 @@ where
     })
 }
 
-async fn recover_stop(
+async fn recover_candidate_locked(
     host: &HostState,
     pool: &SqlitePool,
     row: &SqliteRow,
     system_id: &str,
+    admission: Arc<tokio::sync::Mutex<()>>,
 ) -> Result<()> {
     // The originating Stop has a flow event; later aliases do not. Multiple
     // originating Stops leave cleanup authority ambiguous for the whole run.
@@ -229,14 +264,14 @@ async fn recover_stop(
     }
     let plan: FlowPlan030 = serde_json::from_str(&capture.compiled_plan_json)?;
     let owner = EngineOwner {
-        system_start_id: row.try_get("system_id")?,
+        system_start_id: system_id.to_owned(),
         owner_epoch: stop_column(row, "owner_epoch")?,
     };
     let control = Arc::new(FlowControl030 {
         identity: capture.identity,
         owner,
         generation: stop_column(row, "generation")?,
-        admission: host.admission_lock().clone(),
+        admission,
     });
     let request: EngineStopRequest = serde_json::from_str(stop_column(row, "request_json")?)?;
     if request.system_start_id != system_id {
@@ -261,7 +296,7 @@ async fn recover_stop(
                 agent_instance_id: activation.instance_id.clone(),
             };
             if control
-                .settle_unadmitted(host.flow030(), pool, &work)
+                .settle_unadmitted_locked(host.flow030(), pool, &work)
                 .await?
                 .is_some()
             {
@@ -280,10 +315,14 @@ async fn recover_stop(
                     // The in-memory approval waiter cannot outlive the previous host.
                     Some("approval") => {
                         control
-                            .settle_reopened_work(pool, work, stop, false)
+                            .settle_reopened_work_locked(host.flow030(), pool, work, stop, false)
                             .await?
                     }
-                    Some("call") => control.settle_reopened_work(pool, work, stop, true).await?,
+                    Some("call") => {
+                        control
+                            .settle_reopened_work_locked(host.flow030(), pool, work, stop, true)
+                            .await?
+                    }
                     _ => {}
                 }
             }
@@ -293,15 +332,20 @@ async fn recover_stop(
 }
 
 impl FlowControl030 {
-    async fn settle_reopened_work(
+    async fn settle_reopened_work_locked(
         &self,
+        _runtime: &super::super::FlowHost030,
         pool: &SqlitePool,
         work: WorkRef030,
         stop: &str,
         is_call: bool,
     ) -> Result<()> {
-        let _admission = self.admission.clone().lock_owned().await;
         let mut db = pool.acquire().await?;
+        if is_call {
+            sqlx::query("PRAGMA synchronous=FULL")
+                .execute(&mut *db)
+                .await?;
+        }
         let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
         let state = flow_store030::read_state_tx(&mut tx, self, &self.identity)
             .await
@@ -428,6 +472,8 @@ impl FlowControl030 {
                 return Err(refused());
             }
         }
+        #[cfg(test)]
+        _runtime.operator_test_yield("stop.recovery.commit").await;
         tx.commit().await.map_err(|_| uncertain())?;
         Ok(())
     }

@@ -222,23 +222,19 @@ pub(crate) fn clean_reap_witness(executor: &str) {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) async fn clean_reap_witnesses(
+pub(crate) async fn committed_reap_witnesses(
     pool: &sqlx::SqlitePool,
     system: Option<&str>,
-) -> Result<()> {
-    let executors: Vec<String> = sqlx::query_scalar(
-        "SELECT r.executor_json FROM engine_flow030_call_recovery r
+) -> Result<Vec<(String, String)>> {
+    Ok(sqlx::query_as(
+        "SELECT c.system_id, r.executor_json FROM engine_flow030_call_recovery r
          JOIN engine_flow030_calls c USING(call_id)
          WHERE r.physical_end IS NOT NULL AND (?1 IS NULL OR c.system_id=?1)
          AND r.executor_json -> '$.identity.privateReapWitness' IS NOT NULL",
     )
     .bind(system)
     .fetch_all(pool)
-    .await?;
-    for executor in executors {
-        clean_reap_witness(&executor);
-    }
-    Ok(())
+    .await?)
 }
 
 impl CallAttempt030 {

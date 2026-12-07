@@ -333,8 +333,8 @@ async fn serve<F: Future<Output = persistence::Result<(CommandResult, bool)>>>(
 }
 
 /// A single retirement attempt may wait on engine deadlines (for example a
-/// 60 s remote MCP call or a 30 s app-server turn confirmation), so a timed
-/// out attempt is retried while the drain is still making progress.
+/// 60 s remote MCP call or a 30 s app-server turn confirmation). Retry timed
+/// out attempts until the overall drain deadline.
 const DRAIN_ATTEMPT_LIMIT: Duration = Duration::from_secs(10);
 /// Longer than the longest documented engine termination deadline.
 const DRAIN_DEADLINE: Duration = Duration::from_secs(300);
@@ -353,63 +353,60 @@ async fn drain_disconnect<F: Future<Output = persistence::Result<()>>>(
         Duration::from_millis(250),
         Duration::from_secs(1),
     ];
-    let deadline = tokio::time::Instant::now() + DRAIN_DEADLINE;
-    let mut failures = 0;
-    loop {
-        let error = match tokio::time::timeout(DRAIN_ATTEMPT_LIMIT, drain()).await {
-            Ok(Ok(())) => {
-                write_final_output(output, Reply::Drained(Drained { drained: true })).await;
-                return Ok(());
-            }
-            Ok(Err(error)) => {
-                failures += 1;
-                error
-            }
-            Err(_) if tokio::time::Instant::now() < deadline => {
-                persistence::failure("SHUTDOWN_PENDING", "host", "Retirement attempt timed out")
-            }
-            Err(_) => {
-                failures = delays.len();
-                persistence::failure(
-                    "SHUTDOWN_PENDING",
-                    "host",
-                    "Retirement did not finish before the drain deadline",
-                )
-            }
-        };
-        if failures == delays.len() {
-            let message = format!(
-                "Drain failed after {} attempts ({}). Reopen the data directory to inspect interrupted or uncertain runs.",
-                delays.len(), error.code,
-            );
-            write_final_output(
-                output,
+    let outcome = tokio::time::timeout(DRAIN_DEADLINE, async {
+        let mut failures = 0;
+        loop {
+            let error = match tokio::time::timeout(DRAIN_ATTEMPT_LIMIT, drain()).await {
+                Ok(Ok(())) => return Ok(()),
+                Ok(Err(error)) => {
+                    failures += 1;
+                    if failures == delays.len() {
+                        return Err(format!(
+                            "Drain failed after {failures} hard errors (last code {}).",
+                            error.code
+                        ));
+                    }
+                    error
+                }
+                Err(_) => {
+                    persistence::failure("SHUTDOWN_PENDING", "host", "Retirement attempt timed out")
+                }
+            };
+            let _ = output.try_send((
                 Reply::Error {
-                    error: ReplyError::Engine(persistence::failure(
-                        "DRAIN_FAILED",
-                        "host",
-                        &message,
-                    )),
+                    error: ReplyError::Engine(error),
                     shutdown_started: Some(shutdown_started()),
-                    retrying_drain: Some(false),
+                    retrying_drain: Some(true),
                 },
-            )
-            .await;
-            return Err(message.into());
+                oneshot::channel().0,
+            ));
+            let delay = delays[failures];
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
         }
-        let _ = output.try_send((
-            Reply::Error {
-                error: ReplyError::Engine(error),
-                shutdown_started: Some(shutdown_started()),
-                retrying_drain: Some(true),
-            },
-            oneshot::channel().0,
-        ));
-        let delay = delays[failures];
-        if !delay.is_zero() {
-            tokio::time::sleep(delay).await;
+    })
+    .await;
+    let cause = match outcome {
+        Ok(Ok(())) => {
+            write_final_output(output, Reply::Drained(Drained { drained: true })).await;
+            return Ok(());
         }
-    }
+        Ok(Err(cause)) => cause,
+        Err(_) => "Drain failed because the drain deadline expired.".into(),
+    };
+    let message =
+        format!("{cause} Reopen the data directory to inspect interrupted or uncertain runs.");
+    write_final_output(
+        output,
+        Reply::Error {
+            error: ReplyError::Engine(persistence::failure("DRAIN_FAILED", "host", &message)),
+            shutdown_started: Some(shutdown_started()),
+            retrying_drain: Some(false),
+        },
+    )
+    .await;
+    Err(message.into())
 }
 
 fn protocol_error(
@@ -585,7 +582,7 @@ mod output_tests {
         assert!(result
             .unwrap_err()
             .to_string()
-            .contains("after 3 attempts (STORAGE)"));
+            .contains("after 3 hard errors (last code STORAGE)"));
         assert_eq!(
             attempts,
             [
@@ -599,6 +596,10 @@ mod output_tests {
         assert_eq!(replies[0]["retryingDrain"], true);
         assert_eq!(replies[1]["retryingDrain"], true);
         assert_eq!(replies[2]["error"]["code"], "DRAIN_FAILED");
+        assert!(replies[2]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("after 3 hard errors (last code STORAGE)"));
         assert_eq!(replies[2]["retryingDrain"], false);
         assert_eq!(replies[2]["shutdownStarted"], true);
     }
@@ -663,11 +664,15 @@ mod output_tests {
         assert!(result
             .unwrap_err()
             .to_string()
-            .contains("Drain failed after 3 attempts"));
+            .contains("the drain deadline expired"));
         assert!(start.elapsed() >= DRAIN_DEADLINE);
         let replies = reader.await.unwrap();
         let last = replies.last().unwrap();
         assert_eq!(last["error"]["code"], "DRAIN_FAILED");
+        assert!(last["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("the drain deadline expired"));
         assert_eq!(last["retryingDrain"], false);
     }
 

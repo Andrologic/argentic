@@ -13,7 +13,7 @@ pub use plan::{PlanDecision, PlanMode, PlanStatus, PlanStep};
 
 use std::{
     borrow::Cow,
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{
         atomic::{AtomicU8, Ordering},
         Arc, Mutex, MutexGuard,
@@ -332,6 +332,24 @@ pub trait Hook: Send + Sync {
     }
 }
 
+/// Wire-level tool choice fallbacks for one session, keyed by provider and
+/// model ID. Model variants send the same ID and share the fallback.
+#[derive(Clone, Default)]
+pub struct ToolChoiceCache(Arc<Mutex<ToolChoiceLevels>>);
+
+type ToolChoiceLevels = HashMap<(String, String), Arc<AtomicU8>>;
+
+impl ToolChoiceCache {
+    fn for_model(&self, model: &ModelName) -> Arc<AtomicU8> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry((model.provider().into(), model.model().into()))
+            .or_default()
+            .clone()
+    }
+}
+
 /// Extensions borrow the work's lifetime. Future drops must release their IO
 /// and never leave detached work. The registry separately tracks blocking IO.
 pub struct Harness {
@@ -344,6 +362,7 @@ pub struct Harness {
     plan: PlanMode,
     delegation: bool,
     hooks: Vec<Arc<dyn Hook>>,
+    tool_choices: ToolChoiceCache,
     run_requests: Option<RunRequestBudget>,
 }
 
@@ -359,12 +378,19 @@ impl Harness {
             plan: PlanMode::Off,
             delegation: false,
             hooks: Vec::new(),
+            tool_choices: ToolChoiceCache::default(),
             run_requests: None,
         }
     }
 
     pub fn with_run_request_budget(mut self, budget: Option<RunRequestBudget>) -> Self {
         self.run_requests = budget;
+        self
+    }
+
+    /// Reuse provider fallbacks across harnesses in the same session.
+    pub fn with_tool_choice_cache(mut self, cache: ToolChoiceCache) -> Self {
+        self.tool_choices = cache;
         self
     }
 
@@ -459,7 +485,7 @@ impl Harness {
             let _cancel_on_drop = cancel.clone().drop_guard();
             let owned_tracker = TaskTracker::new();
             let tracker = parent_tracker.unwrap_or(&owned_tracker);
-            let tool_choice_rejected = AtomicU8::new(0);
+            let tool_choice_rejected = self.tool_choices.for_model(&work.model);
             let mission_end = work.messages.len();
             let mission_count = work
                 .messages
@@ -507,8 +533,13 @@ impl Harness {
                     biased;
                     _ = cancel.cancelled() => {
                         let deadline = tokio::time::Instant::now() + grace;
-                        let forced = tokio::time::timeout_at(deadline, &mut future).await.is_err();
-                        (Err(Failure::Cancelled), Some(deadline), forced)
+                        let stopped = tokio::time::timeout_at(deadline, &mut future).await;
+                        let forced = stopped.is_err();
+                        let outcome = match stopped {
+                            Ok(Err(error @ Failure::Port(_))) => Err(error),
+                            _ => Err(Failure::Cancelled),
+                        };
+                        (outcome, Some(deadline), forced)
                     }
                     outcome = &mut future => (outcome, None, false),
                 }
@@ -544,8 +575,14 @@ impl Harness {
                 }
             }
             instance.persist_steer(&mut work.messages);
-            let outcome = if cancel.is_cancelled() {
-                Err(Failure::Cancelled)
+            let cancelled = cancel.is_cancelled();
+            let outcome = if cancelled {
+                match (outcome, steer_result) {
+                    (Err(error @ Failure::Port(_)), _) | (_, Err(error @ Failure::Port(_))) => {
+                        Err(error)
+                    }
+                    _ => Err(Failure::Cancelled),
+                }
             } else {
                 outcome.and_then(|outcome| steer_result.map(|()| outcome))
             };
@@ -567,7 +604,8 @@ impl Harness {
                 }
             }
             // Once a tool result is recorded, keep its batch paired in history.
-            if matches!(outcome, Err(Failure::Cancelled))
+            if cancelled
+                || matches!(outcome, Err(Failure::Cancelled))
                 || work.messages.len() > instance.history_end + 1
             {
                 instance.finish_interrupted_history(&mut work.messages);
@@ -869,9 +907,18 @@ impl Instance<'_> {
         *requested_output = max_output_tokens;
         // An admitted steer may request other tools. Otherwise, force the
         // result tool by name when armed. The HTTP layer applies the fallback
-        // reached in this attempt and keeps the full tool list to restore.
+        // learned in this session and keeps the full tool list to restore.
+        let final_submission = work.submission_required
+            && !self.plan_locked
+            && self.harness.settings.force_submission_on_correction
+            && (turn == self.turn_limit
+                || self.budget()?.turns == 0
+                || self.delivery.remaining_attempts() == 1);
         let tool_choice = if index == 0
-            && self.force_submission
+            && (self.force_submission || final_submission)
+            // A tool-choice rejection refunds the work cap only. Keep the
+            // last shared wire attempt available for inference.
+            && self.delivery.remaining_run_attempts() > 1
             && self.tool_choice_rejected.load(Ordering::Relaxed) < 2
         {
             ToolChoice::Named(SUBMIT_RESULT)

@@ -35,9 +35,20 @@ fn require(value: bool) -> Verified<()> {
         Err(StoreError030::Authority)
     }
 }
-pub(crate) fn same_flow_plan030(retained: &str, captured: &str) -> serde_json::Result<bool> {
-    Ok(serde_json::from_str::<FlowPlan030>(retained)?
-        == serde_json::from_str::<FlowPlan030>(captured)?)
+pub(crate) fn state_plan_matches(
+    state: &FlowState030,
+    retained: &str,
+    captured: &str,
+) -> serde_json::Result<bool> {
+    if retained != captured {
+        return Ok(false);
+    }
+    match (&state.plan_json, &state.plan_sha256) {
+        (Some(inline), None) => Ok(serde_json::from_str::<FlowPlan030>(inline)?
+            == serde_json::from_str::<FlowPlan030>(retained)?),
+        (None, Some(digest)) => Ok(*digest == sha(retained.as_bytes())),
+        _ => Ok(false),
+    }
 }
 fn string<'a>(value: &'a Value, key: &str) -> Verified<&'a str> {
     value

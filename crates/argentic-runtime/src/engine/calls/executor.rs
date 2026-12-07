@@ -140,6 +140,8 @@ impl HostExecutor030 for CallExecutor030 {
                                             control.clone(),
                                             CallRecovery {
                                                 pool: pool.clone(),
+                                                admission: host
+                                                    .run_admission_lock(&owner.system_start_id),
                                                 admit_tool: remote_tool_admission(
                                                     host.clone(),
                                                     pool.clone(),
@@ -160,7 +162,15 @@ impl HostExecutor030 for CallExecutor030 {
                         let end = match started {
                             Ok(Some(Ok(started))) => {
                                 let end = started.await?;
+                                #[cfg(test)]
+                                host.flow030()
+                                    .operator_test_yield("call.before_transport_end_record")
+                                    .await;
+                                let admission = host
+                                    .run_admission_lock(&owned_attempt.identity().system_start_id);
+                                let guard = admission.lock().await;
                                 record_transport_end(&pool, &owned_attempt).await?;
+                                drop(guard);
                                 #[cfg(test)]
                                 host.flow030()
                                     .operator_test_yield("call.transport_joined")
@@ -173,6 +183,7 @@ impl HostExecutor030 for CallExecutor030 {
                                     event: CallEvent030::StartFailed,
                                 }
                             }
+                            Err(error) if error.code == "STORAGE" => return Err(error),
                             Err(error) => {
                                 if !control.stop.is_cancelled() {
                                     let state =
@@ -502,7 +513,10 @@ fn remote_tool_admission(
                 let authority = NativeCallAuthority030::capture(&host, &owner).await?;
                 let policy = lock_call_policy(&config, &project_id).await?;
                 require_current_call_policy(&policy.0, &policy.1)?;
-                let gate = host.admission_lock().lock_owned().await;
+                let gate = host
+                    .run_admission_lock(&owner.system_start_id)
+                    .lock_owned()
+                    .await;
                 let mut db = pool.acquire().await?;
                 let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
                 crate::persistence::call_protocol030::admit_remote_tool_tx(
@@ -547,6 +561,7 @@ pub(super) async fn record_executor_tx(
 
 pub(crate) struct CallRecovery {
     pub pool: SqlitePool,
+    admission: std::sync::Arc<tokio::sync::Mutex<()>>,
     pub admit_tool: raw_mcp::ToolAdmission,
 }
 
@@ -556,7 +571,11 @@ impl CallRecovery {
         attempt: &CallAttempt030,
         identity: Value,
     ) -> Result<()> {
+        let _admission = self.admission.lock().await;
         let mut db = self.pool.acquire().await?;
+        sqlx::query("PRAGMA synchronous=FULL")
+            .execute(&mut *db)
+            .await?;
         let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
         record_executor_tx(
             &mut tx,
@@ -571,6 +590,9 @@ impl CallRecovery {
 
 async fn record_transport_end(pool: &SqlitePool, attempt: &CallAttempt030) -> Result<()> {
     let mut db = pool.acquire().await?;
+    sqlx::query("PRAGMA synchronous=FULL")
+        .execute(&mut *db)
+        .await?;
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
     let executor: Option<Option<String>> = sqlx::query_scalar(
         "INSERT INTO engine_flow030_call_recovery(call_id,physical_end) VALUES(?,'transportJoined')
@@ -638,6 +660,8 @@ impl CallTransport030 for NativeCallTransport030 {
                 }
                 #[cfg(target_os = "linux")]
                 if let StartedTransport::Command(process, _) = &mut started {
+                    // The recovery row now owns cleanup. Dropping the child must
+                    // leave the witness available until the end proof commits.
                     process.retain_reap_witness();
                 }
             }
@@ -1092,6 +1116,9 @@ pub(crate) async fn run_transport(
                     cleanup,
                     evidence,
                 ),
+                Err(error) if error.code == "STORAGE" => {
+                    return Err(failure("STORAGE", "call", &error.detail));
+                }
                 Err(error) => (None, cleanup.or(Some(error)), evidence),
             }
         }

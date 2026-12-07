@@ -218,6 +218,16 @@ At 32,000 input tokens and 16,384 output tokens per turn, 96 turns can use
 about 4.6 million tokens before summaries and retries. Larger prompts can
 cost more. Set `maxTotalTokens` to limit the work's token budget.
 
+A work that requires a result gets one reminder when at most three turns or
+provider requests remain. On the final turn or work request, Argentic requests
+`agsdl_submit_result` using the regular tool-choice fallback. An admitted
+steer, a pending plan, or `forceSubmissionOnCorrection: false` can leave tool
+choice automatic. The final request under a shared run cap also keeps automatic
+choice so a provider rejection cannot spend that last wire attempt on negotiation.
+Two identical tool exchanges trigger a reminder. A stand-alone textual call
+to a known tool triggers one reminder to use the provider's tool interface.
+Only structured provider tool calls go through dispatch.
+
 A response that ends at its output limit is dropped, including its tool
 calls. Argentic gives the model up to two consecutive follow-up turns with
 instructions to continue from the last completed step and split large edits.
@@ -238,9 +248,12 @@ Missing usage on a completed response still fails a token-limited work. A
 provider can charge more than the estimate for a request it has already taken.
 
 `maxProviderRequests` limits native HTTP attempts per work. Retries,
-summaries, model reviews and delegated agents share that limit. The native
-Argentic host also accepts `maxRunProviderRequests` in its adapter
-configuration, shared by all Argentic activations of one run.
+summaries, model reviews and delegated agents share that limit. A recognized
+HTTP 400 or 422 tool-choice rejection is refunded before trying the fallback.
+The harness remembers that fallback for the provider and wire model ID in
+the session. The native host shares the fallback across a run's activations.
+The optional `maxRunProviderRequests` cap still counts every HTTP attempt
+across the run.
 
 Three consecutive tool turns with identical calls and results, or identical
 error batches, prompt the model to change its approach. Five identical
@@ -427,6 +440,12 @@ private `/tmp`, `/dev` and `/proc`, and read-only system binaries and libraries.
 They drop capabilities, and seccomp blocks tracing and other privileged
 interfaces. The filter keeps a deny-list so programs can use ordinary Linux
 syscalls across distributions and libc versions.
+
+Linux shell and local MCP stdio also mount `/usr/libexec`, `/usr/include`,
+`/usr/share/pkgconfig`, `/usr/share/locale` and `/usr/share/zoneinfo` read-only
+when present. With network access they include the system CA certificates in
+`/etc/ssl/certs` and `/usr/share/ca-certificates`. Keep host application data
+and secrets outside the mounted system directories.
 
 The embedded Linux helper adds Landlock restrictions before starting Bash.
 It limits file access to staged roots, private scratch space and required
@@ -729,7 +748,10 @@ The standalone host registers the adapter when configured and requires explicit
 opt-in. Shared and named instances keep their conversation in memory for the run.
 The native host builds a compact coding prompt with the current OS, UTC
 date, admitted roots, tool and shell guidance, authored agent instructions
-and the AgSDL submission contract. Argentic uses the confined file tool to
+and the AgSDL submission contract. The prompt can show up to 12 root-zero
+names in 256 bytes using the list tool's confined scan, ignore rules and
+current read policy. It omits the overview if the scan is incomplete.
+Argentic uses the confined file tool to
 load up to 8 KiB from workspace root 0. It loads `AGENTS.md` first and
 falls back to `CLAUDE.md` if `AGENTS.md` is absent, blank, unreadable without
 approval or excluded by credential screening. The

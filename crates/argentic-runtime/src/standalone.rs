@@ -877,7 +877,14 @@ impl Host {
         inputs.verify()?;
         let pool = crate::sqlite::open_standalone(&data.join("engine.sqlite")).await?;
         api::interrupt_previous_runs(&pool).await?;
-        let engine = Engine::new();
+        let journal_mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+            .fetch_one(&pool)
+            .await?;
+        let engine = if journal_mode == "wal" {
+            Engine::new_wal()
+        } else {
+            Engine::new()
+        };
         engine.recover_pending_stops(&pool).await?;
         let quarantined = sqlx::query_scalar("SELECT count(*) FROM engine_stop_quarantine")
             .fetch_one(&pool)
@@ -3525,6 +3532,132 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(child.status.success(), "{child:?}");
+    }
+
+    #[tokio::test]
+    async fn stop_recovery_and_dispatch_share_wal_admission() {
+        for quarantine in [false, true] {
+            let f = Fixture::new(&WAIT.replace("agsdl-0.3.0", argentic_core::AGSDL_040));
+            crash_after_approval_stop(&f).await;
+            let pool = crate::sqlite::open_file(&f.data.join("engine.sqlite"))
+                .await
+                .unwrap();
+            api::interrupt_previous_runs(&pool).await.unwrap();
+            if quarantine {
+                sqlx::query("UPDATE engine_flow030_owners SET generation='other-owner'")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+            let capture: String =
+                sqlx::query_scalar("SELECT capture_json FROM engine_start030_requests")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            let identity = serde_json::from_str::<StartCapture030>(&capture)
+                .unwrap()
+                .identity;
+
+            let engine = Engine::new_wal();
+            let global = engine.admission_lock().lock_owned().await;
+            let shard = engine.run_admission_lock(&identity.system_start_id);
+            let dispatch_gate = shard
+                .try_lock()
+                .expect("run uses a shard distinct from Start");
+            let mut dispatch = Box::pin(crate::engine::flow::claim_next(
+                engine.flow030(),
+                &engine,
+                &pool,
+                &identity,
+            ));
+            // A reopened engine has no live owner for this run. Dispatch must
+            // still wait behind its run's admission before checking ownership.
+            assert!(futures::poll!(&mut dispatch).is_pending());
+
+            let mut recovery = Box::pin(crate::engine::flow::recover_pending_stops030(
+                &engine, &pool,
+            ));
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(100), &mut recovery)
+                    .await
+                    .is_err()
+            );
+
+            drop(dispatch_gate);
+            assert!(matches!(
+                futures::poll!(&mut dispatch),
+                std::task::Poll::Ready(Err(_))
+            ));
+            tokio::time::timeout(std::time::Duration::from_secs(5), recovery)
+                .await
+                .expect("Stop recovery waited for the global Start lock")
+                .unwrap();
+            drop(global);
+
+            let (quarantined, verdict): (bool, Option<String>) = sqlx::query_as(
+                "SELECT EXISTS(SELECT 1 FROM engine_stop_quarantine),
+                        state_json ->> '$.verdict' FROM engine_flow030_runs",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(quarantined, quarantine);
+            assert_eq!(verdict.as_deref(), (!quarantine).then_some("cancelled"));
+            pool.close().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_waits_for_stop_recovery_commit_on_its_shard() {
+        let f = Fixture::new(&WAIT.replace("agsdl-0.3.0", argentic_core::AGSDL_040));
+        crash_after_approval_stop(&f).await;
+        let pool = crate::sqlite::open_file(&f.data.join("engine.sqlite"))
+            .await
+            .unwrap();
+        api::interrupt_previous_runs(&pool).await.unwrap();
+        let capture: String =
+            sqlx::query_scalar("SELECT capture_json FROM engine_start030_requests")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let identity = serde_json::from_str::<StartCapture030>(&capture)
+            .unwrap()
+            .identity;
+        let engine = Engine::new_wal();
+        let hook = engine
+            .flow030()
+            .install_operator_test_hook("stop.recovery.commit");
+        let mut recovery = Box::pin(crate::engine::flow::recover_pending_stops030(
+            &engine, &pool,
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::select! {
+                _ = hook.reached() => {}
+                outcome = &mut recovery => panic!("recovery returned before its commit: {outcome:?}"),
+            }
+        })
+        .await
+        .expect("recovery did not reach its commit");
+
+        let mut dispatch = Box::pin(crate::engine::flow::claim_next(
+            engine.flow030(),
+            &engine,
+            &pool,
+            &identity,
+        ));
+        assert!(futures::poll!(&mut dispatch).is_pending());
+        hook.release();
+        recovery.await.unwrap();
+        assert!(matches!(
+            futures::poll!(&mut dispatch),
+            std::task::Poll::Ready(Err(_))
+        ));
+        let verdict: String =
+            sqlx::query_scalar("SELECT state_json ->> '$.verdict' FROM engine_flow030_runs")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(verdict, "cancelled");
     }
 
     #[tokio::test]

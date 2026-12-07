@@ -329,6 +329,7 @@ impl Fixture {
             ready: AtomicBool::new(true),
             retired: Default::default(),
             owners: Mutex::new(BTreeMap::from([("system".into(), owner.clone())])),
+            verified_captures: Default::default(),
         });
         let host = HostState::from_parts(
             Mutex::new(Some(OwnedHost {
@@ -1750,6 +1751,16 @@ async fn shared_stop_scenarios_resume_other_groups_after_termination() {
                     }
                 }
                 assert!(stop_sent);
+                let plan_json: String =
+                    sqlx::query_scalar("SELECT plan_json FROM engine_flow030_runs")
+                        .fetch_one(&f.pool)
+                        .await
+                        .unwrap();
+                crate::persistence::flow_store030::bind_recomputed_plan(
+                    &mut state,
+                    &view.state,
+                    &plan_json,
+                );
                 assert_eq!(state, view.state);
             }
             f.pool.close().await;
@@ -2200,9 +2211,21 @@ async fn handled_historical_failure_does_not_block_the_current_compose_failure()
 
 #[tokio::test]
 async fn delivery030_validates_retained_capture_and_is_idempotent_without_legacy_tables() {
-    let raw = json!({"document":{"contract":"agsdl-0.3.0","id":"graphless-messages","agents":{"worker":{"harness":"codex","permissions":"workspace"}}},"timeline":[]}).to_string();
+    let raw = json!({"document":{"contract":"agsdl-0.3.0","id":"graphless-messages","agents":{"worker":{"harness":"codex","permissions":"workspace"}},"content":{"retained":{"value":"In captured content"}}},"timeline":[]}).to_string();
     let f = Fixture::new(&raw).await;
     let host = &f.host;
+    let compiles = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let probe = compiles.clone();
+    *host
+        .native_incarnation()
+        .unwrap()
+        .compiler
+        .native
+        .probe
+        .lock()
+        .unwrap() = Some(Arc::new(move |_, _| {
+        probe.fetch_add(1, Ordering::Relaxed);
+    }));
     let request = flow::DeliveryRequest030 {
         scope: crate::engine::projection::RuntimeProjectionScope030 {
             system_start_id: f.identity.system_start_id.clone(),
@@ -2225,7 +2248,7 @@ async fn delivery030_validates_retained_capture_and_is_idempotent_without_legacy
     assert_eq!(first.revision, replay.revision);
     let mut second = request.clone();
     second.delivery_id = "second".into();
-    second.message_json = "{\"prompt\":\"Queued mission\"}".into();
+    second.message_json = r#"{"prompt":[{"ref":"retained"}]}"#.into();
     flow::deliver030(host, &f.pool, second).await.unwrap();
     let view = flow::inspect_run(host.flow030(), host, &f.pool, &f.owner)
         .await
@@ -2250,6 +2273,17 @@ async fn delivery030_validates_retained_capture_and_is_idempotent_without_legacy
             .code,
         "INPUT_CONSTRAINT"
     );
+    let mut unknown_reference = request.clone();
+    unknown_reference.delivery_id = "unknown-reference".into();
+    unknown_reference.message_json = r#"{"prompt":[{"ref":"missing"}]}"#.into();
+    assert_eq!(
+        flow::deliver030(host, &f.pool, unknown_reference)
+            .await
+            .unwrap_err()
+            .code,
+        "INPUT_CONSTRAINT"
+    );
+    assert_eq!(compiles.load(Ordering::Relaxed), 0);
     let mut foreign = request.clone();
     foreign.scope.snapshot_id = "foreign".into();
     assert_eq!(

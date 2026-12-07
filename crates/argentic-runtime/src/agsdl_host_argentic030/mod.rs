@@ -32,8 +32,9 @@ use crate::{
     },
 };
 use argentic_harness::{
+    policy::{Action, Effect, Zone},
     providers::{HttpClient, Message, ModelName, RunRequestBudget},
-    r#loop::{Event, Failure, Harness, PlanMode, Work, WorkPort},
+    r#loop::{Event, Failure, Harness, PlanMode, ToolChoiceCache, Work, WorkPort},
     tools::Registry,
 };
 use futures::future::BoxFuture;
@@ -320,6 +321,7 @@ impl HarnessAdapter030 for ArgenticAdapter030 {
             http,
             run_requests,
             sessions: Arc::default(),
+            tool_choices: ToolChoiceCache::default(),
             resume_consumed: Arc::default(),
             policies: Arc::default(),
             toolboxes: Arc::default(),
@@ -356,6 +358,7 @@ struct Executor {
     // The Host creates one executor per run. The reducer serializes works
     // with the same instance ID and waits for the previous owner to join.
     sessions: Arc<session::IdleSessions>,
+    tool_choices: ToolChoiceCache,
     resume_consumed: Arc<AtomicBool>,
     policies: Arc<Mutex<PolicyCache>>,
     toolboxes: Arc<Mutex<ToolboxCache>>,
@@ -595,7 +598,7 @@ impl Executor {
             .map(port::prompt_text)
             .transpose()?
             .unwrap_or_default();
-        let contract: Value = argentic_core::durable_json::value(&captured_work_contract030(
+        let captured_contract = captured_work_contract030(
             &CapturedWorkPlan030 {
                 system_start_id: &work.capture.identity.system_start_id,
                 source: &work.capture.source,
@@ -604,7 +607,11 @@ impl Executor {
             },
             work.attempt.work(),
             agent,
-        )?)?;
+        )?;
+        let submission_required =
+            argentic_core::calculation::work_requires_submission(&captured_contract)
+                .map_err(|error| failure(&error.code, &error.pointer, &error.message))?;
+        let contract: Value = argentic_core::durable_json::value(&captured_contract)?;
         let schema = submission_schema(&definition, &contract);
         let agent_policy = work
             .policy
@@ -723,7 +730,7 @@ impl Executor {
                 registry = registry.with_shell_staging_directory(directory.clone());
             }
         }
-        registry = registry.with_authorizer(Arc::new(approval::ToolApprovals {
+        let tool_approvals = Arc::new(approval::ToolApprovals {
             approvals: approvals.clone(),
             person: person.clone().filter(|_| approvals.is_some()),
             live_policy: self.approvals.clone(),
@@ -731,7 +738,8 @@ impl Executor {
             sequence: std::sync::atomic::AtomicU64::new(0),
             credential: credential.clone(),
             model: model_reviewer.is_some(),
-        }));
+        });
+        registry = registry.with_authorizer(tool_approvals.clone());
         let skills = sources.skills().await?;
         let sources = Arc::new(tokio::sync::Mutex::new(sources));
         let scope: Value = serde_json::from_str(required(&private, "callScopeJson")?)?;
@@ -786,6 +794,18 @@ impl Executor {
             Vec::new()
         };
         let work_cancel = cancel.child_token();
+        let overview_policy =
+            if prompt::path_effect(&policies, Action::Read, workspace, Zone::Workspace)
+                == Effect::Allow
+            {
+                tokio::select! {
+                    biased;
+                    _ = work_cancel.cancelled() => None,
+                    result = tool_approvals.workspace_policy(&work.capture, workspace) => result?,
+                }
+            } else {
+                None
+            };
         let guidance = json!({"choices":contract["choices"],"instructionsByChoice":contract["instructionsByChoice"],
             "defaultInstructions":contract["defaultInstructions"]});
         let workspace = workspace.to_path_buf();
@@ -837,6 +857,22 @@ impl Executor {
                 .with_extensions(tools.skills_definition(), tools.clone())
                 .map_err(|_| missing("toolRegistry"))?,
         );
+        let workspace_names = match overview_policy {
+            Some(policy) => registry
+                .workspace_names(policy, &work_cancel)
+                .await
+                .unwrap_or_else(|_| {
+                    if !work_cancel.is_cancelled() {
+                        crate::agsdl_host_diagnostics030::report(json!({
+                            "kind": "argentic.workspaceOverviewUnavailable",
+                            "identity": port.attempt().identity(),
+                            "activationId": port.attempt().work().activation_id,
+                        }));
+                    }
+                    None
+                }),
+            None => None,
+        };
         let mut credentials = credential.iter().map(String::as_str).collect::<Vec<_>>();
         if let Some(reviewer) = &model_reviewer {
             credentials.extend(reviewer.credentials.iter().map(String::as_str));
@@ -854,10 +890,14 @@ impl Executor {
                 .await
                 .map_err(|error| failure("ARGENTIC_WORK_FAILED", "work", &error.to_string()))?;
         }
+        let workspace_overview = workspace_names
+            .as_deref()
+            .map(|names| prompt::workspace_overview(names, &credentials));
         let system = prompt::SystemPrompt {
             config: &self.config,
             instructions: &instructions,
             workspace: &workspace,
+            workspace_overview: workspace_overview.as_deref(),
             extra_roots: &extra,
             policies: &policies,
             writes: writable,
@@ -883,6 +923,7 @@ impl Executor {
         let context_window = self.config.context_window(&model);
         let mut harness = Harness::new(provider, registry, settings)
             .with_run_request_budget(self.run_requests.clone())
+            .with_tool_choice_cache(self.tool_choices.clone())
             .with_provider_credential(credential)
             .with_context_window(context_window)
             .with_mission_message_count(mission_messages)
@@ -898,7 +939,7 @@ impl Executor {
                     model,
                     reasoning_effort: frozen["modelEffort"].as_str().map(str::to_owned),
                     messages,
-                    submission_required: false,
+                    submission_required,
                     max_corrections: u32::MAX,
                 },
                 &port,
@@ -950,7 +991,13 @@ impl Executor {
         }
         cleanup?;
         match report.outcome {
-            Ok(_) | Err(Failure::Cancelled | Failure::PlanRejected) => Ok(()),
+            Ok(_) | Err(Failure::PlanRejected) => Ok(()),
+            Err(Failure::Cancelled) if cancel.is_cancelled() || port.controller_ended() => Ok(()),
+            Err(Failure::Port(code)) if code == "STORAGE" => Err(failure(
+                "STORAGE",
+                "work",
+                "Execution storage operation failed",
+            )),
             Err(Failure::Provider(error)) => Err(provider_failure(protocol, error)),
             Err(error) => Err(failure("ARGENTIC_WORK_FAILED", "work", &error.to_string())),
         }

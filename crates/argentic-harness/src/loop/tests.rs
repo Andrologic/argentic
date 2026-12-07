@@ -423,11 +423,40 @@ async fn stop_cancels_the_replay_before_opening_a_second_request() {
 }
 
 #[tokio::test]
+async fn stop_preserves_a_port_failure() {
+    struct FailingPort(CancellationToken);
+
+    #[async_trait]
+    impl WorkPort for FailingPort {
+        async fn decide(
+            &self,
+            _: Proposal<'_>,
+            _: Option<&str>,
+            _: &CancellationToken,
+        ) -> Result<Decision, Failure> {
+            self.0.cancel();
+            Err(Failure::Port("STORAGE".into()))
+        }
+    }
+
+    let (_, _, harness) = fixture([vec![finish(Finish::Stop)]], json!({}));
+    let (_, inbox) = mpsc::channel(1);
+    let cancel = CancellationToken::new();
+    let report = harness
+        .run(work(false), &FailingPort(cancel.clone()), inbox, cancel)
+        .await;
+    assert!(matches!(report.outcome, Err(Failure::Port(code)) if code == "STORAGE"));
+}
+
+#[tokio::test]
 async fn repeated_exchanges_stop_and_repeated_errors_warn() {
     for (tool, args, fails) in [
         (
-            "list",
-            [r#"{"root":0,"limit":10}"#, r#"{ "limit": 10, "root": 0 }"#],
+            "grep",
+            [
+                r#"{"pattern":"example","root":0}"#,
+                r#"{ "root": 0, "pattern": "example" }"#,
+            ],
             true,
         ),
         ("missing_tool", [r#"{"x":0}"#, r#"{"x":1}"#], false),
@@ -455,7 +484,7 @@ async fn repeated_exchanges_stop_and_repeated_errors_warn() {
         let requests = script.requests.lock().unwrap();
         assert_eq!(requests.len(), if fails { 5 } else { 6 });
         assert_eq!(
-            requests[3].messages.last(),
+            requests[if fails { 2 } else { 3 }].messages.last(),
             Some(&Message::User(repetition::PROMPT.into()))
         );
         assert_eq!(
@@ -466,6 +495,153 @@ async fn repeated_exchanges_stop_and_repeated_errors_warn() {
                 .count(),
             5
         );
+    }
+}
+
+#[tokio::test]
+async fn budget_reminder_and_final_submission_cover_turn_and_request_caps() {
+    for (settings, run_cap, force) in [
+        (json!({"maxTurns":4}), None, true),
+        (json!({"maxProviderRequests":4}), None, true),
+        (
+            json!({}),
+            Some(RunRequestBudget::new(4.try_into().unwrap())),
+            false,
+        ),
+        (
+            json!({"maxTurns":4,"forceSubmissionOnCorrection":false}),
+            None,
+            false,
+        ),
+    ] {
+        let (_, script, harness) = fixture(
+            [
+                vec![call("a", "list", "{}"), finish(Finish::ToolCalls)],
+                vec![
+                    call("b", "glob", r#"{"pattern":"*"}"#),
+                    finish(Finish::ToolCalls),
+                ],
+                vec![
+                    call("c", "read", r#"{"path":"missing"}"#),
+                    finish(Finish::ToolCalls),
+                ],
+                vec![
+                    call("d", SUBMIT_RESULT, r#"{"results":{}}"#),
+                    finish(Finish::ToolCalls),
+                ],
+            ],
+            settings,
+        );
+        let harness = harness.with_run_request_budget(run_cap);
+        let (_, inbox) = mpsc::channel(1);
+        let report = harness
+            .run(work(true), &(), inbox, CancellationToken::new())
+            .await;
+        assert!(report.outcome.unwrap().submission.is_some());
+        let requests = script.requests.lock().unwrap();
+        let prompt = Message::User(turn::SUBMISSION_BUDGET_PROMPT.into());
+        assert!(!requests[0].messages.contains(&prompt));
+        assert_eq!(requests[1].messages.last(), Some(&prompt));
+        assert!(requests[..3].iter().all(|request| !request.forced));
+        assert_eq!(requests[3].forced, force);
+        assert_eq!(
+            requests[3]
+                .messages
+                .iter()
+                .filter(|message| **message == prompt)
+                .count(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn tiny_turn_budgets_leave_the_first_request_for_the_mission() {
+    for turns in 1..=3 {
+        let responses = (1..turns)
+            .map(|_| vec![call("next", "list", "{}"), finish(Finish::ToolCalls)])
+            .chain([vec![
+                call("done", SUBMIT_RESULT, r#"{"results":{}}"#),
+                finish(Finish::ToolCalls),
+            ]]);
+        let (_, script, harness) = fixture(responses, json!({"maxTurns": turns}));
+        let (_, inbox) = mpsc::channel(1);
+        let report = harness
+            .run(work(true), &(), inbox, CancellationToken::new())
+            .await;
+        assert!(report.outcome.unwrap().submission.is_some());
+        let requests = script.requests.lock().unwrap();
+        let reminder = Message::User(turn::SUBMISSION_BUDGET_PROMPT.into());
+        assert!(!requests[0].messages.contains(&reminder));
+        if turns > 1 {
+            assert_eq!(requests[1].messages.last(), Some(&reminder));
+            assert!(!requests[0].forced);
+        }
+        assert!(requests.last().unwrap().forced);
+    }
+}
+
+#[tokio::test]
+async fn textual_tool_call_gets_one_retry_without_dispatch_or_early_forcing() {
+    let raw = "<function=write>\n<parameter=path>ghost.txt</parameter>\n</function>";
+    for repeated in [false, true] {
+        let reply = vec![Ok(Chunk::Text(raw.into())), finish(Finish::Stop)];
+        let next = if repeated {
+            reply.clone()
+        } else {
+            vec![call("read", "list", "{}"), finish(Finish::ToolCalls)]
+        };
+        let (dir, script, harness) = fixture(
+            [
+                reply,
+                next,
+                vec![
+                    call("done", SUBMIT_RESULT, r#"{"results":{}}"#),
+                    finish(Finish::ToolCalls),
+                ],
+            ],
+            json!({}),
+        );
+        let (_, inbox) = mpsc::channel(1);
+        let report = harness
+            .run(work(true), &(), inbox, CancellationToken::new())
+            .await;
+        let outcome = report.outcome.unwrap();
+        assert!(outcome.submission.is_some());
+        assert_eq!(outcome.text, if repeated { raw } else { "" });
+        assert!(!dir.path().join("ghost.txt").exists());
+        let requests = script.requests.lock().unwrap();
+        assert_eq!(
+            requests[1].messages.last(),
+            Some(&Message::User(turn::TEXTUAL_CALL_PROMPT.into()))
+        );
+        assert!(!requests[1].forced);
+        assert_eq!(requests[2].forced, repeated);
+    }
+}
+
+#[test]
+fn textual_tool_call_detection_requires_a_known_tool_and_call_shape() {
+    let (_, _, harness) = fixture([], json!({}));
+    let tools = harness.registry.tool_definitions();
+    for text in [
+        r#"<tool_call>{"name":"glob","arguments":{"pattern":"*.rs"}}</tool_call>"#,
+        r#"<tool_call><function=glob><parameter=pattern>*.rs</parameter></function></tool_call>"#,
+        r#"{"name":"list","parameters":{}}"#,
+        r#"{"type":"function","function":{"name":"list","arguments":"{}"}}"#,
+    ] {
+        assert!(turn::textual_tool_call(text, tools), "{text}");
+    }
+    for text in [
+        r#"Result: <function=list></function>"#,
+        r#"{"name":"list","status":"done"}"#,
+        r#"{"name":"list","description":"Lists files.","parameters":{}}"#,
+        r#"{"type":"function","function":{"name":"list","parameters":{"type":"object","properties":{}}}}"#,
+        r#"{"name":"list","arguments":"Description of list arguments"}"#,
+        r#"<tool_call>{"name":"unknown","arguments":{}}</tool_call>"#,
+        r#"<function=list>plain answer</function>"#,
+    ] {
+        assert!(!turn::textual_tool_call(text, tools), "{text}");
     }
 }
 

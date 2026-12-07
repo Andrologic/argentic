@@ -2,7 +2,8 @@
 use crate::persistence::{self as repository, dto::EngineOwner, failure, Result};
 use crate::tasks as stream_tasks;
 use sqlx::{query, query_scalar, Row, SqlitePool};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::hash::{DefaultHasher, Hash, Hasher};
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
 use std::sync::{
@@ -21,6 +22,7 @@ struct Incarnation {
     ready: AtomicBool,
     retired: tokio_util::sync::CancellationToken,
     owners: Mutex<BTreeMap<String, EngineOwner>>,
+    verified_captures: Mutex<VecDeque<(String, Arc<crate::engine::flow::VerifiedCapture>)>>,
 }
 impl Incarnation {
     // This gate covers only synchronous ownership transfer. Work admitted here
@@ -76,6 +78,9 @@ pub struct HostState {
 struct EngineInner {
     incarnation: Mutex<Option<OwnedHost>>,
     admission: Arc<tokio::sync::Mutex<()>>,
+    // Embedded hosts use one gate. Standalone WAL storage can isolate
+    // run-local handoffs, including the time after the write transaction ends.
+    run_admission: Option<Box<[Arc<tokio::sync::Mutex<()>>; 64]>>,
     flow: Arc<crate::engine::flow::FlowHost030>,
 }
 impl HostState {
@@ -88,6 +93,13 @@ impl HostState {
             Default::default(),
         )
     }
+    pub(crate) fn new_wal() -> Self {
+        let mut host = Self::new();
+        Arc::get_mut(&mut host.inner)
+            .expect("new host")
+            .run_admission = Some(Box::new(std::array::from_fn(|_| Default::default())));
+        host
+    }
     fn from_parts(
         incarnation: Mutex<Option<OwnedHost>>,
         admission: Arc<tokio::sync::Mutex<()>>,
@@ -97,6 +109,7 @@ impl HostState {
             inner: Arc::new(EngineInner {
                 incarnation,
                 admission,
+                run_admission: None,
                 flow,
             }),
         }
@@ -120,6 +133,7 @@ fn new_incarnation(generation: String, ready: bool) -> Arc<Incarnation> {
         ready: AtomicBool::new(ready),
         retired: Default::default(),
         owners: Mutex::new(BTreeMap::new()),
+        verified_captures: Default::default(),
     })
 }
 
@@ -140,6 +154,7 @@ pub(crate) fn route_attestation_test_host030(owner: EngineOwner, generation: &st
         ready: AtomicBool::new(true),
         retired: Default::default(),
         owners: Mutex::new(owners),
+        verified_captures: Default::default(),
     });
     HostState::from_parts(
         Mutex::new(Some(OwnedHost { incarnation })),
@@ -433,6 +448,72 @@ impl HostStartLease {
         owners.insert(owner.system_start_id.clone(), owner);
         Ok(())
     }
+
+    pub(crate) fn verified_capture(
+        &self,
+        system_id: &str,
+    ) -> Option<Arc<crate::engine::flow::VerifiedCapture>> {
+        self.host
+            .verified_captures
+            .lock()
+            .ok()?
+            .iter()
+            .find(|(id, _)| id == system_id)
+            .map(|(_, capture)| Arc::clone(capture))
+    }
+
+    pub(crate) fn cache_verified_capture(
+        &self,
+        system_id: &str,
+        capture: crate::engine::flow::VerifiedCapture,
+    ) {
+        const MAX_BYTES: usize = 8 * 1024 * 1024;
+        const MAX_RUNS: usize = 32;
+        let size =
+            |capture: &crate::engine::flow::VerifiedCapture| capture.raw.len() + capture.plan.len();
+        let bytes = size(&capture);
+        if bytes > MAX_BYTES {
+            return;
+        }
+        if let Ok(mut cache) = self.host.verified_captures.lock() {
+            cache.retain(|(id, _)| id != system_id);
+            let mut used: usize = cache.iter().map(|(_, entry)| size(entry)).sum();
+            while cache.len() >= MAX_RUNS || used + bytes > MAX_BYTES {
+                if let Some((_, entry)) = cache.pop_front() {
+                    used -= size(&entry);
+                }
+            }
+            cache.push_back((system_id.into(), Arc::new(capture)));
+        }
+    }
+
+    pub(crate) async fn validate_delivery(
+        &self,
+        document_json: String,
+        message_json: String,
+    ) -> Result<bool> {
+        self.ensure_live()?;
+        let valid = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            self.host.compiler.native.compute(
+                failure(
+                    "RUNTIME_UNAVAILABLE",
+                    "",
+                    "Message validation is unavailable or busy",
+                ),
+                failure("RUNTIME_UNAVAILABLE", "", "Execution host was revoked"),
+                &self.host.retired,
+                move || {
+                    argentic_core::calculation::validate_delivery(&document_json, &message_json)
+                        .map_err(|error| failure(&error.code, &error.pointer, &error.message))
+                },
+            ),
+        )
+        .await
+        .map_err(|_| failure("RUNTIME_UNAVAILABLE", "", "Message validation timed out"))??;
+        self.ensure_live()?;
+        Ok(valid)
+    }
 }
 
 impl HostState {
@@ -461,6 +542,7 @@ impl HostState {
     pub async fn shutdown_active_runs(&self, pool: &SqlitePool) -> Result<Vec<String>> {
         let host = self.native_incarnation()?;
         let _admission = self.admission_lock().lock_owned().await;
+        let _runs = self.lock_run_shards().await;
         self.shutdown_active_runs_for(pool, &host).await
     }
 
@@ -512,6 +594,7 @@ impl HostState {
             // calls. Those calls need their supervisor to commit Stop and join.
             let _starts = self.flow030().start_admission.write().await;
             let _admission = self.admission_lock().lock_owned().await;
+            let _runs = self.lock_run_shards().await;
             if self
                 .shutdown_active_runs_for(pool, &host)
                 .await?
@@ -574,7 +657,9 @@ impl HostState {
             .cloned()
             .collect::<Vec<_>>();
         let admission = self.admission_lock().lock_owned().await;
+        let runs = self.lock_run_shards().await;
         fence_generation(pool, &owners, &host.generation).await?;
+        drop(runs);
         drop(admission);
         drop(lifecycle);
         stop_retired_flows(self.flow030(), pool, tasks, &host.generation, None).await
@@ -585,6 +670,25 @@ impl HostState {
     }
     pub(crate) fn admission_lock(&self) -> Arc<tokio::sync::Mutex<()>> {
         self.inner.admission.clone()
+    }
+
+    pub(crate) fn run_admission_lock(&self, system_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        if let Some(shards) = &self.inner.run_admission {
+            let mut hash = DefaultHasher::new();
+            system_id.hash(&mut hash);
+            return shards[(hash.finish() % shards.len() as u64) as usize].clone();
+        }
+        self.admission_lock()
+    }
+
+    async fn lock_run_shards(&self) -> Vec<tokio::sync::OwnedMutexGuard<()>> {
+        let mut guards = Vec::new();
+        if let Some(shards) = &self.inner.run_admission {
+            for shard in shards.iter() {
+                guards.push(shard.clone().lock_owned().await);
+            }
+        }
+        guards
     }
 
     pub(crate) async fn start_lease(&self) -> Result<HostStartLease> {
@@ -1035,6 +1139,7 @@ mod tests {
             ready: AtomicBool::new(true),
             retired: Default::default(),
             owners: Mutex::new(BTreeMap::new()),
+            verified_captures: Default::default(),
         });
         let lease = HostStartLease {
             host: host.clone(),
@@ -1069,6 +1174,7 @@ mod tests {
             ready: AtomicBool::new(true),
             retired: Default::default(),
             owners: Mutex::new(BTreeMap::new()),
+            verified_captures: Default::default(),
         });
         let owner = EngineOwner {
             system_start_id: "system".into(),
@@ -1132,6 +1238,7 @@ mod tests {
             ready: AtomicBool::new(true),
             retired: Default::default(),
             owners: Mutex::new(BTreeMap::new()),
+            verified_captures: Default::default(),
         });
         let owner = EngineOwner {
             system_start_id: "system".into(),

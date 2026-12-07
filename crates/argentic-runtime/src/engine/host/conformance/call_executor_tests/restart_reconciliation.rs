@@ -10,7 +10,9 @@ const CRASH_ROOT: &str = "ARGENTIC_CALL_STOP_CRASH_ROOT";
 const STOP: &str = "stop-before-crash";
 
 const CRASH_PEER: &str = "ARGENTIC_CALL_STOP_CRASH_PEER";
-const CRASH_JOINED: &str = "ARGENTIC_CALL_STOP_CRASH_JOINED";
+const CRASH_BOUNDARY: &str = "ARGENTIC_CALL_STOP_CRASH_BOUNDARY";
+const BEFORE_END_RECORD: &str = "call.before_transport_end_record";
+const AFTER_END_RECORD: &str = "call.transport_joined";
 
 #[cfg(target_os = "linux")]
 fn private_data(root: &Path) -> std::path::PathBuf {
@@ -87,11 +89,20 @@ async fn crash(root: &Path, remote: Option<std::net::SocketAddr>) -> ! {
     } else {
         config
     };
-    let joined = std::env::var_os(CRASH_JOINED).map(|_| {
-        f.host
-            .flow030()
-            .install_operator_test_hook("call.transport_joined")
+    let boundary = std::env::var(CRASH_BOUNDARY).ok().map(|name| {
+        let boundary = match name.as_str() {
+            BEFORE_END_RECORD => BEFORE_END_RECORD,
+            AFTER_END_RECORD => AFTER_END_RECORD,
+            _ => panic!("unknown crash boundary {name}"),
+        };
+        f.host.flow030().install_operator_test_hook(boundary)
     });
+    // Let the owned transport reach the chosen crash boundary without the
+    // supervisor racing the fixture to cancel it after the Stop commits.
+    let _stop_claim = f
+        .host
+        .flow030()
+        .install_operator_test_hook("call.before_stop_claim");
     let transport: Arc<dyn CallTransport030> = Arc::new(NativeCallTransport030 {
         config: config.clone(),
         humans: None,
@@ -125,8 +136,8 @@ async fn crash(root: &Path, remote: Option<std::net::SocketAddr>) -> ! {
     })
     .await
     .unwrap();
-    // Commit the real Stop and exit before its caller can signal or join any
-    // owned task. Exiting skips Drop and Tokio cancellation handlers.
+    // Commit the real Stop, then exit without running Drop or Tokio
+    // cancellation handlers.
     flow::request_system_stop030(
         f.host.flow030(),
         &f.pool,
@@ -138,11 +149,14 @@ async fn crash(root: &Path, remote: Option<std::net::SocketAddr>) -> ! {
     )
     .await
     .unwrap();
-    if let Some(joined) = joined {
+    if let Some(boundary) = boundary {
         std::fs::write(root.join("stop-committed"), "").unwrap();
-        tokio::time::timeout(Duration::from_secs(15), joined.reached())
+        if remote.is_none() {
+            std::fs::write(f._temp.path().join("workspace/release"), "").unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(15), boundary.reached())
             .await
-            .expect("transport did not persist its join");
+            .expect("transport did not reach the crash boundary");
     }
     std::fs::write(
         root.join("database"),
@@ -156,7 +170,7 @@ async fn run_crashed_host(
     root: &Path,
     test: &str,
     remote: Option<std::net::SocketAddr>,
-    joined: bool,
+    boundary: Option<&str>,
 ) -> std::path::PathBuf {
     let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
     let test = test.split_once("::").unwrap().1;
@@ -167,8 +181,8 @@ async fn run_crashed_host(
     if let Some(addr) = remote {
         child.env(CRASH_PEER, addr.to_string());
     }
-    if joined {
-        child.env(CRASH_JOINED, "1");
+    if let Some(boundary) = boundary {
+        child.env(CRASH_BOUNDARY, boundary);
     }
     #[cfg(target_os = "linux")]
     if remote.is_none() {
@@ -240,7 +254,7 @@ async fn local_call_reconciles_after_the_orphan_reaper_confirms_end() {
             "::local_call_reconciles_after_the_orphan_reaper_confirms_end"
         ),
         None,
-        false,
+        None,
     )
     .await;
     let (host, pool, query) = open_after_exit(&path).await;
@@ -294,6 +308,57 @@ async fn local_call_reconciles_after_the_orphan_reaper_confirms_end() {
     assert!(replay.ok, "{:?}", replay.divergence);
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn local_call_recovers_after_reap_before_end_record_commit() {
+    if let Some(root) = std::env::var_os(CRASH_ROOT) {
+        crash(Path::new(&root), None).await;
+    }
+    if bwrap().is_none() {
+        assert_ne!(std::env::var("ARGENTIC_REQUIRE_BWRAP").as_deref(), Ok("1"));
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let path = run_crashed_host(
+        root,
+        concat!(
+            module_path!(),
+            "::local_call_recovers_after_reap_before_end_record_commit"
+        ),
+        None,
+        Some(BEFORE_END_RECORD),
+    )
+    .await;
+
+    let pool = crate::sqlite::open_file(&path).await.unwrap();
+    let end: Option<String> =
+        sqlx::query_scalar("SELECT physical_end FROM engine_flow030_call_recovery")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(end, None);
+    pool.close().await;
+    let reap = private_data(root).join("call-reap");
+    let witness = std::fs::read_dir(&reap)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(std::fs::read(&witness).unwrap(), [1]);
+
+    let (host, pool, query) = open_after_exit(&path).await;
+    let page = host.runtime_projection(&pool, query, None).await.unwrap();
+    assert_eq!(page.verdict.as_deref(), Some("cancelled"));
+    let end: String = sqlx::query_scalar("SELECT physical_end FROM engine_flow030_call_recovery")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(end, "linuxReaper");
+    assert!(!witness.exists());
+}
+
 async fn remote_crash(
     test: &str,
     joined: bool,
@@ -344,7 +409,7 @@ async fn remote_crash(
         ));
         axum::serve(listener, app).await.unwrap();
     });
-    let path = run_crashed_host(root, test, Some(addr), joined).await;
+    let path = run_crashed_host(root, test, Some(addr), joined.then_some(AFTER_END_RECORD)).await;
     (directory, path, server)
 }
 

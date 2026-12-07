@@ -34,6 +34,30 @@ impl<const N: usize> Bounded<N> {
         _raw_job: String,
         compute: impl FnOnce() -> Result<String, E> + Send + 'static,
     ) -> Result<String, E> {
+        #[cfg(any(test, feature = "dev-support"))]
+        let probe = self.probe.lock().unwrap().clone();
+        self.compute(unavailable, interrupted, cancelled, move || {
+            let output = compute()?;
+            #[cfg(any(test, feature = "dev-support"))]
+            let output = if let Some(probe) = probe {
+                let mut output = output;
+                probe(&_raw_job, &mut output);
+                output
+            } else {
+                output
+            };
+            Ok(output)
+        })
+        .await
+    }
+
+    pub(crate) async fn compute<T: Send + 'static, E: Clone + Send + 'static>(
+        &self,
+        unavailable: E,
+        interrupted: E,
+        cancelled: &CancellationToken,
+        compute: impl FnOnce() -> Result<T, E> + Send + 'static,
+    ) -> Result<T, E> {
         if self.closed.is_cancelled() || cancelled.is_cancelled() {
             return Err(unavailable.clone());
         }
@@ -42,20 +66,9 @@ impl<const N: usize> Bounded<N> {
             .clone()
             .try_acquire_owned()
             .map_err(|_| unavailable.clone())?;
-        #[cfg(any(test, feature = "dev-support"))]
-        let probe = self.probe.lock().unwrap().clone();
         let task = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let output = compute()?;
-            #[cfg(any(test, feature = "dev-support"))]
-            let output = {
-                let mut output = output;
-                if let Some(probe) = probe {
-                    probe(&_raw_job, &mut output);
-                }
-                output
-            };
-            Ok(output)
+            compute()
         });
         let result = tokio::select! {
             biased;

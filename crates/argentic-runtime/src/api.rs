@@ -489,8 +489,10 @@ impl StartSession<'_> {
         flow::interrupt_run030(pool, system).await
     }
 }
-/// Startup fencing retains Macro's existing interruption semantics.
+/// Prepare the runtime publication journal and fence previous owners at startup.
+/// Embedded hosts call this after their migrations and before admitting runs.
 pub async fn interrupt_previous_runs(pool: &SqlitePool) -> Result<()> {
+    crate::sqlite::prepare_argentic_publication(pool).await?;
     flow::interrupt_previous_runs030(pool).await
 }
 

@@ -55,6 +55,30 @@ Save this configuration as `providers.json`.
 }
 ```
 
+For GPT OSS in LM Studio, load the model with the identifier
+`openai/gpt-oss-20b` and use this `providers.json` instead. The provider
+alias `local` is separate from the model's reasoning catalogue.
+
+```json
+{
+  "providers": {
+    "local": {
+      "protocol": "openai-responses",
+      "baseUrl": "http://127.0.0.1:1234/v1",
+      "reasoningCatalog": "lmstudio",
+      "models": ["openai/gpt-oss-20b"],
+      "contextWindowTokens": 16384
+    }
+  },
+  "defaultModel": "local/openai/gpt-oss-20b",
+  "settings": { "maxOutputTokens": 4096 }
+}
+```
+
+With this provider, use `local/openai/gpt-oss-20b` for `model.name`
+in the document below. Set `model.effort` to `medium` to request medium
+reasoning.
+
 Save this document as `read.json`.
 
 ```json

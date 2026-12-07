@@ -120,7 +120,10 @@ impl HumanBroker030 {
             "Approval owner absent",
         )?;
         let lease = host.start_lease().await?;
-        let _gate = host.admission_lock().lock_owned().await;
+        let _gate = host
+            .run_admission_lock(&self.identity.system_start_id)
+            .lock_owned()
+            .await;
         let mut db = self.durable_connection().await?;
         let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
         self.guard(&mut tx, &lease).await?;
@@ -185,7 +188,11 @@ impl HumanBroker030 {
             .unwrap()
             .take()
         {
-            let _ = probe.send(host.admission_lock().try_lock().is_err());
+            let _ = probe.send(
+                host.run_admission_lock(&self.identity.system_start_id)
+                    .try_lock()
+                    .is_err(),
+            );
         }
         crate::engine::flow::apply_native_event_transaction030(
             host.flow030(),

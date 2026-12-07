@@ -19,7 +19,7 @@ use argentic_harness::{
 };
 use serde_json::{json, Value};
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc,
 };
 use tokio::sync::{oneshot, Mutex};
@@ -34,6 +34,7 @@ struct PortState {
     tasks: StreamTasks,
     inbox: Mutex<SteerInbox030>,
     delivery: Mutex<PendingSteer>,
+    controller_ended: AtomicBool,
     sources: Arc<Mutex<Sources030>>,
     sequence: AtomicU64,
     credential: Option<String>,
@@ -52,6 +53,15 @@ impl Port {
         &self.0.attempt
     }
 
+    pub(super) fn controller_ended(&self) -> bool {
+        self.0.controller_ended.load(Ordering::Relaxed)
+    }
+
+    fn end_from_controller(&self) -> Failure {
+        self.0.controller_ended.store(true, Ordering::Relaxed);
+        Failure::Cancelled
+    }
+
     pub(super) fn new(
         events: WorkEventSink030,
         work: &AgentWork030,
@@ -68,6 +78,7 @@ impl Port {
             plan_lock: work.plan_lock.clone(),
             approvals,
             delivery: Mutex::default(),
+            controller_ended: AtomicBool::new(false),
             sources,
             sequence: AtomicU64::new(0),
             credential,
@@ -246,7 +257,7 @@ impl WorkPort for Port {
             Some("stopping") if receipt["decision"]["code"] == "PLAN_REJECTED" => {
                 Ok(PlanDecision::Reject)
             }
-            Some("stopping" | "finished") => Err(Failure::Cancelled),
+            Some("stopping" | "finished") => Err(self.end_from_controller()),
             _ => Err(port_error(missing("planDecision"))),
         }
     }
@@ -275,7 +286,7 @@ impl WorkPort for Port {
         // controller's own limit) ends the attempt before the message's
         // tool calls run.
         match receipt["decision"]["kind"].as_str() {
-            Some("stopping" | "finished") => Err(Failure::Cancelled),
+            Some("stopping" | "finished") => Err(self.end_from_controller()),
             _ => Ok(()),
         }
     }
@@ -431,7 +442,7 @@ impl WorkPort for Port {
         Ok(
             match (decision["kind"].as_str(), decision["category"].as_str()) {
                 (Some("accepted"), _) => Decision::Accept,
-                (Some("stopping" | "finished"), _) => Decision::Fail(Failure::Cancelled),
+                (Some("stopping" | "finished"), _) => Decision::Fail(self.end_from_controller()),
                 (Some("correction"), Some("check")) => Decision::CorrectCheck(format!(
                     "Correct the work using the completion check feedback: {decision}"
                 )),

@@ -40,17 +40,10 @@ impl Journal {
     }
 
     async fn record_intent(&self, planned_changes: i64) -> Result<bool> {
-        // Lazy schema creation must exclude native reads of shared-cache SQLite.
+        // Order the intent with this operator's admitted writes and read snapshots.
         let _admission = self.admission.lock().await;
         let mut connection = self.writable_connection().await?;
         let mut tx = connection.begin_with("BEGIN IMMEDIATE").await?;
-        sqlx::query(crate::sqlite::ARGENTIC_PUBLICATION_INTENTS_SCHEMA)
-            .execute(&mut *tx)
-            .await?;
-        #[cfg(test)]
-        self.operator
-            .test_yield("argentic.publication.schema")
-            .await;
         let identity = self.attempt.identity();
         let work = self.attempt.work();
         // The instance key fences subsequent work even if its activation changed.
@@ -96,9 +89,6 @@ impl Journal {
             return Ok(false);
         }
         if let Some(summary) = failure {
-            sqlx::query(crate::sqlite::ARGENTIC_PUBLICATION_SUMMARIES_SCHEMA)
-                .execute(&mut *tx)
-                .await?;
             sqlx::query(
                 "INSERT INTO engine_argentic_publication_summaries (
                     system_id,invocation_id,activation_id,failed_operations,applied_changes,planned_changes
@@ -198,22 +188,11 @@ pub struct ArgenticPublicationIntent {
     pub planned_changes: i64,
 }
 
-async fn intent_table_exists(connection: &mut SqliteConnection) -> Result<bool> {
-    Ok(sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='engine_argentic_publication_intents')",
-    )
-    .fetch_one(connection)
-    .await?)
-}
-
 pub(super) async fn instance_has_intent(
     connection: &mut SqliteConnection,
     identity: &FlowIdentity030,
     instance: &str,
 ) -> Result<bool> {
-    if !intent_table_exists(connection).await? {
-        return Ok(false);
-    }
     Ok(sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM engine_argentic_publication_intents
          WHERE system_id=? AND invocation_id=? AND instance_id=?)",
@@ -229,19 +208,14 @@ pub(crate) async fn read_intents(
     pool: &SqlitePool,
     identity: &FlowIdentity030,
 ) -> Result<Vec<ArgenticPublicationIntent>> {
-    let mut tx = pool.begin().await?;
-    if !intent_table_exists(&mut tx).await? {
-        return Ok(Vec::new());
-    }
     let rows: Vec<(String, i64)> = sqlx::query_as(
         "SELECT activation_id,planned_changes FROM engine_argentic_publication_intents
          WHERE system_id=? AND invocation_id=? ORDER BY activation_id",
     )
     .bind(&identity.system_start_id)
     .bind(&identity.flow_invocation_id)
-    .fetch_all(&mut *tx)
+    .fetch_all(pool)
     .await?;
-    tx.commit().await?;
     Ok(rows
         .into_iter()
         .map(
@@ -258,15 +232,6 @@ pub(crate) async fn read(
     identity: &FlowIdentity030,
     activation_id: &str,
 ) -> Result<Option<PublicationSummary>> {
-    let mut tx = pool.begin().await?;
-    let exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='engine_argentic_publication_summaries')",
-    )
-    .fetch_one(&mut *tx)
-    .await?;
-    if !exists {
-        return Ok(None);
-    }
     let row: Option<(i64, i64, i64)> = sqlx::query_as(
         "SELECT failed_operations,applied_changes,planned_changes
          FROM engine_argentic_publication_summaries
@@ -275,9 +240,8 @@ pub(crate) async fn read(
     .bind(&identity.system_start_id)
     .bind(&identity.flow_invocation_id)
     .bind(activation_id)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(pool)
     .await?;
-    tx.commit().await?;
     Ok(row.map(
         |(failed_operations, applied_changes, planned_changes)| PublicationSummary {
             failed_operations,

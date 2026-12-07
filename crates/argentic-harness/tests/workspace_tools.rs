@@ -1,7 +1,7 @@
 use argentic_harness::{
     policy::{subcommands, Action, Effect, Policy, Preset, Rule, Zone},
     providers::ToolCall,
-    tools::Registry,
+    tools::{DispatchPolicy, Registry},
 };
 use serde_json::{json, Value};
 use std::{fs, path::Path, sync::Arc};
@@ -161,6 +161,62 @@ fn permissions_matrix() {
             result
         );
     }
+}
+
+#[tokio::test]
+async fn workspace_overview_only_lists_admitted_top_level_names() {
+    let workspace = tempfile::tempdir().unwrap();
+    fs::create_dir(workspace.path().join("src")).unwrap();
+    fs::write(workspace.path().join("src/nested.py"), "").unwrap();
+    fs::write(workspace.path().join(".gitignore"), "ignored.txt\n").unwrap();
+    for name in [
+        "ignored.txt",
+        "denied.txt",
+        "ask.txt",
+        "visible.txt",
+        "revoked.txt",
+    ] {
+        fs::write(workspace.path().join(name), "").unwrap();
+    }
+    let registry = Arc::new(registry(
+        workspace.path(),
+        Some(Preset::Workspace),
+        &[
+            Rule {
+                action: Action::Read,
+                effect: Effect::Deny,
+                pattern: Some("denied.txt".into()),
+            },
+            Rule {
+                action: Action::Read,
+                effect: Effect::Ask,
+                pattern: Some("ask.txt".into()),
+            },
+        ],
+    ));
+    let live = Policy::compile_rules(
+        &workspace.path().canonicalize().unwrap(),
+        None,
+        Some(Preset::Workspace),
+        None,
+        &[Rule {
+            action: Action::Read,
+            effect: Effect::Deny,
+            pattern: Some("revoked.txt".into()),
+        }],
+    )
+    .unwrap();
+    assert_eq!(
+        registry
+            .workspace_names(
+                DispatchPolicy::new(()).with_policy(live, false),
+                &CancellationToken::new()
+            )
+            .await
+            .unwrap()
+            .unwrap(),
+        [".gitignore", "src", "visible.txt"]
+    );
 }
 
 #[test]
@@ -951,6 +1007,31 @@ async fn linux_shell_lists_mount_parents_and_supports_posix_semaphores() {
     any(target_arch = "aarch64", target_arch = "x86_64")
 ))]
 #[tokio::test]
+async fn linux_shell_can_compile_c_and_import_python_stdlib() {
+    if !sandbox_present() {
+        return;
+    }
+    let workspace = tempfile::tempdir().unwrap();
+    fs::write(
+        workspace.path().join("main.c"),
+        "#include <stdio.h>\nint main(void) { puts(\"C compiler ready\"); return 0; }\n",
+    )
+    .unwrap();
+    let registry = Arc::new(registry(workspace.path(), Some(Preset::Workspace), &[]).with_shell());
+    let output = call(&registry, "shell", json!({
+        "command": "gcc -o /tmp/hello main.c && /tmp/hello && python3 -c 'import json; print(json.dumps(\"Python stdlib ready\"))'"
+    })).await.unwrap();
+    assert!(output.starts_with("Exit status: 0\n"), "{output}");
+    assert!(output.contains("\nC compiler ready\n"), "{output}");
+    assert!(output.contains("\n\"Python stdlib ready\"\n"), "{output}");
+    assert!(!workspace.path().join("hello").exists());
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+#[tokio::test]
 async fn shell_isolates_host_files_network_and_denied_reads() {
     if !sandbox_present() {
         return;
@@ -968,16 +1049,23 @@ async fn shell_isolates_host_files_network_and_denied_reads() {
         registry(
             &workspace,
             Some(Preset::Workspace),
-            &[Rule {
-                action: Action::Read,
-                pattern: Some("hidden".into()),
-                effect: Effect::Deny,
-            }],
+            &[
+                Rule {
+                    action: Action::Read,
+                    pattern: Some("hidden".into()),
+                    effect: Effect::Deny,
+                },
+                Rule {
+                    action: Action::Read,
+                    pattern: Some("/usr/share/doc/**".into()),
+                    effect: Effect::Deny,
+                },
+            ],
         )
         .with_shell(),
     );
     let command = format!(
-        "test ! -e '{}' && test ! -e hidden && test ! -e .git && cat visible && \
+        "test ! -e '{}' && test ! -e /usr/share/doc && test ! -e hidden && test ! -e .git && cat visible && \
          ! (printf no > '{}') && ! (printf no > visible) && \
          ! (printf no > /dev/tcp/127.0.0.1/9)",
         outside.display(),

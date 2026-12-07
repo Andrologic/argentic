@@ -358,10 +358,12 @@ pub(crate) async fn start_agent_work030(
                         returned.send_replace(Some(Err(error.clone())));
                         return;
                     }
-                    if !work_cancel.is_cancelled() {
+                    if error.code == "STORAGE" || !work_cancel.is_cancelled() {
                         // A fixed diagnostic is independent of the work protocol's
                         // closed failure enum. No raw provider fields are emitted.
                         diagnostics::report(diagnostics::entry(&events.attempt, error));
+                    }
+                    if !work_cancel.is_cancelled() {
                         let reason = if error.code == "TIMEOUT" && error.pointer == "clock" {
                             "TIMEOUT"
                         } else {
@@ -427,7 +429,10 @@ pub(crate) async fn emit_work_event030(
 ) -> Result<ProtocolDecision030> {
     let policies = PolicyLeases030::acquire(config, project_id).await?;
     let lease = host.start_lease().await?;
-    let gate = host.admission_lock().lock_owned().await;
+    let gate = host
+        .run_admission_lock(&attempt.identity().system_start_id)
+        .lock_owned()
+        .await;
     flow::reconcile_admission030(host.flow030(), pool, &lease, attempt.identity()).await?;
     let parent = format!(
         "flow030:{}:{}",

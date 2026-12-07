@@ -206,6 +206,30 @@ pub(crate) async fn has_clock_checkpoints(db: &mut SqliteConnection) -> Result<b
     .await
 }
 
+// Embedded hosts run this at startup, before any work or clock tick can read
+// the schema. Standalone pools get these tables from the migration ledger.
+pub(crate) async fn prepare_argentic_publication(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    let mut connection = pool.acquire().await?;
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN (
+            'engine_argentic_publication_intents', 'engine_argentic_publication_summaries'
+         )",
+    )
+    .fetch_one(&mut *connection)
+    .await?;
+    if count != 2 {
+        let mut tx = connection.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query(ARGENTIC_PUBLICATION_INTENTS_SCHEMA)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(ARGENTIC_PUBLICATION_SUMMARIES_SCHEMA)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+    }
+    Ok(())
+}
+
 pub(crate) async fn has_human_observation(db: &mut SqliteConnection) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='engine_human_observation')",
@@ -254,16 +278,17 @@ async fn initialize(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     tx.commit().await
 }
 
-/// New, isolated shared-memory SQLite database. Every connection in the pool
-/// sees this database; another pool gets a different name and different data.
+/// New, isolated in-memory SQLite database shared by this pool's connections.
+/// The bundled SQLite `memdb` VFS defaults to a 1 GiB limit per database.
 pub async fn memory() -> Result<SqlitePool, sqlx::Error> {
-    // SQLx gives sqlite::memory: a unique URI name shared by this pool's connections.
-    let parsed: SqliteConnectOptions = "sqlite::memory:".parse()?;
+    // The memdb VFS shares the database without sharing SQLite's page cache.
+    // Its database-level locks let the busy handler arbitrate concurrent
+    // transactions without shared-cache table lock cycles.
     let pool = connect(
-        parsed
-            .foreign_keys(true)
-            .synchronous(SqliteSynchronous::Full)
-            .busy_timeout(Duration::from_secs(30))
+        options()
+            .filename(format!("/argentic-{}", uuid::Uuid::new_v4()))
+            .vfs("memdb")
+            .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Memory),
     )
     .await?;
@@ -782,26 +807,47 @@ mod tests {
     #[tokio::test]
     async fn resumes_from_a_verified_ledger_prefix_without_rewriting_history() {
         let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("engine.sqlite");
-        let pool = legacy_file(&path).await;
-        sqlx::query(LEDGER_SCHEMA).execute(&pool).await.unwrap();
-        sqlx::query("UPDATE argentic_schema_revision SET revision='standalone-001'")
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::query("INSERT INTO argentic_schema_migrations VALUES('001-post-042','2026-01-01T00:00:00.000Z',?)")
-            .bind(MIGRATIONS[0].checksum()).execute(&pool).await.unwrap();
-        pool.close().await;
+        const HISTORY: &str =
+            "SELECT id, applied_at, checksum FROM argentic_schema_migrations ORDER BY id";
+        for prefix in [1, 11] {
+            let revision = format!("standalone-{prefix:03}");
+            let path = temp.path().join(format!("{revision}.sqlite"));
+            let pool = legacy_file(&path).await;
+            let mut connection = pool.acquire().await.unwrap();
+            sqlx::query(LEDGER_SCHEMA)
+                .execute(&mut *connection)
+                .await
+                .unwrap();
+            for migration in &MIGRATIONS[1..prefix] {
+                migration.apply(&mut connection).await.unwrap();
+            }
+            sqlx::query("UPDATE argentic_schema_revision SET revision=?")
+                .bind(&revision)
+                .execute(&mut *connection)
+                .await
+                .unwrap();
+            let mut original = Vec::new();
+            for &(id, checksum) in &PINNED_MIGRATION_CHECKSUMS[..prefix] {
+                let timestamp = "2026-01-01T00:00:00.000Z";
+                sqlx::query("INSERT INTO argentic_schema_migrations VALUES(?,?,?)")
+                    .bind(id)
+                    .bind(timestamp)
+                    .bind(checksum)
+                    .execute(&mut *connection)
+                    .await
+                    .unwrap();
+                original.push((id.to_owned(), timestamp.to_owned(), checksum.to_owned()));
+            }
+            drop(connection);
+            pool.close().await;
 
-        let pool = open_file(&path).await.unwrap();
-        assert_current_ledger(&pool).await;
-        let timestamp: String = sqlx::query_scalar(
-            "SELECT applied_at FROM argentic_schema_migrations WHERE id='001-post-042'",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        assert_eq!(timestamp, "2026-01-01T00:00:00.000Z");
+            let pool = open_file(&path).await.unwrap();
+            assert_current_ledger(&pool).await;
+            let upgraded: Vec<(String, String, String)> =
+                sqlx::query_as(HISTORY).fetch_all(&pool).await.unwrap();
+            assert_eq!(upgraded[..prefix], original);
+            pool.close().await;
+        }
     }
 
     #[tokio::test]

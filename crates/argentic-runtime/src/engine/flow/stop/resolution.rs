@@ -60,6 +60,8 @@ pub(crate) async fn resolve(
             ));
         }
     }
+    let admission = host.run_admission_lock(&resolution.system_start_id);
+    let _guard = admission.lock().await;
     if host
         .flow030()
         .supervisors
@@ -76,9 +78,8 @@ pub(crate) async fn resolve(
         request_id: resolution.stop_request_id.clone(),
         activation_id: None,
     };
-    super::recover_stop030(host, pool, &request.system_start_id).await?;
-    let _recovery = host.flow030().stop_recovery.lock().await;
-    let _admission = host.admission_lock().clone().lock_owned().await;
+    super::recovery::recover_stop_locked(host, pool, &request.system_start_id, admission.clone())
+        .await?;
     let mut db = pool.acquire().await?;
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
     let (receipt, state) = read_system_stop_tx(&mut tx, &request, Some(generation))

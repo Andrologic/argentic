@@ -1,8 +1,9 @@
 //! Durable reducer boundary. Only the native host may construct events or implement
 //! authority checks. Every entry point requires an existing BEGIN IMMEDIATE transaction.
 use super::flow030::{
-    reduce_owned, EventRecord030, FlowEffect030, FlowEffectKind030, FlowEvent030, FlowEventKind030,
-    FlowIdentity030, FlowInputError030, FlowPlan030, FlowReceipt030, FlowState030,
+    reduce_owned_detached, EventRecord030, FlowEffect030, FlowEffectKind030, FlowEvent030,
+    FlowEventKind030, FlowIdentity030, FlowInputError030, FlowPlan030, FlowReceipt030,
+    FlowState030,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -75,6 +76,19 @@ pub(crate) struct DispatchView030 {
     pub effects: Vec<Value>,
 }
 
+/// Match the storage layout while keeping the recomputed plan binding
+/// independent of both persisted state fields.
+pub(crate) fn bind_recomputed_plan(
+    recomputed: &mut FlowState030,
+    retained: &FlowState030,
+    plan_json: &str,
+) {
+    if retained.plan_sha256.is_some() {
+        recomputed.plan_json = None;
+        recomputed.plan_sha256 = Some(crate::source::sha256(plan_json.as_bytes()));
+    }
+}
+
 // Large input events keep their complete body in the accepted event journal.
 // The state keeps the receipt and independently binds the original JSON bytes.
 const INPUT_EVENT_FINGERPRINT_MIN_BYTES: usize = 1024;
@@ -104,7 +118,7 @@ fn fingerprint(raw: &str) -> String {
 }
 
 fn event_digest(raw: &str) -> String {
-    format!("{:x}", Sha256::digest(raw.as_bytes()))
+    crate::source::sha256(raw.as_bytes())
 }
 
 pub(crate) async fn hydrate_event_records(
@@ -251,7 +265,7 @@ pub(crate) async fn verify_input_readback_tx(
     receipt: &FlowReceipt030,
 ) -> StoreResult<()> {
     if let Some(expected) = input_event_fingerprint(event, raw) {
-        let (_, state) = load(db, &event.identity).await?;
+        let (state, _) = load(db, &event.identity, false).await?;
         let record = event_record_tx(db, &state, &event.event_id)
             .await?
             .ok_or(StoreError030::Missing)?;
@@ -266,20 +280,29 @@ pub(crate) async fn verify_input_readback_tx(
 async fn load(
     db: &mut SqliteConnection,
     identity: &FlowIdentity030,
-) -> StoreResult<(String, FlowState030)> {
-    let row = sqlx::query("SELECT snapshot_id, epoch, plan_json, state_json FROM engine_flow030_runs WHERE system_id=? AND invocation_id=?")
-        .bind(&identity.system_start_id).bind(&identity.flow_invocation_id)
-        .fetch_optional(&mut *db).await?.ok_or(StoreError030::Missing)?;
-    if row.try_get::<String, _>("snapshot_id")? != identity.snapshot_id
-        || row.try_get::<String, _>("epoch")? != identity.epoch
+    with_plan: bool,
+) -> StoreResult<(FlowState030, Option<String>)> {
+    let row = sqlx::query(
+        "SELECT snapshot_id,epoch,state_json,CASE WHEN ? THEN plan_json END AS plan_json
+         FROM engine_flow030_runs
+         WHERE system_id=? AND invocation_id=?",
+    )
+    .bind(with_plan)
+    .bind(&identity.system_start_id)
+    .bind(&identity.flow_invocation_id)
+    .fetch_optional(db)
+    .await?
+    .ok_or(StoreError030::Missing)?;
+    if row.try_get::<&str, _>("snapshot_id")? != identity.snapshot_id
+        || row.try_get::<&str, _>("epoch")? != identity.epoch
     {
         return Err(StoreError030::Authority);
     }
-    let state: FlowState030 = serde_json::from_str(row.try_get::<&str, _>("state_json")?)?;
+    let state: FlowState030 = serde_json::from_str(row.try_get("state_json")?)?;
     if state.identity != *identity {
         return Err(StoreError030::Authority);
     }
-    Ok((row.try_get("plan_json")?, state))
+    Ok((state, row.try_get("plan_json")?))
 }
 
 pub async fn initialize_tx<A: Authority030>(
@@ -316,7 +339,7 @@ pub async fn apply_tx<A: Authority030>(
 ) -> StoreResult<Apply030> {
     let id = &event.identity;
     authority.owner(db, id).await?;
-    let (plan_json, state) = load(db, id).await?;
+    let (state, plan_json) = load(db, id, true).await?;
     let encoded = serde_json::to_string(event)?;
     if let Some(row) = sqlx::query("SELECT event_json,receipt_json,diagnostic_json FROM engine_flow030_events WHERE system_id=? AND invocation_id=? AND event_id=?")
         .bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(&event.event_id).fetch_optional(&mut *db).await? {
@@ -350,8 +373,20 @@ pub async fn apply_tx<A: Authority030>(
     let compact = (state.events.len() >= INLINE_EVENT_RECORDS
         || (state.events.is_empty() && state.last_event_id.is_some()))
         && crate::sqlite::has_flow_event_records(db).await?;
+    let plan_json = plan_json.ok_or(StoreError030::Missing)?;
+    let plan_sha256 = crate::source::sha256(plan_json.as_bytes());
+    let bound = match (&state.plan_json, &state.plan_sha256) {
+        (None, Some(sha)) => sha == &plan_sha256,
+        // The reducer verifies a legacy inline plan before accepting the event.
+        (Some(_), None) => true,
+        (None, None) => state.revision == "0",
+        (Some(_), Some(_)) => false,
+    };
+    if !bound {
+        return Err(StoreError030::Authority);
+    }
     let plan: FlowPlan030 = serde_json::from_str(&plan_json)?;
-    let mut transition = match reduce_owned(&plan, state, event) {
+    let mut transition = match reduce_owned_detached(&plan, state, event) {
         Ok(t) => t,
         Err(FlowInputError030::UnspecifiedSharedCancellation {
             closing_join,
@@ -364,6 +399,7 @@ pub async fn apply_tx<A: Authority030>(
         }
         Err(e) => return Err(StoreError030::Reducer(e)),
     };
+    transition.state.plan_sha256 = Some(plan_sha256);
     let receipt = serde_json::to_string(&transition.receipt)?;
     sqlx::query("INSERT INTO engine_flow030_events(system_id,invocation_id,event_id,event_json,receipt_json) VALUES(?,?,?,?,?)")
         .bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(&event.event_id).bind(&encoded).bind(&receipt).execute(&mut *db).await?;
@@ -524,7 +560,7 @@ pub async fn claim_tx<A: Authority030>(
     effect_id: &str,
 ) -> StoreResult<FlowEffect030> {
     authority.owner(db, id).await?;
-    let (_, state) = load(db, id).await?;
+    let (state, _) = load(db, id, false).await?;
     let effect = pending_effect_tx(db, &state, effect_id, authority.owner_epoch()).await?;
     let blocked: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM engine_flow030_events WHERE system_id=? AND invocation_id=? AND diagnostic_json IS NOT NULL)")
         .bind(&id.system_start_id).bind(&id.flow_invocation_id).fetch_one(&mut *db).await?;
@@ -553,7 +589,7 @@ pub async fn settle_tx<A: Authority030>(
     receipt: &Value,
 ) -> StoreResult<()> {
     authority.owner(db, id).await?;
-    load(db, id).await?;
+    load(db, id, false).await?;
     let row = sqlx::query("SELECT effect_json,status,settlement_json FROM engine_flow030_outbox WHERE system_id=? AND invocation_id=? AND effect_id=?")
         .bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(effect_id).fetch_optional(&mut *db).await?.ok_or(StoreError030::Missing)?;
     let effect: FlowEffect030 = serde_json::from_str(row.try_get::<&str, _>("effect_json")?)?;
@@ -588,7 +624,7 @@ pub(crate) async fn read_state_tx<A: Authority030>(
     id: &FlowIdentity030,
 ) -> StoreResult<FlowState030> {
     authority.owner(db, id).await?;
-    Ok(load(db, id).await?.1)
+    Ok(load(db, id, false).await?.0)
 }
 
 /// Dispatcher reads keep unresolved effects and the Start of each work still

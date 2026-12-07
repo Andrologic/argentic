@@ -9,6 +9,93 @@ use crate::{
 };
 use std::{future::Future, time::Instant};
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "report-only timing on a file-backed WAL"]
+async fn flow_admission_report() {
+    use super::argentic_tests::mock_chat::{document, Server};
+
+    const RUNS: usize = 8;
+    const DELIVERIES: usize = 24;
+    let mut server = Server::start().await;
+    let mut doc = document();
+    doc.as_object_mut().unwrap().remove("flow");
+    doc["content"] = json!({"retained": {"value": "x".repeat(64 * 1024)}});
+    let f = Fixture::new(&doc.to_string());
+    let host = f
+        .open()
+        .await
+        .unwrap()
+        .with_argentic(server.config(None))
+        .unwrap();
+    let harnesses = BTreeSet::from(["argentic".into()]);
+    let mut runs = Vec::new();
+    for index in 0..RUNS {
+        let run = host
+            .start_with_harnesses(format!("run-{index}"), None, &harnesses)
+            .await
+            .unwrap_or_else(|error| panic!("{} {}", error.code, error.message));
+        runs.push(run);
+    }
+    let deliver = |run: &RetainedStart030, index: usize| {
+        host.deliver(api::DeliveryRequest030 {
+            scope: api::RuntimeProjectionScope030 {
+                system_start_id: run.capture.identity.system_start_id.clone(),
+                snapshot_id: run.capture.identity.snapshot_id.clone(),
+                source: run.capture.source.clone(),
+            },
+            delivery_id: format!("delivery-{index}"),
+            agent_name: "worker".into(),
+            instance: None,
+            delivery: "queue".into(),
+            message_json: r#"{"prompt":"Benchmark message"}"#.into(),
+        })
+    };
+    // Keep the first work in each run on a mock provider request so that the
+    // measured deliveries append to the queue without completing a turn.
+    let mut pending = Vec::new();
+    for run in &runs {
+        deliver(run, 0).await.unwrap();
+        pending.push(server.next().await);
+    }
+    let session = host.engine.inspect_start_session().await.unwrap();
+    let mut db = host.pool.acquire().await.unwrap();
+    session
+        .check_owner_tx(&mut db, &runs[0].capture.identity, None)
+        .await
+        .unwrap();
+    let start = Instant::now();
+    for _ in 0..200 {
+        session
+            .check_owner_tx(&mut db, &runs[0].capture.identity, None)
+            .await
+            .unwrap();
+    }
+    let owner_us = start.elapsed().as_secs_f64() * 1_000_000.0 / 200.0;
+    drop(db);
+    drop(session);
+    let mut index = 0;
+    let delivery_ms = median_ms(|| {
+        index += 1;
+        let delivery = deliver(&runs[0], index);
+        async { delivery.await.unwrap() }
+    })
+    .await;
+    let start = Instant::now();
+    futures::future::join_all(runs.iter().map(|run| async {
+        for index in 100..100 + DELIVERIES {
+            deliver(run, index).await.unwrap();
+        }
+    }))
+    .await;
+    let throughput = (RUNS * DELIVERIES) as f64 / start.elapsed().as_secs_f64();
+    println!("flow admission report: owner={owner_us:.2} us delivery={delivery_ms:.2} ms concurrent_runs={RUNS} deliveries_per_s={throughput:.2}");
+    host.shutdown(&host.active_runs().await.unwrap())
+        .await
+        .unwrap();
+    drop(pending);
+    host.close().await.unwrap();
+}
+
 async fn median_ms<T, F: Future<Output = T>>(mut sample: impl FnMut() -> F) -> f64 {
     let mut samples = [0.0; 7];
     for elapsed in &mut samples {
@@ -108,6 +195,89 @@ async fn append_ms(pool: &SqlitePool, event: &FlowEvent030) -> f64 {
     start.elapsed().as_secs_f64() * 1_000.0
 }
 
+async fn append_tail_ms(pool: &SqlitePool, state: &mut FlowState030) -> f64 {
+    let mut samples = [0.0; 7];
+    for (index, sample) in samples.iter_mut().enumerate() {
+        let event = FlowEvent030 {
+            identity: state.identity.clone(),
+            event_id: format!("benchmark:operator-{index}"),
+            expected_revision: state.revision.clone(),
+            // Pause keeps the fixture available for the next measurement.
+            kind: FlowEventKind030::Operator(OperatorEvent030::Pause {
+                activation_ids: vec![],
+            }),
+        };
+        *sample = append_ms(pool, &event).await;
+        state.revision = persistence::next(&state.revision);
+    }
+    samples.sort_by(f64::total_cmp);
+    samples[samples.len() / 2]
+}
+
+#[tokio::test]
+#[ignore = "report-only timing on a file-backed history and large compiled plan"]
+async fn flow_transition_report() {
+    let mut doc: Value = serde_json::from_str(WAIT).unwrap();
+    doc["contract"] = json!("agsdl-0.4.0");
+    doc["content"] = json!({"retained": {"value": "x".repeat(512 * 1024)}});
+    let f = Fixture::new(&doc.to_string());
+    let host = f.open().await.unwrap();
+    let started = host.start("seed".into(), entry(), false).await.unwrap();
+    host.shutdown(&host.active_runs().await.unwrap())
+        .await
+        .unwrap();
+    seed_inventory(&host.pool, &started.capture, 1).await;
+    let mut state = FlowState030::new(FlowIdentity030 {
+        system_start_id: "run-0000".into(),
+        flow_invocation_id: "flow".into(),
+        snapshot_id: "snapshot".into(),
+        epoch: "epoch".into(),
+    });
+    state.entered = true;
+    state.revision = "4000".into();
+    state.last_event_id = Some("event-4000".into());
+    let plan: persistence::flow030::FlowPlan030 =
+        serde_json::from_str(&started.capture.compiled_plan_json).unwrap();
+    state.plan_json = Some(serde_json::to_string(&plan).unwrap());
+    let mut tx = host.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let records = sqlx::query_as::<_, (String, String, String)>(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<4000)
+         INSERT INTO engine_flow030_events
+         SELECT 'run-0000','flow',printf('event-%04d',i),json_object('ordinal',i),
+           json_object('eventId',printf('event-%04d',i),'revision',cast(i as text),'effectIds',json('[]')),NULL
+         FROM n RETURNING event_id,event_json,receipt_json",
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap();
+    for (id, event_json, receipt) in records {
+        state.events.insert(
+            id,
+            EventRecord030 {
+                event_json,
+                receipt: serde_json::from_str(&receipt).unwrap(),
+            },
+        );
+    }
+    flow_store030::externalize_records(&mut tx, &state)
+        .await
+        .unwrap();
+    state.events.clear();
+    sqlx::query("UPDATE engine_flow030_runs SET state_json=? WHERE system_id='run-0000'")
+        .bind(serde_json::to_string(&state).unwrap())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let p50 = append_tail_ms(&host.pool, &mut state).await;
+    let (plan_bytes, state_bytes): (i64, i64) = sqlx::query_as(
+        "SELECT length(plan_json),length(state_json) FROM engine_flow030_runs WHERE system_id='run-0000'",
+    ).fetch_one(&host.pool).await.unwrap();
+    println!("flow transition report: events_before=4000 append_p50={p50:.2} ms plan_bytes={plan_bytes} state_bytes={state_bytes}");
+    host.close().await.unwrap();
+}
+
 async fn reopen_flow_ms(path: &Path, identity: &FlowIdentity030, last_event: &str) -> f64 {
     median_ms(|| async {
         let pool = crate::sqlite::open_file(path).await.unwrap();
@@ -202,6 +372,65 @@ async fn inventory_and_human_pages_seek_and_keep_the_latest_submission() {
         host.humans(scope, Some(next)).await.unwrap_err().code,
         "CONFLICT"
     );
+    host.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn human_page_reads_a_consistent_snapshot_during_a_memory_write() {
+    let f = Fixture::new(WAIT);
+    let mut host = f.open().await.unwrap();
+    let started = host.start("seed".into(), entry(), false).await.unwrap();
+    host.shutdown(&host.active_runs().await.unwrap())
+        .await
+        .unwrap();
+    host.pool.close().await;
+    host.pool = crate::sqlite::memory().await.unwrap();
+    seed_inventory(&host.pool, &started.capture, 1).await;
+    sqlx::query("UPDATE engine_flow030_runs SET state_json='{\"stopping\":false}'")
+        .execute(&host.pool)
+        .await
+        .unwrap();
+    seed_humans(&host.pool, "run-0000", "flow", 1).await;
+    let scope = HumanScope030 {
+        system_start_id: "run-0000".into(),
+        source: started.capture.source,
+    };
+
+    let inventory = host
+        .engine
+        .flow030()
+        .install_operator_test_hook("humans.inventory");
+    let read = host.humans(scope.clone(), None);
+    tokio::pin!(read);
+    tokio::select! {
+        _ = inventory.reached() => (),
+        result = &mut read => panic!("Human page returned before reading its inventory: {result:?}"),
+    }
+
+    // The reader has read the clock and the inventory. Lock the work clock table
+    // before it reads the page, then write the clock in the same transaction.
+    let mut write = host.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    sqlx::query("UPDATE engine_flow030_clock_works SET retired=1")
+        .execute(&mut *write)
+        .await
+        .unwrap();
+    inventory.release();
+    let (page, write) = tokio::join!(&mut read, async move {
+        sqlx::query("UPDATE engine_flow030_clock SET observed_ms='3'")
+            .execute(&mut *write)
+            .await?;
+        Ok::<_, sqlx::Error>(write)
+    });
+    let page = page.unwrap();
+    write.unwrap().commit().await.unwrap();
+
+    let after = host.humans(scope, None).await.unwrap();
+    for (page, observed) in [(page, "1"), (after, "3")] {
+        let facts: Value =
+            serde_json::from_str(page.requests[0].flow_json.as_ref().unwrap()).unwrap();
+        assert_eq!(facts["content"]["title"], "Continue?");
+        assert_eq!(facts["clock"]["value"]["observedAtMs"], observed);
+    }
     host.close().await.unwrap();
 }
 
@@ -346,6 +575,7 @@ async fn host_observation_report() {
     let mut long = FlowState030::new(identity.clone());
     long.entered = true;
     long.plan_json = seed.plan_json.clone();
+    long.plan_sha256 = seed.plan_sha256.clone();
     let mut short = long.clone();
     short.identity.system_start_id = "run-0001".into();
     let activation = seed.activations.first().unwrap();
@@ -443,23 +673,7 @@ async fn host_observation_report() {
     tx.commit().await.unwrap();
     let short_ms = append_ms(&host.pool, &stop_event(&short)).await;
     let encode_ms = median_ms(|| async { serde_json::to_string(&long).unwrap() }).await;
-    let mut samples = [0.0; 7];
-    for (index, sample) in samples.iter_mut().enumerate() {
-        let event = FlowEvent030 {
-            identity: long.identity.clone(),
-            event_id: format!("benchmark:operator-{index}"),
-            expected_revision: long.revision.clone(),
-            // A paused fixture keeps its otherwise historical activations
-            // available for the next measurement.
-            kind: FlowEventKind030::Operator(OperatorEvent030::Pause {
-                activation_ids: vec![],
-            }),
-        };
-        *sample = append_ms(&host.pool, &event).await;
-        long.revision = persistence::next(&long.revision);
-    }
-    samples.sort_by(f64::total_cmp);
-    let tail_ms = samples[samples.len() / 2];
+    let tail_ms = append_tail_ms(&host.pool, &mut long).await;
     let long_ms = append_ms(&host.pool, &stop_event(&long)).await;
     println!("host observation report (ms, seven samples per read, one commit per append, {} bytes of long state)", long_json.len());
     println!("ready={ready:.2} runs_page={runs:.2} runs_legacy={legacy_runs:.2} inspect={inspect:.2} humans={humans:.2} append_short={short_ms:.2} append_long={long_ms:.2} encode_long={encode_ms:.2}");
@@ -492,6 +706,7 @@ async fn opens_and_replays_a_pre_checkpoint_standalone_directory() {
     let request = next_approval(&host.pool, &id.system_start_id).await;
     approve(&host, &scope, request, "yes").await;
     await_verdict(&host.pool, &id.system_start_id).await;
+    restore_inline_plan(&host.pool, &id).await;
     host.shutdown(&[]).await.unwrap();
     host.close().await.unwrap();
 
@@ -530,8 +745,160 @@ async fn opens_and_replays_a_pre_checkpoint_standalone_directory() {
     assert!(after.ok, "{after:?}");
 }
 
+async fn restore_inline_plan(pool: &SqlitePool, id: &FlowIdentity030) -> String {
+    let raw: String =
+        sqlx::query_scalar("SELECT plan_json FROM engine_flow030_runs WHERE system_id=?")
+            .bind(&id.system_start_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let plan: persistence::flow030::FlowPlan030 = serde_json::from_str(&raw).unwrap();
+    // Older reducers stored the plan re-encoded in the Rust field order.
+    sqlx::query(
+        "UPDATE engine_flow030_runs
+         SET state_json=json_set(json_remove(state_json,'$.planSha256'),'$.planJson',?)
+         WHERE system_id=?",
+    )
+    .bind(serde_json::to_string(&plan).unwrap())
+    .bind(&id.system_start_id)
+    .execute(pool)
+    .await
+    .unwrap();
+    raw
+}
+
+#[tokio::test]
+async fn legacy_inline_plan_is_removed_on_the_next_transition() {
+    let f = Fixture::new(WAIT);
+    let host = f.open().await.unwrap();
+    let started = host.start("old".into(), entry(), false).await.unwrap();
+    let id = started.receipt.identity;
+    let plan = restore_inline_plan(&host.pool, &id).await;
+    host.shutdown(std::slice::from_ref(&id.system_start_id))
+        .await
+        .unwrap();
+    let state: String = sqlx::query_scalar("SELECT state_json FROM engine_flow030_runs")
+        .fetch_one(&host.pool)
+        .await
+        .unwrap();
+    let state: FlowState030 = serde_json::from_str(&state).unwrap();
+    assert!(state.plan_json.is_none());
+    assert_eq!(state.plan_sha256, Some(digest(plan.as_bytes())));
+    host.close().await.unwrap();
+
+    let replay = persistence::replay_verify030::verify_path030(
+        &f.data.join("engine.sqlite"),
+        &id.system_start_id,
+        &id.flow_invocation_id,
+    )
+    .await;
+    assert!(replay.ok, "{replay:?}");
+}
+
+#[tokio::test]
+async fn owner_cache_rechecks_exact_capture_and_plan_bytes() {
+    let f = Fixture::new(WAIT);
+    let host = f.open().await.unwrap();
+    let started = host.start("owner".into(), entry(), false).await.unwrap();
+    let id = started.receipt.identity;
+    let session = host.engine.inspect_start_session().await.unwrap();
+    for sql in [
+        "DROP TRIGGER engine_start030_immutable;
+         UPDATE engine_start030_requests SET capture_json=json_set(capture_json,'$.privateCaptureJson','{}')",
+        "DROP TRIGGER engine_flow030_capture_immutable;
+         UPDATE engine_flow030_runs SET plan_json=json_set(plan_json,'$.documentJson','{}')",
+    ] {
+        let mut tx = host.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        session.check_owner_tx(&mut tx, &id, None).await.unwrap();
+        sqlx::raw_sql(sql).execute(&mut *tx).await.unwrap();
+        assert!(matches!(
+            session.check_owner_tx(&mut tx, &id, None).await,
+            Err(StoreError030::Authority)
+        ));
+        tx.rollback().await.unwrap();
+    }
+    let mut db = host.pool.acquire().await.unwrap();
+    session.check_owner_tx(&mut db, &id, None).await.unwrap();
+    drop(db);
+    drop(session);
+    host.shutdown(std::slice::from_ref(&id.system_start_id))
+        .await
+        .unwrap();
+    host.close().await.unwrap();
+
+    let reopened = f.open().await.unwrap();
+    let lease = reopened.engine.start_lease().await.unwrap();
+    assert!(lease.verified_capture(&id.system_start_id).is_none());
+    drop(lease);
+    reopened.shutdown(&[]).await.unwrap();
+    reopened.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn wal_admission_does_not_block_another_run() {
+    let f = Fixture::new(WAIT);
+    let host = f.open().await.unwrap();
+    let start = |key: String| {
+        let entry = entry().map(|mut entry| {
+            entry.delivery_id = key.clone();
+            entry
+        });
+        host.start(key, entry, false)
+    };
+    let first = start("first".into()).await.unwrap().receipt.identity;
+    let first_gate = host.engine.run_admission_lock(&first.system_start_id);
+    let mut second = None;
+    for index in 0..4 {
+        let candidate = start(format!("second-{index}"))
+            .await
+            .unwrap()
+            .receipt
+            .identity;
+        if !Arc::ptr_eq(
+            &first_gate,
+            &host.engine.run_admission_lock(&candidate.system_start_id),
+        ) {
+            second = Some(candidate);
+            break;
+        }
+    }
+    let second = second.expect("fixture needs two distinct admission shards");
+    let held = first_gate.lock().await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        host.stop(EngineStopRequest {
+            request_id: "stop-second".into(),
+            system_start_id: second.system_start_id.clone(),
+            activation_id: None,
+        }),
+    )
+    .await
+    .expect("another run waited for the first run's admission")
+    .unwrap();
+    let stopping: bool = sqlx::query_scalar(
+        "SELECT state_json ->> '$.stopping' FROM engine_flow030_runs WHERE system_id=?",
+    )
+    .bind(&second.system_start_id)
+    .fetch_one(&host.pool)
+    .await
+    .unwrap();
+    assert!(stopping);
+
+    let mut snapshot = Box::pin(host.active_runs());
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(30), &mut snapshot)
+            .await
+            .is_err()
+    );
+    drop(held);
+    let active = snapshot.await.unwrap();
+    assert!(active.contains(&first.system_start_id));
+    host.shutdown(&active).await.unwrap();
+    host.close().await.unwrap();
+}
+
 async fn next_approval(pool: &SqlitePool, system: &str) -> (String, String) {
-    tokio::time::timeout(std::time::Duration::from_secs(8), async {
+    let result = tokio::time::timeout(std::time::Duration::from_secs(8), async {
         loop {
             let request = sqlx::query_as(
                 "SELECT request_id,revision FROM engine_flow030_human_requests
@@ -550,8 +917,20 @@ async fn next_approval(pool: &SqlitePool, system: &str) -> (String, String) {
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
     })
-    .await
-    .expect("flow must reach its next approval")
+    .await;
+    match result {
+        Ok(request) => request,
+        Err(_) => {
+            let last: Option<String> = sqlx::query_scalar(
+                "SELECT state_json ->> '$.lastEventId' FROM engine_flow030_runs WHERE system_id=?",
+            )
+            .bind(system)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            panic!("flow must reach its next approval, last transition was {last:?}");
+        }
+    }
 }
 
 async fn approve(host: &Host, scope: &HumanScope030, request: (String, String), choice: &str) {

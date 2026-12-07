@@ -8,7 +8,7 @@ use super::{
     Instance, Message, Outcome, PlanMode, Proposal, ProviderError, Response, ReviewBudget, Work,
     CREDENTIAL_ARGUMENTS, PLAN_REQUIRED, SUBMIT_RESULT,
 };
-use crate::providers::{ModelName, ToolDefinition};
+use crate::providers::{ModelName, ToolDefinition, LM_STUDIO_ENGINE_INTERRUPTION};
 
 const MAX_INTERRUPTION_RETRIES: u32 = 2;
 const MAX_LENGTH_RETRIES: u32 = 2;
@@ -20,6 +20,44 @@ pub(super) fn useful_output(requested: u32) -> u32 {
     FALLBACK_OUTPUT_TOKENS.min(requested / 2).max(1)
 }
 const LENGTH_PROMPT: &str = "The previous response was cut off and none of its tool calls ran. Continue the mission from the last completed step. Keep text short and split large writes or edits into smaller tool calls.";
+pub(super) const SUBMISSION_BUDGET_PROMPT: &str = "Few turns or requests remain. Call agsdl_submit_result before the budget runs out. Include what you verified and what remains unfinished.";
+pub(super) const TEXTUAL_CALL_PROMPT: &str = "The last reply contained a tool call written as text. It did not run. Send the call using the actual tool interface.";
+
+pub(super) fn textual_tool_call(text: &str, definitions: &[ToolDefinition]) -> bool {
+    let text = text.trim();
+    let text = text
+        .strip_prefix("<tool_call>")
+        .and_then(|text| text.strip_suffix("</tool_call>"))
+        .map_or(text, str::trim);
+    let known_tool = |name: &str| definitions.iter().any(|tool| tool.name == name);
+    if let Some((name, body)) = text
+        .strip_prefix("<function=")
+        .and_then(|text| text.split_once('>'))
+    {
+        return known_tool(name)
+            && body.strip_suffix("</function>").is_some_and(|body| {
+                let body = body.trim();
+                body.is_empty() || body.starts_with("<parameter=")
+            });
+    }
+    serde_json::from_str::<Value>(text).is_ok_and(|value| {
+        let call = value.get("function").unwrap_or(&value);
+        if !call["name"].as_str().is_some_and(known_tool) || call.get("description").is_some() {
+            return false;
+        }
+        if let Some(args) = call.get("arguments") {
+            return args.is_object()
+                || args.as_str().is_some_and(|args| {
+                    serde_json::from_str::<Value>(args).is_ok_and(|args| args.is_object())
+                });
+        }
+        let parameters = &call["parameters"];
+        parameters.is_object()
+            && parameters["$schema"].is_null()
+            && parameters["type"] != "object"
+            && !parameters["properties"].is_object()
+    })
+}
 
 pub(super) fn settings_output_ceiling(harness: &Harness, model: &ModelName) -> u32 {
     let name = model.model().rsplit('/').next().unwrap_or_default();
@@ -104,12 +142,25 @@ impl Instance<'_> {
         self.delivery = delivery;
         let mut tools = TurnTools::new(self.harness);
         let mut truncated = 0;
+        let mut budget_reminded = false;
+        let mut textual_call_reminded = false;
         for turn in 1..=self.turn_limit {
             let (remaining, max_output) = self.start_turn()?;
             if turn == 1 {
                 self.prune_start_history(work).await?;
             }
             let definitions = tools.prepare(self).await?;
+            if !budget_reminded
+                && turn > 1
+                && work.submission_required
+                && !self.plan_locked
+                && (self.turn_limit - turn < 3
+                    || self.budget()?.turns < 3
+                    || self.delivery.remaining_attempts() <= 3)
+            {
+                budget_reminded = true;
+                self.remind(work, SUBMISSION_BUDGET_PROMPT);
+            }
             let response = self
                 .request_turn(turn, work, &definitions, remaining, max_output)
                 .await?;
@@ -124,6 +175,16 @@ impl Instance<'_> {
                 continue;
             }
             truncated = 0;
+            let retry_textual_call = !textual_call_reminded
+                && matches!(finish, Finish::Stop | Finish::ToolCalls)
+                && response.calls.is_empty()
+                && textual_tool_call(&response.text, &definitions)
+                && self.can_continue(turn)?
+                && self.delivery.remaining_attempts() > 0;
+            let forced = self.force_submission;
+            if retry_textual_call {
+                self.discard_response_text();
+            }
             let dispatched = self.dispatch(turn, work, response).await?;
             for hook in &self.harness.hooks {
                 hook.finish_turn(turn, self.cancel).await?;
@@ -148,6 +209,12 @@ impl Instance<'_> {
                 }
             } else {
                 self.repetition = Default::default();
+                if retry_textual_call {
+                    textual_call_reminded = true;
+                    self.force_submission = forced;
+                    self.remind(work, TEXTUAL_CALL_PROMPT);
+                    continue;
+                }
                 if finish == Finish::Stop {
                     if let Some(outcome) = self
                         .complete(turn, work, &definitions, dispatched.response_index)
@@ -290,9 +357,14 @@ impl Instance<'_> {
                     continue;
                 }
                 match response {
-                    Err(Failure::Provider(ProviderError::Interrupted { retryable, .. })) => {
+                    Err(Failure::Provider(ProviderError::Interrupted { retryable, message })) => {
                         self.discard_response_text();
-                        if !retryable || interruptions == MAX_INTERRUPTION_RETRIES {
+                        let limit = if message == LM_STUDIO_ENGINE_INTERRUPTION {
+                            1
+                        } else {
+                            MAX_INTERRUPTION_RETRIES
+                        };
+                        if !retryable || interruptions >= limit {
                             return response;
                         }
                         remaining = self.budget()?.tokens;

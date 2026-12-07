@@ -1,8 +1,13 @@
 # Argentic runtime
 
-The runtime embeds SQLx 0.9 SQLite. File and shared-memory pools execute the same
-queries and transactions. `sqlite::memory()` retains an idle connection for the
-pool lifetime and gives each pool its own memory database.
+The runtime embeds SQLx 0.9 SQLite. File and in-memory pools execute the same
+queries and transactions. `sqlite::memory()` gives each pool its own SQLite
+`memdb` database with database-level locking. On `memdb`, a writer blocks new
+readers until commit and its commit waits for existing readers to finish,
+while WAL files allow readers and a writer to proceed concurrently. The pool
+keeps a connection open for its lifetime. The bundled VFS defaults to a 1 GiB
+limit per in-memory database. Writes past the limit fail with `SQLITE_FULL`,
+reported as `STORAGE`.
 
 ## Schema ownership
 
@@ -66,8 +71,10 @@ engine incarnation, `flow` owns native transitions, outbox handoff and durable
 Stop recovery, and `runtime` supervises executor tasks. `route` handles route
 attestations and source verification. `human` owns answers and deadlines, while
 `calls` and `work` own native calls and agent work admission. Projections and
-diagnostics read those results. The Argentic and Codex executor adapters live
-beside this tree, with their registrations exposed through `harness`. The
+diagnostics read those results. `executors/codex` owns the Codex adapter's
+admission, session, turn handling and steer receipts. It uses the Codex
+app-server client and profile code in `src/agsdl_host_codex`. The Argentic
+adapter lives beside the engine tree. Both register through `harness`. The
 `030` suffix on existing Rust types and persisted identifiers is shared by
 several AgSDL editions.
 
@@ -99,6 +106,7 @@ From the repository root, install the executable with
 validates the standalone revision, ledger and DDL and upgrades legacy files
 in a transaction. `standalone::Host` also owns the process lock and fences
 previous unfinished runs. See the [storage upgrade guide](HOST.md#upgrade-standalone-storage). Macro retains its own opening
-and migration path. Push and pull-request CI and manual `full` runs execute the
+and migration path. `api::interrupt_previous_runs` prepares the Argentic
+publication journal at startup for embedded hosts. Push and pull-request CI and manual `full` runs execute the
 standalone suites and build `argentic-host`. Manual `reader` runs exercise native
 content reads.

@@ -407,7 +407,8 @@ async fn verify(
         snapshot_id: run.try_get("snapshot_id").map_err(storage)?,
         epoch: run.try_get("epoch").map_err(storage)?,
     };
-    let plan: FlowPlan030 = parse("run.plan", run.try_get("plan_json").map_err(storage)?)?;
+    let plan_json: &str = run.try_get("plan_json").map_err(storage)?;
+    let plan: FlowPlan030 = parse("run.plan", plan_json)?;
     let source: Value = parse("run.source", run.try_get("source_json").map_err(storage)?)?;
     equal("run.source", &plan.source, &source)?;
     let mut stored: FlowState030 = parse("run.state", run.try_get("state_json").map_err(storage)?)?;
@@ -719,6 +720,9 @@ async fn verify(
     if stored.last_event_id.is_none() {
         state.last_event_id = None;
     }
+    // The independently verified Start capture binds the plan for compact
+    // state rows. An older inline binding must still match the recomputation.
+    flow_store030::bind_recomputed_plan(&mut state, &stored, plan_json);
     equal("run.state", &state, &stored)?;
     for (effect, row) in produced.iter().zip(&outbox) {
         let event_id: String = row.try_get("event_id").map_err(storage)?;

@@ -1,6 +1,6 @@
 use super::*;
 #[path = "../../../tests/support/mock_chat.rs"]
-mod mock_chat;
+pub(super) mod mock_chat;
 use crate::harness::ArgenticConfig030;
 use axum::{body::Body, http::StatusCode};
 use futures::StreamExt;
@@ -24,6 +24,7 @@ async fn open(f: &Fixture, memory: bool) -> Host {
     if memory {
         host.pool.close().await;
         host.pool = crate::sqlite::memory().await.unwrap();
+        host.engine = Engine::new();
     }
     host
 }
@@ -2952,6 +2953,41 @@ async fn resumed_work_keeps_its_current_reference_during_compaction() {
 }
 
 #[tokio::test]
+async fn last_argentic_turn_uses_the_captured_submission_contract() {
+    for required in [true, false] {
+        let mut server = Server::start().await;
+        let mut doc = document();
+        doc["agents"]["worker"]["results"]["report"]["required"] = json!(required);
+        doc["agents"]["worker"]["harnessSettings"]["maxTurns"] = json!(1);
+        let f = Fixture::new(&doc.to_string());
+        let host = open(&f, false)
+            .await
+            .with_argentic(server.config(None))
+            .unwrap();
+        let run = start(&host).await;
+        let request = server.next().await;
+        let last = request.body["messages"].as_array().unwrap().last().unwrap();
+        assert_eq!(last["role"], "user");
+        assert!(last["content"]
+            .as_str()
+            .unwrap()
+            .ends_with("Read memo.txt and submit its content."));
+        if required {
+            assert_eq!(
+                request.body["tool_choice"]["function"]["name"],
+                "agsdl_submit_result"
+            );
+            submit_done(request);
+        } else {
+            assert!(request.body["tool_choice"].is_null());
+            send_text(request, "Done.");
+        }
+        completed(&finish(&host, &run).await);
+        close(&host).await;
+    }
+}
+
+#[tokio::test]
 async fn argentic_run_request_limit_spans_activations_and_isolates_runs() {
     for limit in [1, 2] {
         let mut server = Server::start().await;
@@ -3043,8 +3079,13 @@ async fn check_provider_faults(provider: Option<NativeProvider>, protocol: &str)
         ("timeout", "failed"),
         ("eof", "failed"),
         ("reset", "failed"),
+        ("peg-native", "succeeded"),
+        ("peg-native-repeat", "failed"),
         ("request-limit", "failed"),
     ] {
+        if fault.starts_with("peg-native") && matches!(provider, Some(NativeProvider::Messages)) {
+            continue;
+        }
         if fault == "request-limit" {
             doc["agents"]["worker"]["harnessSettings"]["maxProviderRequests"] = json!(2);
         }
@@ -3116,6 +3157,44 @@ async fn check_provider_faults(provider: Option<NativeProvider>, protocol: &str)
                 tokio::time::pause();
                 tokio::time::advance(Duration::from_millis(TURN_MS)).await;
                 tokio::time::resume();
+            }
+            "peg-native" | "peg-native-repeat" => {
+                let expected = next.body.clone();
+                let message = r#"Engine protocol predict stream returned an error: {"code":500,"message":"The model produced output that does not match the expected peg-native format","type":"server_error"}"#;
+                let (partial, error) = if matches!(provider, Some(NativeProvider::Responses)) {
+                    (
+                        json!({"type":"response.output_text.delta","output_index":2,
+                               "item_id":"msg_tentative","content_index":0,"delta":"tentative"}),
+                        json!({"type":"response.failed","response":{"status":"failed",
+                               "error":{"type":"internal_error","code":"unknown","message":message}}}),
+                    )
+                } else {
+                    (
+                        json!({"choices":[{"delta":{"reasoning_content":"tentative"}}]}),
+                        json!({"error":{"message":message}}),
+                    )
+                };
+                let body = if fault == "peg-native" {
+                    format!("{event}data: {partial}\n\ndata: {error}\n\n")
+                } else {
+                    format!("data: {error}\n\n")
+                };
+                next.send(StatusCode::OK, body.clone(), "text/event-stream");
+                let retry = server.next().await;
+                assert_eq!(
+                    retry.body, expected,
+                    "the failed output must stay out of history"
+                );
+                bytes.push(serde_json::to_vec(&retry.body).unwrap().len());
+                if fault == "peg-native-repeat" {
+                    retry.send(StatusCode::OK, body, "text/event-stream");
+                } else {
+                    send_tool(
+                        retry,
+                        "agsdl_submit_result",
+                        json!({"results":{"report":{"body":"done"}}}),
+                    );
+                }
             }
             "eof" | "reset" => {
                 let expected = next.body.clone();
@@ -3374,6 +3453,10 @@ async fn qualification_rejects_read_restrictions_on_shell_runtime_paths() {
             json!({"rules":[{"action":"read","match":"/etc/**","effect":"ask"}]}),
             "rules/0/match",
         ),
+        (
+            json!({"rules":[{"action":"read","match":"/usr/share/**","effect":"deny"}]}),
+            "rules/0/match",
+        ),
         (json!({"outside":"deny"}), "outside"),
     ] {
         for shell in [true, false] {
@@ -3459,7 +3542,7 @@ async fn workspace_edits_and_denied_writes_go_through_the_host() {
 }
 
 #[tokio::test]
-async fn publication_schema_uses_the_native_admission_lock() {
+async fn publication_schema_exists_before_the_first_dispatch() {
     let mut server = Server::start().await;
     let mut doc = document();
     doc["agents"]["worker"]["permissions"] = json!({"preset":"workspace","rules":[forbid_shell()]});
@@ -3468,29 +3551,16 @@ async fn publication_schema_uses_the_native_admission_lock() {
         .await
         .with_argentic(server.config(None))
         .unwrap();
+    let (intents, summaries): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM engine_argentic_publication_intents),
+                (SELECT count(*) FROM engine_argentic_publication_summaries)",
+    )
+    .fetch_one(&host.pool)
+    .await
+    .unwrap();
+    assert_eq!((intents, summaries), (0, 0));
     let run = start(&host).await;
-    let request = server.next().await;
-    let runtime = host.engine.flow030();
-    let supervisor = runtime.install_operator_test_hook("supervisor.pass");
-    runtime
-        .supervisors
-        .wake(&run.receipt.identity.system_start_id);
-    tokio::time::timeout(WAIT_FOR, supervisor.reached())
-        .await
-        .unwrap();
-    let schema = runtime.install_operator_test_hook("argentic.publication.schema");
-    write_memo(request);
-    tokio::time::timeout(WAIT_FOR, schema.reached())
-        .await
-        .unwrap();
-
-    // The supervisor is parked before taking admission. Only the schema
-    // transaction can exclude a native read at this point.
-    let schema_holds_admission = host.engine.admission_lock().try_lock().is_err();
-    schema.release();
-    supervisor.release();
-    assert!(schema_holds_admission);
-
+    write_memo(server.next().await);
     let result = server.next().await;
     assert!(result.body["messages"]
         .to_string()
@@ -3818,10 +3888,6 @@ async fn publication_journal_errors_fence_workspace_writes() {
     let run = start(&host).await;
     let system = &run.receipt.identity.system_start_id;
     let request = server.next().await;
-    sqlx::query(crate::sqlite::ARGENTIC_PUBLICATION_INTENTS_SCHEMA)
-        .execute(&host.pool)
-        .await
-        .unwrap();
     sqlx::query("CREATE TRIGGER refuse_publication_intent BEFORE INSERT ON engine_argentic_publication_intents
         BEGIN SELECT RAISE(ABORT,'test intent write failure'); END")
         .execute(&host.pool).await.unwrap();

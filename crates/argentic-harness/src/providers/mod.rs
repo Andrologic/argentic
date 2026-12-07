@@ -273,7 +273,7 @@ pub struct Request<'a> {
     pub messages: &'a [Message],
     pub tools: &'a [ToolDefinition],
     pub tool_choice: ToolChoice<'a>,
-    /// Tool choice fallback shared by requests in one work attempt:
+    /// Tool choice fallback shared by requests for this provider/model:
     /// 0 none, 1 named choice rejected, 2 every forced choice rejected.
     pub tool_choice_rejected: Option<&'a std::sync::atomic::AtomicU8>,
     pub max_output_tokens: u32,
@@ -328,6 +328,20 @@ impl DeliveryProgress {
         self.remaining_attempts.is_some() || self.run_attempts.is_some()
     }
 
+    pub(crate) fn remaining_attempts(&self) -> u32 {
+        let work = self
+            .remaining_attempts
+            .as_ref()
+            .map_or(u32::MAX, |remaining| remaining.load(Ordering::Relaxed));
+        work.min(self.remaining_run_attempts())
+    }
+
+    pub(crate) fn remaining_run_attempts(&self) -> u32 {
+        self.run_attempts
+            .as_ref()
+            .map_or(u32::MAX, |budget| budget.0.lock().map_or(0, |count| *count))
+    }
+
     pub(super) fn charge_attempt(&self) -> Result<(), ProviderError> {
         let mut run = self
             .run_attempts
@@ -348,6 +362,14 @@ impl DeliveryProgress {
             *remaining -= 1;
         }
         Ok(())
+    }
+
+    /// A recognized tool-choice rejection did not run inference. Refund the
+    /// work's reservation. The optional run cap still bounds wire attempts.
+    pub(super) fn refund_work_attempt(&self) {
+        if let Some(remaining) = &self.remaining_attempts {
+            remaining.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     pub fn report(&self, status: DeliveryStatus) {
@@ -461,6 +483,9 @@ pub enum ProviderError {
     #[error("Provider request cancelled")]
     Cancelled,
 }
+
+pub(crate) const LM_STUDIO_ENGINE_INTERRUPTION: &str =
+    "LM Studio reported a transient engine error";
 
 pub type ProviderStream = BoxStream<'static, Result<Chunk, ProviderError>>;
 

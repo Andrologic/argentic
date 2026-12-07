@@ -363,7 +363,11 @@ impl EffectDriver030 for NativeDriver030<'_> {
             {
                 return Ok(());
             }
-            let _admission = self.host.admission_lock().lock_owned().await;
+            let _admission = self
+                .host
+                .run_admission_lock(&view.capture.identity.system_start_id)
+                .lock_owned()
+                .await;
             let raw: String = sqlx::query_scalar(
                 "SELECT state_json FROM engine_flow030_runs WHERE system_id=? AND invocation_id=?",
             )

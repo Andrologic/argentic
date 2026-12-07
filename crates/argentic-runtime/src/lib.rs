@@ -77,6 +77,7 @@ use engine::calls::executor as agsdl_host_call_executor030;
 use engine::calls::native as agsdl_host_calls;
 use engine::content as agsdl_host_content030;
 use engine::diagnostics as agsdl_host_diagnostics030;
+use engine::executors::codex as agsdl_host_codex030;
 use engine::flow as agsdl_host_flow030;
 use engine::flow::stop as agsdl_host_stop030;
 use engine::harness_config as agsdl_host_harness030;
@@ -100,7 +101,6 @@ use engine::work::completion as agsdl_host_completion030;
 
 mod agsdl_host_argentic030;
 mod agsdl_host_codex;
-mod agsdl_host_codex030;
 mod agsdl_host_confinement;
 mod tasks;
 
