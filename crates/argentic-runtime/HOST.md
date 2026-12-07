@@ -10,18 +10,50 @@ For documents with `harness: "argentic"`, pass `--argentic-config FILE` to
 register the Argentic harness with a provider configuration and opt into it
 for preflight and Start. Follow the [Argentic configuration recipe](../argentic-harness/README.md#try-it).
 
-The host accepts documents marked `agsdl-0.4.0` and `agsdl-0.3.0`.
-The Argentic harness accepts only `agsdl-0.4.0`.
-The compiled plan and persisted capture keep the authored marker. The
-Argentic crate version and protocol DTO names are independent of that
-marker. The bundled harness descriptions come from AgSDL v0.4.0.
+AgSDL 0.5.0 projects use `agsdl-project-2` and portable archives use
+`agsdl-archive-2`. The assembled document retains `agsdl-0.5.0`, including
+`flow.input` when declared. Preflight and Start validate the `input` JSON
+resource of the entry message before creating the run. The compiled plan
+retains the validated value and the authored contract. The crate version
+and the version suffixes in persisted types are independent of that marker.
+See the published [project format](https://github.com/Andrologic/AgSDL/blob/v0.5.0/spec/project.md)
+and [archive format](https://github.com/Andrologic/AgSDL/blob/v0.5.0/spec/archive.md).
 
-AgSDL v0.5.0 distributes `agsdl-project-1` directories and
-`agsdl-archive-1` files. They assemble to an `agsdl-0.4.0` document and enter
-the same compiler and Start admission as JSON. The published
-[project format](https://github.com/Andrologic/AgSDL/blob/v0.5.0/spec/project.md)
-and [archive format](https://github.com/Andrologic/AgSDL/blob/v0.5.0/spec/archive.md)
-define the distribution rules.
+## Support matrix
+
+The formats listed for each edition apply to both entry points. Abbreviated
+project and archive markers in the table have the prefix `agsdl-`.
+
+| Document edition | Accepted input formats | Rust Host API executors | `argentic-host` stdio executors |
+| --- | --- | --- | --- |
+| `agsdl-0.3.0` | JSON document | Codex, human | Codex, human |
+| `agsdl-0.4.0` | JSON document, `project-1`, `project-2`, `archive-1` wrapping `project-1`, `archive-2`, legacy host-settings project or archive | Codex, Argentic, human | Codex, Argentic, human |
+| `agsdl-0.5.0` | JSON document, `project-2`, `archive-2` | Codex, Argentic, human | Codex, Argentic, human |
+| `agsdl-prototype-run-input` | JSON document, `project-prototype-run-input`, `archive-prototype-run-input` without history, `archive-2` re-export | Codex, Argentic, human | Codex, Argentic, human |
+
+- Every other edition and format combination is refused. The legacy
+  `archive-prototype-host-settings` marker accepts
+  `project-prototype-host-settings`, or `project-1` with history. Re-export
+  uses `archive-2` and preserves the original project manifest.
+- Rust callers open trusted local paths with `Host::open` or
+  `OpenedSource::open_path`. Lower-level `Engine` integrations can also
+  import archive bytes with `OpenedSource::open_archive_bytes`. Stdio
+  accepts a local path via `--source`.
+- Codex needs a qualified app-server, platform and policy. Stdio requires
+  `--codex`. Codex action approvals have platform restrictions, and
+  `planFirst: "ask"` is refused. See [Codex qualification and setup](#build-and-open).
+- Argentic needs a configured provider, native capability qualification and
+  explicit opt-in. Use `Host::with_argentic` plus the allowed harness set in
+  Rust, or `--argentic-config FILE` in stdio. Argentic uses the 0.4 flow
+  lifecycle, which also applies to 0.5.0 and the run-input prototype.
+- Human execution covers authored flow approvals. Provider questions and
+  action approvals also need the selected adapter and policy to support them.
+  Human-only flows need no provider opt-in. Both `standalone::Host` and stdio
+  refuse `call` steps. Lower-level `Engine` integrations can admit qualified
+  native calls with the appropriate host context.
+- The [0.4.0 scenario tests](src/agsdl_host_conformance030_tests.rs) record the
+  scope of the native profile, including the omitted ordinary-resume cases
+  and adapted steer-message expectations.
 
 ## Embedding Argentic
 
@@ -681,7 +713,7 @@ files and archive assets remain subject to the existing execution profile.
 
 Omit `--codex` and use `human-only.json` for a provider-free human-flow exercise
 on Linux, Windows or macOS. `--stop-on-exit` explicitly consents to Stop/drain of
-this process's admitted runs on EOF, Ctrl-C or output disconnection. Keep the
+this process's admitted runs on EOF, Ctrl-C, Unix SIGTERM or output disconnection. Keep the
 process alive for all commands and human answers. A separate invocation never
 adopts a live run.
 
@@ -848,16 +880,29 @@ login or synthetic peer does not qualify this opt-in for product use.
 
 ## Commands
 
-One JSON object per stdin line; stdout contains one JSON object per response.
-The first record contains `ready`, the exact `source` revision/digest and retained
-`runs`. Responses contain `result` or a typed `error`; shutdown errors also report
-`shutdownStarted`. Invalid commands leave the process available for another one.
+Write one JSON object per stdin line. Stdout contains one JSON object per response.
+The first record contains `ready`, the exact `source` revision and digest, and the
+first 100 retained `runs` in Start request ID order. It includes `runsNextPage`
+when more runs exist. Each command response has a `result`, a typed `error`
+or an `interrupted` outcome. Shutdown errors also report `shutdownStarted`.
+Invalid commands leave the process available for another one.
 
 ```json
 {"op":"preflight","entry":{"deliveryId":"entry-1","messageJson":"{\"prompt\":\"Perform the bounded write-review.\"}"}}
 {"op":"start","requestId":"start-1","entry":{"deliveryId":"entry-1","messageJson":"{\"prompt\":\"Perform the bounded write-review.\"}"}}
 {"op":"runs"}
+{"op":"runs","page":{}}
+{"op":"runs","page":{"afterRequestId":"CURSOR"}}
 ```
+
+`runs` without `page` still returns the complete inventory array. With `page`,
+the result is `{"runs":[...],"nextPage":...}`. Records in `ready.runs` and
+paged `runs` include the Start `requestId`. Put the previous `nextPage` or
+`runsNextPage` value in `page.afterRequestId`. A null `nextPage` or an absent
+`runsNextPage` marks the end. Each page reflects the current inventory at
+request IDs strictly after its cursor. Refresh from the beginning to pick up
+new Starts inserted before that cursor. Rust callers can use
+`Host::runs_page` or the original `Host::runs`.
 
 Retain the returned `receipt.identity.systemStartId` and the returned `source`.
 Replace `SYSTEM` and `SOURCE_OBJECT` below with those actual values. Never invent
@@ -878,22 +923,49 @@ submissions, not callbacks authorizing a physical response. The engine correlate
 and consumes them under its existing guards. A final result is validated by the
 work controller; the operator has no command to forge an agent result.
 
-`inspect` and `humans` accept the returned `nextPage` as `continuation`; revisions
-and scopes must still match. `deliver` accepts the existing `DeliveryRequest030`
-contract from `api`. Start ids are idempotency keys: after an uncertain reply,
-inspect `runs` and use the same request, never submit a new id to guess success.
+`inspect` and `humans` accept the returned `nextPage` as `continuation`. Revisions
+and scopes must still match. Pass the entire continuation unchanged. If a
+human cursor predates this host upgrade or returns `CONFLICT`, restart at the
+first page. `deliver` accepts the existing `DeliveryRequest030`
+contract from `api`.
 `shutdown` has the same `approved` list as `quit` but keeps inspection available.
 
-Shutdown output is best-effort. After successful drainage, the host allows one
-second to write and flush its final stdout record, including the response to
-`quit`. The stream can end with a missing or partial record. Read complete
-newline-terminated records and discard any trailing partial line at EOF.
+Ctrl-C or SIGTERM on Unix can interrupt an in-flight command. If its result
+is ready, the host queues the regular response. Otherwise it queues an
+`interrupted` response before draining. It includes the operation and any
+`systemStartId`, `requestId` or `deliveryId` supplied by the command.
 
-Stop/shutdown waiter deadlines do not prove a physical end. Retry the same
-retirement. Once shutdown starts, admissions stay closed; the operator never
-resumes work or releases storage before successful drainage. EOF drainage retries
-errors while retaining owners. Fix the reported storage/resource issue instead
-of interpreting a timeout or forced process exit as success.
+```json
+{"interrupted":{"op":"start","outcome":"uncertain","requestId":"start-1"}}
+```
+
+Treat `interrupted` or a missing command response as an uncertain outcome. A
+Start past the commit boundary keeps its worker through commit and supervisor
+attachment. After reopening the same data directory, search `ready.runs` by
+`requestId` and follow `runsNextPage` through `runs` pages. A matching record
+contains the committed receipt. Replaying a retired Start can return
+`AUTHORITY`. If you need to re-send the Start, use the identical request with
+its original `requestId` to prevent a second run. For an answer, inspect the
+human request and its revision before submitting again. For a delivery or
+operator action, inspect the run and correlate the retained state with the
+original operation.
+
+Disconnect drainage records describe host shutdown. A standalone
+`{"drained":true}` confirms that the host drained and closed. All shutdown
+output is best effort. After successful drainage, the host allows one second
+to write its final stdout record, including the response to `quit`. Read
+complete newline-terminated records and discard any trailing partial line
+at EOF.
+
+Wait for successful drainage to confirm physical termination. Retry the same
+retirement after a Stop or shutdown waiter deadline. Once shutdown starts,
+admissions stay closed and physical owners stay attached until drainage
+finishes. On disconnect, the host refreshes the active run inventory if a
+concurrent Start changes it. Three successive inventory changes report
+`SHUTDOWN_ACTIVITY_UNSTABLE`. The CLI retries drainage errors while retaining
+owners. Further Ctrl-C and Unix SIGTERM signals during disconnect drainage
+leave that wait in progress. A forced process exit requires reopening and
+checking the retained run state.
 
 A command line over 8 MiB, an unreadable stdin or a failed signal listener
 closes input and drains owned runs; the host first writes an `error` record
@@ -1046,8 +1118,12 @@ opens a new engine-only database or verifies the complete existing schema and
 `post-042` revision before interruption/fencing. Extra, missing or modified DDL,
 unknown revisions and Macro databases are refused. The verified schema may
 include the clock evidence table created when fencing an interrupted run.
-`sqlite::memory()` is an independent shared-memory pool; file and
-memory use the same engine SQL. Raw-pool embedders own their process exclusion.
+The standalone host also installs the human projection indexes and initializes
+per-run counts in one transaction on first open. Historical requests and
+answers keep their original rows and insertion order. Raw-pool embedders own
+their process exclusion and can read the original schema without that
+migration. The fallback scans cursor metadata and reads content only for the
+requested page. `sqlite::memory()` is an independent shared-memory pool.
 After a crash, an ordinary unfinished 0.4.0 run reports
 `verdict: "interrupted"` in `inspect`. The `runs` list also reports
 `interrupted: true`. The host fences the old owner and does not retry its work
@@ -1092,6 +1168,63 @@ adapter and native capabilities private. Source, policy bytes and workspace
 identity are rechecked with retained input guards. Changes are refused until a
 new process explicitly approves its inputs. `close` succeeds only after a
 successful native shutdown; dropping the host is not a Stop receipt.
+
+### Roll back human observation indexes
+
+Opening a standalone data directory adds an observation table, two indexes
+and four triggers to `engine.sqlite` without changing the engine schema
+revision. Earlier hosts refuse the added objects. To roll back, first drain
+and close every host using the directory, then back up the private data
+directory. Open its `engine.sqlite` in SQLite and run the transaction below.
+It removes only derived observation data. The next open with a newer host
+rebuilds the indexes and request counts from retained history.
+
+```sql
+BEGIN IMMEDIATE;
+DROP TRIGGER engine_human_observation_insert_request;
+DROP TRIGGER engine_human_observation_update_request;
+DROP TRIGGER engine_human_observation_insert_submission;
+DROP TRIGGER engine_human_observation_update_submission;
+DROP INDEX engine_human_observation_requests;
+DROP INDEX engine_human_observation_submissions;
+DROP TABLE engine_human_observation;
+COMMIT;
+```
+
+## Observation benchmark
+
+The report uses a file-backed SQLite WAL with 1,000 synthetic inventory rows
+plus the fixture run, 64 KiB of private payload per synthetic capture,
+1,500 activations and 4,000 retained events in the long run, and 1,024 human
+requests with two submissions each. The long reducer state is 3.53 MB.
+These are local Linux ARM64 measurements with Rust 1.97.1 and an unoptimized
+test profile. Read timings are medians of seven samples. Each append includes
+one committed transaction. The baseline is `806454b`.
+
+| Operation | Baseline (ms) | Updated (ms) |
+| --- | ---: | ---: |
+| `ready` inventory | 440.58 | 7.75 |
+| `runs`, first page | 437.13 (full array) | 7.96 |
+| `runs`, legacy full array | 437.13 | 62.51 |
+| `inspect`, first 100 items | 69.44 | 29.14 |
+| `humans`, first 64 requests | 2,462.74 | 22.42 |
+| Append to a short journal | 3.18 | 2.82 |
+| Append after 4,000 events | 236.70 | 234.79 |
+| Encode the long reducer state alone | 79.44 | 78.04 |
+
+Inventory queries read the existing source identity and receipt columns.
+Human pages use indexes for the request order and newest submission. Runtime
+inspection constructs only the requested items. SQLite still reads the
+current state document, and inspection of a stopping run can need retained
+events to determine which messages were consumed.
+
+Run the same report locally with the command below. Linux CI prints the report
+and checks fixture correctness without enforcing timing thresholds.
+
+```sh
+cargo test --locked --manifest-path crates/argentic-runtime/Cargo.toml \
+  --features agsdl-engine-qa --lib host_observation_report -- --ignored --nocapture
+```
 
 Authored JSON bytes and numeric lexemes use the existing exact codec. Keep JSON
 payload fields encoded as strings where specified; do not round them through

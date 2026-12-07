@@ -27,7 +27,9 @@ enum Command {
         request_id: String,
         entry: Option<EngineEntry>,
     },
-    Runs,
+    Runs {
+        page: Option<RunPageQuery>,
+    },
     Inspect {
         query: RuntimeProjectionQuery030,
         continuation: Option<RuntimeProjectionContinuation030>,
@@ -56,6 +58,58 @@ enum Command {
         approved: Vec<String>,
     },
 }
+impl Command {
+    fn interrupted(&self) -> Value {
+        let (op, system_start_id, request_id, delivery_id) = match self {
+            Self::Preflight { .. } => ("preflight", None, None, None),
+            Self::Start { request_id, .. } => ("start", None, Some(request_id), None),
+            Self::Runs { .. } => ("runs", None, None, None),
+            Self::Inspect { query, .. } => ("inspect", Some(&query.system_start_id), None, None),
+            Self::Humans { scope, .. } => ("humans", Some(&scope.system_start_id), None, None),
+            Self::Answer { input } => (
+                "answer",
+                Some(&input.scope.system_start_id),
+                Some(&input.request_id),
+                None,
+            ),
+            Self::ControlRun { input } => (
+                "controlRun",
+                Some(&input.scope.system_start_id),
+                Some(&input.request_id),
+                None,
+            ),
+            Self::Deliver { input } => (
+                "deliver",
+                Some(&input.scope.system_start_id),
+                None,
+                Some(&input.delivery_id),
+            ),
+            Self::Stop {
+                system_start_id,
+                request_id,
+            } => ("stop", Some(system_start_id), Some(request_id), None),
+            Self::Shutdown { .. } => ("shutdown", None, None, None),
+            Self::Quit { .. } => ("quit", None, None, None),
+        };
+        let mut interrupted = json!({"op":op,"outcome":"uncertain"});
+        for (field, value) in [
+            ("systemStartId", system_start_id),
+            ("requestId", request_id),
+            ("deliveryId", delivery_id),
+        ] {
+            if let Some(value) = value {
+                interrupted[field] = json!(value);
+            }
+        }
+        json!({"interrupted":interrupted})
+    }
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RunPageQuery {
+    after_request_id: Option<String>,
+}
+
 async fn retire(host: &Host, approved: &[String]) -> persistence::Result<()> {
     tokio::time::timeout(std::time::Duration::from_secs(10), host.shutdown(approved))
         .await
@@ -83,7 +137,10 @@ async fn execute(
                 .await?;
             json!({"receipt":run.receipt,"source":run.capture.source})
         }
-        Command::Runs => json!(host.runs().await?),
+        Command::Runs { page: None } => json!(host.runs().await?),
+        Command::Runs { page: Some(page) } => {
+            serde_json::to_value(host.runs_page(page.after_request_id.as_deref()).await?)?
+        }
         Command::Inspect {
             query,
             continuation,
@@ -118,7 +175,7 @@ async fn execute(
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     if args.is_empty() || args.iter().any(|a| a == "--help") {
-        println!("argentic-host --data DIR --workspace DIR --source FILE_OR_PROJECT --policy FILE --approve-policy SHA256 --stop-on-exit [--codex] [--codex-auth-file FILE] [--argentic-config FILE]\nJSON-lines commands: preflight, start, runs, inspect, humans, answer, controlRun, deliver, stop, shutdown, quit.\n--codex opts into the Codex harness for preflight and start.\n--argentic-config FILE loads the Argentic provider configuration and opts into the Argentic harness for preflight and start.\n--codex-auth-file opts into native, memory-only reuse of an existing ChatGPT file session, without its configuration or refresh writes.\n--stop-on-exit consents to native Stop/drain of this process's runs on EOF or Ctrl-C.");
+        println!("argentic-host --data DIR --workspace DIR --source FILE_OR_PROJECT --policy FILE --approve-policy SHA256 --stop-on-exit [--codex] [--codex-auth-file FILE] [--argentic-config FILE]\nJSON-lines commands: preflight, start, runs, inspect, humans, answer, controlRun, deliver, stop, shutdown, quit.\n--codex opts into the Codex harness for preflight and start.\n--argentic-config FILE loads the Argentic provider configuration and opts into the Argentic harness for preflight and start.\n--codex-auth-file opts into native, memory-only reuse of an existing ChatGPT file session, without its configuration or refresh writes.\n--stop-on-exit consents to native Stop/drain of this process's runs on EOF, Ctrl-C, Unix SIGTERM or output disconnection.");
         return Ok(());
     }
     let mut data = None;
@@ -188,15 +245,29 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     serve(
         &host,
-        &allowed,
         tokio::io::BufReader::new(tokio::io::stdin()),
         move |value| {
             use std::io::Write;
             writeln!(io::stdout().lock(), "{value}").is_ok()
         },
-        tokio::signal::ctrl_c(),
+        wait_for_interrupt(),
+        |command| execute(&host, command, &allowed),
     )
     .await
+}
+
+async fn wait_for_interrupt() -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut terminate = signal(SignalKind::terminate())?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result,
+            _ = terminate.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await
 }
 
 type Output = mpsc::Sender<(Value, oneshot::Sender<bool>)>;
@@ -212,12 +283,12 @@ async fn write_final_output(output: &Output, value: Value) {
     let _ = tokio::time::timeout(Duration::from_secs(1), write_output(output, value)).await;
 }
 
-async fn serve(
+async fn serve<F: Future<Output = persistence::Result<(Value, bool)>>>(
     host: &Host,
-    allowed: &BTreeSet<String>,
     mut input: impl AsyncBufRead + Unpin,
     mut write: impl FnMut(Value) -> bool + Send + 'static,
     interrupt: impl Future<Output = io::Result<()>>,
+    mut execute_command: impl FnMut(Command) -> F,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (output, mut pending) = mpsc::channel::<(Value, oneshot::Sender<bool>)>(1);
     // Keep the writer outside Tokio's blocking pool. It may stay in write()
@@ -234,52 +305,82 @@ async fn serve(
             }
         });
     tokio::pin!(interrupt);
-    let mut response = json!({
-        "ready":true,"source":host.source().await,"runs":host.runs().await.map_err(|e|e.code)?
-    });
-    let closing_notice = loop {
-        let writable = tokio::select! {
-            biased;
-            signal = &mut interrupt => break signal.err().map(|_| signal_listener_error()),
-            written = write_output(&output, response) => written,
-        };
-        if !writable {
-            break None;
-        }
-        let mut line = String::new();
-        let mut bounded = (&mut input).take(8 * 1024 * 1024 + 1);
-        let read = tokio::select! {
-            biased;
-            signal = &mut interrupt => break signal.err().map(|_| signal_listener_error()),
-            read = bounded.read_line(&mut line) => read,
-        };
-        match read {
-            Ok(0) => break None,
-            Ok(_) => (),
-            Err(_) => {
-                break Some(
-                    json!({"error":{"code":"INPUT_ERROR","message":"Input error. Closing input and draining owned runs."}}),
-                )
+    let closing_notice = 'commands: {
+        let ready = async {
+            let page = host.runs_page(None).await?;
+            let mut response = json!({"ready":true,"source":host.source().await,"runs":page.runs});
+            if let Some(next) = page.next_page {
+                response["runsNextPage"] = json!(next);
             }
-        }
-        if line.len() > 8 * 1024 * 1024 {
-            break Some(
-                json!({"error":{"code":"INPUT_LIMIT","message":"Command exceeds 8 MiB; closing input and draining owned runs."}}),
-            );
-        }
-        response = match serde_json::from_str::<Command>(&line) {
-            Err(e) => {
-                json!({"error":{"code":"INVALID_COMMAND","message":e.to_string()},"shutdownStarted":host.shutdown_started()})
+            Ok::<_, persistence::dto::EngineFailure>(response)
+        };
+        let mut response = tokio::select! {
+            biased;
+            signal = &mut interrupt => break 'commands signal.err().map(|_| signal_listener_error()),
+            response = ready => response.map_err(|e| e.code)?,
+        };
+        loop {
+            // The previous record has been acknowledged. Queue the response
+            // before polling for signals so a ready result keeps its place.
+            let (written, receipt) = oneshot::channel();
+            if output.try_send((response, written)).is_err() {
+                break 'commands None;
             }
-            Ok(command) => match execute(host, command, allowed).await {
-                Ok((value, true)) => {
-                    write_final_output(&output, json!({"result":value})).await;
-                    return Ok(());
+            let writable = tokio::select! {
+                biased;
+                signal = &mut interrupt => break 'commands signal.err().map(|_| signal_listener_error()),
+                written = receipt => written.unwrap_or(false),
+            };
+            if !writable {
+                break 'commands None;
+            }
+            let mut line = String::new();
+            let mut bounded = (&mut input).take(8 * 1024 * 1024 + 1);
+            let read = tokio::select! {
+                biased;
+                signal = &mut interrupt => break 'commands signal.err().map(|_| signal_listener_error()),
+                read = bounded.read_line(&mut line) => read,
+            };
+            match read {
+                Ok(0) => break 'commands None,
+                Ok(_) => (),
+                Err(_) => {
+                    break 'commands Some(
+                        json!({"error":{"code":"INPUT_ERROR","message":"Input error. Closing input and draining owned runs."}}),
+                    )
                 }
-                Ok((value, false)) => json!({"result":value}),
-                Err(e) => json!({"error":e,"shutdownStarted":host.shutdown_started()}),
-            },
-        };
+            }
+            if line.len() > 8 * 1024 * 1024 {
+                break 'commands Some(
+                    json!({"error":{"code":"INPUT_LIMIT","message":"Command exceeds 8 MiB; closing input and draining owned runs."}}),
+                );
+            }
+            response = match serde_json::from_str::<Command>(&line) {
+                Err(e) => {
+                    json!({"error":{"code":"INVALID_COMMAND","message":e.to_string()},"shutdownStarted":host.shutdown_started()})
+                }
+                Ok(command) => {
+                    let interrupted = command.interrupted();
+                    match tokio::select! {
+                        biased;
+                        result = execute_command(command) => result,
+                        // Dropping the reply cancels a preparing Start. Once commit
+                        // starts, its worker keeps ownership until it settles.
+                        signal = &mut interrupt => {
+                            let _ = output.try_send((interrupted, oneshot::channel().0));
+                            break 'commands signal.err().map(|_| signal_listener_error());
+                        }
+                    } {
+                        Ok((value, true)) => {
+                            write_final_output(&output, json!({"result":value})).await;
+                            return Ok(());
+                        }
+                        Ok((value, false)) => json!({"result":value}),
+                        Err(e) => json!({"error":e,"shutdownStarted":host.shutdown_started()}),
+                    }
+                }
+            };
+        }
     };
     if let Some(notice) = closing_notice {
         let _ = output.try_send((notice, oneshot::channel().0));
@@ -287,13 +388,7 @@ async fn serve(
     // EOF/Ctrl-C/output loss never abandons physical owners. The explicit startup
     // consent covers these runs. Retry the same retirement until it is joined.
     loop {
-        let result = async {
-            let active = host.active_runs().await?;
-            host.shutdown(&active).await?;
-            host.close().await
-        }
-        .await;
-        match result {
+        match host.drain_on_disconnect().await {
             Ok(()) => {
                 write_final_output(&output, json!({"drained":true})).await;
                 return Ok(());
@@ -359,7 +454,7 @@ mod tests {
                     let mut input = tokio::io::stdin();
                     let mut byte = [0];
                     let mut read = Box::pin(input.read(&mut byte));
-                    let mut interrupt = Box::pin(tokio::signal::ctrl_c());
+                    let mut interrupt = Box::pin(wait_for_interrupt());
                     assert!(futures::poll!(&mut interrupt).is_pending());
                     assert!(futures::poll!(&mut read).is_pending());
                     std::fs::write(ready, []).unwrap();
@@ -370,45 +465,47 @@ mod tests {
             .unwrap();
             return;
         }
-        let temp = tempfile::tempdir().unwrap();
-        let ready = temp.path().join("stdin-ready");
-        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "tests::interrupt_exits_with_stdin_still_open",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env(CHILD, &ready)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        let _input = child.stdin.take().unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while !ready.exists() {
-                assert!(
-                    child.try_wait().unwrap().is_none(),
-                    "Child exited before readiness"
-                );
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("Child did not install the signal handler");
-        // The child has installed its signal handler and submitted the stdin read.
-        assert_eq!(
-            unsafe { libc::kill(child.id().unwrap() as libc::pid_t, libc::SIGINT) },
-            0
-        );
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_secs(3), child.wait())
-                .await
-                .expect("the runtime kept waiting for stdin after drain")
-                .unwrap()
-                .success()
-        );
+        for signal in [libc::SIGINT, libc::SIGTERM] {
+            let temp = tempfile::tempdir().unwrap();
+            let ready = temp.path().join("stdin-ready");
+            let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::interrupt_exits_with_stdin_still_open",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(CHILD, &ready)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let _input = child.stdin.take().unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while !ready.exists() {
+                    assert!(
+                        child.try_wait().unwrap().is_none(),
+                        "Child exited before readiness"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("Child did not install the signal handler");
+            // The child has installed its signal handler and submitted the stdin read.
+            assert_eq!(
+                unsafe { libc::kill(child.id().unwrap() as libc::pid_t, signal) },
+                0
+            );
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_secs(3), child.wait())
+                    .await
+                    .expect("the runtime kept waiting for stdin after drain")
+                    .unwrap()
+                    .success()
+            );
+        }
     }
 }
 
@@ -423,7 +520,6 @@ mod output_tests {
         let workspace = dir.join("workspace");
         let source = dir.join("source.json");
         let policy = dir.join("policy.json");
-        let data = dir.join("data");
         std::fs::create_dir(&workspace).unwrap();
         std::fs::write(
             &source,
@@ -432,10 +528,21 @@ mod output_tests {
         .unwrap();
         let bytes = br#"{"owner":{"projectId":"project","planId":"plan","branch":"standalone"},"sourceRevision":"1","permissions":"workspace","readOnly":false}"#;
         std::fs::write(&policy, bytes).unwrap();
-        let digest = format!("{:x}", Sha256::digest(bytes));
-        Host::open(&data, &workspace, &source, &policy, &digest)
-            .await
-            .unwrap()
+        reopen_host(dir).await
+    }
+
+    async fn reopen_host(dir: &Path) -> Host {
+        let policy = dir.join("policy.json");
+        let digest = format!("{:x}", Sha256::digest(std::fs::read(&policy).unwrap()));
+        Host::open(
+            &dir.join("data"),
+            &dir.join("workspace"),
+            &dir.join("source.json"),
+            &policy,
+            &digest,
+        )
+        .await
+        .unwrap()
     }
 
     #[tokio::test]
@@ -446,7 +553,6 @@ mod output_tests {
             let (send, received) = std::sync::mpsc::channel();
             serve(
                 &host,
-                &BTreeSet::new(),
                 tokio::io::BufReader::new(&[0xff, b'\n'][..]),
                 move |value| send.send(value).is_ok(),
                 async move {
@@ -455,6 +561,7 @@ mod output_tests {
                     }
                     std::future::pending().await
                 },
+                |_| std::future::ready(Err(persistence::failure("UNEXPECTED", "", ""))),
             )
             .await
             .unwrap();
@@ -480,9 +587,9 @@ mod output_tests {
         let (release, blocked) = std::sync::mpsc::channel();
         let mut writing = Some(writing);
         let mut serve = tokio::spawn(async move {
+            let allowed = BTreeSet::new();
             super::serve(
                 &host,
-                &BTreeSet::new(),
                 tokio::io::BufReader::new(read),
                 move |value| {
                     if value["ready"] != true {
@@ -494,6 +601,7 @@ mod output_tests {
                     true
                 },
                 async { interrupted.await.map_err(io::Error::other) },
+                |command| execute(&host, command, &allowed),
             )
             .await
             .map_err(|e| e.to_string())
@@ -510,20 +618,131 @@ mod output_tests {
             .expect("shutdown must finish while the writer is blocked")
             .unwrap()
             .unwrap();
-        let root = dir.path();
-        let policy = root.join("policy.json");
-        let digest = format!("{:x}", Sha256::digest(std::fs::read(&policy).unwrap()));
-        let reopened = Host::open(
-            &root.join("data"),
-            &root.join("workspace"),
-            &root.join("source.json"),
-            &policy,
-            &digest,
-        )
-        .await
-        .unwrap();
+        let reopened = reopen_host(dir.path()).await;
         assert!(reopened.active_runs().await.unwrap().is_empty());
         reopened.shutdown(&[]).await.unwrap();
         reopened.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn interrupt_drains_during_a_command_with_no_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = waiting_host(dir.path()).await;
+        let allowed = BTreeSet::new();
+        const START: &str = r#"{"op":"start","requestId":"start-1","entry":{"deliveryId":"entry","messageJson":"{}"}}"#;
+        let (interrupt, interrupted) = oneshot::channel();
+        let (started, reached) = oneshot::channel();
+        let mut started = Some(started);
+        let (send, received) = std::sync::mpsc::channel();
+        let serve = serve(
+            &host,
+            tokio::io::BufReader::new(START.as_bytes()),
+            move |value| send.send(value).is_ok(),
+            async { interrupted.await.map_err(io::Error::other) },
+            |command| {
+                let started = started.take().unwrap();
+                let command = execute(&host, command, &allowed);
+                async move {
+                    let (result, _) = command.await?;
+                    assert!(result["receipt"].is_object());
+                    started.send(result["receipt"].clone()).unwrap();
+                    std::future::pending().await
+                }
+            },
+        );
+        let (served, retained) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(serve, async {
+                let receipt = reached.await.unwrap();
+                interrupt.send(()).unwrap();
+                receipt
+            })
+        })
+        .await
+        .expect("drain must finish while the command is still waiting");
+        served.unwrap();
+        let output: Vec<_> = received.try_iter().collect();
+        assert_eq!(output.len(), 3);
+        assert_eq!(output[0]["ready"], true);
+        assert_eq!(
+            output[1],
+            json!({"interrupted":{"op":"start","outcome":"uncertain","requestId":"start-1"}})
+        );
+        assert_eq!(output[2], json!({"drained":true}));
+        let reopened = reopen_host(dir.path()).await;
+        let retry = execute(&reopened, serde_json::from_str(START).unwrap(), &allowed).await;
+        assert_eq!(retry.unwrap_err().code, "AUTHORITY");
+        let inventory = reopened.runs_page(None).await.unwrap();
+        assert_eq!(inventory.runs.len(), 1);
+        assert_eq!(inventory.runs[0]["requestId"], "start-1");
+        assert_eq!(inventory.runs[0]["receipt"], retained);
+        let query = serde_json::from_value(json!({
+            "systemStartId":retained["identity"]["systemStartId"],
+            "source":inventory.runs[0]["source"],
+        }))
+        .unwrap();
+        let page = reopened.projection(query, None).await.unwrap();
+        assert!(page.verdict.is_some());
+        assert!(page.items.iter().all(|item| !matches!(
+            item,
+            RuntimeProjectionItem030::Activation { value } if value.physical
+        )));
+        assert!(reopened.active_runs().await.unwrap().is_empty());
+        reopened.drain_on_disconnect().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ready_command_and_quit_results_win_over_a_ready_signal() {
+        for (command, result, drains) in [
+            (r#"{"op":"runs"}"#, json!([]), true),
+            (
+                r#"{"op":"quit","approved":[]}"#,
+                json!({"drained":true}),
+                false,
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let host = waiting_host(dir.path()).await;
+            let allowed = BTreeSet::new();
+            let (interrupt, interrupted) = oneshot::channel();
+            let (ready, completed) = oneshot::channel();
+            let (release, reply) = oneshot::channel();
+            let mut gate = Some((ready, reply));
+            let (send, received) = std::sync::mpsc::channel();
+            let serving = serve(
+                &host,
+                tokio::io::BufReader::new(command.as_bytes()),
+                move |value| send.send(value).is_ok(),
+                async { interrupted.await.map_err(io::Error::other) },
+                |command| {
+                    let (ready, reply) = gate.take().unwrap();
+                    let command = execute(&host, command, &allowed);
+                    async move {
+                        let result = command.await;
+                        ready.send(()).unwrap();
+                        reply.await.unwrap();
+                        result
+                    }
+                },
+            );
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(serving, async {
+                    completed.await.unwrap();
+                    interrupt.send(()).unwrap();
+                    release.send(()).unwrap();
+                })
+                .0
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            let output: Vec<_> = received.try_iter().collect();
+            assert_eq!(output[0]["ready"], true);
+            assert_eq!(output[1], json!({"result":result}));
+            if drains {
+                assert_eq!(output[2..], [json!({"drained":true})]);
+            } else {
+                assert_eq!(output.len(), 2);
+            }
+        }
     }
 }

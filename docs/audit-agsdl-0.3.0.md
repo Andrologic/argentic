@@ -1,5 +1,9 @@
 # Audit de conformité Argentic à AgSDL 0.3.0
 
+Audit historique du 18 novembre 2026. Pour les éditions, formats et exécuteurs
+actuellement pris en charge, voir la
+[matrice de compatibilité de l’hôte](../crates/argentic-runtime/HOST.md#support-matrix).
+
 Argentic `15d4b47` passe les 144 cas de validation statique publiés. L’hôte autonome implémente un sous-ensemble d’AgSDL. Le principal défaut d’exécution relevé est un blocage durable quand deux jointures attendent le même chemin de fan-out et que l’une l’annule. La suite de scénarios embarquée inclut deux attentes corrigées localement. [Spécification AgSDL au commit de publication `bd9f8a5`](https://github.com/Andrologic/AgSDL/tree/bd9f8a5b16923476fd20ac2650bd1729ee151917/spec)
 
 ## Écarts à traiter
