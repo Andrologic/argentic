@@ -60,6 +60,16 @@ remain engine-owned. Macro keeps capture, configuration approval, commands and
 its migration ledger. The read-only replay verifier is shared with Macro; its
 verdict explicitly lists evidence outside the replay guarantee.
 
+The internal `src/engine/` tree groups the host by responsibility. `host` owns the
+engine incarnation, `flow` owns native transitions, outbox handoff and durable
+Stop recovery, and `runtime` supervises executor tasks. `route` handles route
+attestations and source verification. `human` owns answers and deadlines, while
+`calls` and `work` own native calls and agent work admission. Projections and
+diagnostics read those results. The Argentic and Codex executor adapters live
+beside this tree, with their registrations exposed through `harness`. The
+`030` suffix on existing Rust types and persisted identifiers is shared by
+several AgSDL editions.
+
 Each crate has its own workspace and lockfile. Runtime uses the sibling
 `argentic-core` crate; neither crate requires application source files.
 The default Rust suite uses native calculations and bundled fixtures. Its
