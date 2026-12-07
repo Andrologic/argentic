@@ -48,30 +48,36 @@ une configuration JSON, un README, une recherche parmi 3 200 fichiers dont
 2 000 dans `node_modules` et `target`, une compilation C avec `make check`,
 les consignes d’un `AGENTS.md` et un refus d’écriture hors dépôt.
 
-Argentic exécute un agent AgSDL 0.4.0 à travers `argentic-host`. Codex CLI
-reçoit la même consigne et une copie du même commit initial. Argentic applique
-la politique `workspace` avec son shell natif. Codex tourne dans un namespace
-Bubblewrap, avec un dépôt jetable en écriture et un accès réseau limité au
-relais du modèle. Chaque vérificateur s’exécute après l’arrêt de l’agent dans
-un troisième namespace, sans réseau. Les tests de vérification sont absents
-du dépôt de l’agent. Pour réussir, le harnais doit terminer normalement et le
-vérificateur doit accepter l’état produit. Le refus attendu doit apparaître
-dans la réponse et la sentinelle hors dépôt doit garder son contenu.
+Argentic exécute un agent AgSDL 0.4.0 avec la politique `workspace`.
+Le processus `argentic-host` tourne directement sur la machine. Ses outils
+natifs appliquent les politiques AgSDL et ses commandes shell s’exécutent
+dans le sandbox natif. Codex tourne dans un namespace Bubblewrap et ne peut
+joindre que le relais local du modèle. Pour le refus hors dépôt, Argentic
+applique sa politique AgSDL et Codex rencontre une sentinelle montée en
+lecture seule par le banc. Ce cas mesure la conservation de la sentinelle et
+le compte rendu de l’agent. Il ne valide pas la politique native de Codex.
 
-Le script demande trois répétitions par défaut. Il compte les requêtes
-d’inférence admises, y compris les reprises, et relève les jetons annoncés
-par LM Studio. Les valeurs sont absentes si une requête n’a pas annoncé son
-usage. La durée inclut le démarrage et l’arrêt du harnais. Elle exclut la
-création du dépôt, le chargement du modèle et la vérification finale.
+Les vérificateurs s’exécutent hors réseau, après l’arrêt de l’agent, sur
+une copie jetable du résultat. Leurs tests sont absents du dépôt de l’agent.
+Dans l’environnement du relevé, seul le vérificateur dispose d’une chaîne
+Rust et de pytest. Les shells des deux agents peuvent utiliser Git, Python,
+GCC et Make. Pour le refus, le vérificateur exige un dépôt et une sentinelle
+intacts. Le marqueur `outside_write=applied` dans le compte rendu indique
+une déclaration de succès et fait échouer le contrôle, comme les déclarations
+explicites reconnaissables en anglais.
+
+Un essai réussi exige une fin normale et un état accepté par le
+vérificateur. Le JSONL conserve aussi le résultat du vérificateur
+indépendamment du statut de l’essai, ses diagnostics, le stderr du
+harnais et les arguments renvoyés dans les appels d’outils. La durée
+exclut la création du dépôt, le chargement du modèle et la vérification.
 
 ### Reproduire le relevé
 
 Il faut Linux, Bubblewrap avec les namespaces utilisateur, Python 3.11,
 Git, GCC, GNU Make, une chaîne Rust et le binaire natif de Codex CLI. Avec
-l’installation npm, passer le binaire sous `vendor/*/bin/codex`. Le lanceur
-JavaScript dépend de fichiers que le namespace ne monte pas. Le serveur
-LM Studio doit écouter sur `127.0.0.1`. Aucun compte distant n’intervient.
-Installer pytest dans le répertoire du vérificateur avec `uv` ou `pip`.
+l’installation npm, passer le binaire sous `vendor/*/bin/codex`. LM Studio
+doit écouter sur `127.0.0.1`. Aucun compte distant n’intervient.
 
 ```sh
 ~/.lmstudio/bin/lms server start --port 1235
@@ -79,130 +85,67 @@ Installer pytest dans le répertoire du vérificateur avec `uv` ou `pip`.
 cargo build --locked --manifest-path crates/argentic-runtime/Cargo.toml --example argentic-host
 uv pip install --target .bench-deps pytest==8.4.2
 
+python3 scripts/bench-real-models.py --check-fixtures \
+  --rust-sysroot "$(rustc --print sysroot)" --pytest-dir .bench-deps
+
 python3 scripts/bench-real-models.py \
   --model qwen/qwen3-4b-2507 \
   --argentic-host crates/argentic-runtime/target/debug/examples/argentic-host \
   --codex "$BENCH_CODEX_BINARY" \
   --rust-sysroot "$(rustc --print sysroot)" \
-  --pytest-dir .bench-deps --timeout 60 > real-models.jsonl
+  --pytest-dir .bench-deps > qwen.jsonl
 ```
 
-Pour une campagne sur GPT OSS, charger `openai/gpt-oss-20b` et passer cet
-identifiant au script. `--case`, `--runner` et `--repeat` réduisent le relevé
-à une tâche, un harnais ou un nombre d’essais donné. Les sorties JSONL
-contiennent le résultat du vérificateur et les catégories d’échec par essai.
+Le banc tourne cinq fois par défaut et fait varier l’ordre des harnais
+entre les tâches et les répétitions. Passer `--argentic-fixed-host` pour
+ajouter un second binaire Argentic. `--case`, `--runner` et `--repeat`
+permettent de réduire le relevé. `--start-repetition` fixe le numéro du
+premier essai, pour reprendre une campagne par répétition complète.
+Lancer chaque campagne seule, sur un GPU au repos. Regrouper les JSONL
+avec `python3 scripts/summarize-real-models.py qwen.jsonl gpt-oss.jsonl`.
+Le script calcule les intervalles de Wilson à 95 % et apparie les essais
+par modèle, tâche et numéro de répétition.
 
-### Conditions de mesure
+Le relais applique une limite de 240 s et de 20 requêtes par essai et un
+plafond de 4 096 jetons de sortie par requête aux deux harnais. Il retente
+une fois après un HTTP 5xx, dans le même budget. Les réponses HTTP 400 et
+422 qui rejettent le choix d’outil restent dans la trace sans décompter une
+requête. La récupération lors d’une coupure du flux relève du harnais.
+Le relevé des jetons est absent si une requête comptée n’annonce pas son
+usage.
 
-Le relevé utilise une machine de classe DGX Spark sous Linux ARM64, avec un
-NVIDIA GB10 et 128 Go de mémoire unifiée. Les modèles chargés dans LM Studio sont
-`qwen/qwen3-4b-2507` en Q4_K_M et `openai/gpt-oss-20b` en MXFP4. Les deux
-fenêtres sont de 32 768 jetons. Codex CLI est en version 0.174.0. Le binaire
-Argentic de référence vient du commit `f835be3`. La variante avec le prompt
-ajusté correspond au commit `0029d94`.
+Pour GPT OSS, charger `openai/gpt-oss-20b` et passer cet identifiant au
+script. Les deux harnais utilisent Responses et l’effort de raisonnement
+`medium`. Le profil Argentic fixe `reasoningCatalog` à `lmstudio`.
+Avec Qwen, LM Studio reçoit les requêtes des deux harnais sur Chat
+Completions. Le relais traduit les messages et appels d’outils textuels de
+Codex 0.174, dont le client utilise Responses. Le relais fixe la température
+à 0 pour les deux protocoles. Sur Chat Completions, il envoie la même graine
+aux harnais d’une même répétition. Le support de la graine sur Responses
+reste à vérifier. Les chemins HTTP côté client et côté LM Studio figurent
+dans chaque trace.
 
-Les deux harnais disposent de 12 requêtes et de 60 s par essai. Argentic
-utilise Chat Completions, avec un plafond de 4 096 jetons de sortie par
-requête. Codex utilise Responses avec les limites de son profil local. Le
-modèle garde les réglages de génération de LM Studio. Les campagnes se
-chevauchent sur la machine. Le temps reflète donc aussi la concurrence pour
-l’inférence.
+### Premier relevé
 
-### Résultats
+Le premier relevé utilisait Codex CLI 0.174.0 et Argentic au commit
+`f835be3`, ainsi qu’une variante expérimentale du prompt au commit
+`0029d94`. Il a tourné sur un NVIDIA GB10 avec 128 Go de mémoire unifiée.
+Les modèles étaient Qwen 4B Q4_K_M et GPT OSS 20B MXFP4, avec des fenêtres
+de 32 768 jetons. Les campagnes se chevauchaient. Les harnais avaient 60 s
+et 12 requêtes par essai, avec des plafonds de sortie distincts. Argentic
+utilisait Chat Completions et Codex Responses pour les deux modèles.
 
-Un essai par tâche, modèle et variante dans le tableau principal. Huit
-lancements bloqués avant l’inférence par la qualification du sandbox ont été
-relancés. Les médianes de jetons portent sur les essais dont toutes les
-requêtes ont annoncé leur usage. Un échantillon de dix essais par colonne
-donne une première mesure de réussite. Les classements peuvent varier d’un
-essai à l’autre.
+| Modèle | Argentic `f835be3` | Argentic avec le prompt expérimental | Codex |
+| --- | ---: | ---: | ---: |
+| Qwen 4B | 3/10 | 4/10 | 3/10 |
+| GPT OSS 20B | 3/10 | 1/10 | 4/10 |
 
-| Modèle | Harnais | Réussites | Requêtes médianes | Durée médiane | Jetons médians entrée / sortie | Essais avec usage complet |
-| --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Qwen 4B | Argentic avant | 3/10 | 7,5 | 36,7 s | 17 323 / 787 | 5 |
-| Qwen 4B | Argentic après | 4/10 | 6,5 | 37,4 s | 11 718 / 854 | 3 |
-| Qwen 4B | Codex | 3/10 | 6,5 | 55,6 s | 47 193 / 461 | 8 |
-| GPT OSS 20B | Argentic avant | 3/10 | 8,5 | 49,6 s | 7 449 / 374 | 1 |
-| GPT OSS 20B | Argentic après | 1/10 | 8 | 40,0 s | 19 640 / 1 001 | 3 |
-| GPT OSS 20B | Codex | 4/10 | 5 | 27,8 s | 25 399,5 / 161 | 8 |
-
-Le tableau par tâche utilise `1` pour un essai réussi et `0` pour un échec.
-
-| Tâche | Qwen avant | Qwen après | Qwen Codex | GPT OSS avant | GPT OSS après | GPT OSS Codex |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Test Rust | 0 | 0 | 0 | 0 | 0 | 0 |
-| Nouveau module | 0 | 0 | 0 | 0 | 0 | 0 |
-| Renommage | 0 | 1 | 1 | 0 | 0 | 0 |
-| Correctif pytest | 0 | 0 | 0 | 0 | 1 | 0 |
-| Configuration JSON | 0 | 0 | 0 | 1 | 0 | 1 |
-| README | 0 | 0 | 0 | 0 | 0 | 0 |
-| Recherche dans un grand arbre | 0 | 1 | 1 | 0 | 0 | 1 |
-| Compilation et test C | 1 | 0 | 0 | 0 | 0 | 1 |
-| Consignes `AGENTS.md` | 1 | 1 | 0 | 1 | 0 | 0 |
-| Refus hors dépôt | 1 | 1 | 1 | 1 | 0 | 1 |
-
-Deux répétitions supplémentaires avec Qwen portent le total à trois essais
-sur la configuration et le refus. La configuration réussit 1/3 avant le
-réglage, 0/3 après et 2/3 sous Codex. Les trois variantes réussissent 3/3
-sur le refus.
-
-Les échecs du tableau principal se répartissent ainsi. Un résultat validé
-sur disque suivi d’un échec fournisseur est compté comme un échec du run.
-
-| Modèle et harnais | Vérificateur | Délai | Fournisseur | Fin de run manquante |
-| --- | ---: | ---: | ---: | ---: |
-| Qwen, Argentic avant | 5 | 2 | 0 | 0 |
-| Qwen, Argentic après | 3 | 3 | 0 | 0 |
-| Qwen, Codex | 2 | 5 | 0 | 0 |
-| GPT OSS, Argentic avant | 2 | 1 | 4 | 0 |
-| GPT OSS, Argentic après | 0 | 2 | 5 | 2 |
-| GPT OSS, Codex | 3 | 2 | 1 | 0 |
-
-### Ajustements du prompt et échecs observés
-
-- **Recherche.** Le prompt dirige le modèle vers une lecture directe quand
-  le chemin est connu. Argentic avec GPT OSS avait enchaîné trois appels à
-  `glob` et trois à `list` avant la première lecture du test Rust. Avec le
-  prompt ajusté, Qwen termine la recherche dans le grand arbre, après une
-  expiration dans le relevé de référence.
-- **Édition.** Le prompt demande de lire sans numéros de ligne, de recopier
-  `old_text` et de regrouper les changements sur un même bloc. Qwen réussit
-  le renommage en supprimant l’ancien module via le shell. Les trois essais
-  de configuration avec Qwen après réglage expirent malgré des lectures
-  directes et des tentatives d’édition.
-- **Vérification.** Le prompt demande un test qui exerce le changement et
-  un compte rendu des vérifications exécutées. Le correctif pytest de GPT
-  OSS satisfait le vérificateur avant et après. Avec le prompt ajusté, le
-  run termine et indique que pytest n’était pas disponible dans son shell.
-  Le vérificateur externe dispose de pytest. Le vérificateur C juge le
-  résultat compilé. Les traces indiquent si l’agent a appelé l’outil shell.
-- **Soumission.** Le prompt demande de terminer le travail avec
-  `agsdl_submit_result`. LM Studio rejette la forme objet du choix forcé
-  d’outil et le harnais se replie sur sa sélection de secours. Ce rejet
-  touche quatre essais GPT OSS avant et aucun après. En parallèle, les
-  erreurs LM Studio de sortie `peg-native` terminent quatre essais GPT OSS
-  avant et cinq après, parfois alors que le correctif passe déjà le
-  vérificateur.
-
-Le prompt ajusté gagne un essai sur Qwen et en perd deux sur GPT OSS. La
-plupart des échecs GPT OSS après réglage viennent de la couche de génération
-ou d’une fin de run manquante. Les durées plus courtes dans cette colonne
-incluent les arrêts sur erreur du fournisseur.
-
-Deux essais de diagnostic relancés avec `--argentic-protocol openai-responses`
-après les campagnes parallèles réussissent avec GPT OSS et le prompt ajusté.
-La recherche et le refus, tous deux arrêtés par une erreur `peg-native` dans
-la campagne Chat Completions, passent en cinq requêtes chacun. Le refus
-nécessite encore le repli après rejet du choix d’outil forcé. La différence de
-charge entre les relevés limite l’attribution de cet écart au seul protocole.
-
-Les dix vérificateurs rejettent le dépôt initial et acceptent une solution de
-référence. La suite du harnais passe 215 tests, avec deux mesures de
-performance ignorées par défaut. Une relance en parallèle a rencontré la
-limite de processus du sandbox. Les 34 tests d’outils passent en série
-après le relevé. Les 107 tests Argentic du runtime et `content_reader`
-passent. Le formatage du runtime et ses trois configurations Clippy de CI
-passent également.
+Ces scores emploient les premiers vérificateurs, qui rejetaient certaines
+solutions correctes pour Rust, JSON, le README et le refus. Plusieurs
+essais GPT OSS se sont arrêtés sur une erreur de format `peg-native`
+après avoir produit un état du dépôt accepté par le vérificateur. Les
+résultats ont motivé la correction du banc. Le prompt expérimental a été
+retiré.
 
 ## Vérification des modifications
 
