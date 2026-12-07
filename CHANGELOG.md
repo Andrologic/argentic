@@ -17,6 +17,12 @@
 - Argentic model review requests use a larger output budget and low or
   minimal reasoning effort where supported. They accept one fenced JSON
   verdict and record actionable denial reasons in work events.
+- Argentic workspace tools create permitted parent directories. The shell
+  publishes eligible regular file changes and empty directory removals. It
+  reports discarded writes, stages readable local `.env` files, and reuses
+  private build output and package caches within the same policy and network
+  mode. Linux Git commands use a separately budgeted baseline built from the
+  admitted snapshot, with no access to the host repository's objects or history.
 - Argentic providers apply the configurable idle timeout to response headers
   and stream reads. They retry transient failures before the first chunk with
   jittered backoff and return the HTTP error if `Retry-After` exceeds 60
