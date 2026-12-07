@@ -239,6 +239,11 @@ fn bash_subcommands_use_syntax_and_original_text() {
         ("git push", Effect::Ask),
         ("echo start && git push origin main", Effect::Ask),
         ("(git push origin --force)", Effect::Deny),
+        (
+            "env MODE=test timeout 60 git -C sub push origin --force",
+            Effect::Deny,
+        ),
+        ("/usr/bin/git --no-pager push", Effect::Ask),
         ("git pushx", Effect::Allow),
         ("echo \"git push\"", Effect::Allow),
         ("echo &&", Effect::Deny),
@@ -284,6 +289,81 @@ async fn opaque_shell_commands_use_the_strictest_shell_rule() {
         "source helper",
         ". helper",
         "exec printf hello",
+        "command printf hello",
+        "builtin printf hello",
+        "watch -n 1 printf hello",
+        "sudo -n printf hello",
+        "doas printf hello",
+        "flock lockfile printf hello",
+        "unbuffer printf hello",
+        "script -c 'printf hello' /dev/null",
+        "env --split-string 'printf hello'",
+        "strace printf hello",
+        "chroot /root printf hello",
+        "unshare printf hello",
+        "nsenter printf hello",
+        "taskset 1 printf hello",
+        "chrt 1 printf hello",
+        "prlimit printf hello",
+        "systemd-run printf hello",
+        "parallel printf hello",
+        "su -c 'printf hello'",
+        "runuser -c 'printf hello'",
+        "python -c 'print(1)'",
+        "python3.12 -c 'print(1)'",
+        "python3-dbg -c 'print(1)'",
+        "zsh5 -c 'printf hello'",
+        "dash.static -c 'printf hello'",
+        "perl -e 'print 1'",
+        "ruby -e 'puts 1'",
+        "node -e 'console.log(1)'",
+        "Rscript -e 'print(1)'",
+        "julia --eval 'println(1)'",
+        "printf puts | tclsh",
+        "pwsh -Command 'Write-Output hello'",
+        "osascript -e 'return 1'",
+        "awk -f rules.awk",
+        "awk 'BEGIN { system (command) }'",
+        "awk 'BEGIN { command | getline }'",
+        "awk 'BEGIN { getline }'",
+        "gawk --source='BEGIN { getline }'",
+        "sed -f rules.sed memo.txt",
+        "sed -ne '1w output' memo.txt",
+        "sed -e '1e true' memo.txt",
+        "sed '/note/s/test/true/e' memo.txt",
+        "sed --expression='s/test/true/e' memo.txt",
+        "git -c alias.greet=status greet",
+        "git -c core.fsmonitor=helper status",
+        "git -c core.hooksPath=hooks status",
+        "git -c diff.external=helper diff",
+        "git -c filter.example.clean=helper status",
+        "git config user.name example",
+        "git config --unset alias.greet",
+        "GIT_CONFIG_COUNT=1 git status",
+        "env GIT_CONFIG_KEY_0=core.fsmonitor git status",
+        "export GIT_EXTERNAL_DIFF; git diff",
+        "export LD_PRELOAD=helper.so; printf hello",
+        "PYTHONSTARTUP=helper.py python3",
+        "tar --checkpoint-action=exec=true -cf output.tar memo.txt",
+        "rsync -e transport from to",
+        "vim -c quit memo.txt",
+        "ed memo.txt",
+        "expect script",
+        "npx greeting",
+        "npm exec greeting",
+        "npm --prefix sub exec greeting",
+        "mapfile -C callback -c 1 input",
+        "readarray -C callback -c 1 input",
+        "complete -C callback greeting",
+        "compgen -C callback greeting",
+        "unset 'items[${index}]'",
+        "[[ -v 'items[${index}]' ]]",
+        "test -v 'items[${index}]'",
+        "printf -v 'items[${index}]' '%s' hello",
+        "read 'items[${index}]'",
+        "declare 'items[${index}]=1'",
+        "let 'value += 1'",
+        "value='items[${index}]'; echo $((value))",
         "xargs printf",
         "find . -exec printf hello {} +",
         "alias greet='printf hello'; greet",
@@ -306,7 +386,54 @@ async fn opaque_shell_commands_use_the_strictest_shell_rule() {
         for command in commands {
             assert_eq!(policy.shell_effect(command), effect, "{command}");
         }
-        assert_eq!(policy.shell_effect("printf hello"), Effect::Allow);
+        for command in [
+            "printf hello",
+            "sed -n 1,10p memo.txt",
+            "sed -e 's/old/new/g' -e 'p' memo.txt",
+            "sed -n '/west/p' memo.txt",
+            "awk '{print $1}' memo.txt",
+            "gawk --source='{print $1}' memo.txt",
+            "perl -v",
+            "env",
+            "env MODE=test printf hello",
+            "env -i -u MODE MODE=test printf hello",
+            "/usr/bin/env -- printf hello",
+            "timeout 60 cargo test",
+            "nice -n 5 printf hello",
+            "ionice -c 3 printf hello",
+            "nohup printf hello",
+            "stdbuf -oL printf hello",
+            "setsid printf hello",
+            "chronic printf hello",
+            "python3 script.py",
+            "python3 -m pytest -q",
+            "node build.js",
+            "make test",
+            "npm test",
+            "npm run exec",
+            "tar --checkpoint-action=echo=hello -cf output.tar memo.txt",
+            "git status",
+            "git -C sub status",
+            "git --no-pager diff",
+            "git -c color.ui=never status",
+            "git config --get user.email",
+            "git config user.email",
+        ] {
+            assert_eq!(policy.shell_effect(command), Effect::Allow, "{command}");
+        }
+        for command in [
+            "/bin/printf review hello",
+            "MODE=test /bin/printf review hello",
+            "env -i MODE=test timeout 60 /bin/printf review hello",
+            "nice -n 5 printf review hello",
+            "ionice -c 3 printf review hello",
+            "nohup printf review hello",
+            "stdbuf -oL printf review hello",
+            "setsid printf review hello",
+            "chronic printf review hello",
+        ] {
+            assert_eq!(policy.shell_effect(command), effect, "{command}");
+        }
         let registry = Arc::new(
             Registry::new(&[dir.path().to_owned()], policy, json!({}))
                 .unwrap()
@@ -316,6 +443,260 @@ async fn opaque_shell_commands_use_the_strictest_shell_rule() {
             .await
             .unwrap_err();
         assert_eq!(error, "Shell permission denied");
+    }
+    let restricted = Policy::compile_rules(
+        dir.path(),
+        None,
+        Some(Preset::ReadOnly),
+        None,
+        &[Rule {
+            action: Action::Shell,
+            pattern: Some("printf *".into()),
+            effect: Effect::Allow,
+        }],
+    )
+    .unwrap();
+    assert_eq!(restricted.shell_effect("printf hello"), Effect::Allow);
+    assert_eq!(restricted.shell_effect("env printf hello"), Effect::Deny);
+}
+
+#[test]
+fn shell_policy_classifies_stdin_arithmetic_and_command_options() {
+    let dir = tempfile::tempdir().unwrap();
+    let opaque = [
+        // These are classifier inputs. None of them run.
+        "python3 <<'PY'\nprint(1)\nPY",
+        "python3 - <<'PY'\nprint(1)\nPY",
+        "python3 <<< 'print(1)'",
+        "printf 'print(1)' | python3",
+        "python3 --",
+        "python3 -- -",
+        "python3 -- /dev/stdin",
+        "timeout 1 python3 -",
+        "printf 'print 1' | perl",
+        "printf 'console.log(1)' | node",
+        "printf 'puts 1' | ruby -",
+        "printf 'print(1)' | python3 -i script.py",
+        "printf 'hello\\n' | python3 filter.py",
+        "cat <<EOF | python3 filter.py\nhello\nEOF",
+        "python3 filter.py <<< hello",
+        "python3 filter.py 0<<< hello",
+        "printf 'echo hello' | bash",
+        "sh - <<'SH'\necho hello\nSH",
+        "printf '{print $1}' | awk -f -",
+        "sed --file=/dev/stdin memo.txt",
+        "[[ $value -eq 0 ]]",
+        "[[ value -ne 0 ]]",
+        "[[ 0 -gt $value && $other -ge 1 ]]",
+        "value=$(printf '%s' 4); [[ $value -eq 0 ]]",
+        "echo ${!name}",
+        "echo ${items[$index]}",
+        "echo ${items[index]}",
+        "echo ${value:offset}",
+        "echo ${value:1:$length}",
+        "declare -i count=0",
+        "local -i count=0",
+        "typeset -i count=0",
+        "let 'n += 1'",
+        "n=$((n+1))",
+        "n=1; echo $((n+1))",
+        "((n+1))",
+        "echo $((10#${value}))",
+        "for ((i=0;i<limit;i++)); do echo \"$i\"; done",
+        "for ((i=0;i<3;i++)); do i=$value; done",
+        "for ((i=0,j=0;i<3;i++)); do echo \"$i\"; done",
+        "for ((SECONDS=0;SECONDS<3;SECONDS++)); do echo hello; done",
+        "printf -v name '%s' hello",
+        "read 'items[index]'",
+        "git rebase -x 'printf hello' HEAD~1",
+        "git rebase -ix 'printf hello' HEAD~1",
+        "git --no-pager rebase --exec='printf hello' HEAD~1",
+        "git bisect run ./check",
+        "git -C sub submodule --quiet foreach 'printf hello'",
+        "git filter-branch --index-filter 'printf hello'",
+        "git fetch --upload-pack=helper origin",
+        "git ls-remote --upload-pack helper origin",
+        "git clone -u helper origin",
+        "git clone -quhelper origin",
+        "git push --receive-pack=helper origin",
+        "git pull --upload-pack=helper origin",
+        "git archive --remote=origin --exec=helper HEAD",
+        "git grep -Ohelper term",
+        "git grep -nOhelper term",
+        "git grep --open-files-in-pager=helper term",
+        "git -c protocol.ext.allow=always ls-remote origin",
+        "git --config-env=protocol.ext.allow=MODE fetch origin",
+        "git fetch -- 'ext::helper'",
+        "git archive --remote='ext::helper' HEAD",
+        "git difftool -x helper",
+        "git mergetool --extcmd=helper",
+        "git am patch.mbox",
+        "GIT_PAGER=helper git log",
+        "GIT_PAGER=$pager git log",
+        "GIT_PAGER+=cat git log",
+        "env GIT_PAGER=helper git log",
+        "GIT_DIR=repo git log",
+        "export PATH=\"./bin:$PATH\"",
+        "export PATH=\"$PATH:./bin\"",
+        "PATH[0]=./bin",
+        "ld.so /bin/echo hello",
+        "/lib64/ld-linux-x86-64.so.2 /bin/echo hello",
+        "/lib/ld-musl-x86_64.so.1 /bin/echo hello",
+        "setpriv --no-new-privs echo hello",
+        "setarch x86_64 echo hello",
+        "linux32 echo hello",
+        "linux64 echo hello",
+        "capsh -- -c 'echo hello'",
+        "fakeroot echo hello",
+        "proot echo hello",
+        "ltrace echo hello",
+        "valgrind echo hello",
+        "gdb -ex 'print 1'",
+        "gdb -batch",
+        "gdb -x commands.gdb",
+        "catchsegv echo hello",
+        "sg developers -c 'echo hello'",
+        "pkexec echo hello",
+        "dbus-run-session -- echo hello",
+        "xvfb-run echo hello",
+        "tmux new-session 'echo hello'",
+        "screen echo hello",
+        "xterm -e echo hello",
+        "ex -c quit memo.txt",
+        "view -c quit memo.txt",
+        "emacs --eval '(message \"hello\")'",
+        "emacs -batch",
+        "less +G memo.txt",
+        "LESSOPEN=helper less memo.txt",
+        "MANPAGER=helper man bash",
+        "ssh -o 'ProxyCommand=helper' example.invalid",
+        "ssh -oLocalCommand=helper example.invalid",
+        "scp -S helper memo.txt example.invalid:",
+        "sftp -S helper example.invalid",
+        "tar -F helper -cf output.tar memo.txt",
+        "tar cfI output.tar helper memo.txt",
+        "tar --info-script=helper -cf output.tar memo.txt",
+        "tar --new-volume-script=helper -cf output.tar memo.txt",
+        "tar --rmt-command=helper -cf output.tar memo.txt",
+        "tar --to-command=helper -xf input.tar",
+        "tar --use-compress-program=helper -cf output.tar memo.txt",
+        "tar -I helper -cf output.tar memo.txt",
+        "zip -TT helper output.zip memo.txt",
+        "zip --unzip-command=helper output.zip memo.txt",
+        "sqlite3 test.db '.shell echo hello'",
+        "sqlite3 -cmd '.system echo hello' test.db",
+        "dc -e '!echo hello'",
+        "psql -c '\\! echo hello'",
+        "make --eval='NAME = hello' test",
+        "make -E 'NAME = hello' test",
+        "make SHELL=/bin/sh test",
+        "make CC=compiler test",
+        "pnpm exec helper",
+        "pnpm dlx helper",
+        "yarn --cwd sub exec helper",
+        "yarn dlx helper",
+        "bunx helper",
+        "uv run helper",
+        "uvx helper",
+        "poetry run helper",
+        "pipx run helper",
+        "bundle exec helper",
+        "rustup run stable helper",
+        "nix-shell --run 'echo hello'",
+        "nix run .",
+        "mise exec -- helper",
+        "mise x -- helper",
+        "asdf exec helper",
+        "gawk -E rules.awk",
+        "R -e 'print(1)'",
+        "ipython -c 'print(1)'",
+        "groovy -e 'println 1'",
+        "elixir -e 'IO.puts(1)'",
+        "erl -eval 'io:write(1).'",
+        "ghci -e 'print 1'",
+        "racket -e '(display 1)'",
+        "guile -c '(display 1)'",
+        "sbcl --eval '(print 1)'",
+    ];
+    let allowed = [
+        "sed -n '1,10p' memo.txt",
+        "awk '{print $1}' memo.txt",
+        "python3 script.py",
+        "python3 -m pytest -q",
+        "python3 -mrandom",
+        "python3 -- --sample.py",
+        "pytest -q",
+        "node build.js",
+        "make test",
+        "git -C sub --no-pager status",
+        "timeout 60 cargo test",
+        "npm test",
+        "jq . memo.json",
+        "tar -czf output.tar memo.txt",
+        "tar czf output.tar memo.txt",
+        "find . -name '*.rs'",
+        "for f in *.txt; do echo \"$f\"; done",
+        "printf 'hello\\n' | sed -n '1p' | awk '{print $1}'",
+        "python3 filter.py | head",
+        "echo $((1+2))",
+        "((1+2))",
+        "for ((i=0;i<3;i++)); do echo \"$i\"; done",
+        "[[ 1 -eq 1 ]] && test 2 -ge 1",
+        "test 0 -lt \"$value\"",
+        "[ $value -le 0 ]",
+        "[ $? -eq 0 ] && echo ok",
+        "[ $# -eq 0 ]",
+        "if [ \"$?\" -ne 0 ]; then echo failed; fi",
+        "[[ $? -eq 0 ]]",
+        "ruby -v",
+        "lua -v",
+        "perl -V",
+        "python3 -VV",
+        "node --test",
+        "[[ $value == name ]] && test -n \"$value\"",
+        "echo ${value:-default}",
+        "echo ${value:1:2} ${items[0]} ${items[@]}",
+        "GIT_PAGER=cat git log",
+        "GIT_PAGER= git log",
+        "GIT_PAGER='' git log",
+        "GIT_TERMINAL_PROMPT=0 git status",
+        "env GIT_PAGER=cat GIT_TERMINAL_PROMPT=0 git log",
+        "export GIT_PAGER=\"cat\" GIT_AUTHOR_NAME='Example User'; git status",
+        "GIT_COMMITTER_EMAIL=example@example.invalid git status",
+        "git push -u origin main",
+        "git fetch origin",
+        "git clone https://example.invalid/repo",
+        "git bisect good",
+        "git submodule status",
+        "git grep -neTODO",
+        "git apply --check patch.diff",
+        "git rebase main",
+        "ssh -o BatchMode=yes example.invalid",
+        "zip -T output.zip",
+        "sqlite3 test.db 'select 1'",
+        "pnpm run test",
+        "yarn test",
+    ];
+
+    for effect in [Effect::Ask, Effect::Deny] {
+        let policy = Policy::compile_rules(
+            dir.path(),
+            None,
+            Some(Preset::Workspace),
+            None,
+            &[Rule {
+                action: Action::Shell,
+                pattern: Some("printf review *".into()),
+                effect,
+            }],
+        )
+        .unwrap();
+        for command in opaque {
+            assert_eq!(policy.shell_effect(command), effect, "{command}");
+        }
+        for command in allowed {
+            assert_eq!(policy.shell_effect(command), Effect::Allow, "{command}");
+        }
     }
 }
 
@@ -519,6 +900,50 @@ async fn shell_cleans_restrictive_staging_directories_after_failure() {
     })).await;
     assert!(result.is_err());
     assert_eq!(fs::read_dir(staging.path()).unwrap().count(), 0);
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+#[tokio::test]
+async fn linux_shell_lists_mount_parents_and_supports_posix_semaphores() {
+    if !sandbox_present() {
+        return;
+    }
+    let workspace = tempfile::tempdir().unwrap();
+    let registry = Arc::new(registry(workspace.path(), Some(Preset::Workspace), &[]).with_shell());
+    let output = call(
+        &registry,
+        "shell",
+        json!({
+            "command": r#"
+            set -e
+            ls /
+            ls /run
+            find / -maxdepth 1
+            if command -v python3 >/dev/null; then
+                python3 -c 'import multiprocessing as m; m.Lock(); print("semaphore ready")'
+            else
+                echo "python3 unavailable"
+            fi
+        "#
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(output.starts_with("Exit status: 0\n"), "{output}");
+    assert!(output.contains("\n/workspace\n"), "{output}");
+    let required = std::env::var("ARGENTIC_REQUIRE_LANDLOCK").as_deref() == Ok("1");
+    if required {
+        assert!(
+            output.starts_with("Exit status: 0\nLandlock: applied\n"),
+            "{output}"
+        );
+    }
+    if Path::new("/usr/bin/python3").is_file() {
+        assert!(output.contains("semaphore ready"), "{output}");
+    }
 }
 
 #[cfg(all(

@@ -648,6 +648,7 @@ impl Executor {
                     Err(_) => (None, None),
                 };
             Some(Arc::new(review::ModelReviewer {
+                reasoning_effort: self.config.reviewer_effort(&model),
                 model,
                 model_name: name.into(),
                 provider,
