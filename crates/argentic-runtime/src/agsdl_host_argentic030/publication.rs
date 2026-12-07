@@ -40,7 +40,7 @@ impl Journal {
     }
 
     async fn record_intent(&self, planned_changes: i64) -> Result<bool> {
-        // Lazy schema creation must exclude native reads of shared-cache SQLite.
+        // Order lazy schema creation with native read snapshots and other writers.
         let _admission = self.admission.lock().await;
         let mut connection = self.writable_connection().await?;
         let mut tx = connection.begin_with("BEGIN IMMEDIATE").await?;

@@ -1004,8 +1004,8 @@ async fn begin_run_inspection(
     if lease.owner(&owner.system_start_id)? != *owner {
         return Err(refused());
     }
-    // Keep admission through the read snapshot. Shared-cache storage uses
-    // the common gate so a reader cannot form an upgrade cycle with a writer.
+    // Keep admission through the read snapshot to order it with lazy schema
+    // creation and other native writes.
     let gate = host
         .run_admission_lock(&owner.system_start_id)
         .lock_owned()

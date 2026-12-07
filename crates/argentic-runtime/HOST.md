@@ -1082,7 +1082,7 @@ reader and harness-specific codes pass through unchanged.
 | `CAPTURE_CHANGED`, `SOURCE_UNAVAILABLE` | The approved capture changed or can no longer be read. |
 | `CODEX_OPT_IN_REQUIRED`, `HARNESS_OPT_IN_REQUIRED` | The named harness needs explicit operator consent. |
 | `CONFLICT` | A cursor or revision is stale, or an idempotency key already belongs to a different payload. Refresh stale pages or use a new key for a new submission. |
-| `DRAIN_FAILED` | Stdio exhausted its disconnect drain attempts and exits with status 1. Reopen the data directory and inspect retained runs. |
+| `DRAIN_FAILED` | Stdio reached the disconnect drain deadline or exhausted its hard-error retries and exits with status 1. Reopen the data directory and inspect retained runs. |
 | `CORRELATION` | The request, stored identities or evidence disagree. |
 | `DELIVERY_BUSY`, `RUN_CAPACITY`, `START_BUSY` | The configured backlog, active run count or concurrent Start limit was reached. |
 | `HOST_CAPABILITY`, `UNSUPPORTED`, `UNSUPPORTED_EDITION` | A requested capability, source or edition is outside native support. |
@@ -1198,12 +1198,13 @@ retirement after a Stop or shutdown waiter deadline. Once shutdown starts,
 admissions stay closed and physical owners stay attached while drainage
 is in progress. On disconnect, the host refreshes the active run inventory if a
 concurrent Start changes it. Three successive inventory changes report
-`SHUTDOWN_ACTIVITY_UNSTABLE`. The CLI allows up to 10 seconds per attempt and keeps retrying attempts that
-only time out, since retirement can wait on engine deadlines such as a 60 s
-remote MCP call, for at most five minutes in total. After a hard error it
-retries twice, after 250 milliseconds and then one second. Retry errors
-carry `retryingDrain: true`. If all attempts fail, it emits a final
-`DRAIN_FAILED` record with `retryingDrain: false` and exits with status 1.
+`SHUTDOWN_ACTIVITY_UNSTABLE`. The CLI allows up to 10 seconds per attempt.
+It retries timeouts because retirement can wait on engine deadlines such as a
+60 s remote MCP call. After the first hard error it waits 250 milliseconds
+before retrying, and after the second it waits one second. Retry errors carry
+`retryingDrain: true`. At the five-minute deadline or after the third hard
+error, the CLI emits a final `DRAIN_FAILED` record with the cause and
+`retryingDrain: false`, then exits with status 1.
 Reopen the directory to fence old owners and inspect interrupted or
 uncertain work. Further Ctrl-C and Unix SIGTERM signals leave the bounded
 drain in progress.
@@ -1358,7 +1359,9 @@ committed Stop keeps its existing recovery rules.
 opens a new engine-only database or validates and upgrades an existing
 standalone database before fencing earlier owners. `sqlite::memory()` uses
 the same migration sequence in an independent in-memory pool with
-database-level locks.
+database-level locks. The bundled SQLite `memdb` VFS defaults to a 1 GiB limit
+per database. Writes that exceed it fail with `SQLITE_FULL`, reported by the
+runtime as `STORAGE`.
 Application-owned pools and Macro keep their own schema lifecycle.
 
 After a crash, an ordinary unfinished 0.4.0 run reports
@@ -1562,14 +1565,14 @@ checks above if the target host predates those tables.
 
 Standalone WAL storage maps each run to one of 64 admission locks. A run
 holds its lock through transaction acknowledgment and any native handoff.
-Stop, operator transitions, deliver, clock decisions, and work admission all
-use that same lock. Two runs on different shards can proceed independently
+Stop, Stop recovery, operator transitions, deliver, clock decisions, and work
+admission all use that same lock. Two runs on different shards can proceed independently
 when SQLite's writer is available. Start keeps the host-wide admission lock
 for request readback and capacity reservations, and SQLite enforces global
 Start entry identity. Shutdown locks Start admission, then the host-wide
 lock and all shards in index order for its consent snapshot. Retirement also
-drains generation leases before fencing the owners. Shared-cache in-memory
-storage uses one admission lock for reads and writes.
+drains generation leases before fencing the owners. In-memory pools use one
+admission lock to order native read snapshots and writes.
 
 SQLite commits still use `synchronous=FULL`. Each transition acknowledges
 its own commit before effects become claimable. WAL readers can overlap

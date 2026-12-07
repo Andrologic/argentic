@@ -2,8 +2,12 @@
 
 The runtime embeds SQLx 0.9 SQLite. File and in-memory pools execute the same
 queries and transactions. `sqlite::memory()` gives each pool its own SQLite
-`memdb` database with database-level locking. The pool keeps a connection open
-for its lifetime, and the bundled VFS defaults to a 1 GiB limit per database.
+`memdb` database with database-level locking. On `memdb`, a writer blocks new
+readers until commit and its commit waits for existing readers to finish,
+while WAL files allow readers and a writer to proceed concurrently. The pool
+keeps a connection open for its lifetime. The bundled VFS defaults to a 1 GiB
+limit per in-memory database. Writes past the limit fail with `SQLITE_FULL`,
+reported as `STORAGE`.
 
 ## Schema ownership
 

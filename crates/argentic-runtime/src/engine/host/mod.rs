@@ -78,7 +78,7 @@ pub struct HostState {
 struct EngineInner {
     incarnation: Mutex<Option<OwnedHost>>,
     admission: Arc<tokio::sync::Mutex<()>>,
-    // Shared-cache SQLite needs one gate. Standalone WAL storage can isolate
+    // Embedded hosts use one gate. Standalone WAL storage can isolate
     // run-local handoffs, including the time after the write transaction ends.
     run_admission: Option<Box<[Arc<tokio::sync::Mutex<()>>; 64]>>,
     flow: Arc<crate::engine::flow::FlowHost030>,
