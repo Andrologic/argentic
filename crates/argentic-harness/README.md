@@ -21,7 +21,8 @@ Create `providers.json` on the host.
     "local": {
       "protocol": "chat-completions",
       "baseUrl": "http://127.0.0.1:11434/v1",
-      "models": ["qwen3:8b"]
+      "models": ["qwen3:8b"],
+      "contextWindowTokens": 16384
     }
   }
 }
@@ -38,6 +39,12 @@ token. Set `reasoningCatalog` when the provider ID differs from the catalogue
 name. Preflight checks the host-configured catalogue. The first provider
 request happens when the work starts.
 
+Set `contextWindowTokens` to the context length actually loaded on the server.
+The example assumes an Ollama `num_ctx` of 16,384. Ollama can silently truncate
+history when the request exceeds its context length. The harness uses the
+configured window to compact before sending. A provider rejection that
+identifies an oversized prompt can also trigger a retry with compacted history.
+
 For Claude Messages and OpenAI Responses, a single host can configure both
 protocols.
 
@@ -48,8 +55,7 @@ protocols.
       "protocol": "anthropic-messages",
       "baseUrl": "https://api.anthropic.com",
       "apiKeyEnv": "ANTHROPIC_API_KEY",
-      "models": ["claude-sonnet-4-6#work"],
-      "promptCaching": true
+      "models": ["claude-sonnet-4-6#work"]
     },
     "openai": {
       "protocol": "openai-responses",
@@ -63,16 +69,21 @@ protocols.
 ```
 
 - `anthropic-messages` appends `/v1/messages` and uses the key as `x-api-key`.
-  Set `promptCaching: true` to mark the end of the tools and system prefix
-  for Anthropic's ephemeral cache. It defaults to `false`. Prompt usage
-  includes uncached input, cache reads and cache creation.
+  Ephemeral prompt caching is on by default. The harness places up to three
+  breakpoints at the end of the tools and system prefix and on the two most
+  recent user-side messages, including tool results. Set `promptCaching: false`
+  for servers that lack support. Prompt usage includes uncached input, cache
+  reads and cache creation. [Anthropic prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching)
 - `openai-responses` appends `/responses` and uses the key as a bearer token.
   Requests use `store: false` and ask for encrypted reasoning. The harness
-  replays encrypted reasoning items and completed output items with each
-  subsequent request. Cached tokens, if reported, are already included in
-  the input total. Responses requires `maxOutputTokens` and
+  sends conversation history, encrypted reasoning and completed output items
+  on each request. Set `promptCacheKey` to a stable, non-sensitive identifier of
+  up to 64 bytes when requests share a prefix and the endpoint supports the key.
+  This works with stateless replay. Cached tokens, if reported, are included
+  in the input total. Responses requires `maxOutputTokens` and
   `maxTotalTokens` of at least 16. The work stops at the token limit if
   fewer than 16 tokens remain before another request.
+  [OpenAI prompt caching](https://developers.openai.com/api/docs/guides/prompt-caching)
 
 Messages requires the `anthropic` reasoning catalogue, even when the provider
 uses an alias. For listed Claude models, `low`, `medium` and `high` request
@@ -87,16 +98,30 @@ Responses defaults to the `openai` reasoning catalogue and sends the selected
 effort as `reasoning.effort`. GPT-5.4 supports `none`.
 [OpenAI GPT-5.4 model documentation](https://developers.openai.com/api/docs/models/gpt-5.4)
 
-HTTP 429 and 5xx responses and connection failures that leave delivery
-confirmed unsent can be retried within the turn's time and byte limits.
-A transient error event can also be retried before any output has been
-emitted. After output, the error ends the turn. The Host remembers a
-provider's explicit effort rejection for the rest of the work attempt.
+For Chat Completions, set `reasoningReplay` to `"reasoning_content"` or
+`"reasoning"` to send back assistant reasoning in that field. Use the field
+expected by the endpoint, for example `"reasoning_content"` for DeepSeek
+thinking with tools. It defaults to `"off"`. `modelReasoningReplay` maps an exact
+entry in `models`, including its variant suffix, to an override. A model can
+override a provider-wide mode with `"off"`. [DeepSeek thinking mode](https://api-docs.deepseek.com/guides/thinking_mode/)
+
+Set `streamIdleTimeoutMs` on any provider to change the maximum wait between
+response body fragments. It defaults to 300,000 ms. `maxTurnMs` covers the
+whole turn, including initial connection, retries and stream reads. Before
+the first decoded chunk, transient HTTP 429 and 5xx responses, disconnects,
+idle timeouts and transient stream errors can be retried up to six times
+within that deadline and the request and response budgets. Exponential backoff
+starts at 500 ms with jitter and honors longer `Retry-After` delays. After the
+first chunk, the provider reports a retryable interruption to the loop.
+The Host remembers a provider's explicit effort rejection for the rest of the
+work attempt.
 
 The offline tests in `tests/chat_completions.rs` and
-`tests/provider_protocols.rs` use hand-built HTTP and SSE messages served
-over loopback. They contain synthetic credentials and text, and require no
-provider account.
+`tests/provider_protocols.rs` use loopback HTTP. Synthetic SSE fixtures
+cover OpenAI Chat Completions and Responses, Anthropic Messages, and Chat
+Completions streams modeled on llama.cpp, LM Studio, Ollama and vLLM.
+Decoder tests vary the byte boundaries independently of HTTP. These tests
+require no provider account.
 
 Save this document as `read.json`.
 

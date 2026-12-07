@@ -149,9 +149,9 @@ const STOP: &[u8] = b"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"fini
 async fn assembles_tool_deltas_and_accepts_unknown_frame_fields() {
     let mock = Mock::start(vec![(StatusCode::OK, None, vec![
         b"\xef\xbb\xbf: heartbeat\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"caf\xc3",
-        b"\xa9\",\"tool_calls\":[{\"index\":0,\"id\":\"call_",
+        b"\xa9\",\"tool_calls\":[{\"index\":0,\"id\":\"call_17",
         b"\",\"function\":{\"name\":\"re\",\"arguments\":\"{\\\"pa\"}}]}}], \"unknown\":true}\r",
-        b"\n\r\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"17\",\"function\":{\"name\":\"ad\",\"arguments\":\"th\\\":\\\"x.txt\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\r\r",
+        b"\n\r\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"different\",\"function\":{\"name\":\"read\",\"arguments\":\"th\\\":\\\"x.txt\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\r\r",
         b"data: {\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":9},\n",
         b"data: \"ignored\":null}\n\ndata: [DONE]\n\n",
     ])]).await;
@@ -235,13 +235,23 @@ async fn retries_429_after_retry_after_and_transient_5xx() {
 
 #[tokio::test]
 async fn a_truncated_stream_cannot_return_a_completed_tool_call() {
-    let mock = Mock::start(vec![(StatusCode::OK, None, vec![
-        b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]}}]}\n\n",
-    ])]).await;
-    let result = mock.request(None).await;
-    assert!(
-        matches!(result, Err(ProviderError::Invalid(message)) if message.contains("finish reason"))
+    let mock = Mock::start(vec![
+        (StatusCode::OK, None, vec![
+            b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]}}]}\n\n",
+        ]),
+        (StatusCode::OK, None, vec![STOP]),
+    ]).await;
+    assert_eq!(
+        mock.request(None).await.unwrap(),
+        [
+            Chunk::Text("ok".into()),
+            Chunk::End {
+                finish: Finish::Stop,
+                usage: None
+            },
+        ]
     );
+    assert_eq!(mock.requests.lock().unwrap().len(), 2);
 }
 
 #[tokio::test]
@@ -375,7 +385,8 @@ async fn turn_deadline_covers_retry_delays_and_keepalive_bodies() {
                     .unwrap(),
                 None,
             )
-            .unwrap(),
+            .unwrap()
+            .with_stream_idle_timeout(Duration::from_millis(100)),
         ),
         requests: Log::default(),
         server,
@@ -419,8 +430,15 @@ async fn http_and_sse_errors_redact_provider_supplied_content() {
     .await;
     let http = mock.request(None).await.unwrap_err();
     let sse = mock.request(None).await.unwrap_err();
-    let invalid = mock.request(None).await.unwrap_err();
-    for error in [&http, &sse, &invalid] {
+    let result = mock.request(None).await.unwrap();
+    assert_eq!(
+        result,
+        [Chunk::End {
+            finish: Finish::Stop,
+            usage: None
+        }]
+    );
+    for error in [&http, &sse] {
         assert!(!format!("{error} {error:?}").contains(SECRET));
     }
     assert!(matches!(http, ProviderError::Http { status: 401, .. }));
@@ -544,6 +562,54 @@ async fn retries_connection_refused_only_after_marking_delivery_unsent() {
     server.abort();
     assert_eq!(output[0], Chunk::Text("done".into()));
     assert_eq!(delivery.status(), DeliveryStatus::Accepted);
+}
+
+#[tokio::test]
+async fn retries_connection_reset_before_headers_without_claiming_delivery_failed() {
+    use tokio::io::AsyncReadExt;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut bytes = [0; 1024];
+        assert!(socket.read(&mut bytes).await.unwrap() > 0);
+        socket.set_zero_linger().unwrap();
+        drop(socket);
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async { StatusCode::FORBIDDEN }),
+        );
+        axum::serve(listener, app).await.unwrap();
+    });
+    let mock = Mock {
+        client: Arc::new(
+            ChatCompletions::new(
+                "openai",
+                format!("http://{addr}/v1/chat/completions")
+                    .parse()
+                    .unwrap(),
+                None,
+            )
+            .unwrap(),
+        ),
+        requests: Log::default(),
+        server,
+    };
+    let delivery = DeliveryProgress::default();
+    let error = mock
+        .request_with_delivery(
+            None,
+            TurnLimits {
+                timeout: Duration::from_secs(5),
+                ..TurnLimits::default()
+            },
+            delivery.clone(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ProviderError::Http { status: 403, .. }));
+    assert_eq!(delivery.status(), DeliveryStatus::Uncertain);
 }
 
 #[tokio::test]

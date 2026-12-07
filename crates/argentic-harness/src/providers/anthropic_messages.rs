@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use reqwest::{header::HeaderName, Url};
@@ -7,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     emit_items,
-    http::{rejects_effort, secret, DecodeError, Events, HttpStream},
+    http::{secret, DecodeError, Events, HttpStream},
     invalid, reasoning_capability, wire_index, wire_str, Chunk, Finish, HttpClient, Message,
     ModelName, Provider, ProviderError, ProviderStream, ReasoningCapability, Replay, Request,
     ToolCall, ToolChoice, Usage, WireFormat,
@@ -50,8 +53,13 @@ impl AnthropicMessages {
             http,
             provider: provider.into(),
             reasoning_catalog: Self::REASONING_CATALOG.into(),
-            prompt_caching: false,
+            prompt_caching: true,
         })
+    }
+
+    pub fn with_stream_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.http.idle_timeout = timeout;
+        self
     }
 
     pub fn with_prompt_caching(mut self, enabled: bool) -> Self {
@@ -113,7 +121,7 @@ impl Provider for AnthropicMessages {
                     replay,
                     ..
                 } => {
-                    let content = replay
+                    let mut content = replay
                         .as_ref()
                         .and_then(|replay| {
                             replay.items(WireFormat::Anthropic, request.model, calls)
@@ -129,6 +137,11 @@ impl Provider for AnthropicMessages {
                             }));
                             content
                         });
+                    for block in &mut content {
+                        if let Some(fields) = block.as_object_mut() {
+                            fields.remove("cache_control");
+                        }
+                    }
                     (true, content)
                 }
             };
@@ -150,6 +163,18 @@ impl Provider for AnthropicMessages {
             // Anthropic orders tools before system blocks. One breakpoint covers both.
             if let Some(last) = system.last_mut().or_else(|| tools.last_mut()) {
                 last["cache_control"] = json!({"type":"ephemeral"});
+            }
+            // The previous user-side breakpoint preserves a cache hit when
+            // more than 20 blocks were appended since the previous request.
+            for (_, content) in messages
+                .iter_mut()
+                .rev()
+                .filter(|(assistant, _)| !*assistant)
+                .take(2)
+            {
+                if let Some(last) = content.last_mut() {
+                    last["cache_control"] = json!({"type":"ephemeral"});
+                }
             }
         }
 
@@ -330,16 +355,7 @@ impl Events for MessagesEvents {
                 }
             }
             "message_stop" => return Ok(true),
-            "error" => {
-                let error = &event["error"];
-                return Err(DecodeError::Remote {
-                    rejects_effort: rejects_effort(&error.to_string()),
-                    retryable: matches!(
-                        error["type"].as_str(),
-                        Some("overloaded_error" | "rate_limit_error")
-                    ),
-                });
-            }
+            "error" => return Err(DecodeError::remote(&event["error"])),
             _ => {}
         }
         Ok(false)
@@ -351,10 +367,14 @@ impl Events for MessagesEvents {
         terminal: bool,
         model: &ModelName,
     ) -> Result<(), ProviderError> {
+        if !terminal {
+            return Err(ProviderError::interrupted(
+                "Messages stream ended without message_stop",
+            ));
+        }
         let finish = self
             .finish
-            .filter(|_| terminal)
-            .ok_or_else(|| invalid("Messages stream ended without message_stop and stop_reason"))?;
+            .ok_or_else(|| invalid("Messages stream ended without stop_reason"))?;
         let cache_read_tokens = self.usage["cache_read_input_tokens"].as_u64().unwrap_or(0);
         let cache_creation_tokens = self.usage["cache_creation_input_tokens"]
             .as_u64()
@@ -415,5 +435,34 @@ impl Events for MessagesEvents {
                 items,
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::providers::http::tests::check_decoding_across_partitions;
+
+    #[test]
+    fn messages_fixture_decodes_across_arbitrary_partitions() {
+        let chunks = check_decoding_across_partitions::<MessagesEvents>(include_bytes!(
+            "../../tests/fixtures/providers/anthropic-messages.sse"
+        ));
+        assert_eq!(chunks[0], Chunk::Reasoning("Lire le mémo.".into()));
+        assert!(matches!(&chunks[1], Chunk::ToolCall(call)
+            if call.id == "toolu_fixture" && call.arguments == r#"{"path":"mémo.txt"}"#));
+        assert!(matches!(&chunks[2], Chunk::Replay(_)));
+        assert_eq!(
+            chunks[3],
+            Chunk::End {
+                finish: Finish::ToolCalls,
+                usage: Some(Usage {
+                    prompt_tokens: 3110,
+                    completion_tokens: 22,
+                    cache_read_tokens: 2048,
+                    cache_creation_tokens: 1024,
+                })
+            }
+        );
     }
 }

@@ -1,13 +1,16 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::{
+    collections::{BTreeMap, HashSet, VecDeque},
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use reqwest::{header::AUTHORIZATION, Url};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    http::{bearer, rejects_effort, DecodeError, Events, HttpStream, MAX_EVENT_BYTES},
+    http::{bearer, DecodeError, Events, HttpStream, MAX_EVENT_BYTES},
     Chunk, Finish, HttpClient, Message, ModelName, Provider, ProviderError, ProviderStream,
     Request, ToolCall, ToolChoice, Usage,
 };
@@ -15,6 +18,27 @@ use super::{
 pub struct ChatCompletions {
     http: HttpStream,
     provider: String,
+    reasoning_replay: ReasoningReplay,
+}
+
+/// Which field to use when replaying an assistant's reasoning.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningReplay {
+    #[default]
+    Off,
+    ReasoningContent,
+    Reasoning,
+}
+
+impl ReasoningReplay {
+    fn field(self) -> Option<&'static str> {
+        match self {
+            Self::Off => None,
+            Self::ReasoningContent => Some("reasoning_content"),
+            Self::Reasoning => Some("reasoning"),
+        }
+    }
 }
 
 impl ChatCompletions {
@@ -37,7 +61,18 @@ impl ChatCompletions {
         Ok(Self {
             http: HttpStream::new(endpoint, bearer(api_key)?, AUTHORIZATION, client)?,
             provider: provider.into(),
+            reasoning_replay: ReasoningReplay::Off,
         })
+    }
+
+    pub fn with_stream_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.http.idle_timeout = timeout;
+        self
+    }
+
+    pub fn with_reasoning_replay(mut self, replay: ReasoningReplay) -> Self {
+        self.reasoning_replay = replay;
+        self
     }
 
     /// The host creates a fresh provider for every work attempt.
@@ -61,7 +96,9 @@ impl Provider for ChatCompletions {
         }
         let mut body = json!({
             "model": request.model.model(),
-            "messages": request.messages.iter().map(message_json).collect::<Vec<_>>(),
+            "messages": request.messages.iter()
+                .map(|message| message_json(message, self.reasoning_replay))
+                .collect::<Vec<_>>(),
             "max_completion_tokens": request.max_output_tokens,
             "stream": true,
             "stream_options": { "include_usage": true }
@@ -88,15 +125,23 @@ impl Provider for ChatCompletions {
     }
 }
 
-fn message_json(message: &Message) -> Value {
+fn message_json(message: &Message, reasoning_replay: ReasoningReplay) -> Value {
     match message {
         Message::System(text) => json!({"role":"system","content":text}),
         Message::User(text) => json!({"role":"user","content":text}),
         Message::Tool { call_id, content } => {
             json!({"role":"tool","tool_call_id":call_id,"content":content})
         }
-        Message::Assistant { text, calls, .. } => {
+        Message::Assistant {
+            text,
+            calls,
+            reasoning,
+            ..
+        } => {
             let mut message = json!({"role":"assistant","content":text});
+            if let Some(field) = reasoning_replay.field() {
+                message[field] = json!(reasoning);
+            }
             if !calls.is_empty() {
                 message["tool_calls"] = json!(calls.iter().map(|call| json!({
                     "id":call.id,"type":"function","function":{"name":call.name,"arguments":call.arguments}
@@ -109,9 +154,8 @@ fn message_json(message: &Message) -> Value {
 
 #[derive(Deserialize)]
 struct Frame {
-    #[serde(default)]
-    choices: Vec<Choice>,
-    usage: Option<Usage>,
+    choices: Option<Vec<Choice>>,
+    usage: Option<Value>,
     error: Option<Value>,
     #[serde(default)]
     done: bool,
@@ -129,14 +173,15 @@ struct Choice {
 struct Delta {
     content: Option<String>,
     refusal: Option<String>,
-    #[serde(alias = "reasoning")]
     reasoning_content: Option<String>,
+    reasoning: Option<String>,
+    reasoning_text: Option<String>,
     tool_calls: Option<Vec<CallDelta>>,
 }
 
 #[derive(Deserialize)]
 struct CallDelta {
-    index: u32,
+    index: Option<u32>,
     id: Option<String>,
     #[serde(rename = "type")]
     kind: Option<String>,
@@ -156,9 +201,28 @@ struct Accumulator {
     finish: Option<Finish>,
     refused: bool,
     call_bytes: usize,
+    previous_synthetic_ids: HashSet<String>,
 }
 
+const SYNTHETIC_ID_PREFIX: &str = "call_argentic_";
+
 impl Events for Accumulator {
+    fn for_messages(messages: &[Message]) -> Self {
+        Self {
+            previous_synthetic_ids: messages
+                .iter()
+                .filter_map(|message| match message {
+                    Message::Assistant { calls, .. } => Some(calls),
+                    _ => None,
+                })
+                .flatten()
+                .filter(|call| call.id.starts_with(SYNTHETIC_ID_PREFIX))
+                .map(|call| call.id.clone())
+                .collect(),
+            ..Self::default()
+        }
+    }
+
     fn frame(&mut self, data: &str, output: &mut VecDeque<Chunk>) -> Result<bool, DecodeError> {
         if data == "[DONE]" {
             return Ok(true);
@@ -166,15 +230,17 @@ impl Events for Accumulator {
         let frame: Frame = serde_json::from_str(data)
             .map_err(|_| ProviderError::Invalid("Invalid SSE JSON".into()))?;
         if let Some(error) = frame.error {
-            return Err(DecodeError::Remote {
-                rejects_effort: rejects_effort(&error.to_string()),
-                retryable: false,
-            });
+            return Err(DecodeError::remote(&error));
         }
-        if let Some(usage) = frame.usage {
+        if let Some(usage) = frame.usage.as_ref().and_then(parse_usage) {
             self.usage = Some(usage);
         }
-        if let Some(choice) = frame.choices.into_iter().find(|choice| choice.index == 0) {
+        if let Some(choice) = frame
+            .choices
+            .into_iter()
+            .flatten()
+            .find(|choice| choice.index == 0)
+        {
             if let Some(delta) = choice.delta {
                 if let Some(text) = delta.content.filter(|text| !text.is_empty()) {
                     output.push_back(Chunk::Text(text));
@@ -183,31 +249,38 @@ impl Events for Accumulator {
                     self.refused = true;
                     output.push_back(Chunk::Text(text));
                 }
-                if let Some(reasoning) = delta.reasoning_content.filter(|text| !text.is_empty()) {
+                if let Some(reasoning) = [
+                    delta.reasoning_content,
+                    delta.reasoning,
+                    delta.reasoning_text,
+                ]
+                .into_iter()
+                .flatten()
+                .find(|text| !text.is_empty())
+                {
                     output.push_back(Chunk::Reasoning(reasoning));
                 }
-                for call in delta.tool_calls.into_iter().flatten() {
-                    if call.index >= 128
-                        || call.kind.as_deref().is_some_and(|kind| kind != "function")
-                    {
+                for (position, call) in delta.tool_calls.into_iter().flatten().enumerate() {
+                    let index = call.index.unwrap_or(position as u32);
+                    if index >= 128 || call.kind.as_deref().is_some_and(|kind| kind != "function") {
                         return Err(ProviderError::Invalid(
                             "Unsupported tool call index or type".into(),
                         )
                         .into());
                     }
-                    let (id, name, arguments) = self.calls.entry(call.index).or_default();
-                    if let Some(part) = call.id {
-                        id.push_str(&part);
-                        self.call_bytes += part.len();
+                    let (id, name, arguments) = self.calls.entry(index).or_default();
+                    if let Some(value) = call.id.filter(|_| id.is_empty()) {
+                        self.call_bytes += value.len();
+                        *id = value;
                     }
                     if let Some(function) = call.function {
-                        for (part, target) in
-                            [(function.name, name), (function.arguments, arguments)]
-                        {
-                            if let Some(part) = part {
-                                self.call_bytes += part.len();
-                                target.push_str(&part);
-                            }
+                        if let Some(value) = function.name.filter(|name| !name.is_empty()) {
+                            self.call_bytes = self.call_bytes - name.len() + value.len();
+                            *name = value;
+                        }
+                        if let Some(part) = function.arguments {
+                            self.call_bytes += part.len();
+                            arguments.push_str(&part);
                         }
                     }
                     if self.call_bytes > MAX_EVENT_BYTES {
@@ -217,13 +290,24 @@ impl Events for Accumulator {
                     }
                 }
             }
-            if let Some(reason) = choice.finish_reason {
+            if let Some(reason) = choice.finish_reason.filter(|reason| !reason.is_empty()) {
                 self.finish = Some(match reason.as_str() {
-                    "stop" => Finish::Stop,
                     "tool_calls" => Finish::ToolCalls,
                     "length" | "max_output_tokens" => Finish::Length,
                     "content_filter" => Finish::Filtered,
-                    _ => return Err(ProviderError::Invalid("Unknown finish reason".into()).into()),
+                    "network_error" => {
+                        return Err(ProviderError::interrupted(
+                            "Provider reported a network error",
+                        )
+                        .into());
+                    }
+                    "error" => {
+                        return Err(ProviderError::Invalid(
+                            "Provider reported an unsuccessful completion".into(),
+                        )
+                        .into());
+                    }
+                    _ => Finish::Stop,
                 });
             }
         }
@@ -233,37 +317,156 @@ impl Events for Accumulator {
     fn end(
         &mut self,
         output: &mut VecDeque<Chunk>,
-        _: bool,
+        terminal: bool,
         _: &ModelName,
     ) -> Result<(), ProviderError> {
-        let finish = self
-            .finish
-            .ok_or_else(|| ProviderError::Invalid("Stream ended without a finish reason".into()))?;
+        let finish = self.finish.ok_or_else(|| {
+            if terminal {
+                ProviderError::Invalid("Stream ended without a finish reason".into())
+            } else {
+                ProviderError::interrupted("Stream ended without a finish reason")
+            }
+        })?;
         let finish = if self.refused && matches!(finish, Finish::Stop | Finish::ToolCalls) {
             Finish::Filtered
+        } else if finish == Finish::Stop && !self.calls.is_empty() {
+            Finish::ToolCalls
         } else {
             finish
         };
-        let mut ids = std::collections::HashSet::new();
-        for (id, name, arguments) in std::mem::take(&mut self.calls).into_values() {
-            if matches!(finish, Finish::Length | Finish::Filtered) {
-                break;
+        if finish == Finish::ToolCalls {
+            let mut ids = HashSet::new();
+            for (id, name, _) in self.calls.values() {
+                if name.is_empty() || (!id.is_empty() && !ids.insert(id.clone())) {
+                    return Err(ProviderError::Invalid(
+                        "Incomplete or duplicate tool call".into(),
+                    ));
+                }
             }
-            if id.is_empty() || name.is_empty() || !ids.insert(id.clone()) {
+            ids.extend(std::mem::take(&mut self.previous_synthetic_ids));
+            let mut calls = Vec::with_capacity(self.calls.len());
+            for (index, (mut id, name, arguments)) in std::mem::take(&mut self.calls) {
+                if id.is_empty() {
+                    let base = format!("{SYNTHETIC_ID_PREFIX}{index}");
+                    id = base.clone();
+                    let mut suffix = 1;
+                    while !ids.insert(id.clone()) {
+                        id = format!("{base}_{suffix}");
+                        suffix += 1;
+                    }
+                    self.call_bytes += id.len();
+                }
+                calls.push(ToolCall {
+                    id,
+                    name,
+                    arguments,
+                });
+            }
+            if self.call_bytes > MAX_EVENT_BYTES {
                 return Err(ProviderError::Invalid(
-                    "Incomplete or duplicate tool call".into(),
+                    "Tool call batch exceeds 1 MiB".into(),
                 ));
             }
-            output.push_back(Chunk::ToolCall(ToolCall {
-                id,
-                name,
-                arguments,
-            }));
+            output.extend(calls.into_iter().map(Chunk::ToolCall));
         }
         output.push_back(Chunk::End {
             finish,
             usage: self.usage,
         });
+        Ok(())
+    }
+}
+
+fn parse_usage(usage: &Value) -> Option<Usage> {
+    Some(Usage {
+        prompt_tokens: usage["prompt_tokens"].as_u64()?,
+        completion_tokens: usage["completion_tokens"].as_u64()?,
+        cache_read_tokens: usage["prompt_tokens_details"]["cached_tokens"]
+            .as_u64()
+            .or_else(|| usage["cache_read_tokens"].as_u64())
+            .unwrap_or(0),
+        cache_creation_tokens: usage["cache_creation_tokens"].as_u64().unwrap_or(0),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::providers::http::tests::check_decoding_across_partitions;
+
+    #[test]
+    fn chat_fixtures_decode_across_arbitrary_partitions() {
+        let fixtures = [
+            (
+                include_bytes!("../../tests/fixtures/providers/openai-chat.sse").as_slice(),
+                "call_openai",
+                1300,
+                1024,
+            ),
+            (
+                include_bytes!("../../tests/fixtures/providers/llama-cpp.sse").as_slice(),
+                "call_llama",
+                45,
+                0,
+            ),
+            (
+                include_bytes!("../../tests/fixtures/providers/lm-studio.sse").as_slice(),
+                "call_lm",
+                39,
+                0,
+            ),
+            (
+                include_bytes!("../../tests/fixtures/providers/ollama.sse").as_slice(),
+                "call_ollama",
+                77,
+                0,
+            ),
+            (
+                include_bytes!("../../tests/fixtures/providers/vllm.sse").as_slice(),
+                "call_argentic_0",
+                152,
+                0,
+            ),
+        ];
+        for (fixture, id, prompt_tokens, cached_tokens) in fixtures {
+            let chunks = check_decoding_across_partitions::<Accumulator>(fixture);
+            assert_eq!(chunks.len(), 3);
+            assert!(matches!(&chunks[1], Chunk::ToolCall(call)
+                if call.id == id && call.name == "read" && call.arguments == r#"{"path":"mémo.txt"}"#));
+            assert!(
+                matches!(chunks[2], Chunk::End { finish: Finish::ToolCalls, usage: Some(usage) }
+                if usage.prompt_tokens == prompt_tokens && usage.cache_read_tokens == cached_tokens)
+            );
+        }
+    }
+
+    #[test]
+    fn synthetic_ids_avoid_conflicts_with_real_and_previously_synthesized_ids(
+    ) -> Result<(), ProviderError> {
+        let history = [Message::Assistant {
+            text: String::new(),
+            reasoning: String::new(),
+            calls: vec![ToolCall {
+                id: "call_argentic_0".into(),
+                name: "read".into(),
+                arguments: "{}".into(),
+            }],
+            replay: None,
+        }];
+        let mut events = Accumulator::for_messages(&history);
+        let mut chunks = VecDeque::new();
+        assert!(events
+            .frame(
+                r#"{"choices":[{"delta":{"tool_calls":[
+            {"index":0,"function":{"name":"read","arguments":"{}"}},
+            {"index":1,"id":"call_argentic_0_1","function":{"name":"read","arguments":"{}"}}
+        ]},"finish_reason":"eos"}]}"#,
+                &mut chunks,
+            )
+            .is_ok());
+        events.end(&mut chunks, true, &"fixture/model".parse()?)?;
+        assert!(matches!(&chunks[0], Chunk::ToolCall(call) if call.id == "call_argentic_0_2"));
+        assert!(matches!(&chunks[1], Chunk::ToolCall(call) if call.id == "call_argentic_0_1"));
         Ok(())
     }
 }

@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Argentic provider streams enforce a configurable idle timeout and retry
+  transient failures before the first chunk with jittered backoff and
+  `Retry-After` support. Mid-stream disconnects and transient errors report a
+  typed interruption to the loop. More compatible endpoints now report
+  oversized prompts as context overflow.
+- Chat Completions now tolerates repeated tool-call metadata, missing call IDs
+  and unfamiliar finish reasons. Configurable reasoning replay supports models
+  that expect their reasoning back in tool workflows. Anthropic prompt caching
+  is enabled by default with rolling conversation breakpoints, and Responses
+  accepts an optional prompt cache key for stateless requests.
 - An Argentic agent whose visible text makes the work stop (for example
   `OUTPUT_LIMIT` when the work journal is full) now ends its provider attempt
   at once. The tool calls of that response no longer run.
