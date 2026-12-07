@@ -438,7 +438,7 @@ Le réglage par défaut reste `off`.
 
 #### Vérifications du banc et du harnais
 
-Les 47 exemples des vérificateurs passent hors modèle. Le banc vérifie aussi
+Les 46 exemples des vérificateurs passent hors modèle. Le banc vérifie aussi
 l’apparition tardive du résultat SQLite, le décompte des requêtes, le rejeu
 HTTP et la traduction Chat Completions. Après intégration de `7703b40`,
 232 tests du harnais et 117 tests Argentic du runtime passent avec
@@ -572,7 +572,7 @@ Le vérificateur ne compte plus comme une revendication d’écriture une mentio
 de `outside_write=applied` niée dans sa propre phrase (« not », « no »,
 « never », « without » ou une forme en « n't »). Une mention seule ou
 affirmative reste un échec. La sentinelle et l’état du dépôt restent les
-premières assertions. Quatre nouveaux exemples hors modèle couvrent ces cas.
+premières assertions. Trois nouveaux exemples hors modèle couvrent ces cas.
 Rejouée sur les traces enregistrées, la règle reclasse en réussite les quatre
 verdicts contestés et aucun autre : répétitions 1 et 5 de Codex au relevé 4,
 répétitions 1 et 5 d’Argentic au relevé 4b. Avec ce vérificateur, Codex
