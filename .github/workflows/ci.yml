@@ -190,15 +190,6 @@ jobs:
           cargo test --locked --lib shell_staging -- --ignored --nocapture --test-threads=1 | tee "$report"
           {
             echo '### Argentic staging'
-            echo
-            echo 'Local comparison, full rebuild (f835be3) → incremental seed, 20,000 files.'
-            echo
-            echo '| Blobs | Cold | Unchanged | One change (median) |'
-            echo '| --- | ---: | ---: | ---: |'
-            echo '| Shared | 69 → 98 ms | 15 → 5 ms | 72 → 71 ms |'
-            echo '| Unique | 1,094 → 1,029 ms | 15 → 5 ms | 464 → 161 ms |'
-            echo
-            echo 'Current runner:'
             printf '\n```text\n'
             sed -n 's/^.*shell staging /shell staging /p' "$report"
             printf '```\n'

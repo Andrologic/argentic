@@ -204,12 +204,15 @@ editing, testing and correcting a result. `maxOutputTokens` defaults to 16,384
 per response. A configured context window and the remaining work budget
 can lower this allowance. The model catalog caps DeepSeek Chat and Claude
 3.5 Haiku at 8,192 output tokens, and GPT-4 Turbo and GPT-3.5 Turbo at 4,096.
-If the provider identifies an excessive output limit, Argentic retries once
-in the same turn. When the error includes the context window and prompt size,
-Argentic subtracts the prompt size and reserves a small margin. For an
-output-only error without a usable ceiling, Argentic uses 4,096 tokens or
-half the rejected allowance, whichever is lower. Later turns in the work
-keep the lower ceiling.
+If the provider rejects the requested output limit, Argentic retries once
+in the same turn and keeps the lower ceiling for later turns. When the error
+gives no usable ceiling, Argentic uses 4,096 tokens or half the rejected
+allowance, whichever is lower. A context error with a window and prompt size
+caps only the retry at the reported remaining room minus a small margin,
+if enough room remains. Without a configured or previously reported window,
+a request near the model's limit can be rejected before Argentic can reduce
+output or compact history. That rejected attempt counts toward
+`maxProviderRequests`.
 
 At 32,000 input tokens and 16,384 output tokens per turn, 96 turns can use
 about 4.6 million tokens before summaries and retries. Larger prompts can
@@ -570,8 +573,19 @@ special files and multiply linked files. Staging shares the confined
 `.ignore`, `.gitignore` and `.git/info/exclude` matcher with
 [direct tools](#direct-tools). The host freezes these rules at staging
 time and uses them during budget sampling and publication. Skipped rule
-files appear in the tool results. Exhausted matching work or time aborts
-the shell call.
+files appear in the tool results. Shell rule files can be up to 1 MiB each,
+subject to `shellStageFileMiB`, with no per-file rule-count or rule-length
+limit. Across a root, staging reads at most 4,096 rule files and 16 MiB of
+rules and compiles at most 524,288 rule lines. Direct tools use their own
+smaller rule and scan limits.
+
+The shell scales matching work with `shellStageEntries` and the largest
+active rule chain, up to 128 million work units and five seconds spent
+matching per walk. Staging and publication stop their walks when a path
+cannot be classified and report the cutoff. Publication skips deletions
+when its walk stops early. During budget sampling,
+unclassified paths count against both the workspace and excluded-path
+budgets.
 
 Shell staging includes readable dotfiles by default. Allowable `.env`
 and `.env.*` bypass the ignore files and remain subject to ordinary path

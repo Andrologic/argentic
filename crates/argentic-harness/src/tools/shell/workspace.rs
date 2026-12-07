@@ -47,6 +47,8 @@ pub(super) struct StagedFile {
 pub(super) struct Notices {
     items: Vec<String>,
     ignore: Option<String>,
+    staging_cutoff: Option<&'static str>,
+    publication_cutoff: Option<&'static str>,
     unlisted: usize,
     discarded: usize,
     removed_directories: usize,
@@ -95,6 +97,18 @@ impl Notices {
         }
         if let Some(ignore) = &self.ignore {
             let _ = writeln!(text, "Shell workspace root {root}, {ignore}");
+        }
+        if let Some(reason) = self.staging_cutoff {
+            let _ = writeln!(
+                text,
+                "Shell workspace root {root}, staging stopped at {reason}. Remaining paths were omitted."
+            );
+        }
+        if let Some(reason) = self.publication_cutoff {
+            let _ = writeln!(
+                text,
+                "Shell workspace root {root}, publication stopped at {reason}. Remaining paths and deletions were omitted."
+            );
         }
         for item in &self.items {
             let _ = writeln!(text, "Shell workspace root {root}, skipped {item}");
@@ -150,11 +164,12 @@ impl Snapshot {
             ));
         }
         let staging = tempfile::tempdir_in(staging_parent)?;
-        let mut excludes = Excludes::new(&limits.excludes)?;
+        let mut excludes = Excludes::new(&limits.excludes, limits.stage_entries)?;
+        ignore_files.use_shell_limits(limits.stage_file_bytes);
         let mut notices = Notices::default();
         let mut directories = BTreeMap::new();
         let mut incomplete_directories = BTreeSet::new();
-        let original = std::thread::scope(|scope| {
+        let (original, cutoff) = std::thread::scope(|scope| {
             let workers = std::thread::available_parallelism()
                 .map_or(1, usize::from)
                 .min(4);
@@ -229,7 +244,7 @@ impl Snapshot {
                 Entry::File(file, opened, parent) => send
                     .send((path.to_owned(), file, opened, parent.clone()))
                     .map_err(|_| io::Error::other("Shell workspace copy workers stopped")),
-                Entry::Excluded | Entry::Hidden => {
+                Entry::Excluded | Entry::Hidden | Entry::Unclassified => {
                     mark_incomplete(path, &mut incomplete_directories);
                     Ok(())
                 }
@@ -248,9 +263,9 @@ impl Snapshot {
                         .map_err(|_| io::Error::other("Shell workspace copy worker failed"))??,
                 );
             }
-            scanned?;
-            Ok::<_, io::Error>(original)
+            Ok::<_, io::Error>((original, scanned?))
         })?;
+        notices.staging_cutoff = cutoff;
         if ignore_files.skipped.count != 0 {
             notices.ignore = Some(format!(
                 "ignore rules not applied for {} ({} files skipped)",
@@ -298,7 +313,7 @@ impl Snapshot {
         let mut skipped = BTreeSet::new();
         let mut present_directories = BTreeSet::new();
         let mut content = Vec::new();
-        Walk {
+        let cutoff = Walk {
             root: &staging,
             cancel,
             limits,
@@ -346,7 +361,7 @@ impl Snapshot {
                     self.notices.discard(path, reason);
                     return Ok(());
                 }
-                Entry::Hidden => return Ok(()),
+                Entry::Hidden | Entry::Unclassified => return Ok(()),
                 Entry::File(file, opened, _) => (file, opened),
             };
             if self.directories.contains_key(path) {
@@ -393,6 +408,12 @@ impl Snapshot {
             changes.push(change);
             Ok(())
         })?;
+        if let Some(reason) = cutoff {
+            self.notices.publication_cutoff = Some(reason);
+            // Unvisited entries may still be present. Only publish changes
+            // verified during the walk, and leave all deletions to a later call.
+            return Ok(directories.changes().chain(changes).collect());
+        }
         for (path, old) in std::mem::take(&mut self.original) {
             if path.ancestors().any(|parent| skipped.contains(parent)) {
                 continue;
@@ -678,6 +699,8 @@ struct BudgetUsage {
     matches: MatchBudget,
 }
 
+const UNCLASSIFIED: usize = 3;
+
 /// Sample linked entries through directory handles without following symlinks.
 /// Generated exclusions have their own budget, independent of publishable data.
 pub(super) struct Budget<'a> {
@@ -760,29 +783,40 @@ impl<'a> Budget<'a> {
                 if cfg!(target_os = "linux") && path.starts_with(".git") {
                     2
                 } else {
-                    usize::from(rules.matches(&mut usage.matches, path, meta.is_dir())?)
+                    match rules.matches(&mut usage.matches, path, meta.is_dir()) {
+                        Ok(excluded) => usize::from(excluded),
+                        Err(limit) => {
+                            rules.sampling_limit.set(Some(limit.reason()));
+                            UNCLASSIFIED
+                        }
+                    }
                 }
             } else {
                 0
             };
-            let (limit, context) = match index {
-                1 => (self.scratch_bytes, " in excluded shell paths"),
-                #[cfg(target_os = "linux")]
-                2 => (
-                    self.workspace_bytes.min(super::git::MAX_BYTES),
-                    " in shell Git metadata",
-                ),
-                _ => (self.workspace_bytes, " during execution"),
-            };
-            let entries = if index == 2 {
-                self.entries.saturating_add(1024)
-            } else {
-                self.entries
-            };
-            usage.paths[index].entry(entries, depth, context)?;
             let allocated = cap_std::fs::MetadataExt::blocks(&meta).saturating_mul(512);
             let logical = if meta.is_file() { meta.len() } else { 0 };
-            usage.paths[index].bytes(allocated.max(logical), limit, context)?;
+            // An unclassified path must fit both budgets. This preserves
+            // their bounds without stopping merely because matching stopped.
+            let buckets = if index == UNCLASSIFIED {
+                0..2
+            } else {
+                index..index + 1
+            };
+            for bucket in buckets {
+                let (entries, limit, context) = match bucket {
+                    1 => (self.entries, self.scratch_bytes, " in excluded shell paths"),
+                    #[cfg(target_os = "linux")]
+                    2 => (
+                        self.entries.saturating_add(1024),
+                        self.workspace_bytes.min(super::git::MAX_BYTES),
+                        " in shell Git metadata",
+                    ),
+                    _ => (self.entries, self.workspace_bytes, " during execution"),
+                };
+                usage.paths[bucket].entry(entries, depth, context)?;
+                usage.paths[bucket].bytes(allocated.max(logical), limit, context)?;
+            }
             if meta.is_dir() && !(self.seed_objects.is_some() && path == Path::new("objects")) {
                 match dir.open_dir_nofollow(&name) {
                     Ok(child) => {
@@ -804,6 +838,7 @@ enum Entry<'a> {
     Skipped(&'static str),
     Excluded,
     Hidden,
+    Unclassified,
 }
 
 struct Walk<'a, 'rules> {
@@ -818,7 +853,7 @@ impl Walk<'_, '_> {
         mut self,
         excludes: &mut Excludes,
         mut visit: impl FnMut(&Path, Entry<'_>) -> io::Result<()>,
-    ) -> io::Result<()> {
+    ) -> io::Result<Option<&'static str>> {
         let root = self.root;
         let mut usage = Usage::default();
         let directory = root.directory.try_clone()?;
@@ -861,9 +896,16 @@ impl Walk<'_, '_> {
                 continue;
             }
             let kind = entry.file_type()?;
-            if excludes.matches(&mut match_budget, &path, kind.is_dir())? {
-                visit(&path, Entry::Excluded)?;
-                continue;
+            match excludes.matches(&mut match_budget, &path, kind.is_dir()) {
+                Ok(false) => {}
+                Ok(true) => {
+                    visit(&path, Entry::Excluded)?;
+                    continue;
+                }
+                Err(limit) => {
+                    visit(&path, Entry::Unclassified)?;
+                    return Ok(Some(limit.reason()));
+                }
             }
             usage.entry(self.limits.stage_entries, depth, "")?;
             if kind.is_dir() {
@@ -916,7 +958,7 @@ impl Walk<'_, '_> {
                 visit(&path, Entry::Skipped("symlink or special file"))?;
             }
         }
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -978,10 +1020,13 @@ mod tests {
             limits: &limits,
             ignore_files: None,
         }
-        .run(&mut Excludes::new(&[]).unwrap(), |_, _| {
-            visited += 1;
-            Ok(())
-        })
+        .run(
+            &mut Excludes::new(&[], limits.stage_entries).unwrap(),
+            |_, _| {
+                visited += 1;
+                Ok(())
+            },
+        )
         .unwrap();
         assert_eq!(visited, 128);
     }
@@ -1008,6 +1053,78 @@ mod tests {
         assert!(!path.exists());
         assert!(outside.path().is_dir());
         Ok(())
+    }
+
+    #[test]
+    fn shell_ignore_work_cap_omits_unclassified_paths_and_preserves_host_files() {
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().canonicalize().unwrap();
+        let root = Root {
+            directory: Dir::open_ambient_dir(&path, ambient_authority()).unwrap(),
+            path,
+        };
+        let mut rules = "unused\n".repeat(32_768);
+        rules.push_str("*.pem\n");
+        fs::write(root.path.join(".gitignore"), rules).unwrap();
+        fs::write(root.path.join("private.pem"), "private").unwrap();
+        let files: Vec<_> = (0..4_200).map(|i| format!("file-{i}")).collect();
+        for name in &files {
+            fs::write(root.path.join(name), "").unwrap();
+        }
+        let cancel = CancellationToken::new();
+        let limits = Settings::default().shell();
+        let mut snapshot = Snapshot::new(
+            &root,
+            Admission {
+                staging_parent: None,
+                writable: true,
+                hash_for_git: false,
+                limits: &limits,
+                cancel: &cancel,
+            },
+            IgnoreFiles::test_fixture(&root, &cancel),
+        )
+        .unwrap();
+        assert_eq!(
+            snapshot.notices.staging_cutoff,
+            Some("ignore rule matching work budget")
+        );
+        assert!(!snapshot.path().join("private.pem").exists());
+        assert!(snapshot.original.len() < files.len());
+
+        for name in &files {
+            fs::write(snapshot.path().join(name), "").unwrap();
+        }
+        let removed = snapshot
+            .original
+            .keys()
+            .find(|path| path.as_path() != Path::new(".gitignore"))
+            .unwrap()
+            .clone();
+        fs::remove_file(snapshot.path().join(&removed)).unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
+        Budget::open(
+            snapshot.path(),
+            Some(&snapshot.excludes),
+            &limits,
+            limits.stage_bytes,
+        )
+        .unwrap()
+        .check(&cancel, &|| deadline)
+        .unwrap();
+        assert_eq!(
+            snapshot.excludes.sampling_limit.get(),
+            Some("ignore rule matching work budget")
+        );
+        assert!(snapshot
+            .changes(&root, &limits, &cancel, |_| true)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            snapshot.notices.publication_cutoff,
+            Some("ignore rule matching work budget")
+        );
+        assert!(root.path.join(removed).exists());
     }
 
     #[test]
@@ -1100,7 +1217,14 @@ mod tests {
         let object_files = |objects: &Path| -> BTreeSet<PathBuf> {
             fs::read_dir(objects)
                 .unwrap()
-                .flat_map(|bucket| fs::read_dir(bucket.unwrap().path()).unwrap())
+                .flat_map(|bucket| {
+                    let bucket = bucket.unwrap();
+                    let mut files = fs::read_dir(bucket.path()).unwrap().peekable();
+                    if bucket.file_name().len() == 2 {
+                        assert!(files.peek().is_some(), "empty fanout: {:?}", bucket.path());
+                    }
+                    files
+                })
                 .map(|object| {
                     object
                         .unwrap()

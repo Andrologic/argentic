@@ -162,6 +162,9 @@ définitions d’outils, le plan et les messages de pilotage admis. Le réglage
 réponse. Argentic garde les quatre derniers tours par défaut. En cas de
 dépassement du contexte, il essaie une compaction plus poussée et ne rejoue
 la requête que si l’historique est plus court.
+Sans fenêtre connue, le fournisseur peut rejeter une première requête avant
+qu’Argentic puisse réduire la réponse ou compacter l’historique. Cette
+tentative compte dans `maxProviderRequests`.
 L’historique retenu a un plafond de 32 Mio, même si la compaction est désactivée.
 L’événement `argentic.contextCompaction` indique la réduction obtenue.
 
@@ -435,8 +438,14 @@ d’un binaire renommé. [Limites des règles de commande](../crates/argentic-ha
 
 La préparation partage avec les outils de recherche les règles confinées
 de `.ignore`, `.gitignore` et, si la politique le permet, `.git/info/exclude`.
-Le shell fige ces règles jusqu’à la publication. `shellExcludes` ajoute des
-exclusions aux motifs intégrés, dont `target/`, `node_modules/` et `.venv/`.
+Le shell fige ces règles jusqu’à la publication et accepte des fichiers de
+règles jusqu’à 1 Mio chacun. Son budget de comparaison dépend du nombre
+d’entrées autorisées et des règles actives. Une limite atteinte interrompt le
+parcours et le résultat signale les omissions. Pendant l’exécution, les
+chemins que les règles n’ont pas pu classer comptent à la fois dans le budget
+de l’espace de travail et dans celui des chemins exclus.
+`shellExcludes` ajoute des exclusions aux motifs intégrés, dont `target/`,
+`node_modules/` et `.venv/`.
 Les fichiers `.env` et `.env.*` lisibles restent disponibles malgré les règles
 locales. Les limites de taille et les exclusions du shell s’appliquent aussi
 à ces fichiers. Les chemins exclus peuvent être créés dans une copie

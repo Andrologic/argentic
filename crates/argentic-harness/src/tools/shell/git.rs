@@ -248,8 +248,16 @@ impl Baseline {
         }
         for entry in fs::read_dir(git.dir.join("objects"))? {
             check_cancel(cancel)?;
+            let entry = entry?;
+            if entry.file_name().len() == 2 {
+                match fs::remove_dir(entry.path()) {
+                    Ok(()) => continue,
+                    Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => {}
+                    Err(error) => return Err(error),
+                }
+            }
             entries += 1;
-            bytes += storage_bytes(&entry?.metadata()?);
+            bytes += storage_bytes(&entry.metadata()?);
         }
         let mut seed_limits = limits.clone();
         seed_limits.stage_entries = seed_limits.stage_entries.saturating_add(1024);

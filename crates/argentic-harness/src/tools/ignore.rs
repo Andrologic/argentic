@@ -24,18 +24,22 @@ const MAX_ACTIVE_RULES: u64 = 1024;
 // Compiling rules costs time outside the matching budget, so bound the rules
 // compiled during one scan. A large monorepo compiles a few thousand.
 const MAX_COMPILED_RULES: u64 = 32_768;
+const MAX_SHELL_RULE_FILE_BYTES: usize = 1024 * 1024;
+// A single maximum-size file can contain this many one-byte rules.
+const MAX_SHELL_COMPILED_RULES: u64 = MAX_SHELL_RULE_FILE_BYTES as u64 / 2;
 // At 20,000 entries this allows 400 units per entry, over twice the
 // cost of checking a 90-rule root matcher and a 90-rule package matcher.
 const MAX_MATCH_WORK: u64 = 8_000_000;
 const MAX_MATCH_TIME: Duration = Duration::from_secs(5);
 
-fn rule_count(matcher: &Gitignore) -> u64 {
+pub(super) fn rule_count(matcher: &Gitignore) -> u64 {
     matcher.num_ignores() + matcher.num_whitelists()
 }
 
 pub(super) enum MatchLimit {
     Work,
     Time,
+    IncompleteRules,
 }
 
 impl MatchLimit {
@@ -43,6 +47,7 @@ impl MatchLimit {
         match self {
             Self::Work => "ignore rule matching work budget",
             Self::Time => "5-second ignore rule matching backstop",
+            Self::IncompleteRules => "incomplete ignore rules",
         }
     }
 }
@@ -54,6 +59,7 @@ pub(super) struct DirectoryRules {
     repository: bool,
     active_rules: u64,
     active_ignore_rules: u64,
+    incomplete: bool,
 }
 
 impl DirectoryRules {
@@ -65,7 +71,19 @@ impl DirectoryRules {
         all(target_os = "macos", target_arch = "aarch64")
     ))]
     pub fn affects_descendants(&self) -> bool {
-        self.repository || self.ignore.is_some() || self.git.is_some()
+        self.repository || self.ignore.is_some() || self.git.is_some() || self.incomplete
+    }
+
+    #[cfg(any(
+        all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ),
+        all(target_os = "macos", target_arch = "aarch64")
+    ))]
+    pub fn match_cost(&self) -> u64 {
+        // Each nonempty matcher costs its rule count plus one.
+        self.active_rules * 2
     }
 }
 
@@ -76,6 +94,7 @@ pub(super) struct IgnoreFiles<'a> {
     bytes: usize,
     files: usize,
     compiled: u64,
+    shell_file_bytes: Option<usize>,
     pub skipped: SkippedPaths,
 }
 
@@ -115,8 +134,21 @@ impl<'a> IgnoreFiles<'a> {
             bytes: 0,
             files: 0,
             compiled: 0,
+            shell_file_bytes: None,
             skipped: SkippedPaths::default(),
         }
+    }
+
+    #[cfg(any(
+        all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ),
+        all(target_os = "macos", target_arch = "aarch64")
+    ))]
+    pub fn use_shell_limits(&mut self, stage_file_bytes: u64) {
+        self.shell_file_bytes =
+            Some(stage_file_bytes.min(MAX_SHELL_RULE_FILE_BYTES as u64) as usize);
     }
 
     fn is_repository(&self, directory: &Path) -> bool {
@@ -134,6 +166,7 @@ impl<'a> IgnoreFiles<'a> {
         directory: &Path,
         parent: Option<&DirectoryRules>,
     ) -> io::Result<DirectoryRules> {
+        let skipped = self.skipped.count;
         let repository = self.is_repository(directory);
         let mut active_ignore_rules = parent.map_or(0, |rules| rules.active_ignore_rules);
         let mut active_rules = if repository {
@@ -163,6 +196,7 @@ impl<'a> IgnoreFiles<'a> {
             repository,
             active_rules,
             active_ignore_rules,
+            incomplete: self.shell_file_bytes.is_some() && self.skipped.count != skipped,
         })
     }
 
@@ -234,7 +268,10 @@ impl<'a> IgnoreFiles<'a> {
             return Ok(None);
         }
         self.files += 1;
-        let limit = MAX_RULE_FILE_BYTES.min(MAX_RULE_BYTES - self.bytes);
+        let limit = self
+            .shell_file_bytes
+            .unwrap_or(MAX_RULE_FILE_BYTES)
+            .min(MAX_RULE_BYTES - self.bytes);
         let before = handle.metadata()?;
         let mut bytes = Vec::new();
         // Charge every byte read, including malformed rule files.
@@ -270,13 +307,23 @@ impl<'a> IgnoreFiles<'a> {
                 .filter(|line| !line.starts_with('#') && !line.trim_end().is_empty())
         };
         let count = lines().count();
-        if count > MAX_RULES_PER_FILE
-            || count as u64 > MAX_ACTIVE_RULES - *active_rules
-            || count as u64 > MAX_COMPILED_RULES.saturating_sub(self.compiled)
-            || lines().any(|line| line.len() > MAX_RULE_LENGTH)
+        let shell = self.shell_file_bytes.is_some();
+        let compile_limit = if shell {
+            MAX_SHELL_COMPILED_RULES
+        } else {
+            MAX_COMPILED_RULES
+        };
+        if count as u64 > compile_limit.saturating_sub(self.compiled)
+            || (!shell
+                && (count > MAX_RULES_PER_FILE
+                    || count as u64 > MAX_ACTIVE_RULES - *active_rules
+                    || lines().any(|line| line.len() > MAX_RULE_LENGTH)))
         {
             self.skipped.record(file);
             return Ok(None);
+        }
+        if shell {
+            self.compiled += count as u64;
         }
         let mut builder = GitignoreBuilder::new(directory);
         for line in lines() {
@@ -288,7 +335,9 @@ impl<'a> IgnoreFiles<'a> {
             Ok(matcher) if matcher.is_empty() => Ok(None),
             Ok(matcher) => {
                 *active_rules += rule_count(&matcher);
-                self.compiled += rule_count(&matcher);
+                if !shell {
+                    self.compiled += rule_count(&matcher);
+                }
                 Ok(Some(matcher))
             }
             Err(_) => {
@@ -301,19 +350,32 @@ impl<'a> IgnoreFiles<'a> {
 
 pub(super) struct MatchBudget {
     match_work: u64,
+    work_limit: u64,
     match_time: Duration,
 }
 
 impl Default for MatchBudget {
     fn default() -> Self {
         Self {
-            match_work: MAX_MATCH_WORK,
+            match_work: 0,
+            work_limit: MAX_MATCH_WORK,
             match_time: Duration::ZERO,
         }
     }
 }
 
 impl MatchBudget {
+    #[cfg(any(
+        all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ),
+        all(target_os = "macos", target_arch = "aarch64")
+    ))]
+    pub fn set_work_limit(&mut self, limit: u64) {
+        self.work_limit = limit;
+    }
+
     pub fn matched<'m>(
         &mut self,
         rule: Option<&'m Gitignore>,
@@ -323,10 +385,11 @@ impl MatchBudget {
         let Some(rule) = rule.filter(|rule| !rule.is_empty()) else {
             return Ok(Match::None);
         };
-        self.match_work = self
-            .match_work
-            .checked_sub(rule_count(rule) + 1)
-            .ok_or(MatchLimit::Work)?;
+        let work = self.match_work + rule_count(rule) + 1;
+        if work > self.work_limit {
+            return Err(MatchLimit::Work);
+        }
+        self.match_work = work;
         if self.match_time >= MAX_MATCH_TIME {
             return Err(MatchLimit::Time);
         }
@@ -349,6 +412,9 @@ impl MatchBudget {
     ) -> Result<bool, MatchLimit> {
         // Closest rules win within each source. .ignore precedes Git rules.
         for rule in closest_first.clone() {
+            if rule.incomplete {
+                return Err(MatchLimit::IncompleteRules);
+            }
             let result = self.matched(rule.ignore.as_ref(), path, is_dir)?;
             if !result.is_none() {
                 return Ok(result.is_ignore());

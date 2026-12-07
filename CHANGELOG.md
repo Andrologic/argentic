@@ -6,9 +6,12 @@
   only objects from the current snapshot. Set `shellGit: false` to skip Git
   setup and avoid content hashing on read-only shell roots.
 
-- Shell snapshots and direct searches share confined ignore loading and
-  matching budgets. Shell staging applies local `.ignore`, `.gitignore`
-  and permitted `.git/info/exclude` rules before freezing them for publication.
+- Shell snapshots and direct searches share confined ignore matching. Shell
+  staging freezes local `.ignore`, `.gitignore` and permitted
+  `.git/info/exclude` rules for sampling and publication. It accepts rule
+  files up to 1 MiB and scales matching work with the staging entry limit and
+  active rules. An exhausted budget reports a partial snapshot and keeps
+  unclassified paths out of staging and publication.
 - The harness guide leads with a local-model quick start. Its reference
   collects settings, provider configuration, tools and the shell sandbox.
 - Document shell command-rule limits and the open AgSDL question about

@@ -640,6 +640,13 @@ fn run(
                         .map_err(|error| format!("Shell workspace publication: {error}"))?;
                     pending.extend(changes.into_iter().map(|change| (index, root, change)));
                 }
+                if let Some(reason) = snapshot.excludes.sampling_limit.get() {
+                    use std::fmt::Write as _;
+                    let _ = writeln!(
+                        notices,
+                        "Shell workspace root {index}, {reason} during sampling. Unclassified paths counted against both storage budgets."
+                    );
+                }
                 discarded += snapshot.notices.discarded();
                 snapshot.notices.write_to(&mut notices, index);
             }
@@ -980,6 +987,75 @@ mod dispatch_tests {
         assert_eq!(
             std::fs::read_to_string(root.join(".ignore")).unwrap(),
             "edited\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn shell_stages_and_samples_40k_files_with_200_ignore_rules() {
+        if let Err(error) = preflight() {
+            assert_ne!(
+                std::env::var("ARGENTIC_REQUIRE_BWRAP").as_deref(),
+                Ok("1"),
+                "{error}"
+            );
+            return;
+        }
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        let rules: String = (0..200).map(|i| format!("*.cache-{i}\n")).collect();
+        std::fs::write(root.join(".gitignore"), rules).unwrap();
+        for dir in 0..40 {
+            let path = root.join(format!("package-{dir}"));
+            std::fs::create_dir(&path).unwrap();
+            for file in 0..1_000 {
+                std::fs::write(path.join(format!("file-{file}")), "").unwrap();
+            }
+        }
+        let (registry, _) = setup(root, false);
+        let output = shell_call(registry, "set -- package-*/*; test \"$#\" -eq 40000".into())
+            .await
+            .unwrap();
+        assert!(output.text.starts_with("Exit status: 0"), "{}", output.text);
+        assert!(
+            !output.text.contains("ignore rule matching"),
+            "{}",
+            output.text
+        );
+    }
+
+    #[tokio::test]
+    async fn shell_applies_rules_at_the_end_of_a_large_gitignore() {
+        if let Err(error) = preflight() {
+            assert_ne!(
+                std::env::var("ARGENTIC_REQUIRE_BWRAP").as_deref(),
+                Ok("1"),
+                "{error}"
+            );
+            return;
+        }
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        let padding = "x".repeat(230);
+        let mut rules: String = (0..296)
+            .map(|i| format!("unused-{i}-{padding}\n"))
+            .collect();
+        rules.push_str(&format!("{}\nignored-dir/\n*.pem\n", "x".repeat(1_025)));
+        std::fs::write(root.join(".gitignore"), rules).unwrap();
+        std::fs::create_dir(root.join("ignored-dir")).unwrap();
+        std::fs::write(root.join("ignored-dir/private"), "private").unwrap();
+        std::fs::write(root.join("private.pem"), "private").unwrap();
+        let (registry, _) = setup(root, false);
+        let output = shell_call(
+            registry,
+            "test -f .gitignore && test ! -e ignored-dir && test ! -e private.pem".into(),
+        )
+        .await
+        .unwrap();
+        assert!(output.text.starts_with("Exit status: 0"), "{}", output.text);
+        assert!(
+            !output.text.contains("incomplete ignore rules"),
+            "{}",
+            output.text
         );
     }
 
