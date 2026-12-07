@@ -129,6 +129,40 @@ aux harnais d’une même répétition. Le support de la graine sur Responses
 reste à vérifier. Les chemins HTTP côté client et côté LM Studio figurent
 dans chaque trace.
 
+### Passerelle d’inférence locale avec authentification
+
+La passerelle unifiée écoute sur `127.0.0.1:1234`. Passer `--port 1234`
+et `--api-key-file` avec le chemin d’un fichier de mode `0600`. Le banc
+lit le jeton une fois et ajoute l’en-tête `Authorization` aux seules
+requêtes vers la passerelle. Les harnais utilisent le relais local sans
+authentification. Dans le namespace de Codex, ce relais écoute sur `1235`.
+
+Pour Macro AI Qwen 4 35B-A3B Basalt, utiliser `--model andrologic-chat`.
+Le catalogue peut afficher `macro-ai`, un alias accepté par la passerelle.
+Les deux harnais utilisent Chat Completions côté passerelle. Le relais
+applique le plafond avec `max_tokens`, fixe la graine par répétition et
+demande l’usage dans le flux. Le profil de raisonnement propre à LM Studio
+pour GPT OSS s’applique aux campagnes sans `--api-key-file`.
+
+```sh
+cargo build --release --locked --manifest-path crates/argentic-runtime/Cargo.toml --example argentic-host
+mkdir -p "$HOME/.cache/argentic-bench/campaign4"
+umask 077
+python3 scripts/bench-real-models.py \
+  --model andrologic-chat --port 1234 \
+  --api-key-file "$HOME/.config/argentic-bench/token" \
+  --argentic-host crates/argentic-runtime/target/release/examples/argentic-host \
+  --codex "$BENCH_CODEX_BINARY" \
+  --rust-sysroot "$(rustc --print sysroot)" --pytest-dir .bench-deps \
+  --context 32768 --turns 20 --output-tokens 4096 --timeout 180 --repeat 5 \
+  > "$HOME/.cache/argentic-bench/campaign4/results.jsonl"
+```
+
+Ces limites reprennent la [campagne 3](https://github.com/Andrologic/argentic/pull/81).
+La commande couvre les dix tâches du banc. Pour vérifier le raccordement des
+deux harnais avant la campagne, ajouter `--case json-config`, remplacer
+`--repeat 5` par `--repeat 1` et écrire dans `smoke.jsonl`.
+
 ### Premier relevé
 
 Le premier relevé utilisait Codex CLI 0.174.0 et Argentic au commit
