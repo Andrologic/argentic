@@ -97,20 +97,15 @@ pub struct RuntimeProjectionPage030 {
 fn page(
     scope: RuntimeProjectionScope030,
     continuation: Option<RuntimeProjectionContinuation030>,
-    view: RuntimeProjection030,
+    revision: &str,
     snapshot_version: Option<String>,
+    total: usize,
+    project: impl FnOnce(usize) -> Result<RuntimeProjection030>,
 ) -> Result<RuntimeProjectionPage030> {
-    if scope.system_start_id != view.system_start_id || scope.snapshot_id != view.snapshot_id {
-        return Err(failure(
-            "CORRELATION",
-            "scope",
-            "Projection scope differs from captured flow",
-        ));
-    }
     let offset = match continuation {
         Some(cursor) => {
             if cursor.scope != scope
-                || cursor.revision != view.revision
+                || cursor.revision != revision
                 || cursor.snapshot_version != snapshot_version
             {
                 return Err(failure(
@@ -123,6 +118,21 @@ fn page(
         }
         None => 0,
     };
+    if offset > total {
+        return Err(failure(
+            "CONFLICT",
+            "continuation",
+            "Projection offset is invalid",
+        ));
+    }
+    let view = project(offset)?;
+    if scope.system_start_id != view.system_start_id || scope.snapshot_id != view.snapshot_id {
+        return Err(failure(
+            "CORRELATION",
+            "scope",
+            "Projection scope differs from captured flow",
+        ));
+    }
     // The pure projector sorts section IDs and preserves branch/path/FIFO order.
     let mut items: Vec<RuntimeProjectionItem030> = view
         .instances
@@ -144,14 +154,6 @@ fn page(
             .into_iter()
             .map(|value| RuntimeProjectionItem030::Path { value }),
     );
-    if offset > items.len() {
-        return Err(failure(
-            "CONFLICT",
-            "continuation",
-            "Projection offset is invalid",
-        ));
-    }
-    let total = items.len();
     let end = offset.saturating_add(PAGE_SIZE).min(total);
     let next_page = if end < total {
         Some(RuntimeProjectionContinuation030 {
@@ -164,7 +166,6 @@ fn page(
     } else {
         None
     };
-    let items = items.into_iter().skip(offset).take(end - offset).collect();
     Ok(RuntimeProjectionPage030 {
         scope,
         flow_invocation_id: view.flow_invocation_id,
@@ -200,7 +201,10 @@ pub(crate) async fn read(
 ) -> Result<RuntimeProjectionPage030> {
     // Observation does not require a live executor or grant authority to resume.
     // Read capture and state together so a page describes one committed revision.
-    let row = sqlx::query("SELECT s.capture_json,r.plan_json,r.state_json,r.source_json,r.snapshot_id,r.epoch,
+    let row = sqlx::query("SELECT s.capture_json,r.plan_json,
+        CASE WHEN r.state_json ->> '$.stopping' THEN r.state_json
+            ELSE json_set(r.state_json, '$.events', json('{}')) END AS state_json,
+        r.source_json,r.snapshot_id,r.epoch,
         (SELECT json_group_array(h.effect_id) FROM engine_flow030_handoffs h
           WHERE h.system_id=r.system_id AND h.invocation_id=r.invocation_id
           AND h.receipt_json ->> '$.kind'='nativeOwnedHandoff030') AS handoffs,
@@ -219,7 +223,7 @@ pub(crate) async fn read(
         || source != capture.source
         || row.try_get::<String, _>("snapshot_id")? != capture.identity.snapshot_id
         || row.try_get::<String, _>("epoch")? != capture.identity.epoch
-        || row.try_get::<String, _>("plan_json")? != capture.compiled_plan_json
+        || row.try_get::<&str, _>("plan_json")? != capture.compiled_plan_json
         || query
             .snapshot_id
             .as_ref()
@@ -238,14 +242,6 @@ pub(crate) async fn read(
     };
     let plan: FlowPlan030 = serde_json::from_str(&capture.compiled_plan_json)?;
     let handoffs = serde_json::from_str(row.try_get("handoffs")?)?;
-    let projection =
-        runtime_projection030::project_runtime030(&plan, &state, &handoffs).map_err(|_| {
-            failure(
-                "CORRELATION",
-                "projection",
-                "Captured flow projection is invalid",
-            )
-        })?;
     let current = argentic_core::uses_040_flow(&plan.versions.contract);
     let interrupted: bool = row.try_get("interrupted")?;
     let revoked: bool = row.try_get("revoked")?;
@@ -257,7 +253,27 @@ pub(crate) async fn read(
     let snapshot_version = current
         .then(|| snapshot_version(&handoffs, interrupted, revoked, mcp_uncertain))
         .transpose()?;
-    let mut page = page(scope, continuation, projection, snapshot_version)?;
+    let total =
+        state.instances.len() + state.activations.len() + state.groups.len() + state.paths.len();
+    let mut page = page(
+        scope,
+        continuation,
+        &state.revision,
+        snapshot_version,
+        total,
+        |offset| {
+            runtime_projection030::project_runtime_page030(
+                &plan, &state, &handoffs, offset, PAGE_SIZE,
+            )
+            .map_err(|_| {
+                failure(
+                    "CORRELATION",
+                    "projection",
+                    "Captured flow projection is invalid",
+                )
+            })
+        },
+    )?;
     page.model_overrides = crate::capture::verify_model_overrides(
         &plan,
         &serde_json::from_str(&capture.registry_json)?,
@@ -301,6 +317,32 @@ mod tests {
     use super::*;
     use crate::persistence::dto::EngineSourceOwner;
 
+    fn test_page(
+        scope: RuntimeProjectionScope030,
+        continuation: Option<RuntimeProjectionContinuation030>,
+        mut view: RuntimeProjection030,
+        snapshot_version: Option<String>,
+    ) -> Result<RuntimeProjectionPage030> {
+        let revision = view.revision.clone();
+        let total = view.instances.len();
+        page(
+            scope,
+            continuation,
+            &revision,
+            snapshot_version,
+            total,
+            |offset| {
+                view.instances = view
+                    .instances
+                    .into_iter()
+                    .skip(offset)
+                    .take(PAGE_SIZE)
+                    .collect();
+                Ok(view)
+            },
+        )
+    }
+
     #[test]
     fn continuation_is_bound_to_scope_revision_and_external_facts() {
         let scope = RuntimeProjectionScope030 {
@@ -339,7 +381,7 @@ mod tests {
         };
         let handoffs = BTreeSet::new();
         let version = Some(snapshot_version(&handoffs, false, false, false).unwrap());
-        let first = page(scope.clone(), None, view.clone(), version.clone()).unwrap();
+        let first = test_page(scope.clone(), None, view.clone(), version.clone()).unwrap();
         assert_eq!(first.items.len(), 100);
         let legacy = serde_json::to_value(&first).unwrap();
         assert!(legacy.get("terminationUncertain").is_none());
@@ -355,7 +397,7 @@ mod tests {
         );
         let next = first.next_page.unwrap();
         assert_eq!(
-            page(
+            test_page(
                 scope.clone(),
                 Some(next.clone()),
                 view.clone(),
@@ -366,20 +408,20 @@ mod tests {
             .len(),
             1
         );
-        let old_page = page(scope.clone(), None, view.clone(), None).unwrap();
+        let old_page = test_page(scope.clone(), None, view.clone(), None).unwrap();
         let old_cursor = serde_json::to_value(old_page.next_page.unwrap()).unwrap();
         assert!(old_cursor.get("snapshotVersion").is_none());
         let old_cursor: RuntimeProjectionContinuation030 =
             serde_json::from_value(old_cursor).unwrap();
         assert_eq!(
-            page(scope.clone(), Some(old_cursor.clone()), view.clone(), None)
+            test_page(scope.clone(), Some(old_cursor.clone()), view.clone(), None)
                 .unwrap()
                 .items
                 .len(),
             1
         );
         assert_eq!(
-            page(
+            test_page(
                 scope.clone(),
                 Some(old_cursor),
                 view.clone(),
@@ -396,7 +438,7 @@ mod tests {
             snapshot_version(&handoffs, false, false, true).unwrap(),
         ] {
             assert_eq!(
-                page(
+                test_page(
                     scope.clone(),
                     Some(next.clone()),
                     view.clone(),
@@ -410,7 +452,7 @@ mod tests {
         let mut changed = view.clone();
         changed.revision = "8".into();
         assert_eq!(
-            page(scope.clone(), Some(next.clone()), changed, version.clone())
+            test_page(scope.clone(), Some(next.clone()), changed, version.clone())
                 .unwrap_err()
                 .code,
             "CONFLICT"
@@ -418,7 +460,9 @@ mod tests {
         let mut other = next;
         other.scope.snapshot_id = "other".into();
         assert_eq!(
-            page(scope, Some(other), view, version).unwrap_err().code,
+            test_page(scope, Some(other), view, version)
+                .unwrap_err()
+                .code,
             "CONFLICT"
         );
     }

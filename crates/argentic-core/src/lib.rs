@@ -26,9 +26,11 @@ pub fn is_json_media(media: &str) -> bool {
     media == "application/json" || media.ends_with("+json")
 }
 
+pub const AGSDL_030: &str = "agsdl-0.3.0";
 pub const AGSDL_040: &str = "agsdl-0.4.0";
 pub const AGSDL_050: &str = "agsdl-0.5.0";
 pub const RUN_INPUT_PROTOTYPE: &str = "agsdl-prototype-run-input";
+pub const SUPPORTED_CONTRACTS: &[&str] = &[AGSDL_030, AGSDL_040, AGSDL_050, RUN_INPUT_PROTOTYPE];
 
 /// Contracts that use the 0.4 flow lifecycle and host rules.
 pub fn uses_040_flow(contract: &str) -> bool {
@@ -42,7 +44,7 @@ pub fn supports_run_input(contract: &str) -> bool {
 
 /// Document contracts understood by the reader and runtime.
 pub fn supports_contract(contract: &str) -> bool {
-    contract == "agsdl-0.3.0" || uses_040_flow(contract)
+    SUPPORTED_CONTRACTS.contains(&contract)
 }
 pub(crate) mod validate;
 pub(crate) mod valueschema;

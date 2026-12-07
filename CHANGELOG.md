@@ -17,6 +17,20 @@
 - Argentic model review requests use a larger output budget and low or
   minimal reasoning effort where supported. They accept one fenced JSON
   verdict and record actionable denial reasons in work events.
+- Ctrl-C and Unix SIGTERM drain standalone runs. An interrupted command gets
+  an `interrupted` response with an uncertain outcome and its available IDs.
+  Ready results take precedence, including `quit`. Disconnect drainage
+  refreshes the run inventory when a committing Start changes it.
+- The standalone protocol caps `ready.runs` at 100. Follow `runsNextPage` with
+  `runs.page` and match `requestId` to reconcile an uncertain Start. An
+  unpaged `runs` request still returns the complete array. Human and runtime
+  inspection build only the requested page. Replay database and WAL copies
+  use a blocking worker.
+- Standalone startup adds a derived human observation table and indexes.
+  See HOST.md for the SQL rollback required before reopening with an older
+  host.
+- Standalone preflight lists all accepted AgSDL document contracts in
+  `UNSUPPORTED_EDITION`. HOST.md records the format and executor matrix.
 - Argentic workspace tools create permitted parent directories. The shell
   publishes eligible regular file changes and empty directory removals. It
   reports discarded writes, stages readable local `.env` files, and reuses
