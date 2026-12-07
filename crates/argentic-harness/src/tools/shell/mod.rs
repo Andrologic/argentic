@@ -498,7 +498,8 @@ fn run(
                 && read
                 && permits_mount(Action::Write, &root.path);
             #[cfg(target_os = "linux")]
-            let hash_for_git = permits_mount(Action::Read, &root.path.join(".git"))
+            let hash_for_git = limits.git
+                && permits_mount(Action::Read, &root.path.join(".git"))
                 && git::is_checkout(&root.directory);
             #[cfg(target_os = "macos")]
             let hash_for_git = false;
@@ -900,6 +901,79 @@ mod dispatch_tests {
             .unwrap();
         assert!(output.text.starts_with("Exit status: 0"), "{}", output.text);
         assert!(output.text.contains("\"too-large\": file exceeds"));
+    }
+
+    #[tokio::test]
+    async fn shell_git_can_be_disabled_and_cannot_exceed_the_host_setting() {
+        use crate::config::{Layer, Settings};
+        use serde_json::json;
+
+        let empty = json!({});
+        let off = json!({"shellGit": false});
+        let on = json!({"shellGit": true});
+        assert_eq!(
+            Settings::default().get("shellGit"),
+            Some((1, Layer::Default))
+        );
+        assert_eq!(
+            Settings::resolve(&on, &off, &empty)
+                .unwrap()
+                .get("shellGit"),
+            Some((0, Layer::User))
+        );
+        let settings = Settings::resolve(&on, &empty, &off).unwrap();
+        assert_eq!(settings.get("shellGit"), Some((0, Layer::Project)));
+        assert!(Settings::resolve(&off, &on, &empty).is_err());
+        assert!(Settings::resolve(&on, &off, &on).is_err());
+        assert!(Settings::resolve(&off, &empty, &on).is_err());
+
+        if let Err(error) = preflight() {
+            assert_ne!(
+                std::env::var("ARGENTIC_REQUIRE_BWRAP").as_deref(),
+                Ok("1"),
+                "{error}"
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".git"), "gitdir: /unused/worktree").unwrap();
+        std::fs::write(dir.path().join("file"), "readable").unwrap();
+        let policy =
+            Policy::compile_rules(dir.path(), None, Some(Preset::Workspace), None, &[]).unwrap();
+        let registry = Arc::new(
+            Registry::new(&[dir.path().to_owned()], policy, json!(true))
+                .unwrap()
+                .with_shell(),
+        );
+        let run = |settings| {
+            let registry = registry.clone();
+            async move {
+                registry
+                    .execute(
+                        ToolCall {
+                            id: "shell-git-setting".into(),
+                            name: "shell".into(),
+                            arguments: json!({"command": "test -e .git; echo git=$?; cat file"})
+                                .to_string(),
+                        },
+                        CancellationToken::new(),
+                        &TaskTracker::new(),
+                        &super::super::ToolOutput::default(),
+                        &settings,
+                    )
+                    .await
+                    .unwrap()
+                    .text
+            }
+        };
+        let enabled = run(Settings::default()).await;
+        assert!(enabled.contains("git=0"), "{enabled}");
+        let disabled = run(settings).await;
+        assert!(
+            disabled.contains("git=1") && disabled.contains("readable"),
+            "{disabled}"
+        );
+        assert!(!disabled.contains("Git unavailable"), "{disabled}");
     }
 
     #[tokio::test]

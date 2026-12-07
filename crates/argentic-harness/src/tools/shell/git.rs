@@ -2,10 +2,10 @@
 use super::{super::check_cancel, workspace::Snapshot};
 use crate::config::ShellSettings;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs,
     io::{self, Read, Seek, Write},
-    os::unix::ffi::OsStrExt,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     thread,
@@ -41,7 +41,8 @@ pub(in crate::tools) struct Baselines(BTreeMap<usize, Baseline>);
 struct Baseline {
     dir: tempfile::TempDir,
     files: BTreeMap<PathBuf, (Fingerprint, bool)>,
-    blobs: BTreeMap<Fingerprint, String>,
+    blobs: HashMap<Fingerprint, (String, u64)>,
+    structural_objects: BTreeSet<String>,
     head: String,
     budget: (usize, u64),
 }
@@ -62,36 +63,58 @@ impl Baselines {
         let local = path.join(".git");
         let result = (|| {
             let staged = snapshot.files();
-            let index_bytes: usize = staged.keys().map(|path| path.as_os_str().len() + 144).sum();
             let byte_limit = MAX_BYTES.min(limits.stage_bytes);
             let budget = (limits.stage_entries, byte_limit);
-            if index_bytes > MAX_INDEX_BYTES || index_bytes as u64 > byte_limit {
-                return Err(over_budget());
-            }
-            let files: BTreeMap<_, _> = staged
-                .iter()
-                .map(|(path, file)| {
-                    let mut hash = [0; 32];
-                    hash.copy_from_slice(file.hash.as_ref());
-                    (path.clone(), (hash, file.mode & 0o100 != 0))
-                })
-                .collect();
-            let previous = self.0.get(&root);
-            if previous.is_none_or(|old| old.files != files || old.budget != budget) {
-                let mut unique = BTreeMap::new();
-                for (relative, file) in staged {
-                    let mut hash = [0; 32];
-                    hash.copy_from_slice(file.hash.as_ref());
-                    unique.entry(hash).or_insert((relative, file.len));
+            let changed = self.0.get(&root).is_none_or(|old| {
+                old.budget != budget
+                    || old.files.len() != staged.len()
+                    || old.files.iter().zip(staged).any(
+                        |((path, (hash, executable)), (new, file))| {
+                            path != new
+                                || hash != file.hash.as_ref()
+                                || *executable != (file.mode & 0o100 != 0)
+                        },
+                    )
+            });
+            if changed {
+                let index_bytes: usize =
+                    staged.keys().map(|path| path.as_os_str().len() + 144).sum();
+                if index_bytes > MAX_INDEX_BYTES || index_bytes as u64 > byte_limit {
+                    return Err(over_budget());
                 }
+                let mut unique = HashMap::new();
+                let files: BTreeMap<_, _> = staged
+                    .iter()
+                    .map(|(path, file)| {
+                        let mut hash = [0; 32];
+                        hash.copy_from_slice(file.hash.as_ref());
+                        unique.entry(hash).or_insert((path, file.len));
+                        (path.clone(), (hash, file.mode & 0o100 != 0))
+                    })
+                    .collect();
                 // Each loose object consumes filesystem blocks even if its
                 // compressed content is tiny.
                 let blob_bytes = unique.values().map(|(_, len)| len + 4096).sum::<u64>();
                 if blob_bytes.saturating_add(index_bytes as u64) > byte_limit {
                     return Err(over_budget());
                 }
-                let baseline = Baseline::build(path, files, unique, previous, limits, cancel)?;
-                self.0.insert(root, baseline);
+                if let Some(baseline) = self.0.get_mut(&root) {
+                    baseline.update(path, files, unique, limits, cancel, false)?;
+                } else {
+                    let parent = path
+                        .parent()
+                        .ok_or_else(|| io::Error::other("Missing staging parent"))?;
+                    let mut baseline = Baseline {
+                        dir: tempfile::tempdir_in(parent)?,
+                        files: BTreeMap::new(),
+                        blobs: HashMap::new(),
+                        structural_objects: BTreeSet::new(),
+                        head: String::new(),
+                        budget,
+                    };
+                    baseline.update(path, files, unique, limits, cancel, true)?;
+                    self.0.insert(root, baseline);
+                }
             }
             let baseline = self.0.get(&root).ok_or_else(over_budget)?;
             baseline.install(&local, root)?;
@@ -110,44 +133,43 @@ impl Baselines {
 }
 
 impl Baseline {
-    fn build(
+    fn update(
+        &mut self,
         stage: &Path,
         files: BTreeMap<PathBuf, (Fingerprint, bool)>,
-        unique: BTreeMap<Fingerprint, (&PathBuf, u64)>,
-        previous: Option<&Self>,
+        unique: HashMap<Fingerprint, (&PathBuf, u64)>,
         limits: &ShellSettings,
         cancel: &CancellationToken,
-    ) -> io::Result<Self> {
-        let parent = stage
-            .parent()
-            .ok_or_else(|| io::Error::other("Missing staging parent"))?;
-        let dir = tempfile::tempdir_in(parent)?;
+        initial: bool,
+    ) -> io::Result<()> {
         let git = Git {
-            dir: dir.path(),
+            dir: self.dir.path(),
             stage,
             cancel,
             deadline: Instant::now() + SETUP_TIMEOUT,
         };
-        git.run(
-            &["init", "--quiet", "--template=", "--object-format=sha256"],
-            &[],
-        )?;
+        if initial {
+            git.run(
+                &["init", "--quiet", "--template=", "--object-format=sha256"],
+                &[],
+            )?;
+        }
         let mut paths_to_hash = Vec::new();
         let mut input = Vec::new();
-        let mut blobs = BTreeMap::new();
+        let mut blobs = HashMap::with_capacity(unique.len());
+        // The previous shell process is gone before a new call acquires the
+        // root gates. Remove obsolete blobs before exposing the seed again.
+        for (hash, (oid, bytes)) in std::mem::take(&mut self.blobs) {
+            check_cancel(cancel)?;
+            if unique.contains_key(&hash) {
+                blobs.insert(hash, (oid, bytes));
+            } else {
+                fs::remove_file(git.object_path(&oid))?;
+            }
+        }
         for (hash, (path, _)) in unique {
             check_cancel(cancel)?;
-            if let Some((old, oid)) =
-                previous.and_then(|old| old.blobs.get(&hash).map(|oid| (old, oid)))
-            {
-                let relative = Path::new("objects").join(&oid[..2]).join(&oid[2..]);
-                let destination = git.dir.join(&relative);
-                // Only trusted, immutable seeds share inodes. The sandbox
-                // gets a read-only mount of the current seed's object store.
-                fs::create_dir_all(git.dir.join("objects").join(&oid[..2]))?;
-                fs::hard_link(old.dir.path().join(relative), destination)?;
-                blobs.insert(hash, oid.clone());
-            } else {
+            if !blobs.contains_key(&hash) {
                 paths_to_hash.push(hash);
                 quote_path(&mut input, path);
             }
@@ -164,16 +186,38 @@ impl Baseline {
             if oids.len() != paths_to_hash.len() {
                 return Err(io::Error::other("Incomplete baseline blob list"));
             }
-            blobs.extend(paths_to_hash.into_iter().zip(oids));
+            for (hash, oid) in paths_to_hash.into_iter().zip(oids) {
+                check_cancel(cancel)?;
+                let bytes = storage_bytes(&fs::metadata(git.object_path(&oid))?);
+                blobs.insert(hash, (oid, bytes));
+            }
         }
         input.clear();
-        for (path, (hash, executable)) in &files {
-            let mode = if *executable { "100755" } else { "100644" };
-            write!(input, "{mode} {}\t", blobs[hash])?;
-            input.extend_from_slice(path.as_os_str().as_bytes());
-            input.push(0);
+        // Remove paths first, including file-to-directory transitions, then
+        // add new paths and changes to content or executable mode.
+        let mut added = Vec::new();
+        let mut before = self.files.iter().peekable();
+        for (path, entry) in &files {
+            while let Some((old_path, _)) = before.next_if(|(old_path, _)| *old_path < path) {
+                write_index_entry(&mut input, old_path, "0", ZERO_OID)?;
+            }
+            if before
+                .next_if(|(old_path, _)| *old_path == path)
+                .map(|(_, old)| old)
+                != Some(entry)
+            {
+                let (hash, executable) = entry;
+                let mode = if *executable { "100755" } else { "100644" };
+                write_index_entry(&mut added, path, mode, &blobs[hash].0)?;
+            }
         }
-        git.run(&["update-index", "-z", "--index-info"], &input)?;
+        for (old_path, _) in before {
+            write_index_entry(&mut input, old_path, "0", ZERO_OID)?;
+        }
+        input.extend(added);
+        if !input.is_empty() {
+            git.run(&["update-index", "-z", "--index-info"], &input)?;
+        }
         let tree = parse_oid(git.run(&["write-tree"], &[])?.trim())?;
         let head = parse_oid(
             git.run(
@@ -182,22 +226,43 @@ impl Baseline {
             )?
             .trim(),
         )?;
+        let mut structural_objects = BTreeSet::from([tree.clone(), head.clone()]);
+        for oid in git
+            .run(&["ls-tree", "-r", "-d", "--object-only", &tree], &[])?
+            .lines()
+        {
+            structural_objects.insert(parse_oid(oid)?);
+        }
+        for oid in self.structural_objects.difference(&structural_objects) {
+            check_cancel(cancel)?;
+            fs::remove_file(git.object_path(oid))?;
+        }
+
+        // Only the harness changes seed inodes. Charge retained loose blobs
+        // by their previously measured sizes and check the remaining paths.
+        let mut entries = blobs.len() + structural_objects.len();
+        let mut bytes = blobs.values().map(|(_, bytes)| bytes).sum::<u64>();
+        for oid in &structural_objects {
+            check_cancel(cancel)?;
+            bytes += storage_bytes(&fs::metadata(git.object_path(oid))?);
+        }
+        for entry in fs::read_dir(git.dir.join("objects"))? {
+            check_cancel(cancel)?;
+            entries += 1;
+            bytes += storage_bytes(&entry?.metadata()?);
+        }
         let mut seed_limits = limits.clone();
         seed_limits.stage_entries = seed_limits.stage_entries.saturating_add(1024);
-        super::workspace::Budget::open(
-            git.dir,
-            None,
-            &seed_limits,
-            MAX_BYTES.min(limits.stage_bytes),
-        )?
-        .check(cancel, &|| git.deadline)?;
-        Ok(Self {
-            dir,
-            files,
-            blobs,
-            head,
-            budget: (limits.stage_entries, MAX_BYTES.min(limits.stage_bytes)),
-        })
+        let byte_limit = MAX_BYTES.min(limits.stage_bytes);
+        super::workspace::Budget::open(git.dir, None, &seed_limits, byte_limit)?
+            .with_seed_objects(entries, bytes)
+            .check(cancel, &|| git.deadline)?;
+        self.files = files;
+        self.blobs = blobs;
+        self.structural_objects = structural_objects;
+        self.head = head;
+        self.budget = (limits.stage_entries, byte_limit);
+        Ok(())
     }
 
     fn install(&self, local: &Path, root: usize) -> io::Result<()> {
@@ -236,6 +301,24 @@ impl Baseline {
     }
 }
 
+const ZERO_OID: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+fn write_index_entry(input: &mut Vec<u8>, path: &Path, mode: &str, oid: &str) -> io::Result<()> {
+    write!(input, "{mode} {oid}\t")?;
+    input.extend_from_slice(path.as_os_str().as_bytes());
+    input.push(0);
+    Ok(())
+}
+
+fn storage_bytes(metadata: &fs::Metadata) -> u64 {
+    let logical = if metadata.is_file() {
+        metadata.len()
+    } else {
+        0
+    };
+    logical.max(metadata.blocks().saturating_mul(512))
+}
+
 fn over_budget() -> io::Error {
     io::Error::other("synthetic Git baseline exceeds its storage budget")
 }
@@ -268,6 +351,10 @@ struct Git<'a> {
 }
 
 impl Git<'_> {
+    fn object_path(&self, oid: &str) -> PathBuf {
+        self.dir.join("objects").join(&oid[..2]).join(&oid[2..])
+    }
+
     fn run(&self, args: &[&str], input: &[u8]) -> io::Result<String> {
         check_cancel(self.cancel)?;
         let mut stdin = tempfile::tempfile_in(self.dir)?;

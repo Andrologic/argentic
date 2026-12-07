@@ -3238,6 +3238,26 @@ async fn qualification_refuses_unregistered_and_opted_out_adapters() {
 }
 
 #[tokio::test]
+async fn qualification_accepts_project_shell_git_under_the_host_ceiling() {
+    for enabled in [false, true] {
+        let mut doc = document();
+        doc["agents"]["worker"]["harnessSettings"]["shellGit"] = json!(enabled);
+        let fixture = Fixture::new(&doc.to_string());
+        let mut adapter = config("http://127.0.0.1:1/v1", None);
+        adapter["settings"] = json!({"shellGit": false});
+        let host = open(&fixture, true)
+            .await
+            .with_argentic(serde_json::from_value(adapter).unwrap())
+            .unwrap();
+        let preflight = host
+            .preflight_with_harnesses(entry().as_ref(), &opt_in())
+            .await;
+        assert_eq!(preflight.is_ok(), !enabled, "{preflight:?}");
+        close(&host).await;
+    }
+}
+
+#[tokio::test]
 async fn persists_one_assistant_message_regardless_of_sse_chunking() {
     for parts in [&["bonjour"][..], &["bon", "jour"][..]] {
         let mut server = Server::start().await;

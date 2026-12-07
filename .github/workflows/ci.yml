@@ -185,7 +185,24 @@ jobs:
         env:
           ARGENTIC_PERF_REPORT_ONLY: "1"
         working-directory: crates/argentic-harness
-        run: cargo test --locked --lib shell_staging -- --ignored --nocapture
+        run: |
+          report="$RUNNER_TEMP/argentic-staging.log"
+          cargo test --locked --lib shell_staging -- --ignored --nocapture --test-threads=1 | tee "$report"
+          {
+            echo '### Argentic staging'
+            echo
+            echo 'Local reference before incremental Git (f835be3, 20,000 files). Compare trends using the same machine.'
+            echo
+            echo '| Blobs | Cold | Unchanged | One change (median) |'
+            echo '| --- | ---: | ---: | ---: |'
+            echo '| Shared | 69 ms | 15 ms | 72 ms |'
+            echo '| Unique | 1,094 ms | 15 ms | 464 ms |'
+            echo
+            echo 'Current runner:'
+            printf '\n```text\n'
+            sed -n 's/^.*shell staging /shell staging /p' "$report"
+            printf '```\n'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Measure Argentic turn latency
         if: runner.os == 'Linux' && matrix.lane == 'support'

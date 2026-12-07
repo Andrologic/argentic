@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Shell staging updates the synthetic Git index and objects in place, keeping
+  only objects from the current snapshot. Set `shellGit: false` to skip Git
+  setup and avoid content hashing on read-only shell roots.
+
 - Argentic now includes coding and workspace guidance in the native agent
   prompt. The host can replace or extend the base prompt. Root-level
   repository instructions pass through the confined read policy, with

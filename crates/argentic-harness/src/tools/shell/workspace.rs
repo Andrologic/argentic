@@ -546,10 +546,10 @@ impl FileCopy {
         metadata: &Metadata,
         destination: &Path,
         mode: u32,
-        writable: bool,
+        hash_content: bool,
     ) -> io::Result<Option<Digest>> {
         let mut dest = fs::OpenOptions::new()
-            .read(writable)
+            .read(hash_content)
             .write(true)
             .create_new(true)
             .open(destination)?;
@@ -561,7 +561,7 @@ impl FileCopy {
                 if dest.metadata()?.len() != metadata.len() {
                     return Err(changed());
                 }
-                let hash = if writable {
+                let hash = if hash_content {
                     read_content(&mut dest, metadata.len(), &mut self.content)?;
                     Some(digest(&SHA256, &self.content))
                 } else {
@@ -580,7 +580,7 @@ impl FileCopy {
             }
             self.unsupported_devices.insert(metadata.dev());
         }
-        let hash = if writable {
+        let hash = if hash_content {
             read_content(source, metadata.len(), &mut self.content)?;
             dest.write_all(&self.content)?;
             Some(digest(&SHA256, &self.content))
@@ -668,6 +668,7 @@ pub(super) struct Budget<'a> {
     entries: usize,
     workspace_bytes: u64,
     scratch_bytes: u64,
+    seed_objects: Option<(usize, u64)>,
 }
 
 impl<'a> Budget<'a> {
@@ -683,7 +684,14 @@ impl<'a> Budget<'a> {
             entries: limits.stage_entries,
             workspace_bytes: bytes,
             scratch_bytes: limits.scratch_bytes,
+            seed_objects: None,
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn with_seed_objects(mut self, entries: usize, bytes: u64) -> Self {
+        self.seed_objects = Some((entries, bytes));
+        self
     }
 
     pub(super) fn check(
@@ -691,11 +699,16 @@ impl<'a> Budget<'a> {
         cancel: &CancellationToken,
         deadline: &impl Fn() -> Instant,
     ) -> io::Result<()> {
+        let mut usage = std::array::from_fn(|_| Usage::default());
+        if let Some((entries, bytes)) = self.seed_objects {
+            usage[0].entries = entries;
+            usage[0].bytes(bytes, self.workspace_bytes, " in the synthetic Git seed")?;
+        }
         self.scan(
             &self.root,
             &mut PathBuf::new(),
             (0, 0),
-            &mut std::array::from_fn(|_| Usage::default()),
+            &mut usage,
             cancel,
             deadline,
         )
@@ -752,7 +765,7 @@ impl<'a> Budget<'a> {
             let allocated = cap_std::fs::MetadataExt::blocks(&meta).saturating_mul(512);
             let logical = if meta.is_file() { meta.len() } else { 0 };
             usage[index].bytes(allocated.max(logical), limit, context)?;
-            if meta.is_dir() {
+            if meta.is_dir() && !(self.seed_objects.is_some() && path == Path::new("objects")) {
                 match dir.open_dir_nofollow(&name) {
                     Ok(child) => {
                         self.scan(&child, path, (depth + 1, index), usage, cancel, deadline)?
@@ -1045,6 +1058,94 @@ mod tests {
         assert_eq!(fs::read_to_string(&file).unwrap(), "ext");
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn git_seed_tracks_only_current_snapshot_files() {
+        let fixture = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let path = fixture.path().canonicalize().unwrap();
+        let root = Root {
+            directory: Dir::open_ambient_dir(&path, ambient_authority()).unwrap(),
+            path,
+        };
+        fs::write(root.path.join("same"), "retained").unwrap();
+        fs::write(root.path.join("alias"), "retained").unwrap();
+        fs::write(root.path.join("switch"), "old").unwrap();
+        let limits = Settings::default().shell();
+        let cancel = CancellationToken::new();
+        let snapshot = |hash_for_git| {
+            Snapshot::new(
+                &root,
+                Admission {
+                    staging_parent: Some(storage.path()),
+                    writable: false,
+                    hash_for_git,
+                    limits: &limits,
+                    cancel: &cancel,
+                },
+                |_| true,
+            )
+            .unwrap()
+        };
+        let without_git = snapshot(false);
+        assert!(without_git.files().is_empty());
+        assert_eq!(
+            fs::read_to_string(without_git.path().join("switch")).unwrap(),
+            "old"
+        );
+
+        let object_files = |objects: &Path| -> BTreeSet<PathBuf> {
+            fs::read_dir(objects)
+                .unwrap()
+                .flat_map(|bucket| fs::read_dir(bucket.unwrap().path()).unwrap())
+                .map(|object| {
+                    object
+                        .unwrap()
+                        .path()
+                        .strip_prefix(objects)
+                        .unwrap()
+                        .to_owned()
+                })
+                .collect()
+        };
+        let mut baselines = super::super::git::Baselines::default();
+        let first = baselines
+            .prepare(0, &snapshot(true), &limits, &cancel)
+            .unwrap();
+        let old_objects = object_files(&first);
+        assert_eq!(old_objects.len(), 4);
+        fs::remove_file(root.path.join("alias")).unwrap();
+        fs::remove_file(root.path.join("switch")).unwrap();
+        fs::create_dir(root.path.join("switch")).unwrap();
+        let script = root.path.join("switch/script");
+        fs::write(&script, "new").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let next = snapshot(true);
+        let updated = baselines.prepare(0, &next, &limits, &cancel).unwrap();
+        assert_eq!(updated, first, "retain the existing seed directory");
+        let objects = object_files(&updated);
+        assert_eq!(objects.len(), 5);
+        assert_eq!(objects.intersection(&old_objects).count(), 1);
+        let index = std::process::Command::new("/usr/bin/git")
+            .current_dir(next.path())
+            .args(["ls-files", "--stage"])
+            .output()
+            .unwrap();
+        assert!(index.status.success());
+        let index = String::from_utf8(index.stdout).unwrap();
+        assert_eq!(index.lines().count(), 2);
+        assert!(index
+            .lines()
+            .any(|entry| entry.starts_with("100755 ") && entry.ends_with("\tswitch/script")));
+
+        fs::remove_dir_all(root.path.join("switch")).unwrap();
+        fs::remove_file(root.path.join("same")).unwrap();
+        let last = snapshot(true);
+        let updated = baselines.prepare(0, &last, &limits, &cancel).unwrap();
+        assert_eq!(updated, first);
+        assert_eq!(object_files(&updated).len(), 2);
+    }
+
     #[test]
     #[ignore = "explicit performance measurement"]
     fn shell_staging() {
@@ -1105,6 +1206,61 @@ mod tests {
             if std::env::var_os("ARGENTIC_PERF_REPORT_ONLY").is_none() {
                 assert!(median.as_secs() < 8, "shell staging exceeded 8 seconds");
             }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "explicit performance measurement"]
+    fn shell_staging_git_delta() {
+        let fixture = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let count = std::env::var("ARGENTIC_BENCH_FILES").map_or(20_000, |n| n.parse().unwrap());
+        for unique in [false, true] {
+            for i in 0..count {
+                let content = if unique {
+                    format!("file {i}\n")
+                } else {
+                    "same file\n".into()
+                };
+                fs::write(fixture.path().join(format!("file-{i}")), content).unwrap();
+            }
+            let path = fixture.path().canonicalize().unwrap();
+            let root = Root {
+                directory: Dir::open_ambient_dir(&path, ambient_authority()).unwrap(),
+                path,
+            };
+            let limits = Settings::default().shell();
+            let cancel = CancellationToken::new();
+            let mut baselines = super::super::git::Baselines::default();
+            let mut samples = Vec::new();
+            for run in 0..5 {
+                if run > 1 {
+                    fs::write(root.path.join("file-0"), format!("change {run}")).unwrap();
+                }
+                let start = Instant::now();
+                let snapshot = Snapshot::new(
+                    &root,
+                    Admission {
+                        staging_parent: Some(storage.path()),
+                        writable: false,
+                        hash_for_git: true,
+                        limits: &limits,
+                        cancel: &cancel,
+                    },
+                    |_| true,
+                )
+                .unwrap();
+                let staged = start.elapsed();
+                std::hint::black_box(baselines.prepare(0, &snapshot, &limits, &cancel).unwrap());
+                samples.push(start.elapsed() - staged);
+            }
+            samples[2..].sort_unstable();
+            let kind = if unique { "unique" } else { "shared" };
+            println!(
+                "shell staging Git {count} files ({kind} blobs): {:?} cold, {:?} unchanged, {:?} median one changed file",
+                samples[0], samples[1], samples[3]
+            );
         }
     }
 }
