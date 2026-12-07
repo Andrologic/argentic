@@ -5,6 +5,8 @@
 use crate::content::{
     resolve_content, ContentContext, ContentContextBinding, ContentUse, ResolvedContentReceipt,
 };
+#[cfg(all(test, feature = "agsdl-content-qa"))]
+use crate::engine::content::content_error;
 use crate::engine::flow::{
     route_preparation::{NativeRouteMaterial030, RouteMaterialVerifier030},
     FlowHost030,
@@ -24,8 +26,8 @@ use crate::persistence::{
     start030::StartCapture030,
     Result,
 };
+use crate::source::sha256 as sha;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use sqlx::{Acquire, Row, Sqlite, SqliteConnection, Transaction};
 #[cfg(all(test, feature = "agsdl-content-qa"))]
 use {
@@ -38,9 +40,6 @@ use {
     std::collections::BTreeSet,
 };
 
-fn sha(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
-}
 fn require(ok: bool) -> Result<()> {
     if ok {
         Ok(())
@@ -51,10 +50,6 @@ fn require(ok: bool) -> Result<()> {
             "Native route attestation does not match its capture",
         ))
     }
-}
-#[cfg(all(test, feature = "agsdl-content-qa"))]
-fn content_error(error: crate::content::ContentError) -> crate::persistence::dto::EngineFailure {
-    failure(&error.code, &error.pointer, &error.message)
 }
 fn verification_error(
     _: crate::persistence::flow_store030::StoreError030,

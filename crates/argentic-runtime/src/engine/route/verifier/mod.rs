@@ -18,10 +18,10 @@ use crate::persistence::{
     start030::StartCapture030,
     Result,
 };
+use crate::source::sha256 as sha;
 use base64::Engine;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use sqlx::{Row, SqliteConnection};
 use std::collections::BTreeSet;
 
@@ -38,9 +38,6 @@ fn require(value: bool) -> Verified<()> {
 pub(crate) fn same_flow_plan030(retained: &str, captured: &str) -> serde_json::Result<bool> {
     Ok(serde_json::from_str::<FlowPlan030>(retained)?
         == serde_json::from_str::<FlowPlan030>(captured)?)
-}
-fn sha(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
 }
 fn string<'a>(value: &'a Value, key: &str) -> Verified<&'a str> {
     value
