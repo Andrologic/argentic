@@ -19,6 +19,11 @@
 - `argentic-host` continues to use its existing JSON-lines protocol.
   Generate its schema with `argentic-host --schema`. The two integration
   quick-starts and error codes are in [HOST.md](crates/argentic-runtime/HOST.md).
+- Stdio regression tests compare host output with transcripts captured on main
+  for AgSDL 0.3.0, 0.4.0 and 0.5.0. The schema now checks distinct result shapes
+  and rejects extra reply fields. Rust human answer facts keep their retained
+  JSON bytes, preflight errors identify unsupported editions, and inspect
+  diagnostics name malformed retained events.
 
 - Argentic now includes coding and workspace guidance in the native agent
   prompt. The host can replace or extend the base prompt. Root-level

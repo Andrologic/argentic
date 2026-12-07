@@ -7,7 +7,9 @@ macro_rules! host_codes {
         #[non_exhaustive]
         pub enum HostErrorCode<'a> {
             $($(#[$attr])* $variant,)+
-            /// A code supplied by the compiler, source reader or a harness adapter.
+            /// An unclassified code supplied by the compiler, source reader or a harness adapter.
+            /// A future release may promote a code to a named variant. Compare
+            /// [Self::as_str] when relying on a specific spelling across releases.
             Other(&'a str),
         }
 

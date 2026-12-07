@@ -57,7 +57,8 @@
           "description": "Placeholder left null by the compiler.",
           "type": "null"
         }
-      }
+      },
+      "additionalProperties": false
     },
     "Command": {
       "description": "One command sent to the host on stdin.",
@@ -373,7 +374,7 @@
     },
     "CommandResult": {
       "description": "Successful result in a command response. The input command selects the result type.",
-      "anyOf": [
+      "oneOf": [
         {
           "description": "Preflight report.",
           "allOf": [
@@ -514,7 +515,8 @@
             "type": "string"
           }
         }
-      }
+      },
+      "additionalProperties": false
     },
     "CompiledAgent": {
       "description": "A qualified agent with the model resolved during compilation.",
@@ -595,7 +597,8 @@
           "description": "Harness-specific settings, excluding credentials.",
           "type": "string"
         }
-      }
+      },
+      "additionalProperties": false
     },
     "CompiledPlan": {
       "description": "An assembled compiled plan with typed source, edition, agents and graph.",
@@ -798,7 +801,8 @@
           "description": "Whether the delivery passed the compile-time checks.",
           "type": "boolean"
         }
-      }
+      },
+      "additionalProperties": false
     },
     "Diagnostic": {
       "type": "object",
@@ -817,7 +821,8 @@
         "pointer": {
           "type": "string"
         }
-      }
+      },
+      "additionalProperties": false
     },
     "DiagnosticSeverity": {
       "description": "Compiler diagnostic severity.",
@@ -847,7 +852,7 @@
       "properties": {
         "drained": {
           "description": "Retirement flag, always true when emitted.",
-          "type": "boolean"
+          "const": true
         }
       },
       "additionalProperties": false
@@ -1051,7 +1056,8 @@
           "description": "Whether the entry passed the compile-time checks.",
           "type": "boolean"
         }
-      }
+      },
+      "additionalProperties": false
     },
     "FlowIdentity030": {
       "type": "object",
@@ -1430,7 +1436,8 @@
           "description": "Opaque receipt identifier.",
           "type": "string"
         }
-      }
+      },
+      "additionalProperties": false
     },
     "Instance030": {
       "oneOf": [
@@ -1488,6 +1495,100 @@
     "Interrupted": {
       "description": "Structured data the host can report for an interrupted command.",
       "type": "object",
+      "oneOf": [
+        {
+          "properties": {
+            "deliveryId": false,
+            "op": {
+              "enum": [
+                "preflight",
+                "runs",
+                "shutdown",
+                "quit"
+              ]
+            },
+            "requestId": false,
+            "systemStartId": false
+          }
+        },
+        {
+          "required": [
+            "requestId"
+          ],
+          "properties": {
+            "deliveryId": false,
+            "op": {
+              "enum": [
+                "start"
+              ]
+            },
+            "requestId": {
+              "type": "string"
+            },
+            "systemStartId": false
+          }
+        },
+        {
+          "required": [
+            "systemStartId"
+          ],
+          "properties": {
+            "deliveryId": false,
+            "op": {
+              "enum": [
+                "inspect",
+                "humans"
+              ]
+            },
+            "requestId": false,
+            "systemStartId": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "required": [
+            "requestId",
+            "systemStartId"
+          ],
+          "properties": {
+            "deliveryId": false,
+            "op": {
+              "enum": [
+                "answer",
+                "controlRun",
+                "stop"
+              ]
+            },
+            "requestId": {
+              "type": "string"
+            },
+            "systemStartId": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "required": [
+            "deliveryId",
+            "systemStartId"
+          ],
+          "properties": {
+            "deliveryId": {
+              "type": "string"
+            },
+            "op": {
+              "enum": [
+                "deliver"
+              ]
+            },
+            "requestId": false,
+            "systemStartId": {
+              "type": "string"
+            }
+          }
+        }
+      ],
       "required": [
         "op",
         "outcome"
@@ -1644,7 +1745,8 @@
             "type": "string"
           }
         }
-      }
+      },
+      "additionalProperties": false
     },
     "ModelOverride": {
       "description": "A host-selected model and optional effort for one agent in a run.",
@@ -1987,7 +2089,8 @@
             }
           ]
         }
-      }
+      },
+      "additionalProperties": false
     },
     "ProtocolError": {
       "description": "Failure to read or decode stdio input, or to listen for shutdown signals.",
@@ -2098,7 +2201,8 @@
                 "none"
               ]
             }
-          }
+          },
+          "additionalProperties": false
         },
         {
           "type": "object",
@@ -2116,7 +2220,8 @@
             "requestId": {
               "type": "string"
             }
-          }
+          },
+          "additionalProperties": false
         },
         {
           "type": "object",
@@ -2134,7 +2239,8 @@
             "requestId": {
               "type": "string"
             }
-          }
+          },
+          "additionalProperties": false
         },
         {
           "type": "object",
@@ -2152,7 +2258,8 @@
             "requestId": {
               "type": "string"
             }
-          }
+          },
+          "additionalProperties": false
         }
       ]
     },
@@ -2167,7 +2274,7 @@
       "properties": {
         "ready": {
           "description": "Readiness flag, always true when emitted.",
-          "type": "boolean"
+          "const": true
         },
         "runs": {
           "description": "First page of previously retained Starts.",
@@ -2378,7 +2485,8 @@
             }
           ]
         }
-      }
+      },
+      "additionalProperties": false
     },
     "RunInventoryPage": {
       "description": "One page of retained Starts, ordered by Start request ID.",
@@ -2401,7 +2509,8 @@
             "$ref": "#/definitions/RunInventoryEntry"
           }
         }
-      }
+      },
+      "additionalProperties": false
     },
     "RunPageQuery": {
       "description": "Cursor for the paged inventory command.",
@@ -2446,7 +2555,8 @@
             }
           ]
         }
-      }
+      },
+      "additionalProperties": false
     },
     "RuntimeActivation030": {
       "type": "object",
@@ -2597,7 +2707,8 @@
             "type": "string"
           }
         }
-      }
+      },
+      "additionalProperties": false
     },
     "RuntimeBranch030": {
       "type": "object",
@@ -2640,7 +2751,8 @@
                 "compose"
               ]
             }
-          }
+          },
+          "additionalProperties": false
         },
         {
           "type": "object",
@@ -2665,7 +2777,8 @@
             "pathId": {
               "type": "string"
             }
-          }
+          },
+          "additionalProperties": false
         }
       ]
     },
@@ -3254,7 +3367,8 @@
           "description": "Whether the document passed validation.",
           "type": "boolean"
         }
-      }
+      },
+      "additionalProperties": false
     },
     "Step030": {
       "type": "object",

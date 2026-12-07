@@ -33,6 +33,7 @@ dto!(pub RuntimeMembership030 {
     rename_all = "camelCase",
     rename_all_fields = "camelCase"
 )]
+#[schemars(deny_unknown_fields)]
 pub enum RuntimeFrame030 {
     Compose {
         #[serde(rename = "activationId")]
@@ -46,10 +47,14 @@ pub enum RuntimeFrame030 {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum ProjectionError030 {
+    #[error("Captured flow projection is invalid")]
     PlanMismatch,
+    #[error("Captured flow projection is invalid")]
     InvalidState,
+    #[error("Captured flow projection is invalid at event {id:?} (revision {revision})")]
+    InvalidEvent { id: String, revision: String },
 }
 
 fn path_ids(context: &[Frame030]) -> Vec<String> {
@@ -213,15 +218,18 @@ pub(crate) fn project_runtime_page030(
             .any(|(_, a)| a.message_json.is_some() && a.agent.is_some())
     {
         let mut deliveries = std::collections::BTreeSet::new();
-        for record in state.events.values() {
+        for (event_id, record) in &state.events {
+            let invalid_event = || ProjectionError030::InvalidEvent {
+                id: event_id.clone(),
+                revision: record.receipt.revision.clone(),
+            };
             if let Some(id) = argentic_core::durable_json::at_path(
                 &record.event_json,
                 &["kind", "SteerConsumed", "delivery_activation_id"],
             )
-            .map_err(|_| ProjectionError030::InvalidState)?
+            .map_err(|_| invalid_event())?
             {
-                let id = serde_json::from_str::<String>(id.get())
-                    .map_err(|_| ProjectionError030::InvalidState)?;
+                let id = serde_json::from_str::<String>(id.get()).map_err(|_| invalid_event())?;
                 deliveries.insert(id);
             }
         }

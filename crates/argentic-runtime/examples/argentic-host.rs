@@ -159,16 +159,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     serve(
         &host,
         tokio::io::BufReader::new(tokio::io::stdin()),
-        move |value| {
-            use std::io::Write;
-            value
-                .to_line()
-                .is_ok_and(|line| writeln!(io::stdout().lock(), "{line}").is_ok())
-        },
+        |value| write_wire_line(io::stdout().lock(), &value).is_ok(),
         wait_for_interrupt(),
         |command| execute(&host, command, &allowed),
     )
     .await
+}
+
+fn write_wire_line(mut output: impl io::Write, value: &Reply) -> io::Result<()> {
+    let line = value.to_line().map_err(io::Error::other)?;
+    writeln!(output, "{line}")
 }
 
 async fn wait_for_interrupt() -> io::Result<()> {
@@ -474,6 +474,8 @@ mod output_tests {
     use sha2::{Digest, Sha256};
     use std::path::Path;
     use tokio::io::AsyncWriteExt;
+
+    mod host_golden;
 
     async fn waiting_host(dir: &Path) -> Host {
         let workspace = dir.join("workspace");

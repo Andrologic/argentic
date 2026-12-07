@@ -265,13 +265,7 @@ pub(crate) async fn read(
             runtime_projection030::project_runtime_page030(
                 &plan, &state, &handoffs, offset, PAGE_SIZE,
             )
-            .map_err(|_| {
-                failure(
-                    "CORRELATION",
-                    "projection",
-                    "Captured flow projection is invalid",
-                )
-            })
+            .map_err(|error| failure("CORRELATION", "projection", &error.to_string()))
         },
     )?;
     page.model_overrides = crate::capture::verify_model_overrides(

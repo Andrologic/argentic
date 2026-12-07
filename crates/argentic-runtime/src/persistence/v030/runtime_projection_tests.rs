@@ -474,11 +474,17 @@ fn stopped_projection_rejects_malformed_retained_event_json() {
         .statuses
         .iter()
         .any(|status| status == "consumed"));
-    state.events.get_mut("ack").unwrap().event_json = "{".into();
-    assert_eq!(
-        project_runtime030(&plan, &state, &Default::default()),
-        Err(ProjectionError030::InvalidState),
-    );
+    for bad_event in [
+        "{",
+        r#"{"kind":{"SteerConsumed":{"delivery_activation_id":42}}}"#,
+    ] {
+        state.events.get_mut("ack").unwrap().event_json = bad_event.into();
+        let error = project_runtime030(&plan, &state, &Default::default()).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            r#"Captured flow projection is invalid at event "ack" (revision 1)"#
+        );
+    }
 }
 
 #[test]

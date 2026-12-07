@@ -427,6 +427,7 @@ const RUN_INVENTORY_PAGE_SIZE: i64 = 100;
 
 /// A retained Start and its source.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct RunRecord {
     /// The durable Start receipt.
     pub receipt: start030::StartReceipt030,
@@ -439,6 +440,7 @@ pub struct RunRecord {
 /// A retained Start with its caller-supplied request ID.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
+#[schemars(deny_unknown_fields)]
 pub struct RunInventoryEntry {
     /// The idempotency key supplied by the Start caller.
     pub request_id: String,
@@ -450,6 +452,7 @@ pub struct RunInventoryEntry {
 /// One page of retained Starts, ordered by Start request ID.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 pub struct RunInventoryPage {
     /// Retained Starts in this page.
     pub runs: Vec<RunInventoryEntry>,
@@ -475,7 +478,7 @@ impl PreflightError {
         self.report.as_deref()
     }
 
-    /// AgSDL contract assessed when the compiler returned a refusal.
+    /// Authored AgSDL contract, when available for this refusal.
     pub fn edition(&self) -> Option<&str> {
         self.edition.as_deref()
     }
@@ -843,19 +846,18 @@ impl Host {
     ) -> std::result::Result<Prepared, PreflightError> {
         let inputs = self.policies.acquire().await?;
         let doc = argentic_core::durable_json::value(inputs.opened.authored_json())?;
-        if !doc["contract"]
-            .as_str()
-            .is_some_and(argentic_core::supports_contract)
-        {
-            return Err(failure(
+        let edition = doc["contract"].as_str();
+        if !edition.is_some_and(argentic_core::supports_contract) {
+            let mut error = PreflightError::from(failure(
                 "UNSUPPORTED_EDITION",
                 "/contract",
                 &format!(
                     "Standalone host accepts these AgSDL contracts: {}",
                     argentic_core::SUPPORTED_CONTRACTS.join(", ")
                 ),
-            )
-            .into());
+            ));
+            error.edition = edition.map(str::to_owned);
+            return Err(error);
         }
         let registered = self.context.harnesses();
         let qualification = api::qualify_product_with_harnesses(
@@ -977,7 +979,7 @@ impl Host {
             return Err(PreflightError {
                 failure: Box::new(failure),
                 report: Some(Box::new(report)),
-                edition: doc["contract"].as_str().map(str::to_owned),
+                edition: edition.map(str::to_owned),
             });
         }
         Ok(Prepared {
@@ -1821,11 +1823,9 @@ mod tests {
     async fn unsupported_edition_lists_every_contract_accepted_by_core() {
         let fixture = Fixture::new(&WAIT.replace("agsdl-0.3.0", "agsdl-1.0.0"));
         let host = fixture.open().await.unwrap();
-        let error = host
-            .preflight(None, false)
-            .await
-            .unwrap_err()
-            .into_failure();
+        let error = host.preflight(None, false).await.unwrap_err();
+        assert_eq!(error.edition(), Some("agsdl-1.0.0"));
+        let error = error.into_failure();
         assert_eq!(error.code, "UNSUPPORTED_EDITION");
         assert_eq!(error.pointer, "/contract");
         for contract in argentic_core::SUPPORTED_CONTRACTS {

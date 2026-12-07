@@ -9,6 +9,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 #[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Eq, serde::Deserialize, Serialize)]
+#[schemars(deny_unknown_fields)]
 pub struct Diagnostic {
     pub code: String,
     pub pointer: String,
@@ -19,6 +20,7 @@ pub struct Diagnostic {
     schemars::JsonSchema, Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, Serialize,
 )]
 #[serde(rename_all = "camelCase")]
+#[schemars(deny_unknown_fields)]
 pub struct McpServerQualification {
     /// Authored JSON pointers to call steps, including composition definitions.
     pub direct_call_steps: Vec<String>,

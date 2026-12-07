@@ -163,6 +163,7 @@ pub struct RegistryAgent {
 /// The compiler's static and native runtime assessments.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
+#[schemars(deny_unknown_fields)]
 pub struct CompileReport {
     /// Authored document validity.
     #[serde(rename = "static")]
@@ -242,6 +243,7 @@ pub struct CompiledPlan {
 /// A qualified agent with the model resolved during compilation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
+#[schemars(deny_unknown_fields)]
 pub struct CompiledAgent {
     /// Exact registry observation correlated to the authored agent.
     #[serde(flatten)]
@@ -260,6 +262,7 @@ pub struct CompiledAgent {
 
 /// Static validation of an authored document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
 pub struct StaticAssessment {
     /// Whether the document passed validation.
     pub valid: bool,
@@ -270,6 +273,7 @@ pub struct StaticAssessment {
 /// Native qualification of a document against a registry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
+#[schemars(deny_unknown_fields)]
 pub struct RuntimeAssessment {
     /// Runtime profile identifier.
     pub profile: String,
@@ -288,6 +292,7 @@ pub struct RuntimeAssessment {
 
 /// A compiler finding with an authored location when available.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
 pub struct CompileDiagnostic {
     /// Stable compiler diagnostic code.
     pub code: String,
@@ -330,6 +335,7 @@ pub enum DiagnosticSeverity {
 /// Validation of a Start entry message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
+#[schemars(deny_unknown_fields)]
 pub struct EntryValidation {
     /// Original message text, if an entry was supplied.
     pub message_json: Option<JsonText>,
@@ -356,6 +362,7 @@ pub struct DeliveryValidationInput {
 /// Compile-time validation of a native delivery.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
+#[schemars(deny_unknown_fields)]
 pub struct DeliveryValidation {
     /// Native delivery ticket echoed for correlation.
     ///
@@ -380,6 +387,7 @@ impl DeliveryValidation {
 
 /// Correlation with a native call ticket. Native routing prepares actual calls.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
 pub struct CallValidation {
     /// Opaque ticket echoed from the native call adapter.
     pub input: Value,
@@ -390,6 +398,7 @@ pub struct CallValidation {
 /// The standalone host's compile result with descriptive MCP qualification.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
+#[schemars(deny_unknown_fields)]
 pub struct PreflightReport {
     /// Static and runtime compiler output, in the existing flat wire envelope.
     #[serde(flatten)]

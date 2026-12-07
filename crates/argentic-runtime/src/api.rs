@@ -74,6 +74,7 @@ impl From<&str> for JsonText {
 #[derive(
     Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
 )]
+#[serde(deny_unknown_fields)]
 pub struct HumanSubmissionReceipt {
     /// Opaque receipt identifier.
     pub receipt: String,

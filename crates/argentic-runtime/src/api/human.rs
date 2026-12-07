@@ -16,11 +16,20 @@ impl PublicHumanRequest030 {
 }
 
 fn decode(text: &str) -> Result<HumanFlowFacts> {
-    let mut facts = argentic_core::durable_json::value(text)?;
-    for path in ["/state/answer/answer", "/state/resolution/answer/answer"] {
-        if let Some(answer) = facts.pointer_mut(path) {
-            // Encode the opaque answer without a second Value deserialization.
-            *answer = serde_json::Value::String(answer.to_string());
+    use argentic_core::durable_json;
+
+    let mut facts = durable_json::value(text)?;
+    for (pointer, path) in [
+        ("/state/answer/answer", &["state", "answer", "answer"][..]),
+        (
+            "/state/resolution/answer/answer",
+            &["state", "resolution", "answer", "answer"][..],
+        ),
+    ] {
+        if let Some(answer) = facts.pointer_mut(pointer) {
+            let raw =
+                durable_json::at_path(text, path)?.expect("answer exists in the parsed flow facts");
+            *answer = serde_json::Value::String(raw.get().to_owned());
         }
     }
     Ok(serde_json::from_value(facts)?)
@@ -147,7 +156,7 @@ pub struct HumanAnswerContract {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HumanAnswerFact {
-    /// Exact value supplied by the person or recovered from a historical record.
+    /// Exact JSON fragment as encoded in the retained flow facts.
     pub answer: JsonText,
     /// Recorded submitter or automatic expiry source.
     pub origin: String,
@@ -261,4 +270,41 @@ pub struct HumanWorkClock {
     pub machine_remaining_ms: Option<String>,
     /// Whether person input or an operator hold paused the machine clock.
     pub machine_paused: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn submitted_and_resolved_answers_keep_their_json_bytes() {
+        const ANSWER: &str = r#"{ "z": -0, "a": 9007199254740993123456789.0012300e+99 }"#;
+        let answer = format!(r#"{{"answer":{ANSWER},"origin":"person","receivedAtMs":"1"}}"#);
+        let scope = serde_json::json!({
+            "systemStartId":"run",
+            "source":{
+                "owner":{"projectId":"project","planId":"plan","branch":"main"},
+                "revision":"1","sourceSha256":"sha256"
+            }
+        });
+        for state in [
+            format!(r#"{{"kind":"submitted","receiptId":"r","answer":{answer}}}"#),
+            format!(
+                r#"{{"kind":"resolved","receiptId":"r","resolution":{{"receiptId":"r","accepted":true,"reason":"answer","answer":{answer}}}}}"#
+            ),
+        ] {
+            let facts = decode(&format!(
+                r#"{{"scope":{scope},"id":"question","revision":"1","workIds":[],"occurrences":[],
+                    "content":{{"kind":"plan","plan":"test"}},"state":{state},
+                    "clock":{{"kind":"unavailable","gap":"clock"}}}}"#
+            ))
+            .unwrap();
+            let answer = match facts.state {
+                HumanFlowState::Submitted { answer, .. } => answer,
+                HumanFlowState::Resolved { resolution, .. } => resolution.answer.unwrap(),
+                state => panic!("unexpected state: {state:?}"),
+            };
+            assert_eq!(answer.answer.as_str(), ANSWER);
+        }
+    }
 }

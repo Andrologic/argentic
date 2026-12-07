@@ -188,6 +188,7 @@ pub struct RunPageQuery {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Ready {
     /// Readiness flag, always true when emitted.
+    #[schemars(schema_with = "true_schema")]
     pub ready: bool,
     /// Currently available source.
     pub source: EngineSourceRevision,
@@ -213,7 +214,16 @@ pub struct StartResult {
 #[serde(deny_unknown_fields)]
 pub struct Drained {
     /// Retirement flag, always true when emitted.
+    #[schemars(schema_with = "true_schema")]
     pub drained: bool,
+}
+
+fn true_schema(_: &mut schemars::gen::SchemaGenerator) -> schemars::schema::Schema {
+    schemars::schema::SchemaObject {
+        const_value: Some(true.into()),
+        ..Default::default()
+    }
+    .into()
 }
 
 /// Structured data the host can report for an interrupted command.
@@ -233,6 +243,54 @@ pub struct Interrupted {
     /// Delivery identity when present on the command.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delivery_id: Option<String>,
+}
+
+fn interrupt_correlation_schema() -> Vec<schemars::schema::Schema> {
+    use schemars::schema::{InstanceType, Schema, SchemaObject};
+    use Operation::*;
+
+    let fields = ["systemStartId", "requestId", "deliveryId"];
+    let cases: [(&[Operation], &[&str]); 5] = [
+        (&[Preflight, Runs, Shutdown, Quit], &[]),
+        (&[Start], &["requestId"]),
+        (&[Inspect, Humans], &["systemStartId"]),
+        (&[Answer, ControlRun, Stop], &["systemStartId", "requestId"]),
+        (&[Deliver], &["systemStartId", "deliveryId"]),
+    ];
+    cases
+        .into_iter()
+        .map(|(operations, expected)| {
+            let mut variant = SchemaObject::default();
+            let object = variant.object();
+            object.properties.insert(
+                "op".into(),
+                SchemaObject {
+                    enum_values: Some(
+                        operations
+                            .iter()
+                            .map(|op| serde_json::to_value(op).unwrap())
+                            .collect(),
+                    ),
+                    ..Default::default()
+                }
+                .into(),
+            );
+            for field in fields {
+                let schema = if expected.contains(&field) {
+                    object.required.insert(field.into());
+                    SchemaObject {
+                        instance_type: Some(InstanceType::String.into()),
+                        ..Default::default()
+                    }
+                    .into()
+                } else {
+                    Schema::Bool(false)
+                };
+                object.properties.insert(field.into(), schema);
+            }
+            variant.into()
+        })
+        .collect()
 }
 
 /// Outcome reported when the host was interrupted before a reply was ready.
@@ -347,8 +405,9 @@ impl Reply {
 }
 
 /// Generate the schema for both directions of the JSON-lines protocol.
-/// A single line validates against the root. The definitions include the
-/// individual command and reply types for clients validating one direction.
+/// A single line validates against the root. Commands and interruption records
+/// carry an operation name. Clients match successful result shapes to the
+/// outstanding command.
 pub fn schema() -> schemars::schema::RootSchema {
     #[derive(JsonSchema)]
     #[serde(untagged)]
@@ -357,7 +416,26 @@ pub fn schema() -> schemars::schema::RootSchema {
         Command(Command),
         Reply(Reply),
     }
-    schemars::schema_for!(HostLine)
+    let mut schema = schemars::schema_for!(HostLine);
+    // Closed result objects have distinct shapes. Require exactly one match.
+    let schemars::schema::Schema::Object(result) = schema
+        .definitions
+        .get_mut("CommandResult")
+        .expect("result schema")
+    else {
+        unreachable!("CommandResult is an enum schema");
+    };
+    let choices = result.subschemas();
+    choices.one_of = choices.any_of.take();
+    let schemars::schema::Schema::Object(interrupted) = schema
+        .definitions
+        .get_mut("Interrupted")
+        .expect("interrupted schema")
+    else {
+        unreachable!("Interrupted is an object schema");
+    };
+    interrupted.subschemas().one_of = Some(interrupt_correlation_schema());
+    schema
 }
 
 #[cfg(test)]
@@ -367,13 +445,13 @@ mod tests {
 
     #[test]
     fn schema_matches_protocol_dtos() {
-        let expected = include_str!("../../schema/argentic-host.schema.json");
+        let expected = include_str!("../../schema/argentic-host.schema.json").replace("\r\n", "\n");
         let actual = serde_json::to_string_pretty(&schema()).unwrap();
         assert_eq!(format!("{actual}\n"), expected);
     }
 
     #[test]
-    fn wire_commands_and_replies_match_golden_lines() {
+    fn wire_commands_and_replies_match_the_schema() {
         let schema = serde_json::to_value(schema()).unwrap();
         let for_type = |name| json!({"$schema":schema["$schema"], "$ref":name, "definitions":schema["definitions"]});
         let request = jsonschema::validator_for(&for_type("#/definitions/Command")).unwrap();
@@ -384,19 +462,45 @@ mod tests {
                 .validate(&raw)
                 .unwrap_or_else(|e| panic!("{e}: {line}"));
             let command: Command = serde_json::from_str(line).unwrap();
+            let interrupted = serde_json::to_value(command.interrupted()).unwrap();
+            reply.validate(&interrupted).unwrap();
             let encoded = serde_json::to_value(command).unwrap();
             // The input protocol permits omission of optional fields.
             for (key, value) in raw.as_object().unwrap() {
                 assert_eq!(&encoded[key], value, "{line}");
             }
         }
-        for line in include_str!("../../tests/fixtures/host-replies.jsonl").lines() {
+        let replies = [
+            include_str!("../../tests/fixtures/host-replies.jsonl"),
+            include_str!("../../tests/fixtures/host-stdio-030.jsonl"),
+            include_str!("../../tests/fixtures/host-stdio-040.jsonl"),
+            include_str!("../../tests/fixtures/host-stdio-050.jsonl"),
+        ];
+        for line in replies.into_iter().flat_map(str::lines) {
             let raw: Value = serde_json::from_str(line).unwrap();
             reply
                 .validate(&raw)
                 .unwrap_or_else(|e| panic!("{e}: {line}"));
             let message: Reply = serde_json::from_str(line).unwrap();
             assert_eq!(message.to_line().unwrap(), line);
+            if raw["result"].get("static").is_some() {
+                let mut invalid = raw;
+                invalid["result"]["extra"] = json!(true);
+                assert!(!reply.is_valid(&invalid));
+            }
+        }
+
+        for invalid in [
+            json!({"result":{"receipt":"answer-1","extra":true}}),
+            json!({"result":{"receipt":"answer-1","runs":[]}}),
+            json!({"result":{"runs":[],"nextPage":null,"extra":true}}),
+            json!({"result":{"kind":"confirmed","requestId":"stop-1","extra":true}}),
+            json!({"result":{"drained":false}}),
+            json!({"interrupted":{"op":"start","outcome":"uncertain"}}),
+            json!({"interrupted":{"op":"start","outcome":"uncertain","requestId":"r","deliveryId":"d"}}),
+            json!({"interrupted":{"op":"deliver","outcome":"uncertain","systemStartId":"run","deliveryId":null}}),
+        ] {
+            assert!(!reply.is_valid(&invalid), "{invalid}");
         }
     }
 

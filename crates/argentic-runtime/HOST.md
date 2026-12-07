@@ -977,6 +977,7 @@ Keep stderr inherited or drain it independently. Send one command at a time
 and read the complete response before sending the next one.
 
 ```python
+from decimal import Decimal
 import json
 import subprocess
 
@@ -990,7 +991,7 @@ with subprocess.Popen(
         line = host.stdout.readline()
         if not line.endswith("\n"):
             raise RuntimeError("Host disconnected before a complete reply")
-        return json.loads(line)
+        return json.loads(line, parse_float=Decimal)
 
     def call(op, **fields):
         host.stdin.write(json.dumps({"op": op, **fields}) + "\n")
@@ -1009,9 +1010,18 @@ with subprocess.Popen(
     assert host.wait() == 0
 ```
 
+Use `parse_float=Decimal` when decoding JSON numbers that need exact decimal
+values. Apply it again when parsing embedded JSON strings such as
+`runInputJson` or `flowJson`.
+
 The [JSON Schema](schema/argentic-host.schema.json) describes lines in both
 directions. `Command` and `Reply` in its definitions validate each direction
-independently. Regenerate it with
+independently. Commands use `op`. The schema checks interruption IDs against
+the interrupted operation, requires each successful result to match exactly
+one shape, and rejects extra properties on structured reply objects. Match each
+result to the outstanding command, including the requested form of `runs`, and
+parse embedded JSON strings on the client. The host checks run state.
+Regenerate it with
 `cargo run --locked --example argentic-host -- --schema > schema/argentic-host.schema.json`
 from this crate.
 
