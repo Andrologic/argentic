@@ -105,10 +105,7 @@ pub(crate) fn validate_observation(
     observed: &CodexObservation,
 ) -> Result<()> {
     let document_location = crate::capture::document_location(scope)?;
-    crate::agsdl_host_codex030::admission::validate_codex_document_at030(
-        document,
-        document_location.as_ref(),
-    )?;
+    admission::validate_codex_document_at030(document, document_location.as_ref())?;
     validate_captured_observation(
         document,
         scope,
