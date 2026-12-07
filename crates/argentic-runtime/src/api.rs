@@ -106,9 +106,10 @@ impl HostState {
             crate::agsdl_host_stop030::request(self.flow030(), pool, tasks, request).await?;
         let asynchronous: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM engine_flow030_runs WHERE system_id=?
-             AND json_extract(plan_json,'$.versions.contract') IN ('agsdl-0.4.0', 'agsdl-0.5.0', 'agsdl-prototype-run-input'))",
+             AND json_extract(plan_json,'$.versions.contract') IN (SELECT value FROM json_each(?)))",
         )
         .bind(&request.system_start_id)
+        .bind(crate::engine::flow::flow040_contracts_json()?)
         .fetch_one(pool)
         .await?;
         if !asynchronous
@@ -357,6 +358,8 @@ pub use crate::agsdl_host_qualification030::{
 /// Checks native product capabilities for an assembled AgSDL document. Supply
 /// the approved host ceiling to match Codex equipment admission. With no ceiling
 /// the report uses the agents' requested permissions alone.
+/// Linux local MCP qualification probes Bubblewrap synchronously. Async callers
+/// should run qualification on a blocking worker.
 pub fn qualify_product(
     document: &Value,
     compiled: Option<&str>,
@@ -370,6 +373,7 @@ pub fn qualify_product(
     )
 }
 
+/// Like [qualify_product], with the embedding's registered harnesses.
 pub fn qualify_product_with_harnesses(
     document: &Value,
     compiled: Option<&str>,

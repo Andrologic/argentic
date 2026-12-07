@@ -2,6 +2,11 @@
 mod admission;
 mod approval;
 mod config;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+pub(crate) mod mcp_stdio;
 mod port;
 mod prompt;
 pub(crate) mod publication;
@@ -699,7 +704,22 @@ impl Executor {
             registry =
                 registry.with_publication_journal(Arc::new(publication::Journal::new(&work)));
         }
-        if shell {
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ))]
+        let linux_mcp = definition["mcpServers"].as_array().is_some_and(|servers| {
+            servers
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|name| document["mcpServers"][name].get("command").is_some())
+        });
+        #[cfg(not(all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        )))]
+        let linux_mcp = false;
+        if shell || linux_mcp {
             registry = registry.with_shell_network(self.config.shell_network);
             if let Some(directory) = &self.config.shell_staging_directory {
                 registry = registry.with_shell_staging_directory(directory.clone());
@@ -772,6 +792,20 @@ impl Executor {
             "defaultInstructions":contract["defaultInstructions"]});
         let workspace = workspace.to_path_buf();
         let equipment_cancel = work_cancel.clone();
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ))]
+        let launcher = if linux_mcp {
+            Some(mcp_stdio::Launcher {
+                registry: registry
+                    .linux_mcp_registry()
+                    .map_err(|error| failure("MCP_SANDBOX_UNAVAILABLE", "/mcpServers", &error))?,
+                settings: settings.clone(),
+            })
+        } else {
+            None
+        };
         let setup = Box::pin(async move {
             crate::agsdl_host_agent_mcp030::Equipment::discover(
                 &context,
@@ -784,6 +818,11 @@ impl Executor {
                 approvals,
                 crate::agsdl_host_agent_mcp030::MissingApproval::OmitTool,
                 &equipment_cancel,
+                #[cfg(all(
+                    target_os = "linux",
+                    any(target_arch = "aarch64", target_arch = "x86_64")
+                ))]
+                launcher.as_ref(),
             )
             .await
         });

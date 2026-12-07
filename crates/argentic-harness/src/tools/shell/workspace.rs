@@ -2,6 +2,7 @@
 //! mutate or disclose files outside the authorized workspace.
 use super::super::{
     check_cancel, confined, denied,
+    ignore::{IgnoreFiles, MatchBudget},
     mutation::{Change, Directories, Target},
     private_project_path, relative_path, Root, MAX_DEPTH,
 };
@@ -45,6 +46,8 @@ pub(super) struct StagedFile {
 #[derive(Default)]
 pub(super) struct Notices {
     items: Vec<String>,
+    ignore: Option<String>,
+    staging_cutoff: Option<&'static str>,
     unlisted: usize,
     discarded: usize,
     removed_directories: usize,
@@ -91,6 +94,15 @@ impl Notices {
                 self.removed_directories
             );
         }
+        if let Some(ignore) = &self.ignore {
+            let _ = writeln!(text, "Shell workspace root {root}, {ignore}");
+        }
+        if let Some(reason) = self.staging_cutoff {
+            let _ = writeln!(
+                text,
+                "Shell workspace root {root}, staging stopped at {reason}. Remaining paths were omitted."
+            );
+        }
         for item in &self.items {
             let _ = writeln!(text, "Shell workspace root {root}, skipped {item}");
         }
@@ -125,7 +137,7 @@ impl Snapshot {
     pub(super) fn new(
         root: &Root,
         admission: Admission<'_>,
-        mut readable: impl FnMut(&Path) -> bool,
+        mut ignore_files: IgnoreFiles<'_>,
     ) -> io::Result<Self> {
         let Admission {
             staging_parent,
@@ -145,11 +157,12 @@ impl Snapshot {
             ));
         }
         let staging = tempfile::tempdir_in(staging_parent)?;
-        let mut excludes = Excludes::new(&limits.excludes)?;
+        let mut excludes = Excludes::new(&limits.excludes, limits.stage_entries)?;
+        ignore_files.use_shell_limits(limits.stage_file_bytes);
         let mut notices = Notices::default();
         let mut directories = BTreeMap::new();
         let mut incomplete_directories = BTreeSet::new();
-        let original = std::thread::scope(|scope| {
+        let (original, cutoff) = std::thread::scope(|scope| {
             let workers = std::thread::available_parallelism()
                 .map_or(1, usize::from)
                 .min(4);
@@ -205,7 +218,7 @@ impl Snapshot {
                 root,
                 cancel,
                 limits,
-                readable: Some(&mut readable),
+                ignore_files: Some(&mut ignore_files),
             }
             .run(&mut excludes, |path, entry| match entry {
                 Entry::Directory(parent, opened) => {
@@ -243,9 +256,30 @@ impl Snapshot {
                         .map_err(|_| io::Error::other("Shell workspace copy worker failed"))??,
                 );
             }
-            scanned?;
-            Ok::<_, io::Error>(original)
+            Ok::<_, io::Error>((original, scanned?))
         })?;
+        if ignore_files.skipped.count != 0 {
+            let detail = format!(
+                "incomplete ignore rules for {} ({} rule file(s) skipped)",
+                ignore_files.skipped.examples(),
+                ignore_files.skipped.count,
+            );
+            if writable {
+                return Err(io::Error::other(format!(
+                    "Shell workspace staging: {detail}. Command was not run."
+                )));
+            }
+            notices.ignore = Some(detail);
+        }
+        if let Some(reason) = cutoff {
+            if writable {
+                return Err(io::Error::other(format!(
+                    "Shell workspace staging stopped at {reason} after staging {} file(s). Command was not run.",
+                    original.len()
+                )));
+            }
+            notices.staging_cutoff = Some(reason);
+        }
         Ok(Self {
             staging,
             original,
@@ -290,7 +324,7 @@ impl Snapshot {
             root: &staging,
             cancel,
             limits,
-            readable: None,
+            ignore_files: None,
         }
         .run(&mut self.excludes, |path, entry| {
             if path
@@ -546,10 +580,10 @@ impl FileCopy {
         metadata: &Metadata,
         destination: &Path,
         mode: u32,
-        writable: bool,
+        hash_content: bool,
     ) -> io::Result<Option<Digest>> {
         let mut dest = fs::OpenOptions::new()
-            .read(writable)
+            .read(hash_content)
             .write(true)
             .create_new(true)
             .open(destination)?;
@@ -561,7 +595,7 @@ impl FileCopy {
                 if dest.metadata()?.len() != metadata.len() {
                     return Err(changed());
                 }
-                let hash = if writable {
+                let hash = if hash_content {
                     read_content(&mut dest, metadata.len(), &mut self.content)?;
                     Some(digest(&SHA256, &self.content))
                 } else {
@@ -580,7 +614,7 @@ impl FileCopy {
             }
             self.unsupported_devices.insert(metadata.dev());
         }
-        let hash = if writable {
+        let hash = if hash_content {
             read_content(source, metadata.len(), &mut self.content)?;
             dest.write_all(&self.content)?;
             Some(digest(&SHA256, &self.content))
@@ -643,7 +677,8 @@ impl Usage {
         self.entries += 1;
         if self.entries > limit || depth > MAX_DEPTH {
             return Err(io::Error::other(format!(
-                "Shell workspace entry or depth budget exceeded{context}"
+                "Shell workspace entry or depth budget exceeded{context} ({} entries, limit {limit}, depth {depth}, limit {MAX_DEPTH})",
+                self.entries
             )));
         }
         Ok(())
@@ -653,12 +688,21 @@ impl Usage {
         self.bytes = self.bytes.saturating_add(size);
         if self.bytes > limit {
             return Err(io::Error::other(format!(
-                "Shell workspace byte budget exceeded{context}"
+                "Shell workspace byte budget exceeded{context} ({} bytes, limit {limit})",
+                self.bytes
             )));
         }
         Ok(())
     }
 }
+
+#[derive(Default)]
+struct BudgetUsage {
+    paths: [Usage; 3],
+    matches: MatchBudget,
+}
+
+const UNCLASSIFIED: usize = 3;
 
 /// Sample linked entries through directory handles without following symlinks.
 /// Generated exclusions have their own budget, independent of publishable data.
@@ -668,6 +712,7 @@ pub(super) struct Budget<'a> {
     entries: usize,
     workspace_bytes: u64,
     scratch_bytes: u64,
+    seed_objects: Option<(usize, u64)>,
 }
 
 impl<'a> Budget<'a> {
@@ -683,7 +728,14 @@ impl<'a> Budget<'a> {
             entries: limits.stage_entries,
             workspace_bytes: bytes,
             scratch_bytes: limits.scratch_bytes,
+            seed_objects: None,
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn with_seed_objects(mut self, entries: usize, bytes: u64) -> Self {
+        self.seed_objects = Some((entries, bytes));
+        self
     }
 
     pub(super) fn check(
@@ -691,11 +743,16 @@ impl<'a> Budget<'a> {
         cancel: &CancellationToken,
         deadline: &impl Fn() -> Instant,
     ) -> io::Result<()> {
+        let mut usage = BudgetUsage::default();
+        if let Some((entries, bytes)) = self.seed_objects {
+            usage.paths[0].entries = entries;
+            usage.paths[0].bytes(bytes, self.workspace_bytes, " in the synthetic Git seed")?;
+        }
         self.scan(
             &self.root,
             &mut PathBuf::new(),
             (0, 0),
-            &mut std::array::from_fn(|_| Usage::default()),
+            &mut usage,
             cancel,
             deadline,
         )
@@ -706,7 +763,7 @@ impl<'a> Budget<'a> {
         dir: &Dir,
         path: &mut PathBuf,
         location: (usize, usize),
-        usage: &mut [Usage; 3],
+        usage: &mut BudgetUsage,
         cancel: &CancellationToken,
         deadline: &impl Fn() -> Instant,
     ) -> io::Result<()> {
@@ -729,30 +786,41 @@ impl<'a> Budget<'a> {
                 if cfg!(target_os = "linux") && path.starts_with(".git") {
                     2
                 } else {
-                    usize::from(rules.matches(path, meta.is_dir()))
+                    match rules.matches(&mut usage.matches, path, meta.is_dir()) {
+                        Ok(excluded) => usize::from(excluded),
+                        Err(limit) => {
+                            rules.sampling_limit.set(Some(limit.reason()));
+                            UNCLASSIFIED
+                        }
+                    }
                 }
             } else {
                 0
             };
-            let (limit, context) = match index {
-                1 => (self.scratch_bytes, " in excluded shell paths"),
-                #[cfg(target_os = "linux")]
-                2 => (
-                    self.workspace_bytes.min(super::git::MAX_BYTES),
-                    " in shell Git metadata",
-                ),
-                _ => (self.workspace_bytes, " during execution"),
-            };
-            let entries = if index == 2 {
-                self.entries.saturating_add(1024)
-            } else {
-                self.entries
-            };
-            usage[index].entry(entries, depth, context)?;
             let allocated = cap_std::fs::MetadataExt::blocks(&meta).saturating_mul(512);
             let logical = if meta.is_file() { meta.len() } else { 0 };
-            usage[index].bytes(allocated.max(logical), limit, context)?;
-            if meta.is_dir() {
+            // An unclassified path must fit both budgets. This preserves
+            // their bounds without stopping merely because matching stopped.
+            let buckets = if index == UNCLASSIFIED {
+                0..2
+            } else {
+                index..index + 1
+            };
+            for bucket in buckets {
+                let (entries, limit, context) = match bucket {
+                    1 => (self.entries, self.scratch_bytes, " in excluded shell paths"),
+                    #[cfg(target_os = "linux")]
+                    2 => (
+                        self.entries.saturating_add(1024),
+                        self.workspace_bytes.min(super::git::MAX_BYTES),
+                        " in shell Git metadata",
+                    ),
+                    _ => (self.entries, self.workspace_bytes, " during execution"),
+                };
+                usage.paths[bucket].entry(entries, depth, context)?;
+                usage.paths[bucket].bytes(allocated.max(logical), limit, context)?;
+            }
+            if meta.is_dir() && !(self.seed_objects.is_some() && path == Path::new("objects")) {
                 match dir.open_dir_nofollow(&name) {
                     Ok(child) => {
                         self.scan(&child, path, (depth + 1, index), usage, cancel, deadline)?
@@ -775,24 +843,48 @@ enum Entry<'a> {
     Hidden,
 }
 
-struct Walk<'a> {
+struct Walk<'a, 'rules> {
     root: &'a Root,
     cancel: &'a CancellationToken,
     limits: &'a ShellSettings,
-    readable: Option<&'a mut dyn FnMut(&Path) -> bool>,
+    ignore_files: Option<&'a mut IgnoreFiles<'rules>>,
 }
 
-impl Walk<'_> {
+impl Walk<'_, '_> {
+    fn oversized_file(&self, path: &Path, len: u64) -> io::Result<Entry<'_>> {
+        let limit = self.limits.stage_file_bytes;
+        if self.ignore_files.is_none() {
+            return Err(io::Error::other(format!(
+                "{path:?} exceeds the shell staging per-file limit ({len} bytes, limit {limit})"
+            )));
+        }
+        Ok(Entry::Skipped(
+            "file exceeds the shell staging per-file limit",
+        ))
+    }
+
     fn run(
         mut self,
         excludes: &mut Excludes,
         mut visit: impl FnMut(&Path, Entry<'_>) -> io::Result<()>,
-    ) -> io::Result<()> {
+    ) -> io::Result<Option<&'static str>> {
         let root = self.root;
         let mut usage = Usage::default();
         let directory = root.directory.try_clone()?;
         let metadata = directory.dir_metadata()?;
-        self.load_rules(excludes, &directory, Path::new(""), &mut visit)?;
+        let mut match_budget = if self.ignore_files.is_some() {
+            MatchBudget::default()
+        } else {
+            // Publication collects the complete batch before changing the host.
+            // The final storage sample bounds paths. Keep the time backstop.
+            MatchBudget::without_work_limit()
+        };
+        if let Some(source) = &mut self.ignore_files {
+            excludes.load(source, Path::new(""))?;
+            if source.skipped.count != 0 {
+                return Ok(Some("incomplete ignore rules"));
+            }
+        }
         let mut stack = vec![(PathBuf::new(), directory.entries()?, directory, metadata)];
         while !stack.is_empty() {
             let depth = stack.len() - 1;
@@ -809,7 +901,7 @@ impl Walk<'_> {
             let name = entry.file_name();
             let Some(name) = name.to_str().and_then(|name| relative_path(name).ok()) else {
                 let path = parent.join(name);
-                if self.readable.is_some() {
+                if self.ignore_files.is_some() {
                     visit(&path, Entry::Hidden)?;
                 } else {
                     visit(&path, Entry::Skipped("unsupported filename"))?;
@@ -820,16 +912,29 @@ impl Walk<'_> {
             if path.starts_with(".git") {
                 continue;
             }
-            if self.readable.as_mut().is_some_and(|readable| {
-                private_project_path(&root.path, &root.path.join(&path)) || !readable(&path)
+            if self.ignore_files.as_ref().is_some_and(|source| {
+                private_project_path(&root.path, &root.path.join(&path)) || !source.can_read(&path)
             }) {
                 visit(&path, Entry::Hidden)?;
                 continue;
             }
             let kind = entry.file_type()?;
-            if excludes.matches(&path, kind.is_dir()) {
-                visit(&path, Entry::Excluded)?;
-                continue;
+            match excludes.matches(&mut match_budget, &path, kind.is_dir()) {
+                Ok(false) => {}
+                Ok(true) => {
+                    visit(&path, Entry::Excluded)?;
+                    continue;
+                }
+                Err(limit) => {
+                    let reason = limit.reason();
+                    if self.ignore_files.is_some() {
+                        return Ok(Some(reason));
+                    }
+                    return Err(io::Error::other(format!(
+                        "{reason} after checking {} included entries",
+                        usage.entries
+                    )));
+                }
             }
             usage.entry(self.limits.stage_entries, depth, "")?;
             if kind.is_dir() {
@@ -837,7 +942,12 @@ impl Walk<'_> {
                 root.verify_location(&path, confined::location(&child)?)?;
                 let metadata = child.dir_metadata()?;
                 visit(&path, Entry::Directory(parent_metadata, metadata.clone()))?;
-                self.load_rules(excludes, &child, &path, &mut visit)?;
+                if let Some(source) = &mut self.ignore_files {
+                    excludes.load(source, &path)?;
+                    if source.skipped.count != 0 {
+                        return Ok(Some("incomplete ignore rules"));
+                    }
+                }
                 stack.push((path, child.entries()?, child, metadata));
             } else if kind.is_file() {
                 let meta = directory.symlink_metadata(&name)?;
@@ -846,10 +956,7 @@ impl Walk<'_> {
                     continue;
                 }
                 if meta.len() > self.limits.stage_file_bytes {
-                    visit(
-                        &path,
-                        Entry::Skipped("file exceeds the shell staging per-file limit"),
-                    )?;
+                    visit(&path, self.oversized_file(&path, meta.len())?)?;
                     continue;
                 }
                 let mut options = OpenOptions::new();
@@ -868,10 +975,7 @@ impl Walk<'_> {
                     return Err(denied());
                 }
                 if opened.len() > self.limits.stage_file_bytes {
-                    visit(
-                        &path,
-                        Entry::Skipped("file exceeds the shell staging per-file limit"),
-                    )?;
+                    visit(&path, self.oversized_file(&path, opened.len())?)?;
                     continue;
                 }
                 usage.bytes(opened.len(), self.limits.stage_bytes, "")?;
@@ -880,27 +984,7 @@ impl Walk<'_> {
                 visit(&path, Entry::Skipped("symlink or special file"))?;
             }
         }
-        Ok(())
-    }
-
-    fn load_rules(
-        &mut self,
-        excludes: &mut Excludes,
-        directory: &Dir,
-        parent: &Path,
-        visit: &mut impl FnMut(&Path, Entry<'_>) -> io::Result<()>,
-    ) -> io::Result<()> {
-        if let Some(readable) = &mut self.readable {
-            let path = parent.join(".gitignore");
-            if readable(&path) {
-                if let Some(reason) =
-                    excludes.load(self.root, directory, parent, self.limits.stage_file_bytes)?
-                {
-                    visit(&path, Entry::Skipped(reason))?;
-                }
-            }
-        }
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -960,12 +1044,15 @@ mod tests {
             root: &root,
             cancel: &CancellationToken::new(),
             limits: &limits,
-            readable: None,
+            ignore_files: None,
         }
-        .run(&mut Excludes::new(&[]).unwrap(), |_, _| {
-            visited += 1;
-            Ok(())
-        })
+        .run(
+            &mut Excludes::new(&[], limits.stage_entries).unwrap(),
+            |_, _| {
+                visited += 1;
+                Ok(())
+            },
+        )
         .unwrap();
         assert_eq!(visited, 128);
     }
@@ -995,6 +1082,92 @@ mod tests {
     }
 
     #[test]
+    fn shell_ignore_work_cap_refuses_writable_snapshots() {
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().canonicalize().unwrap();
+        let root = Root {
+            directory: Dir::open_ambient_dir(&path, ambient_authority()).unwrap(),
+            path,
+        };
+        let mut rules = "unused\n".repeat(32_768);
+        rules.push_str("*.pem\n");
+        fs::write(root.path.join(".gitignore"), rules).unwrap();
+        fs::write(root.path.join("private.pem"), "private").unwrap();
+        for i in 0..4_200 {
+            fs::write(root.path.join(format!("file-{i}")), "").unwrap();
+        }
+        let cancel = CancellationToken::new();
+        let limits = Settings::default().shell();
+        let snapshot = |writable| {
+            Snapshot::new(
+                &root,
+                Admission {
+                    staging_parent: None,
+                    writable,
+                    hash_for_git: false,
+                    limits: &limits,
+                    cancel: &cancel,
+                },
+                IgnoreFiles::test_fixture(&root, &cancel),
+            )
+        };
+        let error = snapshot(true).err().unwrap().to_string();
+        assert!(
+            error.contains("ignore rule matching work budget"),
+            "{error}"
+        );
+        assert!(error.contains("Command was not run"), "{error}");
+
+        let snapshot = snapshot(false).unwrap();
+        assert_eq!(
+            snapshot.notices.staging_cutoff,
+            Some("ignore rule matching work budget")
+        );
+        assert!(!snapshot.path().join("private.pem").exists());
+        assert!(fs::read_dir(snapshot.path()).unwrap().count() < 4_200);
+    }
+
+    #[test]
+    fn publication_rejects_the_batch_at_the_matching_time_limit() {
+        use crate::tools::ignore::TEST_MATCH_TIME;
+        use std::time::Duration;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().canonicalize().unwrap();
+        let root = Root {
+            directory: Dir::open_ambient_dir(&path, ambient_authority()).unwrap(),
+            path,
+        };
+        let limits = Settings::default().shell();
+        let cancel = CancellationToken::new();
+        let mut snapshot = Snapshot::new(
+            &root,
+            Admission {
+                staging_parent: None,
+                writable: true,
+                hash_for_git: false,
+                limits: &limits,
+                cancel: &cancel,
+            },
+            IgnoreFiles::test_fixture(&root, &cancel),
+        )
+        .unwrap();
+        for i in 0..3 {
+            fs::write(snapshot.path().join(format!("new-{i}")), "").unwrap();
+        }
+        let previous = TEST_MATCH_TIME.replace(Some(Duration::from_secs(2)));
+        let result = snapshot.changes(&root, &limits, &cancel, |_| true);
+        TEST_MATCH_TIME.set(previous);
+        let error = result.err().unwrap().to_string();
+        assert!(error.contains("5-second ignore rule matching backstop"));
+        assert!(
+            error.contains("after checking 2 included entries"),
+            "{error}"
+        );
+        assert_eq!(fs::read_dir(&root.path).unwrap().count(), 0);
+    }
+
+    #[test]
     fn publication_rejects_a_host_edit_with_restored_mtime() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().canonicalize().unwrap();
@@ -1016,7 +1189,7 @@ mod tests {
                 limits: &limits,
                 cancel: &cancel,
             },
-            |_| true,
+            IgnoreFiles::test_fixture(&root, &cancel),
         )
         .unwrap();
         fs::write(snapshot.path().join("file"), "new").unwrap();
@@ -1043,6 +1216,101 @@ mod tests {
         )
         .is_err());
         assert_eq!(fs::read_to_string(&file).unwrap(), "ext");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn git_seed_tracks_only_current_snapshot_files() {
+        let fixture = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let path = fixture.path().canonicalize().unwrap();
+        let root = Root {
+            directory: Dir::open_ambient_dir(&path, ambient_authority()).unwrap(),
+            path,
+        };
+        fs::write(root.path.join("same"), "retained").unwrap();
+        fs::write(root.path.join("alias"), "retained").unwrap();
+        fs::write(root.path.join("switch"), "old").unwrap();
+        let limits = Settings::default().shell();
+        let cancel = CancellationToken::new();
+        let snapshot = |hash_for_git| {
+            Snapshot::new(
+                &root,
+                Admission {
+                    staging_parent: Some(storage.path()),
+                    writable: false,
+                    hash_for_git,
+                    limits: &limits,
+                    cancel: &cancel,
+                },
+                IgnoreFiles::test_fixture(&root, &cancel),
+            )
+            .unwrap()
+        };
+        let without_git = snapshot(false);
+        assert!(without_git.files().is_empty());
+        assert_eq!(
+            fs::read_to_string(without_git.path().join("switch")).unwrap(),
+            "old"
+        );
+
+        let object_files = |objects: &Path| -> BTreeSet<PathBuf> {
+            fs::read_dir(objects)
+                .unwrap()
+                .flat_map(|bucket| {
+                    let bucket = bucket.unwrap();
+                    let mut files = fs::read_dir(bucket.path()).unwrap().peekable();
+                    if bucket.file_name().len() == 2 {
+                        assert!(files.peek().is_some(), "empty fanout: {:?}", bucket.path());
+                    }
+                    files
+                })
+                .map(|object| {
+                    object
+                        .unwrap()
+                        .path()
+                        .strip_prefix(objects)
+                        .unwrap()
+                        .to_owned()
+                })
+                .collect()
+        };
+        let mut baselines = super::super::git::Baselines::default();
+        let first = baselines
+            .prepare(0, &snapshot(true), &limits, &cancel)
+            .unwrap();
+        let old_objects = object_files(&first);
+        assert_eq!(old_objects.len(), 4);
+        fs::remove_file(root.path.join("alias")).unwrap();
+        fs::remove_file(root.path.join("switch")).unwrap();
+        fs::create_dir(root.path.join("switch")).unwrap();
+        let script = root.path.join("switch/script");
+        fs::write(&script, "new").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let next = snapshot(true);
+        let updated = baselines.prepare(0, &next, &limits, &cancel).unwrap();
+        assert_eq!(updated, first, "retain the existing seed directory");
+        let objects = object_files(&updated);
+        assert_eq!(objects.len(), 5);
+        assert_eq!(objects.intersection(&old_objects).count(), 1);
+        let index = std::process::Command::new("/usr/bin/git")
+            .current_dir(next.path())
+            .args(["ls-files", "--stage"])
+            .output()
+            .unwrap();
+        assert!(index.status.success());
+        let index = String::from_utf8(index.stdout).unwrap();
+        assert_eq!(index.lines().count(), 2);
+        assert!(index
+            .lines()
+            .any(|entry| entry.starts_with("100755 ") && entry.ends_with("\tswitch/script")));
+
+        fs::remove_dir_all(root.path.join("switch")).unwrap();
+        fs::remove_file(root.path.join("same")).unwrap();
+        let last = snapshot(true);
+        let updated = baselines.prepare(0, &last, &limits, &cancel).unwrap();
+        assert_eq!(updated, first);
+        assert_eq!(object_files(&updated).len(), 2);
     }
 
     #[test]
@@ -1078,7 +1346,7 @@ mod tests {
                         limits: &limits,
                         cancel: &cancel,
                     },
-                    |_| true,
+                    IgnoreFiles::test_fixture(&root, &cancel),
                 )
                 .unwrap();
                 let staged = start.elapsed();
@@ -1105,6 +1373,61 @@ mod tests {
             if std::env::var_os("ARGENTIC_PERF_REPORT_ONLY").is_none() {
                 assert!(median.as_secs() < 8, "shell staging exceeded 8 seconds");
             }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "explicit performance measurement"]
+    fn shell_staging_git_delta() {
+        let fixture = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let count = std::env::var("ARGENTIC_BENCH_FILES").map_or(20_000, |n| n.parse().unwrap());
+        for unique in [false, true] {
+            for i in 0..count {
+                let content = if unique {
+                    format!("file {i}\n")
+                } else {
+                    "same file\n".into()
+                };
+                fs::write(fixture.path().join(format!("file-{i}")), content).unwrap();
+            }
+            let path = fixture.path().canonicalize().unwrap();
+            let root = Root {
+                directory: Dir::open_ambient_dir(&path, ambient_authority()).unwrap(),
+                path,
+            };
+            let limits = Settings::default().shell();
+            let cancel = CancellationToken::new();
+            let mut baselines = super::super::git::Baselines::default();
+            let mut samples = Vec::new();
+            for run in 0..5 {
+                if run > 1 {
+                    fs::write(root.path.join("file-0"), format!("change {run}")).unwrap();
+                }
+                let start = Instant::now();
+                let snapshot = Snapshot::new(
+                    &root,
+                    Admission {
+                        staging_parent: Some(storage.path()),
+                        writable: false,
+                        hash_for_git: true,
+                        limits: &limits,
+                        cancel: &cancel,
+                    },
+                    IgnoreFiles::test_fixture(&root, &cancel),
+                )
+                .unwrap();
+                let staged = start.elapsed();
+                std::hint::black_box(baselines.prepare(0, &snapshot, &limits, &cancel).unwrap());
+                samples.push(start.elapsed() - staged);
+            }
+            samples[2..].sort_unstable();
+            let kind = if unique { "unique" } else { "shared" };
+            println!(
+                "shell staging Git {count} files ({kind} blobs): {:?} cold, {:?} unchanged, {:?} median one changed file",
+                samples[0], samples[1], samples[3]
+            );
         }
     }
 }

@@ -292,6 +292,20 @@ fn keyed(values: &Value, key: &str) -> Result<BTreeMap<String, Value>> {
     }
     Ok(result)
 }
+pub(crate) fn touched_requests(event: &Value) -> Vec<&str> {
+    event["requestId"]
+        .as_str()
+        .into_iter()
+        .chain(
+            event["cancelAsks"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str),
+        )
+        .collect()
+}
+
 pub(crate) fn validate_projection(
     works: Vec<Work>,
     mut requests: Vec<Request>,
@@ -299,9 +313,14 @@ pub(crate) fn validate_projection(
     previous: u64,
     envelope: &Value,
     receipt: &Value,
+    compact: bool,
 ) -> Result<()> {
     let now = ms(text(envelope, "nowMs")?)?;
     let event = &envelope["event"];
+    if compact {
+        let touched = touched_requests(event);
+        requests.retain(|r| !r.acknowledged || touched.contains(&r.id.as_str()));
+    }
     // Recheck existing decisions too: even a previously stored plan acceptance
     // cannot mint a capability without the authenticated native submission.
     for request in &requests {
@@ -415,6 +434,7 @@ pub(crate) fn validate_projection(
     )?;
     let expected_answers: BTreeMap<_, _> = submissions
         .iter()
+        .filter(|s| !compact || Some(s.id.as_str()) == event["nativeReceiptId"].as_str())
         .map(|s| {
             let accepted = if Some(s.id.as_str()) == event["nativeReceiptId"].as_str() {
                 accepted_current
@@ -445,7 +465,9 @@ pub(crate) fn validate_projection(
         )?;
     }
     require(snapshots.is_empty(), "Resident invented a request")?;
-    validate_clocks(&works, &before, &requests, previous, now, event, receipt)?;
+    validate_clocks(
+        &works, &before, &requests, previous, now, event, receipt, compact,
+    )?;
     Ok(())
 }
 pub(crate) fn verify_existing(request: &Request, submissions: &[Submission]) -> Result<()> {
@@ -487,6 +509,10 @@ pub(crate) fn verify_existing(request: &Request, submissions: &[Submission]) -> 
         "Stored human decision differs from native answer",
     )
 }
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The native clock check compares before and after timing facts"
+)]
 fn validate_clocks(
     works: &[Work],
     before: &[Request],
@@ -495,6 +521,7 @@ fn validate_clocks(
     now: u64,
     event: &Value,
     receipt: &Value,
+    compact: bool,
 ) -> Result<()> {
     let (held, released) = if event["kind"] == "operatorHold" {
         (ids(&event["held"])?, ids(&event["released"])?)
@@ -506,7 +533,7 @@ fn validate_clocks(
     let mut expired = Vec::new();
     let mut wakes = Vec::new();
     for work in works {
-        if work.kind == "approval" {
+        if work.kind == "approval" || (compact && work.retired) {
             continue;
         }
         let new_retirement =

@@ -18,6 +18,11 @@ mod ignore;
 mod linux;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod macos;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+pub mod mcp;
 #[cfg(any(
     all(
         target_os = "linux",
@@ -498,7 +503,8 @@ fn run(
                 && read
                 && permits_mount(Action::Write, &root.path);
             #[cfg(target_os = "linux")]
-            let hash_for_git = permits_mount(Action::Read, &root.path.join(".git"))
+            let hash_for_git = limits.git
+                && permits_mount(Action::Read, &root.path.join(".git"))
                 && git::is_checkout(&root.directory);
             #[cfg(target_os = "macos")]
             let hash_for_git = false;
@@ -511,11 +517,12 @@ fn run(
                     limits,
                     cancel,
                 },
-                |path| {
-                    let absolute = root.path.join(path);
-                    registry.live_path_effect(&admission, root, Action::Read, &absolute)
-                        == Effect::Allow
-                },
+                super::ignore::IgnoreFiles::new(
+                    &registry,
+                    root,
+                    admission.policy.as_slice(),
+                    cancel,
+                ),
             )
             .map_err(|error| error.to_string())?;
             #[cfg(target_os = "linux")]
@@ -640,8 +647,17 @@ fn run(
                                     == Effect::Allow
                             })
                         })
-                        .map_err(|error| format!("Shell workspace publication: {error}"))?;
+                        .map_err(|error| {
+                            format!("Shell workspace publication: root {index}, {error}. No changes published.")
+                        })?;
                     pending.extend(changes.into_iter().map(|change| (index, root, change)));
+                }
+                if let Some(reason) = snapshot.excludes.sampling_limit.get() {
+                    use std::fmt::Write as _;
+                    let _ = writeln!(
+                        notices,
+                        "Shell workspace root {index}, {reason} during sampling. Unclassified paths counted against both storage budgets."
+                    );
                 }
                 discarded += snapshot.notices.discarded();
                 snapshot.notices.write_to(&mut notices, index);
@@ -900,6 +916,329 @@ mod dispatch_tests {
             .unwrap();
         assert!(output.text.starts_with("Exit status: 0"), "{}", output.text);
         assert!(output.text.contains("\"too-large\": file exceeds"));
+
+        let error = registry
+            .execute(
+                ToolCall {
+                    id: "shell-publication-limits".into(),
+                    name: "shell".into(),
+                    arguments: serde_json::json!({
+                        "command": "set -e; echo new > new; truncate -s 2M oversized"
+                    })
+                    .to_string(),
+                },
+                CancellationToken::new(),
+                &TaskTracker::new(),
+                &super::super::ToolOutput::default(),
+                &settings,
+            )
+            .await
+            .err()
+            .unwrap();
+        assert!(error.contains("\"oversized\" exceeds"), "{error}");
+        assert!(error.contains("2097152 bytes, limit 1048576"), "{error}");
+        assert!(error.contains("No changes published"), "{error}");
+        assert!(!dir.path().join("new").exists());
+        assert!(!dir.path().join("oversized").exists());
+    }
+
+    #[tokio::test]
+    async fn shell_uses_confined_search_rules_and_preserves_its_explicit_exclusions() {
+        if let Err(error) = preflight() {
+            assert_ne!(
+                std::env::var("ARGENTIC_REQUIRE_BWRAP").as_deref(),
+                Ok("1"),
+                "{error}"
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join(".git/info")).unwrap();
+        std::fs::create_dir_all(root.join("nested/.git")).unwrap();
+        for (path, text) in [
+            (".gitignore", "*.log\n.env*\n"),
+            (".git/info/exclude", "local.txt\n"),
+            (".ignore", "!keep.log\nignore.txt\n"),
+            ("keep.log", ""),
+            ("drop.log", ""),
+            ("local.txt", ""),
+            ("ignore.txt", ""),
+            (".env", ""),
+            (".env.local", ""),
+            ("nested/keep.log", ""),
+            ("nested/local.txt", ""),
+        ] {
+            std::fs::write(root.join(path), text).unwrap();
+        }
+        let policy = Policy::compile_rules(root, None, Some(Preset::Workspace), None, &[]).unwrap();
+        let registry = Arc::new(
+            Registry::new(&[root.to_owned()], policy, serde_json::json!(true))
+                .unwrap()
+                .with_shell()
+                .with_writes(),
+        );
+        let settings = crate::config::Settings::resolve(
+            &serde_json::json!({"shellExcludes":[".env.local"]}),
+            &serde_json::json!({}),
+            &serde_json::json!({}),
+        )
+        .unwrap();
+        let output = registry
+            .execute(
+                ToolCall {
+                    id: "shell-ignore".into(),
+                    name: "shell".into(),
+                    arguments: serde_json::json!({"command": r#"
+                        test -f keep.log &&
+                        test -f .env &&
+                        test -f nested/keep.log &&
+                        test -f nested/local.txt &&
+                        test ! -e drop.log &&
+                        test ! -e local.txt &&
+                        test ! -e ignore.txt &&
+                        test ! -e .env.local &&
+                        echo edited > .ignore &&
+                        echo generated > ignore.txt
+                    "#})
+                    .to_string(),
+                },
+                CancellationToken::new(),
+                &TaskTracker::new(),
+                &super::super::ToolOutput::default(),
+                &settings,
+            )
+            .await
+            .unwrap();
+        assert!(output.text.starts_with("Exit status: 0"), "{}", output.text);
+        assert!(
+            output.text.contains("excluded from publication"),
+            "{}",
+            output.text
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("ignore.txt")).unwrap(),
+            ""
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join(".ignore")).unwrap(),
+            "edited\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn shell_stages_and_samples_40k_files_with_200_ignore_rules() {
+        if let Err(error) = preflight() {
+            assert_ne!(
+                std::env::var("ARGENTIC_REQUIRE_BWRAP").as_deref(),
+                Ok("1"),
+                "{error}"
+            );
+            return;
+        }
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        let rules: String = (0..200).map(|i| format!("*.cache-{i}\n")).collect();
+        std::fs::write(root.join(".gitignore"), rules).unwrap();
+        for dir in 0..40 {
+            let path = root.join(format!("package-{dir}"));
+            std::fs::create_dir(&path).unwrap();
+            for file in 0..1_000 {
+                std::fs::write(path.join(format!("file-{file}")), "").unwrap();
+            }
+        }
+        let (registry, _) = setup(root, false);
+        let output = shell_call(registry, "set -- package-*/*; test \"$#\" -eq 40000".into())
+            .await
+            .unwrap();
+        assert!(output.text.starts_with("Exit status: 0"), "{}", output.text);
+        assert!(
+            !output.text.contains("ignore rule matching"),
+            "{}",
+            output.text
+        );
+    }
+
+    #[tokio::test]
+    async fn shell_applies_rules_at_the_end_of_a_large_gitignore() {
+        if let Err(error) = preflight() {
+            assert_ne!(
+                std::env::var("ARGENTIC_REQUIRE_BWRAP").as_deref(),
+                Ok("1"),
+                "{error}"
+            );
+            return;
+        }
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        let padding = "x".repeat(230);
+        let mut rules: String = (0..296)
+            .map(|i| format!("unused-{i}-{padding}\n"))
+            .collect();
+        rules.push_str(&format!("{}\nignored-dir/\n*.pem\n", "x".repeat(1_025)));
+        std::fs::write(root.join(".gitignore"), rules).unwrap();
+        std::fs::create_dir(root.join("ignored-dir")).unwrap();
+        std::fs::write(root.join("ignored-dir/private"), "private").unwrap();
+        std::fs::write(root.join("private.pem"), "private").unwrap();
+        let (registry, _) = setup(root, false);
+        let output = shell_call(
+            registry,
+            "test -f .gitignore && test ! -e ignored-dir && test ! -e private.pem".into(),
+        )
+        .await
+        .unwrap();
+        assert!(output.text.starts_with("Exit status: 0"), "{}", output.text);
+        assert!(
+            !output.text.contains("incomplete ignore rules"),
+            "{}",
+            output.text
+        );
+    }
+
+    #[tokio::test]
+    async fn shell_publishes_all_changes_after_sampling_reaches_the_ignore_work_cap() {
+        if let Err(error) = preflight() {
+            assert_ne!(
+                std::env::var("ARGENTIC_REQUIRE_BWRAP").as_deref(),
+                Ok("1"),
+                "{error}"
+            );
+            return;
+        }
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        let rules: String = (0..8_000).map(|i| format!("*.cache-{i}\n")).collect();
+        std::fs::write(root.join(".gitignore"), rules).unwrap();
+        for i in 0..10_000 {
+            std::fs::write(root.join(format!("old-{i}")), "").unwrap();
+        }
+        let (registry, _) = setup(root, false);
+        let output = shell_call(
+            registry,
+            "set -e; for ((i=0;i<12000;i++)); do : > \"new-$i\"; done; \
+             for ((i=0;i<10;i++)); do echo edited > \"old-$i\"; done; rm old-10"
+                .into(),
+        )
+        .await
+        .unwrap();
+        assert!(output.text.starts_with("Exit status: 0"), "{}", output.text);
+        assert!(
+            output
+                .text
+                .contains("ignore rule matching work budget during sampling"),
+            "{}",
+            output.text
+        );
+        for i in 0..12_000 {
+            assert!(root.join(format!("new-{i}")).is_file(), "new-{i}");
+        }
+        for i in 0..10 {
+            assert_eq!(
+                std::fs::read_to_string(root.join(format!("old-{i}"))).unwrap(),
+                "edited\n"
+            );
+        }
+        assert!(!root.join("old-10").exists());
+    }
+
+    #[tokio::test]
+    async fn shell_refuses_to_run_with_an_uncompiled_ignore_file_in_a_writable_root() {
+        if let Err(error) = preflight() {
+            assert_ne!(
+                std::env::var("ARGENTIC_REQUIRE_BWRAP").as_deref(),
+                Ok("1"),
+                "{error}"
+            );
+            return;
+        }
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        // Even a directory containing only the rule file must stop staging.
+        std::fs::create_dir(root.join("nested")).unwrap();
+        let rules: String = (0..12_000).map(|i| format!("*a{i}*z\n")).collect();
+        std::fs::write(root.join("nested/.gitignore"), rules).unwrap();
+        let (registry, _) = setup(root, false);
+        let error = shell_call(registry, "echo ran > ran".into())
+            .await
+            .err()
+            .unwrap();
+        assert!(error.contains("incomplete ignore rules"), "{error}");
+        assert!(error.contains("nested/.gitignore"), "{error}");
+        assert!(error.contains("Command was not run"), "{error}");
+        assert!(!root.join("ran").exists());
+    }
+
+    #[tokio::test]
+    async fn shell_git_can_be_disabled_and_cannot_exceed_the_host_setting() {
+        use crate::config::{Layer, Settings};
+        use serde_json::json;
+
+        let empty = json!({});
+        let off = json!({"shellGit": false});
+        let on = json!({"shellGit": true});
+        assert_eq!(
+            Settings::default().get("shellGit"),
+            Some((1, Layer::Default))
+        );
+        assert_eq!(
+            Settings::resolve(&on, &off, &empty)
+                .unwrap()
+                .get("shellGit"),
+            Some((0, Layer::User))
+        );
+        let settings = Settings::resolve(&on, &empty, &off).unwrap();
+        assert_eq!(settings.get("shellGit"), Some((0, Layer::Project)));
+        assert!(Settings::resolve(&off, &on, &empty).is_err());
+        assert!(Settings::resolve(&on, &off, &on).is_err());
+        assert!(Settings::resolve(&off, &empty, &on).is_err());
+
+        if let Err(error) = preflight() {
+            assert_ne!(
+                std::env::var("ARGENTIC_REQUIRE_BWRAP").as_deref(),
+                Ok("1"),
+                "{error}"
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".git"), "gitdir: /unused/worktree").unwrap();
+        std::fs::write(dir.path().join("file"), "readable").unwrap();
+        let policy =
+            Policy::compile_rules(dir.path(), None, Some(Preset::Workspace), None, &[]).unwrap();
+        let registry = Arc::new(
+            Registry::new(&[dir.path().to_owned()], policy, json!(true))
+                .unwrap()
+                .with_shell(),
+        );
+        let run = |settings| {
+            let registry = registry.clone();
+            async move {
+                registry
+                    .execute(
+                        ToolCall {
+                            id: "shell-git-setting".into(),
+                            name: "shell".into(),
+                            arguments: json!({"command": "test -e .git; echo git=$?; cat file"})
+                                .to_string(),
+                        },
+                        CancellationToken::new(),
+                        &TaskTracker::new(),
+                        &super::super::ToolOutput::default(),
+                        &settings,
+                    )
+                    .await
+                    .unwrap()
+                    .text
+            }
+        };
+        let enabled = run(Settings::default()).await;
+        assert!(enabled.contains("git=0"), "{enabled}");
+        let disabled = run(settings).await;
+        assert!(
+            disabled.contains("git=1") && disabled.contains("readable"),
+            "{disabled}"
+        );
+        assert!(!disabled.contains("Git unavailable"), "{disabled}");
     }
 
     #[tokio::test]

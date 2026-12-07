@@ -8,6 +8,13 @@ use mock_chat::{config, document, Request, Server, WAIT_FOR};
 use std::{collections::BTreeMap, time::Duration};
 use tokio::sync::oneshot;
 
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+#[path = "argentic_mcp_stdio_linux.rs"]
+mod linux_mcp_stdio;
+
 fn opt_in() -> BTreeSet<String> {
     BTreeSet::from(["argentic".into()])
 }
@@ -3015,7 +3022,8 @@ async fn responses_faults_preserve_only_confirmed_workspace_effects() {
 async fn check_provider_faults(provider: Option<NativeProvider>, protocol: &str) {
     let mut doc = document();
     doc["agents"]["worker"]["permissions"] = json!({"preset":"workspace","rules":[forbid_shell()]});
-    doc["agents"]["worker"]["harnessSettings"]["maxTurnMs"] = json!(2_500);
+    const TURN_MS: u64 = 60_000;
+    doc["agents"]["worker"]["harnessSettings"]["maxTurnMs"] = json!(TURN_MS);
     let send_tool = |request: Request, tool: &str, arguments: Value| match provider {
         Some(provider) => provider.tool(request, tool, arguments),
         None => request.tool(tool, arguments),
@@ -3071,7 +3079,7 @@ async fn check_provider_faults(provider: Option<NativeProvider>, protocol: &str)
             std::fs::read_to_string(fixture.workspace.join("confirmed.txt")).unwrap(),
             "confirmed"
         );
-        let started = tokio::time::Instant::now();
+        let started = std::time::Instant::now();
         let event = truncated.clone();
         match fault {
             "request-limit" => next.throttle(1, Body::from("retry later")),
@@ -3092,9 +3100,26 @@ async fn check_provider_faults(provider: Option<NativeProvider>, protocol: &str)
                 );
             }
             "timeout" => {
-                let body = futures::stream::iter([Ok::<_, std::io::Error>(event)])
-                    .chain(futures::stream::pending());
+                let (sent, streamed) = oneshot::channel();
+                let mut sent = Some(sent);
+                let body = futures::stream::iter([Ok::<_, std::io::Error>(event)]).chain(
+                    futures::stream::poll_fn(move |_| {
+                        if let Some(sent) = sent.take() {
+                            let _ = sent.send(());
+                        }
+                        std::task::Poll::Pending
+                    }),
+                );
                 next.send(StatusCode::OK, Body::from_stream(body), "text/event-stream");
+                tokio::time::timeout(WAIT_FOR, streamed)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                // Advance only after the HTTP response starts. Pausing the
+                // entire test can auto-advance while SQLite or the socket waits.
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_millis(TURN_MS)).await;
+                tokio::time::resume();
             }
             "peg-native" | "peg-native-repeat" => {
                 let expected = next.body.clone();
@@ -3278,6 +3303,26 @@ async fn qualification_refuses_unregistered_and_opted_out_adapters() {
     let error = host.preflight(entry().as_ref(), false).await.unwrap_err();
     assert_eq!(error.code, "HARNESS_OPT_IN_REQUIRED");
     close(&host).await;
+}
+
+#[tokio::test]
+async fn qualification_accepts_project_shell_git_under_the_host_ceiling() {
+    for enabled in [false, true] {
+        let mut doc = document();
+        doc["agents"]["worker"]["harnessSettings"]["shellGit"] = json!(enabled);
+        let fixture = Fixture::new(&doc.to_string());
+        let mut adapter = config("http://127.0.0.1:1/v1", None);
+        adapter["settings"] = json!({"shellGit": false});
+        let host = open(&fixture, true)
+            .await
+            .with_argentic(serde_json::from_value(adapter).unwrap())
+            .unwrap();
+        let preflight = host
+            .preflight_with_harnesses(entry().as_ref(), &opt_in())
+            .await;
+        assert_eq!(preflight.is_ok(), !enabled, "{preflight:?}");
+        close(&host).await;
+    }
 }
 
 #[tokio::test]
@@ -3938,12 +3983,7 @@ async fn pending_ask(
 ) -> persistence::public030::PublicHumanRequest030 {
     tokio::time::timeout(WAIT_FOR, async {
         loop {
-            let page = host.humans(scope.clone(), None).await.unwrap();
-            if let Some(request) = page
-                .requests
-                .into_iter()
-                .find(|request| request.status == "open")
-            {
+            if let Some(request) = open_approval(host, scope).await {
                 return request;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -4012,12 +4052,12 @@ async fn a_write_approval_is_one_shot_and_stop_cancels_the_next_ask() {
         forbid_shell(), {"action":"write","match":"reviewed","effect":"ask"}
     ]});
     let f = Fixture::new(&doc.to_string());
-    let host = f
-        .open()
+    let host = open(&f, true)
         .await
-        .unwrap()
         .with_argentic(server.config(None))
         .unwrap();
+    let flow = host.engine.flow030();
+    let first_open = flow.install_operator_test_hook("argentic.approval.open");
     let run = start(&host).await;
     let scope = persistence::public030::HumanScope030 {
         system_start_id: run.receipt.identity.system_start_id.clone(),
@@ -4027,7 +4067,13 @@ async fn a_write_approval_is_one_shot_and_stop_cancels_the_next_ask() {
         .next()
         .await
         .tool("write", json!({"path":"reviewed","content":"first"}));
-    let first = pending_ask(&host, &scope).await;
+    tokio::time::timeout(WAIT_FOR, first_open.reached())
+        .await
+        .unwrap();
+    let first = open_approval(&host, &scope)
+        .await
+        .expect("first approval is open");
+    first_open.release();
     assert!(!f.workspace.join("reviewed").exists());
     host.submit_person(HumanSubmission {
         scope: scope.clone(),
@@ -4045,8 +4091,15 @@ async fn a_write_approval_is_one_shot_and_stop_cancels_the_next_ask() {
         std::fs::read_to_string(f.workspace.join("reviewed")).unwrap(),
         "first"
     );
+    let second_open = flow.install_operator_test_hook("argentic.approval.open");
     next.tool("write", json!({"path":"reviewed","content":"second"}));
-    let second = pending_ask(&host, &scope).await;
+    tokio::time::timeout(WAIT_FOR, second_open.reached())
+        .await
+        .unwrap();
+    let second = open_approval(&host, &scope)
+        .await
+        .expect("second approval is open");
+    second_open.release();
     assert_ne!(first.id, second.id);
     host.stop(EngineStopRequest {
         request_id: "stop-pending-review".into(),
@@ -4064,6 +4117,18 @@ async fn a_write_approval_is_one_shot_and_stop_cancels_the_next_ask() {
     let page = host.humans(scope, None).await.unwrap();
     assert!(page.requests.iter().all(|request| request.status != "open"));
     close(&host).await;
+}
+
+async fn open_approval(
+    host: &Host,
+    scope: &persistence::public030::HumanScope030,
+) -> Option<persistence::public030::PublicHumanRequest030> {
+    host.humans(scope.clone(), None)
+        .await
+        .unwrap()
+        .requests
+        .into_iter()
+        .find(|request| request.status == "open")
 }
 
 #[tokio::test]
