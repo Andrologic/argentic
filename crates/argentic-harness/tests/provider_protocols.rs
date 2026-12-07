@@ -10,8 +10,8 @@ use argentic_harness::{
     policy::{Preset, ReadPolicy},
     providers::{
         reasoning_capability, AnthropicMessages, ChatCompletions, Chunk, DeliveryProgress,
-        DeliveryStatus, Finish, Message, OpenAiResponses, Provider, ProviderError, Request,
-        ToolCall, ToolDefinition, TurnLimits, Usage,
+        DeliveryStatus, Finish, Message, OpenAiResponses, Provider, ProviderError, ReasoningReplay,
+        Request, ToolCall, ToolDefinition, TurnLimits, Usage,
     },
     r#loop::{Failure, Harness, Steer, Work},
     tools::Registry,
@@ -225,7 +225,6 @@ impl Mock {
             Protocol::Messages => Arc::new(
                 AnthropicMessages::new("fixture", url, Some("fixture-key"))
                     .unwrap()
-                    .with_prompt_caching(true)
                     .with_attempt_effort_fallback(),
             ),
             Protocol::Responses => Arc::new(
@@ -388,6 +387,11 @@ async fn round_trip(protocol: Protocol) {
             );
             assert_eq!(first["system"], next["system"]);
             assert_eq!(first["tools"][0]["input_schema"], tools[0].parameters);
+            assert_eq!(first["messages"][0], next["messages"][0]);
+            assert_eq!(
+                first["messages"][0]["content"][0]["cache_control"],
+                json!({"type":"ephemeral"})
+            );
             assert_eq!(
                 next["messages"][1]["content"],
                 json!([
@@ -403,7 +407,7 @@ async fn round_trip(protocol: Protocol) {
                 json!([
                     {"type":"tool_result","tool_use_id":"call_1","content":"memo"},
                     {"type":"tool_result","tool_use_id":"call_2","content":"memo"},
-                    {"type":"text","text":"continue"}
+                    {"type":"text","text":"continue","cache_control":{"type":"ephemeral"}}
                 ])
             );
         }
@@ -412,6 +416,8 @@ async fn round_trip(protocol: Protocol) {
             assert_eq!(first["model"], "gpt-5.4");
             assert_eq!(first["max_output_tokens"], 4096);
             assert_eq!(first["store"], false);
+            assert!(first.get("prompt_cache_key").is_none());
+            assert!(first.get("previous_response_id").is_none());
             assert_eq!(first["include"], json!(["reasoning.encrypted_content"]));
             assert_eq!(first["reasoning"], json!({"effort":"medium"}));
             assert_eq!(
@@ -441,6 +447,164 @@ async fn responses_round_trip() {
     round_trip(Protocol::Responses).await;
 }
 
+#[tokio::test]
+async fn messages_cache_breakpoints_roll_and_can_be_disabled() {
+    let protocol = Protocol::Messages;
+    for enabled in [true, false] {
+        let mock = Mock::start_at(protocol.path(), vec![protocol.success()], |url| {
+            Arc::new(
+                AnthropicMessages::new("fixture", url, None)
+                    .unwrap()
+                    .with_prompt_caching(enabled),
+            )
+        })
+        .await;
+        let mut history = vec![Message::System("stable".into())];
+        for n in 0..5 {
+            history.push(Message::User(format!("request {n}")));
+            history.push(Message::Assistant {
+                text: format!("response {n}"),
+                reasoning: String::new(),
+                calls: vec![],
+                replay: None,
+            });
+        }
+        run(&mock, protocol, &history, &[]).await;
+        let requests = mock.requests.lock().unwrap();
+        let body = &requests[0].1;
+        let cached = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|message| {
+                let block = &message["content"][0];
+                block["cache_control"]
+                    .is_object()
+                    .then(|| block["text"].as_str().unwrap())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(body["system"][0]["cache_control"].is_object(), enabled);
+        assert_eq!(
+            cached,
+            if enabled {
+                vec!["request 3", "request 4"]
+            } else {
+                vec![]
+            }
+        );
+    }
+}
+
+#[tokio::test]
+async fn responses_prompt_cache_key_keeps_stateless_requests() {
+    let protocol = Protocol::Responses;
+    let mock = Mock::start_at(protocol.path(), vec![protocol.success()], |url| {
+        Arc::new(
+            OpenAiResponses::new("fixture", url, None)
+                .unwrap()
+                .with_prompt_cache_key("shared-prefix"),
+        )
+    })
+    .await;
+    run(&mock, protocol, &[Message::User("Hi".into())], &[]).await;
+    let requests = mock.requests.lock().unwrap();
+    let body = &requests[0].1;
+    assert_eq!(body["prompt_cache_key"], "shared-prefix");
+    assert_eq!(body["store"], false);
+    assert!(body.get("previous_response_id").is_none());
+    assert_eq!(body["input"][0]["content"], "Hi");
+}
+
+#[tokio::test]
+async fn chat_replays_the_configured_reasoning_field() {
+    const PATH: &str = "/v1/chat/completions";
+    for (mode, field) in [
+        (ReasoningReplay::Off, None),
+        (ReasoningReplay::ReasoningContent, Some("reasoning_content")),
+        (ReasoningReplay::Reasoning, Some("reasoning")),
+    ] {
+        let fixture = include_str!("fixtures/providers/vllm.sse");
+        let mock = Mock::start_at(
+            PATH,
+            vec![sse(fixture.into()), sse(fixture.into())],
+            |url| {
+                Arc::new(
+                    ChatCompletions::new("fixture", url, None)
+                        .unwrap()
+                        .with_reasoning_replay(mode),
+                )
+            },
+        )
+        .await;
+        let model = "fixture/Qwen/Qwen3-8B".parse().unwrap();
+        let mut history = vec![Message::User("Read the memo".into())];
+        for _ in 0..2 {
+            let chunks: Vec<Chunk> = mock
+                .provider
+                .stream(
+                    Request {
+                        model: &model,
+                        messages: &history,
+                        tools: &[],
+                        reasoning_effort: None,
+                        tool_choice: Default::default(),
+                        tool_choice_rejected: None,
+                        max_output_tokens: 100,
+                        delivery: Default::default(),
+                        limits: Default::default(),
+                    },
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            let Chunk::Reasoning(reasoning) = &chunks[0] else {
+                panic!("{chunks:?}")
+            };
+            let Chunk::ToolCall(call) = &chunks[1] else {
+                panic!("{chunks:?}")
+            };
+            history.push(Message::Assistant {
+                text: String::new(),
+                reasoning: reasoning.clone(),
+                calls: vec![call.clone()],
+                replay: None,
+            });
+            history.push(Message::Tool {
+                call_id: call.id.clone(),
+                content: "memo".into(),
+            });
+            if history.len() == 3 {
+                history.push(Message::Assistant {
+                    text: "The memo is ready.".into(),
+                    reasoning: String::new(),
+                    calls: vec![],
+                    replay: None,
+                });
+            }
+        }
+        let requests = mock.requests.lock().unwrap();
+        let assistant = &requests[1].1["messages"][1];
+        for key in ["reasoning", "reasoning_content"] {
+            assert_eq!(
+                assistant[key].as_str(),
+                (field == Some(key)).then_some("Lire le mémo.")
+            );
+            assert!(requests[1].1["messages"][3].get(key).is_none());
+        }
+        assert_eq!(assistant["tool_calls"][0]["id"], "call_argentic_0");
+        assert_eq!(
+            requests[1].1["messages"][2]["tool_call_id"],
+            "call_argentic_0"
+        );
+        assert!(
+            matches!(&history[5], Message::Tool { call_id, .. } if call_id == "call_argentic_0_1")
+        );
+    }
+}
+
 fn http_error(status: u16, retry_after: Option<&str>, body: &'static str) -> Response {
     let mut response = Response::new(Body::from(body));
     *response.status_mut() = StatusCode::from_u16(status).unwrap();
@@ -450,6 +614,172 @@ fn http_error(status: u16, retry_after: Option<&str>, body: &'static str) -> Res
             .insert("retry-after", value.parse().unwrap());
     }
     response
+}
+
+#[tokio::test]
+async fn compatible_context_errors_keep_their_typed_classification() {
+    const PATH: &str = "/v1/chat/completions";
+    let responses = [
+        (
+            400,
+            r#"{"error":{"code":400,"type":"exceed_context_size_error","message":"request (5000 tokens) exceeds the available context size (4096 tokens)","n_prompt_tokens":5000,"n_ctx":4096}}"#,
+        ),
+        (
+            500,
+            r#"{"error":"Cannot truncate prompt with n_keep (6000) >= n_ctx (4096)"}"#,
+        ),
+        (
+            400,
+            r#"{"error":"input after truncation exceeds maximum context length"}"#,
+        ),
+        (
+            400,
+            r#"{"object":"error","type":"BadRequestError","message":"This model's maximum context length is 4096 tokens. However, you requested 5000 tokens.","code":400}"#,
+        ),
+        (
+            400,
+            r#"{"error":{"code":400,"message":"Provider returned error","metadata":{"raw":"This model's maximum context length is 4096 tokens. However, you requested 5000 tokens."}}}"#,
+        ),
+        (
+            400,
+            r#"{"message":"Prompt 5000 > 4096 maximum context length","type":"invalid_request_error","code":"invalid_request_prompt_too_long"}"#,
+        ),
+        (
+            400,
+            r#"{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"The input token count (5000) exceeds the maximum number of tokens allowed (4096)."}} "#,
+        ),
+        (413, "Request exceeds the context window"),
+    ];
+    let replies = responses.into_iter().map(|(status, body)| http_error(status, None, body))
+        .chain([
+            sse("data: {\"error\":{\"type\":\"server_error\",\"message\":\"Context size has been exceeded.\"}}\n\n".into()),
+            http_error(413, None, "Request entity too large"),
+        ]).collect();
+    let mock = Mock::start_at(PATH, replies, |url| {
+        Arc::new(ChatCompletions::new("fixture", url, None).unwrap())
+    })
+    .await;
+    let model = "fixture/model".parse().unwrap();
+    for i in 0..responses.len() + 2 {
+        let response = mock
+            .provider
+            .stream(
+                Request {
+                    model: &model,
+                    messages: &[],
+                    tools: &[],
+                    reasoning_effort: None,
+                    tool_choice: Default::default(),
+                    tool_choice_rejected: None,
+                    max_output_tokens: 100,
+                    delivery: Default::default(),
+                    limits: Default::default(),
+                },
+                CancellationToken::new(),
+            )
+            .await;
+        let error = match response {
+            Ok(stream) => stream.try_collect::<Vec<_>>().await.unwrap_err(),
+            Err(error) => error,
+        };
+        if i <= responses.len() {
+            assert_eq!(error, ProviderError::ContextWindowExceeded, "fixture {i}");
+        } else {
+            assert!(matches!(error, ProviderError::Http { status: 413, .. }));
+        }
+    }
+    assert_eq!(mock.requests.lock().unwrap().len(), responses.len() + 2);
+}
+
+#[tokio::test]
+async fn transient_body_failures_retry_only_until_the_first_chunk() {
+    const PATH: &str = "/v1/chat/completions";
+    const STARTED: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"started\"}}]}\n\n";
+    const STOP: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+    let hanging = |text| {
+        Response::new(Body::from_stream(
+            stream::iter([Ok::<_, Infallible>(Bytes::from_static(text))]).chain(stream::pending()),
+        ))
+    };
+    let reset = |text| {
+        Response::new(Body::from_stream(
+            stream::iter([Ok(Bytes::from_static(text))]).chain(stream::once(async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset))
+            })),
+        ))
+    };
+    let mock = Mock::start_at(
+        PATH,
+        vec![
+            hanging(b": ping\n\n"),
+            reset(b": ping\n\n"),
+            sse(STOP.into()),
+            hanging(STARTED.as_bytes()),
+            reset(STARTED.as_bytes()),
+        ],
+        |url| {
+            Arc::new(
+                ChatCompletions::new("fixture", url, None)
+                    .unwrap()
+                    .with_stream_idle_timeout(Duration::from_millis(150)),
+            )
+        },
+    )
+    .await;
+    let model = "fixture/model".parse().unwrap();
+    let request = || Request {
+        model: &model,
+        messages: &[],
+        tools: &[],
+        reasoning_effort: None,
+        tool_choice: Default::default(),
+        tool_choice_rejected: None,
+        max_output_tokens: 100,
+        delivery: Default::default(),
+        limits: TurnLimits {
+            timeout: Duration::from_secs(8),
+            ..TurnLimits::default()
+        },
+    };
+    let complete = mock
+        .provider
+        .stream(request(), CancellationToken::new())
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(
+        complete,
+        [
+            Chunk::Text("ok".into()),
+            Chunk::End {
+                finish: Finish::Stop,
+                usage: None
+            }
+        ]
+    );
+    for message in [
+        "No response bytes before the idle timeout",
+        "Connection lost while reading the response",
+    ] {
+        let mut stream = mock
+            .provider
+            .stream(request(), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(stream.next().await, Some(Ok(Chunk::Text("started".into()))));
+        assert_eq!(
+            stream.next().await,
+            Some(Err(ProviderError::Interrupted {
+                retryable: true,
+                message
+            }))
+        );
+        assert_eq!(stream.next().await, None);
+    }
+    assert_eq!(mock.requests.lock().unwrap().len(), 5);
 }
 
 #[tokio::test]
@@ -950,7 +1280,13 @@ async fn bounds_and_errors(protocol: Protocol) {
         Chunk::Text("café".into())
     );
     let error = output.next().await.unwrap().unwrap_err();
-    assert!(matches!(error, ProviderError::Stream { status: 200, .. }));
+    assert!(matches!(
+        error,
+        ProviderError::Interrupted {
+            retryable: true,
+            ..
+        }
+    ));
     assert!(!format!("{error} {error:?}").contains("private-response"));
     assert_eq!(delivery.status(), DeliveryStatus::Accepted);
     let refusal_delivery = DeliveryProgress::default();
@@ -1003,7 +1339,13 @@ async fn bounds_and_errors(protocol: Protocol) {
         .try_collect::<Vec<_>>()
         .await
         .unwrap_err();
-    assert!(matches!(error, ProviderError::Invalid(_)));
+    assert!(matches!(
+        error,
+        ProviderError::Interrupted {
+            retryable: true,
+            ..
+        }
+    ));
 
     let header_delivery = DeliveryProgress::default();
     let limits = TurnLimits {

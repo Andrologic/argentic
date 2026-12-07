@@ -1,5 +1,7 @@
 use std::{
-    collections::VecDeque,
+    collections::{hash_map::RandomState, VecDeque},
+    hash::BuildHasher,
+    io::ErrorKind,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, OnceLock,
@@ -15,10 +17,15 @@ use reqwest::{
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use super::{Chunk, DeliveryStatus, ModelName, ProviderError, ProviderStream, Request, TurnLimits};
+use super::{
+    Chunk, DeliveryStatus, Message, ModelName, ProviderError, ProviderStream, Request, TurnLimits,
+};
 
 pub(super) const MAX_EVENT_BYTES: usize = 1024 * 1024;
-const MAX_RETRIES: u32 = 3;
+const TRUNCATED_EVENT: &str = "Response ended in the middle of an SSE event";
+const MAX_RETRIES: u32 = 6;
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
+const DEFAULT_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub(super) fn secret(value: &str) -> Result<HeaderValue, ProviderError> {
     let mut value = HeaderValue::from_str(value)
@@ -65,7 +72,6 @@ impl HttpClient {
         let builder = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
-            .read_timeout(Duration::from_secs(120))
             .pool_max_idle_per_host(8);
         // A capped request can only retry through the loop that charges it.
         let builder = if counted {
@@ -93,6 +99,7 @@ pub(super) struct HttpStream {
     endpoint: Url,
     headers: HeaderMap,
     effort_rejected: Option<AtomicBool>,
+    pub(super) idle_timeout: Duration,
 }
 
 impl HttpStream {
@@ -119,6 +126,7 @@ impl HttpStream {
             endpoint,
             headers,
             effort_rejected: None,
+            idle_timeout: DEFAULT_STREAM_IDLE_TIMEOUT,
         })
     }
 
@@ -157,7 +165,7 @@ impl HttpStream {
         request: Request<'_>,
         effort_field: &str,
     ) -> Result<ProviderStream, ProviderError> {
-        let budget = TurnBudget::new(request.limits);
+        let budget = TurnBudget::new(request.limits, self.idle_timeout);
         if let Some(fields) = body.as_object_mut() {
             if request
                 .tool_choice_rejected
@@ -180,6 +188,7 @@ impl HttpStream {
         }
         let delivery = request.delivery;
         let client = self.client.client(delivery.limits_attempts())?;
+        let mut uncertain_attempt = false;
         loop {
             let wire = client
                 .post(self.endpoint.clone())
@@ -190,24 +199,57 @@ impl HttpStream {
             budget.check(&cancel)?;
             delivery.charge_attempt()?;
             delivery.report(DeliveryStatus::Uncertain);
-            let mut response = match budget.wait(&cancel, client.execute(wire)).await? {
+            let response = budget
+                .wait(
+                    &cancel,
+                    tokio::time::timeout(self.idle_timeout, client.execute(wire)),
+                )
+                .await?
+                .map_err(|_| {
+                    uncertain_attempt = true;
+                    (
+                        true,
+                        ProviderError::Transport(
+                            "No response headers before the idle timeout".into(),
+                        ),
+                    )
+                })
+                .and_then(|response| {
+                    response.map_err(|error| {
+                        if error.is_connect() {
+                            if !uncertain_attempt {
+                                delivery.report(DeliveryStatus::NotDelivered);
+                            }
+                        } else {
+                            uncertain_attempt = true;
+                        }
+                        let retryable = error.is_connect() || is_connection_loss(&error);
+                        (retryable, transport(error))
+                    })
+                });
+            let mut response = match response {
                 Ok(response) => response,
-                Err(error) if error.is_connect() => {
-                    delivery.report(DeliveryStatus::NotDelivered);
-                    if let Some(delay) = backoff(retries, None)
-                        .filter(|_| delivery.status() == DeliveryStatus::NotDelivered)
-                    {
-                        budget.wait(&cancel, tokio::time::sleep(delay)).await?;
-                        retries += 1;
-                        continue;
+                Err((retryable, error)) => {
+                    if retryable {
+                        if let Some(delay) = backoff(retries, None) {
+                            budget.retry_wait(&cancel, delay).await?;
+                            retries += 1;
+                            continue;
+                        }
                     }
-                    return Err(transport(error));
+                    return Err(error);
                 }
-                Err(error) => return Err(transport(error)),
             };
             let status = response.status();
             let retry_after = response.headers().get(RETRY_AFTER).and_then(retry_delay);
-            let delay = backoff(retries, retry_after);
+            let retry_after_fits = || {
+                retry_after
+                    .is_none_or(|delay| delay <= MAX_RETRY_AFTER && delay < budget.remaining())
+            };
+            let retry_backoff = || {
+                backoff(retries, retry_after)
+                    .filter(|&delay| retry_after.is_none() || delay < budget.remaining())
+            };
             if status.is_success() {
                 delivery.report(DeliveryStatus::Accepted);
                 let mut output = Box::pin(decode::<E>(
@@ -215,31 +257,63 @@ impl HttpStream {
                     cancel.clone(),
                     budget.clone(),
                     request.model.clone(),
+                    E::for_messages(request.messages),
                 ));
                 let first = output.next().await;
-                if let Some(Err(DecodeError::Remote {
-                    rejects_effort,
-                    retryable,
-                })) = &first
-                {
-                    if *rejects_effort && self.drop_effort(&mut body, effort_field) {
+                if let Some(Err(error)) = &first {
+                    if matches!(
+                        error,
+                        DecodeError::Remote {
+                            rejects_effort: true,
+                            ..
+                        }
+                    ) && self.drop_effort(&mut body, effort_field)
+                    {
                         continue;
                     }
-                    if let Some(delay) = delay.filter(|_| *retryable) {
+                    if let Some(delay) = retry_backoff().filter(|_| error.retryable()) {
                         drop(output);
-                        budget.wait(&cancel, tokio::time::sleep(delay)).await?;
+                        budget.retry_wait(&cancel, delay).await?;
                         retries += 1;
                         continue;
                     }
                 }
-                return Ok(Box::pin(stream::iter(first).chain(output).map(
-                    move |result| result.map_err(|error| error.public(status.as_u16())),
-                )));
+                let status = status.as_u16();
+                return Ok(Box::pin(
+                    stream::iter(
+                        first.map(|result| result.map_err(|error| error.public(status, false))),
+                    )
+                    .chain(
+                        output
+                            .map(move |result| result.map_err(|error| error.public(status, true))),
+                    ),
+                ));
             }
 
-            delivery.report(DeliveryStatus::NotDelivered);
-            if matches!(status.as_u16(), 400 | 422) {
-                let message = error_body(&mut response, &cancel, &budget).await?;
+            if !uncertain_attempt {
+                delivery.report(DeliveryStatus::NotDelivered);
+            }
+            if matches!(status.as_u16(), 400 | 413 | 422)
+                || (status.as_u16() == 500 && retry_after_fits())
+            {
+                let message = if status.as_u16() == 500 {
+                    // Some local servers use 500 for overflow. Don't let a
+                    // stalled error body prevent a retry for an ordinary 500.
+                    match tokio::time::timeout(
+                        Duration::from_millis(250),
+                        error_body(&mut response, &cancel, &budget),
+                    )
+                    .await
+                    {
+                        Ok(Ok(message)) => message,
+                        Ok(Err(ProviderError::Interrupted { .. })) | Err(_) => String::new(),
+                        Ok(Err(error)) => return Err(error),
+                    }
+                } else {
+                    error_body(&mut response, &cancel, &budget)
+                        .await
+                        .map_err(|error| DecodeError::from(error).public(status.as_u16(), false))?
+                };
                 if rejects_context_window(&message) {
                     return Err(ProviderError::ContextWindowExceeded);
                 }
@@ -251,45 +325,60 @@ impl HttpStream {
                         });
                     }
                 }
-                if rejects_tool_choice(&message) {
-                    if let Some(level) = downgrade_tool_choice(&mut body, &mut full_tools) {
-                        if let Some(shared) = request.tool_choice_rejected {
-                            shared.fetch_max(level, Ordering::Relaxed);
+                if matches!(status.as_u16(), 400 | 422) {
+                    if rejects_tool_choice(&message) {
+                        if let Some(level) = downgrade_tool_choice(&mut body, &mut full_tools) {
+                            if let Some(shared) = request.tool_choice_rejected {
+                                shared.fetch_max(level, Ordering::Relaxed);
+                            }
+                            continue;
                         }
+                    }
+                    if rejects_effort(&message) && self.drop_effort(&mut body, effort_field) {
                         continue;
                     }
                 }
-                if rejects_effort(&message) && self.drop_effort(&mut body, effort_field) {
-                    continue;
-                }
             }
             if let Some(delay) =
-                delay.filter(|_| status.as_u16() == 429 || status.is_server_error())
+                retry_backoff().filter(|_| status.as_u16() == 429 || status.is_server_error())
             {
                 drop(response);
-                budget.wait(&cancel, tokio::time::sleep(delay)).await?;
+                budget.retry_wait(&cancel, delay).await?;
                 retries += 1;
                 continue;
             }
             return Err(ProviderError::Http {
                 status: status.as_u16(),
-                message: "Provider refused the request".into(),
+                message: match retry_after {
+                    Some(delay) => format!("Provider refused the request (Retry-After: {delay:?})"),
+                    None => "Provider refused the request".into(),
+                },
             });
         }
     }
 }
 
 fn backoff(retries: u32, retry_after: Option<Duration>) -> Option<Duration> {
-    if retries >= MAX_RETRIES {
+    if retries >= MAX_RETRIES || retry_after.is_some_and(|delay| delay > MAX_RETRY_AFTER) {
         return None;
     }
-    let backoff = Duration::from_millis(250 * (1 << retries));
-    let delay = retry_after.map_or(backoff, |delay| delay.max(backoff));
-    (delay <= Duration::from_secs(60)).then_some(delay)
+    let base_ms = 500 * (1 << retries);
+    let jitter_ms = RandomState::new().hash_one(retries) % (base_ms / 2);
+    let delay = Duration::from_millis(base_ms + jitter_ms);
+    Some(retry_after.map_or(delay, |retry_after| delay.max(retry_after)))
 }
 
 pub(super) trait Events: Default + Send + 'static {
+    fn for_messages(_messages: &[Message]) -> Self {
+        Self::default()
+    }
+
     fn frame(&mut self, data: &str, output: &mut VecDeque<Chunk>) -> Result<bool, DecodeError>;
+
+    fn can_finish_at_eof(&self) -> bool {
+        false
+    }
+
     fn end(
         &mut self,
         output: &mut VecDeque<Chunk>,
@@ -302,13 +391,15 @@ pub(super) trait Events: Default + Send + 'static {
 struct TurnBudget {
     deadline: tokio::time::Instant,
     bytes_left: Arc<AtomicUsize>,
+    idle_timeout: Duration,
 }
 
 impl TurnBudget {
-    fn new(limits: TurnLimits) -> Self {
+    fn new(limits: TurnLimits, idle_timeout: Duration) -> Self {
         Self {
             deadline: tokio::time::Instant::now() + limits.timeout,
             bytes_left: Arc::new(AtomicUsize::new(limits.response_bytes)),
+            idle_timeout,
         }
     }
 
@@ -342,9 +433,15 @@ impl TurnBudget {
         response: &mut Response,
     ) -> Result<Option<impl AsRef<[u8]>>, ProviderError> {
         let chunk = self
-            .wait(cancel, response.chunk())
+            .wait(
+                cancel,
+                tokio::time::timeout(self.idle_timeout, response.chunk()),
+            )
             .await?
-            .map_err(transport)?;
+            .map_err(|_| ProviderError::interrupted("No response bytes before the idle timeout"))?
+            .map_err(|_| {
+                ProviderError::interrupted("Connection lost while reading the response")
+            })?;
         if let Some(bytes) = &chunk {
             self.bytes_left
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
@@ -354,6 +451,39 @@ impl TurnBudget {
         }
         Ok(chunk)
     }
+
+    async fn retry_wait(
+        &self,
+        cancel: &CancellationToken,
+        delay: Duration,
+    ) -> Result<(), ProviderError> {
+        self.wait(cancel, tokio::time::sleep(delay.min(self.remaining())))
+            .await
+    }
+
+    fn remaining(&self) -> Duration {
+        self.deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+    }
+}
+
+fn is_connection_loss(error: &reqwest::Error) -> bool {
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        if cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+            matches!(
+                io.kind(),
+                ErrorKind::ConnectionAborted
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::BrokenPipe
+                    | ErrorKind::UnexpectedEof
+            )
+        }) {
+            return true;
+        }
+        source = cause.source();
+    }
+    false
 }
 
 fn transport(error: reqwest::Error) -> ProviderError {
@@ -400,17 +530,83 @@ async fn error_body(
 }
 
 fn rejects_context_window(body: &str) -> bool {
-    let Ok(body) = serde_json::from_str::<Value>(body) else {
-        return false;
-    };
-    let error = body.get("error").unwrap_or(&body);
-    matches!(
-        error["code"].as_str(),
-        Some("context_length_exceeded" | "context_window_exceeded")
-    ) || (error["type"] == "invalid_request_error"
-        && error["message"]
+    let parsed = serde_json::from_str::<Value>(body).unwrap_or_else(|_| Value::String(body.into()));
+    let error = parsed.get("error").unwrap_or(&parsed);
+    is_context_error(error) || is_context_error(&parsed)
+}
+
+fn is_context_error(error: &Value) -> bool {
+    if error["code"].as_u64() == Some(3059)
+        || ["type", "code", "error_type"].iter().any(|field| {
+            matches!(
+                error[field].as_str(),
+                Some(
+                    "context_length_exceeded"
+                        | "context_window_exceeded"
+                        | "model_context_window_exceeded"
+                        | "exceed_context_size_error"
+                        | "max_context_length_exceeded"
+                        | "invalid_request_prompt_too_long"
+                )
+            )
+        })
+    {
+        return true;
+    }
+
+    let message = error
+        .as_str()
+        .or_else(|| error["message"].as_str())
+        .or_else(|| error["detail"].as_str());
+    message.is_some_and(is_context_message)
+        || error["metadata"]["raw"]
             .as_str()
-            .is_some_and(|message| message.starts_with("prompt is too long:")))
+            .is_some_and(is_context_message)
+}
+
+fn is_context_message(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    if [
+        "rate limit",
+        "too many requests",
+        "max_tokens must be less than",
+    ]
+    .iter()
+    .any(|phrase| message.contains(phrase))
+        || ((message.contains("max_tokens") || message.contains("max_completion_tokens"))
+            && message.contains("is too large:"))
+        || (message.contains("tokens in the completion")
+            && !["prompt", "messages", "input tokens"]
+                .iter()
+                .any(|phrase| message.contains(phrase)))
+    {
+        return false;
+    }
+    [
+        "prompt is too long",
+        "prompt too long",
+        "exceeds the available context size",
+        "context size has been exceeded",
+        "cannot truncate prompt with n_keep",
+        "exceeds maximum context length",
+        "exceeds the maximum context length",
+        "exceeds the context window",
+        "context window exceeded",
+        "maximum context length is",
+        "exceeds the model's maximum context length",
+        "too large for the model's configured input limit",
+        "reduce the length of the messages",
+    ]
+    .iter()
+    .any(|phrase| message.contains(phrase))
+        || (message.contains("input token count") && message.contains("exceeds the maximum"))
+        || (message.contains("input length") && message.contains("exceeds maximum input length"))
+        || (message.contains("prompt")
+            && message.contains("tokens")
+            && message.contains("but the configured context size"))
+        || (message.contains("prompt")
+            && message.contains('>')
+            && message.contains("maximum context length"))
 }
 
 // Keep the remote error text at the HTTP boundary. Only a numeric ceiling
@@ -533,8 +729,7 @@ fn downgrade_tool_choice(body: &mut Value, full_tools: &mut Option<Value>) -> Op
                 messages_api,
                 tools.last().and_then(|tool| tool.get("cache_control")),
             ) {
-                // The Messages encoder places its single breakpoint on the
-                // last tool when no system block carries it.
+                // Preserve the tools breakpoint when narrowing the tool list.
                 last["cache_control"] = marker.clone();
             }
             *full_tools = fields.insert("tools".into(), Value::Array(only));
@@ -658,13 +853,20 @@ impl Sse {
     }
 
     fn finish(&mut self, events: &mut Vec<String>) -> Result<(), ProviderError> {
+        if std::str::from_utf8(&self.line).is_err_and(|error| error.error_len().is_none()) {
+            return Err(ProviderError::interrupted(TRUNCATED_EVENT));
+        }
         self.line_end(events)?;
         self.line_end(events)
     }
 }
 
+#[derive(Debug)]
 pub(super) enum DecodeError {
     Public(ProviderError),
+    InvalidSseJson {
+        truncated: bool,
+    },
     Remote {
         rejects_effort: bool,
         retryable: bool,
@@ -678,9 +880,61 @@ impl From<ProviderError> for DecodeError {
 }
 
 impl DecodeError {
-    fn public(self, status: u16) -> ProviderError {
+    pub(super) fn sse_json(error: serde_json::Error) -> Self {
+        Self::InvalidSseJson {
+            truncated: error.is_eof(),
+        }
+    }
+
+    pub(super) fn remote(error: &Value) -> Self {
+        if is_context_error(error) {
+            return ProviderError::ContextWindowExceeded.into();
+        }
+        let retryable = ["type", "code"].iter().any(|field| {
+            matches!(
+                error[field].as_str(),
+                Some(
+                    "overloaded_error"
+                        | "rate_limit_error"
+                        | "rate_limit_exceeded"
+                        | "server_error"
+                        | "api_error"
+                        | "internal_server_error"
+                        | "service_unavailable"
+                )
+            ) || error[field]
+                .as_u64()
+                .is_some_and(|code| code == 429 || (500..600).contains(&code))
+        });
+        Self::Remote {
+            rejects_effort: rejects_effort(&error.to_string()),
+            retryable,
+        }
+    }
+
+    fn retryable(&self) -> bool {
+        matches!(
+            self,
+            Self::Remote {
+                retryable: true,
+                ..
+            } | Self::Public(ProviderError::Interrupted {
+                retryable: true,
+                ..
+            })
+        )
+    }
+
+    fn public(self, status: u16, started: bool) -> ProviderError {
         match self {
+            Self::Public(ProviderError::Interrupted { message, .. }) if !started => {
+                ProviderError::Transport(message.into())
+            }
             Self::Public(error) => error,
+            Self::InvalidSseJson { .. } => ProviderError::Invalid("Invalid SSE JSON".into()),
+            Self::Remote {
+                retryable: true, ..
+            } if started => ProviderError::interrupted("Provider reported a transient error"),
             Self::Remote { .. } => ProviderError::Stream {
                 status,
                 message: "Provider reported an error in the response stream",
@@ -698,14 +952,73 @@ struct Decoder<E> {
     error: Option<DecodeError>,
 }
 
+impl<E: Events> Decoder<E> {
+    fn receive(&mut self, bytes: Option<&[u8]>, model: &ModelName) {
+        let mut frames = Vec::new();
+        let framing = match bytes {
+            Some(bytes) => self.sse.push(bytes, &mut frames),
+            None => self.sse.finish(&mut frames),
+        };
+        for frame in frames {
+            match self.assembled.frame(&frame, &mut self.output) {
+                Ok(true) => {
+                    self.ended = true;
+                    break;
+                }
+                Ok(false) => {}
+                Err(DecodeError::InvalidSseJson { truncated: true }) if bytes.is_none() => {
+                    if !self.assembled.can_finish_at_eof() {
+                        self.error = Some(ProviderError::interrupted(TRUNCATED_EVENT).into());
+                        return;
+                    }
+                }
+                Err(error) => {
+                    // Earlier output still precedes this error if the server
+                    // batched both frames in a single network chunk.
+                    self.error = Some(error);
+                    return;
+                }
+            }
+        }
+        if let Err(error) = framing {
+            let completed = self.ended
+                || (bytes.is_none()
+                    && self.assembled.can_finish_at_eof()
+                    && matches!(error, ProviderError::Interrupted { .. }));
+            if !completed {
+                self.error = Some(error.into());
+                return;
+            }
+        }
+        if bytes.is_none() || self.ended {
+            self.error = self
+                .assembled
+                .end(&mut self.output, self.ended, model)
+                .err()
+                .map(Into::into);
+            self.ended = true;
+        }
+    }
+}
+
 fn decode<E: Events>(
     response: Response,
     cancel: CancellationToken,
     budget: TurnBudget,
     model: ModelName,
+    assembled: E,
 ) -> impl futures::Stream<Item = Result<Chunk, DecodeError>> + Send {
     stream::try_unfold(
-        (response, cancel, budget, model, Decoder::<E>::default()),
+        (
+            response,
+            cancel,
+            budget,
+            model,
+            Decoder {
+                assembled,
+                ..Decoder::default()
+            },
+        ),
         |(mut response, cancel, budget, model, mut state)| async move {
             loop {
                 budget.check(&cancel)?;
@@ -719,46 +1032,115 @@ fn decode<E: Events>(
                     return Ok(None);
                 }
 
-                let next = budget.chunk(&cancel, &mut response).await?;
-                let eof = next.is_none();
-                let mut frames = Vec::new();
-                let framing = match next {
-                    Some(bytes) => state.sse.push(bytes.as_ref(), &mut frames),
-                    None => state.sse.finish(&mut frames),
-                };
-                for frame in frames {
-                    match state.assembled.frame(&frame, &mut state.output) {
-                        Ok(true) => {
-                            state.ended = true;
-                            break;
-                        }
-                        Ok(false) => {}
-                        Err(error) => {
-                            // Deliver any earlier text before the error, even if
-                            // the server batched both frames in one network chunk.
-                            state.error = Some(error);
-                            break;
-                        }
-                    }
-                }
-                if state.error.is_none() && !state.ended {
-                    state.error = framing.err().map(Into::into);
-                }
-                if state.error.is_none() && (eof || state.ended) {
-                    if let Err(error) = state.assembled.end(&mut state.output, state.ended, &model)
+                let next = match budget.chunk(&cancel, &mut response).await {
+                    Err(ProviderError::Interrupted { .. })
+                        if state.assembled.can_finish_at_eof() =>
                     {
-                        state.error = Some(error.into());
+                        None
                     }
-                    state.ended = true;
-                }
+                    result => result?,
+                };
+                state.receive(next.as_ref().map(AsRef::as_ref), &model);
             }
         },
     )
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    fn check_partitions(bytes: &[u8], mut check: impl FnMut(&[&[u8]])) {
+        for split in 0..=bytes.len() {
+            let (left, right) = bytes.split_at(split);
+            check(&[left, right]);
+        }
+        check(&bytes.chunks(1).collect::<Vec<_>>());
+        // Fixed seeds also exercise uneven partitions with several boundaries.
+        for mut seed in 1_u32..=64 {
+            let mut chunks = Vec::new();
+            let mut rest = bytes;
+            while !rest.is_empty() {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                let size = (1 + seed as usize % 97).min(rest.len());
+                let (chunk, tail) = rest.split_at(size);
+                chunks.push(chunk);
+                rest = tail;
+            }
+            check(&chunks);
+        }
+    }
+
+    pub(in crate::providers) fn check_decoding_across_partitions<E: Events>(
+        fixture: &[u8],
+    ) -> Vec<Chunk> {
+        let decode = |chunks: &[&[u8]]| {
+            let mut state = Decoder::<E>::default();
+            let model = "fixture/model"
+                .parse()
+                .unwrap_or_else(|error| panic!("{error}"));
+            for bytes in chunks {
+                if state.ended {
+                    break;
+                }
+                state.receive(Some(bytes), &model);
+                assert!(state.error.is_none(), "{:?}", state.error);
+            }
+            if !state.ended {
+                state.receive(None, &model);
+                assert!(state.error.is_none(), "{:?}", state.error);
+            }
+            Vec::from(state.output)
+        };
+        let expected = decode(&[fixture]);
+        check_partitions(fixture, |chunks| assert_eq!(decode(chunks), expected));
+        expected
+    }
+
+    #[test]
+    fn sse_frames_do_not_depend_on_transport_partitions() {
+        let bytes =
+            "\u{feff}: ping\r\nid: 19\revent: message\r\ndata: café\rdata: 🍵\r\n\r\ndata\n\n";
+        check_partitions(bytes.as_bytes(), |chunks| {
+            let mut sse = Sse::default();
+            let mut events = Vec::new();
+            for chunk in chunks {
+                assert!(sse.push(chunk, &mut events).is_ok());
+            }
+            assert!(sse.finish(&mut events).is_ok());
+            assert_eq!(events, ["café\n🍵", ""]);
+        });
+    }
+
+    #[test]
+    fn retries_back_off_and_respect_the_server_delay() {
+        for retry in 0..6 {
+            let base = Duration::from_millis(500 << retry);
+            assert!(
+                backoff(retry, None).is_some_and(|delay| (base..base + base / 2).contains(&delay))
+            );
+        }
+        assert!(backoff(6, None).is_none());
+        let retry_after = Duration::from_secs(60);
+        assert_eq!(backoff(0, Some(retry_after)), Some(retry_after));
+        assert!(backoff(0, Some(Duration::from_secs(90))).is_none());
+    }
+
+    #[test]
+    fn completion_token_limit_errors_do_not_signal_an_oversized_prompt() {
+        for message in [
+            "'max_tokens' or 'max_completion_tokens' is too large: 8192. This model's maximum context length is 4096 tokens.",
+            "This model's maximum context length is 4096 tokens. You requested 8192 tokens in the completion (max_tokens).",
+            "This model's maximum context length is 4096 tokens. You requested 8192 tokens in the completion.",
+        ] {
+            assert!(!is_context_message(message), "{message}");
+        }
+        assert!(is_context_message(
+            "This model's maximum context length is 4096 tokens. You requested 8192 tokens (5000 in the messages, 3192 in the completion)."
+        ));
+    }
 
     #[test]
     fn initial_pool_matches_the_requests_and_the_other_pool_is_lazy() -> Result<(), ProviderError> {
