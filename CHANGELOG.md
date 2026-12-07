@@ -9,6 +9,9 @@
   files. Network approvals and budgets apply per tool call. Live permission
   revocation can discard an in-flight reply. Servers stay alive when Tokio
   retires idle blocking threads.
+- Standalone runs store flow event records separately after 64 transitions.
+  New human-clock journals write one decision at a time and checkpoint every
+  32 decisions. Existing journals remain readable and replayable.
 - The runtime groups its AgSDL host code by responsibility. Stop recovery uses
   the core's edition rules. The standalone host checks Codex-specific
   permissions during preparation when the run uses the Codex executor.

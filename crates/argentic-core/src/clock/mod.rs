@@ -11,12 +11,12 @@ use super::{
     native::{self, a, o, s, JsonDecoder, Number, Text, Value},
     work::{access, correlation, exception, integer_string, native_string, safe_integer, trimmed},
 };
-pub(crate) use journal::evaluate_host;
+pub(crate) use journal::{evaluate_checkpoint, evaluate_host};
 pub(crate) use registry::HumanWaitRegistry;
 use std::{
     cell::RefCell,
     cmp::Ordering,
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap},
     ops::{Index, IndexMut},
     rc::Rc,
 };
@@ -96,11 +96,35 @@ fn strict_equal(a: &Value, b: &Value) -> bool {
     !matches!(a, Value::Array(_) | Value::Object(_)) && native::equal(a, b)
 }
 /// Entries in first-insertion order, found by text identity without a scan.
-/// A journal replays every entry on each event, so linear lookups made a
-/// replay quadratic in the number of works and requests.
 pub(crate) struct Keyed<T> {
     items: Vec<(Text, T)>,
     index: HashMap<Text, usize>,
+}
+impl<T: serde::Serialize> serde::Serialize for Keyed<T> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        self.items.serialize(serializer)
+    }
+}
+impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for Keyed<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let items = Vec::<(Text, T)>::deserialize(deserializer)?;
+        let index: HashMap<_, _> = items
+            .iter()
+            .enumerate()
+            .map(|(i, (key, _))| (key.clone(), i))
+            .collect();
+        if index.len() != items.len() {
+            return Err(serde::de::Error::custom(
+                "Repeated clock checkpoint identity",
+            ));
+        }
+        Ok(Self { items, index })
+    }
 }
 impl<T> Default for Keyed<T> {
     fn default() -> Self {
@@ -153,7 +177,7 @@ pub(crate) fn put<T>(items: &mut Keyed<T>, key: &Value, value: T) {
     }
 }
 /// Identities are validated text, so set membership matches strict equality.
-fn has_text(set: &HashSet<Text>, value: &Value) -> bool {
+fn has_text(set: &BTreeSet<Text>, value: &Value) -> bool {
     value.text().is_some_and(|text| set.contains(text))
 }
 fn object(value: &Value) -> Result<()> {

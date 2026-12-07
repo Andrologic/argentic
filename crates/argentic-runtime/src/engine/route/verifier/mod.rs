@@ -14,7 +14,7 @@ use crate::persistence::{
         FlowState030, PhysicalEvidence030, PrepareRef030, PreparedResult030, Producer030,
         Target030, WorkResult030,
     },
-    flow_store030::{CheckFuture, StoreError030},
+    flow_store030::{event_record_tx, CheckFuture, StoreError030},
     start030::StartCapture030,
     Result,
 };
@@ -356,9 +356,8 @@ pub(crate) async fn verify_call_source_tx(
         }
         _ => false,
     })?;
-    let event = state
-        .events
-        .get(receipt.event_id())
+    let event = event_record_tx(db, &state, receipt.event_id())
+        .await?
         .ok_or(StoreError030::Authority)?;
     let expected: Value = argentic_core::durable_json::value(&event.event_json)?;
     require(

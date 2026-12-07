@@ -47,8 +47,35 @@ pub(crate) fn fail<T>(
 ) -> Result<T, Error> {
     Err(Error::new(code, p, m))
 }
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct Text(Vec<u16>);
+impl serde::Serialize for Text {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        match self.utf8() {
+            Some(text) => serializer.serialize_str(&text),
+            None => self.0.serialize(serializer),
+        }
+    }
+}
+impl<'de> serde::Deserialize<'de> for Text {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        #[serde(untagged)]
+        enum CheckpointText {
+            Utf8(String),
+            Units(Vec<u16>),
+        }
+        Ok(match CheckpointText::deserialize(deserializer)? {
+            CheckpointText::Utf8(text) => Self::from(text),
+            CheckpointText::Units(units) => Self(units),
+        })
+    }
+}
 impl Text {
     pub(crate) fn from_units(units: Vec<u16>) -> Self {
         Self(units)
@@ -94,7 +121,7 @@ impl From<String> for Text {
         Self::from(s.as_str())
     }
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Number {
     Finite(String),
     PositiveInfinity,
@@ -118,7 +145,7 @@ impl Number {
         }
     }
 }
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Value {
     Undefined,
     Null,

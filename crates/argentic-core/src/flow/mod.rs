@@ -7,6 +7,7 @@ pub mod number;
 #[path = "flow_types.rs"]
 mod types;
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 pub use types::*;
@@ -118,6 +119,24 @@ pub fn reduce(
     state: &FlowState030,
     event: &FlowEvent030,
 ) -> Result<FlowTransition030> {
+    reduce_state(plan, Cow::Borrowed(state), event)
+}
+
+/// Reduce a projection that the transaction loaded exclusively for this event.
+/// The caller can discard it on error and leave its durable state untouched.
+pub fn reduce_owned(
+    plan: &FlowPlan030,
+    state: FlowState030,
+    event: &FlowEvent030,
+) -> Result<FlowTransition030> {
+    reduce_state(plan, Cow::Owned(state), event)
+}
+
+fn reduce_state(
+    plan: &FlowPlan030,
+    state: Cow<'_, FlowState030>,
+    event: &FlowEvent030,
+) -> Result<FlowTransition030> {
     if state.identity != event.identity || event.event_id.is_empty() {
         return Err(FlowInputError030::Identity);
     }
@@ -143,8 +162,8 @@ pub fn reduce(
     if let Some(old) = state.events.get(&event.event_id) {
         return if old.event_json == event_json {
             Ok(FlowTransition030 {
-                state: state.clone(),
                 receipt: old.receipt.clone(),
+                state: state.into_owned(),
                 effects: vec![],
             })
         } else {
@@ -160,16 +179,17 @@ pub fn reduce(
             "Noncanonical visit counter".into(),
         ));
     }
+    let revision = number::increment(&state.revision);
     let mut engine = Engine {
         plan,
-        state: state.clone(),
+        state: state.into_owned(),
         event_id: &event.event_id,
         ordinal: 0,
         effects: vec![],
         reassembling_queues: BTreeSet::new(),
     };
     engine.state.plan_json = Some(plan_json);
-    engine.state.revision = number::increment(&state.revision);
+    engine.state.revision = revision;
     engine.state.last_event_id = Some(event.event_id.clone());
     engine.apply(&event.kind)?;
     engine.settle()?;
