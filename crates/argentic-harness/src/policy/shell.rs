@@ -1,9 +1,12 @@
 use std::{
+    borrow::Cow,
     collections::HashMap,
     ops::ControlFlow,
     time::{Duration, Instant},
 };
 use tree_sitter::{Node, ParseOptions, Parser};
+
+mod commands;
 
 /// Match raw Bash command text, including redirections and nested commands.
 pub fn subcommands(source: &str) -> Result<Vec<&str>, String> {
@@ -12,6 +15,7 @@ pub fn subcommands(source: &str) -> Result<Vec<&str>, String> {
 
 pub(crate) struct ParsedShell<'a> {
     pub commands: Vec<&'a str>,
+    pub restriction_subjects: Vec<Cow<'a, str>>,
     pub opaque: bool,
 }
 
@@ -44,6 +48,7 @@ pub(crate) fn parse(source: &str) -> Result<ParsedShell<'_>, String> {
     }
 
     let mut commands = Vec::new();
+    let mut restrictions = Vec::new();
     let mut opaque = source.contains("\\\n");
     let mut redirects = HashMap::new();
     let mut pending = vec![root];
@@ -57,14 +62,37 @@ pub(crate) fn parse(source: &str) -> Result<ParsedShell<'_>, String> {
                 commands.push(&source[node.start_byte()..redirection_end(node)]);
             }
         } else if is_command(node) {
-            let end = redirects.remove(&node.id()).unwrap_or(node.end_byte());
+            let end = redirects
+                .remove(&node.id())
+                .unwrap_or_default()
+                .max(node.end_byte());
             commands.push(&source[node.start_byte()..end]);
+            if node.kind() == "command" {
+                opaque |= command_restrictions(node, source, end, &mut restrictions);
+            }
         }
-        opaque |= match node.kind() {
-            "command" => opaque_command(node, source),
-            "function_definition" => true,
-            _ => false,
-        };
+        opaque = opaque
+            || match node.kind() {
+                "function_definition" | "arithmetic_expansion" | "c_style_for_statement" => true,
+                "variable_assignment" => node
+                    .child_by_field_name("name")
+                    .is_some_and(|name| commands::code_running_env(&source[name.byte_range()])),
+                "declaration_command" => {
+                    let mut cursor = node.walk();
+                    let sensitive = node.named_children(&mut cursor).any(|word| {
+                        let text = commands::unquote(&source[word.byte_range()]);
+                        commands::code_running_env(text) || commands::short_flag(text, b"i")
+                    });
+                    sensitive
+                }
+                "word" | "string" | "raw_string" | "ansi_c_string" | "concatenation"
+                | "subscript" => {
+                    let word = &source[node.byte_range()];
+                    word.contains('[')
+                        && (word.contains('`') || word.contains("$(") || word.contains("${"))
+                }
+                _ => false,
+            };
         for i in (0..node.named_child_count()).rev() {
             pending.extend(node.named_child(i as u32));
         }
@@ -72,51 +100,70 @@ pub(crate) fn parse(source: &str) -> Result<ParsedShell<'_>, String> {
     if commands.is_empty() {
         return Err("No shell commands found".into());
     }
-    Ok(ParsedShell { commands, opaque })
+    Ok(ParsedShell {
+        commands,
+        restriction_subjects: restrictions,
+        opaque,
+    })
 }
 
-fn opaque_command(node: Node<'_>, source: &str) -> bool {
+fn command_restrictions<'a>(
+    node: Node<'_>,
+    source: &'a str,
+    end: usize,
+    restrictions: &mut Vec<Cow<'a, str>>,
+) -> bool {
     let Some(name) = node.child_by_field_name("name") else {
         return true;
     };
-    let name = &source[name.byte_range()];
-    if !plain_word(name) {
-        return true;
-    }
-    match name.rsplit('/').next().unwrap_or(name) {
-        "eval" | "source" | "." | "exec" | "xargs" | "bash" | "sh" | "dash" | "zsh" | "ksh"
-        | "ash" | "alias" | "unalias" | "command" | "builtin" | "enable" | "hash" | "shopt"
-        | "trap" | "time" | "coproc"
-        // These launch another command. The target and even the syntax for
-        // selecting it can depend on options, expansions and the platform.
-        | "env" | "timeout" | "nice" | "ionice" | "nohup" | "stdbuf" | "setsid" | "chronic"
-        | "watch" | "sudo" | "doas" | "flock" | "unbuffer" | "script" | "busybox" | "toybox"
-        // Programs that evaluate code or execute recipes have no Bash AST
-        // for the program that will be run.
-        | "awk" | "gawk" | "mawk" | "nawk" | "sed" | "gsed" | "make" | "gmake" | "node"
-        | "nodejs" | "deno" | "bun" | "lua" | "luajit" | "fish" | "csh" | "tcsh" => true,
-        name if ["python", "pypy", "perl", "ruby", "php", "lua"].iter().any(|prefix| {
-            name.strip_prefix(prefix).is_some_and(|version| {
-                version.bytes().all(|byte| byte.is_ascii_digit() || byte == b'.')
-            })
-        }) => true,
-        "git" => node.child_by_field_name("argument").is_some_and(|argument| {
-            let argument = &source[argument.byte_range()];
-            !plain_word(argument) || argument.starts_with('-')
-        }),
-        "find" => {
-            let mut cursor = node.walk();
-            let opaque = node
-                .children_by_field_name("argument", &mut cursor)
-                .any(|argument| {
-                    let argument = &source[argument.byte_range()];
-                    !plain_word(argument)
-                        || matches!(argument, "-exec" | "-execdir" | "-ok" | "-okdir")
-                });
-            opaque
+    let mut cursor = node.walk();
+    let spans: Vec<_> = std::iter::once(name)
+        .chain(node.children_by_field_name("argument", &mut cursor))
+        .map(|word| word.byte_range())
+        .collect();
+    let words: Vec<_> = spans.iter().map(|span| &source[span.clone()]).collect();
+    let mut index = 0;
+    // Bound the work on nested wrappers, which each add a matching subject.
+    for _ in 0..16 {
+        let word = words[index];
+        if !plain_word(word) {
+            return true;
         }
-        _ => false,
+        let basename = word.rsplit('/').next().unwrap_or(word);
+        let name = commands::normalize(basename);
+        if spans[index].start != node.start_byte() {
+            restrictions.push(source[spans[index].start..end].into());
+        }
+        let tail = &source[spans[index].end..end];
+        if basename != word {
+            restrictions.push(source[spans[index].end - basename.len()..end].into());
+        }
+        if name != basename {
+            restrictions.push(format!("{name}{tail}").into());
+        }
+        let args = &words[index + 1..];
+        match commands::wrapper_target(name, args) {
+            Err(()) => return true,
+            Ok(Some(skip)) if skip == args.len() => return false,
+            Ok(Some(skip)) => index += skip + 1,
+            Ok(None) => {
+                if name == "git" {
+                    let Ok(subcommand) = commands::git_subcommand(args) else {
+                        return true;
+                    };
+                    if subcommand > 0 && subcommand < args.len() {
+                        restrictions.push(
+                            format!("git {}", &source[spans[index + 1 + subcommand].start..end])
+                                .into(),
+                        );
+                    }
+                    return commands::git_config_writes(&args[subcommand..]);
+                }
+                return commands::opaque(name, args);
+            }
+        }
     }
+    true
 }
 
 fn plain_word(word: &str) -> bool {

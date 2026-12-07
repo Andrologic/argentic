@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Linux shells report Landlock status and support directory listings and
+  POSIX semaphores. Shell rules check visible wrapper targets and allow common
+  build and inspection commands under unrelated restrictions. Model reviews
+  reject conflicting verdict fields.
 - Argentic applies conservative shell deny and ask decisions to known
   command wrappers and interpreters. Linux adds Landlock to Bubblewrap and
   seccomp when available. The HTTP proxy strips each named hop-by-hop header

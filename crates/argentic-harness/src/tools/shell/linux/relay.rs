@@ -205,10 +205,15 @@ fn main() -> io::Result<()> {
         .ok_or(io::ErrorKind::InvalidInput)?;
     let mut read_only = Vec::new();
     let mut writable = Vec::new();
+    let mut require_landlock = false;
     loop {
         let flag = args.next().ok_or(io::ErrorKind::InvalidInput)?;
         let paths = match flag.to_str() {
             Some("--") => break,
+            Some("--require-landlock") => {
+                require_landlock = true;
+                continue;
+            }
             Some("--read-only") => &mut read_only,
             Some("--writable") => &mut writable,
             _ => return Err(io::ErrorKind::InvalidInput.into()),
@@ -216,9 +221,17 @@ fn main() -> io::Result<()> {
         paths.push(args.next().ok_or(io::ErrorKind::InvalidInput)?);
     }
     let program = args.next().ok_or(io::ErrorKind::InvalidInput)?;
-    landlock::restrict(&read_only, &writable).map_err(|error| {
+    let applied = landlock::restrict(&read_only, &writable).map_err(|error| {
         io::Error::other(format!("Cannot apply shell Landlock policy: {error}"))
     })?;
+    if require_landlock && !applied {
+        return Err(io::Error::other("Landlock is required but unavailable"));
+    }
+    // The host consumes the first stdout line before exposing command output.
+    println!(
+        "Landlock: {}",
+        if applied { "applied" } else { "unavailable" }
+    );
     if port != 0 {
         start_relay(port)?;
     }

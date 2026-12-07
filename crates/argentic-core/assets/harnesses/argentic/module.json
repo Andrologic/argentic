@@ -71,7 +71,7 @@
       "allow": "harness",
       "ask": "harness",
       "deny": "harness",
-      "note": "Shell rules match the original text of each Bash subcommand. Patterns use text globs, with a final space and * also matching zero arguments. Dynamic command words, known launchers and interpreters take the most restrictive explicit shell deny or ask. Shell matching covers the submitted command, while filesystem and network restrictions apply to all descendants. Shell requires system Bubblewrap and working PID and user namespaces on Linux ARM64 or x86-64, or Seatbelt on macOS ARM64."
+      "note": "The harness applies text globs to submitted Bash subcommands. A final space and * also matches zero arguments. Restrictive rules also check executable basenames and visible wrapper targets. Known opaque constructs take the most restrictive explicit shell deny or ask. This is best-effort command-text matching. Renamed executables and programs launched by project code may evade name rules. Use sandbox-enforced path and network policy for restrictions that must hold for all descendants. Shell requires system Bubblewrap and working PID and user namespaces on Linux ARM64 or x86-64, or Seatbelt on macOS ARM64."
     },
     "network": {
       "allow": "sandbox",

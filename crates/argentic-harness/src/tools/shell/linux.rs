@@ -187,6 +187,12 @@ fn run_inner(
     cancel: &CancellationToken,
 ) -> io::Result<String> {
     super::super::check_cancel(cancel)?;
+    let require_landlock = std::env::var("ARGENTIC_REQUIRE_LANDLOCK").as_deref() == Ok("1");
+    if require_landlock && RELAY.is_none() {
+        return Err(io::Error::other(
+            "Landlock is required but the Linux shell helper was unavailable at build time",
+        ));
+    }
     if socket.is_some() && RELAY.is_none() {
         return Err(io::Error::other(
             "The shell network relay was unavailable at build time. Install a C linker and target libc development files, then run `cargo clean -p argentic-harness` and rebuild Argentic.",
@@ -240,7 +246,8 @@ fn run_inner(
     // Explicit execution prerequisites. Hosts may not place application data
     // or secrets in these system directories.
     let mut read_only = vec!["/dev".into(), "/proc".into()];
-    let mut writable = vec!["/tmp".into()];
+    // Both paths are private to the sandbox. POSIX semaphores use /dev/shm.
+    let mut writable = vec!["/tmp".into(), "/dev/shm".into()];
     for &system in super::RUNTIME_DIRS.iter().chain(&[super::LOADER_CACHE]) {
         child.args(["--ro-bind-try", system, system]);
         read_only.push(system.into());
@@ -317,6 +324,9 @@ fn run_inner(
     if relay_fd.is_some() {
         let port = if socket.is_some() { RELAY_PORT } else { 0 };
         child.args(["/run/argentic-shell-relay", &port.to_string()]);
+        if require_landlock {
+            child.arg("--require-landlock");
+        }
         for path in read_only {
             child.args(["--read-only", &path]);
         }
@@ -459,9 +469,17 @@ fn run_inner(
     let status = status
         .code()
         .map_or_else(|| status.to_string(), |code| code.to_string());
+    let stdout = out.into_text();
+    let (landlock, stdout) = if relay_fd.is_some() {
+        match stdout.split_once('\n') {
+            Some((line @ ("Landlock: applied" | "Landlock: unavailable"), rest)) => (line, rest),
+            _ => ("Landlock: setup failed", stdout.as_str()),
+        }
+    } else {
+        ("Landlock: helper unavailable", stdout.as_str())
+    };
     Ok(format!(
-        "Exit status: {status}\nstdout:\n{}\nstderr:\n{}",
-        out.into_text(),
+        "Exit status: {status}\n{landlock}\nstdout:\n{stdout}\nstderr:\n{}",
         err.into_text()
     ))
 }
@@ -528,7 +546,7 @@ mod tests {
             exit 1
         "#);
         assert!(
-            output.starts_with("Exit status: 23\nstdout:\nreaped\n"),
+            output.starts_with("Exit status: 23\n") && output.contains("\nstdout:\nreaped\n"),
             "{output}"
         );
         let output = run("kill -TERM $$");

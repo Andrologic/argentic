@@ -12,10 +12,14 @@ use argentic_harness::{
     r#loop::{Failure, Hook, ReviewBudget},
 };
 use futures::{future::BoxFuture, StreamExt};
-use serde::Deserialize;
+use serde::{
+    de::{self, MapAccess, Visitor},
+    Deserialize, Deserializer,
+};
 use serde_json::{json, Value};
 use std::{
     borrow::Cow,
+    fmt,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -51,9 +55,71 @@ enum Verdict {
     Escalate,
 }
 
-#[derive(Deserialize)]
-struct Review {
-    verdict: Verdict,
+struct ReviewVisitor;
+
+impl<'de> Visitor<'de> for ReviewVisitor {
+    type Value = Verdict;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("one JSON object with an unambiguous verdict")
+    }
+
+    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> std::result::Result<Verdict, M::Error> {
+        let mut verdict = None;
+        let mut extras = Vec::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if key == "verdict" {
+                if verdict.is_some() {
+                    return Err(de::Error::duplicate_field("verdict"));
+                }
+                verdict = Some(map.next_value()?);
+            } else {
+                extras.push((key, map.next_value::<Value>()?));
+            }
+        }
+        let verdict = verdict.ok_or_else(|| de::Error::missing_field("verdict"))?;
+        if extras
+            .iter()
+            .any(|(key, value)| conflicts(verdict, key, value))
+        {
+            return Err(de::Error::custom("conflicting reviewer verdict"));
+        }
+        Ok(verdict)
+    }
+}
+
+fn conflicts(verdict: Verdict, key: &str, value: &Value) -> bool {
+    let key = key.trim().to_ascii_lowercase();
+    let named_verdict = reviewer_synonym(&key);
+    let verdict_field = named_verdict.is_some()
+        || matches!(
+            key.as_str(),
+            "verdict" | "decision" | "result" | "outcome" | "authorization" | "approval"
+        );
+    match value {
+        Value::Bool(flag) if verdict_field => {
+            let named_verdict = named_verdict.unwrap_or(Verdict::Approve);
+            *flag != (verdict == named_verdict)
+        }
+        Value::String(text) if verdict_field => reviewer_synonym(&text.trim().to_ascii_lowercase())
+            .is_some_and(|other| other != verdict),
+        Value::String(text) => match text.trim() {
+            "APPROVE" => verdict != Verdict::Approve,
+            "DENY" => verdict != Verdict::Deny,
+            "ESCALATE" => verdict != Verdict::Escalate,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn reviewer_synonym(word: &str) -> Option<Verdict> {
+    match word {
+        "approve" | "approved" | "allow" | "allowed" => Some(Verdict::Approve),
+        "deny" | "denied" | "reject" | "rejected" => Some(Verdict::Deny),
+        "escalate" | "escalated" => Some(Verdict::Escalate),
+        _ => None,
+    }
 }
 
 fn parse_verdict(text: &str) -> Option<Verdict> {
@@ -74,9 +140,10 @@ fn parse_verdict(text: &str) -> Option<Verdict> {
     if !object.trim_start().starts_with('{') {
         return None;
     }
-    serde_json::from_str::<Review>(object)
-        .ok()
-        .map(|review| review.verdict)
+    let mut json = serde_json::Deserializer::from_str(object);
+    let verdict = json.deserialize_map(ReviewVisitor).ok()?;
+    json.end().ok()?;
+    Some(verdict)
 }
 
 impl ModelReviewer {
@@ -437,6 +504,10 @@ mod tests {
                 Verdict::Deny,
             ),
             (
+                r#"{"verdict":"APPROVE","decision":"allow","approved":true,"denied":false,"confidence":0.9}"#,
+                Verdict::Approve,
+            ),
+            (
                 "\n```JSON\r\n{\"verdict\":\"ESCALATE\"}\r\n```\n",
                 Verdict::Escalate,
             ),
@@ -453,6 +524,12 @@ mod tests {
             r#"{"verdict":"approve"}"#,
             r#"{"verdict":["APPROVE","DENY"]}"#,
             r#"{"verdict":"APPROVE","verdict":"DENY"}"#,
+            r#"{"verdict":"APPROVE","decision":"DENY"}"#,
+            r#"{"verdict":"APPROVE","decision":"deny","decision":"allow"}"#,
+            r#"{"verdict":"APPROVE","approved":false}"#,
+            r#"{"verdict":"APPROVE","deny":true}"#,
+            r#"{"verdict":"DENY","result":"APPROVED"}"#,
+            r#"{"verdict":"ESCALATE","outcome":"allow"}"#,
             r#"{"verdict":"APPROVE"} {"verdict":"DENY"}"#,
             "Do not approve.\n```json\n{\"verdict\":\"APPROVE\"}\n```",
             "```json\n{\"verdict\":\"APPROVE\"}",

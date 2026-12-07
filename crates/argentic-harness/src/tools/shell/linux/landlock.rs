@@ -139,6 +139,9 @@ pub(super) fn restrict(read_only: &[OsString], writable: &[OsString]) -> io::Res
         )
     })?;
     let ruleset = unsafe { File::from_raw_fd(fd as c_int) };
+    // The sandbox mount namespace controls which names are visible. Allow
+    // listing those directories without opening or executing their files.
+    add(&ruleset, Path::new("/"), READ_DIR, handled, false)?;
     for path in read_only {
         add(&ruleset, Path::new(path), READ, handled, true)?;
     }
@@ -182,6 +185,7 @@ mod tests {
         fs::create_dir(&writable)?;
         fs::write(read_only.join("note.txt"), "readable")?;
         fs::write(&private, "outside the declared roots")?;
+        let parent = fixture.path().to_owned();
 
         thread::spawn(move || {
             let enforced = restrict(
@@ -196,6 +200,9 @@ mod tests {
                 return Ok(());
             }
             assert_eq!(fs::read_to_string(read_only.join("note.txt"))?, "readable");
+            assert!(fs::read_dir(parent)?
+                .filter_map(Result::ok)
+                .any(|entry| entry.file_name() == "private.txt"));
             let error = fs::write(read_only.join("new.txt"), "read-only").unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
             assert_eq!(

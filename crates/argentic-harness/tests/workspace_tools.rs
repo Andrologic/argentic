@@ -177,6 +177,11 @@ fn bash_subcommands_use_syntax_and_original_text() {
         ("git push", Effect::Ask),
         ("echo start && git push origin main", Effect::Ask),
         ("(git push origin --force)", Effect::Deny),
+        (
+            "env MODE=test timeout 60 git -C sub push origin --force",
+            Effect::Deny,
+        ),
+        ("/usr/bin/git --no-pager push", Effect::Ask),
         ("git pushx", Effect::Allow),
         ("echo \"git push\"", Effect::Allow),
         ("echo &&", Effect::Deny),
@@ -224,32 +229,79 @@ async fn opaque_shell_commands_use_the_strictest_shell_rule() {
         "exec printf hello",
         "command printf hello",
         "builtin printf hello",
-        "env printf hello",
-        "env MODE=test printf hello",
-        "env -i -u MODE MODE=test printf hello",
-        "/usr/bin/env -- printf hello",
-        "timeout 1s printf hello",
-        "nice -n 5 printf hello",
-        "ionice -c 3 printf hello",
-        "nohup printf hello",
-        "stdbuf -oL printf hello",
-        "setsid printf hello",
-        "chronic printf hello",
         "watch -n 1 printf hello",
         "sudo -n printf hello",
         "doas printf hello",
         "flock lockfile printf hello",
         "unbuffer printf hello",
         "script -c 'printf hello' /dev/null",
+        "env --split-string 'printf hello'",
+        "strace printf hello",
+        "chroot /root printf hello",
+        "unshare printf hello",
+        "nsenter printf hello",
+        "taskset 1 printf hello",
+        "chrt 1 printf hello",
+        "prlimit printf hello",
+        "systemd-run printf hello",
+        "parallel printf hello",
+        "su -c 'printf hello'",
+        "runuser -c 'printf hello'",
         "python -c 'print(1)'",
         "python3.12 -c 'print(1)'",
+        "python3-dbg -c 'print(1)'",
+        "zsh5 -c 'printf hello'",
+        "dash.static -c 'printf hello'",
         "perl -e 'print 1'",
         "ruby -e 'puts 1'",
         "node -e 'console.log(1)'",
-        "awk 'BEGIN { print 1 }'",
-        "sed -n 'p' memo.txt",
-        "git -c color.ui=never status",
-        "make -f Makefile",
+        "Rscript -e 'print(1)'",
+        "julia --eval 'println(1)'",
+        "tclsh",
+        "pwsh -Command 'Write-Output hello'",
+        "osascript -e 'return 1'",
+        "awk -f rules.awk",
+        "awk 'BEGIN { system (command) }'",
+        "awk 'BEGIN { command | getline }'",
+        "awk 'BEGIN { getline }'",
+        "gawk --source='BEGIN { getline }'",
+        "sed -f rules.sed memo.txt",
+        "sed -ne '1w output' memo.txt",
+        "sed -e '1e true' memo.txt",
+        "sed '/note/s/test/true/e' memo.txt",
+        "sed --expression='s/test/true/e' memo.txt",
+        "git -c alias.greet=status greet",
+        "git -c core.fsmonitor=helper status",
+        "git -c core.hooksPath=hooks status",
+        "git -c diff.external=helper diff",
+        "git -c filter.example.clean=helper status",
+        "git config user.name example",
+        "git config --unset alias.greet",
+        "GIT_CONFIG_COUNT=1 git status",
+        "env GIT_CONFIG_KEY_0=core.fsmonitor git status",
+        "export GIT_EXTERNAL_DIFF; git diff",
+        "export LD_PRELOAD=helper.so; printf hello",
+        "PYTHONSTARTUP=helper.py python3",
+        "tar --checkpoint-action=exec=true -cf output.tar memo.txt",
+        "rsync -e transport from to",
+        "vim -c quit memo.txt",
+        "ed memo.txt",
+        "expect script",
+        "npx greeting",
+        "npm exec greeting",
+        "npm --prefix sub exec greeting",
+        "mapfile -C callback -c 1 input",
+        "readarray -C callback -c 1 input",
+        "complete -C callback greeting",
+        "compgen -C callback greeting",
+        "unset 'items[${index}]'",
+        "[[ -v 'items[${index}]' ]]",
+        "test -v 'items[${index}]'",
+        "printf -v 'items[${index}]' '%s' hello",
+        "read 'items[${index}]'",
+        "declare 'items[${index}]=1'",
+        "let 'value += 1'",
+        "value='items[${index}]'; echo $((value))",
         "xargs printf",
         "find . -exec printf hello {} +",
         "alias greet='printf hello'; greet",
@@ -272,8 +324,54 @@ async fn opaque_shell_commands_use_the_strictest_shell_rule() {
         for command in commands {
             assert_eq!(policy.shell_effect(command), effect, "{command}");
         }
-        assert_eq!(policy.shell_effect("printf hello"), Effect::Allow);
-        assert_eq!(policy.shell_effect("git status"), Effect::Allow);
+        for command in [
+            "printf hello",
+            "sed -n 1,10p memo.txt",
+            "sed -e 's/old/new/g' -e 'p' memo.txt",
+            "sed -n '/west/p' memo.txt",
+            "awk '{print $1}' memo.txt",
+            "gawk --source='{print $1}' memo.txt",
+            "perl -v",
+            "env",
+            "env MODE=test printf hello",
+            "env -i -u MODE MODE=test printf hello",
+            "/usr/bin/env -- printf hello",
+            "timeout 60 cargo test",
+            "nice -n 5 printf hello",
+            "ionice -c 3 printf hello",
+            "nohup printf hello",
+            "stdbuf -oL printf hello",
+            "setsid printf hello",
+            "chronic printf hello",
+            "python3 script.py",
+            "python3 -m pytest -q",
+            "node build.js",
+            "make test",
+            "npm test",
+            "npm run exec",
+            "tar --checkpoint-action=echo=hello -cf output.tar memo.txt",
+            "git status",
+            "git -C sub status",
+            "git --no-pager diff",
+            "git -c color.ui=never status",
+            "git config --get user.email",
+            "git config user.email",
+        ] {
+            assert_eq!(policy.shell_effect(command), Effect::Allow, "{command}");
+        }
+        for command in [
+            "/bin/printf review hello",
+            "MODE=test /bin/printf review hello",
+            "env -i MODE=test timeout 60 /bin/printf review hello",
+            "nice -n 5 printf review hello",
+            "ionice -c 3 printf review hello",
+            "nohup printf review hello",
+            "stdbuf -oL printf review hello",
+            "setsid printf review hello",
+            "chronic printf review hello",
+        ] {
+            assert_eq!(policy.shell_effect(command), effect, "{command}");
+        }
         let registry = Arc::new(
             Registry::new(&[dir.path().to_owned()], policy, json!({}))
                 .unwrap()
@@ -284,6 +382,20 @@ async fn opaque_shell_commands_use_the_strictest_shell_rule() {
             .unwrap_err();
         assert_eq!(error, "Shell permission denied");
     }
+    let restricted = Policy::compile_rules(
+        dir.path(),
+        None,
+        Some(Preset::ReadOnly),
+        None,
+        &[Rule {
+            action: Action::Shell,
+            pattern: Some("printf *".into()),
+            effect: Effect::Allow,
+        }],
+    )
+    .unwrap();
+    assert_eq!(restricted.shell_effect("printf hello"), Effect::Allow);
+    assert_eq!(restricted.shell_effect("env printf hello"), Effect::Deny);
 }
 
 #[tokio::test]
@@ -458,6 +570,50 @@ async fn shell_cleans_restrictive_staging_directories_after_failure() {
     })).await;
     assert!(result.is_err());
     assert_eq!(fs::read_dir(staging.path()).unwrap().count(), 0);
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+#[tokio::test]
+async fn linux_shell_lists_mount_parents_and_supports_posix_semaphores() {
+    if !sandbox_present() {
+        return;
+    }
+    let workspace = tempfile::tempdir().unwrap();
+    let registry = Arc::new(registry(workspace.path(), Some(Preset::Workspace), &[]).with_shell());
+    let output = call(
+        &registry,
+        "shell",
+        json!({
+            "command": r#"
+            set -e
+            ls /
+            ls /run
+            find / -maxdepth 1
+            if command -v python3 >/dev/null; then
+                python3 -c 'import multiprocessing as m; m.Lock(); print("semaphore ready")'
+            else
+                echo "python3 unavailable"
+            fi
+        "#
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(output.starts_with("Exit status: 0\n"), "{output}");
+    assert!(output.contains("\n/workspace\n"), "{output}");
+    let required = std::env::var("ARGENTIC_REQUIRE_LANDLOCK").as_deref() == Ok("1");
+    if required {
+        assert!(
+            output.starts_with("Exit status: 0\nLandlock: applied\n"),
+            "{output}"
+        );
+    }
+    if Path::new("/usr/bin/python3").is_file() {
+        assert!(output.contains("semaphore ready"), "{output}");
+    }
 }
 
 #[cfg(all(

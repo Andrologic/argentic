@@ -5955,6 +5955,7 @@ async fn model_reviewer_decides_exact_actions_and_fails_closed() {
         ("ESCALATE", true, true, "ESCALATE", "model"),
         ("ESCALATE", false, false, "ESCALATE", "model"),
         ("malformed", true, false, "DENY", "reviewUnavailable"),
+        ("conflicting", true, false, "DENY", "reviewUnavailable"),
         ("network", true, false, "DENY", "reviewUnavailable"),
     ] {
         let mut server = Server::start().await;
@@ -6009,6 +6010,7 @@ async fn model_reviewer_decides_exact_actions_and_fails_closed() {
                     json!({"verdict":"APPROVE","note":"requested edit"})
                 ),
                 "malformed" => r#"{"verdict":"APPROVE","verdict":"DENY"}"#.into(),
+                "conflicting" => r#"{"verdict":"APPROVE","decision":"DENY"}"#.into(),
                 _ => json!({"verdict":reply}).to_string(),
             };
             send_text(review, &text);

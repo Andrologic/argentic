@@ -241,13 +241,16 @@ matches any text, and a final ` *` also matches zero arguments. For example,
 `git push * --force` is a valid pattern. Argentic's module uses AgSDL's text
 matching mode. It rejects invalid Bash syntax.
 
-Dynamic command words, functions, known wrappers like `env` and `timeout`,
-interpreters, and commands such as `make` are opaque. An opaque command
-takes the strictest explicit shell `deny` or `ask` in each policy layer,
-even when the rule's pattern does not match the visible text. Shell rules
-inspect the submitted Bash source. Child processes remain subject to the
-filesystem and network sandbox, which also covers programs started by an
-ordinary command.
+Shell restrictions also check executable basenames and visible targets of
+wrappers such as `env` and `timeout`. Dynamic command words, inline code,
+known launchers and other constructs that can execute hidden commands take
+the strictest explicit shell `deny` or `ask` in each policy layer.
+
+These are best-effort checks on submitted Bash text. A copied or renamed
+executable may evade a command-name rule. Commands such as `make test`,
+`cargo test`, `npm test` and `python3 script.py` run project code that can
+start other programs. Use sandbox-enforced path and network policy when a
+restriction must hold for every descendant.
 
 The engine can enable `write`, `edit` and `apply_patch` for paths relative to
 the selected root. Edits and patch updates require read and write permission.
@@ -299,7 +302,8 @@ the policy context, the active mission, delivered steer messages and bounded
 excerpts from the recent conversation. It has no tools. The request reserves
 up to 2,048 output tokens and selects minimal or low reasoning effort when
 available. The reply must contain a single JSON object such as
-`{"verdict":"APPROVE"}`. A Markdown code fence and extra fields are accepted.
+`{"verdict":"APPROVE"}`. A Markdown code fence and extra fields are accepted
+when the fields agree with the verdict.
 The Host records `APPROVE`, `DENY` or `ESCALATE` as a `reviewerDecision` work
 event, with a reason for denial or escalation.
 The Host rechecks policy before delivering an approval and records the final
@@ -342,12 +346,21 @@ syscalls across distributions and libc versions.
 
 The embedded Linux helper adds Landlock restrictions before starting Bash.
 It limits file access to staged roots, private scratch space and required
-system paths. It grants only read access to read-only mounts and allows
-writes to writable staged roots, `/tmp` and the required virtual devices.
-It uses the filesystem rights available on the running kernel. A kernel
-without Landlock, or a build without the embedded helper, uses Bubblewrap
-and seccomp alone for isolated shell commands. If the kernel advertises
-Landlock and applying the policy fails, the shell refuses to start.
+system paths. Directory listings cover the visible sandbox tree. Reading
+files still requires a separate grant. Private `/dev/shm` supports POSIX
+shared memory and semaphores. Writable staged roots and `/tmp` can also
+contain executable files. The sandbox does not enforce write XOR execute
+(W^X) on those paths.
+
+Landlock uses the filesystem rights available on the running kernel. ABI 1
+lacks `REFER`, so Landlock refuses cross-directory renames and hard links,
+even within the workspace. Keep Landlock active on ABI 1 for its file
+restrictions. An isolated shell may fall back to Bubblewrap and seccomp
+when Landlock or the embedded helper is unavailable. Linux shell results
+report whether Landlock was applied. Set `ARGENTIC_REQUIRE_LANDLOCK=1` to
+require it at qualification and launch. A Landlock setup failure refuses
+the shell, including `EPERM` from `landlock_create_ruleset` under an outer
+container seccomp profile.
 
 macOS ARM64 qualification probes `sandbox-exec`. The generated Seatbelt profile
 exposes staged roots, private scratch space and required system files. Executable paths are limited to Bash and
