@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- CI runs strict Clippy on Linux, macOS and Windows. Argentic core checks exact
+  JSON, validation and routing with generated cases, with three fuzz targets
+  available in a manual CI workflow.
+- Runtime tests cover refused call launch without a Stop, and Return handoffs
+  during Stop with and without a live supervisor. Codex interrupt and steer
+  tests synchronize with the protocol, and the recycled process-group test
+  waits for the replacement process to report readiness. The short work-event
+  test checks both attachment release and durable replay.
 - An Argentic agent whose visible text makes the work stop (for example
   `OUTPUT_LIMIT` when the work journal is full) now ends its provider attempt
   at once. The tool calls of that response no longer run.

@@ -554,7 +554,7 @@ impl CallTransport030 for NativeCallTransport030 {
 
 pub(crate) enum StartedTransport {
     Command(
-        crate::process::ContainedBackgroundProcess,
+        Box<crate::process::ContainedBackgroundProcess>,
         Box<SandboxPolicy>,
     ),
     Mcp(Box<raw_mcp::Session>),
@@ -577,7 +577,10 @@ fn start_transport(
                     &grant.environment,
                 )
                 .map_err(transport::CallError::transport)?;
-            Ok(StartedTransport::Command(child, Box::new(grant.sandbox)))
+            Ok(StartedTransport::Command(
+                Box::new(child),
+                Box::new(grant.sandbox),
+            ))
         }
         PreparedCall030::Mcp { server, .. } => {
             let document: Value = serde_json::from_str(&capture.authored_source)
@@ -848,7 +851,7 @@ pub(crate) async fn run_transport(
         StartedTransport::RemoteMcp(_) => unreachable!(),
         StartedTransport::Command(child, policy) => {
             let (receipt, failure, evidence) =
-                transport::run_command(child, &policy, control, None).await;
+                transport::run_command(*child, &policy, control, None).await;
             let event = receipt.map(|r| CallEvent030::CommandReceipt {
                 stdout: r.stdout,
                 stderr: r.stderr,

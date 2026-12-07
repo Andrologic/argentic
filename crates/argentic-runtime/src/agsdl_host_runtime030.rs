@@ -587,6 +587,11 @@ pub(crate) async fn drain_effects030(
                             .operator_test_yield("failure.before_claim")
                             .await;
                     }
+                    FlowEffectKind030::Return { .. } => {
+                        host.flow030()
+                            .operator_test_yield("return.before_claim")
+                            .await;
+                    }
                     _ => {}
                 }
                 let claim = flow::claim_expected_with_start_capacity(

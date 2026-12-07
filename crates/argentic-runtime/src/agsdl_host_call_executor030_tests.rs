@@ -2487,6 +2487,39 @@ async fn pause_cannot_refuse_the_launch_of_an_admitted_call() {
     assert_eq!(transport.0.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn refused_launch_without_call_stop_fails_the_supervisor() {
+    let f = scheduled_command(true).await;
+    let runtime = f.host.flow030();
+    let gap = runtime.install_operator_test_hook("call.before_launch");
+    let transport = Arc::new(ScheduledCommand(0.into()));
+    let _tasks = start_calls(&f, f.config.clone(), transport.clone());
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        gap.reached().await;
+        // Standalone refuses Pause while a call is admitted. Inject a paused
+        // durable state to exercise launch's independent admission check.
+        sqlx::query("UPDATE engine_flow030_runs SET state_json=json_set(state_json,'$.paused',json('true')) WHERE system_id=?")
+            .bind(&f.identity.system_start_id)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        let state = flow::inspect_run(runtime, &f.host, &f.pool, &f.owner)
+            .await
+            .unwrap()
+            .flow
+            .state;
+        assert!(state.paused);
+        assert!(!state.stopping);
+        assert!(state.activations.iter().all(|activation| activation.stop_effect_id.is_none()));
+        gap.release();
+        let error = runtime.supervisors.wait(&f.identity.system_start_id).await.unwrap_err();
+        assert_eq!(error.code, "CORRELATION", "{error:?}");
+        assert_eq!(error.message, "Call is no longer eligible");
+        assert_eq!(transport.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }).await.unwrap();
+}
+
 /// Starts every call and keeps it running until the call is stopped.
 #[cfg(unix)]
 struct RunsUntilStopped(Arc<tokio::sync::Notify>);
@@ -3181,6 +3214,96 @@ async fn committed_work_events_release_their_owned_operations() {
     let view = finish(&f).await;
     assert_eq!(view.state.verdict.as_deref(), Some("succeeded"));
     assert_eq!(*attached.lock().unwrap(), [0; 6]);
+    let replay = crate::persistence::replay_verify030::verify_path030(
+        &f._temp.path().join("run.db"),
+        &f.identity.system_start_id,
+        &f.identity.flow_invocation_id,
+    )
+    .await;
+    assert!(replay.ok, "{:?}", replay.divergence);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stop_preserves_an_owned_return_or_joins_it_if_the_supervisor_is_gone() {
+    for (claim, crash) in [(true, false), (false, false), (false, true)] {
+        let doc = json!({"contract":argentic_core::AGSDL_040,"id":"return-stop","agents":{
+            "worker":{"harness":"codex","permissions":"read-only","results":{"data":{"required":true}}}
+        }});
+        let f = Fixture::new(&json!({"document":doc,"timeline":[]}).to_string()).await;
+        let runtime = f.host.flow030();
+        let before_claim = runtime.install_operator_test_hook("return.before_claim");
+        let tasks = start_calls_with_agents(
+            &f,
+            f.config.clone(),
+            Arc::new(ReturnedStdout(None.into())),
+            "codex",
+            Arc::new(ReleaseCheckingAgent {
+                events: 0,
+                attached: Default::default(),
+            }),
+        );
+        flow::deliver030(
+            &f.host,
+            &f.pool,
+            flow::DeliveryRequest030 {
+                scope: crate::api::RuntimeProjectionScope030 {
+                    system_start_id: f.identity.system_start_id.clone(),
+                    snapshot_id: f.identity.snapshot_id.clone(),
+                    source: serde_json::from_value(f.plan.source.clone()).unwrap(),
+                },
+                delivery_id: "mission".into(),
+                agent_name: "worker".into(),
+                instance: None,
+                delivery: "queue".into(),
+                message_json: "{}".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let id = &f.identity.system_start_id;
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            before_claim.reached().await;
+            let reconcile = runtime.install_operator_test_hook("stop.reconcile");
+            let reconciled = runtime.install_operator_test_hook("stop.reconciled");
+            let stop = EngineStopRequest {
+                system_start_id: id.clone(),
+                request_id: "stop-during-return".into(),
+                activation_id: None,
+            };
+            let mut stop = Box::pin(f.host.request_stop(&f.pool, &tasks, &stop));
+            tokio::select! {
+                _ = reconcile.reached() => (),
+                result = &mut stop => panic!("Stop returned before reconciliation: {result:?}"),
+            }
+            let handoff = runtime.install_operator_test_hook(if claim {
+                "effect.claim.ack"
+            } else {
+                "return.handoff.ack"
+            });
+            before_claim.release();
+            handoff.reached().await;
+            if crash {
+                assert_eq!(tasks.unjoined_flow_effects(id).unwrap().len(), 1);
+                runtime.supervisors.crash_operator_fixture(id).await;
+                assert!(!runtime.supervisors.has_task(id).unwrap());
+            }
+            reconcile.release();
+            tokio::select! {
+                _ = reconciled.reached() => (),
+                result = &mut stop => panic!("Stop returned before reconciliation completed: {result:?}"),
+            }
+            handoff.release();
+            reconciled.release();
+            stop.await.unwrap();
+            if !crash {
+                runtime.supervisors.wait(id).await.unwrap();
+            }
+            assert!(tasks.unjoined_flow_effects(id).unwrap().is_empty());
+        })
+        .await
+        .unwrap();
+    }
 }
 
 #[cfg(unix)]

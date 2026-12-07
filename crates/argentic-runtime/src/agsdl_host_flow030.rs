@@ -2834,6 +2834,9 @@ impl DispatchLease030<'_> {
                     .operator_test_yield("failure.handoff.ack")
                     .await;
             }
+            FlowEffectKind030::Return { .. } => {
+                self.runtime.operator_test_yield("return.handoff.ack").await;
+            }
             _ => {}
         }
         #[cfg(test)]
