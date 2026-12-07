@@ -198,6 +198,62 @@ struct Replay {
     operations: HashMap<String, String>,
     latest: String,
 }
+/// Native storage evaluates a bounded suffix of committed clock events from a
+/// periodically saved projection. Legacy callers keep the v1 journal protocol.
+pub(crate) fn evaluate_checkpoint(
+    input: &Value,
+    job: &Value,
+    options: &Value,
+    decoder: &impl JsonDecoder,
+) -> Result<Value> {
+    let owner = owner(input.get("owner"))?;
+    let slice = options.get("maxSliceMs");
+    timer(None, &BigInteger::zero(), slice)?;
+    let checkpoint = job.get("checkpointJson").text().and_then(Text::utf8);
+    let mut projection = match checkpoint {
+        Some(raw) => serde_json::from_str::<Projection>(&raw).map_err(|_| {
+            Error::Failure(native::Error::new(
+                "CORRELATION",
+                "/checkpointJson",
+                "Invalid clock checkpoint",
+            ))
+        })?,
+        None => Projection::new(slice.clone()),
+    };
+    projection.restore_clocks();
+    let tail = job.get("tail").array().ok_or_else(|| {
+        Error::Failure(native::Error::new(
+            "CORRELATION",
+            "/tail",
+            "Missing clock journal suffix",
+        ))
+    })?;
+    for raw in tail {
+        projection.dispatch(&event(raw, &owner, decoder)?, true)?;
+    }
+    let next = event(input.get("eventJson"), &owner, decoder)?;
+    if !strict_equal(next.get("eventId"), input.get("eventId")) {
+        return plain("event identity differs from native job.");
+    }
+    let receipt = projection.dispatch(&next, true)?.stringify();
+    let checkpoint = if job.get("writeCheckpoint").truthy() {
+        let raw = serde_json::to_string(&projection).expect("serializable clock checkpoint");
+        if crate::resource::quoted_bytes(&raw) > crate::resource::MAX_HUMAN_CLOCK_CHECKPOINT_BYTES {
+            return Err(Error::Failure(native::Error::new(
+                "INPUT_LIMIT",
+                "/checkpointJson",
+                "Human-clock checkpoint exceeds 6,000,000 bytes.",
+            )));
+        }
+        raw
+    } else {
+        String::new()
+    };
+    Ok(o([
+        ("stateJson", s(checkpoint)),
+        ("receiptJson", s(receipt)),
+    ]))
+}
 impl Replay {
     fn apply(&mut self, input: &Value) -> Result<String> {
         let event = input.get("event");
@@ -223,7 +279,7 @@ impl Replay {
             }
             return Ok(self.latest.clone());
         }
-        let receipt = self.projection.dispatch(input)?.stringify();
+        let receipt = self.projection.dispatch(input, false)?.stringify();
         if let Some(key) = key {
             self.operations.insert(key, signature);
         }

@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     api::RuntimeProjectionQuery030,
     persistence::{
-        flow030::{EventRecord030, FlowEvent030, FlowEventKind030, FlowState030},
+        flow030::{EventRecord030, FlowEvent030, FlowEventKind030, FlowState030, OperatorEvent030},
         flow_store030::{self, Apply030},
         public030::HumanScope030,
     },
@@ -86,23 +86,40 @@ impl Authority030 for ReportAuthority {
     }
 }
 
-async fn append_ms(pool: &SqlitePool, state: &FlowState030) -> f64 {
-    let event = FlowEvent030 {
+fn stop_event(state: &FlowState030) -> FlowEvent030 {
+    FlowEvent030 {
         identity: state.identity.clone(),
         event_id: "benchmark:stop".into(),
         expected_revision: state.revision.clone(),
         kind: FlowEventKind030::Stop,
-    };
+    }
+}
+
+async fn append_ms(pool: &SqlitePool, event: &FlowEvent030) -> f64 {
     let start = Instant::now();
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
     assert!(matches!(
-        flow_store030::apply_tx(&mut tx, &ReportAuthority, &event)
+        flow_store030::apply_tx(&mut tx, &ReportAuthority, event)
             .await
             .unwrap(),
         Apply030::Applied(_)
     ));
     tx.commit().await.unwrap();
     start.elapsed().as_secs_f64() * 1_000.0
+}
+
+async fn reopen_flow_ms(path: &Path, identity: &FlowIdentity030, last_event: &str) -> f64 {
+    median_ms(|| async {
+        let pool = crate::sqlite::open_file(path).await.unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        let state = flow_store030::read_state_tx(&mut tx, &ReportAuthority, identity)
+            .await
+            .unwrap();
+        assert_eq!(state.last_event_id.as_deref(), Some(last_event));
+        tx.commit().await.unwrap();
+        pool.close().await;
+    })
+    .await
 }
 
 #[tokio::test]
@@ -410,10 +427,360 @@ async fn host_observation_report() {
         page
     })
     .await;
-    let short_ms = append_ms(&host.pool, &short).await;
+    let path = f.data.join("engine.sqlite");
+    let legacy_reopen = reopen_flow_ms(&path, &long.identity, "event-4000").await;
+    let mut tx = host.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    flow_store030::externalize_records(&mut tx, &long)
+        .await
+        .unwrap();
+    long.events.clear();
+    let compact_json = serde_json::to_string(&long).unwrap();
+    sqlx::query("UPDATE engine_flow030_runs SET state_json=? WHERE system_id='run-0000'")
+        .bind(&compact_json)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let short_ms = append_ms(&host.pool, &stop_event(&short)).await;
     let encode_ms = median_ms(|| async { serde_json::to_string(&long).unwrap() }).await;
-    let long_ms = append_ms(&host.pool, &long).await;
+    let mut samples = [0.0; 7];
+    for (index, sample) in samples.iter_mut().enumerate() {
+        let event = FlowEvent030 {
+            identity: long.identity.clone(),
+            event_id: format!("benchmark:operator-{index}"),
+            expected_revision: long.revision.clone(),
+            // A paused fixture keeps its otherwise historical activations
+            // available for the next measurement.
+            kind: FlowEventKind030::Operator(OperatorEvent030::Pause {
+                activation_ids: vec![],
+            }),
+        };
+        *sample = append_ms(&host.pool, &event).await;
+        long.revision = persistence::next(&long.revision);
+    }
+    samples.sort_by(f64::total_cmp);
+    let tail_ms = samples[samples.len() / 2];
+    let long_ms = append_ms(&host.pool, &stop_event(&long)).await;
     println!("host observation report (ms, seven samples per read, one commit per append, {} bytes of long state)", long_json.len());
     println!("ready={ready:.2} runs_page={runs:.2} runs_legacy={legacy_runs:.2} inspect={inspect:.2} humans={humans:.2} append_short={short_ms:.2} append_long={long_ms:.2} encode_long={encode_ms:.2}");
     host.close().await.unwrap();
+    let reopen = reopen_flow_ms(&path, &long.identity, "benchmark:stop").await;
+    println!(
+        "append_long_p50={tail_ms:.2} reopen_and_load_inline={legacy_reopen:.2} reopen_and_load_compact={reopen:.2} compact_flow_state_bytes={}",
+        compact_json.len()
+    );
+}
+
+#[tokio::test]
+async fn opens_and_replays_a_pre_checkpoint_standalone_directory() {
+    let doc = WAIT.replace("agsdl-0.3.0", "agsdl-0.4.0");
+    let f = Fixture::new(&doc);
+    let host = f.open().await.unwrap();
+    // Generate the old layout from post042.sql and the existing observation
+    // migration, then write a run using the legacy journal branches.
+    crate::sqlite::use_legacy_clock_schema(&host.pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "DROP INDEX engine_flow030_diagnostics_v1; DROP TABLE engine_flow030_event_records_v1",
+    )
+    .execute(&host.pool)
+    .await
+    .unwrap();
+    let started = host.start("old".into(), entry(), false).await.unwrap();
+    let id = started.receipt.identity;
+    let scope = HumanScope030 {
+        system_start_id: id.system_start_id.clone(),
+        source: started.capture.source,
+    };
+    let request = next_approval(&host.pool, &id.system_start_id).await;
+    approve(&host, &scope, request, "yes").await;
+    await_verdict(&host.pool, &id.system_start_id).await;
+    host.shutdown(&[]).await.unwrap();
+    host.close().await.unwrap();
+
+    let path = f.data.join("engine.sqlite");
+    let before = persistence::replay_verify030::verify_path030(
+        &path,
+        &id.system_start_id,
+        &id.flow_invocation_id,
+    )
+    .await;
+    assert!(before.ok, "{before:?}");
+    let host = f.open().await.unwrap();
+    let mut db = host.pool.acquire().await.unwrap();
+    assert!(crate::sqlite::has_clock_checkpoints(&mut db).await.unwrap());
+    assert!(crate::sqlite::has_flow_event_records(&mut db)
+        .await
+        .unwrap());
+    let journal: String = sqlx::query_scalar("SELECT state_json FROM engine_flow030_clock")
+        .fetch_one(&mut *db)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&journal).unwrap()["format"],
+        "macro-agsdl-human-clock-journal/1"
+    );
+    drop(db);
+    assert_eq!(host.humans(scope, None).await.unwrap().total, "1");
+    host.shutdown(&[]).await.unwrap();
+    host.close().await.unwrap();
+    let after = persistence::replay_verify030::verify_path030(
+        &path,
+        &id.system_start_id,
+        &id.flow_invocation_id,
+    )
+    .await;
+    assert!(after.ok, "{after:?}");
+}
+
+async fn next_approval(pool: &SqlitePool, system: &str) -> (String, String) {
+    tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        loop {
+            let request = sqlx::query_as(
+                "SELECT request_id,revision FROM engine_flow030_human_requests
+                 WHERE system_id=? AND resolution_json IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM engine_flow030_clock_events
+                       WHERE system_id=? AND output_json IS NULL) ORDER BY rowid DESC LIMIT 1",
+            )
+            .bind(system)
+            .bind(system)
+            .fetch_optional(pool)
+            .await
+            .unwrap();
+            if let Some(request) = request {
+                return request;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("flow must reach its next approval")
+}
+
+async fn approve(host: &Host, scope: &HumanScope030, request: (String, String), choice: &str) {
+    host.submit_person(HumanSubmission {
+        scope: scope.clone(),
+        request_id: request.0,
+        expected_revision: request.1,
+        answer: api::HumanAnswer030::Approval {
+            choice: choice.into(),
+            comment: String::new(),
+        },
+    })
+    .await
+    .unwrap();
+}
+
+async fn await_verdict(pool: &SqlitePool, system: &str) {
+    tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        loop {
+            let verdict: Option<String> = sqlx::query_scalar(
+                "SELECT state_json ->> '$.verdict' FROM engine_flow030_runs WHERE system_id=?",
+            )
+            .bind(system)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            if verdict.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("flow must end after the last approval");
+}
+
+#[test]
+#[ignore = "report-only comparison on the same sequential clock workload"]
+fn clock_calculation_report() {
+    use crate::{
+        agsdl_host_clock030::{HostClockInput030, HostClockOutput030},
+        persistence::{clock_journal030, dto::EngineOwner},
+    };
+    for compact in [false, true] {
+        let owner = EngineOwner {
+            system_start_id: "run".into(),
+            owner_epoch: "owner".into(),
+        };
+        let identity = FlowIdentity030 {
+            system_start_id: "run".into(),
+            flow_invocation_id: "flow".into(),
+            snapshot_id: "snapshot".into(),
+            epoch: "epoch".into(),
+        };
+        let mut segment = clock_journal030::Segment::default();
+        let mut revision = 0;
+        let mut state = if compact {
+            clock_journal030::initial_head()
+        } else {
+            String::new()
+        };
+        let mut sample = Vec::new();
+        let mut late = Vec::new();
+        'works: for work in 0..520 {
+            let id = format!("00000000-0000-0000-0000-{work:012}");
+            for event in [
+                json!({"kind":"admit","workId":id,"timeoutMs":null,"answerTimeoutMs":null}),
+                json!({"kind":"tick"}),
+                json!({"kind":"tick"}),
+                json!({"kind":"retire","workId":id}),
+            ] {
+                let event_id = format!("10000000-0000-0000-0000-{revision:012}");
+                let event_json = json!({"owner":owner,"eventId":event_id,"nowMs":revision.to_string(),"event":event}).to_string();
+                let input = HostClockInput030 {
+                    identity: identity.clone(),
+                    owner: owner.clone(),
+                    event_id,
+                    expected_revision: revision.to_string(),
+                    state_json: state,
+                    options_json: r#"{"maxSliceMs":2147483647}"#.into(),
+                    event_json,
+                };
+                let job = if compact {
+                    segment.job(&input).unwrap()
+                } else {
+                    json!({"operation":"humanClock","input":input})
+                }
+                .to_string();
+                let start = Instant::now();
+                let raw = if compact {
+                    clock_journal030::evaluate(&job)
+                } else {
+                    crate::calculation::route(&job)
+                }
+                .unwrap();
+                let ms = start.elapsed().as_secs_f64() * 1000.0;
+                if (98..102).contains(&work) {
+                    sample.push(ms);
+                }
+                if (498..502).contains(&work) {
+                    late.push(ms);
+                }
+                let response: Value = serde_json::from_str(&raw).unwrap();
+                if response["kind"] == "failed" {
+                    assert!(!compact);
+                    assert_eq!(response["code"], "INPUT_LIMIT");
+                    assert_eq!(response["pointer"], "/stateJson");
+                    break 'works;
+                }
+                let output: HostClockOutput030 =
+                    serde_json::from_str(response["resultJson"].as_str().unwrap()).unwrap();
+                state = if compact {
+                    segment.seal(&input, output).unwrap().0.state_json
+                } else {
+                    output.state_json
+                };
+                revision += 1;
+            }
+        }
+        sample.sort_by(f64::total_cmp);
+        late.sort_by(f64::total_cmp);
+        assert_eq!(revision == 520 * 4, compact);
+        println!("compact={compact} evaluation_at_work_100={:.2}ms evaluation_at_work_500={:?}ms fully_retired_works={} transitions={revision}",
+            sample[sample.len()/2], late.get(late.len()/2), revision/4);
+    }
+}
+
+#[tokio::test]
+#[ignore = "file-backed benchmark with 520 real approval works in one invocation"]
+async fn long_clock_report() {
+    use crate::persistence::clock_journal030;
+    let mut doc: Value = serde_json::from_str(WAIT).unwrap();
+    doc["contract"] = json!("agsdl-0.4.0");
+    doc["flow"]["steps"]["wait"]["maxVisits"] = json!(520);
+    doc["flow"]["steps"]["wait"]["next"]["yes"] = json!("wait");
+    let f = Fixture::new(&doc.to_string());
+    let host = f.open().await.unwrap();
+    let started = host
+        .start("long-clock".into(), entry(), false)
+        .await
+        .unwrap();
+    let id = started.receipt.identity;
+    let scope = HumanScope030 {
+        system_start_id: id.system_start_id.clone(),
+        source: started.capture.source,
+    };
+    let start = Instant::now();
+    let mut request = next_approval(&host.pool, &id.system_start_id).await;
+    let mut late = Vec::new();
+    for work in 1..520 {
+        let cycle = Instant::now();
+        approve(&host, &scope, request, "yes").await;
+        request = next_approval(&host.pool, &id.system_start_id).await;
+        if work >= 500 {
+            late.push(cycle.elapsed().as_secs_f64() * 1_000.0);
+        }
+    }
+    approve(&host, &scope, request, "no").await;
+    await_verdict(&host.pool, &id.system_start_id).await;
+    let elapsed = start.elapsed().as_secs_f64();
+    late.sort_by(f64::total_cmp);
+    assert_eq!(host.humans(scope, None).await.unwrap().total, "520");
+    let (revision, head): (String, String) =
+        sqlx::query_as("SELECT revision,state_json FROM engine_flow030_clock WHERE system_id=?")
+            .bind(&id.system_start_id)
+            .fetch_one(&host.pool)
+            .await
+            .unwrap();
+    let last: String = sqlx::query_scalar(
+        "SELECT ticket_json FROM engine_flow030_clock_events WHERE system_id=? AND output_json IS NOT NULL
+         ORDER BY rowid DESC LIMIT 1",
+    ).bind(&id.system_start_id).fetch_one(&host.pool).await.unwrap();
+    let mut head_ticket: crate::agsdl_host_clock030::HostClockInput030 =
+        serde_json::from_str(&last).unwrap();
+    head_ticket.expected_revision = revision.clone();
+    head_ticket.state_json = head;
+    host.shutdown(&[]).await.unwrap();
+    host.close().await.unwrap();
+    let path = f.data.join("engine.sqlite");
+    let reopen = median_ms(|| async {
+        let pool = crate::sqlite::open_file(&path).await.unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        let segment = clock_journal030::load_segment_tx(&mut tx, &head_ticket)
+            .await
+            .unwrap();
+        // Include restoring the checkpoint and reducing the bounded tail.
+        let mut tick = head_ticket.clone();
+        let mut event: Value = serde_json::from_str(&tick.event_json).unwrap();
+        tick.event_id = "probe:tick".into();
+        event["eventId"] = json!(&tick.event_id);
+        event["event"] = json!({"kind":"tick"});
+        tick.event_json = event.to_string();
+        let job = segment.job(&tick).unwrap();
+        let restored: Value =
+            serde_json::from_str(&clock_journal030::evaluate(&job.to_string()).unwrap()).unwrap();
+        assert_eq!(restored["kind"], "ready");
+        tx.commit().await.unwrap();
+        pool.close().await;
+    })
+    .await;
+    let start = Instant::now();
+    let replay = persistence::replay_verify030::verify_path030(
+        &path,
+        &id.system_start_id,
+        &id.flow_invocation_id,
+    )
+    .await;
+    assert!(replay.ok, "{replay:?}");
+    println!("520 approval works: clock_events={revision} total={elapsed:.2}s late_cycle={:.2}ms reopen_and_reduce={reopen:.2}ms forensic_replay={:.2}s",
+        late[late.len()/2], start.elapsed().as_secs_f64());
+    let pool = crate::sqlite::open_file(&path).await.unwrap();
+    sqlx::query(
+        "UPDATE engine_flow030_clock_checkpoints_v1
+                 SET checkpoint_json=json_set(checkpoint_json,'$.retired',json('[[]]'))",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    let divergent = persistence::replay_verify030::verify_path030(
+        &path,
+        &id.system_start_id,
+        &id.flow_invocation_id,
+    )
+    .await;
+    assert!(!divergent.ok);
+    assert_eq!(divergent.divergence.unwrap().field, "human.readback");
 }

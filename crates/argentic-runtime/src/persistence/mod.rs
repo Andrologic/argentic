@@ -89,6 +89,7 @@ pub async fn durable(db: &mut SqliteConnection) -> Result<Transaction<'_, Sqlite
 }
 
 pub mod call_protocol030;
+pub(crate) mod clock_journal030;
 
 pub mod flow_work_protocol030;
 

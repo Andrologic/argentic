@@ -136,6 +136,115 @@ async fn initialization_and_transition_rollback_are_atomic() {
 }
 
 #[tokio::test]
+async fn compact_event_records_commit_with_state_receipt_and_outbox() {
+    use super::super::flow030::OperatorEvent030;
+    let mut db = db().await;
+    sqlx::raw_sql(include_str!(
+        "../../assets/schema/flow_event_records_v1.sql"
+    ))
+    .execute(&mut db)
+    .await
+    .unwrap();
+    let mut plan: FlowPlan030 = serde_json::from_str(include_str!(
+        "../../tests/fixtures/agsdl030_compiled_plan.json"
+    ))
+    .unwrap();
+    plan.versions.contract = "agsdl-0.4.0".into();
+    begin(&mut db).await;
+    initialize_tx(
+        &mut db,
+        &owner(),
+        &identity(),
+        &plan.source.to_string(),
+        &serde_json::to_string(&plan).unwrap(),
+    )
+    .await
+    .unwrap();
+    apply_tx(&mut db, &owner(), &enter()).await.unwrap();
+    for rev in 1..INLINE_EVENT_RECORDS {
+        let kind = if rev % 2 == 1 {
+            OperatorEvent030::Pause {
+                activation_ids: vec![],
+            }
+        } else {
+            OperatorEvent030::ResumeRun
+        };
+        let event = FlowEvent030 {
+            identity: identity(),
+            event_id: format!("operator-{rev}"),
+            expected_revision: rev.to_string(),
+            kind: FlowEventKind030::Operator(kind),
+        };
+        apply_tx(&mut db, &owner(), &event).await.unwrap();
+    }
+    commit(&mut db).await;
+    let stop = FlowEvent030 {
+        identity: identity(),
+        event_id: "stop".into(),
+        expected_revision: INLINE_EVENT_RECORDS.to_string(),
+        kind: FlowEventKind030::Stop,
+    };
+    for commit_attempt in [false, true] {
+        begin(&mut db).await;
+        let Apply030::Applied(receipt) = apply_tx(&mut db, &owner(), &stop).await.unwrap() else {
+            panic!("Stop must apply once");
+        };
+        assert!(!receipt.effect_ids.is_empty());
+        let state = read_state_tx(&mut db, &owner(), &identity()).await.unwrap();
+        assert!(state.stopping && state.events.is_empty());
+        if commit_attempt {
+            commit(&mut db).await;
+        } else {
+            sqlx::query("ROLLBACK").execute(&mut db).await.unwrap();
+        }
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM engine_flow030_event_records_v1")
+            .fetch_one(&mut db)
+            .await
+            .unwrap();
+        let stop_effects: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM engine_flow030_outbox WHERE event_id='stop'")
+                .fetch_one(&mut db)
+                .await
+                .unwrap();
+        assert_eq!(
+            count,
+            if commit_attempt {
+                INLINE_EVENT_RECORDS as i64 + 1
+            } else {
+                0
+            }
+        );
+        assert_eq!(
+            stop_effects,
+            if commit_attempt {
+                receipt.effect_ids.len() as i64
+            } else {
+                0
+            }
+        );
+    }
+    begin(&mut db).await;
+    assert!(matches!(
+        apply_tx(&mut db, &owner(), &stop).await.unwrap(),
+        Apply030::Replayed(_)
+    ));
+    let view = read_tx(&mut db, &owner(), &identity()).await.unwrap();
+    assert_eq!(view.state.events.len(), INLINE_EVENT_RECORDS + 1);
+    assert_eq!(view.events.len(), INLINE_EVENT_RECORDS + 1);
+    commit(&mut db).await;
+    sqlx::query(
+        "UPDATE engine_flow030_events SET event_json=event_json || ' ' WHERE event_id='enter'",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+    assert!(matches!(
+        read_tx(&mut db, &owner(), &identity()).await,
+        Err(StoreError030::Conflict)
+    ));
+}
+
+#[tokio::test]
 async fn replay_conflict_claim_once_and_uncertain_settlement() {
     let mut db = db().await;
     begin(&mut db).await;

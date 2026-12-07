@@ -201,6 +201,7 @@ pub(crate) async fn read(
 ) -> Result<RuntimeProjectionPage030> {
     // Observation does not require a live executor or grant authority to resume.
     // Read capture and state together so a page describes one committed revision.
+    let mut tx = pool.begin().await?;
     let row = sqlx::query("SELECT s.capture_json,r.plan_json,
         CASE WHEN r.state_json ->> '$.stopping' THEN r.state_json
             ELSE json_set(r.state_json, '$.events', json('{}')) END AS state_json,
@@ -210,11 +211,11 @@ pub(crate) async fn read(
           AND h.receipt_json ->> '$.kind'='nativeOwnedHandoff030') AS handoffs,
         EXISTS(SELECT 1 FROM engine_flow030_interruptions i WHERE i.system_id=r.system_id) AS interrupted,
         EXISTS(SELECT 1 FROM engine_flow030_owners o WHERE o.system_id=r.system_id AND o.status='revoked') AS revoked FROM engine_start030_requests s JOIN engine_flow030_runs r ON r.system_id=s.system_id AND r.invocation_id=s.invocation_id WHERE s.system_id=?")
-        .bind(&query.system_start_id).fetch_optional(pool).await?
+        .bind(&query.system_start_id).fetch_optional(&mut *tx).await?
         .ok_or_else(|| failure("NOT_FOUND", "systemStartId", "Native flow capture is absent"))?;
     let capture: crate::persistence::start030::StartCapture030 =
         serde_json::from_str(row.try_get("capture_json")?)?;
-    let state: crate::persistence::flow030::FlowState030 =
+    let mut state: crate::persistence::flow030::FlowState030 =
         serde_json::from_str(row.try_get("state_json")?)?;
     let source: EngineSourceRevision = serde_json::from_str(row.try_get("source_json")?)?;
     if capture.source != query.source
@@ -243,6 +244,12 @@ pub(crate) async fn read(
     let plan: FlowPlan030 = serde_json::from_str(&capture.compiled_plan_json)?;
     let handoffs = serde_json::from_str(row.try_get("handoffs")?)?;
     let current = argentic_core::uses_040_flow(&plan.versions.contract);
+    if current && state.stopping {
+        crate::persistence::flow_store030::hydrate_steer_consumptions(&mut tx, &mut state)
+            .await
+            .map_err(|_| failure("CORRELATION", "projection", "Retained steer proof differs"))?;
+    }
+    tx.commit().await?;
     let interrupted: bool = row.try_get("interrupted")?;
     let revoked: bool = row.try_get("revoked")?;
     let mcp_uncertain = current

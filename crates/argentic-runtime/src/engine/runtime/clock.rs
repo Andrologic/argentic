@@ -168,6 +168,35 @@ impl Drop for TicketGuard<'_> {
 }
 
 impl ClockBroker030 {
+    pub(crate) fn is_native(&self) -> bool {
+        self.route.is_some()
+    }
+
+    pub(crate) async fn evaluate_segment(
+        &self,
+        generation: &str,
+        job: serde_json::Value,
+        cancelled: &CancellationToken,
+    ) -> Result<HostClockOutput030> {
+        let (route, expected) = self.route.as_ref().ok_or_else(|| {
+            failure(
+                "RUNTIME_UNAVAILABLE",
+                "clock",
+                "Native clock is unavailable",
+            )
+        })?;
+        let raw = route
+            .evaluate_native_job(
+                expected,
+                generation,
+                job.to_string(),
+                cancelled,
+                crate::persistence::clock_journal030::evaluate,
+            )
+            .await?;
+        Ok(serde_json::from_str(&raw)?)
+    }
+
     pub(crate) fn from_route(
         route: std::sync::Arc<crate::engine::route::RouteBroker030>,
         generation: String,

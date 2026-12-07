@@ -377,9 +377,12 @@ pub(crate) async fn verify_human_path030(
         .map_err(|e| e.to_string())?;
     let row = sqlx::query("SELECT state_json,plan_json FROM engine_flow030_runs WHERE system_id=? AND invocation_id=?")
         .bind(system_id).bind(invocation_id).fetch_one(&mut db).await.map_err(|e| e.to_string())?;
-    let state: FlowState030 =
+    let mut state: FlowState030 =
         serde_json::from_str(row.try_get("state_json").map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
+    flow_store030::hydrate_event_records(&mut db, &mut state)
+        .await
+        .map_err(|e| format!("{e:?}"))?;
     let plan: FlowPlan030 =
         serde_json::from_str(row.try_get("plan_json").map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
@@ -409,6 +412,15 @@ async fn verify(
     equal("run.source", &plan.source, &source)?;
     let mut stored: FlowState030 = parse("run.state", run.try_get("state_json").map_err(storage)?)?;
     equal("run.identity", &identity, &stored.identity)?;
+    flow_store030::hydrate_event_records(db, &mut stored)
+        .await
+        .map_err(|e| {
+            mismatch(
+                "state.events",
+                "matching retained event records",
+                format!("{e:?}"),
+            )
+        })?;
     let start = sqlx::query("SELECT snapshot_id,capture_epoch,capture_json,request_json,receipt_json FROM engine_start030_requests WHERE system_id=? AND invocation_id=?")
         .bind(system).bind(invocation).fetch_optional(&mut *db).await.map_err(storage)?
         .ok_or_else(|| mismatch("start.capture", "stored capture", Value::Null))?;
@@ -536,8 +548,15 @@ async fn verify(
             }
             // Corrupt plans can violate internal reducer assumptions. A forensic
             // executable must return a negative verdict even for such captures.
+            let was_stopping = state.stopping;
             let reduced = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                reduce(&plan, &state, &event)
+                if receipt.is_some() {
+                    let empty = FlowState030::new(state.identity.clone());
+                    let before = std::mem::replace(&mut state, empty);
+                    argentic_core::flow::reduce_owned(&plan, before, &event)
+                } else {
+                    reduce(&plan, &state, &event)
+                }
             }))
             .map_err(|_| mismatch("event.reduce", "accepted transition", "reducer panic"))?;
             let transition = match reduced {
@@ -601,7 +620,7 @@ async fn verify(
                     work_results.insert(work.start_effect_id.clone());
                 }
                 FlowEventKind030::PhysicalEnded { .. } => {
-                    physical_ends.push((event.clone(), state.stopping))
+                    physical_ends.push((event.clone(), was_stopping))
                 }
                 _ => {}
             }

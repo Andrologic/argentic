@@ -450,7 +450,10 @@ impl FlowControl030 {
             {
                 return Err(refused());
             }
-            let original = state.events.get(&event_id).ok_or_else(refused)?;
+            let original = flow_store030::event_record_tx(&mut tx, &state, &event_id)
+                .await
+                .map_err(store_error)?
+                .ok_or_else(refused)?;
             expected_revision = serde_json::from_str::<Value>(&original.event_json)?
                 .get("expectedRevision")
                 .and_then(Value::as_str)

@@ -5,7 +5,7 @@
 //! `db/exact_json.rs` and `db/agsdl_execution/v030/flow_number.rs`.
 use std::cmp::Ordering;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct BigInteger {
     negative: bool,
     /// Canonical magnitude: ASCII digits without leading zeros, `"0"` for zero.
