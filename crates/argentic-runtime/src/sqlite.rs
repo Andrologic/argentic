@@ -352,7 +352,9 @@ pub(crate) fn human_observation_rollback_sql() -> &'static str {
     let (_, section) = include_str!("../HOST.md")
         .split_once("### Roll back human observation indexes")
         .unwrap();
-    let sql = section.split("```sql\n").nth(1).unwrap();
+    // Windows checkouts may convert HOST.md to CRLF line endings.
+    let sql = section.split_once("```sql").unwrap().1;
+    let sql = sql.trim_start_matches(['\r', '\n']);
     sql.split_once("```").unwrap().0
 }
 
