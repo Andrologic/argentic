@@ -497,7 +497,7 @@ async fn compaction_reserves_tokens_for_the_next_agent_request() {
 
     let (_dir, harness) = fixture_with_provider(
         Arc::new(BudgetProvider),
-        json!({"maxTotalTokens":4400,"maxOutputTokens":256,
+        json!({"maxTotalTokens":4750,"maxOutputTokens":256,
             "compaction":{"threshold":0.60,"keepRecentTurns":1}}),
     );
     let mut work = work(true);

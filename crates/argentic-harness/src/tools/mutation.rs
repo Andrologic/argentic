@@ -241,16 +241,8 @@ impl Mutation {
             } => {
                 let target = Target::open(root, path)?;
                 let text = target.read(root, cancel)?;
-                let count = text.matches(&old).count();
-                if count == 0 || (count != 1 && !all) {
-                    return Err(io::Error::other(format!("old_text matched {count} locations. Supply one exact match or enable replace_all.")));
-                }
-                let bytes = text
-                    .len()
-                    .saturating_sub(count * old.len())
-                    .saturating_add(count.saturating_mul(new.len()));
-                check_size(bytes)?;
-                changes.push(target.change(Some(text.replace(&old, &new))));
+                let updated = super::edit::replace(&text, &old, &new, all, cancel)?;
+                changes.push(target.change(Some(updated)));
             }
             Self::Patch(ops) => {
                 let mut total = 0usize;

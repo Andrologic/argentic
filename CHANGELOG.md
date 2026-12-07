@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- File search budgets count ignore matching work and cap active rules per
+  directory chain. Search notices name skipped rule files and dependency or
+  cache directories. Stale pagination cursors explain how to restart the query.
+- Argentic file searches honor local `.ignore` and `.gitignore` files, even
+  when the admitted root has no Git metadata. Ignore files have byte and
+  rule-count caps, and searches return partial results at scan limits. An
+  explicit search path starts a new ignore scope. Recursive searches skip
+  hidden entries and common dependency and cache directories by default.
+  Grep adds file globs, case folding, and context lines. File globs support
+  `*`, `**`, `?`, character classes, brace alternation, and backslash escapes.
+  Bracket expressions also match literal names such as `[id]`. Read adds
+  numbered line ranges and reports offsets beyond its 8 MiB prefix. Edit
+  reports ambiguous locations and can replace a unique block with different
+  edge whitespace.
 - Shell rules classify stdin-fed interpreters, Bash arithmetic and indirect
   expansions, and more command-running Git and launcher options as opaque.
   Literal arithmetic and safe Git metadata and pager assignments can pass
