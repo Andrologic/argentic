@@ -6253,12 +6253,13 @@ async fn argentic_review_reserves_and_charges_shared_tokens() {
             let reply = json!({"choices":[{"index":0,"delta":{"content":"{\"verdict\":\"DENY\"}"},"finish_reason":"stop"}]});
             send_with_usage(review, format!("data: {reply}\n\ndata: [DONE]\n\n"), 200);
             let read = Request::tool_response("list", json!({}));
-            send_with_usage(server.next().await, read, 8192 - 20 - 200 - 2000);
+            let remaining = 2480;
+            send_with_usage(server.next().await, read, 8192 - 20 - 200 - remaining);
             let next = server.next().await;
             assert_eq!(next.body["model"], "gpt-5.5");
             assert_eq!(
                 next.body["max_completion_tokens"],
-                2000 - estimated_chat_input(&next.body)
+                u64::from(remaining) - estimated_chat_input(&next.body)
             );
             send_with_usage(
                 next,

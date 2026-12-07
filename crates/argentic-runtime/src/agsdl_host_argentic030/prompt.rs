@@ -45,7 +45,7 @@ pub(super) async fn project_instructions(
         let call = ToolCall {
             id: format!("project-instructions:{filename}"),
             name: "read".into(),
-            arguments: json!({"path": filename}).to_string(),
+            arguments: json!({"path": filename, "line_numbers": false}).to_string(),
         };
         let Ok(page) = registry.read_tool(call, cancel.child_token()).await else {
             continue;

@@ -340,7 +340,7 @@ async fn midstream_replay_preserves_accepted_steering_and_budgets() {
             interrupted_turn(),
             vec![Ok(Chunk::Text("complete".into())), finish(Finish::Stop)],
         ],
-        json!({"maxTurns":2,"maxTotalTokens":4096,"maxProviderRequests":3}),
+        json!({"maxTurns":2,"maxTotalTokens":8192,"maxProviderRequests":3}),
     );
     let (send, inbox) = mpsc::channel(1);
     let (consumed, receipt) = oneshot::channel();

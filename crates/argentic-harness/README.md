@@ -280,10 +280,64 @@ corrections have their own budget.
 ## Direct tools
 
 `read`, `list`, `glob` and `grep` take a zero-based `root` index and a
-relative `path`. Directory tools default to the root. `glob` matches against
-paths relative to the selected directory. `grep` takes a regular expression
-and returns filenames, one-based line numbers and matching lines. The 64 MiB
-scan budget counts bytes read from skipped binary and oversized files too.
+relative `path`. The directory tools default to the root.
+
+- `read` opens a UTF-8 file. Use the one-based `offset` and the line `limit`
+  to read a section. Lines have number and tab prefixes by default. Set
+  `line_numbers: false` for plain text. Image and binary files return a
+  notice. Read only examines the first 8 MiB. An offset beyond that prefix
+  returns a notice without file text.
+- `list` lists the immediate entries of a directory. `glob` searches
+  recursively with a `pattern` relative to the directory, such as `**/*.rs`.
+- `grep` searches file contents with a regular expression. Use `include`
+  and `exclude` to filter by glob. Filters without a slash match basenames.
+  Filters with a slash match paths relative to `path`. Use `ignore_case: true`
+  for case-insensitive matching and `context` for up to 20 lines on each
+  side of a match. Matches use `path:line:text` and context uses
+  `path:line-text`. Results are sorted by path and line. Binary files are
+  skipped and still count toward the byte budget for the bytes read.
+
+Tool globs use `/` as the separator and backslash to escape the next
+character on every platform. `*` stays within a path component, `**` can
+cross directories, and a `**/` component can match zero directories.
+`?` matches one character within a component, `[0-9]` matches a digit, and
+`*.{ts,tsx}` matches either extension. Bracket expressions also match their
+literal spelling. `app/[id]/*.tsx` can find files in `[id]`, `i` and `d`.
+Use `app/\[id\]/*.tsx` to look only in `[id]`.
+
+Directory searches use `.ignore` and `.gitignore` files inside the search
+tree, even when the admitted root has no `.git` directory. When Git metadata
+is available in the tree, searches also use `.git/info/exclude`. A nested
+repository starts a new scope for Git rules. Git metadata outside the
+admitted root stays outside the search.
+
+`glob` and `grep` skip hidden entries by default. They report the count and up
+to five paths when they skip
+`node_modules`, `__pycache__`, directories with a readable `CACHEDIR.TAG`,
+or `.venv` directories with a readable `pyvenv.cfg`. `list` shows these
+directories and readable dotfiles unless an ignore rule hides them. Set
+`include_ignored: true` to bypass these filters. Set `path` to start the
+search inside a directory and use only the ignore rules at and below it.
+
+Searches cap each ignore file at 64 KiB, 256 rules, and 1 KiB per rule. Up to
+1,024 rules can be active on a directory's ancestor chain. Across the scan,
+searches read at most 4,096 rule files and 16 MiB of rule input, and compile
+at most 32,768 rules. The notice for skipped rule files names up to five paths
+and explains that results may include ignored files.
+
+Each ignore matcher call costs one unit plus one per compiled rule. A search
+reports partial results if it runs out of its 8 million units or hits the
+5-second wall-clock backstop in matcher calls. Directory traversal and file
+reads have separate limits.
+
+File output is limited to 2,000 lines and 50 KiB per page. For the next
+page, pass `next_cursor` as `cursor` with the same query. You can change
+`limit` to change the page size. Start a new query if the result changes
+between pages. Search limits bound the work as well as
+the reply. A scan that hits a limit returns the results it collected and
+explains which limit it hit. After the last page, narrow `path`, `pattern`
+or `include` to find items outside the scan.
+
 Read calls can run in parallel up to `maxParallelReads` when no reviewer is attached.
 Replies retain the provider's call order. Mutations, shell calls and submissions
 are barriers. An accepted submission ends work.
@@ -327,6 +381,11 @@ restriction must hold for every descendant.
 
 The engine can enable `write`, `edit` and `apply_patch` for paths relative to
 the selected root. Edits and patch updates require read and write permission.
+For `edit`, copy the file text without line number prefixes. An ambiguous
+match reports its line numbers. When exact matching finds nothing, a
+unique block of whole lines can match despite differences in edge spaces
+and tabs. Supply the intended indentation in `new_text`. Edits keep the
+file's line endings.
 Patch moves also require permission on the destination. Writes use per-file queues
 and atomic replacement. The Host revalidates every requested file action
 against the current policy after the tool acquires its locks, including
@@ -335,6 +394,11 @@ action from a reviewer the current policy accepts. The lease lasts through
 file I/O and publication. List, glob and grep check each discovered path
 against the policy held by the lease. A patch validates its whole plan
 before changing files.
+
+Read policy also applies to files used as ignore input. A caller can infer
+patterns from `.git/info/exclude` by probing which paths searches omit. Deny
+read access to `.git/info/exclude` in the policy to disable that filter.
+
 An I/O failure during publication can leave some paths changed, and the reply
 reports the applied paths and the path at which publication stopped, with each
 root identified by its index. The same report applies to shell publication.

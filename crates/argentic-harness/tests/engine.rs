@@ -439,7 +439,7 @@ async fn steer_arriving_during_summary_reaches_the_next_agent_request() {
     }
     work.messages.extend(older);
     let report = harness
-        .with_context_window(Some(8192))
+        .with_context_window(Some(9000))
         .run(work, &(), steer, CancellationToken::new())
         .await;
     assert!(report.outcome.is_ok(), "{:?}", report.outcome);
@@ -498,7 +498,7 @@ async fn compaction_reserves_tokens_for_the_next_agent_request() {
 
     let (_dir, harness) = fixture_with_provider(
         Arc::new(BudgetProvider),
-        json!({"maxTotalTokens":4400,"maxOutputTokens":256,
+        json!({"maxTotalTokens":4750,"maxOutputTokens":256,
             "compaction":{"threshold":0.60,"keepRecentTurns":1}}),
     );
     let mut work = work(true);
@@ -550,7 +550,7 @@ async fn compaction_rechecks_the_input_budget_after_summarizing_each_old_range()
     work.messages.push(mission.clone());
     let (_, steer) = mpsc::channel(1);
     let report = harness
-        .with_context_window(Some(8192))
+        .with_context_window(Some(9000))
         .run(work, &(), steer, CancellationToken::new())
         .await;
     assert!(report.outcome.is_ok(), "{:?}", report.outcome);

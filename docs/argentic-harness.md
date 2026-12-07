@@ -92,7 +92,7 @@ crates/argentic-harness        boucle pure ; le moteur reste propriétaire de la
                read, list, glob, grep, ast_grep, edit, apply_patch, shell (PTY plafonné),
                web_fetch, plan, agsdl_submit_result, skill, subagent
   policy/      évaluation AgSDL : règles qui correspondent → plus restrictif, puis preset, puis zone
-               globs * et ** compilés une fois, shell découpé par tree-sitter
+               motifs glob compilés une fois, shell découpé par tree-sitter
                chaîne de relecteurs personne → modèle → hôte, issues fermées, refus par défaut
                mode sans humain : un ask non couvert devient deny
                délégation : intersection des politiques parent et enfant
