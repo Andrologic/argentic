@@ -999,7 +999,7 @@ async fn transition_inner(
         host.flow030()
             .operator_test_yield("work.join.reserved")
             .await;
-    } else if serde_json::from_str::<serde_json::Value>(&input.event_json)?["event"]["kind"]
+    } else if argentic_core::durable_json::value(&input.event_json)?["event"]["kind"]
         == "planPresented"
     {
         host.flow030()

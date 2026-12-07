@@ -583,7 +583,7 @@ fn start_transport(
             ))
         }
         PreparedCall030::Mcp { server, .. } => {
-            let document: Value = serde_json::from_str(&capture.authored_source)
+            let document: Value = argentic_core::durable_json::value(&capture.authored_source)
                 .map_err(|_| transport::CallError::transport("MCP document is invalid"))?;
             if let Some(url) = document["mcpServers"][server]["url"].as_str() {
                 let remote = remote_mcp(config, capture, server, url)?;
@@ -724,7 +724,7 @@ pub(crate) fn mcp_server(
     server: &str,
 ) -> transport::Result<raw_mcp::CapturedServer> {
     let project = retained_mcp(config, capture, server)?;
-    let document: Value = serde_json::from_str(&capture.authored_source)
+    let document: Value = argentic_core::durable_json::value(&capture.authored_source)
         .map_err(|e| transport::CallError::transport(e.to_string()))?;
     let command = document["mcpServers"][server]["command"]
         .as_array()

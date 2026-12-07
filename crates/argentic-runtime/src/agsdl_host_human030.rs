@@ -346,7 +346,7 @@ impl HumanBroker030 {
         )?;
         let raw_handoff: String = sqlx::query_scalar("SELECT receipt_json FROM engine_flow030_handoffs WHERE system_id=? AND invocation_id=? AND effect_id=? AND owner_epoch=? AND generation=?")
             .bind(&self.identity.system_start_id).bind(&self.identity.flow_invocation_id).bind(effect_id).bind(&self.owner.owner_epoch).bind(&self.generation).fetch_one(&mut *tx).await?;
-        let handoff: Value = serde_json::from_str(&raw_handoff)?;
+        let handoff: Value = argentic_core::durable_json::value(&raw_handoff)?;
         require(
             handoff["kind"] == "nativeOwnedHandoff030"
                 && handoff["requestId"]
@@ -413,9 +413,9 @@ impl HumanBroker030 {
             provider_attempt_id: attempt.map(|a| a.provider_attempt_id().into()),
         };
         let timeout = decl.and_then(|s| s.timeout_ms_json.clone());
-        let document: Value = serde_json::from_str(&capture.authored_source)?;
+        let document: Value = argentic_core::durable_json::value(&capture.authored_source)?;
         let declaration: Value = decl
-            .map(|s| serde_json::from_str(&s.declaration_json))
+            .map(|s| argentic_core::durable_json::value(&s.declaration_json))
             .transpose()?
             .unwrap_or(Value::Null);
         let timeout = timeout.or_else(|| {
@@ -462,7 +462,7 @@ impl HumanBroker030 {
                 .map(|m| m.keys().cloned().collect::<Vec<_>>())
                 .unwrap_or_default();
             require(!choices.is_empty(), "Approval choices absent")?;
-            let payload = json!({"choices":choices,"message":message_json.as_ref().map(|s| serde_json::from_str::<Value>(s)).transpose()?.unwrap_or(json!({})),"title":declaration["title"],"description":declaration["description"],"step":step,"work":work});
+            let payload = json!({"choices":choices,"message":message_json.as_ref().map(|s| argentic_core::durable_json::value(s)).transpose()?.unwrap_or(json!({})),"title":declaration["title"],"description":declaration["description"],"step":step,"work":work});
             let request = self
                 .insert_request(
                     &mut tx,
@@ -688,7 +688,8 @@ impl HumanBroker030 {
                     row.try_get::<&str, _>("revision")? == input.expected_revision,
                     "Stale human revision",
                 )?;
-                let payload: Value = serde_json::from_str(row.try_get("payload_json")?)?;
+                let payload: Value =
+                    argentic_core::durable_json::value(row.try_get("payload_json")?)?;
                 let validator = self
                     .question_validators
                     .lock()
@@ -751,7 +752,7 @@ impl HumanBroker030 {
             "Human answer targets a stale visit",
         )?;
         let kind: &str = row.try_get("kind")?;
-        let payload: Value = serde_json::from_str(row.try_get("payload_json")?)?;
+        let payload: Value = argentic_core::durable_json::value(row.try_get("payload_json")?)?;
         let receipt_id = uuid();
         let event = match &input.answer {
             HumanAnswer030::Approval { choice, comment } => {
@@ -1011,7 +1012,7 @@ impl HumanBroker030 {
         }
         validate_json(&output.state_json)?;
         validate_json(&output.receipt_json)?;
-        let journal: Value = serde_json::from_str(&output.state_json)?;
+        let journal: Value = argentic_core::durable_json::value(&output.state_json)?;
         let old: Value = if input.state_json.is_empty() {
             json!({"entries":[]})
         } else {
@@ -1026,7 +1027,7 @@ impl HumanBroker030 {
         require(
             journal["format"] == "macro-agsdl-human-clock-journal/1"
                 && journal["owner"] == serde_json::to_value(&self.owner)?
-                && journal["options"] == serde_json::from_str::<Value>(&input.options_json)?
+                && journal["options"] == argentic_core::durable_json::value(&input.options_json)?
                 && entries.len() == previous.len() + 1
                 && entries[..previous.len()] == previous[..]
                 && entries.last()
@@ -1035,8 +1036,8 @@ impl HumanBroker030 {
                     ),
             "Pure clock journal attribution differs",
         )?;
-        let event: Value = serde_json::from_str(&input.event_json)?;
-        let receipt: Value = serde_json::from_str(&output.receipt_json)?;
+        let event: Value = argentic_core::durable_json::value(&input.event_json)?;
+        let receipt: Value = argentic_core::durable_json::value(&output.receipt_json)?;
         validation::validate(self, db, &event, &receipt).await?;
         let revision = (previous.len() + 1).to_string();
         let changed = sqlx::query("UPDATE engine_flow030_clock SET revision=?,state_json=?,receipt_json=?,observed_ms=? WHERE system_id=? AND invocation_id=? AND revision=? AND owner_epoch=? AND generation=?")
@@ -1228,7 +1229,7 @@ impl HumanBroker030 {
     pub(crate) async fn next_wake_ms(&self) -> Result<Option<u64>> {
         let mut db = self.pool.acquire().await?;
         let row = self.clock_row(&mut db).await?;
-        let receipt: Value = serde_json::from_str(row.try_get("receipt_json")?)?;
+        let receipt: Value = argentic_core::durable_json::value(row.try_get("receipt_json")?)?;
         let observed = validation::ms(row.try_get("observed_ms")?)?;
         let now = self.clock.now_ms();
         require(now >= observed, "Native wake time moved backwards")?;

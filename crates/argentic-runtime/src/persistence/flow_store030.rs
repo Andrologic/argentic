@@ -109,7 +109,7 @@ pub(crate) fn retained_event_matches(
         return Ok(false);
     }
     if is_input_event_fingerprint(&record.event_json) {
-        let event: Value = serde_json::from_str(raw)?;
+        let event: Value = argentic_core::durable_json::value(raw)?;
         return Ok(raw.len() >= INPUT_EVENT_FINGERPRINT_MIN_BYTES
             && (event["kind"]["Enter"].is_object() || event["kind"]["Deliver"].is_object())
             && record.event_json == fingerprint(raw));
@@ -171,7 +171,7 @@ pub async fn initialize_tx<A: Authority030>(
     {
         return Err(StoreError030::Authority);
     }
-    let source: Value = serde_json::from_str(source_json)?;
+    let source: Value = argentic_core::durable_json::value(source_json)?;
     let plan: FlowPlan030 = serde_json::from_str(plan_json)?;
     if source != plan.source {
         return Err(StoreError030::Conflict);
@@ -505,10 +505,10 @@ pub(crate) async fn read_dispatch_tx<A: Authority030>(
 
 fn decode_effect(row: &SqliteRow) -> StoreResult<Value> {
     Ok(json!({
-        "effect": serde_json::from_str::<Value>(row.try_get("effect_json")?)?,
+        "effect": argentic_core::durable_json::value(row.try_get("effect_json")?)?,
         "status": row.try_get::<&str, _>("status")?,
         "settlement": row.try_get::<Option<&str>, _>("settlement_json")?
-            .map(serde_json::from_str::<Value>).transpose()?,
+            .map(argentic_core::durable_json::value).transpose()?,
     }))
 }
 
@@ -541,7 +541,7 @@ pub async fn read_tx<A: Authority030>(
             record.event_json = raw.into();
             remaining -= 1;
         }
-        events.push(json!({"event":serde_json::from_str::<Value>(raw)?,"receipt":receipt.map(serde_json::from_str::<Value>).transpose()?,"diagnostic":row.try_get::<Option<&str>,_>("diagnostic_json")?.map(serde_json::from_str::<Value>).transpose()?}));
+        events.push(json!({"event":argentic_core::durable_json::value(raw)?,"receipt":receipt.map(argentic_core::durable_json::value).transpose()?,"diagnostic":row.try_get::<Option<&str>,_>("diagnostic_json")?.map(argentic_core::durable_json::value).transpose()?}));
     }
     if remaining != 0 {
         return Err(StoreError030::Missing);

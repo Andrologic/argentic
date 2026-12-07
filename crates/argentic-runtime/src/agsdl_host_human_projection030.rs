@@ -46,7 +46,7 @@ pub(crate) async fn read(
     for row in rows {
         let id: String = row.try_get("request_id")?;
         let kind: &str = row.try_get("kind")?;
-        let parsed = serde_json::from_str::<Value>(row.try_get("payload_json")?);
+        let parsed = argentic_core::durable_json::value(row.try_get("payload_json")?);
         let readable = parsed.is_ok();
         let payload = parsed
             .unwrap_or_else(|_| {
@@ -59,11 +59,11 @@ pub(crate) async fn read(
         let work_ids: Vec<String> = serde_json::from_str(row.try_get("work_ids_json")?)?;
         let resolution: Option<Value> = row
             .try_get::<Option<String>, _>("resolution_json")?
-            .map(|s| serde_json::from_str(&s))
+            .map(|s| argentic_core::durable_json::value(&s))
             .transpose()?;
         let submission = sqlx::query("SELECT receipt_id,received_ms,origin,answer_json,accepted FROM engine_flow030_human_submissions WHERE system_id=? AND invocation_id=? AND request_id=? ORDER BY rowid DESC LIMIT 1")
             .bind(&scope.system_start_id).bind(&capture.identity.flow_invocation_id).bind(&id).fetch_optional(&mut *tx).await?;
-        let human_answer = submission.as_ref().map(|s| -> Result<Value> { Ok(json!({"answer":serde_json::from_str::<Value>(s.try_get("answer_json")?)?,"origin":if s.try_get::<&str,_>("origin")?=="person" {"person"} else {"syntheticPerson"},"receivedAtMs":s.try_get::<String,_>("received_ms")?})) }).transpose()?;
+        let human_answer = submission.as_ref().map(|s| -> Result<Value> { Ok(json!({"answer":argentic_core::durable_json::value(s.try_get("answer_json")?)?,"origin":if s.try_get::<&str,_>("origin")?=="person" {"person"} else {"syntheticPerson"},"receivedAtMs":s.try_get::<String,_>("received_ms")?})) }).transpose()?;
         let content = match kind {
             "approval" => {
                 json!({"kind":"flowChoice","title":payload["title"].as_str().or_else(||payload["step"].as_array().and_then(|s|s.last()).and_then(Value::as_str)).unwrap_or(""),"description":payload["description"].as_str().unwrap_or(""),"messageJson":payload["message"].to_string(),"choices":payload["choices"]})
@@ -136,7 +136,7 @@ pub(crate) async fn read(
         } else if let (Some(submission), Some(answer)) = (&submission, &human_answer) {
             status = json!({"kind":"submitted","receiptId":submission.try_get::<String,_>("receipt_id")?,"answer":answer});
         }
-        let deadline: Value = serde_json::from_str(row.try_get("deadline_json")?)?;
+        let deadline: Value = argentic_core::durable_json::value(row.try_get("deadline_json")?)?;
         let mut works = Vec::new();
         for work in &work_ids {
             // Waiting for a person is the approval itself, not machine work.
@@ -145,7 +145,8 @@ pub(crate) async fn read(
             }
             let row = sqlx::query("SELECT snapshot_json,timeout_json FROM engine_flow030_clock_works WHERE system_id=? AND invocation_id=? AND activation_id=?")
                 .bind(&scope.system_start_id).bind(&capture.identity.flow_invocation_id).bind(work).fetch_one(&mut *tx).await?;
-            let snapshot: Value = serde_json::from_str(row.try_get("snapshot_json")?)?;
+            let snapshot: Value =
+                argentic_core::durable_json::value(row.try_get("snapshot_json")?)?;
             let elapsed = snapshot["elapsedMachineMs"].as_str().unwrap_or("0");
             let remaining = row
                 .try_get::<Option<String>, _>("timeout_json")?

@@ -28,6 +28,14 @@ fn exact_comparison_preserves_numeric_lexemes() {
 }
 
 #[test]
+fn failure_output_preserves_opaque_details_and_checks_the_envelope() {
+    let error = r#"{"code":"OPERAND","message":"Missing property","details":[{"$serde_json::private::RawValue":1e9999}]}"#;
+    let output = format!(r#"{{"error":{error}}}"#);
+    assert_eq!(failure_output(&output).unwrap(), error);
+    assert!(failure_output(r#"{"error":{},"other":true}"#).is_err());
+}
+
+#[test]
 fn accepted_results_keep_exponent_and_large_integer_tokens() {
     let output = json!({"text":"ok", "resultsJson":"{\"x\":1e0,\"n\":9007199254740993}"});
     let encoded = accepted_output_json(&output).unwrap();
@@ -51,27 +59,32 @@ fn accepted_results_keep_exponent_and_large_integer_tokens() {
 #[test]
 fn native_content_compares_inline_and_expanded_ref_before_number_decoding() {
     let identity = json!({"captureId":"capture","sourceDigest":"source","agent":"worker","policyDigest":"policy"});
+    let opaque = r#"{"$serde_json::private::RawValue":1e0}"#;
+    let entry = format!(r#"{{"value":{opaque}}}"#);
     let make = |source: &str, transported: &str| {
         let native: ResolvedContentReceipt = serde_json::from_value(json!({
-            "payload":{"kind":"json","json":"1e0"},
+            "payload":{"kind":"json","json":opaque},
             "provenance":{"captureId":"capture","sourceDigest":"source","agent":"worker","usage":"prompt",
                 "pointer":"/message/prompt/0","sourceJsonDigest":sha(source.as_bytes()),"requestedUri":null,
                 "finalUri":null,"fileParentIdentity":null,"declaredMediaType":null,"observedMediaType":null,
-                "mediaType":"application/json","sizeBytes":"3","sha256":sha(b"1e0"),"policyDigest":"policy"}
+                "mediaType":"application/json","sizeBytes":opaque.len().to_string(),"sha256":sha(opaque.as_bytes()),"policyDigest":"policy"}
         })).unwrap();
         let receipt = json!({"sourceJson":transported,"payload":native.payload.clone(),
             "provenance":{"captureId":"capture","sourceDigest":"source","agent":"worker","usage":"prompt",
                 "pointer":"/message/prompt/0","requestedUri":null,"mediaType":"application/json",
-                "sha256":sha(b"1e0"),"policyDigest":"policy"}});
+                "sha256":sha(opaque.as_bytes()),"policyDigest":"policy"}});
         (native, receipt)
     };
-    let document = r#"{"content":{"sample":{"value":1e0}}}"#;
-    for source in [r#"{"ref":"sample"}"#, r#"{"value":1e0}"#] {
-        let (native, valid) = make(source, r#"{"value":1e0}"#);
-        assert!(verify_native_content(&native, source, &valid, &identity, document).is_ok());
-        for altered in [r#"{"value":1}"#, r#"{"value":1.0}"#] {
-            let (_, receipt) = make(source, altered);
-            assert!(verify_native_content(&native, source, &receipt, &identity, document).is_err());
+    let document = format!(r#"{{"content":{{"sample":{entry}}}}}"#);
+    for source in [r#"{"ref":"sample"}"#, entry.as_str()] {
+        let (native, valid) = make(source, &entry);
+        assert!(verify_native_content(&native, source, &valid, &identity, &document).is_ok());
+        for token in ["1", "1.0"] {
+            let altered = entry.replace("1e0", token);
+            let (_, receipt) = make(source, &altered);
+            assert!(
+                verify_native_content(&native, source, &receipt, &identity, &document).is_err()
+            );
         }
     }
 }

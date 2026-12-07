@@ -232,9 +232,10 @@ fn text_block(text: &str) -> Value {
 }
 
 fn object_arguments(arguments: &str) -> Value {
-    serde_json::from_str::<serde_json::Map<String, Value>>(arguments)
-        .map(Value::Object)
-        .unwrap_or_else(|_| json!({}))
+    crate::json::value(arguments)
+        .ok()
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}))
 }
 
 struct Block {
@@ -265,7 +266,7 @@ impl MessagesEvents {
 
 impl Events for MessagesEvents {
     fn frame(&mut self, data: &str, output: &mut VecDeque<Chunk>) -> Result<bool, DecodeError> {
-        let event: Value = serde_json::from_str(data).map_err(DecodeError::sse_json)?;
+        let event: Value = crate::json::value(data).map_err(DecodeError::sse_json)?;
         match wire_str(&event, "type")? {
             "message_start" => self.usage(&event["message"]["usage"]),
             "content_block_start" => {

@@ -1779,9 +1779,9 @@ impl CapturedRoutePreparation030 {
             "planJson": self.capture.compiled_plan_json,
             "reference": self.reference,
             "producer": self.producer,
-            "source": serde_json::from_str::<Value>(&self.material.source_json)?,
+            "source": argentic_core::durable_json::value(&self.material.source_json)?,
             "nativeReceiptId": self.receipt_id,
-            "contentReceipts": serde_json::from_str::<Value>(&self.material.content_receipts_json)?,
+            "contentReceipts": argentic_core::durable_json::value(&self.material.content_receipts_json)?,
             "deferPromptUris":true,
         }))?)
     }
@@ -1821,7 +1821,7 @@ pub(crate) async fn check_persisted_occurrence(
     let raw: String = row.try_get("provenance_json")?;
     let proof: OccurrenceProvenance030 = serde_json::from_str(&raw)?;
     let producer: Producer030 = serde_json::from_str(row.try_get::<&str, _>("producer_json")?)?;
-    let source: Value = serde_json::from_str(row.try_get::<&str, _>("source_json")?)?;
+    let source: Value = argentic_core::durable_json::value(row.try_get::<&str, _>("source_json")?)?;
     if row.try_get::<String, _>("owner_epoch")? != owner_epoch
         || row.try_get::<String, _>("generation")? != generation
         || proof.occurrence != *occurrence
@@ -1861,7 +1861,7 @@ fn route_material_source(
     for raw in [&material.source_json, &material.content_receipts_json] {
         repository::validate_json(raw)?;
     }
-    let source: Value = serde_json::from_str(&material.source_json)?;
+    let source: Value = argentic_core::durable_json::value(&material.source_json)?;
     if !source.is_object()
         || source.get("terminalId").and_then(Value::as_str) != Some(producer.activation_id.as_str())
         || source.get("producerStep") != Some(&serde_json::to_value(&producer.step)?)
@@ -1869,7 +1869,7 @@ fn route_material_source(
     {
         return Err(refused());
     }
-    let content: Value = serde_json::from_str(&material.content_receipts_json)?;
+    let content: Value = argentic_core::durable_json::value(&material.content_receipts_json)?;
     let valid_content = match content.get("format").and_then(Value::as_str) {
         Some("macro-agsdl-route-content/1") => {
             content.get("occurrences").is_some_and(Value::is_array)
@@ -3987,7 +3987,7 @@ impl FlowControl030 {
                 .get("receiptJson")
                 .and_then(Value::as_str)
                 .ok_or_else(refused)?;
-            let receipt: Value = serde_json::from_str(receipt_raw)?;
+            let receipt: Value = argentic_core::durable_json::value(receipt_raw)?;
             if context.owner != self.owner
                 || context.work != *attempt.work()
                 || ticket.get("identity") != Some(&serde_json::to_value(&self.identity)?)

@@ -26,7 +26,7 @@ pub(crate) async fn received_prompt_tx(
     require(matches.len() == 1)?;
     let activation = matches[0];
     require(activation.step == producer.step && activation.message_json == producer.message_json)?;
-    let message: Value = serde_json::from_str(
+    let message: Value = argentic_core::durable_json::value(
         producer
             .message_json
             .as_deref()
@@ -45,7 +45,7 @@ pub(crate) async fn received_prompt_tx(
             generation,
         )
         .await?;
-        let provenance: Value = serde_json::from_str(&raw)?;
+        let provenance: Value = argentic_core::durable_json::value(&raw)?;
         let prompt = provenance.get("prompt").ok_or(StoreError030::Authority)?;
         require(prompt["kind"].as_str().is_some_and(|kind| kind != "none"))?;
         return Ok(prompt.clone());
@@ -142,8 +142,9 @@ pub(crate) fn verify_human_compose_source_tx<'a>(
                 && row.try_get::<&str, _>("delivery")? == "acknowledged"
                 && row.try_get::<&str, _>("resolution_json")? == row.try_get::<&str, _>("proof")?,
         )?;
-        let payload: Value = serde_json::from_str(row.try_get("payload_json")?)?;
-        let resolution: Value = serde_json::from_str(row.try_get("resolution_json")?)?;
+        let payload: Value = argentic_core::durable_json::value(row.try_get("payload_json")?)?;
+        let resolution: Value =
+            argentic_core::durable_json::value(row.try_get("resolution_json")?)?;
         let request: &str = row.try_get("request_id")?;
         let output = if resolution["expired"] == true {
             require(resolution["failure"] == "APPROVAL_TIMEOUT")?;
@@ -152,13 +153,13 @@ pub(crate) fn verify_human_compose_source_tx<'a>(
             json!({"choice":resolution["answer"]["choice"],"comment":resolution["answer"]["comment"],"message":payload["message"]})
         };
         require(value_equal(
-            &serde_json::from_str(&producer.output_json)?,
+            &argentic_core::durable_json::value(&producer.output_json)?,
             &output,
         )?)?;
         let event_raw: String=sqlx::query_scalar("SELECT event_json FROM engine_flow030_events WHERE system_id=? AND invocation_id=? AND event_id=? AND diagnostic_json IS NULL AND receipt_json IS NOT NULL")
             .bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(format!("human:{request}:terminal")).fetch_one(&mut *db).await?;
-        let event: Value = serde_json::from_str(&event_raw)?;
-        let work: Value = serde_json::from_str(row.try_get("work_json")?)?;
+        let event: Value = argentic_core::durable_json::value(&event_raw)?;
+        let work: Value = argentic_core::durable_json::value(row.try_get("work_json")?)?;
         require(
             event["identity"] == serde_json::to_value(id)?
                 && event.pointer("/kind/WorkResult/work") == Some(&work["reference"])

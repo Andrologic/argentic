@@ -618,7 +618,7 @@ impl Host {
         persistence::decimal(&policy_value.source_revision)?;
         let source_path = std::path::absolute(source).map_err(io_error)?;
         let opened = OpenedSource::open_path(&source_path)?;
-        let document: Value = serde_json::from_str(opened.authored_json())?;
+        let document: Value = argentic_core::durable_json::value(opened.authored_json())?;
         let argentic_only = document["agents"].as_object().is_some_and(|agents| {
             !agents.is_empty() && agents.values().all(|agent| agent["harness"] == "argentic")
         });
@@ -717,7 +717,7 @@ impl Host {
         allowed_harnesses: &BTreeSet<String>,
     ) -> Result<Prepared> {
         let inputs = self.policies.acquire().await?;
-        let doc: Value = serde_json::from_str(inputs.opened.authored_json())?;
+        let doc: Value = argentic_core::durable_json::value(inputs.opened.authored_json())?;
         let registered = self.context.harnesses();
         let qualification = api::qualify_product_with_harnesses(
             &doc,
@@ -822,7 +822,7 @@ impl Host {
                 registered,
             )
             .await?;
-        let mut result: Value = serde_json::from_str(&compiled.result_json)?;
+        let mut result: Value = argentic_core::durable_json::value(&compiled.result_json)?;
         if result.pointer("/static/valid") != Some(&json!(true))
             || result.pointer("/runtime/supported") != Some(&json!(true))
         {
@@ -1151,7 +1151,7 @@ impl Host {
             .fetch_all(&self.pool).await?;
         rows.into_iter().map(|(receipt,capture,interrupted)| {
             let capture:StartCapture030=serde_json::from_str(&capture)?;
-            Ok(json!({"receipt":serde_json::from_str::<Value>(&receipt)?,"source":capture.source,"interrupted":interrupted}))
+            Ok(json!({"receipt":argentic_core::durable_json::value(&receipt)?,"source":capture.source,"interrupted":interrupted}))
         }).collect()
     }
     pub async fn projection(
@@ -1351,7 +1351,7 @@ impl StartAuthority030 for Start<'_> {
         let plan = p.result["compiledPlanJson"]
             .as_str()
             .ok_or_else(|| failure("CORRELATION", "plan", "Compiled plan absent"))?;
-        let plan_value: Value = serde_json::from_str(plan)?;
+        let plan_value: Value = argentic_core::durable_json::value(plan)?;
         let mut private = json!({"format":"macro-native-flow-capture/030","generation":p.generation,
             "callScopeJson":p.scope.to_string(),"callPermissionsJson":p.permissions.to_string(),"nativeCatalogueJson":p.observation.to_string(),
             "displayCardsJson":"[]","associations":r.associations,"entryUnassessed":p.result["entryValidation"]["unassessed"]});

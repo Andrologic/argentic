@@ -18,7 +18,8 @@ pub(crate) fn output_schema030() -> Value {
 /// Expose the result tool's public arguments, not the host's controller state.
 fn result_instructions030(contract_json: &str) -> HostResult<String> {
     let contract: Value = serde_json::from_str(contract_json)?;
-    let agent: Value = serde_json::from_str(required(&contract, "agentJson")?.as_str())?;
+    let agent: Value =
+        argentic_core::durable_json::value(required(&contract, "agentJson")?.as_str())?;
     let requirements = json!({
         "results": agent.get("results").cloned().unwrap_or_else(|| json!({})),
         "choices": contract["choices"],
@@ -718,7 +719,7 @@ impl CodexExecutor030 {
         cancel: CancellationToken,
     ) -> HostResult<()> {
         let plan: FlowPlan030 = serde_json::from_str(&work.capture.compiled_plan_json)?;
-        let document: Value = serde_json::from_str(&plan.document_json)?;
+        let document: Value = argentic_core::durable_json::value(&plan.document_json)?;
         let private: Value = serde_json::from_str(&work.capture.private_capture_json)?;
         let scope: Value = serde_json::from_str(
             private["callScopeJson"]
@@ -762,9 +763,9 @@ impl CodexExecutor030 {
             work.effect.identity.system_start_id.clone(),
             instance.clone(),
         );
-        let mut input: Value = serde_json::from_str(input_json)?;
+        let mut input: Value = argentic_core::durable_json::value(input_json)?;
         let mut message: Value = match message_json {
-            Some(raw) => serde_json::from_str(raw)?,
+            Some(raw) => argentic_core::durable_json::value(raw)?,
             None => Value::Null,
         };
         let mut declaration: Value = if let Some(address) = step {
@@ -773,7 +774,7 @@ impl CodexExecutor030 {
                 .iter()
                 .find(|entry| &entry.address == address)
                 .ok_or_else(|| missing("step"))?;
-            serde_json::from_str(&entry.declaration_json)?
+            argentic_core::durable_json::value(&entry.declaration_json)?
         } else {
             Value::Null
         };
@@ -1236,7 +1237,7 @@ impl CodexExecutor030 {
                         let deadline = delivery.deadline();
                         let prepare = async {
                             let FlowEffectKind030::Steer { message_json, sender, .. } = &delivery.effect().kind else { return Err(missing("steer")); };
-                            let mut message: Value = serde_json::from_str(message_json)?;
+                            let mut message: Value = argentic_core::durable_json::value(message_json)?;
                             if let Some(sources) = steer.as_mut().unwrap().sources.as_mut() {
                                 sources.message(&mut message, "/message").await?;
                             }
@@ -1595,7 +1596,7 @@ impl CodexExecutor030 {
                     &mut steer,
                 )
                 .await?;
-                let decision: Value = serde_json::from_str(&receipt.receipt_json)?;
+                let decision: Value = argentic_core::durable_json::value(&receipt.receipt_json)?;
                 plan_presented = decision["decision"]["kind"] == "planAccepted";
             }
             for body in deferred_text {
@@ -1645,7 +1646,7 @@ impl CodexExecutor030 {
                 )
                 .await?
             };
-            let receipt: Value = serde_json::from_str(&decision.receipt_json)?;
+            let receipt: Value = argentic_core::durable_json::value(&decision.receipt_json)?;
             match receipt["decision"]["kind"].as_str() {
                 Some("accepted" | "stopping" | "finished") => {
                     if let Some(context) = steer.as_mut() {
@@ -2740,7 +2741,7 @@ for line in sys.stdin:
                 events,
             )
             .await;
-            let receipt: Value = serde_json::from_str(&receipt.receipt_json).unwrap();
+            let receipt: Value = argentic_core::durable_json::value(&receipt.receipt_json).unwrap();
             if mode == "exhausted" {
                 assert_eq!(receipt["decision"]["kind"], "stopping");
                 assert_eq!(receipt["decision"]["code"], "OUTPUT_INVALID");

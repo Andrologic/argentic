@@ -20,8 +20,8 @@ use std::{
     time::Duration,
 };
 
+use argentic_core::durable_json::{self, JsonFragment};
 use serde::Serialize;
-use serde_json::value::RawValue;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     sync::{oneshot, watch},
@@ -87,35 +87,10 @@ pub(crate) struct McpReceipt {
 }
 
 /// Reject ambiguous envelopes; preserve each value's original JSON bytes.
-fn object(json: &str) -> Result<BTreeMap<String, Box<RawValue>>> {
-    struct ObjectVisitor;
-    impl<'de> serde::de::Visitor<'de> for ObjectVisitor {
-        type Value = BTreeMap<String, Box<RawValue>>;
-        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-            f.write_str("an object without duplicate keys")
-        }
-        fn visit_map<A: serde::de::MapAccess<'de>>(
-            self,
-            mut map: A,
-        ) -> std::result::Result<Self::Value, A::Error> {
-            let mut result = BTreeMap::new();
-            while let Some((key, value)) = map.next_entry::<String, Box<RawValue>>()? {
-                if result.insert(key, value).is_some() {
-                    return Err(serde::de::Error::custom("duplicate JSON key"));
-                }
-            }
-            Ok(result)
-        }
-    }
-    let mut parser = serde_json::Deserializer::from_str(json);
-    let value = serde::de::Deserializer::deserialize_map(&mut parser, ObjectVisitor)
-        .map_err(|e| CallError::transport(format!("Invalid MCP object: {e}")))?;
-    parser
-        .end()
-        .map_err(|e| CallError::transport(e.to_string()))?;
-    Ok(value)
+fn object(json: &str) -> Result<BTreeMap<String, JsonFragment<'_>>> {
+    durable_json::object(json).map_err(|e| CallError::transport(format!("Invalid MCP object: {e}")))
 }
-fn string(value: &RawValue) -> Result<String> {
+fn string(value: &JsonFragment<'_>) -> Result<String> {
     serde_json::from_str(value.get())
         .map_err(|e| CallError::transport(format!("Invalid MCP string: {e}")))
 }
@@ -134,10 +109,10 @@ pub(crate) fn receipt(raw: String) -> Result<McpReceipt> {
     let structured_content_json = fields.get("structuredContent").map(|v| v.get().to_owned());
     let mut texts = Vec::new();
     if let Some(content) = fields.get("content") {
-        let blocks: Vec<Box<RawValue>> = serde_json::from_str(content.get())
+        let blocks = durable_json::array(content.get())
             .map_err(|e| CallError::transport(format!("Invalid MCP content: {e}")))?;
         for block in blocks {
-            let item = object(block.get())?;
+            let item = object(block)?;
             // MCP requires a type on every content block.
             let kind = item
                 .get("type")
@@ -168,7 +143,7 @@ pub(crate) fn receipt(raw: String) -> Result<McpReceipt> {
 enum ToolResult {
     Continue {
         extra: String,
-        requests: Option<BTreeMap<String, Box<RawValue>>>,
+        requests: Option<Vec<String>>,
     },
     Complete(McpReceipt),
 }
@@ -249,7 +224,10 @@ fn tool_result(raw: &str, can_continue: bool) -> Result<ToolResult> {
                     }
                 }
             }
-            Ok(ToolResult::Continue { extra, requests })
+            Ok(ToolResult::Continue {
+                extra,
+                requests: requests.map(|entries| entries.into_keys().collect()),
+            })
         }
         Some("task") => Err(CallError::new(
             "UNCERTAIN",
@@ -339,9 +317,9 @@ fn parameter_headers(schema: &str, arguments: &str) -> Result<reqwest::header::H
         Ok(())
     }
     let schema: Value =
-        serde_json::from_str(schema).map_err(|e| CallError::transport(e.to_string()))?;
+        durable_json::value(schema).map_err(|e| CallError::transport(e.to_string()))?;
     let args: Value =
-        serde_json::from_str(arguments).map_err(|e| CallError::transport(e.to_string()))?;
+        durable_json::value(arguments).map_err(|e| CallError::transport(e.to_string()))?;
     let mut found = Vec::new();
     visit(
         &schema,
@@ -813,7 +791,7 @@ impl Session {
         identity: &CallIdentity,
         control: &Control,
     ) -> Result<Vec<serde_json::Value>> {
-        use serde_json::{json, Value};
+        use serde_json::json;
         let mut tools = Vec::new();
         let mut params = "{}".to_owned();
         let mut bytes = 0;
@@ -832,7 +810,7 @@ impl Session {
             if bytes > MAX_MCP_MESSAGE_BYTES {
                 return Err(invalid());
             }
-            let mut page: Value = serde_json::from_str(&raw).map_err(|_| invalid())?;
+            let mut page = durable_json::value(&raw).map_err(|_| invalid())?;
             let batch = page["tools"].as_array_mut().ok_or_else(invalid)?;
             tools.append(batch);
             if tools.len() > 1024 {
@@ -1003,7 +981,7 @@ impl Session {
                         if let (Some((_, answer)), Some(requests)) = (&human, requests) {
                             let answers_map = object(&answer.body)?;
                             if answers_map.len() != requests.len()
-                                || requests.keys().any(|id| !answers_map.contains_key(id))
+                                || requests.iter().any(|id| !answers_map.contains_key(id))
                             {
                                 return Err(CallError::new(
                                     "CORRELATION",
@@ -1114,9 +1092,21 @@ impl Session {
             .checked_add(1)
             .ok_or_else(|| CallError::transport("MCP request identity overflow"))?;
         let params = if matches!(self.protocol, Protocol::Modern) {
+            use std::fmt::Write as _;
+            const META: &str = r#"{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{"elicitation":{"form":{}}},"io.modelcontextprotocol/clientInfo":{"name":"Macro AgSDL","version":"0.3.0"}}"#;
             let mut fields = object(params)?;
-            fields.insert("_meta".into(), RawValue::from_string(r#"{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{"elicitation":{"form":{}}},"io.modelcontextprotocol/clientInfo":{"name":"Macro AgSDL","version":"0.3.0"}}"#.into()).expect("static JSON"));
-            encode(&fields)?
+            let meta = durable_json::at_path(META, &[])
+                .expect("static JSON")
+                .expect("the empty path selects the root");
+            fields.insert("_meta".into(), meta);
+            let mut encoded = String::from("{");
+            for (name, value) in fields {
+                write!(encoded, "{}:{},", encode(&name)?, value.get())
+                    .expect("writing to a String");
+            }
+            encoded.pop(); // The metadata guarantees at least one member.
+            encoded.push('}');
+            encoded
         } else {
             params.to_owned()
         };
@@ -1327,7 +1317,7 @@ fn reject_secret_echo(raw: &str, secrets: &[String]) -> Result<()> {
     }
     // Inspect both raw and decoded text (e.g. an escaped Unicode string).
     // Fail before processing server requests or building a durable receipt.
-    let value: Value = serde_json::from_str(raw)
+    let value = durable_json::value(raw)
         .map_err(|_| CallError::transport("Invalid secret-bearing MCP message"))?;
     if secrets.iter().any(|secret| raw.contains(secret)) || contains(&value, secrets) {
         return Err(secret_echo());

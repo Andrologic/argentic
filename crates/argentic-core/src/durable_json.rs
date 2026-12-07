@@ -33,6 +33,25 @@ fn read_fragment<'a>(remaining: &mut &'a str) -> serde_json::Result<&'a str> {
     Ok(start[..start.len() - remaining.len()].trim_end_matches(whitespace))
 }
 
+// Serde reports byte columns. Rebase errors from a borrowed slice only when
+// reporting a failure, so traversing valid JSON does not scan its prefixes.
+fn locate(root: &str, slice: &str, error: serde_json::Error) -> serde_json::Error {
+    let prefix = &root[..slice.as_ptr() as usize - root.as_ptr() as usize];
+    if prefix.is_empty() && error.line() != 0 {
+        return error;
+    }
+    let line = error.line().max(1) + prefix.bytes().filter(|b| *b == b'\n').count();
+    let column = if error.line() <= 1 {
+        error.column().max(1) + prefix.rsplit('\n').next().unwrap_or("").len()
+    } else {
+        error.column()
+    };
+    let message = error.to_string();
+    let suffix = format!(" at line {} column {}", error.line(), error.column());
+    let detail = message.strip_suffix(&suffix).unwrap_or(&message);
+    de::Error::custom(format_args!("{detail} at line {line} column {column}"))
+}
+
 // These helpers receive complete, syntax-checked JSON objects and arrays.
 pub(crate) fn for_each_member<'a, K: Deserialize<'a>>(
     text: &'a str,
@@ -40,7 +59,8 @@ pub(crate) fn for_each_member<'a, K: Deserialize<'a>>(
 ) -> serde_json::Result<()> {
     let mut remaining = text[1..text.len() - 1].trim_matches(whitespace);
     while !remaining.is_empty() {
-        let key = read::<K>(&mut remaining)?;
+        let current = remaining;
+        let key = read::<K>(&mut remaining).map_err(|error| locate(text, current, error))?;
         remaining = &remaining[1..]; // Skip the colon.
         visit(key, read_fragment(&mut remaining)?)?;
         remaining = remaining.strip_prefix(',').unwrap_or(remaining);
@@ -48,11 +68,11 @@ pub(crate) fn for_each_member<'a, K: Deserialize<'a>>(
     Ok(())
 }
 
-fn fields(text: &str) -> serde_json::Result<BTreeMap<String, &str>> {
+fn fields(text: &str) -> serde_json::Result<BTreeMap<String, JsonFragment<'_>>> {
     let mut fields = BTreeMap::new();
     for_each_member(text, |key, raw| {
-        if fields.insert(key, raw).is_some() {
-            return Err(de::Error::custom("Duplicate JSON key"));
+        if fields.insert(key, JsonFragment(raw)).is_some() {
+            return Err(locate(text, raw, de::Error::custom("Duplicate JSON key")));
         }
         Ok(())
     })?;
@@ -79,28 +99,30 @@ enum Exact {
 }
 const MAX_JSON_DEPTH: usize = 128;
 fn parse(text: &str) -> serde_json::Result<Exact> {
-    parse_at_depth(fragment(text)?, 0)
+    parse_at_depth(text, fragment(text)?, 0)
 }
-fn parse_at_depth(text: &str, depth: usize) -> serde_json::Result<Exact> {
+fn parse_at_depth(root: &str, text: &str, depth: usize) -> serde_json::Result<Exact> {
+    let locate_here = |error| locate(root, text, error);
     if depth >= MAX_JSON_DEPTH {
-        return Err(<serde_json::Error as de::Error>::custom(
+        return Err(locate_here(de::Error::custom(
             "JSON nesting limit exceeded",
-        ));
+        )));
     }
     Ok(match text.as_bytes()[0] {
         b'{' => Exact::Object(
-            fields(text)?
+            fields(text)
+                .map_err(locate_here)?
                 .into_iter()
-                .map(|(key, value)| Ok((key, parse_at_depth(value, depth + 1)?)))
+                .map(|(key, value)| Ok((key, parse_at_depth(root, value.get(), depth + 1)?)))
                 .collect::<serde_json::Result<_>>()?,
         ),
         b'[' => Exact::Array(
             items(text)?
                 .into_iter()
-                .map(|value| parse_at_depth(value, depth + 1))
+                .map(|value| parse_at_depth(root, value, depth + 1))
                 .collect::<serde_json::Result<_>>()?,
         ),
-        b'"' => Exact::String(serde_json::from_str(text)?),
+        b'"' => Exact::String(serde_json::from_str(text).map_err(locate_here)?),
         b'n' => Exact::Null,
         b't' => Exact::Bool(true),
         b'f' => Exact::Bool(false),
@@ -192,31 +214,33 @@ fn signed_add(exponent: &str, shift: i128) -> String {
 /// Decode metadata without treating user object keys as serde_json internal tokens.
 /// Use [at_path] when retaining data for exact comparisons.
 pub fn value(text: &str) -> serde_json::Result<Value> {
-    fn at_depth(text: &str, depth: usize) -> serde_json::Result<Value> {
+    fn at_depth(root: &str, text: &str, depth: usize) -> serde_json::Result<Value> {
+        let locate_here = |error| locate(root, text, error);
         if depth >= MAX_JSON_DEPTH {
-            return Err(<serde_json::Error as de::Error>::custom(
+            return Err(locate_here(de::Error::custom(
                 "JSON nesting limit exceeded",
-            ));
+            )));
         }
         match text.as_bytes()[0] {
             b'{' => Ok(Value::Object(
-                fields(text)?
+                fields(text)
+                    .map_err(locate_here)?
                     .into_iter()
-                    .map(|(key, raw)| Ok((key, at_depth(raw, depth + 1)?)))
+                    .map(|(key, raw)| Ok((key, at_depth(root, raw.get(), depth + 1)?)))
                     .collect::<serde_json::Result<_>>()?,
             )),
             b'[' => Ok(Value::Array(
                 items(text)?
                     .into_iter()
-                    .map(|raw| at_depth(raw, depth + 1))
+                    .map(|raw| at_depth(root, raw, depth + 1))
                     .collect::<serde_json::Result<_>>()?,
             )),
             // Match the integer representation used by serde_json 1.0.151.
             _ if text == "-0" => Ok(Value::from(0)),
-            _ => serde_json::from_str(text),
+            _ => serde_json::from_str(text).map_err(locate_here),
         }
     }
-    at_depth(fragment(text)?, 0)
+    at_depth(text, fragment(text)?, 0)
 }
 /// A syntax-checked slice of the original JSON, with surrounding whitespace removed.
 #[derive(Clone, Copy, Debug)]
@@ -228,6 +252,32 @@ impl<'a> JsonFragment<'a> {
     }
 }
 
+/// Read immediate object members without decoding their values.
+pub fn object(text: &str) -> serde_json::Result<BTreeMap<String, JsonFragment<'_>>> {
+    let raw = fragment(text)?;
+    if !raw.starts_with('{') {
+        return Err(locate(
+            text,
+            raw,
+            de::Error::custom("Expected a JSON object"),
+        ));
+    }
+    fields(raw).map_err(|error| locate(text, raw, error))
+}
+
+/// Read immediate array elements without decoding their values.
+pub fn array(text: &str) -> serde_json::Result<Vec<&str>> {
+    let raw = fragment(text)?;
+    if !raw.starts_with('[') {
+        return Err(locate(
+            text,
+            raw,
+            de::Error::custom("Expected a JSON array"),
+        ));
+    }
+    items(raw)
+}
+
 /// Select object members while preserving their original JSON bytes.
 pub fn at_path<'a>(text: &'a str, path: &[&str]) -> serde_json::Result<Option<JsonFragment<'a>>> {
     let mut raw = fragment(text)?;
@@ -235,10 +285,13 @@ pub fn at_path<'a>(text: &'a str, path: &[&str]) -> serde_json::Result<Option<Js
         if !raw.starts_with('{') {
             return Ok(None);
         }
-        let Some(value) = fields(raw)?.remove(*key) else {
+        let Some(value) = fields(raw)
+            .map_err(|error| locate(text, raw, error))?
+            .remove(*key)
+        else {
             return Ok(None);
         };
-        raw = value;
+        raw = value.get();
     }
     Ok(Some(JsonFragment(raw)))
 }
@@ -301,6 +354,25 @@ pub fn record_equal<T: Serialize>(a: &T, b: &T) -> serde_json::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn nested_errors_report_coordinates_in_the_original_document() {
+        let duplicate = "{\n  \"outer\": {\n    \"a\": 1, \"a\": 2\n  }\n}";
+        for error in [
+            validate(duplicate).unwrap_err(),
+            value(duplicate).unwrap_err(),
+            at_path(duplicate, &["outer", "a"]).unwrap_err(),
+        ] {
+            assert_eq!((error.line(), error.column()), (3, 18));
+        }
+        let invalid = " \n{\"outer\": {\n  \"a\": \"\\ud800\"\n}}";
+        let expected = serde_json::from_str::<Value>(invalid).unwrap_err();
+        let error = value(invalid).unwrap_err();
+        assert_eq!(
+            (error.line(), error.column()),
+            (expected.line(), expected.column())
+        );
+    }
+
     #[test]
     fn materialized_integer_negative_zero_matches_existing_source_bytes() {
         let raw = r#"{"values":[-0,-0.0,1e9999]}"#;
@@ -445,7 +517,7 @@ pub fn document_tokens_equal(a: &str, b: &str) -> serde_json::Result<bool> {
                     let Some(other) = b.get(key) else {
                         return Ok(false);
                     };
-                    if !compare(value, other)? {
+                    if !compare(value.get(), other.get())? {
                         return Ok(false);
                     }
                 }

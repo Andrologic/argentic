@@ -9,6 +9,9 @@
   Native work journals, submissions and route verification also accept those
   member names literally. Materialized JSON still encodes integer `-0` as `0`,
   preserving assembled project source hashes. Exact slices retain `-0`.
+- MCP calls, check reservations, content resolution and provider checkpoints
+  preserve literal JSON member names. Call verification requires an unresolved
+  operand to confirm an `OPERAND` failure.
 - CI runs strict Clippy on Linux, macOS and Windows. Argentic core checks exact
   JSON, validation and routing with generated cases, with three fuzz targets
   available in a manual CI workflow.
