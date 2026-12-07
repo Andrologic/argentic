@@ -1,0 +1,13 @@
+data: {"id":"chatcmpl-fixture","object":"chat.completion.chunk","created":1734567890,"model":"qwen3-8b.gguf","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}],"usage":null,"system_fingerprint":"b9000-example"}
+
+data: {"id":"chatcmpl-fixture","object":"chat.completion.chunk","created":1734567890,"model":"qwen3-8b.gguf","choices":[{"index":0,"delta":{"reasoning_content":"Lire le mémo."},"finish_reason":null}],"usage":null,"system_fingerprint":"b9000-example"}
+
+data: {"id":"chatcmpl-fixture","object":"chat.completion.chunk","created":1734567890,"model":"qwen3-8b.gguf","choices":[{"index":0,"delta":{"tool_calls":[{"function":{"arguments":"{\"path\":","name":"read"},"index":0,"id":"call_llama","type":"function"}]},"finish_reason":null}],"usage":null,"system_fingerprint":"b9000-example"}
+
+data: {"id":"chatcmpl-fixture","object":"chat.completion.chunk","created":1734567890,"model":"qwen3-8b.gguf","choices":[{"index":0,"delta":{"tool_calls":[{"function":{"arguments":"\"mémo.txt\"}"},"index":0}]},"finish_reason":null}],"usage":null,"system_fingerprint":"b9000-example"}
+
+data: {"id":"chatcmpl-fixture","object":"chat.completion.chunk","created":1734567890,"model":"qwen3-8b.gguf","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":45,"completion_tokens":19,"total_tokens":64},"system_fingerprint":"b9000-example"}
+
+data: [DONE]
+
+: end of stream

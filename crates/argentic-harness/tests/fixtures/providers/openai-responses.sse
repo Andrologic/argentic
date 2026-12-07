@@ -1,0 +1,31 @@
+event: response.created
+data: {"type":"response.created","sequence_number":0,"response":{"id":"resp_fixture","object":"response","model":"gpt-5.4","status":"in_progress","output":[]}}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","sequence_number":1,"output_index":0,"item":{"id":"rs_fixture","type":"reasoning","summary":[]}}
+
+event: response.reasoning_summary_text.delta
+data: {"type":"response.reasoning_summary_text.delta","sequence_number":2,"output_index":0,"item_id":"rs_fixture","summary_index":0,"delta":"Lire le mémo."}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","sequence_number":3,"output_index":0,"item":{"id":"rs_fixture","type":"reasoning","summary":[{"type":"summary_text","text":"Lire le mémo."}],"encrypted_content":"Zml4dHVyZQ=="}}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","sequence_number":4,"output_index":1,"item":{"id":"fc_fixture","type":"function_call","call_id":"call_response","name":"read","arguments":"","status":"in_progress"}}
+
+event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","sequence_number":5,"output_index":1,"item_id":"fc_fixture","delta":"{\"path\":"}
+
+event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","sequence_number":6,"output_index":1,"item_id":"fc_fixture","delta":"\"mémo.txt\"}"}
+
+event: response.function_call_arguments.done
+data: {"type":"response.function_call_arguments.done","sequence_number":7,"output_index":1,"item_id":"fc_fixture","arguments":"{\"path\":\"mémo.txt\"}"}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","sequence_number":8,"output_index":1,"item":{"id":"fc_fixture","type":"function_call","call_id":"call_response","name":"read","arguments":"{\"path\":\"mémo.txt\"}","status":"completed"}}
+
+event: response.completed
+data: {"type":"response.completed","sequence_number":9,"response":{"id":"resp_fixture","object":"response","model":"gpt-5.4","status":"completed","output":[{"id":"rs_fixture","type":"reasoning","summary":[{"type":"summary_text","text":"Lire le mémo."}],"encrypted_content":"Zml4dHVyZQ=="},{"id":"fc_fixture","type":"function_call","call_id":"call_response","name":"read","arguments":"{\"path\":\"mémo.txt\"}","status":"completed"}],"usage":{"input_tokens":1260,"input_tokens_details":{"cached_tokens":1024},"output_tokens":21,"output_tokens_details":{"reasoning_tokens":8},"total_tokens":1281}}}
+
+: end of stream

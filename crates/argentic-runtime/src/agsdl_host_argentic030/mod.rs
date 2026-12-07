@@ -908,6 +908,7 @@ fn provider_failure(
         ProviderError::Invalid(_) => "returned an invalid request or response".into(),
         ProviderError::ContextWindowExceeded
         | ProviderError::Stream { .. }
+        | ProviderError::Interrupted { .. }
         | ProviderError::TurnTimeout
         | ProviderError::RequestLimit
         | ProviderError::ResponseTooLarge => error.to_string(),

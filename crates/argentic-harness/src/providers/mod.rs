@@ -10,7 +10,7 @@ mod http;
 mod openai_responses;
 mod reasoning;
 pub use anthropic_messages::AnthropicMessages;
-pub use chat_completions::ChatCompletions;
+pub use chat_completions::{ChatCompletions, ReasoningReplay};
 pub use http::HttpClient;
 pub use openai_responses::OpenAiResponses;
 pub use reasoning::{reasoning_capability, ReasoningCapability};
@@ -414,6 +414,11 @@ pub enum ProviderError {
     Http { status: u16, message: String },
     #[error("Provider stream HTTP {status}: {message}")]
     Stream { status: u16, message: &'static str },
+    #[error("Provider stream interrupted: {message}")]
+    Interrupted {
+        retryable: bool,
+        message: &'static str,
+    },
     #[error("Provider turn deadline exceeded")]
     TurnTimeout,
     #[error("Provider request budget exhausted")]
@@ -425,6 +430,15 @@ pub enum ProviderError {
 }
 
 pub type ProviderStream = BoxStream<'static, Result<Chunk, ProviderError>>;
+
+impl ProviderError {
+    fn interrupted(message: &'static str) -> Self {
+        Self::Interrupted {
+            retryable: true,
+            message,
+        }
+    }
+}
 
 /// The stream and request future own their IO. Dropping either must shut down
 /// local work. Implementations must not spawn detached work.
