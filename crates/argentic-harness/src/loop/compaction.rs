@@ -417,7 +417,7 @@ fn loaded_skill_exchanges(messages: &[Message]) -> Vec<Range<usize>> {
             if call.name != crate::tools::SKILL {
                 continue;
             }
-            let Ok(arguments) = serde_json::from_str::<serde_json::Value>(&call.arguments) else {
+            let Ok(arguments) = crate::json::value(&call.arguments) else {
                 continue;
             };
             let Some(name) = arguments["name"]
@@ -427,7 +427,7 @@ fn loaded_skill_exchanges(messages: &[Message]) -> Vec<Range<usize>> {
                 continue;
             };
             if matches!(messages.get(index + 1 + offset), Some(Message::Tool { call_id, content })
-                if call_id == &call.id && serde_json::from_str::<serde_json::Value>(content)
+                if call_id == &call.id && crate::json::value(content)
                     .is_ok_and(|page| page["text"].is_string()))
             {
                 protect |= loaded.insert(name.to_owned());

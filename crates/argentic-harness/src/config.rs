@@ -64,6 +64,16 @@ const SHELL_EXCLUDES: &[&str] = &[
 ];
 
 #[derive(Clone, Debug)]
+#[cfg_attr(
+    not(any(
+        all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ),
+        all(target_os = "macos", target_arch = "aarch64")
+    )),
+    allow(dead_code, reason = "Only supported shell sandboxes read these limits")
+)]
 pub(crate) struct ShellSettings {
     pub stage_entries: usize,
     pub stage_bytes: u64,

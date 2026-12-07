@@ -14,7 +14,6 @@ use super::{
         ResultMetadata, RouteSource, RouteTarget, SourceKind,
     },
 };
-use serde::Serialize;
 type Result<T> = std::result::Result<T, Failure>;
 
 /// The existing TS CapturedContent030.resolveSource contract. Implementations
@@ -28,28 +27,17 @@ pub(crate) struct CapturedContent<'a> {
     pub(crate) run_input: Option<&'a Value>,
     pub(crate) resolve_source: Option<&'a mut dyn CapturedSource>,
 }
-#[derive(Clone, Debug, Serialize)]
-#[serde(
-    tag = "kind",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase"
-)]
+#[derive(Clone, Debug)]
 pub(crate) enum SelectedValue {
     Inline {
         value_json: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
         media_type: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        metadata: Option<ResultMetadata>,
     },
     File {
         source_json: String,
-        media_type: String,
-        metadata: ResultMetadata,
     },
 }
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug)]
 pub(crate) struct ResolvedMessage {
     pub(crate) message_json: String,
     pub(crate) prompt_provenance: PromptProvenance,
@@ -150,15 +138,12 @@ pub(crate) fn select_value(
                     ("uri", string(uri)),
                     ("mediaType", string(&entry.media_type)),
                 ])),
-                media_type: entry.media_type.clone(),
-                metadata: entry.clone(),
             });
         }
     }
     Ok(SelectedValue::Inline {
         value_json: exact::encode(&value),
         media_type: result.as_ref().map(|entry| entry.media_type.clone()),
-        metadata: result,
     })
 }
 pub(crate) fn instruction_authority(

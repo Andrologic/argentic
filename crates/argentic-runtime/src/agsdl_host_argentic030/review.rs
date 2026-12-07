@@ -432,7 +432,7 @@ impl ModelReviewer {
                 event["reason"] = json!(reason);
             }
             let receipt = self.events.emit(event, cancel).await?;
-            let receipt: Value = serde_json::from_str(&receipt.receipt_json)?;
+            let receipt: Value = argentic_core::durable_json::value(&receipt.receipt_json)?;
             if receipt["decision"]["kind"] != "waiting" || cancel.is_cancelled() {
                 return respond(None).await;
             }

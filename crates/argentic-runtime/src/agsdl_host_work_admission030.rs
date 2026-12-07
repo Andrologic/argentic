@@ -76,7 +76,7 @@ impl AttestedWorkPolicy030 {
         let work = &prepared.work;
         let registry: serde_json::Value = serde_json::from_str(&work.registry_json)?;
         qualified_observation030(&registry, &work.agent, &work.agent_harness, adapter_id)?;
-        let contract: serde_json::Value = serde_json::from_str(&work.inputs.contract_json)?;
+        let contract = argentic_core::durable_json::value(&work.inputs.contract_json)?;
         if (contract["planFirst"] == "ask") != enforce_plan_lock {
             return Err(failure(
                 "HARNESS_CAPABILITY",
@@ -176,7 +176,7 @@ impl AttestedWorkPolicy030 {
                     && entry.get("qualified").and_then(serde_json::Value::as_bool) == Some(true)
             })
             .count();
-        let contract: serde_json::Value = serde_json::from_str(&work.inputs.contract_json)?;
+        let contract = argentic_core::durable_json::value(&work.inputs.contract_json)?;
         if work.agent_harness != "example"
             || matches != 1
             || contract.get("completionCheck") != Some(&serde_json::Value::Null)
@@ -577,7 +577,8 @@ impl PolicyLeases030 {
         };
         let inputs = agent_inputs(capture, &engine_work, agent, &self.project_id)?;
         let capture_sha256 = format!("{:x}", Sha256::digest(serde_json::to_vec(capture)?));
-        let document: serde_json::Value = serde_json::from_str(&capture.authored_source)?;
+        let document: serde_json::Value =
+            argentic_core::durable_json::value(&capture.authored_source)?;
         let agent_harness = document
             .get("agents")
             .and_then(|v| v.get(agent))
@@ -613,7 +614,7 @@ fn agent_inputs(
         return Err(failure("CORRELATION", "capture", "Agent source differs"));
     }
     validate_json(&capture.authored_source)?;
-    let document: serde_json::Value = serde_json::from_str(&capture.authored_source)?;
+    let document: serde_json::Value = argentic_core::durable_json::value(&capture.authored_source)?;
     let value = document
         .get("agents")
         .and_then(serde_json::Value::as_object)
@@ -804,7 +805,7 @@ pub(crate) async fn prepare_effective_agent_work030(
     Ok(PreparedEffectiveAgentWork030 {
         work,
         policy,
-        document: serde_json::from_str(&capture.authored_source)?,
+        document: argentic_core::durable_json::value(&capture.authored_source)?,
         document_location: crate::capture::captured_document_location(capture)?,
     })
 }

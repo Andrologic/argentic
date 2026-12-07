@@ -245,7 +245,7 @@ impl CompileBroker {
             &authored_source,
             &registry,
             registry_bytes,
-            &serde_json::from_str(&result_json)?,
+            &argentic_core::durable_json::value(&result_json)?,
             &budget,
         )?;
         Ok(CompileReceipt {
@@ -291,7 +291,7 @@ impl CompileBroker {
             ));
         }
         validate_json(&result_json)?;
-        let result: Value = serde_json::from_str(&result_json)?;
+        let result: Value = argentic_core::durable_json::value(&result_json)?;
         let mut queue = self.queue.lock().expect("compiler queue");
         let job = queue
             .pending
@@ -590,7 +590,7 @@ fn validate_result(
                 budget
                     .json_input(authored_source.as_bytes(), "/source")
                     .map_err(native_limit)?;
-                let authored: Value = serde_json::from_str(authored_source)?;
+                let authored: Value = argentic_core::durable_json::value(authored_source)?;
                 let captured = result
                     .get("capturedRegistryJson")
                     .and_then(Value::as_str)

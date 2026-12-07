@@ -334,7 +334,7 @@ impl McpAnswer030 {
 
 impl crate::agsdl_host_human030::QuestionValidator030 for McpAnswer030 {
     fn validate(&self, _: &Value, answer: &str) -> Result<()> {
-        let value: serde_json::Value = serde_json::from_str(answer)?;
+        let value: serde_json::Value = argentic_core::durable_json::value(answer)?;
         if !matches!(
             value["action"].as_str(),
             Some("accept" | "decline" | "cancel")
@@ -427,7 +427,7 @@ impl crate::agsdl_host_calls::HostPort for CallHumans030 {
                 "MCP question exceeds 65536 bytes",
             ));
         }
-        let request: Value = serde_json::from_str(raw)
+        let request = argentic_core::durable_json::value(raw)
             .map_err(|e| crate::agsdl_host_calls::CallError::transport(e.to_string()))?;
         if request["method"] != "elicitation/create"
             || request["params"]["mode"]

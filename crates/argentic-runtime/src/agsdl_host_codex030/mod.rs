@@ -17,8 +17,9 @@ pub(crate) fn output_schema030() -> Value {
 
 /// Expose the result tool's public arguments, not the host's controller state.
 fn result_instructions030(contract_json: &str) -> HostResult<String> {
-    let contract: Value = serde_json::from_str(contract_json)?;
-    let agent: Value = serde_json::from_str(required(&contract, "agentJson")?.as_str())?;
+    let contract: Value = argentic_core::durable_json::value(contract_json)?;
+    let agent: Value =
+        argentic_core::durable_json::value(required(&contract, "agentJson")?.as_str())?;
     let requirements = json!({
         "results": agent.get("results").cloned().unwrap_or_else(|| json!({})),
         "choices": contract["choices"],
@@ -184,7 +185,7 @@ impl CodexExecutor030 {
         });
         self
     }
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn test_thread_references(
         &self,
     ) -> std::sync::Weak<Mutex<BTreeMap<(String, String), String>>> {
@@ -718,7 +719,7 @@ impl CodexExecutor030 {
         cancel: CancellationToken,
     ) -> HostResult<()> {
         let plan: FlowPlan030 = serde_json::from_str(&work.capture.compiled_plan_json)?;
-        let document: Value = serde_json::from_str(&plan.document_json)?;
+        let document: Value = argentic_core::durable_json::value(&plan.document_json)?;
         let private: Value = serde_json::from_str(&work.capture.private_capture_json)?;
         let scope: Value = serde_json::from_str(
             private["callScopeJson"]
@@ -762,9 +763,9 @@ impl CodexExecutor030 {
             work.effect.identity.system_start_id.clone(),
             instance.clone(),
         );
-        let mut input: Value = serde_json::from_str(input_json)?;
+        let mut input: Value = argentic_core::durable_json::value(input_json)?;
         let mut message: Value = match message_json {
-            Some(raw) => serde_json::from_str(raw)?,
+            Some(raw) => argentic_core::durable_json::value(raw)?,
             None => Value::Null,
         };
         let mut declaration: Value = if let Some(address) = step {
@@ -773,7 +774,7 @@ impl CodexExecutor030 {
                 .iter()
                 .find(|entry| &entry.address == address)
                 .ok_or_else(|| missing("step"))?;
-            serde_json::from_str(&entry.declaration_json)?
+            argentic_core::durable_json::value(&entry.declaration_json)?
         } else {
             Value::Null
         };
@@ -974,6 +975,8 @@ impl CodexExecutor030 {
         let mut current_thread = None;
         // Keep correlation alive when cancellation drops the session future.
         let mut pending_steer = PendingSteer030::default();
+        #[cfg(test)]
+        let interrupt_observer = steer.as_ref().and_then(|context| context.operator.clone());
         let mut result = tokio::select! {
             biased;
             _ = cancel.cancelled() => Ok(()),
@@ -996,23 +999,27 @@ impl CodexExecutor030 {
         if cancel.is_cancelled() && !pending_steer.turn_ended_while_counted {
             if let (Some(thread), Some(turn)) = (&current_thread, &current_turn) {
                 let params = json!({"threadId":thread,"turnId":turn});
-                if current_steer && pending_steer.delivery.is_some() {
+                let drain_steer = current_steer && pending_steer.delivery.is_some();
+                let interrupt = async {
+                    #[cfg(test)]
+                    let observed = interrupt_observer.as_ref().map(|_| params.clone());
+                    let request = client.begin_request("turn/interrupt", params).await?;
+                    #[cfg(test)]
+                    if let (Some(operator), Some(observed)) = (&interrupt_observer, observed) {
+                        operator.test_interrupt_sent(observed).await;
+                    }
+                    if !drain_steer {
+                        client.response(request).await?;
+                    }
+                    Ok::<_, crate::persistence::dto::EngineFailure>(())
+                };
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(1), interrupt).await;
+                if drain_steer {
                     // Keep one reader for both RPCs. A steer response or
                     // receipt can precede the interrupt response.
-                    let _ = tokio::time::timeout(
-                        std::time::Duration::from_secs(1),
-                        client.begin_request("turn/interrupt", params),
-                    )
-                    .await;
                     let _ = pending_steer
                         .drain(&mut client, thread, turn, &mut steer.as_mut())
                         .await;
-                } else {
-                    let _ = tokio::time::timeout(
-                        std::time::Duration::from_secs(1),
-                        client.request("turn/interrupt", params),
-                    )
-                    .await;
                 }
             }
         }
@@ -1230,7 +1237,7 @@ impl CodexExecutor030 {
                         let deadline = delivery.deadline();
                         let prepare = async {
                             let FlowEffectKind030::Steer { message_json, sender, .. } = &delivery.effect().kind else { return Err(missing("steer")); };
-                            let mut message: Value = serde_json::from_str(message_json)?;
+                            let mut message: Value = argentic_core::durable_json::value(message_json)?;
                             if let Some(sources) = steer.as_mut().unwrap().sources.as_mut() {
                                 sources.message(&mut message, "/message").await?;
                             }
@@ -1589,7 +1596,7 @@ impl CodexExecutor030 {
                     &mut steer,
                 )
                 .await?;
-                let decision: Value = serde_json::from_str(&receipt.receipt_json)?;
+                let decision: Value = argentic_core::durable_json::value(&receipt.receipt_json)?;
                 plan_presented = decision["decision"]["kind"] == "planAccepted";
             }
             for body in deferred_text {
@@ -1639,7 +1646,7 @@ impl CodexExecutor030 {
                 )
                 .await?
             };
-            let receipt: Value = serde_json::from_str(&decision.receipt_json)?;
+            let receipt: Value = argentic_core::durable_json::value(&decision.receipt_json)?;
             match receipt["decision"]["kind"].as_str() {
                 Some("accepted" | "stopping" | "finished") => {
                     if let Some(context) = steer.as_mut() {
@@ -2111,6 +2118,9 @@ for line in sys.stdin:
        pass
       else:
        raise AssertionError('MCP admission remained open after budget expiry')
+      # Model a peer that is too busy to read its stdin during the interrupt grace.
+      import threading
+      threading.Event().wait()
    if envelope.pop('_waitForSteer', False):
     pending_envelope=envelope
     continue
@@ -2155,6 +2165,7 @@ for line in sys.stdin:
    print(json.dumps({'method':'turn/completed','params':{'threadId':thread,'turn':{'id':'turn1','status':'failed','error':error}}}),flush=True)
    continue
  if method=='turn/start' and mode.startswith('steer'):
+  open(sys.argv[4]+'.active-'+str(count),'w').close()
   print(json.dumps({'method':'item/completed','params':{'threadId':'thread','turnId':'turn'+str(count),'item':{'id':'early'+str(count),'type':'agentMessage','phase':'commentary','text':'Starting'}}}),flush=True)
   if mode in ('steer-content-040','steer-oversized-040'):
    while not os.path.isfile(sys.argv[4]): time.sleep(0.005)
@@ -2730,7 +2741,7 @@ for line in sys.stdin:
                 events,
             )
             .await;
-            let receipt: Value = serde_json::from_str(&receipt.receipt_json).unwrap();
+            let receipt: Value = argentic_core::durable_json::value(&receipt.receipt_json).unwrap();
             if mode == "exhausted" {
                 assert_eq!(receipt["decision"]["kind"], "stopping");
                 assert_eq!(receipt["decision"]["code"], "OUTPUT_INVALID");
@@ -3075,6 +3086,7 @@ for line in sys.stdin:
         use crate::agsdl_host_flow030::FlowWorkAttempt030;
         use crate::persistence::flow030::{FlowEffect030, WorkRef030};
         use crate::tasks::StreamTasks;
+        const WAIT: std::time::Duration = std::time::Duration::from_secs(10);
         for mode in [
             "steer",
             "steer-uncertain",
@@ -3153,7 +3165,7 @@ for line in sys.stdin:
                     crate::agsdl_host_steer030::SteerGate030::new(
                         Arc::new(tokio::sync::Mutex::new(())),
                         pool.clone(),
-                        tokio::time::Instant::now() + std::time::Duration::from_secs(2),
+                        tokio::time::Instant::now() + WAIT,
                     )
                 })
             };
@@ -3241,7 +3253,24 @@ for line in sys.stdin:
                     let _ = done.send(outcome);
                 })
                 .unwrap();
-            let receipt = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let active_turn = |turn| {
+                let marker = wire.with_extension(format!("active-{turn}"));
+                async move {
+                    tokio::time::timeout(WAIT, async {
+                        while !marker.is_file() {
+                            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| panic!("{mode}: fake Codex did not start turn {turn}"));
+                }
+            };
+            if steer_pool.is_some() {
+                // Start the delivery deadline once the peer has acknowledged
+                // its turn. Process startup is outside this protocol window.
+                active_turn(1).await;
+            }
+            let receipt = tokio::time::timeout(WAIT, async {
                 let (receipt, ()) = tokio::join!(sender.deliver_with_gate(&effect, &attempt, new_gate()), async {
                     if mode == "steer-stop-040" {
                         let mut buffered = effect.clone();
@@ -3268,8 +3297,9 @@ for line in sys.stdin:
             if mode == "steer-correction-040" {
                 let mut followup = effect;
                 followup.id = "steer-followup".into();
+                active_turn(2).await;
                 let second = tokio::time::timeout(
-                    std::time::Duration::from_secs(10),
+                    WAIT,
                     sender.deliver_with_gate(&followup, &attempt, new_gate()),
                 )
                 .await

@@ -168,6 +168,65 @@ mod tests {
     use crate::argentic_core::{native_json::Decoder, resource::MAX_WORK_OUTPUT_DEPTH};
 
     #[test]
+    fn replays_a_stored_work_event_with_literal_private_keys() {
+        use serde_json::json;
+
+        let owner = json!({
+            "systemStartId":"test","activationId":"work",
+            "agentInstanceId":"instance","ownerEpoch":"epoch"
+        });
+        // The extra fields are retained in the journal and ignored by the
+        // visible-text transition. The receipt is the pre-upgrade encoding.
+        let first = json!({
+            "owner":owner,"eventId":"first",
+            "event":{"kind":"visibleText","messageId":"msg","textParts":["Working"],
+                "$serde_json::private::RawValue":[{"$serde_json::private::RawValue":null}]}
+        });
+        let input = json!({
+            "context":{"owner":{"systemStartId":"test","ownerEpoch":"epoch"},
+                       "work":{"systemStartId":"test","activationId":"work","agentInstanceId":"instance"}},
+            "contractJson":r#"{"version":"macro-agsdl-agent-work/030","agentJson":"{}","choices":null,"instructionsByChoice":{},"defaultInstructions":"none","maxCorrections":"2","completionCheck":null,"timeoutMs":null,"answerTimeoutMs":null,"planFirst":null}"#,
+            "optionsJson":r#"{"checkTimeoutMs":"1000","maxCheckOutputBytes":4096,"enforcedPlanLock":false}"#,
+            "stateJson":r#"{"format":"macro-agsdl-work-journal/1","events":[]}"#,
+            "expectedRevision":"0","eventId":"first","eventJson":first.to_string()
+        });
+        let work = |envelope: &serde_json::Value| {
+            serde_json::from_str::<serde_json::Value>(
+                &crate::calculation::work(&envelope.to_string(), |raw| Ok(raw.to_owned())).unwrap(),
+            )
+            .unwrap()
+        };
+        // Build the historical receipt without the two ignored members, then
+        // restore the literal event bytes that the old engine could persist.
+        let mut baseline = input.clone();
+        let mut baseline_event = first.clone();
+        baseline_event["event"]
+            .as_object_mut()
+            .unwrap()
+            .remove("$serde_json::private::RawValue");
+        baseline["eventJson"] = json!(baseline_event.to_string());
+        let baseline = work(&baseline);
+        let mut replay = input;
+        replay["stateJson"] = json!(json!({
+            "format":"macro-agsdl-work-journal/1",
+            "events":[{"eventJson":first.to_string(),"receiptJson":baseline["receiptJson"]}]
+        })
+        .to_string());
+        replay["expectedRevision"] = json!("1");
+        replay["eventId"] = json!("second");
+        replay["eventJson"] = json!(json!({
+            "owner":owner,"eventId":"second",
+            "event":{"kind":"visibleText","messageId":"msg2","textParts":["Done"]}
+        })
+        .to_string());
+        let replayed = work(&replay);
+        let state: serde_json::Value =
+            serde_json::from_str(replayed["stateJson"].as_str().unwrap()).unwrap();
+        assert_eq!(state["events"].as_array().unwrap().len(), 2);
+        assert_eq!(state["events"][0]["eventJson"], first.to_string());
+    }
+
+    #[test]
     fn journal_refuses_a_deep_result_accepted_before_the_depth_bound() {
         let decoder = Decoder(|raw| Ok(raw.to_owned()));
         let parse = |raw: &str| decoder.parse(&Text::from(raw)).unwrap();

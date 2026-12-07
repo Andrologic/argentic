@@ -26,6 +26,7 @@ fn executable_in_path(name: &str, path: &OsStr) -> io::Result<Option<PathBuf>> {
     Ok(None)
 }
 
+#[cfg(any(unix, test))]
 fn reported_version(output: &[u8]) -> Option<String> {
     let text = std::str::from_utf8(output).ok()?.trim();
     let version = semver::Version::parse(text).ok()?;

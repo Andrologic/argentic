@@ -60,10 +60,8 @@ pub struct Limit {
 impl Limit {
     pub fn parse(json: &str) -> Option<Self> {
         let s = json.trim();
-        if !serde_json::from_str::<serde_json::Value>(s)
-            .ok()?
-            .is_number()
-            || s.starts_with('-')
+        if !s.as_bytes().first().is_some_and(u8::is_ascii_digit)
+            || serde_json::from_str::<serde_json::Number>(s).is_err()
         {
             return None;
         }
@@ -109,6 +107,12 @@ impl Limit {
         }
         Ordering::Equal
     }
+}
+
+#[test]
+fn limits_require_a_numeric_token() {
+    assert!(Limit::parse(" 1e30 ").is_some());
+    assert!(Limit::parse(r#"{"$serde_json::private::Number":"100"}"#).is_none());
 }
 pub fn exceeds(counter: &str, limit: &Option<String>) -> bool {
     limit

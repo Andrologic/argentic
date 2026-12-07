@@ -95,8 +95,8 @@ pub(crate) async fn claim_check030(
         decision.state_json == current && decision.check.as_ref() == Some(check),
         "Check revision differs",
     )?;
-    let request: serde_json::Value = serde_json::from_str(&check.invocation_json)?;
-    let contract: serde_json::Value = serde_json::from_str(&bound.contract_json)?;
+    let request = argentic_core::durable_json::value(&check.invocation_json)?;
+    let contract = argentic_core::durable_json::value(&bound.contract_json)?;
     let options: serde_json::Value = serde_json::from_str(&bound.options_json)?;
     require(
         request["command"] == contract["completionCheck"]["command"]
@@ -722,7 +722,7 @@ async fn commit_tx(
             .execute(&mut *db)
             .await?;
     }
-    let event: serde_json::Value = serde_json::from_str(&ticket.input.event_json)?;
+    let event = argentic_core::durable_json::value(&ticket.input.event_json)?;
     if event["event"]["kind"] == "checkEnded" && event["event"]["physicalState"] == "ended" {
         let changed = sqlx::query("UPDATE engine_flow030_work_checks SET status='ended' WHERE system_id=? AND invocation_id=? AND activation_id=? AND check_id=? AND status='uncertain'")
             .bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(&ticket.input.context.work.activation_id)
@@ -882,7 +882,7 @@ fn accepted_terminal030(
         "Joined work attribution differs",
     )?;
     crate::agsdl_host_work::reserved_check030(&ticket.input.context, &decision.receipt_json)?;
-    let receipt: serde_json::Value = serde_json::from_str(&decision.receipt_json)?;
+    let receipt = argentic_core::durable_json::value(&decision.receipt_json)?;
     let verdict = receipt
         .get("decision")
         .ok_or_else(|| denied("Work decision is absent"))?;
@@ -999,7 +999,7 @@ async fn transition_inner(
         host.flow030()
             .operator_test_yield("work.join.reserved")
             .await;
-    } else if serde_json::from_str::<serde_json::Value>(&input.event_json)?["event"]["kind"]
+    } else if argentic_core::durable_json::value(&input.event_json)?["event"]["kind"]
         == "planPresented"
     {
         host.flow030()
@@ -1035,7 +1035,7 @@ async fn transition_inner(
         receipt_json: output.receipt_json,
         check,
     };
-    let receipt: serde_json::Value = serde_json::from_str(&decision.receipt_json)?;
+    let receipt = argentic_core::durable_json::value(&decision.receipt_json)?;
     let decision_kind = receipt
         .pointer("/decision/kind")
         .and_then(serde_json::Value::as_str);

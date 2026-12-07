@@ -554,7 +554,7 @@ impl CallTransport030 for NativeCallTransport030 {
 
 pub(crate) enum StartedTransport {
     Command(
-        crate::process::ContainedBackgroundProcess,
+        Box<crate::process::ContainedBackgroundProcess>,
         Box<SandboxPolicy>,
     ),
     Mcp(Box<raw_mcp::Session>),
@@ -577,10 +577,13 @@ fn start_transport(
                     &grant.environment,
                 )
                 .map_err(transport::CallError::transport)?;
-            Ok(StartedTransport::Command(child, Box::new(grant.sandbox)))
+            Ok(StartedTransport::Command(
+                Box::new(child),
+                Box::new(grant.sandbox),
+            ))
         }
         PreparedCall030::Mcp { server, .. } => {
-            let document: Value = serde_json::from_str(&capture.authored_source)
+            let document: Value = argentic_core::durable_json::value(&capture.authored_source)
                 .map_err(|_| transport::CallError::transport("MCP document is invalid"))?;
             if let Some(url) = document["mcpServers"][server]["url"].as_str() {
                 let remote = remote_mcp(config, capture, server, url)?;
@@ -721,7 +724,7 @@ pub(crate) fn mcp_server(
     server: &str,
 ) -> transport::Result<raw_mcp::CapturedServer> {
     let project = retained_mcp(config, capture, server)?;
-    let document: Value = serde_json::from_str(&capture.authored_source)
+    let document: Value = argentic_core::durable_json::value(&capture.authored_source)
         .map_err(|e| transport::CallError::transport(e.to_string()))?;
     let command = document["mcpServers"][server]["command"]
         .as_array()
@@ -848,7 +851,7 @@ pub(crate) async fn run_transport(
         StartedTransport::RemoteMcp(_) => unreachable!(),
         StartedTransport::Command(child, policy) => {
             let (receipt, failure, evidence) =
-                transport::run_command(child, &policy, control, None).await;
+                transport::run_command(*child, &policy, control, None).await;
             let event = receipt.map(|r| CallEvent030::CommandReceipt {
                 stdout: r.stdout,
                 stderr: r.stderr,

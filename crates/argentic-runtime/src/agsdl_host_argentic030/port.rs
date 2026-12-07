@@ -201,7 +201,7 @@ impl WorkPort for Port {
             .emit(payload.clone(), cancel)
             .await
             .map_err(port_error)?;
-        let mut receipt: Value = serde_json::from_str(&receipt.receipt_json)
+        let mut receipt: Value = argentic_core::durable_json::value(&receipt.receipt_json)
             .map_err(|_| port_error(missing("planReceipt")))?;
         if needs_approval && receipt["decision"]["kind"] == "planWaiting" {
             let lock = self
@@ -231,7 +231,7 @@ impl WorkPort for Port {
                     )
                     .await
                     .map_err(port_error)?;
-                serde_json::from_str(&receipt.receipt_json)
+                argentic_core::durable_json::value(&receipt.receipt_json)
                     .map_err(|_| port_error(missing("planReceipt")))?
             };
         }
@@ -269,7 +269,7 @@ impl WorkPort for Port {
             )
             .await
             .map_err(port_error)?;
-        let receipt: Value = serde_json::from_str(&receipt.receipt_json)
+        let receipt: Value = argentic_core::durable_json::value(&receipt.receipt_json)
             .map_err(|_| port_error(missing("receipt")))?;
         // A stop recorded for this event (the host's OUTPUT_LIMIT guard, the
         // controller's own limit) ends the attempt before the message's
@@ -296,7 +296,7 @@ impl WorkPort for Port {
             else {
                 return Err(missing("steer"));
             };
-            let mut message: Value = serde_json::from_str(message_json)?;
+            let mut message: Value = argentic_core::durable_json::value(message_json)?;
             self.0
                 .sources
                 .lock()
@@ -425,7 +425,7 @@ impl WorkPort for Port {
             .emit(event, cancel)
             .await
             .map_err(port_error)?;
-        let receipt: Value = serde_json::from_str(&receipt.receipt_json)
+        let receipt: Value = argentic_core::durable_json::value(&receipt.receipt_json)
             .map_err(|_| port_error(missing("receipt")))?;
         let decision = &receipt["decision"];
         Ok(

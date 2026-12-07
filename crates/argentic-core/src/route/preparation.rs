@@ -92,12 +92,6 @@ fn remap(e: Error, codes: &[&str]) -> Error {
         e => e,
     }
 }
-fn serialize(v: &impl serde::Serialize) -> Value {
-    // These integrated DTOs contain exact JSON in strings, not native numbers.
-    // Convert through their explicit serialized contract using the caller's codec
-    // only in prepare below; this helper returns its text.
-    s(serde_json::to_string(v).expect("pure route DTO"))
-}
 pub(crate) fn prepare_flow_route(
     input: &Value,
     content: &mut CapturedOccurrences,
@@ -347,7 +341,7 @@ fn prepare(
     let document_json = txt(get(&plan, "documentJson"))?;
     let document = exact::decode(document_json)?;
     let document_object = exact::record(Some(&document), "")?;
-    let typed_source: RouteSource = c::dto(source)?;
+    let typed_source = RouteSource::from_native(source)?;
     // Every fan-out item and selected message value comes from this output.
     if json_depth(&typed_source.output_json) >= MAX_SOURCE_JSON_DEPTH {
         return depth_limit("Route source output");
@@ -586,7 +580,7 @@ fn prepare(
                 }
             }
             let prompt = if let Some((resolved, _)) = &resolved {
-                decoder.parse(c::text(&serialize(&resolved.prompt_provenance))?)?
+                decoder.parse(&native::Text::from(resolved.prompt_provenance.to_json()))?
             } else {
                 o([("kind", s("none"))])
             };

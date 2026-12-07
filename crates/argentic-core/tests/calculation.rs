@@ -1,4 +1,5 @@
 use argentic_core::calculation;
+use proptest::prelude::*;
 use serde_json::{json, Value};
 
 fn number(raw: &str) -> Result<String, String> {
@@ -117,6 +118,58 @@ fn fanout_preparation_delivers_each_item_once() {
         assert_eq!(item["occurrence"]["itemIndex"], index.to_string());
         let message: Value = serde_json::from_str(item["messageJson"].as_str().unwrap()).unwrap();
         assert_eq!(message["item"], "xxxx");
+    }
+}
+
+#[test]
+fn fanout_limit_uses_exact_integers_and_attributes_operand_failures() {
+    for (items, max, expected) in [
+        (json!([1, 2, 3]), "30e-1", None),
+        (json!([1, 2, 3]), "2", Some("FANOUT_LIMIT")),
+        (json!([1, 2, 3]), "1e1000000000", None),
+        (json!(3), "30e-1", Some("OPERAND")),
+    ] {
+        let output = json!({"text":"","results":{"items":items}});
+        let mut input: Value = serde_json::from_str(&fanout_input(&output)).unwrap();
+        let mut plan: Value = serde_json::from_str(input["planJson"].as_str().unwrap()).unwrap();
+        plan["routes"][0]["declarationJson"] = json!(format!(
+            r#"{{"step":"worker","each":["results","items"],"max":{max}}}"#
+        ));
+        plan["routes"][0]["targets"][0]["maxJson"] = json!(max);
+        input["planJson"] = json!(plan.to_string());
+        let response = calculation::route(&input.to_string(), number).unwrap();
+        let report: Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(report["kind"], "ready", "{report}");
+        let prepared: Value = serde_json::from_str(report["resultJson"].as_str().unwrap()).unwrap();
+        if let Some(code) = expected {
+            assert_eq!(prepared["kind"], "failed", "{prepared}");
+            assert_eq!(prepared["targetOrdinal"], 0);
+            assert_eq!(prepared["error"]["code"], code);
+        } else {
+            assert_eq!(prepared["kind"], "ready", "{prepared}");
+            assert_eq!(prepared["batches"][0]["items"].as_array().unwrap().len(), 3);
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(48))]
+
+    #[test]
+    fn fanout_preserves_order_and_duplicate_exact_values(
+        values in prop::collection::vec(9_007_199_254_740_993_u64..9_007_199_254_741_009, 1..16),
+    ) {
+        let output = json!({"text":"","results":{"items":values}});
+        let (report, prepared) = prepare(&output);
+        prop_assert_eq!(&report["kind"], "ready");
+        let prepared: Value = serde_json::from_str(&prepared.unwrap()).unwrap();
+        let items = prepared["batches"][0]["items"].as_array().unwrap();
+        prop_assert_eq!(items.len(), values.len());
+        for (index, (item, expected)) in items.iter().zip(values).enumerate() {
+            prop_assert_eq!(&item["occurrence"]["itemIndex"], &index.to_string());
+            let message: Value = serde_json::from_str(item["messageJson"].as_str().unwrap()).unwrap();
+            prop_assert_eq!(&message["item"], &json!(expected));
+        }
     }
 }
 

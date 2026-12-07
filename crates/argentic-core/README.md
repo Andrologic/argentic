@@ -26,3 +26,19 @@ Run these commands from the repository root. The default Rust suites need no
 editor checkout or Bun. Editor oracle replay remains an
 explicit development feature of the runtime. See the runtime's `README.md` and
 `HOST.md` for operational use, platform limitations and native ownership.
+
+## Fuzzing
+
+The regular test suite runs 48 generated cases per property. To run the
+standalone fuzz workspace with AddressSanitizer, install `cargo-fuzz` and
+run this from `crates/argentic-core`:
+
+```sh
+for target in json_codec document_validation graph_compile; do
+  mkdir -p "fuzz/corpus/$target"
+  cargo +nightly fuzz run "$target" "fuzz/corpus/$target" "fuzz/seeds/$target" -- \
+    -max_total_time=120 -max_len=8192
+done
+```
+
+GitHub Actions also offers the manual **Argentic core fuzz** workflow.

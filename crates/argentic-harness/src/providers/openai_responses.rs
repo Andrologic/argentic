@@ -187,7 +187,7 @@ impl ResponsesEvents {
 
 impl Events for ResponsesEvents {
     fn frame(&mut self, data: &str, output: &mut VecDeque<Chunk>) -> Result<bool, DecodeError> {
-        let mut event: Value = serde_json::from_str(data).map_err(DecodeError::sse_json)?;
+        let mut event: Value = crate::json::value(data).map_err(DecodeError::sse_json)?;
         match wire_str(&event, "type")? {
             "response.output_item.added" => {
                 let index = wire_index(&event, "output_index")?;

@@ -16,6 +16,24 @@
 - Agent recovery uses the token limits reported by vLLM, SGLang, llama.cpp
   and Anthropic to lower output or compact history. Recovery summaries use
   the reported window, and Anthropic context stops retain reported usage.
+- Update `serde_json` to 1.0.157 in the three audited lockfiles for
+  RUSTSEC-2026-0649 and RUSTSEC-2026-0650. `durable_json::at_path`
+  returns a borrowed `JsonFragment`. Its `get()` method preserves
+  the original JSON bytes, including member names used internally by Serde.
+  Native work journals, submissions and route verification also accept those
+  member names literally. Materialized JSON still encodes integer `-0` as `0`,
+  preserving assembled project source hashes. Exact slices retain `-0`.
+- MCP calls, check reservations, content resolution and provider checkpoints
+  preserve literal JSON member names. Call verification requires an unresolved
+  operand to confirm an `OPERAND` failure.
+- CI runs strict Clippy on Linux, macOS and Windows. Argentic core checks exact
+  JSON, validation and routing with generated cases, with three fuzz targets
+  available in a manual CI workflow.
+- Runtime tests cover refused call launch without a Stop, and Return handoffs
+  during Stop with and without a live supervisor. Codex interrupt and steer
+  tests synchronize with the protocol, and the recycled process-group test
+  waits for the replacement process to report readiness. The short work-event
+  test checks both attachment release and durable replay.
 - File search budgets count ignore matching work and cap active rules per
   directory chain. Search notices name skipped rule files and dependency or
   cache directories. Stale pagination cursors explain how to restart the query.

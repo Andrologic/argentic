@@ -572,6 +572,7 @@ async fn budget_interrupts_turn(ask: bool) {
     .unwrap();
 
     let dispatched = arm(&f, "mcp.dispatch.wait");
+    let interrupted = arm(&f, "codex.interrupt.sent");
     let tasks = StreamTasks::default();
     let agent = executor(&f, &trace, None);
     let agent = if ask {
@@ -585,20 +586,32 @@ async fn budget_interrupts_turn(ask: bool) {
     assert!(requests(&trace, "turn/interrupt").is_empty());
     dispatched.release();
 
-    let error = tokio::time::timeout(
-        WAIT,
-        f.host
-            .flow030()
-            .supervisors
-            .wait(&f.identity.system_start_id),
-    )
-    .await
-    .unwrap()
-    .unwrap_err();
+    // The host bounds its wait for Codex to read stdin. Observe the actual
+    // flushed request instead of depending on when the fake peer logs it.
+    let joined = f
+        .host
+        .flow030()
+        .supervisors
+        .wait(&f.identity.system_start_id);
+    tokio::pin!(joined);
+    tokio::select! {
+        _ = reached(&interrupted, "codex.interrupt.sent") => (),
+        result = &mut joined => panic!("Supervisor ended before writing turn/interrupt (ask={ask}): {result:?}; requests: {:?}", requests(&trace, "turn/interrupt")),
+    }
+    let params = interrupted
+        .take_payload()
+        .expect("flushed interrupt params");
+    assert_eq!(params["turnId"], "turn1");
+    interrupted.release();
+    let error = tokio::time::timeout(WAIT, joined)
+        .await
+        .unwrap()
+        .unwrap_err();
     assert_eq!(error.code, "MCP_TERMINATION_UNCERTAIN");
-    let interrupts = requests(&trace, "turn/interrupt");
-    assert_eq!(interrupts.len(), 1);
-    assert_eq!(interrupts[0]["turnId"], "turn1");
+    assert!(
+        requests(&trace, "turn/interrupt").is_empty(),
+        "fake Codex must leave the flushed interrupt unread"
+    );
     assert_eq!(peer.calls(), [("first".into(), "blocked".into())]);
 }
 

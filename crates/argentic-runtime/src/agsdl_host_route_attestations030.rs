@@ -357,8 +357,8 @@ impl RouteAttestor030 {
         owner: &EngineOwner,
         generation: &str,
     ) -> Result<SourceKind030> {
-        let error_output: Value = serde_json::from_str(&producer.output_json)?;
-        if reference.route.kind == "error" || error_output.get("error").is_some() {
+        let error_output = argentic_core::durable_json::at_path(&producer.output_json, &["error"])?;
+        if reference.route.kind == "error" || error_output.is_some() {
             // An onError route may leave a body through an output. The selected
             // outer route is normal, but its actual producer is still a failure.
             if reference.route.kind != "error" {
@@ -537,8 +537,8 @@ impl RouteAttestor030 {
                 .bind(&producer.activation_id)
                 .fetch_one(&mut *db)
                 .await?;
-            let decision: Value = serde_json::from_str(&raw)?;
-            let receipt: Value = serde_json::from_str(
+            let decision: Value = argentic_core::durable_json::value(&raw)?;
+            let receipt: Value = argentic_core::durable_json::value(
                 decision
                     .get("receiptJson")
                     .and_then(Value::as_str)
@@ -914,7 +914,7 @@ fn transport_receipt(
             && p.pointer == usage.pointer
             && p.usage == usage.usage,
     )?;
-    let original: Value = serde_json::from_str(&usage.source_json)?;
+    let original: Value = argentic_core::durable_json::value(&usage.source_json)?;
     let expanded = if let Some(name) = original.get("ref").and_then(Value::as_str) {
         require(original.as_object().is_some_and(|o| o.len() == 1))?;
         argentic_core::durable_json::at_path(&binding.document_json, &["content", name])?
@@ -926,7 +926,7 @@ fn transport_receipt(
     };
     // Validate before decoding; keep the raw expanded source lexemes on wire.
     require(document_tokens_equal(&expanded, &expanded)?)?;
-    let value: Value = serde_json::from_str(&expanded)?;
+    let value: Value = argentic_core::durable_json::value(&expanded)?;
     Ok(json!({"sourceJson":expanded,"payload":native.payload,
         "provenance":{"captureId":p.capture_id,"sourceDigest":p.source_digest,"agent":p.agent,
             "usage":p.usage,"pointer":p.pointer,"requestedUri":value.get("uri").cloned().unwrap_or(Value::Null),

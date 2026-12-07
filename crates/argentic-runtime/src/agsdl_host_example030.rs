@@ -990,7 +990,7 @@ impl ExampleObservation030 {
     ) -> Result<serde_json::Value> {
         use sha2::{Digest, Sha256};
         if format!("{:x}", Sha256::digest(authored_source.as_bytes())) != source_sha256
-            || serde_json::from_str::<serde_json::Value>(authored_source)? != *document
+            || argentic_core::durable_json::value(authored_source)? != *document
         {
             return Err(failure(
                 "CORRELATION",

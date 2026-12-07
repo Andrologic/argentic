@@ -206,7 +206,7 @@ pub(crate) async fn execute(
             "Check workspace identity or project changed",
         ));
     }
-    let request: Value = serde_json::from_str(&check.invocation_json)?;
+    let request: Value = argentic_core::durable_json::value(&check.invocation_json)?;
     let command = request["command"]
         .as_str()
         .ok_or_else(|| failure("CORRELATION", "completionCheck", "Missing command"))?;

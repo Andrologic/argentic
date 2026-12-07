@@ -29,7 +29,7 @@ pub(crate) fn captured_work_contract030(
 ) -> Result<String> {
     use serde_json::Value;
     validate_json(snapshot.compiled_plan_json)?;
-    let plan: Value = serde_json::from_str(snapshot.compiled_plan_json)?;
+    let plan: Value = argentic_core::durable_json::value(snapshot.compiled_plan_json)?;
     if snapshot.system_start_id != work.system_start_id
         || plan.get("format").and_then(Value::as_str) != Some("macro-agsdl-compiled-plan/2")
         || snapshot.versions.snapshot != "2"
@@ -126,7 +126,6 @@ struct WorkReceipt030 {
 #[derive(Deserialize)]
 struct ReceiptDecision030 {
     kind: String,
-    check: Option<Box<serde_json::value::RawValue>>,
 }
 
 #[derive(Deserialize)]
@@ -167,7 +166,9 @@ pub(crate) fn reserved_check030(
             "Work receipt identity differs",
         ));
     }
-    match (receipt.decision.kind.as_str(), receipt.decision.check) {
+    let check = argentic_core::durable_json::at_path(receipt_json, &["decision", "check"])?
+        .filter(|raw| raw.get() != "null");
+    match (receipt.decision.kind.as_str(), check) {
         ("checkRequested", Some(raw)) => {
             let check: CheckIdentity030 = serde_json::from_str(raw.get())?;
             if check.owner != owner || check.check_id.trim().is_empty() {
@@ -615,10 +616,13 @@ mod tests {
     #[test]
     fn check_reservation_preserves_exact_json_and_rejects_foreign_owner() {
         let context = input().context;
-        let receipt = r#"{"receiptId":"work:1","owner":{"systemStartId":"run","activationId":"work","agentInstanceId":"agent","ownerEpoch":"1"},"revision":"1","decision":{"kind":"checkRequested","check":{"checkId":"check","owner":{"systemStartId":"run","activationId":"work","agentInstanceId":"agent","ownerEpoch":"1"},"candidate":{"resultsJson":"{\"n\":9007199254740993}"},"timeoutMs":"9007199254740993"}}}"#;
+        let receipt = r#"{"receiptId":"work:1","owner":{"systemStartId":"run","activationId":"work","agentInstanceId":"agent","ownerEpoch":"1"},"revision":"1","decision":{"kind":"checkRequested","check":{"checkId":"check","owner":{"systemStartId":"run","activationId":"work","agentInstanceId":"agent","ownerEpoch":"1"},"candidate":{"$serde_json::private::RawValue":1,"resultsJson":"{\"n\":9007199254740993}"},"timeoutMs":"9007199254740993"}}}"#;
         let check = reserved_check030(&context, receipt).unwrap().unwrap();
         assert_eq!(check.check_id, "check");
         assert!(check.invocation_json.contains("9007199254740993"));
+        assert!(check
+            .invocation_json
+            .contains(r#""$serde_json::private::RawValue":1"#));
         assert!(reserved_check030(
             &context,
             &receipt.replace("\"ownerEpoch\":\"1\"", "\"ownerEpoch\":\"2\"")

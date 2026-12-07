@@ -23,14 +23,14 @@ fn raw_results_keep_structured_content_deeper_than_durable_json() {
 
 #[test]
 fn raw_results_preserve_numeric_lexemes_null_and_original_error_marker() {
-    let raw = r#"{"content":[{"type":"text","text":"plain"},{"type":"image","data":"ignored"}],"isError":false,"structuredContent":{"large":9007199254740993,"exp":1e999999,"zero":-0}}"#;
+    let raw = r#"{"content":[{"type":"text","text":"plain"},{"type":"image","data":"ignored"}],"isError":false,"structuredContent":{"$serde_json::private::RawValue":{"large":9007199254740993,"exp":1e999999,"zero":-0}}}"#;
     let r = receipt(raw.into()).unwrap();
     assert!(!r.is_error);
     assert_eq!(r.text, "plain");
     assert_eq!(r.raw_result_json, raw);
     assert_eq!(
         r.structured_content_json.unwrap(),
-        r#"{"large":9007199254740993,"exp":1e999999,"zero":-0}"#
+        r#"{"$serde_json::private::RawValue":{"large":9007199254740993,"exp":1e999999,"zero":-0}}"#
     );
     assert_eq!(
         receipt(r#"{"structuredContent":null,"isError":true}"#.into())

@@ -983,7 +983,7 @@ impl Bridge {
             }
         }
         match receipt {
-            Ok(receipt) => serde_json::from_str(&receipt.raw_result_json).ok(),
+            Ok(receipt) => argentic_core::durable_json::value(&receipt.raw_result_json).ok(),
             Err(error) if stdio_delivery_timed_out(wire, &error) => {
                 session.retire_wire();
                 Some(self.retirement_result(session).await)
@@ -1076,7 +1076,8 @@ async fn handle(
     let Some(message) = body
         .as_deref()
         .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok())
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .and_then(|raw| argentic_core::durable_json::value(raw).ok())
     else {
         return StatusCode::BAD_REQUEST.into_response();
     };

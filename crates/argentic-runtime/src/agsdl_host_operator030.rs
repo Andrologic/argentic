@@ -336,6 +336,14 @@ impl AgentOperator030 {
         self.host.flow030().operator_test_yield(point).await;
     }
 
+    #[cfg(test)]
+    pub(crate) async fn test_interrupt_sent(&self, params: serde_json::Value) {
+        self.host
+            .flow030()
+            .operator_test_yield_with("codex.interrupt.sent", Some(params))
+            .await;
+    }
+
     pub async fn requested(&mut self) -> String {
         loop {
             if let Some(id) = self.commands.borrow_and_update().clone() {

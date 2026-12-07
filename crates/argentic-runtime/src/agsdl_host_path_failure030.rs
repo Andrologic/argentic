@@ -103,7 +103,7 @@ pub(super) async fn verify_preparation_origin_tx(
         require(
             serde_json::from_str::<PrepareRef030>(row.try_get("reference_json")?)? == reference,
         )?;
-        let result: Value = serde_json::from_str(row.try_get("result_json")?)?;
+        let result = argentic_core::durable_json::value(row.try_get("result_json")?)?;
         let expected = match result.get("kind").and_then(Value::as_str) {
             Some("failed") => {
                 json!({"Failed":{"target_ordinal":result["targetOrdinal"],"error":result["error"]}})
@@ -177,7 +177,7 @@ pub(super) async fn verify_preparation_origin_tx(
         let ticket: Value = serde_json::from_str(row.try_get("ticket_json")?)?;
         let decision: Value = serde_json::from_str(row.try_get("decision_json")?)?;
         let receipt_raw = string(&decision, "receiptJson")?;
-        let receipt: Value = serde_json::from_str(receipt_raw)?;
+        let receipt: Value = argentic_core::durable_json::value(receipt_raw)?;
         let activations = state
             .activations
             .iter()
@@ -286,7 +286,7 @@ fn journal_event(raw: &str) -> Verified<FlowEvent030> {
                 .ok_or(StoreError030::Authority)?,
         })
     }
-    let v: Value = serde_json::from_str(raw)?;
+    let v = argentic_core::durable_json::value(raw)?;
     if v["kind"] == "Stop" {
         let event = FlowEvent030 {
             identity: field(&v, "identity")?,
