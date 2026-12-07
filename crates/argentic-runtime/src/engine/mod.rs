@@ -9,6 +9,7 @@ pub(crate) mod calls;
 pub(crate) mod compiler;
 pub(crate) mod content;
 pub(crate) mod diagnostics;
+pub(crate) mod executors;
 pub(crate) mod flow;
 pub(crate) mod harness_config;
 pub(crate) mod host;

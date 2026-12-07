@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Organize the Codex executor under `engine/executors/codex`, with separate
+  modules for session setup, turn handling, steer receipts and work context.
+
 - Rust integration API migration. `Engine::compile_document` and its
   harness-aware counterpart take a `CompileRegistry`. Use the corresponding
   `compile_document_json*` method to pass existing encoded registry input.
