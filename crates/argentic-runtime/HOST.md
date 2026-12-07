@@ -382,18 +382,22 @@ server. `mcp_files()` returns its file paths relative to
 `RetainedSource::resource_root()`. Opening and retaining the project works
 offline with a closed vault.
 
+### Local MCP stdio
+
 For MCP in a native embedding, configure Macro's `HostContext` with the same
 private data root passed to `OpenedSource::retain`. Call
 `retained.bind_scope(&mut scope)?` before preparing the registry and persist that
 scope unchanged in `callScopeJson`. It binds the retained root, the declared
 paths and the secret names. For an approved MCP call step, report the native
 `call.mcp` capability in the registry. Direct calls require the existing
-workspace host and project permissions. Local stdio uses Seatbelt on macOS
-ARM64. An agent with a grant for local stdio on another platform receives
-`MCP_STDIO_UNAVAILABLE`.
+workspace host and project permissions. macOS ARM64 uses Seatbelt for local
+stdio. On Linux ARM64 and x86-64, local stdio is available to Argentic agents
+and requires Bubblewrap, seccomp, pidfds and Landlock. Qualification reports
+`MCP_SANDBOX_UNAVAILABLE` when the Linux sandbox fails its startup probe.
+Direct call steps and the Codex adapter still require macOS ARM64 for local
+stdio. Windows reports `MCP_STDIO_UNAVAILABLE`.
 
-The process runs with the captured workspace (`scope.root`) as its working
-directory. An AgSDL project selects its program by a relative path or bare
+An AgSDL project selects its program by a relative path or bare
 name listed in that server's `mcpFiles`. Argentic verifies the retained bytes
 at launch and requires the executable flag. A retained executable with a
 shebang must name an absolute interpreter path. The system allowlist consists of
@@ -403,6 +407,29 @@ retained path for the script and for other arguments that match declared
 paths. Remaining arguments pass through as written. Plain JSON sources can
 still use absolute programs, workspace-relative program paths and bare
 programs from `/usr/bin:/bin`.
+
+On Linux, the working directory is `/workspace`. It holds a read-only
+snapshot of the captured workspace (`scope.root`). Additional admitted
+roots appear at `/directories/<index>`. Argentic stages only paths with
+unconditional read access and skips private project paths and unsupported
+file types. Each server's verified `mcpFiles` appear under `/mcp`, and
+standalone absolute arguments within admitted roots are mapped to their
+sandbox paths. The system runtime mounts match the shell's mounts. An
+explicit read restriction that overlaps a required runtime mount refuses
+startup. The server can write to private temporary storage. It never
+publishes filesystem changes to the host. On macOS, the working directory
+is the captured workspace path.
+
+The Linux namespace uses the shell's relay and `shellNetwork` host setting.
+Use `intercept` for host-specific rules. The proxy checks the current
+network policy and requires a person for `ask`. The process starts with
+sandbox defaults, proxy settings where applicable, and only the server's
+declared secrets from the host callback. Argentic opens one session per
+equipped server for the agent work attempt. It checks MCP permissions on
+each tool call. A change to the live read policy invalidates further use
+of the snapshot. Linux limits stdio frames to 16 MiB and tool replies to
+30 seconds. On Stop, the host waits for PID namespace termination and
+joins the stdio session before recording physical end.
 
 Set the callbacks on the context passed to `StartSession::attach_committed_start`.
 

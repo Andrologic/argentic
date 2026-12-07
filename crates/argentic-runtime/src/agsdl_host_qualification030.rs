@@ -122,20 +122,7 @@ pub(crate) fn qualify_product030(
             (
                 name.clone(),
                 McpServerQualification {
-                    diagnostic: if declaration.get("url").is_some() {
-                        mcp_endpoint_diagnostic(name, declaration)
-                    } else {
-                        crate::agsdl_host_calls::raw_mcp::require_stdio()
-                            .err()
-                            .map(|error| Diagnostic {
-                                code: error.code,
-                                pointer: format!(
-                                    "/mcpServers/{}",
-                                    name.replace('~', "~0").replace('/', "~1")
-                                ),
-                                message: error.detail,
-                            })
-                    },
+                    diagnostic: mcp_endpoint_diagnostic(name, declaration),
                     ..Default::default()
                 },
             )
@@ -194,8 +181,43 @@ pub(crate) fn qualify_product030(
             report.agent_equipment.push(agent_name.clone());
         }
     }
-    for report in mcp_servers.values_mut() {
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    let mut linux_stdio = None;
+    for (name, report) in &mut mcp_servers {
         report.agent_equipment.sort();
+        if document["mcpServers"][name].get("url").is_some() {
+            continue;
+        }
+        let transport = crate::agsdl_host_calls::raw_mcp::require_stdio();
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ))]
+        let transport = if report.direct_call_steps.is_empty()
+            && !report.agent_equipment.is_empty()
+            && report
+                .agent_equipment
+                .iter()
+                .all(|agent| document["agents"][agent]["harness"] == "argentic")
+        {
+            linux_stdio
+                .get_or_insert_with(|| {
+                    argentic_harness::tools::linux_mcp::preflight().map_err(|detail| {
+                        crate::agsdl_host_calls::CallError::new("MCP_SANDBOX_UNAVAILABLE", detail)
+                    })
+                })
+                .clone()
+        } else {
+            transport
+        };
+        report.diagnostic = transport.err().map(|error| Diagnostic {
+            code: error.code,
+            pointer: format!("/mcpServers/{}", name.replace('~', "~0").replace('/', "~1")),
+            message: error.detail,
+        });
     }
     Ok(ProductQualification {
         product_diagnostic: product_diagnostic030(document, compiled, harnesses),

@@ -778,11 +778,19 @@ an explicit refusal as a filtered finish.
   provider-safe names, typically `mcp__server__tool`. Permissions apply to the
   original `server/tool` name. An `ask` requires a person and never grants
   lasting access. MCP arguments containing the provider credential are refused
-  before approval or dispatch. Local stdio requires macOS ARM64. Remote servers use the
+  before approval or dispatch. Remote servers use the
   Host's authorized Streamable HTTP transport. Stop closes admission and
   joins local sessions. A dispatched remote call whose termination cannot be
   confirmed yields `MCP_TERMINATION_UNCERTAIN`. Operator Hold is unavailable
   for runs that select MCP servers.
+- On Linux ARM64 and x86-64, Argentic starts each local stdio server with
+  the shell's Bubblewrap, seccomp and Landlock launcher and network policy.
+  The server sees read-only snapshots at `/workspace` and
+  `/directories/<index>`, plus its verified project assets at `/mcp`.
+  Temporary writes stay inside the namespace. The host reaps the
+  namespace when the agent work ends. macOS ARM64 uses Seatbelt.
+  See the [Host MCP section](../argentic-runtime/HOST.md#local-mcp-stdio) for platform
+  requirements and configuration.
 - File tools use `root: 0` for the workspace and positive indices for up to
   eight additional roots. Shell commands see filtered snapshots under
   `/directories/<index>` on Linux and through `ARGENTIC_DIRECTORY_<index>` on

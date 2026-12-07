@@ -1,4 +1,9 @@
 //! Filtered per-work MCP sessions. The Codex adapter also uses a private loopback listener.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+use crate::agsdl_host_argentic030::mcp_stdio;
 use crate::{
     agsdl_host_action_approval030::{CommandApprovals030, PrepareAction030, Respond030},
     harness::AgentWork030,
@@ -42,6 +47,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 pub(crate) const TOKEN_ENV: &str = "ARGENTIC_MCP_BRIDGE_TOKEN";
+const LINUX_STDIO_TOOL_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CATALOGUE_TOOLS: usize = 256;
 const MAX_CATALOGUE_BYTES: usize = 1_000_000;
 
@@ -164,7 +170,7 @@ enum Dispatch {
         intent: Option<String>,
     },
     BudgetExpired(Value),
-    StdioDeliveryTimedOut,
+    StdioRetired,
 }
 
 struct UpstreamSession {
@@ -173,6 +179,30 @@ struct UpstreamSession {
 }
 
 impl UpstreamSession {
+    fn check_read_scope(
+        &mut self,
+        _guards: &(HostPolicyLease, ProjectPolicyLease),
+        _paths: &PathContext,
+    ) -> bool {
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ))]
+        if let Some(expected) = self
+            .wire
+            .as_ref()
+            .and_then(raw_mcp::Session::linux_read_scope)
+        {
+            if !mcp_stdio::live_layers(_guards, _paths)
+                .is_ok_and(|layers| mcp_stdio::read_scope(&layers) == *expected)
+            {
+                self.retire_wire();
+                return false;
+            }
+        }
+        true
+    }
+
     fn retire_wire(&mut self) {
         // Keep the shutdown join handle in the slot. If the agent drops this
         // call, Equipment::close still checks its evidence.
@@ -226,6 +256,11 @@ impl Equipment {
         approvals: Option<Arc<dyn CommandApprovals030>>,
         missing_approval: MissingApproval,
         cancel: &CancellationToken,
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ))]
+        linux: Option<&mcp_stdio::Launcher>,
     ) -> Result<Self> {
         let mut state = Bridge::new(
             context,
@@ -257,16 +292,52 @@ impl Equipment {
                         .await
                         .map_err(transport_error)?
                 } else {
-                    raw_mcp::require_stdio().map_err(transport_error)?;
+                    #[cfg(not(all(
+                        target_os = "linux",
+                        any(target_arch = "aarch64", target_arch = "x86_64")
+                    )))]
+                    let linux: Option<()> = None;
+                    if linux.is_none() {
+                        raw_mcp::require_stdio().map_err(transport_error)?;
+                    }
                     let grant = agent_mcp_grant(context, &work.capture, scope, name, read_only)?;
                     let server =
                         mcp_server(context, grant, &work.capture, name).map_err(transport_error)?;
                     #[cfg(test)]
                     state.admission.test_yield("mcp.discovery.prepared").await;
-                    let _admission = state.admit(&control).await?;
-                    #[cfg(test)]
-                    state.admission.test_yield("mcp.discovery.spawn").await;
-                    raw_mcp::start(server).map_err(transport_error)?
+                    #[cfg(all(
+                        target_os = "linux",
+                        any(target_arch = "aarch64", target_arch = "x86_64")
+                    ))]
+                    if let Some(launcher) = linux {
+                        let guards = tokio::select! {
+                            biased;
+                            error = control.cancelled() => return Err(transport_error(error)),
+                            guards = context.lock_ceiling_and_project(&state.project_id) => guards?,
+                        };
+                        let _admission = state.admit(&control).await?;
+                        #[cfg(test)]
+                        state.admission.test_yield("mcp.discovery.spawn").await;
+                        launcher
+                            .start(
+                                context,
+                                &work.capture,
+                                &state.paths,
+                                server,
+                                work.policy.fingerprint(),
+                                guards,
+                                state.stop.clone(),
+                            )
+                            .await
+                            .map_err(transport_error)?
+                    } else {
+                        state.start_native_stdio(server, &control).await?
+                    }
+                    #[cfg(not(all(
+                        target_os = "linux",
+                        any(target_arch = "aarch64", target_arch = "x86_64")
+                    )))]
+                    state.start_native_stdio(server, &control).await?
                 };
                 let upstream = Upstream::new(session, &work.attempt);
                 let upstream = state.upstreams.entry(name.to_owned()).or_insert(upstream);
@@ -330,32 +401,42 @@ impl Equipment {
             if only_server.is_some_and(|name| !server.eq_ignore_ascii_case(name)) {
                 continue;
             }
-            let (ceiling, project) = tokio::select! {
-                biased;
-                error = control.cancelled() => return Err(transport_error(error)),
-                result = self.state.host.lock_ceiling_and_project(&self.state.project_id) => result?,
-            };
-            let invalid = |_| mcp_error("MCP_POLICY", "Invalid current MCP policy");
-            if !requested_may_equip_mcp(ceiling.permissions(), server).map_err(invalid)?
-                || !requested_may_equip_mcp(&project.agsdl_host_permissions, server)
-                    .map_err(invalid)?
-            {
-                continue;
-            }
-            drop((ceiling, project));
-            drop(self.state.admit(&control).await?);
             let listed = {
                 let mut session = tokio::select! {
                     biased;
                     error = control.cancelled() => return Err(transport_error(error)),
                     guard = upstream.session.lock() => guard,
                 };
+                let guards = tokio::select! {
+                    biased;
+                    error = control.cancelled() => return Err(transport_error(error)),
+                    result = self.state.host.lock_ceiling_and_project(&self.state.project_id) => result?,
+                };
+                let invalid = |_| mcp_error("MCP_POLICY", "Invalid current MCP policy");
+                if !requested_may_equip_mcp(guards.0.permissions(), server).map_err(invalid)?
+                    || !requested_may_equip_mcp(&guards.1.agsdl_host_permissions, server)
+                        .map_err(invalid)?
+                    || !session.check_read_scope(&guards, &self.state.paths)
+                {
+                    continue;
+                }
+                drop(guards);
+                drop(self.state.admit(&control).await?);
                 let Some(wire) = session.wire.as_mut() else {
                     continue;
                 };
-                wire.list_tools(&NoHuman, &upstream.identity, &control)
+                let linux = wire.is_linux_stdio();
+                match wire
+                    .list_tools(&NoHuman, &upstream.identity, &control)
                     .await
-                    .map_err(transport_error)?
+                {
+                    Ok(listed) => listed,
+                    Err(_) if linux => {
+                        session.retire_wire();
+                        continue;
+                    }
+                    Err(error) => return Err(transport_error(error)),
+                }
             };
             let admitted = admit_catalogue(
                 &self.state.captured_policy,
@@ -425,6 +506,11 @@ impl Equipment {
             approvals,
             MissingApproval::FailDiscovery,
             cancel,
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            ))]
+            None,
         )
         .await?;
         let state = Arc::get_mut(&mut equipment.state).expect("new MCP equipment");
@@ -612,6 +698,17 @@ impl Bridge {
         Ok(admission)
     }
 
+    async fn start_native_stdio(
+        &self,
+        server: raw_mcp::CapturedServer,
+        control: &Control,
+    ) -> Result<raw_mcp::Session> {
+        let _admission = self.admit(control).await?;
+        #[cfg(test)]
+        self.admission.test_yield("mcp.discovery.spawn").await;
+        raw_mcp::start(server).map_err(transport_error)
+    }
+
     async fn dispatch(
         &self,
         session: &mut UpstreamSession,
@@ -655,9 +752,9 @@ impl Bridge {
             Err(error) if error.code == raw_mcp::TOOL_BUDGET_EXPIRED => {
                 return Ok(Dispatch::BudgetExpired(self.budget_expired(wire)));
             }
-            Err(error) if stdio_delivery_timed_out(wire, &error) => {
+            Err(error) if wire.is_linux_stdio() || stdio_delivery_timed_out(wire, &error) => {
                 session.retire_wire();
-                return Ok(Dispatch::StdioDeliveryTimedOut);
+                return Ok(Dispatch::StdioRetired);
             }
             Err(error) => {
                 self.stop_if_remote_uncertain(wire);
@@ -764,7 +861,11 @@ impl Bridge {
         let Some(wire) = session.wire.as_mut() else {
             return false;
         };
+        let linux = wire.is_linux_stdio();
         let listed = wire.list_tools(&NoHuman, &upstream.identity, control).await;
+        if linux && listed.is_err() {
+            session.retire_wire();
+        }
         let matches = listed.is_ok_and(|tools| {
             let mut matching = tools.iter().filter(|definition| definition["name"] == tool);
             matching.next() == Some(advertised) && matching.next().is_none()
@@ -832,7 +933,10 @@ impl Bridge {
                 _ = self.stop.cancelled() => return None,
                 policy = current_policy() => policy.ok()?,
             };
-            if live == Effect::Deny || (live == Effect::Ask && self.approvals.is_none()) {
+            if live == Effect::Deny
+                || (live == Effect::Ask && self.approvals.is_none())
+                || !session.check_read_scope(&leases, &self.paths)
+            {
                 stale.store(true, Ordering::Relaxed);
                 return None;
             }
@@ -849,7 +953,7 @@ impl Bridge {
             _ = self.stop.cancelled() => return None,
             policy = current_policy() => policy.ok()?,
         };
-        if effect == Effect::Deny {
+        if effect == Effect::Deny || !session.check_read_scope(&policy, &self.paths) {
             return None;
         }
         if effect == Effect::Ask {
@@ -867,9 +971,14 @@ impl Bridge {
             }});
             // The preparation and delivery callbacks share this owned session.
             // Only a successful refresh unlocks a selected tool for delivery.
-            let session = std::sync::Mutex::new(Some((session, selected.is_none())));
+            let needs_prepare = selected.is_some()
+                || session
+                    .wire
+                    .as_ref()
+                    .is_some_and(raw_mcp::Session::is_linux_stdio);
+            let session = std::sync::Mutex::new(Some((session, !needs_prepare)));
             let slot = &session;
-            let prepare = selected.map(|selection| -> PrepareAction030<'_> {
+            let prepare = needs_prepare.then(|| -> PrepareAction030<'_> {
                 Box::new(move || {
                     Box::pin(async move {
                         let Some((mut session, _)) = slot.lock().unwrap().take() else {
@@ -878,14 +987,26 @@ impl Bridge {
                         let Ok((live, leases)) = current_policy().await else {
                             return false;
                         };
-                        drop(leases);
-                        if live == Effect::Deny {
-                            selection.1.store(true, Ordering::Relaxed);
+                        if live == Effect::Deny || !session.check_read_scope(&leases, &self.paths) {
+                            if let Some((_, stale)) = selected {
+                                stale.store(true, Ordering::Relaxed);
+                            }
                             return false;
                         }
-                        let ready = self
-                            .matches_selection(upstream, &mut session, tool, selection, control)
-                            .await;
+                        drop(leases);
+                        let ready = match selected {
+                            Some(selection) => {
+                                self.matches_selection(
+                                    upstream,
+                                    &mut session,
+                                    tool,
+                                    selection,
+                                    control,
+                                )
+                                .await
+                            }
+                            None => true,
+                        };
                         *slot.lock().unwrap() = Some((session, ready));
                         ready
                     })
@@ -959,7 +1080,7 @@ impl Bridge {
                 intent,
             } => (pending, deadline, intent),
             Dispatch::BudgetExpired(error) => return Some(error),
-            Dispatch::StdioDeliveryTimedOut => return Some(self.retirement_result(session).await),
+            Dispatch::StdioRetired => return Some(self.retirement_result(session).await),
         };
         let wire = session.wire.as_mut().expect("dispatched MCP session");
         #[cfg(test)]
@@ -967,12 +1088,22 @@ impl Bridge {
         if deadline.is_some_and(|deadline| deadline <= Instant::now()) {
             return Some(self.budget_expired(wire));
         }
+        let linux = wire.is_linux_stdio();
         let result = wire.finish_tool_call(pending, &NoHuman, &upstream.identity, control);
         let receipt = if let Some(deadline) = deadline {
             match tokio::time::timeout_at(deadline, result).await {
                 Ok(result) if Instant::now() < deadline => result,
                 _ => return Some(self.budget_expired(wire)),
             }
+        } else if linux {
+            tokio::time::timeout(LINUX_STDIO_TOOL_TIMEOUT, result)
+                .await
+                .unwrap_or_else(|_| {
+                    Err(crate::agsdl_host_calls::CallError::new(
+                        "TIMEOUT",
+                        "Local MCP tool timed out",
+                    ))
+                })
         } else {
             result.await
         };
@@ -984,7 +1115,7 @@ impl Bridge {
         }
         match receipt {
             Ok(receipt) => argentic_core::durable_json::value(&receipt.raw_result_json).ok(),
-            Err(error) if stdio_delivery_timed_out(wire, &error) => {
+            Err(error) if wire.is_linux_stdio() || stdio_delivery_timed_out(wire, &error) => {
                 session.retire_wire();
                 Some(self.retirement_result(session).await)
             }
@@ -1123,6 +1254,9 @@ fn transport_error(
 ) -> crate::persistence::dto::EngineFailure {
     // Only the transport's fixed deadline messages are safe to publish.
     let detail = error.detail.as_str();
+    if error.code == "MCP_SANDBOX_UNAVAILABLE" {
+        return mcp_error(&error.code, detail);
+    }
     let message = if error.code == "TIMEOUT"
         && matches!(
             detail,

@@ -5,7 +5,7 @@ mod tls;
 
 use clock::Clock;
 
-use super::super::{Approval, ApprovalSource, DispatchAction, DispatchPolicy, Registry};
+use super::super::{Approval, ApprovalSource, DispatchAction, Registry};
 use super::ShellNetwork;
 use crate::{
     policy::{normalize_network_host, Action, Effect, Policy, Zone},
@@ -80,7 +80,22 @@ pub(super) struct Proxy {
     pub(super) socket: std::path::PathBuf,
     pub(super) ca_bundle: Option<PathBuf>,
     pub(super) clock: Arc<Clock>,
+    join_on_drop: bool,
     _directory: tempfile::TempDir,
+}
+
+enum Admission {
+    Shell {
+        command: String,
+        approved_by: Option<ApprovalSource>,
+    },
+    #[cfg(target_os = "linux")]
+    Mcp(super::mcp::LivePolicy),
+}
+
+struct NetworkLease {
+    policies: Vec<Policy>,
+    _guard: Box<dyn Send + Sync>,
 }
 
 impl Proxy {
@@ -88,6 +103,33 @@ impl Proxy {
         registry: Arc<Registry>,
         command: String,
         approved_by: Option<ApprovalSource>,
+        call: ToolCall,
+        cancel: &CancellationToken,
+    ) -> io::Result<Self> {
+        Self::open(
+            registry,
+            Admission::Shell {
+                command,
+                approved_by,
+            },
+            call,
+            cancel,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn mcp(
+        registry: Arc<Registry>,
+        policy: super::mcp::LivePolicy,
+        call: ToolCall,
+        cancel: &CancellationToken,
+    ) -> io::Result<Self> {
+        Self::open(registry, Admission::Mcp(policy), call, cancel)
+    }
+
+    fn open(
+        registry: Arc<Registry>,
+        admission: Admission,
         call: ToolCall,
         cancel: &CancellationToken,
     ) -> io::Result<Self> {
@@ -128,19 +170,19 @@ impl Proxy {
         let url = format!("http://argentic:{password}@127.0.0.1:{port}");
         let cancel = cancel.child_token();
         let clock = Arc::new(Clock::new());
+        let join_on_drop = matches!(admission, Admission::Shell { .. });
         let context = Arc::new(Egress {
             registry,
-            command,
-            approved_by,
+            admission,
             call,
             cancel: cancel.clone(),
             auth,
             host_tcp_port: cfg!(target_os = "macos").then_some(port),
             bytes: Arc::new(AtomicUsize::new(MAX_BYTES)),
-            approvals: Arc::new(Mutex::new(HashMap::new())),
+            approvals: Arc::new(Mutex::new(NetworkApprovals::default())),
             clock: clock.clone(),
             tls,
-            tunnel_policy: watch::Sender::new(Ok(None)),
+            tunnel_policy: watch::Sender::new(Ok(Vec::new())),
             tasks: TaskTracker::new(),
         });
         let task = tokio::spawn(accept(listener, context));
@@ -154,8 +196,17 @@ impl Proxy {
             socket,
             ca_bundle,
             clock,
+            join_on_drop,
             _directory: directory,
         })
+    }
+
+    pub(super) fn join(&mut self) -> io::Result<()> {
+        self.cancel.cancel();
+        if let Some(task) = self.task.take() {
+            tokio::runtime::Handle::current().block_on(task)?;
+        }
+        Ok(())
     }
 
     pub(super) fn env(&self) -> impl Iterator<Item = (&str, &str)> {
@@ -185,28 +236,36 @@ impl Proxy {
 
 impl Drop for Proxy {
     fn drop(&mut self) {
-        self.cancel.cancel();
-        if let Some(task) = self.task.take() {
-            // Proxy is owned by the blocking shell worker.
-            let _ = tokio::runtime::Handle::current().block_on(task);
+        if self.join_on_drop {
+            // The shell worker runs on the blocking pool.
+            let _ = self.join();
+        } else {
+            // Explicit MCP shutdown joins on the blocking pool. On an
+            // abandoned startup, cancellation also drains broker activity.
+            self.cancel.cancel();
         }
     }
 }
 
 struct Egress {
     registry: Arc<Registry>,
-    command: String,
-    approved_by: Option<ApprovalSource>,
+    admission: Admission,
     call: ToolCall,
     cancel: CancellationToken,
     auth: String,
     host_tcp_port: Option<u16>,
     bytes: Arc<AtomicUsize>,
-    approvals: Arc<Mutex<HashMap<String, bool>>>,
+    approvals: Arc<Mutex<NetworkApprovals>>,
     clock: Arc<Clock>,
     tls: Option<Intercept>,
-    tunnel_policy: watch::Sender<Result<Option<Policy>, Failure>>,
+    tunnel_policy: watch::Sender<Result<Vec<Policy>, Failure>>,
     tasks: TaskTracker,
+}
+
+#[derive(Default)]
+struct NetworkApprovals {
+    decisions: HashMap<String, bool>,
+    requests: usize,
 }
 
 async fn accept(listener: Listener, context: Arc<Egress>) {
@@ -322,7 +381,7 @@ async fn serve(
                             let Ok(live) = &*snapshot else { break };
                             if !matches!(
                                 context.required_approval(
-                                    live.as_ref(), &target.host, Some(dialed.address), &dialed.approved,
+                                    live, &target.host, Some(dialed.address), &dialed.approved,
                                 ),
                                 Ok(None)
                             ) {
@@ -463,7 +522,7 @@ impl Egress {
             let target = Target::new(authority, None)?;
             let destination = if self.tls.is_some() {
                 let lease = self.network_policy(&lifetime).await?;
-                if self.effect(lease.policy.as_ref(), &target.host) == Effect::Deny {
+                if self.effect(&lease.policies, &target.host) == Effect::Deny {
                     return Err(DENIED);
                 }
                 Tunnel::Intercept(target)
@@ -576,42 +635,63 @@ impl Egress {
             }
             // Publish under the admission lease so new dials cannot race
             // ahead of an older policy snapshot. Tunnel copies never await it.
-            let mut lease = self.network_policy(&self.cancel).await;
-            let _ = self.tunnel_policy.send(match &mut lease {
-                Ok(lease) => Ok(lease.policy.take()),
+            let lease = self.network_policy(&self.cancel).await;
+            let _ = self.tunnel_policy.send(match &lease {
+                Ok(lease) => Ok(lease.policies.clone()),
                 Err(error) => Err(*error),
             });
         }
     }
 
-    async fn network_policy(&self, cancel: &CancellationToken) -> Result<DispatchPolicy, Failure> {
-        // The shell worker holds the root gates. Reuse its dispatch policy
-        // accessor without acquiring any workspace or path locks here.
-        let lease = self
-            .registry
-            .lock_dispatch(
-                &self.call,
-                &[DispatchAction {
-                    action: Approval::Shell(&self.command),
-                    approved_by: self.approved_by,
-                }],
-                cancel,
-            )
-            .await
-            .map_err(|_| DENIED)?;
-        super::recheck_shell(&lease, &self.command, self.approved_by).map_err(|_| DENIED)?;
+    async fn network_policy(&self, cancel: &CancellationToken) -> Result<NetworkLease, Failure> {
+        let lease = match &self.admission {
+            Admission::Shell {
+                command,
+                approved_by,
+            } => {
+                let mut lease = self
+                    .registry
+                    .lock_dispatch(
+                        &self.call,
+                        &[DispatchAction {
+                            action: Approval::Shell(command),
+                            approved_by: *approved_by,
+                        }],
+                        cancel,
+                    )
+                    .await
+                    .map_err(|_| DENIED)?;
+                super::recheck_shell(&lease, command, *approved_by).map_err(|_| DENIED)?;
+                NetworkLease {
+                    policies: lease.policy.take().into_iter().collect(),
+                    _guard: Box::new(lease),
+                }
+            }
+            #[cfg(target_os = "linux")]
+            Admission::Mcp(policy) => {
+                let lease = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(DENIED),
+                    lease = policy() => lease.map_err(|_| DENIED)?,
+                };
+                NetworkLease {
+                    policies: lease.policies,
+                    _guard: lease.guard,
+                }
+            }
+        };
         if self.registry.shell_network == ShellNetwork::Blanket
             && lease
-                .policy
-                .as_ref()
-                .is_some_and(|policy| !policy.blanket_network())
+                .policies
+                .iter()
+                .any(|policy| !policy.blanket_network())
         {
             return Err(DENIED);
         }
         Ok(lease)
     }
 
-    fn effect(&self, live: Option<&Policy>, host: &str) -> Effect {
+    fn effect(&self, live: &[Policy], host: &str) -> Effect {
         self.registry
             .policy
             .iter()
@@ -623,7 +703,7 @@ impl Egress {
 
     fn required_approval<'a>(
         &self,
-        live: Option<&Policy>,
+        live: &[Policy],
         host: &'a str,
         address: Option<SocketAddr>,
         approved: &HashSet<String>,
@@ -669,10 +749,10 @@ impl Egress {
         address: Option<SocketAddr>,
         approved: &mut HashSet<String>,
         cancel: &CancellationToken,
-    ) -> Result<Option<DispatchPolicy>, Failure> {
+    ) -> Result<Option<NetworkLease>, Failure> {
         loop {
             let lease = self.network_policy(cancel).await?;
-            let Ok(prompt) = self.required_approval(lease.policy.as_ref(), host, address, approved)
+            let Ok(prompt) = self.required_approval(&lease.policies, host, address, approved)
             else {
                 return Ok(None);
             };
@@ -736,7 +816,7 @@ impl Egress {
             if let Ok(stream) = result {
                 let lease = self.network_policy(cancel).await?;
                 if self
-                    .required_approval(lease.policy.as_ref(), host, Some(address), &approved)?
+                    .required_approval(&lease.policies, host, Some(address), &approved)?
                     .is_some()
                 {
                     return Err(DENIED);
@@ -756,20 +836,24 @@ impl Egress {
         if !self.registry.has_authorizer() {
             return Err(DENIED);
         }
-        // One prompt per canonical host and a hard cap per invocation. Mark
-        // it refused before opening the ticket, including on disconnect.
-        let mut decisions = tokio::select! {
+        let shell = matches!(self.admission, Admission::Shell { .. });
+        let mut approvals = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(DENIED),
             guard = self.approvals.clone().lock_owned() => guard,
         };
-        if let Some(&allowed) = decisions.get(host) {
+        if let Some(&allowed) = approvals.decisions.get(host) {
             return allowed.then_some(()).ok_or(DENIED);
         }
-        if decisions.len() >= MAX_CONNECTIONS {
+        if approvals.requests >= MAX_CONNECTIONS {
             return Err(DENIED);
         }
-        decisions.insert(host.to_owned(), false);
+        approvals.requests += 1;
+        // Shell approvals cover one command. A long-lived MCP server needs
+        // a new approval for each connection with an ask effect.
+        if shell {
+            approvals.decisions.insert(host.to_owned(), false);
+        }
         let (registry, call, host, cancel) = (
             self.registry.clone(),
             self.call.clone(),
@@ -784,7 +868,9 @@ impl Egress {
                 let result = registry
                     .authorize(Effect::Ask, &call, Approval::Network(&host), &cancel)
                     .await;
-                decisions.insert(host, result.is_ok());
+                if shell {
+                    approvals.decisions.insert(host, result.is_ok());
+                }
                 drop(pause);
                 result
             })
@@ -926,6 +1012,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Metered<T> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::tools::DispatchPolicy;
 
     use crate::{
         policy::{Preset, Rule},
@@ -1008,8 +1095,10 @@ mod tests {
         // the opaque copy path without a public server or system sandbox.
         let context = Arc::new(Egress {
             registry: Arc::new(registry),
-            command: "curl".into(),
-            approved_by: None,
+            admission: Admission::Shell {
+                command: "curl".into(),
+                approved_by: None,
+            },
             call: ToolCall {
                 id: "test".into(),
                 name: "shell".into(),
@@ -1019,10 +1108,10 @@ mod tests {
             auth: "Basic fixture".into(),
             host_tcp_port: None,
             bytes: Arc::new(AtomicUsize::new(MAX_BYTES)),
-            approvals: Arc::new(Mutex::new(HashMap::new())),
+            approvals: Arc::new(Mutex::new(NetworkApprovals::default())),
             clock: Arc::new(Clock::new()),
             tls: None,
-            tunnel_policy: watch::Sender::new(Ok(None)),
+            tunnel_policy: watch::Sender::new(Ok(Vec::new())),
             tasks: TaskTracker::new(),
         });
         (context, live)
@@ -1061,6 +1150,35 @@ mod tests {
         let (_, header) = connect(context, addr).await;
         assert_eq!(live.asks.load(Ordering::Relaxed), 1);
         assert!(header.starts_with("HTTP/1.1 403"), "{header}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn mcp_network_approval_applies_to_one_connection() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut context, live) = fixture(root.path(), Effect::Ask);
+        Arc::get_mut(&mut context).unwrap().admission = Admission::Mcp(Arc::new({
+            let policy = live.policy.clone();
+            move || {
+                let policy = policy.clone();
+                Box::pin(async move {
+                    let lease = policy.read_owned().await;
+                    Ok(super::super::mcp::PolicyLease {
+                        policies: vec![lease.clone()],
+                        guard: Box::new(lease),
+                    })
+                })
+            }
+        }));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        for _ in 0..2 {
+            let (client, header) = connect(context.clone(), address).await;
+            assert!(header.starts_with("HTTP/1.1 200"), "{header}");
+            drop(client);
+            listener.accept().await.unwrap();
+        }
+        assert_eq!(live.asks.load(Ordering::Relaxed), 2);
     }
 
     #[tokio::test]

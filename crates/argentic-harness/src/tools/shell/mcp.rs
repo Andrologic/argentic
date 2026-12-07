@@ -1,0 +1,246 @@
+//! Long-lived Linux stdio transport over the shell's sandbox launcher.
+use super::{linux, proxy::Proxy, workspace, Filesystem, Mount};
+use crate::{
+    config::{Settings, ShellSettings},
+    policy::{Action, Effect, Policy},
+    providers::ToolCall,
+    tools::{Registry, ShellNetwork, SHELL_NETWORK_PATTERN},
+};
+use futures::future::BoxFuture;
+use std::{
+    collections::BTreeMap,
+    ffi::{OsStr, OsString},
+    io,
+    path::{Path, PathBuf},
+    process::{ChildStderr, ChildStdin, ChildStdout},
+    sync::Arc,
+    time::Instant,
+};
+use tokio_util::sync::CancellationToken;
+
+pub type LivePolicy =
+    Arc<dyn Fn() -> BoxFuture<'static, Result<PolicyLease, String>> + Send + Sync>;
+
+pub struct PolicyLease {
+    pub policies: Vec<Policy>,
+    pub guard: Box<dyn Send + Sync>,
+}
+
+pub fn preflight() -> Result<(), String> {
+    linux::preflight_mode(false, true)
+}
+
+pub struct Command {
+    pub program: PathBuf,
+    pub arguments: Vec<String>,
+    pub environment: BTreeMap<String, String>,
+    /// An owner-controlled directory containing only verified server assets.
+    pub assets: Option<tempfile::TempDir>,
+}
+
+pub struct Process {
+    sandbox: linux::launcher::Sandbox,
+    proxy: Option<Proxy>,
+    _roots: Vec<workspace::Snapshot>,
+    _assets: Option<tempfile::TempDir>,
+}
+
+impl Process {
+    pub fn take_pipes(&mut self) -> io::Result<(ChildStdin, ChildStdout, ChildStderr)> {
+        let child = &mut self.sandbox.supervisor;
+        let missing = || io::Error::other("Missing MCP stdio pipe");
+        Ok((
+            child.stdin.take().ok_or_else(missing)?,
+            child.stdout.take().ok_or_else(missing)?,
+            child.stderr.take().ok_or_else(missing)?,
+        ))
+    }
+
+    pub async fn close(mut self) -> io::Result<()> {
+        tokio::task::spawn_blocking(move || {
+            self.sandbox.close()?;
+            if let Some(mut proxy) = self.proxy.take() {
+                proxy.join()?;
+            }
+            Ok(())
+        })
+        .await?
+    }
+}
+
+impl Registry {
+    /// Copy the capabilities without retaining the agent's extensions.
+    pub fn linux_mcp_registry(&self) -> Result<Arc<Self>, String> {
+        let roots = self
+            .roots
+            .iter()
+            .map(|root| {
+                root.directory
+                    .try_clone()
+                    .map(|directory| (root.path.clone(), directory))
+            })
+            .collect::<io::Result<Vec<_>>>()
+            .map_err(|error| error.to_string())?;
+        let mut registry =
+            Self::with_open_roots(roots, self.policy.to_vec(), serde_json::json!(false))?;
+        registry.authorizer = self.authorizer.clone();
+        registry.approval_prompts = self.approval_prompts;
+        registry.shell_network = self.shell_network;
+        registry.shell_staging_directory = self.shell_staging_directory.clone();
+        Ok(Arc::new(registry))
+    }
+
+    /// Start under the embedding's live policy and work-admission leases.
+    pub async fn start_linux_mcp(
+        self: &Arc<Self>,
+        command: Command,
+        call: ToolCall,
+        settings: Settings,
+        live: PolicyLease,
+        refresh: LivePolicy,
+        cancel: CancellationToken,
+    ) -> Result<Process, String> {
+        let policies = self.policy.iter().chain(&live.policies);
+        let mode = self.shell_network;
+        if mode == ShellNetwork::Blanket
+            && policies
+                .clone()
+                .any(|policy| policy.first_network_pattern().is_some())
+        {
+            return Err(SHELL_NETWORK_PATTERN.into());
+        }
+        let network = policies.clone().all(match mode {
+            ShellNetwork::Blanket => Policy::blanket_network,
+            ShellNetwork::Intercept => Policy::may_use_network,
+        });
+        for policy in policies {
+            if let Some(conflict) = super::shell_read_conflict(policy, network) {
+                return Err(conflict.to_string());
+            }
+        }
+        let registry = self.clone();
+        let proxy = network
+            .then(|| Proxy::mcp(registry.clone(), refresh, call, &cancel))
+            .transpose()
+            .map_err(|error| error.to_string())?;
+        tokio::task::spawn_blocking(move || {
+            let _guard = live.guard;
+            registry.launch_mcp(command, settings.shell(), &live.policies, proxy, &cancel)
+        })
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())
+    }
+
+    fn launch_mcp(
+        &self,
+        command: Command,
+        mut limits: ShellSettings,
+        live: &[Policy],
+        proxy: Option<Proxy>,
+        cancel: &CancellationToken,
+    ) -> io::Result<Process> {
+        let parent = self
+            .shell_staging_directory
+            .clone()
+            .unwrap_or_else(std::env::temp_dir)
+            .canonicalize()?;
+        if workspace::memory_filesystem(&parent)? {
+            limits.stage_bytes = limits.stage_bytes.min(128 * 1024 * 1024);
+            limits.tmp_bytes = limits.tmp_bytes.min(64 * 1024 * 1024);
+        }
+        let roots = self
+            .roots
+            .iter()
+            .map(|root| {
+                workspace::Snapshot::new(
+                    root,
+                    workspace::Admission {
+                        staging_parent: Some(&parent),
+                        writable: false,
+                        hash_for_git: false,
+                        limits: &limits,
+                        cancel,
+                    },
+                    |relative| {
+                        let path = root.path.join(relative);
+                        self.path_effect(root, Action::Read, &path) == Effect::Allow
+                            && live.iter().all(|policy| {
+                                policy.path_effect(Action::Read, &path, self.base_zone(&path))
+                                    == Effect::Allow
+                            })
+                    },
+                )
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        let mounts = roots
+            .iter()
+            .map(|snapshot| Mount {
+                path: snapshot.path(),
+                write: false,
+                excludes: None,
+                git_objects: None,
+            })
+            .collect::<Vec<_>>();
+        let mut arguments = vec![self.sandbox_path(&command.program)];
+        arguments.extend(
+            command
+                .arguments
+                .iter()
+                .map(|argument| self.sandbox_path(Path::new(argument))),
+        );
+        let sandbox = linux::launcher::launch(
+            linux::binary().map_err(io::Error::other)?,
+            &Filesystem {
+                mounts: &mounts,
+                scratch: None,
+                limits: &limits,
+            },
+            proxy.as_ref().map(|proxy| proxy.socket.as_path()),
+            proxy.as_ref(),
+            linux::launcher::Options {
+                arguments: &arguments,
+                environment: Some(&command.environment),
+                assets: command.assets.as_ref().map(tempfile::TempDir::path),
+            },
+            Instant::now() + linux::SETUP_LIMIT,
+            cancel,
+            || Ok(()),
+        )?;
+        Ok(Process {
+            sandbox,
+            proxy,
+            _roots: roots,
+            _assets: command.assets,
+        })
+    }
+
+    fn sandbox_path(&self, path: &Path) -> OsString {
+        if ["workspace", "directories", "mcp"]
+            .iter()
+            .any(|root| path.starts_with(Path::new("/").join(root)))
+        {
+            return path.as_os_str().to_owned();
+        }
+        self.roots
+            .iter()
+            .enumerate()
+            .filter_map(|(index, root)| {
+                path.strip_prefix(&root.path)
+                    .ok()
+                    .map(|relative| (index, relative))
+            })
+            .min_by_key(|(_, relative)| relative.components().count())
+            .map_or_else(
+                || path.as_os_str().to_owned(),
+                |(index, relative)| {
+                    let root = if index == 0 {
+                        "/workspace".into()
+                    } else {
+                        format!("/directories/{index}")
+                    };
+                    Path::new(OsStr::new(&root)).join(relative).into_os_string()
+                },
+            )
+    }
+}
