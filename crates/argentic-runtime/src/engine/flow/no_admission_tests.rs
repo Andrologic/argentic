@@ -582,6 +582,24 @@ async fn exercise(mode: u8) {
             .unwrap();
         let first_revision = first.receipt().revision.clone();
         assert!(first.receipt().stopping);
+        let receipt_json: String =
+            sqlx::query_scalar("SELECT receipt_json FROM engine_flow030_system_stop_requests")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            receipt_json,
+            format!(
+                concat!(
+                    r#"{{"requestId":"stop-request","identity":{{"systemStartId":"system","#,
+                    r#""flowInvocationId":"flow","snapshotId":"snapshot","epoch":"capture"}},"#,
+                    r#""ownerEpoch":"owner","generation":"generation","beforeRevision":"{}","#,
+                    r#""revision":"{}","stopping":true,"verdict":null,"flowEventId":"system-stop:stop-request"}}"#,
+                ),
+                first.receipt().before_revision,
+                first_revision,
+            )
+        );
         assert!(
             !crate::engine::flow::stop::reconcile(&runtime, &pool, &tasks, first.control())
                 .await
