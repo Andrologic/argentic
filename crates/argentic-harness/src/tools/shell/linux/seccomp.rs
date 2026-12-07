@@ -2,6 +2,8 @@ use std::io::{self, Seek, Write};
 
 const LD_WORD_ABS: u16 = 0x20;
 const JEQ: u16 = 0x15;
+const JGT: u16 = 0x25;
+const JGE: u16 = 0x35;
 const AND: u16 = 0x54;
 const JSET: u16 = 0x45;
 const RET: u16 = 0x06;
@@ -31,6 +33,10 @@ pub(super) fn write_filter(file: &mut std::fs::File, network: bool) -> io::Resul
     if cfg!(target_arch = "x86_64") {
         emit(JSET, 0, 1, 0x40000000)?; // x32 ABI tag
         emit(RET, 0, 0, KILL_PROCESS)?;
+        // Older kernels also handled this reserved range without the x32 tag.
+        emit(JGE, 0, 2, 512)?;
+        emit(JGT, 1, 0, 547)?;
+        emit(RET, 0, 0, KILL_PROCESS)?;
     }
     for call in [
         libc::SYS_ptrace,
@@ -42,6 +48,7 @@ pub(super) fn write_filter(file: &mut std::fs::File, network: bool) -> io::Resul
         libc::SYS_io_uring_setup,
         libc::SYS_io_uring_enter,
         libc::SYS_io_uring_register,
+        libc::SYS_userfaultfd,
         libc::SYS_keyctl,
         libc::SYS_add_key,
         libc::SYS_request_key,

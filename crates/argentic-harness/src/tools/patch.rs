@@ -321,6 +321,10 @@ pub(crate) fn apply_patch_hunks_to_content(
 }
 
 #[cfg(test)]
+#[path = "patch/properties.rs"]
+mod properties;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
