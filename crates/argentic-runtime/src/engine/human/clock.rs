@@ -6,7 +6,7 @@ use crate::{
         host::HostState,
         runtime::clock::{HostClockInput030, HostClockOutput030},
     },
-    persistence::{failure, flow030::FlowState030, validate_json, Result},
+    persistence::{clock_journal030, failure, flow030::FlowState030, validate_json, Result},
 };
 use serde_json::{json, Value};
 use sqlx::{Connection, Row, SqliteConnection};
@@ -169,7 +169,7 @@ impl HumanBroker030 {
         host: &HostState,
         cancelled: &CancellationToken,
     ) -> Result<Option<HostClockOutput030>> {
-        let input = {
+        let (input, mut segment) = {
             let lease = host.start_lease().await?;
             let _gate = host.admission_lock().lock_owned().await;
             let mut connection = self.durable_connection().await?;
@@ -177,19 +177,35 @@ impl HumanBroker030 {
             self.guard(&mut tx, &lease).await?;
             let raw: Option<String> = sqlx::query_scalar("SELECT ticket_json FROM engine_flow030_clock_events WHERE system_id=? AND invocation_id=? AND output_json IS NULL")
                 .bind(&self.identity.system_start_id).bind(&self.identity.flow_invocation_id).fetch_optional(&mut *tx).await?;
+            let Some(raw) = raw else {
+                tx.commit().await?;
+                return Ok(None);
+            };
+            let input: HostClockInput030 = serde_json::from_str(&raw)?;
+            let segment = if clock_journal030::is_compact(&input.state_json) {
+                Some(clock_journal030::load_segment_tx(&mut tx, &input).await?)
+            } else {
+                None
+            };
             tx.commit().await?;
-            raw.map(|s| serde_json::from_str::<HostClockInput030>(&s))
-                .transpose()?
-        };
-        let Some(input) = input else {
-            return Ok(None);
+            (input, segment)
         };
         #[cfg(test)]
         host.flow030().operator_test_yield("clock.reserved").await;
-        let output = self
-            .jobs
-            .evaluate(&self.generation, input.clone(), cancelled)
-            .await?;
+        let (output, checkpoint) = if let Some(segment) = &mut segment {
+            let output = self
+                .jobs
+                .evaluate_segment(&self.generation, segment.job(&input)?, cancelled)
+                .await?;
+            segment.seal(&input, output)?
+        } else {
+            (
+                self.jobs
+                    .evaluate(&self.generation, input.clone(), cancelled)
+                    .await?,
+                None,
+            )
+        };
         #[cfg(test)]
         host.flow030().operator_test_yield("clock.evaluated").await;
         let lease = host.start_lease().await?;
@@ -200,8 +216,20 @@ impl HumanBroker030 {
         #[cfg(test)]
         host.flow030().operator_test_yield("clock.commit").await;
         let resolved = self
-            .commit(&mut tx, &input, &output, &capture.versions.contract)
+            .commit(
+                &mut tx,
+                &input,
+                &output,
+                checkpoint,
+                &capture.versions.contract,
+            )
             .await?;
+        #[cfg(test)]
+        if checkpoint.is_some() {
+            host.flow030()
+                .operator_test_yield("clock.checkpoint.written")
+                .await;
+        }
         lease.ensure_live()?;
         tx.commit().await?;
         if !resolved.is_empty() {
@@ -220,6 +248,7 @@ impl HumanBroker030 {
         db: &mut SqliteConnection,
         input: &HostClockInput030,
         output: &HostClockOutput030,
+        checkpoint: Option<&str>,
         contract: &str,
     ) -> Result<Vec<String>> {
         let stored: Option<String> = sqlx::query_scalar("SELECT output_json FROM engine_flow030_clock_events WHERE system_id=? AND invocation_id=? AND event_id=? AND ticket_json=?")
@@ -233,37 +262,49 @@ impl HumanBroker030 {
         }
         validate_json(&output.state_json)?;
         validate_json(&output.receipt_json)?;
-        let journal: Value = argentic_core::durable_json::value(&output.state_json)?;
-        let old: Value = if input.state_json.is_empty() {
-            json!({"entries":[]})
-        } else {
-            serde_json::from_str(&input.state_json)?
-        };
-        let entries = journal["entries"]
-            .as_array()
-            .ok_or_else(|| failure("CORRELATION", "clock", "Journal entries absent"))?;
-        let previous = old["entries"]
-            .as_array()
-            .ok_or_else(|| failure("CORRELATION", "clock", "Stored journal invalid"))?;
-        require(
-            journal["format"] == "macro-agsdl-human-clock-journal/1"
-                && journal["owner"] == serde_json::to_value(&self.owner)?
-                && journal["options"] == argentic_core::durable_json::value(&input.options_json)?
-                && entries.len() == previous.len() + 1
-                && entries[..previous.len()] == previous[..]
-                && entries.last()
-                    == Some(
-                        &json!({"eventJson":input.event_json,"receiptJson":output.receipt_json}),
-                    ),
-            "Pure clock journal attribution differs",
-        )?;
+        let compact = clock_journal030::is_compact(&input.state_json);
+        if !compact {
+            let journal: Value = argentic_core::durable_json::value(&output.state_json)?;
+            let old: Value = if input.state_json.is_empty() {
+                json!({"entries":[]})
+            } else {
+                serde_json::from_str(&input.state_json)?
+            };
+            let entries = journal["entries"]
+                .as_array()
+                .ok_or_else(|| failure("CORRELATION", "clock", "Journal entries absent"))?;
+            let previous = old["entries"]
+                .as_array()
+                .ok_or_else(|| failure("CORRELATION", "clock", "Stored journal invalid"))?;
+            require(
+                journal["format"] == "macro-agsdl-human-clock-journal/1"
+                    && journal["owner"] == serde_json::to_value(&self.owner)?
+                    && journal["options"]
+                        == argentic_core::durable_json::value(&input.options_json)?
+                    && entries.len() == previous.len() + 1
+                    && entries[..previous.len()] == previous[..]
+                    && entries.last()
+                        == Some(
+                            &json!({"eventJson":input.event_json,"receiptJson":output.receipt_json}),
+                        ),
+                "Pure clock journal attribution differs",
+            )?;
+        }
         let event: Value = argentic_core::durable_json::value(&input.event_json)?;
+        require(
+            input.identity == self.identity
+                && input.owner == self.owner
+                && event["owner"] == serde_json::to_value(&self.owner)?
+                && event["eventId"] == input.event_id
+                && input.options_json == r#"{"maxSliceMs":2147483647}"#,
+            "Clock ticket differs from its native owner or options",
+        )?;
         let receipt: Value = argentic_core::durable_json::value(&output.receipt_json)?;
-        validation::validate(self, db, &event, &receipt).await?;
-        let revision = (previous.len() + 1).to_string();
-        let changed = sqlx::query("UPDATE engine_flow030_clock SET revision=?,state_json=?,receipt_json=?,observed_ms=? WHERE system_id=? AND invocation_id=? AND revision=? AND owner_epoch=? AND generation=?")
+        validation::validate(self, db, &event, &receipt, compact).await?;
+        let revision = crate::persistence::next(&input.expected_revision);
+        let changed = sqlx::query("UPDATE engine_flow030_clock SET revision=?,state_json=?,receipt_json=?,observed_ms=? WHERE system_id=? AND invocation_id=? AND revision=? AND state_json=? AND owner_epoch=? AND generation=?")
             .bind(&revision).bind(&output.state_json).bind(&output.receipt_json).bind(event["nowMs"].as_str())
-            .bind(&self.identity.system_start_id).bind(&self.identity.flow_invocation_id).bind(&input.expected_revision).bind(&self.owner.owner_epoch).bind(&self.generation).execute(&mut *db).await?;
+            .bind(&self.identity.system_start_id).bind(&self.identity.flow_invocation_id).bind(&input.expected_revision).bind(&input.state_json).bind(&self.owner.owner_epoch).bind(&self.generation).execute(&mut *db).await?;
         require(changed.rows_affected() == 1, "Clock CAS conflict")?;
         for request in receipt["requests"]
             .as_array()
@@ -332,14 +373,6 @@ impl HumanBroker030 {
                     .bind(clock["snapshot"].to_string()).bind(&self.identity.system_start_id).bind(&self.identity.flow_invocation_id).bind(clock["workId"].as_str()).execute(&mut *db).await?;
             }
         }
-        let raw_state: String = sqlx::query_scalar(
-            "SELECT state_json FROM engine_flow030_runs WHERE system_id=? AND invocation_id=?",
-        )
-        .bind(&self.identity.system_start_id)
-        .bind(&self.identity.flow_invocation_id)
-        .fetch_one(&mut *db)
-        .await?;
-        let state: FlowState030 = serde_json::from_str(&raw_state)?;
         for work_id in receipt["expiredWorkIds"]
             .as_array()
             .ok_or_else(|| failure("CORRELATION", "clock", "Missing expirations"))?
@@ -347,11 +380,13 @@ impl HumanBroker030 {
             // A deadline only controls a work that can still run. A branch Stop
             // may have joined it before its clock retirement was applied, as in
             // journals written before StopWork reserved that retirement.
-            if !state
-                .activations
-                .iter()
-                .any(|a| work_id.as_str() == Some(a.id.as_str()) && a.physical)
-            {
+            let physical: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM engine_flow030_runs r, json_each(r.state_json,'$.activations') a
+                 WHERE system_id=? AND invocation_id=? AND a.value ->> '$.id'=? AND a.value ->> '$.physical'=1)",
+            )
+            .bind(&self.identity.system_start_id).bind(&self.identity.flow_invocation_id)
+            .bind(work_id.as_str()).fetch_one(&mut *db).await?;
+            if !physical {
                 continue;
             }
             if argentic_core::uses_040_flow(contract) {
@@ -379,7 +414,10 @@ impl HumanBroker030 {
                 .bind(&self.identity.system_start_id).bind(&self.identity.flow_invocation_id).bind(work_id.as_str()).bind(uuid()).bind(event["nowMs"].as_str()).execute(&mut *db).await?;
         }
         sqlx::query("UPDATE engine_flow030_clock_events SET output_json=? WHERE system_id=? AND invocation_id=? AND event_id=? AND output_json IS NULL")
-            .bind(serde_json::to_string(output)?).bind(&self.identity.system_start_id).bind(&self.identity.flow_invocation_id).bind(&input.event_id).execute(db).await?;
+            .bind(serde_json::to_string(output)?).bind(&self.identity.system_start_id).bind(&self.identity.flow_invocation_id).bind(&input.event_id).execute(&mut *db).await?;
+        if compact {
+            clock_journal030::retain_tx(db, input, output, checkpoint).await?;
+        }
         Ok(resolved)
     }
     /// The QA driver supplies a pinned flow stabilizer that drains decisions,

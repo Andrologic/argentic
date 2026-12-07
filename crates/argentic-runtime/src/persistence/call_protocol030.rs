@@ -1995,7 +1995,10 @@ pub(crate) async fn verify_joined_mcp_failure_tx(
     }
     verify_captured_start_tx(db, &attempt, &capture, state).await?;
     let work = attempt.work();
-    let Some(event) = state.events.get(&receipt.event_id) else {
+    let Some(event) = super::flow_store030::event_record_tx(db, state, &receipt.event_id)
+        .await
+        .map_err(|_| denied("Call event record differs"))?
+    else {
         return Ok(false);
     };
     let event: Value = serde_json::from_str(&event.event_json)?;
