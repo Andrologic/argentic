@@ -1,7 +1,7 @@
 //! Durable reducer boundary. Only the native host may construct events or implement
 //! authority checks. Every entry point requires an existing BEGIN IMMEDIATE transaction.
 use super::flow030::{
-    reduce, EventRecord030, FlowEffect030, FlowEffectKind030, FlowEvent030, FlowEventKind030,
+    reduce_owned, EventRecord030, FlowEffect030, FlowEffectKind030, FlowEvent030, FlowEventKind030,
     FlowIdentity030, FlowInputError030, FlowPlan030, FlowReceipt030, FlowState030,
 };
 use serde_json::{json, Value};
@@ -78,6 +78,9 @@ pub(crate) struct DispatchView030 {
 // Large input events keep their complete body in the accepted event journal.
 // The state keeps the receipt and independently binds the original JSON bytes.
 const INPUT_EVENT_FINGERPRINT_MIN_BYTES: usize = 1024;
+// Keep short runs in the original layout. Longer runs put immutable event
+// records next to the journal and retain only reducer state in the run row.
+pub(crate) const INLINE_EVENT_RECORDS: usize = 64;
 const INPUT_EVENT_FINGERPRINT_PREFIX: &str = "\"sha256:";
 
 pub(crate) fn is_input_event_fingerprint(event_json: &str) -> bool {
@@ -98,6 +101,130 @@ fn fingerprint(raw: &str) -> String {
         "{INPUT_EVENT_FINGERPRINT_PREFIX}{:x}\"",
         Sha256::digest(raw.as_bytes())
     )
+}
+
+fn event_digest(raw: &str) -> String {
+    format!("{:x}", Sha256::digest(raw.as_bytes()))
+}
+
+pub(crate) async fn hydrate_event_records(
+    db: &mut SqliteConnection,
+    state: &mut FlowState030,
+) -> StoreResult<()> {
+    hydrate_records(db, state, false).await
+}
+
+pub(crate) async fn hydrate_steer_consumptions(
+    db: &mut SqliteConnection,
+    state: &mut FlowState030,
+) -> StoreResult<()> {
+    hydrate_records(db, state, true).await
+}
+
+async fn hydrate_records(
+    db: &mut SqliteConnection,
+    state: &mut FlowState030,
+    steer_only: bool,
+) -> StoreResult<()> {
+    if !state.events.is_empty() || !crate::sqlite::has_flow_event_records(db).await? {
+        return Ok(());
+    }
+    let id = &state.identity;
+    let rows = sqlx::query(
+        "SELECT r.event_id,e.event_json,r.event_sha256,r.receipt_json,e.receipt_json AS journal_receipt
+         FROM engine_flow030_event_records_v1 r JOIN engine_flow030_events e
+         USING(system_id,invocation_id,event_id) WHERE system_id=? AND invocation_id=?
+         AND (NOT ? OR json_type(e.event_json, '$.kind.SteerConsumed')='object')",
+    )
+    .bind(&id.system_start_id)
+    .bind(&id.flow_invocation_id)
+    .bind(steer_only)
+    .fetch_all(db)
+    .await?;
+    for row in rows {
+        let record = verified_delta(&row)?;
+        state.events.insert(row.try_get("event_id")?, record);
+    }
+    Ok(())
+}
+
+pub(crate) async fn event_record_tx(
+    db: &mut SqliteConnection,
+    state: &FlowState030,
+    event_id: &str,
+) -> StoreResult<Option<EventRecord030>> {
+    if let Some(record) = state.events.get(event_id) {
+        return Ok(Some(record.clone()));
+    }
+    if !state.events.is_empty() || !crate::sqlite::has_flow_event_records(db).await? {
+        return Ok(None);
+    }
+    let id = &state.identity;
+    let row = sqlx::query(
+        "SELECT e.event_json,r.event_sha256,r.receipt_json,e.receipt_json AS journal_receipt
+         FROM engine_flow030_event_records_v1 r JOIN engine_flow030_events e
+         USING(system_id,invocation_id,event_id)
+         WHERE system_id=? AND invocation_id=? AND event_id=?",
+    )
+    .bind(&id.system_start_id)
+    .bind(&id.flow_invocation_id)
+    .bind(event_id)
+    .fetch_optional(db)
+    .await?;
+    row.as_ref().map(verified_delta).transpose()
+}
+
+fn verified_delta(row: &SqliteRow) -> StoreResult<EventRecord030> {
+    let raw: String = row.try_get("event_json")?;
+    let receipt: &str = row.try_get("receipt_json")?;
+    if event_digest(&raw) != row.try_get::<&str, _>("event_sha256")?
+        || Some(receipt) != row.try_get::<Option<&str>, _>("journal_receipt")?
+    {
+        return Err(StoreError030::Conflict);
+    }
+    Ok(EventRecord030 {
+        event_json: raw,
+        receipt: serde_json::from_str(receipt)?,
+    })
+}
+
+pub(crate) async fn externalize_records(
+    db: &mut SqliteConnection,
+    state: &FlowState030,
+) -> StoreResult<()> {
+    let id = &state.identity;
+    let rows = sqlx::query(
+        "SELECT event_id,event_json,receipt_json FROM engine_flow030_events
+         WHERE system_id=? AND invocation_id=? AND receipt_json IS NOT NULL",
+    )
+    .bind(&id.system_start_id)
+    .bind(&id.flow_invocation_id)
+    .fetch_all(&mut *db)
+    .await?;
+    if rows.len() != state.events.len() {
+        return Err(StoreError030::Conflict);
+    }
+    let mut records = Vec::with_capacity(rows.len());
+    for row in rows {
+        let event_id: &str = row.try_get("event_id")?;
+        let raw: &str = row.try_get("event_json")?;
+        let receipt: &str = row.try_get("receipt_json")?;
+        let retained = state.events.get(event_id).ok_or(StoreError030::Conflict)?;
+        if !retained_event_matches(retained, raw, &serde_json::from_str(receipt)?)? {
+            return Err(StoreError030::Conflict);
+        }
+        records.push((event_id.to_owned(), event_digest(raw), receipt.to_owned()));
+    }
+    sqlx::query(
+        "INSERT INTO engine_flow030_event_records_v1
+         SELECT ?,?,value ->> 0,value ->> 1,value ->> 2 FROM json_each(?)",
+    )
+    .bind(&id.system_start_id)
+    .bind(&id.flow_invocation_id)
+    .bind(serde_json::to_string(&records)?)
+    .execute(db)
+    .await?;
+    Ok(())
 }
 
 pub(crate) fn retained_event_matches(
@@ -125,9 +252,8 @@ pub(crate) async fn verify_input_readback_tx(
 ) -> StoreResult<()> {
     if let Some(expected) = input_event_fingerprint(event, raw) {
         let (_, state) = load(db, &event.identity).await?;
-        let record = state
-            .events
-            .get(&event.event_id)
+        let record = event_record_tx(db, &state, &event.event_id)
+            .await?
             .ok_or(StoreError030::Missing)?;
         if record.receipt != *receipt || (record.event_json != raw && record.event_json != expected)
         {
@@ -197,14 +323,14 @@ pub async fn apply_tx<A: Authority030>(
         if row.try_get::<String,_>("event_json")? != encoded { return Err(StoreError030::Conflict); }
         if let Some(receipt) = row.try_get::<Option<String>,_>("receipt_json")? {
             let receipt = serde_json::from_str(&receipt)?;
-            if let Some(record) = state.events.get(&event.event_id)
-                .filter(|record| is_input_event_fingerprint(&record.event_json))
+            let record = event_record_tx(db, &state, &event.event_id)
+                .await?
+                .ok_or(StoreError030::Conflict)?;
+            if receipt != record.receipt
+                || (record.event_json != encoded
+                    && input_event_fingerprint(event, &encoded).as_ref() != Some(&record.event_json))
             {
-                if receipt != record.receipt
-                    || input_event_fingerprint(event, &encoded).as_ref() != Some(&record.event_json)
-                {
-                    return Err(StoreError030::Conflict);
-                }
+                return Err(StoreError030::Conflict);
             }
             return Ok(Apply030::Replayed(receipt));
         }
@@ -220,8 +346,12 @@ pub async fn apply_tx<A: Authority030>(
     {
         return Err(StoreError030::Blocked);
     }
+    let was_inline = !state.events.is_empty();
+    let compact = (state.events.len() >= INLINE_EVENT_RECORDS
+        || (state.events.is_empty() && state.last_event_id.is_some()))
+        && crate::sqlite::has_flow_event_records(db).await?;
     let plan: FlowPlan030 = serde_json::from_str(&plan_json)?;
-    let mut transition = match reduce(&plan, &state, event) {
+    let mut transition = match reduce_owned(&plan, state, event) {
         Ok(t) => t,
         Err(FlowInputError030::UnspecifiedSharedCancellation {
             closing_join,
@@ -236,7 +366,7 @@ pub async fn apply_tx<A: Authority030>(
     };
     let receipt = serde_json::to_string(&transition.receipt)?;
     sqlx::query("INSERT INTO engine_flow030_events(system_id,invocation_id,event_id,event_json,receipt_json) VALUES(?,?,?,?,?)")
-        .bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(&event.event_id).bind(&encoded).bind(receipt).execute(&mut *db).await?;
+        .bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(&event.event_id).bind(&encoded).bind(&receipt).execute(&mut *db).await?;
     for effect in &transition.effects {
         sqlx::query("INSERT INTO engine_flow030_outbox(system_id,invocation_id,effect_id,event_id,effect_json,status,owner_epoch) VALUES(?,?,?,?,?,'pending',?)")
             .bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(&effect.id).bind(&event.event_id)
@@ -282,9 +412,31 @@ pub async fn apply_tx<A: Authority030>(
             .expect("accepted reducer event")
             .event_json = fingerprint;
     }
-    let changed = sqlx::query("UPDATE engine_flow030_runs SET state_json=? WHERE system_id=? AND invocation_id=? AND state_json=?")
-        .bind(serde_json::to_string(&transition.state)?).bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(serde_json::to_string(&state)?)
-        .execute(&mut *db).await?.rows_affected();
+    if compact {
+        if !was_inline {
+            sqlx::query("INSERT INTO engine_flow030_event_records_v1 VALUES(?,?,?,?,?)")
+                .bind(&id.system_start_id)
+                .bind(&id.flow_invocation_id)
+                .bind(&event.event_id)
+                .bind(event_digest(&encoded))
+                .bind(&receipt)
+                .execute(&mut *db)
+                .await?;
+        } else {
+            externalize_records(db, &transition.state).await?;
+        }
+        transition.state.events.clear();
+    }
+    // Both the read and update are under the caller's immediate transaction.
+    let changed = sqlx::query(
+        "UPDATE engine_flow030_runs SET state_json=? WHERE system_id=? AND invocation_id=?",
+    )
+    .bind(serde_json::to_string(&transition.state)?)
+    .bind(&id.system_start_id)
+    .bind(&id.flow_invocation_id)
+    .execute(&mut *db)
+    .await?
+    .rows_affected();
     if changed != 1 {
         return Err(StoreError030::Conflict);
     }
@@ -518,6 +670,7 @@ pub async fn read_tx<A: Authority030>(
     id: &FlowIdentity030,
 ) -> StoreResult<FlowView030> {
     let mut state = read_state_tx(db, authority, id).await?;
+    hydrate_event_records(db, &mut state).await?;
     let mut remaining = state
         .events
         .values()

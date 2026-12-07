@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Standalone runs store flow event records separately after 64 transitions.
+  New human-clock journals write one decision at a time and checkpoint every
+  32 decisions. Existing journals remain readable and replayable.
 - Argentic now includes coding and workspace guidance in the native agent
   prompt. The host can replace or extend the base prompt. Root-level
   repository instructions pass through the confined read policy, with

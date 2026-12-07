@@ -2,6 +2,7 @@
 use super::*;
 use crate::agsdl_host_flow030::{NativeSystemStopReceipt030, SupersededClockTicket030};
 use crate::persistence::{
+    clock_journal030,
     human_answer030::HumanAnswer030,
     human_clock_verify030::{
         duration, ms, validate_projection, verify_existing, Request, Submission, VerificationError,
@@ -256,10 +257,25 @@ pub(super) async fn verify(
     let mut closed_asks = std::collections::BTreeSet::new();
     let mut operator_closures = std::collections::BTreeSet::new();
     let mut submissions = Vec::<Submission>::new();
-    let mut previous = String::new();
+    let compact = clock_journal030::is_compact(clock.try_get("state_json")?);
+    let mut previous = if compact {
+        clock_journal030::initial_head()
+    } else {
+        String::new()
+    };
+    let mut segment = clock_journal030::Segment::default();
+    let index_rows = if compact {
+        clock_journal030::index_tx(db, id)
+            .await
+            .map_err(|e| e.message)?
+    } else {
+        Vec::new()
+    };
     let mut observed = 0u64;
     let mut last = json!({});
     let mut journal = Vec::<Value>::new();
+    let mut committed = 0;
+    let mut last_ticket = None;
     for (index, row) in events.iter().enumerate() {
         let ticket: crate::agsdl_host_clock030::HostClockInput030 =
             serde_json::from_str(row.try_get("ticket_json")?)?;
@@ -665,15 +681,38 @@ pub(super) async fn verify(
             observed,
             &envelope,
             &receipt,
+            compact,
         )?;
-        journal.push(json!({"eventJson":ticket.event_json,"receiptJson":output["receiptJson"]}));
         let state_json = output["stateJson"].as_str().ok_or("Clock state absent")?;
-        let clock_state: Value = argentic_core::durable_json::value(state_json)?;
-        require(
-            clock_state
-                == json!({"format":"macro-agsdl-human-clock-journal/1","owner":owner,"options":options,"entries":journal}),
-            "Clock journal differs",
-        )?;
+        if compact {
+            require(
+                index_rows.get(index) == Some(&((index + 1) as i64, ticket.event_id.clone())),
+                "Clock event index differs",
+            )?;
+            let job = segment.job(&ticket).map_err(|e| e.message)?;
+            let raw = clock_journal030::evaluate(&job.to_string()).map_err(|e| e.message)?;
+            let response: Value = argentic_core::durable_json::value(&raw)?;
+            let recomputed = serde_json::from_str(
+                response["resultJson"]
+                    .as_str()
+                    .ok_or("Cannot reduce clock event")?,
+            )?;
+            let (recomputed, _) = segment.seal(&ticket, recomputed).map_err(|e| e.message)?;
+            require(
+                recomputed.receipt_json == output["receiptJson"]
+                    && recomputed.state_json == state_json,
+                "Compact clock decision differs from replay",
+            )?;
+        } else {
+            journal
+                .push(json!({"eventJson":ticket.event_json,"receiptJson":output["receiptJson"]}));
+            let clock_state: Value = argentic_core::durable_json::value(state_json)?;
+            require(
+                clock_state
+                    == json!({"format":"macro-agsdl-human-clock-journal/1","owner":owner,"options":options,"entries":journal}),
+                "Clock journal differs",
+            )?;
+        }
         for w in &mut works {
             if kind == "retire" && event["workId"] == w.id {
                 w.retired = true;
@@ -708,6 +747,19 @@ pub(super) async fn verify(
         previous = state_json.into();
         observed = now;
         last = receipt;
+        committed += 1;
+        last_ticket = Some(ticket);
+    }
+    if compact {
+        require(index_rows.len() == committed, "Orphan clock event index")?;
+        if let Some(mut ticket) = last_ticket {
+            ticket.expected_revision = committed.to_string();
+            ticket.state_json = previous.clone();
+            let retained = clock_journal030::load_segment_tx(db, &ticket)
+                .await
+                .map_err(|e| e.message)?;
+            require(retained == segment, "Clock checkpoint differs from replay")?;
+        }
     }
     require(
         interrupted_ticket.is_none() || observed_interruption,
@@ -718,10 +770,10 @@ pub(super) async fn verify(
         "Superseded clock ticket differs",
     )?;
     require(
-        clock.try_get::<&str, _>("revision")? == journal.len().to_string()
+        clock.try_get::<&str, _>("revision")? == committed.to_string()
             && clock.try_get::<&str, _>("state_json")? == previous
             && parsed(clock, "receipt_json")? == last
-            && (journal.is_empty() || retained_observed == observed),
+            && (committed == 0 || retained_observed == observed),
         "Final clock differs",
     )?;
     require(
@@ -1006,7 +1058,7 @@ pub(super) async fn verify(
         }
         let observed = row.try_get::<&str, _>("observed_ms")?;
         let mut proven = false;
-        for event in events.iter().take(journal.len()) {
+        for event in events.iter().take(committed) {
             let ticket = parsed(event, "ticket_json")?;
             let envelope: Value = argentic_core::durable_json::value(
                 ticket["eventJson"].as_str().ok_or("Clock event absent")?,

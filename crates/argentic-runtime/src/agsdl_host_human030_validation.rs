@@ -29,25 +29,27 @@ fn strip_reason(mut value: Value) -> Value {
 async fn facts(
     broker: &HumanBroker030,
     db: &mut SqliteConnection,
+    event: Option<&Value>,
 ) -> Result<(Vec<Work>, Vec<Request>, Vec<Submission>)> {
-    let works = sqlx::query("SELECT * FROM engine_flow030_clock_works WHERE system_id=? AND invocation_id=? ORDER BY rowid")
-        .bind(&broker.identity.system_start_id).bind(&broker.identity.flow_invocation_id).fetch_all(&mut *db).await?;
-    let works = works
-        .iter()
-        .map(|r| {
-            Ok(Work {
-                id: r.try_get("activation_id")?,
-                kind: r.try_get("kind")?,
-                start: ms(r.try_get("admitted_ms")?)?,
-                timeout: r.try_get("timeout_json")?,
-                answer_timeout: r.try_get("answer_timeout_json")?,
-                snapshot: serde_json::from_str(r.try_get("snapshot_json")?)?,
-                retired: r.try_get::<i64, _>("retired")? != 0,
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let rows = sqlx::query("SELECT r.*,p.resolution_json AS proof_json,e.output_json AS proof_output FROM engine_flow030_human_requests r LEFT JOIN engine_flow030_human_resolution_proofs p ON p.system_id=r.system_id AND p.invocation_id=r.invocation_id AND p.request_id=r.request_id LEFT JOIN engine_flow030_clock_events e ON e.system_id=p.system_id AND e.invocation_id=p.invocation_id AND e.event_id=p.event_id WHERE r.system_id=? AND r.invocation_id=? ORDER BY r.rowid")
-        .bind(&broker.identity.system_start_id).bind(&broker.identity.flow_invocation_id).fetch_all(&mut *db).await?;
+    let system = &broker.identity.system_start_id;
+    let invocation = &broker.identity.flow_invocation_id;
+    let touched = event.map(verifier::touched_requests);
+    let rows = sqlx::query(
+        "WITH selected(request_id) AS (
+            SELECT request_id FROM engine_flow030_human_requests
+            WHERE system_id=?1 AND invocation_id=?2 AND (resolution_json IS NULL OR delivery != 'acknowledged')
+            UNION SELECT request_id FROM engine_flow030_human_requests
+            WHERE ?3 IS NULL AND system_id=?1 AND invocation_id=?2
+            UNION SELECT value FROM json_each(?3)
+         )
+         SELECT r.*,p.resolution_json AS proof_json,e.output_json IS NOT NULL AS proof_committed
+         FROM selected JOIN engine_flow030_human_requests r USING(request_id)
+         LEFT JOIN engine_flow030_human_resolution_proofs p USING(system_id,invocation_id,request_id)
+         LEFT JOIN engine_flow030_clock_events e ON e.system_id=p.system_id AND e.invocation_id=p.invocation_id AND e.event_id=p.event_id
+         WHERE r.system_id=?1 AND r.invocation_id=?2 ORDER BY r.rowid",
+    )
+    .bind(system).bind(invocation).bind(touched.as_ref().map(serde_json::to_string).transpose()?)
+    .fetch_all(&mut *db).await?;
     let mut requests = rows
         .iter()
         .map(|r| {
@@ -65,15 +67,55 @@ async fn facts(
                 proven: r.try_get::<Option<String>, _>("resolution_json")?.is_some()
                     && r.try_get::<Option<String>, _>("proof_json")?
                         == r.try_get::<Option<String>, _>("resolution_json")?
-                    && r.try_get::<Option<String>, _>("proof_output")?.is_some(),
+                    && r.try_get::<bool, _>("proof_committed")?,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let work_ids = event.map(|_| requests.iter().flat_map(|r| &r.works).collect::<Vec<_>>());
+    let works = sqlx::query(
+        "WITH selected(activation_id) AS (
+            SELECT activation_id FROM engine_flow030_clock_works
+            WHERE system_id=?1 AND invocation_id=?2 AND retired=0 AND kind!='approval'
+            UNION SELECT activation_id FROM engine_flow030_clock_works
+            WHERE ?3 IS NULL AND system_id=?1 AND invocation_id=?2
+            UNION SELECT value FROM json_each(?3)
+         )
+         SELECT w.* FROM selected JOIN engine_flow030_clock_works w USING(activation_id)
+         WHERE w.system_id=?1 AND w.invocation_id=?2 ORDER BY w.rowid",
+    )
+    .bind(system)
+    .bind(invocation)
+    .bind(work_ids.as_ref().map(serde_json::to_string).transpose()?)
+    .fetch_all(&mut *db)
+    .await?;
+    let works = works
+        .iter()
+        .map(|r| {
+            Ok(Work {
+                id: r.try_get("activation_id")?,
+                kind: r.try_get("kind")?,
+                start: ms(r.try_get("admitted_ms")?)?,
+                timeout: r.try_get("timeout_json")?,
+                answer_timeout: r.try_get("answer_timeout_json")?,
+                snapshot: serde_json::from_str(r.try_get("snapshot_json")?)?,
+                retired: r.try_get::<i64, _>("retired")? != 0,
             })
         })
         .collect::<Result<Vec<_>>>()?;
     for request in &mut requests {
         request.duration = duration(request, &works)?;
     }
-    let rows = sqlx::query("SELECT * FROM engine_flow030_human_submissions WHERE system_id=? AND invocation_id=? ORDER BY rowid")
-        .bind(&broker.identity.system_start_id).bind(&broker.identity.flow_invocation_id).fetch_all(&mut *db).await?;
+    let rows = if event.is_some() {
+        let ids = requests
+            .iter()
+            .map(|request| &request.id)
+            .collect::<Vec<_>>();
+        sqlx::query("SELECT s.* FROM json_each(?) j JOIN engine_flow030_human_submissions s ON s.request_id=j.value WHERE s.system_id=? AND s.invocation_id=? ORDER BY s.rowid")
+            .bind(serde_json::to_string(&ids)?).bind(system).bind(invocation).fetch_all(&mut *db).await?
+    } else {
+        sqlx::query("SELECT * FROM engine_flow030_human_submissions WHERE system_id=? AND invocation_id=? ORDER BY rowid")
+            .bind(system).bind(invocation).fetch_all(&mut *db).await?
+    };
     let submissions = rows
         .iter()
         .map(|r| {
@@ -94,7 +136,8 @@ pub(super) async fn validate_stored(
     db: &mut SqliteConnection,
     request_id: &str,
 ) -> Result<()> {
-    let (_, requests, submissions) = facts(broker, db).await?;
+    let (_, requests, submissions) =
+        facts(broker, db, Some(&json!({"requestId":request_id}))).await?;
     let request = requests
         .iter()
         .find(|r| r.id == request_id)
@@ -110,12 +153,22 @@ pub(super) async fn validate(
     db: &mut SqliteConnection,
     envelope: &Value,
     receipt: &Value,
+    compact: bool,
 ) -> Result<()> {
     let row = broker.clock_row(db).await?;
     let previous = ms(row.try_get("observed_ms")?)?;
-    let (works, requests, submissions) = facts(broker, db).await?;
-    validate_projection(works, requests, submissions, previous, envelope, receipt)
-        .map_err(Into::into)
+    let (works, requests, submissions) =
+        facts(broker, db, compact.then_some(&envelope["event"])).await?;
+    validate_projection(
+        works,
+        requests,
+        submissions,
+        previous,
+        envelope,
+        receipt,
+        compact,
+    )
+    .map_err(Into::into)
 }
 
 /// Reuse the deadline verifier's bounded exact-integer conversion for display.

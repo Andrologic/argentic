@@ -13,7 +13,7 @@ use crate::persistence::{
         FlowPlan030, FlowState030, PhysicalEvidence030, PrepareRef030, PreparedResult030,
         Producer030, Target030, WorkResult030,
     },
-    flow_store030::{CheckFuture, StoreError030},
+    flow_store030::{event_record_tx, CheckFuture, StoreError030},
     start030::StartCapture030,
     Result,
 };
@@ -360,9 +360,8 @@ pub(crate) async fn verify_call_source_tx(
         }
         _ => false,
     })?;
-    let event = state
-        .events
-        .get(receipt.event_id())
+    let event = event_record_tx(db, &state, receipt.event_id())
+        .await?
         .ok_or(StoreError030::Authority)?;
     let expected: Value = argentic_core::durable_json::value(&event.event_json)?;
     require(
@@ -582,7 +581,9 @@ pub(crate) async fn verify_join_error_source_tx(
                 .count()
                 == 1,
     )?;
-    let record = state.events.get(event_id).ok_or(StoreError030::Authority)?;
+    let record = event_record_tx(db, &state, event_id)
+        .await?
+        .ok_or(StoreError030::Authority)?;
     require(record.event_json == *event_json && record.receipt == receipt)?;
     let prepared = event
         .pointer("/kind/Prepared")
@@ -773,7 +774,9 @@ async fn verify_failure_effect_tx(
                 let receipt: crate::persistence::flow030::FlowReceipt030 =
                     serde_json::from_str(receipt_json)?;
                 let event: Value = argentic_core::durable_json::value(event_json)?;
-                let record = state.events.get(event_id).ok_or(StoreError030::Authority)?;
+                let record = event_record_tx(db, state, event_id)
+                    .await?
+                    .ok_or(StoreError030::Authority)?;
                 require(
                     *counted
                         && effect.identity == *id
@@ -902,9 +905,8 @@ async fn verify_failed_group_source_tx(
                 .count()
                 == 1,
     )?;
-    let release_record = state
-        .events
-        .get(&source_effects[0].0)
+    let release_record = event_record_tx(db, state, &source_effects[0].0)
+        .await?
         .ok_or(StoreError030::Authority)?;
     require(
         release_record.event_json == release.try_get::<&str, _>("event_json")?
@@ -1060,7 +1062,9 @@ fn verify_failed_group_tx<'a>(
                             .count()
                             == 1,
                 )?;
-                let record = state.events.get(event_id).ok_or(StoreError030::Authority)?;
+                let record = event_record_tx(db, state, event_id)
+                    .await?
+                    .ok_or(StoreError030::Authority)?;
                 require(
                     record.event_json == row.try_get::<&str, _>("event_json")?
                         && record.receipt == receipt,
@@ -1081,9 +1085,8 @@ fn verify_failed_group_tx<'a>(
                             event.pointer("/kind/Operator") == Some(&json!("ResumeRun"))
                                 && origin_id != event_id,
                         )?;
-                        let original = state
-                            .events
-                            .get(origin_id)
+                        let original = event_record_tx(db, state, origin_id)
+                            .await?
                             .ok_or(StoreError030::Authority)?;
                         let value: Value =
                             argentic_core::durable_json::value(&original.event_json)?;

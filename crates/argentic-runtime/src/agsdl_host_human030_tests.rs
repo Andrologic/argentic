@@ -5,6 +5,106 @@ use crate::agsdl_host_clock030::{HostClockCompletion030, HostClockJob030};
 use tokio::io::AsyncWriteExt;
 
 #[tokio::test]
+async fn compact_clock_checkpoint_survives_cancellation_before_commit_and_after_commit() {
+    let mut f = fixture("agent", None, Some(10)).await;
+    let broker = Arc::get_mut(&mut f.broker).unwrap();
+    broker.jobs = f.host.start_lease().await.unwrap().clock_jobs030();
+    sqlx::query("UPDATE engine_flow030_clock SET state_json=?")
+        .bind(clock_journal030::initial_head())
+        .execute(&broker.pool)
+        .await
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let work = f.broker.admit_agent(&f.host, &f.attempt).await.unwrap();
+    f.broker.pump(&f.host, &cancel).await.unwrap();
+    let request = f.broker.open(&f.host, &work, "ask", json!({
+        "nativeRequest":{"id":"request","params":{"threadId":"thread","turnId":"turn","itemId":"command"}}
+    })).await.unwrap();
+    f.broker.pump(&f.host, &cancel).await.unwrap();
+
+    for (revision, point) in [(32, "clock.checkpoint.written"), (64, "clock.ack")] {
+        loop {
+            let current: String = sqlx::query_scalar("SELECT revision FROM engine_flow030_clock")
+                .fetch_one(&f.broker.pool)
+                .await
+                .unwrap();
+            if current == (revision - 1).to_string() {
+                break;
+            }
+            f.broker.tick(&f.host).await.unwrap();
+            f.broker.pump(&f.host, &cancel).await.unwrap();
+        }
+        f.broker.tick(&f.host).await.unwrap();
+        let hook = f.host.flow030().install_operator_test_hook(point);
+        {
+            let pump = f.broker.pump(&f.host, &cancel);
+            tokio::pin!(pump);
+            tokio::select! {
+                _ = hook.reached() => {}
+                result = &mut pump => panic!("pump bypassed {point}: {result:?}"),
+            }
+        }
+        hook.release();
+        let expected = if revision == 32 { 0 } else { revision };
+        let retained: i64 = sqlx::query_scalar(
+            "SELECT coalesce(max(revision),0) FROM engine_flow030_clock_checkpoints_v1",
+        )
+        .fetch_one(&f.broker.pool)
+        .await
+        .unwrap();
+        assert_eq!(retained, expected);
+        assert_eq!(
+            f.broker.pump(&f.host, &cancel).await.unwrap().is_some(),
+            revision == 32
+        );
+        let (retained, count, pending): (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT revision FROM engine_flow030_clock_checkpoints_v1),
+                    (SELECT count(*) FROM engine_flow030_clock_deltas_v1),
+                    (SELECT count(*) FROM engine_flow030_clock_events WHERE output_json IS NULL)",
+        )
+        .fetch_one(&f.broker.pool)
+        .await
+        .unwrap();
+        assert_eq!((retained, count, pending), (revision, revision, 0));
+    }
+
+    f.clock.at(10);
+    f.broker.tick(&f.host).await.unwrap();
+    let output = f.broker.pump(&f.host, &cancel).await.unwrap().unwrap();
+    let receipt: Value = serde_json::from_str(&output.receipt_json).unwrap();
+    assert_eq!(receipt["pendingResolutions"][0]["requestId"], request);
+    assert_eq!(receipt["pendingResolutions"][0]["expired"], true);
+    assert_eq!(receipt["clocks"][0]["snapshot"]["elapsedMachineMs"], "0");
+    let path = f._tmp.path().join("human.db");
+    let id = f.attempt.identity();
+    let replay = crate::persistence::replay_verify030::verify_human_path030(
+        &path,
+        &id.system_start_id,
+        &id.flow_invocation_id,
+    )
+    .await;
+    // This fixture does not deliver the expiry to an executor. The verifier
+    // must reach that authority check after replaying both checkpoints.
+    assert_eq!(replay.unwrap_err(), "Resolution/readback differs");
+    sqlx::query(
+        "UPDATE engine_flow030_clock_checkpoints_v1 SET checkpoint_json=checkpoint_json || ' '",
+    )
+    .execute(&f.broker.pool)
+    .await
+    .unwrap();
+    let replay = crate::persistence::replay_verify030::verify_human_path030(
+        &path,
+        &id.system_start_id,
+        &id.flow_invocation_id,
+    )
+    .await;
+    assert_eq!(
+        replay.unwrap_err(),
+        "Clock checkpoint differs from its committed decision"
+    );
+}
+
+#[tokio::test]
 async fn call_settlement_with_no_clock_ticket_needs_no_admission_or_writer_lock() {
     let f = fixture("call", Some(60000), Some(600000)).await;
     let admission = f.host.admission_lock();

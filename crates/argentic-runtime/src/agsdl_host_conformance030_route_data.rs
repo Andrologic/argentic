@@ -40,7 +40,13 @@ pub(super) fn compare(raw_job: &str, raw_output: &str) -> Result<(), String> {
     if job["inputDigest"].as_str() != Some(format!("sha256:{}", sha(input)).as_str()) {
         return Err("Captured native input digest differs".into());
     }
-    let result = crate::calculation::route(input).map_err(|e| format!("Rust refused: {e:?}"))?;
+    let request: Value = serde_json::from_str(input).map_err(|e| e.to_string())?;
+    let result = if request["operation"] == "humanClock" && request["tail"].is_array() {
+        crate::persistence::clock_journal030::evaluate(input)
+    } else {
+        crate::calculation::route(input)
+    }
+    .map_err(|e| format!("Rust refused: {e:?}"))?;
     if result != raw_output {
         return Err(format!(
             "job={raw_job}; expected={raw_output}; actual={result}"

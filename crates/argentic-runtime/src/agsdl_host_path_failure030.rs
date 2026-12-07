@@ -389,6 +389,8 @@ pub(super) async fn verify_reduced_failure_tx(
     retained: &FlowState030,
     failure: &FlowEffect030,
 ) -> Verified<()> {
+    let mut retained = retained.clone();
+    flow_store030::hydrate_event_records(db, &mut retained).await?;
     let id: &FlowIdentity030 = &capture.identity;
     let plan: FlowPlan030 = serde_json::from_str(&capture.compiled_plan_json)?;
     let rows = sqlx::query("SELECT event_id,event_json,receipt_json FROM engine_flow030_events WHERE system_id=? AND invocation_id=? AND receipt_json IS NOT NULL AND diagnostic_json IS NULL ORDER BY rowid")
@@ -420,5 +422,5 @@ pub(super) async fn verify_reduced_failure_tx(
                 .event_json = record.event_json.clone();
         }
     }
-    require(found == 1 && state == *retained)
+    require(found == 1 && state == retained)
 }

@@ -109,6 +109,7 @@ pub const MAX_ROUTE_RESULT_BYTES: usize = 8_000_000;
 /// and its envelope, so a transition is refused before the journal it
 /// produces could no longer be submitted.
 pub const MAX_HUMAN_CLOCK_JOURNAL_BYTES: usize = 7_500_000;
+pub(crate) const MAX_HUMAN_CLOCK_CHECKPOINT_BYTES: usize = 6_000_000;
 
 /// Budget for one source operation. Clones share the same counters. Hosts that
 /// parse and assemble components can pass the same budget to validation.

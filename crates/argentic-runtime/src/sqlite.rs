@@ -71,6 +71,52 @@ pub(crate) const ARGENTIC_PUBLICATION_INTENTS_SCHEMA: &str =
 )";
 
 const HUMAN_OBSERVATION_SCHEMA: &str = include_str!("../assets/schema/human_observation.sql");
+const FLOW_EVENT_RECORDS_SCHEMA: &str = include_str!("../assets/schema/flow_event_records_v1.sql");
+const CLOCK_CHECKPOINTS_SCHEMA: &str = include_str!("../assets/schema/clock_checkpoints_v1.sql");
+const DROP_CLOCK_CHECKPOINTS: &str = "DROP INDEX engine_flow030_clock_answers_v1;
+    DROP INDEX engine_flow030_live_clock_requests_v1;
+    DROP INDEX engine_flow030_live_clock_works_v1;
+    DROP TABLE engine_flow030_clock_checkpoints_v1;
+    DROP TABLE engine_flow030_clock_deltas_v1";
+
+#[cfg(test)]
+pub(crate) async fn use_legacy_clock_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    sqlx::raw_sql(DROP_CLOCK_CHECKPOINTS).execute(pool).await?;
+    Ok(())
+}
+
+pub(crate) async fn has_flow_event_records(db: &mut SqliteConnection) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='engine_flow030_event_records_v1')",
+    )
+    .fetch_one(db)
+    .await
+}
+
+pub(crate) async fn has_clock_checkpoints(db: &mut SqliteConnection) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='engine_flow030_clock_checkpoints_v1')",
+    )
+    .fetch_one(db)
+    .await
+}
+
+async fn prepare_journals(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    let mut connection = pool.acquire().await?;
+    if !has_flow_event_records(&mut connection).await?
+        || !has_clock_checkpoints(&mut connection).await?
+    {
+        let mut tx = connection.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::raw_sql(FLOW_EVENT_RECORDS_SCHEMA)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::raw_sql(CLOCK_CHECKPOINTS_SCHEMA)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+    }
+    Ok(())
+}
 
 pub(crate) async fn has_human_observation(db: &mut SqliteConnection) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
@@ -153,6 +199,7 @@ pub async fn memory() -> Result<SqlitePool, sqlx::Error> {
     )
     .await?;
     initialize(&pool).await?;
+    prepare_journals(&pool).await?;
     Ok(pool)
 }
 
@@ -252,12 +299,12 @@ pub async fn create_file(path: &Path) -> Result<SqlitePool, sqlx::Error> {
     )
     .await?;
     initialize(&pool).await?;
+    prepare_journals(&pool).await?;
     Ok(pool)
 }
 
-/// Open an existing standalone database without migrations or initialization.
-/// Both revision and complete DDL must match this runtime. Macro databases and
-/// unknown revisions are rejected through a read-only connection first.
+/// Validate existing standalone storage before adding the journal tables.
+/// Macro databases and unknown revisions are rejected read-only first.
 pub async fn open_file(path: &Path) -> Result<SqlitePool, sqlx::Error> {
     let mut reader =
         SqliteConnection::connect_with(&options().filename(path).read_only(true)).await?;
@@ -268,6 +315,7 @@ pub async fn open_file(path: &Path) -> Result<SqlitePool, sqlx::Error> {
     let mut connection = pool.acquire().await?;
     validate_existing(&mut connection).await?;
     drop(connection);
+    prepare_journals(&pool).await?;
     Ok(pool)
 }
 
@@ -323,6 +371,24 @@ async fn validate_existing(connection: &mut SqliteConnection) -> Result<(), sqlx
         .any(|(_, name, _, _)| name == "engine_human_observation")
     {
         sqlx::raw_sql(HUMAN_OBSERVATION_SCHEMA)
+            .execute(&expected)
+            .await?;
+    }
+    if !actual
+        .iter()
+        .any(|(_, name, _, _)| name == "engine_flow030_event_records_v1")
+    {
+        sqlx::raw_sql(
+            "DROP INDEX engine_flow030_diagnostics_v1; DROP TABLE engine_flow030_event_records_v1",
+        )
+        .execute(&expected)
+        .await?;
+    }
+    if !actual
+        .iter()
+        .any(|(_, name, _, _)| name == "engine_flow030_clock_checkpoints_v1")
+    {
+        sqlx::raw_sql(DROP_CLOCK_CHECKPOINTS)
             .execute(&expected)
             .await?;
     }

@@ -155,6 +155,24 @@ impl RouteBroker030 {
         input_json: String,
         cancel: &CancellationToken,
     ) -> Result<String> {
+        self.evaluate_native_job(
+            expected_generation,
+            generation,
+            input_json,
+            cancel,
+            crate::calculation::route,
+        )
+        .await
+    }
+
+    pub(crate) async fn evaluate_native_job(
+        &self,
+        expected_generation: &str,
+        generation: &str,
+        input_json: String,
+        cancel: &CancellationToken,
+        compute: fn(&str) -> std::result::Result<String, crate::calculation::Failure>,
+    ) -> Result<String> {
         validate_input(generation, &input_json)?;
         if expected_generation != generation {
             return Err(failure(
@@ -190,7 +208,7 @@ impl RouteBroker030 {
                 cancel,
                 raw_job,
                 move || {
-                    crate::calculation::route(&job.input_json).map_err(|_| {
+                    compute(&job.input_json).map_err(|_| {
                         failure(
                             "RUNTIME_UNAVAILABLE",
                             "route",
