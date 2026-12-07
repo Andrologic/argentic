@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use reqwest::{header::AUTHORIZATION, Url};
@@ -7,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     emit_items,
-    http::{bearer, rejects_effort, DecodeError, Events, HttpStream},
+    http::{bearer, DecodeError, Events, HttpStream},
     invalid, wire_index, wire_str, Chunk, Finish, HttpClient, Message, ModelName, Provider,
     ProviderError, ProviderStream, Replay, Request, ToolCall, ToolChoice, Usage, WireFormat,
 };
@@ -15,6 +18,7 @@ use super::{
 pub struct OpenAiResponses {
     http: HttpStream,
     provider: String,
+    prompt_cache_key: Option<String>,
 }
 
 impl OpenAiResponses {
@@ -39,7 +43,18 @@ impl OpenAiResponses {
         Ok(Self {
             http: HttpStream::new(endpoint, bearer(api_key)?, AUTHORIZATION, client)?,
             provider: provider.into(),
+            prompt_cache_key: None,
         })
+    }
+
+    pub fn with_stream_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.http.idle_timeout = timeout;
+        self
+    }
+
+    pub fn with_prompt_cache_key(mut self, key: impl Into<String>) -> Self {
+        self.prompt_cache_key = Some(key.into());
+        self
     }
 
     pub fn with_attempt_effort_fallback(mut self) -> Self {
@@ -104,6 +119,9 @@ impl Provider for OpenAiResponses {
             "store":false,"include":["reasoning.encrypted_content"],
             "max_output_tokens":request.max_output_tokens
         });
+        if let Some(key) = &self.prompt_cache_key {
+            body["prompt_cache_key"] = json!(key);
+        }
         if !request.tools.is_empty() {
             body["tools"] = json!(request
                 .tools
@@ -169,8 +187,7 @@ impl ResponsesEvents {
 
 impl Events for ResponsesEvents {
     fn frame(&mut self, data: &str, output: &mut VecDeque<Chunk>) -> Result<bool, DecodeError> {
-        let mut event: Value =
-            serde_json::from_str(data).map_err(|_| invalid("Invalid SSE JSON"))?;
+        let mut event: Value = serde_json::from_str(data).map_err(DecodeError::sse_json)?;
         match wire_str(&event, "type")? {
             "response.output_item.added" => {
                 let index = wire_index(&event, "output_index")?;
@@ -277,13 +294,7 @@ impl Events for ResponsesEvents {
                 } else {
                     &event
                 };
-                return Err(DecodeError::Remote {
-                    rejects_effort: rejects_effort(&error.to_string()),
-                    retryable: matches!(
-                        error["code"].as_str(),
-                        Some("rate_limit_exceeded" | "server_error")
-                    ),
-                });
+                return Err(DecodeError::remote(error));
             }
             _ => {}
         }
@@ -296,10 +307,14 @@ impl Events for ResponsesEvents {
         terminal: bool,
         model: &ModelName,
     ) -> Result<(), ProviderError> {
+        if !terminal {
+            return Err(ProviderError::interrupted(
+                "Responses stream ended without a terminal event",
+            ));
+        }
         let mut finish = self
             .finish
-            .filter(|_| terminal)
-            .ok_or_else(|| invalid("Responses stream ended without a terminal event"))?;
+            .ok_or_else(|| invalid("Missing Responses finish status"))?;
         let mut calls = Vec::new();
         let mut items = Vec::new();
         if finish == Finish::Stop {
@@ -357,6 +372,30 @@ fn parse_usage(usage: &Value) -> Option<Usage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::providers::http::tests::check_decoding_across_partitions;
+
+    #[test]
+    fn responses_fixture_decodes_across_arbitrary_partitions() {
+        let chunks = check_decoding_across_partitions::<ResponsesEvents>(include_bytes!(
+            "../../tests/fixtures/providers/openai-responses.sse"
+        ));
+        assert_eq!(chunks[0], Chunk::Reasoning("Lire le mémo.".into()));
+        assert!(matches!(&chunks[1], Chunk::ToolCall(call)
+            if call.id == "call_response" && call.arguments == r#"{"path":"mémo.txt"}"#));
+        assert!(matches!(&chunks[2], Chunk::Replay(_)));
+        assert_eq!(
+            chunks[3],
+            Chunk::End {
+                finish: Finish::ToolCalls,
+                usage: Some(Usage {
+                    prompt_tokens: 1260,
+                    completion_tokens: 21,
+                    cache_read_tokens: 1024,
+                    cache_creation_tokens: 0,
+                })
+            }
+        );
+    }
 
     #[test]
     fn responses_rejects_changed_tool_call_metadata() {
