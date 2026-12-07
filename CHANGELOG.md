@@ -85,7 +85,7 @@
   admitted snapshot, with no access to the host repository's objects or history.
 - Remember provider tool-choice fallbacks for a harness session and refund
   recognized tool-choice rejections to the work's request allowance. Retry
-  LM Studio stream errors that wrap a transient server status.
+  a turn once when LM Studio reports a wrapped transient engine error.
 - Argentic providers apply the configurable idle timeout to response headers
   and stream reads. They retry transient failures before the first chunk with
   jittered backoff and return the HTTP error if `Retry-After` exceeds 60

@@ -8,7 +8,7 @@ use super::{
     Instance, Message, Outcome, PlanMode, Proposal, ProviderError, Response, ReviewBudget, Work,
     CREDENTIAL_ARGUMENTS, PLAN_REQUIRED, SUBMIT_RESULT,
 };
-use crate::providers::{ModelName, ToolDefinition};
+use crate::providers::{ModelName, ToolDefinition, LM_STUDIO_ENGINE_INTERRUPTION};
 
 const MAX_INTERRUPTION_RETRIES: u32 = 2;
 const MAX_LENGTH_RETRIES: u32 = 2;
@@ -294,9 +294,14 @@ impl Instance<'_> {
                     continue;
                 }
                 match response {
-                    Err(Failure::Provider(ProviderError::Interrupted { retryable, .. })) => {
+                    Err(Failure::Provider(ProviderError::Interrupted { retryable, message })) => {
                         self.discard_response_text();
-                        if !retryable || interruptions == MAX_INTERRUPTION_RETRIES {
+                        let limit = if message == LM_STUDIO_ENGINE_INTERRUPTION {
+                            1
+                        } else {
+                            MAX_INTERRUPTION_RETRIES
+                        };
+                        if !retryable || interruptions >= limit {
                             return response;
                         }
                         remaining = self.budget()?.tokens;

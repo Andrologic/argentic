@@ -3035,9 +3035,10 @@ async fn check_provider_faults(provider: Option<NativeProvider>, protocol: &str)
         ("eof", "failed"),
         ("reset", "failed"),
         ("peg-native", "succeeded"),
+        ("peg-native-repeat", "failed"),
         ("request-limit", "failed"),
     ] {
-        if fault == "peg-native" && matches!(provider, Some(NativeProvider::Messages)) {
+        if fault.starts_with("peg-native") && matches!(provider, Some(NativeProvider::Messages)) {
             continue;
         }
         if fault == "request-limit" {
@@ -3095,14 +3096,15 @@ async fn check_provider_faults(provider: Option<NativeProvider>, protocol: &str)
                     .chain(futures::stream::pending());
                 next.send(StatusCode::OK, Body::from_stream(body), "text/event-stream");
             }
-            "peg-native" => {
+            "peg-native" | "peg-native-repeat" => {
                 let expected = next.body.clone();
                 let message = r#"Engine protocol predict stream returned an error: {"code":500,"message":"The model produced output that does not match the expected peg-native format","type":"server_error"}"#;
                 let (partial, error) = if matches!(provider, Some(NativeProvider::Responses)) {
                     (
                         json!({"type":"response.output_text.delta","output_index":2,
                                "item_id":"msg_tentative","content_index":0,"delta":"tentative"}),
-                        json!({"type":"error","message":message}),
+                        json!({"type":"response.failed","response":{"status":"failed",
+                               "error":{"type":"internal_error","code":"unknown","message":message}}}),
                     )
                 } else {
                     (
@@ -3110,22 +3112,27 @@ async fn check_provider_faults(provider: Option<NativeProvider>, protocol: &str)
                         json!({"error":{"message":message}}),
                     )
                 };
-                next.send(
-                    StatusCode::OK,
-                    format!("{event}data: {partial}\n\ndata: {error}\n\n"),
-                    "text/event-stream",
-                );
+                let body = if fault == "peg-native" {
+                    format!("{event}data: {partial}\n\ndata: {error}\n\n")
+                } else {
+                    format!("data: {error}\n\n")
+                };
+                next.send(StatusCode::OK, body.clone(), "text/event-stream");
                 let retry = server.next().await;
                 assert_eq!(
                     retry.body, expected,
                     "the failed output must stay out of history"
                 );
                 bytes.push(serde_json::to_vec(&retry.body).unwrap().len());
-                send_tool(
-                    retry,
-                    "agsdl_submit_result",
-                    json!({"results":{"report":{"body":"done"}}}),
-                );
+                if fault == "peg-native-repeat" {
+                    retry.send(StatusCode::OK, body, "text/event-stream");
+                } else {
+                    send_tool(
+                        retry,
+                        "agsdl_submit_result",
+                        json!({"results":{"report":{"body":"done"}}}),
+                    );
+                }
             }
             "eof" | "reset" => {
                 let expected = next.body.clone();

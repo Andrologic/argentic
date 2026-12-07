@@ -470,6 +470,9 @@ pub enum ProviderError {
     Cancelled,
 }
 
+pub(crate) const LM_STUDIO_ENGINE_INTERRUPTION: &str =
+    "LM Studio reported a transient engine error";
+
 pub type ProviderStream = BoxStream<'static, Result<Chunk, ProviderError>>;
 
 impl ProviderError {
