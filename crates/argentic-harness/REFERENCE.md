@@ -586,8 +586,10 @@ staging allows up to two units per rule in the active chain to cover matcher
 overhead. Each walk also has a five-second matching backstop.
 
 If staging reaches a matching limit or encounters a rule file it cannot
-read, parse or compile within the rule limits, a writable root prevents
-the command from starting. The error identifies the limit or skipped rule
+read, or that exceeds the rule limits or fails to compile, a writable root
+prevents the command from starting. Symlinked, hard-linked and directory
+entries named like rule files are ignored, and invalid UTF-8 is decoded
+leniently, as in the direct tools. The error identifies the limit or skipped rule
 files. A read-only root can use the partial snapshot and reports where
 staging stopped. Staging entry, depth and total byte limits reject the
 call before Bash starts. An ordinary file that exceeds the staging

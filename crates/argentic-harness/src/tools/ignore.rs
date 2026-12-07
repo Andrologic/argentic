@@ -250,6 +250,20 @@ impl<'a> IgnoreFiles<'a> {
     ) -> io::Result<Option<Gitignore>> {
         check_cancel(self.cancel)?;
         let shell = self.shell_file_bytes.is_some();
+        // Like Git and the direct tools, only a single-link regular file is a
+        // rule file. Symlinks, hard links and directories are not rule input.
+        match self.root.directory.symlink_metadata(file) {
+            Ok(metadata) if !metadata.is_file() || metadata.nlink() != 1 => return Ok(None),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(None)
+            }
+            _ => {}
+        }
         let handle = match confined::file(&self.root.directory, file) {
             Ok(handle) => handle,
             Err(error) => {
@@ -307,11 +321,9 @@ impl<'a> IgnoreFiles<'a> {
             self.skipped.record(file);
             return Ok(None);
         }
+        // Decode invalid UTF-8 leniently, as the direct tools do: a Latin-1
+        // comment must not disable the shell.
         let text = String::from_utf8_lossy(&bytes);
-        if shell && matches!(&text, std::borrow::Cow::Owned(_)) {
-            self.skipped.record(file);
-            return Ok(None);
-        }
         let lines = || {
             text.trim_start_matches('\u{feff}')
                 .lines()
