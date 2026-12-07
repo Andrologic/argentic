@@ -78,6 +78,14 @@ pub struct Registry {
     extensions: Option<Arc<dyn Extensions>>,
     publication_journal: Option<Arc<dyn PublicationJournal>>,
     shell_staging_directory: Option<PathBuf>,
+    #[cfg(any(
+        all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ),
+        all(target_os = "macos", target_arch = "aarch64")
+    ))]
+    shell_scratch: std::sync::Mutex<Option<shell::Scratch>>,
     shell_network: ShellNetwork,
     root_gates: Vec<Arc<tokio::sync::RwLock<()>>>,
 }
@@ -161,7 +169,7 @@ impl Toolbox {
     pub fn with_writes(mut self) -> Self {
         self.writes = true;
         for (name, description, required, mut properties) in [
-            ("write", "Create or atomically replace a workspace file. Its parent directory must exist.",
+            ("write", "Create or atomically replace a workspace file. Creates missing parent directories when permitted.",
                 json!(["path","content"]), json!({"path":{"type":"string"},"content":{"type":"string"}})),
             ("edit", "Replace one exact match in a workspace file, or all matches when requested.",
                 json!(["path","old_text","new_text"]), json!({"path":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"},"replace_all":{"type":"boolean"}})),
@@ -382,6 +390,14 @@ impl Registry {
             extensions: None,
             publication_journal: None,
             shell_staging_directory: None,
+            #[cfg(any(
+                all(
+                    target_os = "linux",
+                    any(target_arch = "aarch64", target_arch = "x86_64")
+                ),
+                all(target_os = "macos", target_arch = "aarch64")
+            ))]
+            shell_scratch: std::sync::Mutex::default(),
             shell_network: ShellNetwork::default(),
             root_gates,
         })
@@ -646,7 +662,13 @@ impl Registry {
     ) -> Result<Page, String> {
         let tracker = TaskTracker::new();
         let output = self
-            .execute(call, cancel, &tracker, &ToolOutput::default())
+            .execute(
+                call,
+                cancel,
+                &tracker,
+                &ToolOutput::default(),
+                &crate::config::Settings::default(),
+            )
             .await;
         tracker.close();
         tracker.wait().await;
@@ -659,9 +681,12 @@ impl Registry {
         cancel: CancellationToken,
         tracker: &TaskTracker,
         output: &ToolOutput,
+        settings: &crate::config::Settings,
     ) -> Result<Page, String> {
         if call.name == "shell" {
-            return self.shell(call, cancel, tracker, output).await;
+            return self
+                .shell(call, cancel, tracker, output, settings.shell())
+                .await;
         }
         if matches!(call.name.as_str(), "write" | "edit" | "apply_patch") {
             return self.mutate(call, cancel, tracker, output).await;
@@ -710,7 +735,25 @@ impl Registry {
         let root = self.roots.get(index).ok_or("Unknown workspace root")?;
         let mut requests = Vec::new();
         let mut locks = std::collections::BTreeSet::new();
-        for (path, action) in mutation.requests()? {
+        let registry = self.clone();
+        let planning_cancel = cancel.clone();
+        let (
+            mutation,
+            mutation::MutationRequests {
+                directories,
+                actions,
+            },
+        ) = tracker
+            .spawn_blocking(move || {
+                let root = &registry.roots[index];
+                let requests = mutation.requests(root, &planning_cancel, |path, action| {
+                    registry.path_effect(root, action, &root.path.join(path)) == Effect::Deny
+                })?;
+                Ok::<_, String>((mutation, requests))
+            })
+            .await
+            .map_err(|error| error.to_string())??;
+        for (path, action) in actions {
             let absolute = root.path.join(path);
             let effect = self.path_effect(root, action, &absolute);
             if effect == Effect::Deny {
@@ -748,6 +791,7 @@ impl Registry {
                 let text = mutation.run(
                     &registry.roots[index],
                     index,
+                    directories,
                     &cancel,
                     registry.publication_journal.as_deref(),
                     |error| output.publication_error(&call.id, error),

@@ -1,3 +1,11 @@
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+mod ignore;
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "aarch64", target_arch = "x86_64")
@@ -32,6 +40,7 @@ mod workspace;
 
 use super::{Approval, ApprovalSource, DispatchAction, DispatchPolicy, Page, Registry};
 use crate::{
+    config::ShellSettings,
     policy::{Action, Effect, Policy},
     providers::ToolCall,
 };
@@ -64,8 +73,13 @@ pub(super) const RUNTIME_DIRS: &[&str] = &[
 #[cfg(target_os = "linux")]
 pub(super) const LOADER_CACHE: &str = "/etc/ld.so.cache";
 #[cfg(not(target_os = "macos"))]
-const BASE_RUNTIME_FILES: &[(&str, bool)] =
-    &[("/dev", true), ("/proc", true), ("/etc/ld.so.cache", false)];
+const BASE_RUNTIME_FILES: &[(&str, bool)] = &[
+    ("/dev", true),
+    ("/proc", true),
+    ("/etc/ld.so.cache", false),
+    ("/etc/passwd", false),
+    ("/etc/group", false),
+];
 #[cfg(not(target_os = "macos"))]
 pub(super) const NETWORK_MOUNTS: &[(&str, bool)] = &[("/etc/ssl/certs", true)];
 #[cfg(target_os = "macos")]
@@ -179,6 +193,7 @@ impl Registry {
         cancel: CancellationToken,
         tracker: &TaskTracker,
         output: &super::ToolOutput,
+        limits: ShellSettings,
     ) -> Result<Page, String> {
         if !self.toolbox.shell {
             return Err("Shell tool is disabled".into());
@@ -233,10 +248,10 @@ impl Registry {
                     registry,
                     &args,
                     &call,
-                    approved_by,
-                    admission,
+                    (admission, approved_by),
                     &cancel,
                     &output,
+                    &limits,
                 )?;
                 // Shell output starts with its status and is retained once. Replaying
                 // a shell call to retrieve a cursor would repeat its effects.
@@ -292,14 +307,117 @@ fn recheck_shell(
     }
 }
 
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+pub(super) struct Scratch(Option<tempfile::TempDir>);
+
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+impl Scratch {
+    fn new(parent: &std::path::Path) -> std::io::Result<Self> {
+        tempfile::tempdir_in(parent).map(|dir| Self(Some(dir)))
+    }
+
+    fn path(&self) -> Option<&std::path::Path> {
+        self.0.as_ref().map(tempfile::TempDir::path)
+    }
+
+    fn close(&mut self) -> std::io::Result<()> {
+        self.0.take().map_or(Ok(()), workspace::remove_temp_dir)
+    }
+}
+
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = self.close();
+    }
+}
+
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+struct Mount<'a> {
+    path: &'a std::path::Path,
+    write: bool,
+    excludes: Option<&'a ignore::Excludes>,
+}
+
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+struct Filesystem<'a> {
+    mounts: &'a [Mount<'a>],
+    scratch: Option<&'a std::path::Path>,
+    limits: &'a ShellSettings,
+}
+
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+impl Filesystem<'_> {
+    fn budgets(&self) -> std::io::Result<Vec<workspace::Budget<'_>>> {
+        let mut budgets = self
+            .mounts
+            .iter()
+            .filter(|mount| mount.write)
+            .map(|mount| {
+                workspace::Budget::open(
+                    mount.path,
+                    mount.excludes,
+                    self.limits,
+                    self.limits.stage_bytes,
+                )
+            })
+            .collect::<std::io::Result<Vec<_>>>()?;
+        if let Some(path) = self.scratch {
+            budgets.push(workspace::Budget::open(
+                path,
+                None,
+                self.limits,
+                self.limits.scratch_bytes,
+            )?);
+        }
+        Ok(budgets)
+    }
+}
+
 fn run(
     registry: Arc<Registry>,
     args: &Arguments,
     call: &ToolCall,
-    approved_by: Option<ApprovalSource>,
-    admission: DispatchPolicy,
+    (admission, approved_by): (DispatchPolicy, Option<ApprovalSource>),
     cancel: &CancellationToken,
     output: &super::ToolOutput,
+    limits: &ShellSettings,
 ) -> Result<String, String> {
     #[cfg(any(
         all(
@@ -312,36 +430,93 @@ fn run(
         recheck_shell(&admission, &args.command, approved_by)?;
         let network = registry.shell_network_for(admission.policy.as_ref())?;
         let mut snapshots = Vec::with_capacity(registry.roots.len());
+        let mut all_readable = true;
         for root in &registry.roots {
-            let write = registry.toolbox.writes
-                && !admission.read_only
-                && registry
+            let permits_mount = |action| {
+                registry
                     .policy
                     .iter()
                     .chain(admission.policy.iter())
                     .all(|policy| {
-                        let zone = registry.base_zone(&root.path);
-                        [Action::Read, Action::Write]
-                            .into_iter()
-                            .all(|action| policy.blanket_allows_mount(action, &root.path, zone))
-                    });
+                        policy.blanket_allows_mount(
+                            action,
+                            &root.path,
+                            registry.base_zone(&root.path),
+                        )
+                    })
+            };
+            // Git object packs can contain any workspace path, even if a rule
+            // denies reading that path by name. Admit them only on a blanket read.
+            let read = permits_mount(Action::Read);
+            all_readable &= read;
+            let write = registry.toolbox.writes
+                && !admission.read_only
+                && read
+                && permits_mount(Action::Write);
             let snapshot = workspace::Snapshot::new(
                 root,
-                registry.shell_staging_directory.as_deref(),
-                cancel,
-                write,
+                workspace::Admission {
+                    staging_parent: registry.shell_staging_directory.as_deref(),
+                    writable: write,
+                    git: read,
+                    limits,
+                    cancel,
+                },
                 |path| {
-                    registry.live_path_effect(&admission, root, Action::Read, &root.path.join(path))
-                        == Effect::Allow
+                    let absolute = root.path.join(path);
+                    if path.starts_with(".git") {
+                        registry
+                            .policy
+                            .iter()
+                            .chain(admission.policy.iter())
+                            .all(|policy| {
+                                policy.path_effect(
+                                    Action::Read,
+                                    &absolute,
+                                    registry.base_zone(&absolute),
+                                ) == Effect::Allow
+                            })
+                    } else {
+                        registry.live_path_effect(&admission, root, Action::Read, &absolute)
+                            == Effect::Allow
+                    }
                 },
             )
             .map_err(|error| error.to_string())?;
             snapshots.push((snapshot, write));
         }
+        // A later call with narrower reads cannot recover formerly readable
+        // source from build products. Only blanket-readable calls use the cache.
+        let mut scratch = if all_readable && snapshots[0].1 {
+            let mut slot = registry
+                .shell_scratch
+                .lock()
+                .map_err(|_| "Shell scratch lock is unavailable")?;
+            let parent = snapshots[0]
+                .0
+                .path()
+                .parent()
+                .ok_or("Shell snapshot has no parent")?;
+            Some(match slot.take() {
+                Some(scratch) => scratch,
+                None => Scratch::new(parent).map_err(|error| error.to_string())?,
+            })
+        } else {
+            None
+        };
         let mounts = snapshots
             .iter()
-            .map(|(snapshot, write)| (snapshot.path(), *write))
+            .map(|(snapshot, write)| Mount {
+                path: snapshot.path(),
+                write: *write,
+                excludes: Some(&snapshot.excludes),
+            })
             .collect::<Vec<_>>();
+        let filesystem = Filesystem {
+            mounts: &mounts,
+            scratch: scratch.as_ref().and_then(Scratch::path),
+            limits,
+        };
         drop(admission);
         let proxy = network
             .then(|| {
@@ -361,13 +536,13 @@ fn run(
         let run = macos::run;
         let outcome = run(
             &args.command,
-            &mounts,
+            &filesystem,
             proxy.as_ref(),
             args.timeout_ms,
             cancel,
         );
         drop(proxy);
-        let result = outcome.and_then(|outcome| {
+        let result = outcome.and_then(|mut outcome| {
             let publication =
                 tokio::runtime::Handle::current().block_on(registry.lock_dispatch(
                     call,
@@ -379,12 +554,13 @@ fn run(
                 ))?;
             recheck_shell(&publication, &args.command, approved_by)?;
             let mut pending = Vec::new();
+            let mut notices = String::new();
             for (index, (root, (snapshot, write))) in
                 registry.roots.iter().zip(&mut snapshots).enumerate()
             {
                 if *write {
                     let changes = snapshot
-                        .changes(root, cancel, |path| {
+                        .changes(root, limits, cancel, |path| {
                             let absolute = root.path.join(path);
                             [Action::Read, Action::Write].into_iter().all(|action| {
                                 registry.live_path_effect(&publication, root, action, &absolute)
@@ -394,6 +570,10 @@ fn run(
                         .map_err(|error| format!("Shell workspace publication: {error}"))?;
                     pending.extend(changes.into_iter().map(|change| (index, root, change)));
                 }
+                snapshot.notices.write_to(&mut notices, index);
+            }
+            if let Some(status_end) = outcome.find('\n') {
+                outcome.insert_str(status_end + 1, &notices);
             }
             Ok((outcome, publication, pending))
         });
@@ -404,7 +584,17 @@ fn run(
                 cleanup_errors.push(format!("{}: {error}", path.display()));
             }
         }
-        let result = cleanup_result(result, cleanup_errors)?;
+        let result = cleanup_result(result, cleanup_errors);
+        if result.is_err() {
+            let errors = scratch
+                .as_mut()
+                .and_then(|dir| dir.close().err())
+                .map(|error| format!("shell scratch: {error}"))
+                .into_iter()
+                .collect();
+            return cleanup_result(result.map(|(outcome, _, _)| outcome), errors);
+        }
+        let result = result?;
         let (outcome, _publication, pending) = result;
         super::mutation::publish(
             pending
@@ -417,6 +607,13 @@ fn run(
                 output.publication_error(&call.id, error)
             },
         )?;
+        if let Some(scratch) = scratch {
+            let mut slot = registry
+                .shell_scratch
+                .lock()
+                .map_err(|_| "Shell scratch lock is unavailable")?;
+            *slot = Some(scratch);
+        }
         Ok(outcome)
     }
     #[cfg(not(any(
@@ -427,7 +624,16 @@ fn run(
         all(target_os = "macos", target_arch = "aarch64")
     )))]
     {
-        let _ = (registry, args, call, approved_by, admission, cancel, output);
+        let _ = (
+            registry,
+            args,
+            call,
+            approved_by,
+            admission,
+            cancel,
+            output,
+            limits,
+        );
         preflight()?;
         unreachable!()
     }
@@ -551,6 +757,66 @@ mod dispatch_tests {
                 CancellationToken::new(),
             )
             .await
+    }
+
+    #[tokio::test]
+    async fn shell_applies_resolved_exclusions_and_limits() {
+        if let Err(error) = preflight() {
+            assert_ne!(
+                std::env::var("ARGENTIC_REQUIRE_BWRAP").as_deref(),
+                Ok("1"),
+                "{error}"
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("custom")).unwrap();
+        std::fs::write(dir.path().join("custom/local"), "excluded").unwrap();
+        std::fs::File::create(dir.path().join("too-large"))
+            .unwrap()
+            .set_len(2 * 1024 * 1024)
+            .unwrap();
+        let policy =
+            Policy::compile_rules(dir.path(), None, Some(Preset::Workspace), None, &[]).unwrap();
+        let registry = Arc::new(
+            Registry::new(&[dir.path().to_owned()], policy, serde_json::json!(true))
+                .unwrap()
+                .with_shell()
+                .with_writes(),
+        );
+        let host =
+            serde_json::json!({"shellStageFileMiB": 4, "shellFileMiB": 64, "shellTmpMiB": 8});
+        let user = serde_json::json!({"shellFileMiB": 32, "shellExcludes": ["custom/"]});
+        let project = serde_json::json!({"shellStageFileMiB": 1, "shellTmpMiB": 4});
+        use crate::config::Settings;
+        let settings = Settings::resolve(&host, &user, &project).unwrap();
+        assert!(
+            Settings::resolve(&host, &serde_json::json!({"shellFileMiB":65}), &project).is_err()
+        );
+        assert!(Settings::resolve(&host, &user, &serde_json::json!({"shellFileMiB":33})).is_err());
+
+        let output = registry
+            .execute(
+                ToolCall {
+                    id: "shell-limits".into(),
+                    name: "shell".into(),
+                    arguments: serde_json::json!({"command": r#"
+                    test ! -e custom &&
+                    test ! -e too-large &&
+                    test "$(ulimit -f)" = 32768 &&
+                    test "$(df -k --output=size /tmp | tail -1 | tr -d ' ')" = 4096
+                "#})
+                    .to_string(),
+                },
+                CancellationToken::new(),
+                &TaskTracker::new(),
+                &super::super::ToolOutput::default(),
+                &settings,
+            )
+            .await
+            .unwrap();
+        assert!(output.text.starts_with("Exit status: 0"), "{}", output.text);
+        assert!(output.text.contains("\"too-large\": file exceeds"));
     }
 
     #[tokio::test]

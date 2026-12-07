@@ -2,16 +2,18 @@
 //! mutate or disclose files outside the authorized workspace.
 use super::super::{
     check_cancel, confined, denied,
-    mutation::{Change, Target},
-    relative_path, Root, MAX_DEPTH, MAX_FILE_BYTES,
+    mutation::{Change, Directories, Target},
+    private_project_path, relative_path, Root, MAX_DEPTH,
 };
+use super::ignore::Excludes;
+use crate::config::ShellSettings;
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt, OsMetadataExt};
 use cap_std::{
     ambient_authority,
     fs::{Dir, File, Metadata, OpenOptions, OpenOptionsExt, PermissionsExt as _},
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, Read, Write},
     os::unix::fs::PermissionsExt,
@@ -30,24 +32,68 @@ use std::os::fd::FromRawFd;
 
 use ring::digest::{digest, Digest, SHA256};
 
-const MAX_ENTRIES: usize = 50_000;
-const MAX_SCAN_BYTES: u64 = 256 * 1024 * 1024;
-type CopyJob = (PathBuf, File, Metadata, Metadata);
+type CopyJob = (PathBuf, File, Metadata, Metadata, bool);
 type Original = BTreeMap<PathBuf, (Target, Digest, u32)>;
+
+#[derive(Default)]
+pub(super) struct Notices {
+    items: Vec<String>,
+    unlisted: usize,
+}
+
+impl Notices {
+    fn add(&mut self, path: &Path, reason: &str) {
+        if self.items.len() < 128 {
+            self.items.push(format!("{path:?}: {reason}"));
+        } else {
+            self.unlisted += 1;
+        }
+    }
+
+    pub(super) fn write_to(&self, text: &mut String, root: usize) {
+        use std::fmt::Write as _;
+        for item in &self.items {
+            let _ = writeln!(text, "Shell workspace root {root}, skipped {item}");
+        }
+        if self.unlisted != 0 {
+            let _ = writeln!(
+                text,
+                "Shell workspace root {root}, {} further omissions",
+                self.unlisted
+            );
+        }
+    }
+}
 
 pub(super) struct Snapshot {
     staging: tempfile::TempDir,
     original: Original,
+    directories: BTreeSet<PathBuf>,
+    pub(super) excludes: Excludes,
+    pub(super) notices: Notices,
+}
+
+pub(super) struct Admission<'a> {
+    pub staging_parent: Option<&'a Path>,
+    pub writable: bool,
+    pub git: bool,
+    pub limits: &'a ShellSettings,
+    pub cancel: &'a CancellationToken,
 }
 
 impl Snapshot {
     pub(super) fn new(
         root: &Root,
-        staging_parent: Option<&Path>,
-        cancel: &CancellationToken,
-        writable: bool,
-        readable: impl FnMut(&Path) -> bool,
+        admission: Admission<'_>,
+        mut readable: impl FnMut(&Path) -> bool,
     ) -> io::Result<Self> {
+        let Admission {
+            staging_parent,
+            writable,
+            git,
+            limits,
+            cancel,
+        } = admission;
         let staging_parent = match staging_parent {
             Some(parent) => parent.to_owned(),
             None => std::env::temp_dir(),
@@ -59,6 +105,9 @@ impl Snapshot {
             ));
         }
         let staging = tempfile::tempdir_in(staging_parent)?;
+        let mut excludes = Excludes::new(&limits.excludes)?;
+        let mut notices = Notices::default();
+        let mut directories = BTreeSet::new();
         let original = std::thread::scope(|scope| {
             let workers = std::thread::available_parallelism()
                 .map_or(1, usize::from)
@@ -79,7 +128,7 @@ impl Snapshot {
                                     io::Error::other("Shell staging queue is unavailable")
                                 })?
                                 .recv();
-                            let Ok((path, mut file, opened, parent)) = job else {
+                            let Ok((path, mut file, opened, parent, git_file)) = job else {
                                 return Ok(original);
                             };
                             check_cancel(cancel)?;
@@ -89,9 +138,9 @@ impl Snapshot {
                                 &opened,
                                 &staging.join(&path),
                                 mode,
-                                writable,
+                                writable && !git_file,
                             )?;
-                            verify_file(root, &path, &file, &opened)?;
+                            verify_file(root, &path, &file, &opened, git_file)?;
                             if let Some(hash) = hash {
                                 let target =
                                     Target::from_snapshot(path.clone(), parent, opened, hash);
@@ -102,11 +151,33 @@ impl Snapshot {
                 })
                 .collect();
             drop(jobs);
-            let scanned = walk(root, cancel, readable, false, |path, entry| match entry {
-                None => fs::create_dir(staging.path().join(path)),
-                Some((file, opened, parent)) => send
-                    .send((path.to_owned(), file, opened, parent.clone()))
-                    .map_err(|_| io::Error::other("Shell workspace copy workers stopped")),
+            let scanned = Walk {
+                root,
+                cancel,
+                limits,
+                source: Some(Source {
+                    readable: &mut readable,
+                    git,
+                }),
+            }
+            .run(&mut excludes, |path, entry| {
+                let git_file = path.starts_with(".git");
+                match entry {
+                    Entry::Directory => {
+                        if writable && !git_file {
+                            directories.insert(path.to_owned());
+                        }
+                        fs::create_dir(staging.path().join(path))
+                    }
+                    Entry::File(file, opened, parent) => send
+                        .send((path.to_owned(), file, opened, parent.clone(), git_file))
+                        .map_err(|_| io::Error::other("Shell workspace copy workers stopped")),
+                    Entry::Excluded => Ok(()),
+                    Entry::Skipped(reason) => {
+                        notices.add(path, reason);
+                        Ok(())
+                    }
+                }
             });
             drop(send);
             let mut original = BTreeMap::new();
@@ -120,7 +191,13 @@ impl Snapshot {
             scanned?;
             Ok::<_, io::Error>(original)
         })?;
-        Ok(Self { staging, original })
+        Ok(Self {
+            staging,
+            original,
+            directories,
+            excludes,
+            notices,
+        })
     }
 
     pub(super) fn path(&self) -> &Path {
@@ -134,6 +211,7 @@ impl Snapshot {
     pub(super) fn changes(
         &mut self,
         root: &Root,
+        limits: &ShellSettings,
         cancel: &CancellationToken,
         allowed: impl Fn(&Path) -> bool,
     ) -> io::Result<Vec<Change>> {
@@ -143,53 +221,95 @@ impl Snapshot {
             path,
         };
         let mut changes = Vec::new();
+        let mut directories = Directories::default();
+        let mut skipped = BTreeSet::new();
         let mut content = Vec::new();
-        walk(
-            &staging,
+        Walk {
+            root: &staging,
             cancel,
-            |_| true,
-            true,
-            |path, entry| {
-                let Some((mut file, opened, _)) = entry else {
-                    return Ok(());
-                };
-                let mode = opened.permissions().mode() & 0o777;
-                read_content(&mut file, opened.len(), &mut content)?;
-                verify_file(&staging, path, &file, &opened)?;
-                let original = self.original.remove(path);
-                if original.as_ref().is_some_and(|(_, old, old_mode)| {
-                    *old_mode == mode && old.as_ref() == digest(&SHA256, &content).as_ref()
-                }) {
-                    return Ok(());
-                }
-                if !allowed(path) {
-                    return Err(denied());
-                }
-                let target = match original {
-                    Some((target, _, _)) => target,
-                    None => {
-                        let target = Target::open(root, path.to_owned())?;
-                        target.require_absent()?;
-                        target
+            limits,
+            source: None,
+        }
+        .run(&mut self.excludes, |path, entry| {
+            if path
+                .ancestors()
+                .skip(1)
+                .any(|parent| skipped.contains(parent))
+            {
+                return Ok(());
+            }
+            let (mut file, opened) = match entry {
+                Entry::Directory => {
+                    if self.original.contains_key(path) {
+                        skipped.insert(path.to_owned());
+                        self.notices
+                            .add(path, "replacing a file with a directory is unsupported");
+                    } else if !self.directories.contains(path) {
+                        if !allowed(path) {
+                            return Err(denied());
+                        }
+                        directories.add(root, path)?;
                     }
-                };
-                target.revalidate(root)?;
-                let mut change = target.bytes(Some(std::mem::take(&mut content)));
-                change.mode = Some(cap_std::fs::Permissions::from_std(
-                    fs::Permissions::from_mode(mode),
-                ));
-                changes.push(change);
-                Ok(())
-            },
-        )?;
+                    return Ok(());
+                }
+                Entry::Excluded => {
+                    skipped.insert(path.to_owned());
+                    return Ok(());
+                }
+                Entry::Skipped(reason) => {
+                    skipped.insert(path.to_owned());
+                    self.notices.add(path, reason);
+                    return Ok(());
+                }
+                Entry::File(file, opened, _) => (file, opened),
+            };
+            if self.directories.contains(path) {
+                skipped.insert(path.to_owned());
+                self.notices
+                    .add(path, "replacing a directory with a file is unsupported");
+                return Ok(());
+            }
+            let mode = opened.permissions().mode() & 0o777;
+            read_content(&mut file, opened.len(), &mut content)?;
+            verify_file(&staging, path, &file, &opened, false)?;
+            let original = self.original.remove(path);
+            if original.as_ref().is_some_and(|(_, old, old_mode)| {
+                *old_mode == mode && old.as_ref() == digest(&SHA256, &content).as_ref()
+            }) {
+                return Ok(());
+            }
+            if !allowed(path) {
+                return Err(denied());
+            }
+            let target = match original {
+                Some((target, _, _)) => {
+                    target.revalidate(root)?;
+                    target
+                }
+                None => {
+                    let target = directories.target(root, path.to_owned())?;
+                    target.require_absent()?;
+                    target
+                }
+            };
+            let mut change = target.bytes(Some(std::mem::take(&mut content)));
+            change.mode = Some(cap_std::fs::Permissions::from_std(
+                fs::Permissions::from_mode(mode),
+            ));
+            changes.push(change);
+            Ok(())
+        })?;
         for (path, (target, _, _)) in std::mem::take(&mut self.original) {
+            if path.ancestors().any(|parent| skipped.contains(parent)) {
+                continue;
+            }
             if !allowed(&path) {
                 return Err(denied());
             }
             target.revalidate(root)?;
             changes.push(target.bytes(None));
         }
-        Ok(changes)
+        Ok(directories.changes().chain(changes).collect())
     }
 }
 
@@ -311,6 +431,7 @@ impl FileCopy {
                     None
                 };
                 dest.set_permissions(fs::Permissions::from_mode(mode))?;
+                dest.set_modified(metadata.modified()?.into_std())?;
                 return Ok(hash);
             }
             let error = io::Error::last_os_error();
@@ -336,6 +457,7 @@ impl FileCopy {
             None
         };
         dest.set_permissions(fs::Permissions::from_mode(mode))?;
+        dest.set_modified(metadata.modified()?.into_std())?;
         Ok(hash)
     }
 }
@@ -354,8 +476,27 @@ fn changed() -> io::Error {
     io::Error::other("Shell workspace changed during snapshot")
 }
 
-fn verify_file(root: &Root, path: &Path, file: &File, opened: &Metadata) -> io::Result<()> {
-    root.verify_location(path, confined::location(file)?)?;
+fn verify_location(root: &Root, path: &Path, actual: PathBuf, git: bool) -> io::Result<()> {
+    if git {
+        // Only the Git allowlist reaches here. Private-path checks still guard
+        // all other source paths and every host mutation.
+        if root.path.join(path).as_os_str() != actual.as_os_str() {
+            return Err(denied());
+        }
+        Ok(())
+    } else {
+        root.verify_location(path, actual)
+    }
+}
+
+pub(super) fn verify_file(
+    root: &Root,
+    path: &Path,
+    file: &File,
+    opened: &Metadata,
+    git: bool,
+) -> io::Result<()> {
+    verify_location(root, path, confined::location(file)?, git)?;
     let current = file.metadata()?;
     if current.nlink() != 1
         || current.len() != opened.len()
@@ -368,49 +509,89 @@ fn verify_file(root: &Root, path: &Path, file: &File, opened: &Metadata) -> io::
     Ok(())
 }
 
-/// Sample linked entries through directory handles without following symlinks.
-pub(super) struct Budget {
-    root: Dir,
+#[derive(Default)]
+struct Usage {
     entries: usize,
     bytes: u64,
 }
 
-impl Budget {
-    pub(super) fn open(path: &Path) -> io::Result<Self> {
+impl Usage {
+    fn entry(&mut self, limit: usize, depth: usize, context: &str) -> io::Result<()> {
+        self.entries += 1;
+        if self.entries > limit || depth > MAX_DEPTH {
+            return Err(io::Error::other(format!(
+                "Shell workspace entry or depth budget exceeded{context}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn bytes(&mut self, size: u64, limit: u64, context: &str) -> io::Result<()> {
+        self.bytes = self.bytes.saturating_add(size);
+        if self.bytes > limit {
+            return Err(io::Error::other(format!(
+                "Shell workspace byte budget exceeded{context}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Sample linked entries through directory handles without following symlinks.
+/// Generated exclusions have their own budget, independent of publishable data.
+pub(super) struct Budget<'a> {
+    root: Dir,
+    excludes: Option<&'a Excludes>,
+    entries: usize,
+    workspace_bytes: u64,
+    scratch_bytes: u64,
+}
+
+impl<'a> Budget<'a> {
+    pub(super) fn open(
+        path: &Path,
+        excludes: Option<&'a Excludes>,
+        limits: &ShellSettings,
+        bytes: u64,
+    ) -> io::Result<Self> {
         Ok(Self {
             root: Dir::open_ambient_dir(path, ambient_authority())?,
-            entries: 0,
-            bytes: 0,
+            excludes,
+            entries: limits.stage_entries,
+            workspace_bytes: bytes,
+            scratch_bytes: limits.scratch_bytes,
         })
     }
 
     pub(super) fn check(
-        &mut self,
+        &self,
         cancel: &CancellationToken,
         deadline: &impl Fn() -> Instant,
     ) -> io::Result<()> {
-        self.entries = 0;
-        self.bytes = 0;
-        self.scan(&self.root.try_clone()?, 0, cancel, deadline)
+        self.scan(
+            &self.root,
+            &mut PathBuf::new(),
+            (0, false),
+            &mut [Usage::default(), Usage::default()],
+            cancel,
+            deadline,
+        )
     }
 
     fn scan(
-        &mut self,
+        &self,
         dir: &Dir,
-        depth: usize,
+        path: &mut PathBuf,
+        location: (usize, bool),
+        usage: &mut [Usage; 2],
         cancel: &CancellationToken,
         deadline: &impl Fn() -> Instant,
     ) -> io::Result<()> {
+        let (depth, inherited_exclusion) = location;
         for entry in dir.entries()? {
             check_cancel(cancel)?;
             if Instant::now() >= deadline() {
                 return Err(io::Error::other("Shell command timed out"));
-            }
-            self.entries += 1;
-            if self.entries > MAX_ENTRIES || depth > MAX_DEPTH {
-                return Err(io::Error::other(
-                    "Shell workspace entry or depth budget exceeded during execution",
-                ));
             }
             let name = entry?.file_name();
             let meta = match dir.symlink_metadata(&name) {
@@ -418,19 +599,224 @@ impl Budget {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error),
             };
+            path.push(&name);
+            let excluded = inherited_exclusion
+                || (!path.starts_with(".git")
+                    && self
+                        .excludes
+                        .is_some_and(|rules| rules.matches(path, meta.is_dir())));
+            let (index, limit) = if excluded {
+                (1, self.scratch_bytes)
+            } else {
+                (0, self.workspace_bytes)
+            };
+            let context = if excluded {
+                " in excluded shell paths"
+            } else {
+                " during execution"
+            };
+            usage[index].entry(self.entries, depth, context)?;
             let allocated = cap_std::fs::MetadataExt::blocks(&meta).saturating_mul(512);
             let logical = if meta.is_file() { meta.len() } else { 0 };
-            self.bytes = self.bytes.saturating_add(allocated.max(logical));
-            if self.bytes > MAX_SCAN_BYTES {
-                return Err(io::Error::other(
-                    "Shell workspace byte budget exceeded during execution",
-                ));
-            }
+            usage[index].bytes(allocated.max(logical), limit, context)?;
             if meta.is_dir() {
                 match dir.open_dir_nofollow(&name) {
-                    Ok(child) => self.scan(&child, depth + 1, cancel, deadline)?,
+                    Ok(child) => {
+                        self.scan(&child, path, (depth + 1, excluded), usage, cancel, deadline)?
+                    }
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                     Err(error) => return Err(error),
+                }
+            }
+            path.pop();
+        }
+        Ok(())
+    }
+}
+
+// Git's local config can carry credentials, filters and external paths.
+// Copy only the index, refs and self-contained object store used by Git readers.
+fn git_metadata(path: &Path, dir: bool) -> bool {
+    let Ok(relative) = path.strip_prefix(".git") else {
+        return false;
+    };
+    if private_project_path(Path::new(".git"), path) {
+        return false;
+    }
+    let hex = |name: &OsStr, len| {
+        let bytes = name.as_bytes();
+        bytes.len() == len && bytes.iter().all(u8::is_ascii_hexdigit)
+    };
+    let parts: Vec<_> = relative.iter().collect();
+    match parts.as_slice() {
+        [] => dir,
+        [top]
+            if ["HEAD", "index", "packed-refs", "shallow"]
+                .iter()
+                .any(|name| top == name) =>
+        {
+            !dir
+        }
+        [top, ..] if *top == "refs" => parts.len() > 1 || dir,
+        [top] if *top == "objects" => dir,
+        [top, fanout] if *top == "objects" => dir && (*fanout == "pack" || hex(fanout, 2)),
+        [top, fanout, file] if *top == "objects" && !dir => {
+            if *fanout == "pack" {
+                Path::new(file)
+                    .extension()
+                    .is_some_and(|ext| ext == "pack" || ext == "idx" || ext == "rev")
+            } else {
+                hex(fanout, 2) && (hex(file, 38) || hex(file, 62))
+            }
+        }
+        _ => false,
+    }
+}
+
+enum Entry<'a> {
+    Directory,
+    File(File, Metadata, &'a Metadata),
+    Skipped(&'static str),
+    Excluded,
+}
+
+struct Source<'a> {
+    readable: &'a mut dyn FnMut(&Path) -> bool,
+    git: bool,
+}
+
+struct Walk<'a> {
+    root: &'a Root,
+    cancel: &'a CancellationToken,
+    limits: &'a ShellSettings,
+    source: Option<Source<'a>>,
+}
+
+impl Walk<'_> {
+    fn run(
+        mut self,
+        excludes: &mut Excludes,
+        mut visit: impl FnMut(&Path, Entry<'_>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let root = self.root;
+        let mut usage = Usage::default();
+        let directory = root.directory.try_clone()?;
+        let metadata = directory.dir_metadata()?;
+        self.load_rules(excludes, &directory, Path::new(""), &mut visit)?;
+        let mut stack = vec![(PathBuf::new(), directory.entries()?, directory, metadata)];
+        while !stack.is_empty() {
+            let depth = stack.len() - 1;
+            let Some((parent, iter, directory, parent_metadata)) = stack.last_mut() else {
+                break;
+            };
+            check_cancel(self.cancel)?;
+            verify_location(
+                root,
+                parent,
+                confined::location(directory)?,
+                parent.starts_with(".git"),
+            )?;
+            let Some(entry) = iter.next() else {
+                stack.pop();
+                continue;
+            };
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str().and_then(|name| relative_path(name).ok()) else {
+                if self.source.is_none() {
+                    visit(&parent.join(name), Entry::Skipped("unsupported filename"))?;
+                }
+                continue;
+            };
+            let path = parent.join(&name);
+            let kind = entry.file_type()?;
+            let git = path.starts_with(".git");
+            if let Some(source) = &mut self.source {
+                if git && !(source.git && git_metadata(&path, kind.is_dir())) {
+                    continue;
+                }
+                if (!git && private_project_path(&root.path, &root.path.join(&path)))
+                    || !(source.readable)(&path)
+                {
+                    continue;
+                }
+            } else if git {
+                continue;
+            }
+            if !git && excludes.matches(&path, kind.is_dir()) {
+                if self.source.is_none() {
+                    visit(&path, Entry::Excluded)?;
+                }
+                continue;
+            }
+            usage.entry(self.limits.stage_entries, depth, "")?;
+            if kind.is_dir() {
+                let child = confined::directory(directory, Path::new(&name))?;
+                verify_location(root, &path, confined::location(&child)?, git)?;
+                visit(&path, Entry::Directory)?;
+                let metadata = child.dir_metadata()?;
+                self.load_rules(excludes, &child, &path, &mut visit)?;
+                stack.push((path, child.entries()?, child, metadata));
+            } else if kind.is_file() {
+                let meta = directory.symlink_metadata(&name)?;
+                if !meta.is_file() || meta.nlink() != 1 {
+                    if self.source.is_none() {
+                        visit(&path, Entry::Skipped("multiply linked or replaced file"))?;
+                    }
+                    continue;
+                }
+                if meta.len() > self.limits.stage_file_bytes {
+                    visit(
+                        &path,
+                        Entry::Skipped("file exceeds the shell staging per-file limit"),
+                    )?;
+                    continue;
+                }
+                let mut options = OpenOptions::new();
+                options
+                    .read(true)
+                    .follow(FollowSymlinks::No)
+                    .custom_flags(libc::O_NONBLOCK);
+                let file = directory.open_with(&name, &options)?;
+                verify_location(root, &path, confined::location(&file)?, git)?;
+                let opened = file.metadata()?;
+                if !opened.is_file()
+                    || opened.nlink() != 1
+                    || opened.dev() != meta.dev()
+                    || opened.ino() != meta.ino()
+                {
+                    return Err(denied());
+                }
+                if opened.len() > self.limits.stage_file_bytes {
+                    visit(
+                        &path,
+                        Entry::Skipped("file exceeds the shell staging per-file limit"),
+                    )?;
+                    continue;
+                }
+                usage.bytes(opened.len(), self.limits.stage_bytes, "")?;
+                visit(&path, Entry::File(file, opened, parent_metadata))?;
+            } else if self.source.is_none() {
+                visit(&path, Entry::Skipped("symlink or special file"))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn load_rules(
+        &mut self,
+        excludes: &mut Excludes,
+        directory: &Dir,
+        parent: &Path,
+        visit: &mut impl FnMut(&Path, Entry<'_>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if let Some(source) = &mut self.source {
+            let path = parent.join(".gitignore");
+            if !parent.starts_with(".git") && (source.readable)(&path) {
+                if let Some(reason) =
+                    excludes.load(self.root, directory, parent, self.limits.stage_file_bytes)?
+                {
+                    visit(&path, Entry::Skipped(reason))?;
                 }
             }
         }
@@ -438,100 +824,11 @@ impl Budget {
     }
 }
 
-type OpenedFile<'a> = (File, Metadata, &'a Metadata);
-
-fn walk(
-    root: &Root,
-    cancel: &CancellationToken,
-    mut include: impl FnMut(&Path) -> bool,
-    strict: bool,
-    mut visit: impl FnMut(&Path, Option<OpenedFile<'_>>) -> io::Result<()>,
-) -> io::Result<()> {
-    let mut entries = 0;
-    let mut bytes = 0;
-    let directory = root.directory.try_clone()?;
-    let metadata = directory.dir_metadata()?;
-    let mut stack = vec![(PathBuf::new(), directory.entries()?, directory, metadata)];
-    while !stack.is_empty() {
-        let depth = stack.len() - 1;
-        let Some((parent, iter, directory, parent_metadata)) = stack.last_mut() else {
-            break;
-        };
-        check_cancel(cancel)?;
-        root.verify_location(parent, confined::location(directory)?)?;
-        let Some(entry) = iter.next() else {
-            stack.pop();
-            continue;
-        };
-        entries += 1;
-        if entries > MAX_ENTRIES || depth > MAX_DEPTH {
-            return Err(io::Error::other(
-                "Shell workspace entry or depth budget exceeded",
-            ));
-        }
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some(name) = name.to_str().and_then(|name| relative_path(name).ok()) else {
-            if strict {
-                return Err(io::Error::other(
-                    "Cannot publish an unsupported shell workspace filename",
-                ));
-            }
-            continue;
-        };
-        let path = parent.join(&name);
-        if !include(&path) {
-            continue;
-        }
-        let kind = entry.file_type()?;
-        if kind.is_dir() {
-            let child = confined::directory(directory, Path::new(&name))?;
-            root.verify_location(&path, confined::location(&child)?)?;
-            visit(&path, None)?;
-            let metadata = child.dir_metadata()?;
-            stack.push((path, child.entries()?, child, metadata));
-        } else if kind.is_file() {
-            let meta = directory.symlink_metadata(&name)?;
-            if !meta.is_file() || meta.nlink() != 1 {
-                if strict {
-                    return Err(io::Error::other("Cannot publish multiplied hard links"));
-                }
-                continue;
-            }
-            let mut options = OpenOptions::new();
-            options
-                .read(true)
-                .follow(FollowSymlinks::No)
-                .custom_flags(libc::O_NONBLOCK);
-            let file = directory.open_with(&name, &options)?;
-            root.verify_location(&path, confined::location(&file)?)?;
-            let opened = file.metadata()?;
-            if !opened.is_file()
-                || opened.nlink() != 1
-                || opened.dev() != meta.dev()
-                || opened.ino() != meta.ino()
-            {
-                return Err(denied());
-            }
-            bytes = u64::saturating_add(bytes, opened.len());
-            if opened.len() > MAX_FILE_BYTES as u64 || bytes > MAX_SCAN_BYTES {
-                return Err(io::Error::other("Shell workspace byte budget exceeded"));
-            }
-            visit(&path, Some((file, opened, parent_metadata)))?;
-        } else if strict {
-            return Err(io::Error::other(
-                "Cannot publish symlinks or special files from shell",
-            ));
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::tools::mutation::publish_changes;
+    use crate::{config::Settings, tools::mutation::publish_changes};
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -578,16 +875,17 @@ mod tests {
             path,
         };
         let mut visited = 0;
-        walk(
-            &root,
-            &CancellationToken::new(),
-            |_| true,
-            true,
-            |_, _| {
-                visited += 1;
-                Ok(())
-            },
-        )
+        let limits = Settings::default().shell();
+        Walk {
+            root: &root,
+            cancel: &CancellationToken::new(),
+            limits: &limits,
+            source: None,
+        }
+        .run(&mut Excludes::new(&[]).unwrap(), |_, _| {
+            visited += 1;
+            Ok(())
+        })
         .unwrap();
         assert_eq!(visited, 128);
     }
@@ -619,9 +917,21 @@ mod tests {
             path,
         };
         let cancel = CancellationToken::new();
-        let mut snapshot = Snapshot::new(&root, None, &cancel, true, |_| true).unwrap();
+        let limits = Settings::default().shell();
+        let mut snapshot = Snapshot::new(
+            &root,
+            Admission {
+                staging_parent: None,
+                writable: true,
+                git: false,
+                limits: &limits,
+                cancel: &cancel,
+            },
+            |_| true,
+        )
+        .unwrap();
         fs::write(snapshot.path().join("file"), "new").unwrap();
-        let changes = snapshot.changes(&root, &cancel, |_| true).unwrap();
+        let changes = snapshot.changes(&root, &limits, &cancel, |_| true).unwrap();
         assert_eq!(changes.len(), 1);
 
         fs::write(&file, "ext").unwrap();
@@ -666,17 +976,18 @@ mod tests {
             let mut samples = Vec::new();
             for _ in 0..3 {
                 let start = Instant::now();
-                let snapshot =
-                    Snapshot::new(&root, None, &CancellationToken::new(), true, |relative| {
-                        !relative
-                            .components()
-                            .any(|part| part.as_os_str() == "target")
-                            && !super::super::super::private_project_path(
-                                &root.path,
-                                &root.path.join(relative),
-                            )
-                    })
-                    .unwrap();
+                let snapshot = Snapshot::new(
+                    &root,
+                    Admission {
+                        staging_parent: None,
+                        writable: true,
+                        git: false,
+                        limits: &Settings::default().shell(),
+                        cancel: &CancellationToken::new(),
+                    },
+                    |_| true,
+                )
+                .unwrap();
                 std::hint::black_box(&snapshot);
                 samples.push(start.elapsed());
             }

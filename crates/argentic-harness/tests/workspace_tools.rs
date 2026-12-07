@@ -283,27 +283,27 @@ async fn mutation_tools_apply_exact_edits_and_patches() {
     .await
     .unwrap();
     fs::write(dir.path().join("delete"), "obsolete").unwrap();
-    let patch = "*** Begin Patch\n*** Update File: a\n*** Move to: renamed\n@@\n-new\n+updated\n new\n*** Add File: added\n+first\n+second\n*** Delete File: delete\n*** End Patch";
+    let patch = "*** Begin Patch\n*** Update File: a\n*** Move to: nested/moved/renamed\n@@\n-new\n+updated\n new\n*** Add File: nested/added\n+first\n+second\n*** Delete File: delete\n*** End Patch";
     call(&registry, "apply_patch", json!({"patch_text":patch}))
         .await
         .unwrap();
     assert!(!dir.path().join("a").exists());
     assert!(!dir.path().join("delete").exists());
     assert_eq!(
-        fs::read_to_string(dir.path().join("renamed")).unwrap(),
+        fs::read_to_string(dir.path().join("nested/moved/renamed")).unwrap(),
         "updated\nnew\n"
     );
     assert_eq!(
-        fs::read_to_string(dir.path().join("added")).unwrap(),
+        fs::read_to_string(dir.path().join("nested/added")).unwrap(),
         "first\nsecond\n"
     );
-    let invalid = "*** Begin Patch\n*** Add File: side-effect\n+new file\n*** Update File: renamed\n@@\n-unmatched\n+change\n*** End Patch";
+    let invalid = "*** Begin Patch\n*** Add File: unpublished/side-effect\n+new file\n*** Update File: nested/moved/renamed\n@@\n-unmatched\n+change\n*** End Patch";
     assert!(
         call(&registry, "apply_patch", json!({"patch_text":invalid}))
             .await
             .is_err()
     );
-    assert!(!dir.path().join("side-effect").exists());
+    assert!(!dir.path().join("unpublished").exists());
 }
 
 #[tokio::test]
@@ -347,13 +347,34 @@ async fn refused_or_unreviewed_patch_has_no_effects() {
             },
         ],
     ));
-    for path in ["review", "hidden", "../escape"] {
+    for path in ["review/child/memo", "hidden/child/memo", "../escape"] {
         let patch = format!("*** Begin Patch\n*** Add File: ordinary\n+first\n*** Add File: {path}\n+second\n*** End Patch");
         assert!(call(&registry, "apply_patch", json!({"patch_text":patch}))
             .await
             .is_err());
         assert!(!dir.path().join("ordinary").exists());
+        assert!(!dir.path().join("hidden").exists());
+        assert!(!dir.path().join("review").exists());
     }
+    call(
+        &registry,
+        "write",
+        json!({"path":"fresh/deep/memo","content":"new"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        fs::read_to_string(dir.path().join("fresh/deep/memo")).unwrap(),
+        "new"
+    );
+    assert!(call(
+        &registry,
+        "write",
+        json!({"path":"hidden/deep/memo","content":"denied"})
+    )
+    .await
+    .is_err());
+    assert!(!dir.path().join("hidden").exists());
 }
 
 #[cfg(unix)]
@@ -369,7 +390,13 @@ async fn writes_refuse_symlink_and_hardlink_aliases() {
     symlink(dir.path(), workspace.join("dir")).unwrap();
     fs::hard_link(&outside, workspace.join("hard")).unwrap();
     let registry = Arc::new(registry(&workspace, Some(Preset::Workspace), &[]));
-    for path in ["link", "dir/secret", "hard", "../secret"] {
+    for path in [
+        "link",
+        "dir/secret",
+        "dir/unpublished/new",
+        "hard",
+        "../secret",
+    ] {
         assert!(
             call(&registry, "write", json!({"path":path,"content":"unsafe"}))
                 .await
@@ -378,6 +405,7 @@ async fn writes_refuse_symlink_and_hardlink_aliases() {
         );
         assert_eq!(fs::read_to_string(&outside).unwrap(), "safe");
     }
+    assert!(!dir.path().join("unpublished").exists());
 }
 
 #[cfg(any(
@@ -530,6 +558,197 @@ async fn shell_publishes_regular_files_and_times_out_with_background_processes()
     any(target_arch = "aarch64", target_arch = "x86_64")
 ))]
 #[tokio::test]
+async fn shell_builds_twice_and_publishes_only_workspace_changes() {
+    if !sandbox_present() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let git = |args: &[&str]| {
+        let result = std::process::Command::new("/usr/bin/git")
+            .current_dir(root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    };
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(root.join("src/lib.rs"), "pub fn answer() -> u8 { 42 }\n").unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"example\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(root.join(".gitignore"), "/build-cache/\n").unwrap();
+    fs::write(root.join("src/.gitignore"), "*.bin\n!keep.bin\n").unwrap();
+    fs::write(root.join("src/payload.bin"), "excluded").unwrap();
+    fs::write(root.join("src/keep.bin"), "included").unwrap();
+    fs::write(
+        root.join("Makefile"),
+        concat!(
+            ".PHONY: build test\n",
+            "build: $(CARGO_TARGET_DIR)/compiled\n",
+            "test: build\n",
+            "\tgrep -q 42 src/lib.rs\n",
+            "$(CARGO_TARGET_DIR)/compiled: src/lib.rs\n",
+            "\tmkdir -p $(CARGO_TARGET_DIR)\n",
+            "\ttruncate -s 96M $@\n",
+            "\techo compiled\n"
+        ),
+    )
+    .unwrap();
+    git(&["init", "-q", "--object-format=sha1"]);
+    git(&["add", "Cargo.toml", "Makefile", "src/lib.rs"]);
+    git(&[
+        "-c",
+        "user.name=Argentic",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "commit",
+        "-qm",
+        "Initial fixture",
+    ]);
+    git(&["config", "http.extraHeader", "fixture-credential"]);
+    fs::write(root.join("preserve"), "original").unwrap();
+    fs::create_dir(root.join("target")).unwrap();
+    fs::File::create(root.join("target/host-only"))
+        .unwrap()
+        .set_len(2 * 1024 * 1024 * 1024)
+        .unwrap();
+    fs::File::create(root.join("overlarge.dat"))
+        .unwrap()
+        .set_len(40 * 1024 * 1024)
+        .unwrap();
+    let registry = Arc::new(registry(root, Some(Preset::Workspace), &[]).with_shell());
+    let build = r#"
+        set -e
+        if command -v cargo >/dev/null && command -v rustc >/dev/null; then
+            export RUSTFLAGS='-C linker=gcc'
+            cargo build --offline --verbose
+            cargo test --offline --verbose
+        else
+            make build test
+        fi
+    "#;
+    let first = call(
+        &registry,
+        "shell",
+        json!({"command":format!(r#"
+        set -e
+        ls -a
+        test ! -e target
+        test ! -e overlarge.dat
+        test ! -e src/payload.bin
+        test -f src/keep.bin
+        test "$(whoami)" = argentic
+        if (echo no >/dev/tcp/127.0.0.1/9); then exit 1; fi
+        {build}
+        mkdir -p generated/child build-cache empty
+        truncate -s 96M build-cache/ignored.dat
+        mkfifo build-cache/ignored-fifo
+        printf published > generated/child/file
+        rm preserve
+        ln -s /etc/passwd preserve
+        mkfifo generated/fifo
+    "#)}),
+    )
+    .await
+    .unwrap();
+    assert!(first.starts_with("Exit status: 0"), "{first}");
+    assert!(
+        first.contains("Compiling example") || first.contains("echo compiled"),
+        "{first}"
+    );
+    assert!(first.contains("\"overlarge.dat\": file exceeds"), "{first}");
+    assert!(
+        first.contains("\"preserve\": symlink or special file"),
+        "{first}"
+    );
+    assert!(
+        first.contains("\"generated/fifo\": symlink or special file"),
+        "{first}"
+    );
+    assert!(!first.contains("ignored-fifo"), "{first}");
+    assert_eq!(
+        fs::read_to_string(root.join("generated/child/file")).unwrap(),
+        "published"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("preserve")).unwrap(),
+        "original"
+    );
+    assert!(root.join("empty").is_dir());
+    assert!(!root.join("build-cache").exists());
+    assert!(!root.join("generated/fifo").exists());
+    assert!(root.join("target/host-only").is_file());
+    assert!(root.join("overlarge.dat").is_file());
+
+    let second = call(
+        &registry,
+        "shell",
+        json!({"command":format!(r#"
+        {build}
+        git log -1 --format=%s
+        git status --short --untracked-files=no
+        test ! -e .git/config
+        if (printf untrusted > .git/HEAD); then exit 1; fi
+        printf 'pub fn answer() -> u8 {{ 43 }}\n' > src/lib.rs
+        git diff -- src/lib.rs
+    "#)}),
+    )
+    .await
+    .unwrap();
+    assert!(second.starts_with("Exit status: 0"), "{second}");
+    assert!(
+        second.contains("Fresh example") || second.contains("Nothing to be done for 'build'"),
+        "{second}"
+    );
+    assert!(second.contains("Initial fixture"), "{second}");
+    assert!(second.contains("Read-only file system"), "{second}");
+    assert!(second.contains("+pub fn answer() -> u8 { 43 }"), "{second}");
+    assert_eq!(
+        fs::read_to_string(root.join("src/lib.rs")).unwrap(),
+        "pub fn answer() -> u8 { 43 }\n"
+    );
+    assert!(fs::read_to_string(root.join(".git/config"))
+        .unwrap()
+        .contains("fixture-credential"));
+
+    for denied in [".git", ".git/objects/**"] {
+        let restricted = Arc::new(
+            self::registry(
+                root,
+                Some(Preset::Workspace),
+                &[Rule {
+                    action: Action::Read,
+                    pattern: Some(denied.into()),
+                    effect: Effect::Deny,
+                }],
+            )
+            .with_shell(),
+        );
+        let output = call(
+            &restricted,
+            "shell",
+            json!({"command":"test ! -e .git && test -z \"$ARGENTIC_SCRATCH\""}),
+        )
+        .await
+        .unwrap();
+        assert!(output.starts_with("Exit status: 0"), "{output}");
+    }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+#[tokio::test]
 async fn shell_stops_on_staging_budget_during_execution() {
     if !sandbox_present() {
         return;
@@ -546,7 +765,7 @@ async fn shell_stops_on_staging_budget_during_execution() {
     assert!(output.starts_with("Exit status: 0"), "{output}");
     for (command, expected) in [
         (
-            "for i in {1..19}; do truncate -s 14M part-$i; done; sleep 15",
+            "for i in {1..37}; do truncate -s 14M part-$i; done; sleep 15",
             "byte budget",
         ),
         ("touch item-{1..50001}; sleep 15", "entry or depth budget"),

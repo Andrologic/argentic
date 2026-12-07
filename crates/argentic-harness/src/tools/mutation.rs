@@ -19,7 +19,7 @@ use cap_std::fs::{Dir, Metadata, OpenOptions};
 use ring::digest::{digest, Digest, SHA256};
 use serde::Deserialize;
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     io::{self, Write},
     path::{Path, PathBuf},
     sync::{
@@ -125,65 +125,113 @@ impl Mutation {
         })
     }
 
-    pub(super) fn requests(&self) -> Result<Vec<(PathBuf, Action)>, String> {
+    pub(super) fn requests(
+        &self,
+        root: &Root,
+        cancel: &CancellationToken,
+        denied_path: impl Fn(&Path, Action) -> bool,
+    ) -> Result<MutationRequests, String> {
         let mut actions = Vec::new();
         let mut paths = BTreeSet::new();
-        let mut add = |path: PathBuf, read: bool| {
+        let mut create = Vec::new();
+        let mut add = |path: PathBuf, read: bool, may_create: bool| {
             if !paths.insert(path.clone()) {
                 return Err("A patch must touch each path at most once".to_owned());
             }
             if read {
                 actions.push((path.clone(), Action::Read));
             }
+            if may_create {
+                create.push(path.clone());
+            }
             actions.push((path, Action::Write));
             Ok(())
         };
         match self {
-            Self::Write { path, .. } => add(path.clone(), false)?,
-            Self::Edit { path, .. } => add(path.clone(), true)?,
+            Self::Write { path, .. } => add(path.clone(), false, true)?,
+            Self::Edit { path, .. } => add(path.clone(), true, false)?,
             Self::Patch(operations) => {
                 for operation in operations {
                     add(
                         file_path(operation.path())?,
                         matches!(operation, ParsedPatchOperation::Update { .. }),
+                        matches!(operation, ParsedPatchOperation::Add { .. }),
                     )?;
                     if let ParsedPatchOperation::Update {
                         move_to: Some(path),
                         ..
                     } = operation
                     {
-                        add(file_path(path)?, false)?;
+                        add(file_path(path)?, false, true)?;
                     }
                 }
             }
         }
-        Ok(actions)
+        for (path, action) in &actions {
+            if denied_path(path, *action) {
+                return Err(format!("{action:?} permission denied"));
+            }
+        }
+        let mut directories = Directories::default();
+        for path in create {
+            check_cancel(cancel).map_err(|error| error.to_string())?;
+            directories
+                .plan_parents(root, &path, cancel)
+                .map_err(|error| error.to_string())?;
+        }
+        if directories.0.keys().any(|path| paths.contains(path)) {
+            return Err("A patch cannot use the same path as a file and directory".into());
+        }
+        let actions = directories
+            .0
+            .keys()
+            .cloned()
+            .map(|path| (path, Action::Write))
+            .chain(actions)
+            .collect();
+        Ok(MutationRequests {
+            directories,
+            actions,
+        })
     }
 
     pub(super) fn run(
         self,
         root: &Root,
         index: usize,
+        directories: Directories,
         cancel: &CancellationToken,
         journal: Option<&dyn PublicationJournal>,
         on_failure: impl FnOnce(FailedPublication) -> String,
     ) -> Result<String, String> {
-        let changes = self.plan(root, cancel).map_err(|e| e.to_string())?;
+        let changes = self
+            .plan(root, directories, cancel)
+            .map_err(|e| e.to_string())?;
         let applied = publish(
             changes.iter().map(|change| (index, root, change)),
             cancel,
             journal,
             on_failure,
         )?;
-        Ok(format!("Applied {applied} file change(s)."))
+        let kind = if changes.iter().any(|change| change.directory) {
+            "workspace"
+        } else {
+            "file"
+        };
+        Ok(format!("Applied {applied} {kind} change(s)."))
     }
 
-    fn plan(self, root: &Root, cancel: &CancellationToken) -> io::Result<Vec<Change>> {
+    fn plan(
+        self,
+        root: &Root,
+        directories: Directories,
+        cancel: &CancellationToken,
+    ) -> io::Result<Vec<Change>> {
         check_cancel(cancel)?;
         let mut changes = Vec::new();
         match self {
             Self::Write { path, content } => {
-                changes.push(Target::open(root, path)?.change(Some(content)));
+                changes.push(directories.target(root, path)?.change(Some(content)));
             }
             Self::Edit {
                 path,
@@ -209,8 +257,12 @@ impl Mutation {
                 let mut remaining = MAX_CONTEXT_SEARCH;
                 for op in ops {
                     check_cancel(cancel)?;
-                    let target =
-                        Target::open(root, file_path(op.path()).map_err(io::Error::other)?)?;
+                    let relative = file_path(op.path()).map_err(io::Error::other)?;
+                    let target = if matches!(op, ParsedPatchOperation::Add { .. }) {
+                        directories.target(root, relative)?
+                    } else {
+                        Target::open(root, relative)?
+                    };
                     match op {
                         ParsedPatchOperation::Add { lines, .. } => {
                             target.require_absent()?;
@@ -239,7 +291,7 @@ impl Mutation {
                             total = total.saturating_add(updated.len());
                             check_size(total)?;
                             if let Some(destination) = move_to {
-                                let destination = Target::open(
+                                let destination = directories.target(
                                     root,
                                     file_path(&destination).map_err(io::Error::other)?,
                                 )?;
@@ -256,7 +308,83 @@ impl Mutation {
                 }
             }
         }
-        Ok(changes)
+        for content in changes.iter().filter_map(|change| change.content.as_ref()) {
+            check_size(content.len())?;
+        }
+        Ok(directories.changes().chain(changes).collect())
+    }
+}
+
+pub(super) struct MutationRequests {
+    pub directories: Directories,
+    pub actions: Vec<(PathBuf, Action)>,
+}
+
+/// A missing directory is a publication operation of its own. Children bind
+/// to the verified inode created by that operation when the batch is applied.
+#[derive(Default)]
+pub(super) struct Directories(BTreeMap<PathBuf, Target>);
+
+impl Directories {
+    fn plan_parents(
+        &mut self,
+        root: &Root,
+        file: &Path,
+        cancel: &CancellationToken,
+    ) -> io::Result<()> {
+        let path = file.parent().ok_or_else(denied)?;
+        let mut parent = root.directory.try_clone()?;
+        let mut relative = PathBuf::new();
+        let mut missing = false;
+        for name in path {
+            check_cancel(cancel)?;
+            if !missing {
+                root.verify_location(&relative, confined::location(&parent)?)?;
+            }
+            relative.push(name);
+            if self.0.contains_key(&relative) {
+                missing = true;
+                continue;
+            }
+            if !missing {
+                match parent.symlink_metadata(name) {
+                    Ok(metadata) if metadata.is_dir() => {
+                        parent = confined::directory(&parent, Path::new(name))?;
+                        continue;
+                    }
+                    Ok(_) => return Err(denied()),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => missing = true,
+                    Err(error) => return Err(error),
+                }
+            }
+            self.add(root, &relative)?;
+        }
+        if !missing {
+            root.verify_location(&relative, confined::location(&parent)?)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn target(&self, root: &Root, path: PathBuf) -> io::Result<Target> {
+        if self.0.contains_key(path.parent().ok_or_else(denied)?) {
+            Target::under_new_directory(root, path)
+        } else {
+            Target::open(root, path)
+        }
+    }
+
+    pub(super) fn add(&mut self, root: &Root, path: &Path) -> io::Result<()> {
+        let target = self.target(root, path.to_owned())?;
+        target.require_absent()?;
+        self.0.insert(path.to_owned(), target);
+        Ok(())
+    }
+
+    pub(super) fn changes(self) -> impl Iterator<Item = Change> {
+        self.0.into_values().map(|target| Change {
+            directory: true,
+            ..target.bytes(None)
+        })
     }
 }
 
@@ -295,7 +423,7 @@ pub(super) async fn lock_paths(
 
 pub(super) struct Target {
     relative: PathBuf,
-    parent: Metadata,
+    parent: Option<Metadata>,
     before: Option<Metadata>,
     #[cfg(any(
         all(
@@ -319,8 +447,27 @@ impl Target {
         let before = metadata(&parent, name)?;
         Ok(Self {
             relative,
-            parent: parent.dir_metadata()?,
+            parent: Some(parent.dir_metadata()?),
             before,
+            #[cfg(any(
+                all(
+                    target_os = "linux",
+                    any(target_arch = "aarch64", target_arch = "x86_64")
+                ),
+                all(target_os = "macos", target_arch = "aarch64")
+            ))]
+            digest: None,
+        })
+    }
+
+    fn under_new_directory(root: &Root, relative: PathBuf) -> io::Result<Self> {
+        if private_project_path(&root.path, &root.path.join(&relative)) {
+            return Err(denied());
+        }
+        Ok(Self {
+            relative,
+            parent: None,
+            before: None,
             #[cfg(any(
                 all(
                     target_os = "linux",
@@ -387,7 +534,7 @@ impl Target {
     ) -> Self {
         Self {
             relative,
-            parent,
+            parent: Some(parent),
             before: Some(before),
             digest: Some(digest),
         }
@@ -407,6 +554,7 @@ impl Target {
             target: self,
             content,
             mode,
+            directory: false,
         }
     }
 
@@ -414,18 +562,18 @@ impl Target {
         let parent_path = self.parent_path()?;
         let current_parent = confined::directory(&root.directory, parent_path)?;
         root.verify_location(parent_path, confined::location(&current_parent)?)?;
-        self.check_parent(&current_parent)?;
+        self.check_parent(&current_parent, self.parent.as_ref().ok_or_else(denied)?)?;
         Ok(current_parent)
     }
 
-    fn check_parent(&self, current_parent: &Dir) -> io::Result<()> {
+    fn check_parent(&self, current_parent: &Dir, expected_parent: &Metadata) -> io::Result<()> {
         let current = metadata(current_parent, self.name()?)?;
         let unchanged = match (&self.before, &current) {
             (None, None) => true,
             (Some(before), Some(current)) => same_file(before, current)?,
             _ => false,
         };
-        if !same_inode(&self.parent, &current_parent.dir_metadata()?) || !unchanged {
+        if !same_inode(expected_parent, &current_parent.dir_metadata()?) || !unchanged {
             return Err(io::Error::other("Mutation target changed concurrently"));
         }
         #[cfg(any(
@@ -489,6 +637,7 @@ pub(super) struct Change {
     target: Target,
     content: Option<Vec<u8>>,
     pub(super) mode: Option<cap_std::fs::Permissions>,
+    directory: bool,
 }
 
 pub(super) struct FailedPublication {
@@ -540,18 +689,21 @@ pub(super) fn publish_changes<'a>(
 ) -> Result<usize, FailedPublication> {
     let total = changes.len();
     let mut applied = Vec::new();
+    let mut created = BTreeMap::<(usize, &Path), Metadata>::new();
     for (index, root, change) in changes {
         let path = (index, &change.target.relative);
-        if let Err(error) = change.apply(root, cancel) {
+        let parent = change
+            .target
+            .relative
+            .parent()
+            .and_then(|path| created.get(&(index, path)));
+        let result = change.apply(root, cancel, parent);
+        if let Err(error) = result {
             let (stage, reason, durability_uncertain) = match error {
                 PublicationError::BeforeCommit(reason) => ("publication failed", reason, false),
-                PublicationError::AfterCommit(reason) => {
+                PublicationError::AfterCommit { reason, stage } => {
                     applied.push(path);
-                    (
-                        "temporary file cleanup failed after publication",
-                        reason,
-                        false,
-                    )
+                    (stage, reason, false)
                 }
                 PublicationError::DirectorySync {
                     reason,
@@ -573,13 +725,16 @@ pub(super) fn publish_changes<'a>(
                 .collect();
             return Err(FailedPublication {
                 detail: format!(
-                    "Applied {} of {total} file changes. {stage} at root {} path {:?}: {reason}. Applied paths (root index, relative path): {}",
-                    applied.len(), path.0, path.1.to_string_lossy(), serde_json::json!(applied_paths)
+                    "Applied {} of {total} {} changes. {stage} at root {} path {:?}: {reason}. Applied paths (root index, relative path): {}",
+                    applied.len(), if change.directory || !created.is_empty() { "workspace" } else { "file" }, path.0, path.1.to_string_lossy(), serde_json::json!(applied_paths)
                 ),
                 applied: applied.len(),
                 planned: total,
                 durability_uncertain,
             });
+        }
+        if let Ok(Some(metadata)) = result {
+            created.insert((index, path.1), metadata);
         }
         applied.push(path);
         if let Some(journal) = journal {
@@ -591,8 +746,14 @@ pub(super) fn publish_changes<'a>(
 
 enum PublicationError {
     BeforeCommit(io::Error),
-    AfterCommit(io::Error),
-    DirectorySync { reason: io::Error, applied: bool },
+    AfterCommit {
+        reason: io::Error,
+        stage: &'static str,
+    },
+    DirectorySync {
+        reason: io::Error,
+        applied: bool,
+    },
 }
 
 impl From<io::Error> for PublicationError {
@@ -637,24 +798,56 @@ thread_local! {
 }
 
 impl Change {
-    fn apply(&self, root: &Root, cancel: &CancellationToken) -> Result<(), PublicationError> {
+    fn apply(
+        &self,
+        root: &Root,
+        cancel: &CancellationToken,
+        created_parent: Option<&Metadata>,
+    ) -> Result<Option<Metadata>, PublicationError> {
         let target = &self.target;
         let name = target.name()?;
         let parent_path = target.parent_path()?;
         check_cancel(cancel)?;
-        let parent = target.revalidate(root)?;
+        let parent = confined::directory(&root.directory, parent_path)?;
+        root.verify_location(parent_path, confined::location(&parent)?)?;
+        let expected_parent = target
+            .parent
+            .as_ref()
+            .or(created_parent)
+            .ok_or_else(denied)?;
+        target.check_parent(&parent, expected_parent)?;
         let sync_parent = prepare_directory_sync(&parent)?;
+        if self.directory {
+            check_cancel(cancel)?;
+            root.verify_location(parent_path, confined::location(&parent)?)?;
+            let result = parent.create_dir(name);
+            sync_parent().map_err(|reason| PublicationError::DirectorySync {
+                reason,
+                applied: result.is_ok(),
+            })?;
+            result?;
+            return (|| {
+                let child = confined::directory(&parent, name)?;
+                root.verify_location(&target.relative, confined::location(&child)?)?;
+                child.dir_metadata().map(Some)
+            })()
+            .map_err(|reason| PublicationError::AfterCommit {
+                reason,
+                stage: "directory verification failed after creation",
+            });
+        }
         let Some(content) = &self.content else {
             root.verify_location(parent_path, confined::location(&parent)?)?;
             // Revalidation can hash the target; honour a Stop that arrived meanwhile.
             check_cancel(cancel)?;
             parent.remove_file(name)?;
-            return sync_parent().map_err(|reason| PublicationError::DirectorySync {
-                reason,
-                applied: true,
+            return sync_parent().map(|()| None).map_err(|reason| {
+                PublicationError::DirectorySync {
+                    reason,
+                    applied: true,
+                }
             });
         };
-        check_size(content.len())?;
         let mut options = OpenOptions::new();
         options
             .write(true)
@@ -689,7 +882,7 @@ impl Change {
                 file.set_permissions(mode)?;
             }
             file.sync_all()?;
-            target.check_parent(&parent)?;
+            target.check_parent(&parent, expected_parent)?;
             check_cancel(cancel)?;
             root.verify_location(&temp_path, confined::location(&file)?)?;
             root.verify_location(parent_path, confined::location(&parent)?)?;
@@ -710,9 +903,12 @@ impl Change {
             .as_ref()
             .is_err_and(|error| error.kind() != io::ErrorKind::NotFound)
         {
-            cleanup.map_err(PublicationError::AfterCommit)?;
+            cleanup.map_err(|reason| PublicationError::AfterCommit {
+                reason,
+                stage: "temporary file cleanup failed after publication",
+            })?;
         }
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -864,7 +1060,9 @@ mod tests {
         std::fs::rename(root.path.join("parent"), &moved).unwrap();
         std::fs::create_dir(root.path.join("parent")).unwrap();
         let change = target.change(Some("new".into()));
-        assert!(change.apply(&root, &CancellationToken::new()).is_err());
+        assert!(change
+            .apply(&root, &CancellationToken::new(), None)
+            .is_err());
         assert_eq!(std::fs::read_to_string(moved.join("file")).unwrap(), "old");
         assert!(!root.path.join("parent/file").exists());
     }

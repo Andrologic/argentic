@@ -2,6 +2,7 @@ use super::{
     process::{nonblocking, Capture},
     proxy::Proxy,
     workspace::Budget,
+    Filesystem,
 };
 use crate::seatbelt::{scope, PathScope, BASE_PROFILE, PROCESS_DEFAULTS};
 use std::{
@@ -59,12 +60,21 @@ const PROGRAMS: &[&str] = &[
 pub(super) fn preflight() -> Result<(), String> {
     let workspace = tempfile::tempdir().map_err(|e| e.to_string())?;
     let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
-    let network_profile = profile(&[(workspace.path(), false)], scratch.path(), Some(9), None)?;
+    let filesystem = Filesystem {
+        mounts: &[super::Mount {
+            path: workspace.path(),
+            write: false,
+            excludes: None,
+        }],
+        scratch: None,
+        limits: &crate::config::Settings::default().shell(),
+    };
+    let network_profile = profile(&filesystem, scratch.path(), Some(9), None)?;
     fs::metadata("/usr/bin/sandbox-exec").map_err(|e| e.to_string())?;
     // Compile the network variant here too. Port 9 is never used by this probe.
     execute(
         ":",
-        &[(workspace.path(), false)],
+        &filesystem,
         scratch.path(),
         None,
         &network_profile,
@@ -91,7 +101,7 @@ fn path_filter(path: &Path, tree: bool) -> Result<String, String> {
 }
 
 fn profile(
-    mounts: &[(&Path, bool)],
+    filesystem: &Filesystem<'_>,
     scratch: &Path,
     port: Option<u16>,
     ca_bundle: Option<&Path>,
@@ -121,12 +131,25 @@ fn profile(
         }
     }
     result.push_str("(allow file-write-data (literal \"/dev/null\"))\n");
-    for (path, write) in mounts.iter().copied().chain([(scratch, true)]) {
+    for (path, write) in filesystem
+        .mounts
+        .iter()
+        .map(|mount| (mount.path, mount.write))
+        .chain([(scratch, true)])
+        .chain(filesystem.scratch.map(|path| (path, true)))
+    {
         let filter = path_filter(path, true)?;
         let _ = writeln!(result, "(allow file-read* file-test-existence {filter})");
         let _ = writeln!(result, "(deny file-map-executable {filter})");
         if write {
             let _ = writeln!(result, "(allow file-write* {filter})");
+        }
+    }
+    for mount in filesystem.mounts.iter().filter(|mount| mount.write) {
+        let git = mount.path.join(".git");
+        if git.is_dir() {
+            let filter = path_filter(&git, true)?;
+            let _ = writeln!(result, "(deny file-write* {filter})");
         }
     }
     if let Some(bundle) = ca_bundle {
@@ -145,27 +168,27 @@ fn profile(
 
 pub(super) fn run(
     command: &str,
-    mounts: &[(&Path, bool)],
+    filesystem: &Filesystem<'_>,
     proxy: Option<&Proxy>,
     timeout_ms: u64,
     cancel: &CancellationToken,
 ) -> Result<String, String> {
     let dir = tempfile::tempdir_in(
-        mounts[0]
-            .0
+        filesystem.mounts[0]
+            .path
             .parent()
             .ok_or("Shell workspace snapshot has no parent")?,
     )
     .map_err(|error| error.to_string())?;
     let scratch = dir.path().canonicalize().map_err(|e| e.to_string())?;
     let profile = profile(
-        mounts,
+        filesystem,
         &scratch,
         proxy.map(|proxy| proxy.port),
         proxy.and_then(|proxy| proxy.ca_bundle.as_deref()),
     )?;
     let result = execute(
-        command, mounts, &scratch, proxy, &profile, timeout_ms, cancel,
+        command, filesystem, &scratch, proxy, &profile, timeout_ms, cancel,
     )
     .map_err(|error| error.to_string());
     let errors = super::workspace::remove_temp_dir(dir)
@@ -178,7 +201,7 @@ pub(super) fn run(
 
 fn execute(
     command: &str,
-    mounts: &[(&Path, bool)],
+    filesystem: &Filesystem<'_>,
     scratch: &Path,
     proxy: Option<&Proxy>,
     profile: &str,
@@ -186,13 +209,14 @@ fn execute(
     cancel: &CancellationToken,
 ) -> io::Result<String> {
     super::super::check_cancel(cancel)?;
-    let mut budgets = mounts
-        .iter()
-        .copied()
-        .chain([(scratch, true)])
-        .filter(|(_, write)| *write)
-        .map(|(path, _)| Budget::open(path))
-        .collect::<io::Result<Vec<_>>>()?;
+    let mut budgets = filesystem.budgets()?;
+    budgets.push(Budget::open(
+        scratch,
+        None,
+        filesystem.limits,
+        filesystem.limits.tmp_bytes,
+    )?);
+    let file_limit = filesystem.limits.file_bytes;
     let mut process = Command::new("/usr/bin/sandbox-exec");
     process
         .args(["-p", profile, "/bin/bash", "--noprofile", "--norc", "-c"])
@@ -200,7 +224,7 @@ fn execute(
         .arg("argentic-seatbelt")
         .args(super::BASH_ARGS)
         .arg(command)
-        .current_dir(mounts[0].0)
+        .current_dir(filesystem.mounts[0].path)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", scratch)
@@ -209,8 +233,13 @@ fn execute(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    for (index, (path, _)) in mounts.iter().enumerate().skip(1) {
-        process.env(format!("ARGENTIC_DIRECTORY_{index}"), path);
+    for (index, mount) in filesystem.mounts.iter().enumerate().skip(1) {
+        process.env(format!("ARGENTIC_DIRECTORY_{index}"), mount.path);
+    }
+    if let Some(cache) = filesystem.scratch {
+        process
+            .env("ARGENTIC_SCRATCH", cache)
+            .env("CARGO_TARGET_DIR", cache.join("target"));
     }
     if let Some(proxy) = proxy {
         process.envs(proxy.env());
@@ -218,12 +247,12 @@ fn execute(
     // New session before Seatbelt applies. Shell job control can make groups
     // within this session. Termination drains the whole session below.
     unsafe {
-        process.pre_exec(|| {
+        process.pre_exec(move || {
             if libc::setsid() == -1 {
                 return Err(io::Error::last_os_error());
             }
             for (resource, ceiling) in [
-                (libc::RLIMIT_FSIZE, 16 * 1024 * 1024),
+                (libc::RLIMIT_FSIZE, file_limit as libc::rlim_t),
                 (libc::RLIMIT_NPROC, 1024),
                 (libc::RLIMIT_NOFILE, 256),
             ] {
@@ -278,7 +307,7 @@ fn execute(
             break Err(io::Error::other("Shell command timed out"));
         }
         if Instant::now() >= next_budget_check {
-            for budget in &mut budgets {
+            for budget in &budgets {
                 budget.check(cancel, &deadline)?;
             }
             next_budget_check = Instant::now() + CHECK_INTERVAL;
@@ -287,7 +316,7 @@ fn execute(
     };
     let status = sandbox.terminate()?;
     result?;
-    for budget in &mut budgets {
+    for budget in &budgets {
         budget.check(cancel, &deadline)?;
     }
     out.pump(&mut stdout)?;
