@@ -22,7 +22,7 @@ const MAX_PROJECT_FILE_BYTES: usize = 8192;
 const MAX_WORKSPACE_NAMES: usize = 12;
 const MAX_WORKSPACE_OVERVIEW_BYTES: usize = 256;
 
-fn path_effect(policies: &[Policy], action: Action, path: &Path, zone: Zone) -> Effect {
+pub(super) fn path_effect(policies: &[Policy], action: Action, path: &Path, zone: Zone) -> Effect {
     policies
         .iter()
         .map(|policy| policy.path_effect(action, path, zone))

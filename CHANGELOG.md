@@ -3,9 +3,13 @@
 ## Unreleased
 
 - Argentic's Linux shell and MCP stdio expose system headers, compiler helpers
-  and selected toolchain data read-only. Work requiring a result gets a
-  submission reminder near the turn or request limit. Repeated tool exchanges
-  prompt the agent sooner, and recognizable textual tool calls get one retry.
+  and selected toolchain data read-only. Under `/usr/share`, the toolchain
+  mounts cover only `pkgconfig`, `locale` and `zoneinfo`. Shell qualification
+  rejects read restrictions that overlap these mounts, including a deny rule
+  for all of `/usr/share`. Rules for other subtrees still apply.
+- Work requiring a result gets a submission reminder near the turn or request
+  limit. Repeated tool exchanges prompt the agent sooner, and recognizable
+  textual tool calls get one retry.
   The native prompt includes a bounded listing of visible workspace entries.
 
 - Organize the Codex executor under `engine/executors/codex`, with separate

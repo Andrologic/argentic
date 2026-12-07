@@ -1,7 +1,9 @@
 use crate::{
     agsdl_host_action_approval030::permits_model_review,
     harness::{CommandApprovals030, FlowWorkAttempt030},
+    host::ActionPolicyLease,
     permissions::{native_request_path, ActionRequest},
+    persistence::{failure, start030::StartCapture030, Result as EngineResult},
 };
 use argentic_harness::{
     providers::{contains_credential, ToolCall},
@@ -36,7 +38,38 @@ fn file_request(path: &Path, write: bool) -> Result<(String, ActionRequest), Str
     Ok((format!("{verb} {path}"), action))
 }
 
+fn dispatch_policy(mut lease: ActionPolicyLease) -> EngineResult<DispatchPolicy> {
+    let policy = lease.argentic.take();
+    let dispatch = DispatchPolicy::new(lease);
+    if let Some((policy, read_only)) = policy {
+        Ok(dispatch.with_policy(super::admission::compile_layer(&policy)?, read_only))
+    } else {
+        Ok(dispatch)
+    }
+}
+
 impl ToolApprovals {
+    pub(super) async fn workspace_policy(
+        &self,
+        capture: &StartCapture030,
+        workspace: &Path,
+    ) -> EngineResult<Option<DispatchPolicy>> {
+        let (_, action) = file_request(workspace, false)
+            .map_err(|detail| failure("PERMISSION", "workspace", &detail))?;
+        let call = ToolCall {
+            id: "workspace-overview".into(),
+            name: "list".into(),
+            arguments: "{}".into(),
+        };
+        let mut payload = self.payload(&call, "List workspace entries".into(), vec![action]);
+        payload["approvalProofs"] = json!([null]);
+        self.live_policy
+            .lock_argentic_policy(capture, &payload)
+            .await?
+            .map(dispatch_policy)
+            .transpose()
+    }
+
     fn payload(
         &self,
         call: &ToolCall,
@@ -177,20 +210,13 @@ impl Authorizer for ToolApprovals {
         }
         let mut payload = self.payload(call, "Revalidate tool access".into(), actions);
         payload["approvalProofs"] = json!(proofs);
-        let mut lease = self
+        let lease = self
             .live_policy
             .lock_argentic_dispatch(&self.attempt, &payload)
             .await
             .map_err(|error| error.code)?
             .ok_or("Tool permission denied by current policy")?;
-        let policy = lease.argentic.take();
-        let dispatch = DispatchPolicy::new(lease);
-        if let Some((policy, read_only)) = policy {
-            let policy = super::admission::compile_layer(&policy).map_err(|error| error.code)?;
-            Ok(dispatch.with_policy(policy, read_only))
-        } else {
-            Ok(dispatch)
-        }
+        dispatch_policy(lease).map_err(|error| error.code)
     }
 }
 

@@ -533,8 +533,13 @@ impl Harness {
                     biased;
                     _ = cancel.cancelled() => {
                         let deadline = tokio::time::Instant::now() + grace;
-                        let forced = tokio::time::timeout_at(deadline, &mut future).await.is_err();
-                        (Err(Failure::Cancelled), Some(deadline), forced)
+                        let stopped = tokio::time::timeout_at(deadline, &mut future).await;
+                        let forced = stopped.is_err();
+                        let outcome = match stopped {
+                            Ok(Err(error @ Failure::Port(_))) => Err(error),
+                            _ => Err(Failure::Cancelled),
+                        };
+                        (outcome, Some(deadline), forced)
                     }
                     outcome = &mut future => (outcome, None, false),
                 }
@@ -570,8 +575,14 @@ impl Harness {
                 }
             }
             instance.persist_steer(&mut work.messages);
-            let outcome = if cancel.is_cancelled() {
-                Err(Failure::Cancelled)
+            let cancelled = cancel.is_cancelled();
+            let outcome = if cancelled {
+                match (outcome, steer_result) {
+                    (Err(error @ Failure::Port(_)), _) | (_, Err(error @ Failure::Port(_))) => {
+                        Err(error)
+                    }
+                    _ => Err(Failure::Cancelled),
+                }
             } else {
                 outcome.and_then(|outcome| steer_result.map(|()| outcome))
             };
@@ -593,7 +604,8 @@ impl Harness {
                 }
             }
             // Once a tool result is recorded, keep its batch paired in history.
-            if matches!(outcome, Err(Failure::Cancelled))
+            if cancelled
+                || matches!(outcome, Err(Failure::Cancelled))
                 || work.messages.len() > instance.history_end + 1
             {
                 instance.finish_interrupted_history(&mut work.messages);

@@ -1,7 +1,7 @@
 use argentic_harness::{
     policy::{subcommands, Action, Effect, Policy, Preset, Rule, Zone},
     providers::ToolCall,
-    tools::Registry,
+    tools::{DispatchPolicy, Registry},
 };
 use serde_json::{json, Value};
 use std::{fs, path::Path, sync::Arc};
@@ -169,7 +169,13 @@ async fn workspace_overview_only_lists_admitted_top_level_names() {
     fs::create_dir(workspace.path().join("src")).unwrap();
     fs::write(workspace.path().join("src/nested.py"), "").unwrap();
     fs::write(workspace.path().join(".gitignore"), "ignored.txt\n").unwrap();
-    for name in ["ignored.txt", "denied.txt", "ask.txt", "visible.txt"] {
+    for name in [
+        "ignored.txt",
+        "denied.txt",
+        "ask.txt",
+        "visible.txt",
+        "revoked.txt",
+    ] {
         fs::write(workspace.path().join(name), "").unwrap();
     }
     let registry = Arc::new(registry(
@@ -188,10 +194,26 @@ async fn workspace_overview_only_lists_admitted_top_level_names() {
             },
         ],
     ));
+    let live = Policy::compile_rules(
+        &workspace.path().canonicalize().unwrap(),
+        None,
+        Some(Preset::Workspace),
+        None,
+        &[Rule {
+            action: Action::Read,
+            effect: Effect::Deny,
+            pattern: Some("revoked.txt".into()),
+        }],
+    )
+    .unwrap();
     assert_eq!(
         registry
-            .workspace_names(&CancellationToken::new())
+            .workspace_names(
+                DispatchPolicy::new(()).with_policy(live, false),
+                &CancellationToken::new()
+            )
             .await
+            .unwrap()
             .unwrap(),
         [".gitignore", "src", "visible.txt"]
     );
@@ -1027,16 +1049,23 @@ async fn shell_isolates_host_files_network_and_denied_reads() {
         registry(
             &workspace,
             Some(Preset::Workspace),
-            &[Rule {
-                action: Action::Read,
-                pattern: Some("hidden".into()),
-                effect: Effect::Deny,
-            }],
+            &[
+                Rule {
+                    action: Action::Read,
+                    pattern: Some("hidden".into()),
+                    effect: Effect::Deny,
+                },
+                Rule {
+                    action: Action::Read,
+                    pattern: Some("/usr/share/doc/**".into()),
+                    effect: Effect::Deny,
+                },
+            ],
         )
         .with_shell(),
     );
     let command = format!(
-        "test ! -e '{}' && test ! -e hidden && test ! -e .git && cat visible && \
+        "test ! -e '{}' && test ! -e /usr/share/doc && test ! -e hidden && test ! -e .git && cat visible && \
          ! (printf no > '{}') && ! (printf no > visible) && \
          ! (printf no > /dev/tcp/127.0.0.1/9)",
         outside.display(),

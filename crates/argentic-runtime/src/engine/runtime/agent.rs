@@ -358,10 +358,12 @@ pub(crate) async fn start_agent_work030(
                         returned.send_replace(Some(Err(error.clone())));
                         return;
                     }
-                    if !work_cancel.is_cancelled() {
+                    if error.code == "STORAGE" || !work_cancel.is_cancelled() {
                         // A fixed diagnostic is independent of the work protocol's
                         // closed failure enum. No raw provider fields are emitted.
                         diagnostics::report(diagnostics::entry(&events.attempt, error));
+                    }
+                    if !work_cancel.is_cancelled() {
                         let reason = if error.code == "TIMEOUT" && error.pointer == "clock" {
                             "TIMEOUT"
                         } else {

@@ -423,6 +423,32 @@ async fn stop_cancels_the_replay_before_opening_a_second_request() {
 }
 
 #[tokio::test]
+async fn stop_preserves_a_port_failure() {
+    struct FailingPort(CancellationToken);
+
+    #[async_trait]
+    impl WorkPort for FailingPort {
+        async fn decide(
+            &self,
+            _: Proposal<'_>,
+            _: Option<&str>,
+            _: &CancellationToken,
+        ) -> Result<Decision, Failure> {
+            self.0.cancel();
+            Err(Failure::Port("STORAGE".into()))
+        }
+    }
+
+    let (_, _, harness) = fixture([vec![finish(Finish::Stop)]], json!({}));
+    let (_, inbox) = mpsc::channel(1);
+    let cancel = CancellationToken::new();
+    let report = harness
+        .run(work(false), &FailingPort(cancel.clone()), inbox, cancel)
+        .await;
+    assert!(matches!(report.outcome, Err(Failure::Port(code)) if code == "STORAGE"));
+}
+
+#[tokio::test]
 async fn repeated_exchanges_stop_and_repeated_errors_warn() {
     for (tool, args, fails) in [
         (
@@ -530,6 +556,32 @@ async fn budget_reminder_and_final_submission_cover_turn_and_request_caps() {
 }
 
 #[tokio::test]
+async fn tiny_turn_budgets_leave_the_first_request_for_the_mission() {
+    for turns in 1..=3 {
+        let responses = (1..turns)
+            .map(|_| vec![call("next", "list", "{}"), finish(Finish::ToolCalls)])
+            .chain([vec![
+                call("done", SUBMIT_RESULT, r#"{"results":{}}"#),
+                finish(Finish::ToolCalls),
+            ]]);
+        let (_, script, harness) = fixture(responses, json!({"maxTurns": turns}));
+        let (_, inbox) = mpsc::channel(1);
+        let report = harness
+            .run(work(true), &(), inbox, CancellationToken::new())
+            .await;
+        assert!(report.outcome.unwrap().submission.is_some());
+        let requests = script.requests.lock().unwrap();
+        let reminder = Message::User(turn::SUBMISSION_BUDGET_PROMPT.into());
+        assert!(!requests[0].messages.contains(&reminder));
+        if turns > 1 {
+            assert_eq!(requests[1].messages.last(), Some(&reminder));
+            assert!(!requests[0].forced);
+        }
+        assert!(requests.last().unwrap().forced);
+    }
+}
+
+#[tokio::test]
 async fn textual_tool_call_gets_one_retry_without_dispatch_or_early_forcing() {
     let raw = "<function=write>\n<parameter=path>ghost.txt</parameter>\n</function>";
     for repeated in [false, true] {
@@ -583,6 +635,9 @@ fn textual_tool_call_detection_requires_a_known_tool_and_call_shape() {
     for text in [
         r#"Result: <function=list></function>"#,
         r#"{"name":"list","status":"done"}"#,
+        r#"{"name":"list","description":"Lists files.","parameters":{}}"#,
+        r#"{"type":"function","function":{"name":"list","parameters":{"type":"object","properties":{}}}}"#,
+        r#"{"name":"list","arguments":"Description of list arguments"}"#,
         r#"<tool_call>{"name":"unknown","arguments":{}}</tool_call>"#,
         r#"<function=list>plain answer</function>"#,
     ] {

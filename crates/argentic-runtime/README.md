@@ -95,9 +95,10 @@ configuration/command tests and TypeScript wire assertions live in Macro.
 human answers, Stop/drain and restart behavior. Its fixtures contain no registry,
 authority or credentials. Codex execution is an explicit operator action.
 
-`sqlite::open_file` checks the existing standalone revision and complete DDL
-without initializing or migrating it. `standalone::Host` also owns the exclusive
+`sqlite::open_file` validates the standalone revision and complete DDL before
+creating any missing runtime journals. `standalone::Host` also owns the exclusive
 process lock and fences previous unfinished runs. Macro retains its own opening
-and migration path. Push and pull-request CI and manual `full` runs execute the
-standalone suites and build `argentic-host`. Manual `reader` runs exercise native
-content reads.
+and migration path. `api::interrupt_previous_runs` prepares the Argentic
+publication journal at startup for embedded hosts. Push and pull-request CI
+and manual `full` runs execute the standalone suites and build `argentic-host`.
+Manual `reader` runs exercise native content reads.

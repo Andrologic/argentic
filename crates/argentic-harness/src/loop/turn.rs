@@ -20,7 +20,7 @@ pub(super) fn useful_output(requested: u32) -> u32 {
     FALLBACK_OUTPUT_TOKENS.min(requested / 2).max(1)
 }
 const LENGTH_PROMPT: &str = "The previous response was cut off and none of its tool calls ran. Continue the mission from the last completed step. Keep text short and split large writes or edits into smaller tool calls.";
-pub(super) const SUBMISSION_BUDGET_PROMPT: &str = "Few requests remain. Verify completed work now and call agsdl_submit_result before the budget runs out. Report any unfinished work accurately.";
+pub(super) const SUBMISSION_BUDGET_PROMPT: &str = "Few turns or requests remain. Call agsdl_submit_result before the budget runs out. Include what you verified and what remains unfinished.";
 pub(super) const TEXTUAL_CALL_PROMPT: &str = "The last reply contained a tool call written as text. It did not run. Send the call using the actual tool interface.";
 
 pub(super) fn textual_tool_call(text: &str, definitions: &[ToolDefinition]) -> bool {
@@ -42,11 +42,20 @@ pub(super) fn textual_tool_call(text: &str, definitions: &[ToolDefinition]) -> b
     }
     serde_json::from_str::<Value>(text).is_ok_and(|value| {
         let call = value.get("function").unwrap_or(&value);
-        call["name"].as_str().is_some_and(known_tool)
-            && (call
-                .get("arguments")
-                .is_some_and(|args| args.is_object() || args.is_string())
-                || call.get("parameters").is_some_and(Value::is_object))
+        if !call["name"].as_str().is_some_and(known_tool) || call.get("description").is_some() {
+            return false;
+        }
+        if let Some(args) = call.get("arguments") {
+            return args.is_object()
+                || args.as_str().is_some_and(|args| {
+                    serde_json::from_str::<Value>(args).is_ok_and(|args| args.is_object())
+                });
+        }
+        let parameters = &call["parameters"];
+        parameters.is_object()
+            && parameters["$schema"].is_null()
+            && parameters["type"] != "object"
+            && !parameters["properties"].is_object()
     })
 }
 
@@ -142,6 +151,7 @@ impl Instance<'_> {
             }
             let definitions = tools.prepare(self).await?;
             if !budget_reminded
+                && turn > 1
                 && work.submission_required
                 && !self.plan_locked
                 && (self.turn_limit - turn < 3

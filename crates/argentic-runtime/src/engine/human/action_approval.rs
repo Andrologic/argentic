@@ -80,6 +80,15 @@ pub trait CommandApprovals030: Send + Sync {
         Box::pin(async { Ok(None) })
     }
 
+    /// Check the live Argentic policy against a capture already verified by the engine.
+    fn lock_argentic_policy<'a>(
+        &'a self,
+        _capture: &'a crate::persistence::start030::StartCapture030,
+        _payload: &'a serde_json::Value,
+    ) -> BoxFuture<'a, Result<Option<ActionPolicyLease>>> {
+        Box::pin(async { Ok(None) })
+    }
+
     fn answer_argentic<'a>(
         &'a self,
         work: &'a flow::FlowWorkAttempt030,
@@ -120,6 +129,17 @@ pub trait CommandApprovals030: Send + Sync {
 }
 
 impl CommandApprovals030 for AgentActionHumans030 {
+    fn lock_argentic_policy<'a>(
+        &'a self,
+        capture: &'a crate::persistence::start030::StartCapture030,
+        payload: &'a serde_json::Value,
+    ) -> BoxFuture<'a, Result<Option<ActionPolicyLease>>> {
+        Box::pin(async move {
+            let policy = self.policy.lock_current(capture, payload).await?;
+            Ok(policy.allows().then_some(policy))
+        })
+    }
+
     fn lock_argentic_dispatch<'a>(
         &'a self,
         attempt: &'a flow::FlowWorkAttempt030,
@@ -129,8 +149,7 @@ impl CommandApprovals030 for AgentActionHumans030 {
             let view =
                 flow::inspect_run(self.host.flow030(), &self.host, &self.pool, attempt.owner())
                     .await?;
-            let policy = self.policy.lock_current(&view.capture, payload).await?;
-            Ok(policy.allows().then_some(policy))
+            self.lock_argentic_policy(&view.capture, payload).await
         })
     }
 

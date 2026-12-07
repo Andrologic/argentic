@@ -757,31 +757,16 @@ impl Registry {
         output
     }
 
-    /// List visible names in root zero without prompting for read approval.
+    /// List visible names in root zero under the supplied live policy lease.
     pub async fn workspace_names(
         self: &Arc<Self>,
+        policy: DispatchPolicy,
         cancel: &CancellationToken,
-    ) -> Option<Vec<String>> {
+    ) -> Result<Option<Vec<String>>, String> {
         let root = &self.roots[0];
-        if self.path_effect(root, Action::Read, &root.path) != Effect::Allow {
-            return None;
+        if self.live_path_effect(&policy, root, Action::Read, &root.path) != Effect::Allow {
+            return Ok(None);
         }
-        let call = ToolCall {
-            id: "workspace-overview".into(),
-            name: "list".into(),
-            arguments: "{}".into(),
-        };
-        let policy = self
-            .lock_dispatch(
-                &call,
-                &[DispatchAction {
-                    action: Approval::Read(&root.path),
-                    approved_by: None,
-                }],
-                cancel,
-            )
-            .await
-            .ok()?;
         let registry = self.clone();
         let cancel = cancel.clone();
         tokio::task::spawn_blocking(move || {
@@ -794,10 +779,10 @@ impl Registry {
                     &cancel,
                     &policy,
                 )
-                .ok()?;
+                .map_err(|error| error.to_string())?;
             // Omit the overview if the scan or its ignore rules were incomplete.
             if !scan.notice.is_empty() {
-                return None;
+                return Ok(None);
             }
             let mut names: Vec<_> = scan
                 .results
@@ -806,10 +791,10 @@ impl Registry {
                 .map(|record| record.0)
                 .collect();
             names.sort_unstable();
-            Some(names)
+            Ok(Some(names))
         })
         .await
-        .ok()?
+        .map_err(|error| error.to_string())?
     }
 
     pub(crate) async fn execute(

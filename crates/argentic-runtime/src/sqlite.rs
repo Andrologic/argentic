@@ -44,7 +44,7 @@ pub(crate) const AGENT_MCP_HTTP_INTENTS_SCHEMA: &str =
         REFERENCES engine_flow030_work_admissions(system_id, invocation_id, activation_id)
 )";
 
-pub(crate) const ARGENTIC_PUBLICATION_SUMMARIES_SCHEMA: &str =
+const ARGENTIC_PUBLICATION_SUMMARIES_SCHEMA: &str =
     "CREATE TABLE IF NOT EXISTS engine_argentic_publication_summaries (
     system_id TEXT NOT NULL,
     invocation_id TEXT NOT NULL,
@@ -57,7 +57,7 @@ pub(crate) const ARGENTIC_PUBLICATION_SUMMARIES_SCHEMA: &str =
         REFERENCES engine_flow030_work_admissions(system_id, invocation_id, activation_id)
 )";
 
-pub(crate) const ARGENTIC_PUBLICATION_INTENTS_SCHEMA: &str =
+const ARGENTIC_PUBLICATION_INTENTS_SCHEMA: &str =
     "CREATE TABLE IF NOT EXISTS engine_argentic_publication_intents (
     system_id TEXT NOT NULL,
     invocation_id TEXT NOT NULL,
@@ -111,6 +111,29 @@ async fn prepare_journals(pool: &SqlitePool) -> Result<(), sqlx::Error> {
             .execute(&mut *tx)
             .await?;
         sqlx::raw_sql(CLOCK_CHECKPOINTS_SCHEMA)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+    }
+    Ok(())
+}
+
+// Run during storage startup, before any work or clock tick can read the schema.
+pub(crate) async fn prepare_argentic_publication(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    let mut connection = pool.acquire().await?;
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN (
+            'engine_argentic_publication_intents', 'engine_argentic_publication_summaries'
+         )",
+    )
+    .fetch_one(&mut *connection)
+    .await?;
+    if count != 2 {
+        let mut tx = connection.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query(ARGENTIC_PUBLICATION_INTENTS_SCHEMA)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(ARGENTIC_PUBLICATION_SUMMARIES_SCHEMA)
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
@@ -188,6 +211,12 @@ async fn initialize(pool: &SqlitePool) -> Result<(), sqlx::Error> {
 /// New, isolated shared-memory SQLite database. Every connection in the pool
 /// sees this database; another pool gets a different name and different data.
 pub async fn memory() -> Result<SqlitePool, sqlx::Error> {
+    let pool = memory_for_validation().await?;
+    prepare_argentic_publication(&pool).await?;
+    Ok(pool)
+}
+
+async fn memory_for_validation() -> Result<SqlitePool, sqlx::Error> {
     // SQLx gives sqlite::memory: a unique URI name shared by this pool's connections.
     let parsed: SqliteConnectOptions = "sqlite::memory:".parse()?;
     let pool = connect(
@@ -300,6 +329,7 @@ pub async fn create_file(path: &Path) -> Result<SqlitePool, sqlx::Error> {
     .await?;
     initialize(&pool).await?;
     prepare_journals(&pool).await?;
+    prepare_argentic_publication(&pool).await?;
     Ok(pool)
 }
 
@@ -316,11 +346,12 @@ pub async fn open_file(path: &Path) -> Result<SqlitePool, sqlx::Error> {
     validate_existing(&mut connection).await?;
     drop(connection);
     prepare_journals(&pool).await?;
+    prepare_argentic_publication(&pool).await?;
     Ok(pool)
 }
 
 async fn validate_existing(connection: &mut SqliteConnection) -> Result<(), sqlx::Error> {
-    let expected = memory().await?;
+    let expected = memory_for_validation().await?;
     let query = "SELECT type,name,tbl_name,coalesce(sql,'') FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' ORDER BY type,name";
     let mut tx = connection.begin().await?;
     let actual = sqlx::query_as::<_, (String, String, String, String)>(query)
@@ -487,6 +518,33 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(reopened, before);
+    }
+
+    #[tokio::test]
+    async fn publication_journal_is_created_when_a_legacy_file_opens() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("engine.sqlite");
+        let pool = create_file(&path).await.unwrap();
+        sqlx::raw_sql(
+            "DROP TABLE engine_argentic_publication_intents;
+             DROP TABLE engine_argentic_publication_summaries",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+
+        let pool = open_file(&path).await.unwrap();
+        let tables: (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM engine_argentic_publication_intents),
+                    (SELECT count(*) FROM engine_argentic_publication_summaries)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(tables, (0, 0));
+        pool.close().await;
+        assert!(open_file(&path).await.is_ok());
     }
 
     #[tokio::test]
