@@ -121,6 +121,37 @@ fn fanout_preparation_delivers_each_item_once() {
     }
 }
 
+#[test]
+fn fanout_limit_uses_exact_integers_and_attributes_operand_failures() {
+    for (items, max, expected) in [
+        (json!([1, 2, 3]), "30e-1", None),
+        (json!([1, 2, 3]), "2", Some("FANOUT_LIMIT")),
+        (json!([1, 2, 3]), "1e1000000000", None),
+        (json!(3), "30e-1", Some("OPERAND")),
+    ] {
+        let output = json!({"text":"","results":{"items":items}});
+        let mut input: Value = serde_json::from_str(&fanout_input(&output)).unwrap();
+        let mut plan: Value = serde_json::from_str(input["planJson"].as_str().unwrap()).unwrap();
+        plan["routes"][0]["declarationJson"] = json!(format!(
+            r#"{{"step":"worker","each":["results","items"],"max":{max}}}"#
+        ));
+        plan["routes"][0]["targets"][0]["maxJson"] = json!(max);
+        input["planJson"] = json!(plan.to_string());
+        let response = calculation::route(&input.to_string(), number).unwrap();
+        let report: Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(report["kind"], "ready", "{report}");
+        let prepared: Value = serde_json::from_str(report["resultJson"].as_str().unwrap()).unwrap();
+        if let Some(code) = expected {
+            assert_eq!(prepared["kind"], "failed", "{prepared}");
+            assert_eq!(prepared["targetOrdinal"], 0);
+            assert_eq!(prepared["error"]["code"], code);
+        } else {
+            assert_eq!(prepared["kind"], "ready", "{prepared}");
+            assert_eq!(prepared["batches"][0]["items"].as_array().unwrap().len(), 3);
+        }
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(48))]
 
