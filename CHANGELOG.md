@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Add a local coding benchmark for Argentic and Codex. Argentic's prompt
+  directs agents to read known paths, copy exact edit text, report checks
+  they ran, and submit results through the AgSDL tool.
 - Argentic now includes coding and workspace guidance in the native agent
   prompt. The host can replace or extend the base prompt. Root-level
   repository instructions pass through the confined read policy, with
