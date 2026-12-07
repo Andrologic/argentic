@@ -4,7 +4,10 @@ use crate::{
     config::{Settings, ShellSettings},
     policy::Policy,
     providers::ToolCall,
-    tools::{ignore::IgnoreFiles, Registry, ShellNetwork, SHELL_NETWORK_PATTERN},
+    tools::{
+        ignore::IgnoreFiles, resource::Staging, Registry, ResourceError, ShellNetwork,
+        WorkResources, SHELL_NETWORK_PATTERN,
+    },
 };
 use futures::future::BoxFuture;
 use std::{
@@ -48,26 +51,56 @@ pub struct Command {
 }
 
 pub struct Process {
-    sandbox: Sandbox,
-    proxy: Option<Proxy>,
-    // Drop after the sandbox so Bubblewrap can be joined while its parent lives.
-    _launch_thread: mpsc::Sender<()>,
+    launched: Option<(Sandbox, Option<Proxy>)>,
+    launch_thread: mpsc::Sender<(Sandbox, Option<Proxy>)>,
+    retired: oneshot::Receiver<io::Result<()>>,
 }
 
 struct Sandbox {
     process: linux::launcher::Sandbox,
     _roots: Vec<workspace::Snapshot>,
     _assets: Option<tempfile::TempDir>,
+    _storage: Staging,
+    resources: Arc<WorkResources>,
 }
 
 impl Process {
+    /// Ceilings for the work that owns this process.
+    pub fn resource_limits(&self) -> Option<crate::tools::ResourceEvent> {
+        self.launched.as_ref()?.0.resources.limits_in_effect()
+    }
+
+    /// Read the work counters after a stdio request, including requests that
+    /// failed because their process was killed.
+    pub fn resource_error(&mut self) -> Option<ResourceError> {
+        let (sandbox, _) = self.launched.as_mut()?;
+        let process = &mut sandbox.process;
+        let result = process
+            .check_resources(Some(&sandbox.resources))
+            .and_then(|()| sandbox.resources.check_staging());
+        if let Some(group) = sandbox.resources.group.get() {
+            if let Ok(events) = group.events() {
+                process.events = Some(events);
+            }
+        }
+        result
+            .err()
+            .and_then(|error| error.get_ref()?.downcast_ref::<ResourceError>().copied())
+    }
+
     pub fn begin_tool(&self, call: &ToolCall) -> Option<ToolNetwork> {
-        self.proxy.as_ref()?.begin_tool(call)
+        self.launched.as_ref()?.1.as_ref()?.begin_tool(call)
     }
 
     pub fn take_pipes(&mut self) -> io::Result<(ChildStdin, ChildStdout, ChildStderr)> {
-        let child = &mut self.sandbox.process.supervisor;
         let missing = || io::Error::other("Missing MCP stdio pipe");
+        let child = &mut self
+            .launched
+            .as_mut()
+            .ok_or_else(missing)?
+            .0
+            .process
+            .supervisor;
         Ok((
             child.stdin.take().ok_or_else(missing)?,
             child.stdout.take().ok_or_else(missing)?,
@@ -75,17 +108,22 @@ impl Process {
         ))
     }
 
-    pub async fn close(self) -> io::Result<()> {
-        tokio::task::spawn_blocking(move || {
-            let mut process = self;
-            let sandbox = process.sandbox.process.close();
-            let proxy = process
-                .proxy
-                .take()
-                .map_or(Ok(()), |mut proxy| proxy.join());
-            sandbox.and(proxy)
-        })
-        .await?
+    pub async fn close(mut self) -> io::Result<()> {
+        let _ = self.resource_error();
+        self.retire();
+        (&mut self.retired).await.map_err(io::Error::other)?
+    }
+
+    fn retire(&mut self) {
+        if let Some(launched) = self.launched.take() {
+            let _ = self.launch_thread.send(launched);
+        }
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        self.retire();
     }
 }
 
@@ -108,6 +146,8 @@ impl Registry {
         registry.approval_prompts = self.approval_prompts;
         registry.shell_network = self.shell_network;
         registry.shell_staging_directory = self.shell_staging_directory.clone();
+        registry.work_resources = self.work_resources.clone();
+        registry.direct_resources = self.direct_resources.clone();
         Ok(Arc::new(registry))
     }
 
@@ -140,12 +180,15 @@ impl Registry {
             }
         }
         let registry = self.clone();
+        let resources = self.direct_resources(&settings);
         let proxy = network
             .then(|| Proxy::mcp(registry.clone(), refresh, &cancel))
             .transpose()
             .map_err(|error| error.to_string())?;
         let (ready, launched) = oneshot::channel();
         let (keep_alive, dropped) = mpsc::channel();
+        let (retired, retire) = oneshot::channel();
+        let runtime = tokio::runtime::Handle::current();
         // Bubblewrap's --die-with-parent watches the spawning OS thread.
         // Keep that thread alive for the session, including sandbox cleanup.
         thread::Builder::new()
@@ -157,16 +200,22 @@ impl Registry {
                     &live.policies,
                     proxy.as_ref(),
                     &cancel,
+                    resources,
                     before_start,
                 );
                 drop(live.guard);
                 let process = sandbox.map(|sandbox| Process {
-                    sandbox,
-                    proxy,
-                    _launch_thread: keep_alive,
+                    launched: Some((sandbox, proxy)),
+                    launch_thread: keep_alive,
+                    retired: retire,
                 });
-                if ready.send(process).is_ok() {
-                    let _ = dropped.recv();
+                drop(ready.send(process));
+                if let Ok((mut sandbox, proxy)) = dropped.recv() {
+                    let result = sandbox.process.close();
+                    let _runtime = runtime.enter();
+                    let network = proxy.map_or(Ok(()), |mut proxy| proxy.join());
+                    drop(sandbox);
+                    let _ = retired.send(result.and(network));
                 }
             })
             .map_err(|error| error.to_string())?;
@@ -176,6 +225,7 @@ impl Registry {
             .map_err(|error| error.to_string())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn launch_mcp<Guard>(
         &self,
         command: Command,
@@ -183,18 +233,24 @@ impl Registry {
         live: &[Policy],
         proxy: Option<&Proxy>,
         cancel: &CancellationToken,
+        resources: Arc<WorkResources>,
         before_start: impl FnOnce() -> io::Result<Guard>,
     ) -> io::Result<Sandbox> {
         super::super::check_cancel(cancel)?;
+        resources.admit()?;
         let parent = self
             .shell_staging_directory
             .clone()
-            .unwrap_or_else(std::env::temp_dir)
+            .unwrap_or_else(std::env::temp_dir);
+        let parent = resources
+            .staging_path()?
+            .unwrap_or(&parent)
             .canonicalize()?;
         if workspace::memory_filesystem(&parent)? {
             limits.stage_bytes = limits.stage_bytes.min(128 * 1024 * 1024);
             limits.tmp_bytes = limits.tmp_bytes.min(64 * 1024 * 1024);
         }
+        let storage = resources.reserve(limits.stage_bytes * self.roots.len() as u64)?;
         let roots = self
             .roots
             .iter()
@@ -211,7 +267,8 @@ impl Registry {
                     IgnoreFiles::new(self, root, live, cancel),
                 )
             })
-            .collect::<io::Result<Vec<_>>>()?;
+            .collect::<io::Result<Vec<_>>>()
+            .map_err(|error| resources.staging_error(error))?;
         let mounts = roots
             .iter()
             .map(|snapshot| Mount {
@@ -234,6 +291,7 @@ impl Registry {
                 mounts: &mounts,
                 scratch: None,
                 limits: &limits,
+                resources: Some(&resources),
             },
             proxy.map(|proxy| proxy.socket.as_path()),
             proxy,
@@ -250,6 +308,8 @@ impl Registry {
             process,
             _roots: roots,
             _assets: command.assets,
+            _storage: storage,
+            resources,
         })
     }
 
@@ -285,8 +345,74 @@ fn sandbox_path<'a>(roots: impl Iterator<Item = &'a Path>, path: &Path) -> OsStr
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::{policy::Preset, tools::resource::linux::tests as cgroup};
+
+    #[tokio::test]
+    async fn work_cgroup_contains_mcp_stdio_descendants_and_reaps_them() {
+        let Some(resources) = cgroup::fixture(|_| {}) else {
+            return;
+        };
+        if let Err(error) = preflight() {
+            assert_ne!(
+                std::env::var("ARGENTIC_REQUIRE_CGROUP").as_deref(),
+                Ok("1"),
+                "{error}"
+            );
+            return;
+        }
+        let workspace = tempfile::tempdir().unwrap();
+        let policy =
+            Policy::compile_rules(workspace.path(), None, Some(Preset::ReadOnly), None, &[])
+                .unwrap();
+        let registry = Arc::new(
+            Registry::new(
+                &[workspace.path().to_owned()],
+                policy,
+                serde_json::json!(true),
+            )
+            .unwrap()
+            .with_work_resources(resources.clone()),
+        );
+        let mut process = registry
+            .start_linux_mcp(
+                Command {
+                    program: "/bin/bash".into(),
+                    arguments: vec![
+                        "-c".into(),
+                        "trap '' TERM; sleep 120 & read -r line; wait".into(),
+                    ],
+                    environment: BTreeMap::new(),
+                    assets: None,
+                },
+                Settings::default(),
+                PolicyLease {
+                    policies: Vec::new(),
+                    guard: Box::new(()),
+                },
+                Arc::new(|| Box::pin(async { unreachable!() })),
+                CancellationToken::new(),
+                || Ok(()),
+            )
+            .await
+            .unwrap();
+        let (_stdin, _stdout, _stderr) = process.take_pipes().unwrap();
+        // Bubblewrap supervisor, relay, Bash, and the TERM-ignoring child.
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while cgroup::processes(&resources) < 4 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), process.close())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cgroup::processes(&resources), 0);
+    }
 
     #[test]
     fn host_roots_under_sandbox_prefixes_are_translated() {

@@ -15,6 +15,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::super::process::nonblocking;
 use super::{seccomp, Filesystem, Proxy, RELAY, RELAY_PORT};
+use crate::tools::{resource::linux::Events, WorkResources};
 
 fn inheritable(fd: RawFd) -> io::Result<()> {
     if unsafe { libc::fcntl(fd, libc::F_SETFD, 0) } == -1 {
@@ -94,9 +95,20 @@ fn close_namespace(process: &File) -> io::Result<()> {
 pub(in crate::tools::shell) struct Sandbox {
     pub(in crate::tools::shell) supervisor: Child,
     namespace: Option<File>,
+    pub(in crate::tools::shell) events: Option<Events>,
 }
 
 impl Sandbox {
+    pub(in crate::tools::shell) fn check_resources(
+        &self,
+        resources: Option<&WorkResources>,
+    ) -> io::Result<()> {
+        match (self.events, resources) {
+            (Some(events), Some(resources)) => events.check(resources),
+            _ => Ok(()),
+        }
+    }
+
     pub(in crate::tools::shell) fn namespace_dead(&self) -> io::Result<bool> {
         self.namespace.as_ref().map_or(Ok(false), poll_dead)
     }
@@ -231,6 +243,11 @@ pub(in crate::tools::shell) fn launch<Guard>(
     ];
     let identity_fds = identity.each_ref().map(|(_, file)| file.as_raw_fd());
     let file_limit = filesystem.limits.file_bytes;
+    let group = filesystem
+        .resources
+        .and_then(|resources| resources.group.get());
+    let events = group.map(|group| group.events()).transpose()?;
+    let isolated = group.is_some();
     let mut child = Command::new(program);
     child
         .env_clear()
@@ -432,6 +449,9 @@ pub(in crate::tools::shell) fn launch<Guard>(
                 (libc::RLIMIT_NPROC, 4096),
                 (libc::RLIMIT_NOFILE, 256),
             ] {
+                if resource == libc::RLIMIT_NPROC && isolated {
+                    continue;
+                }
                 let mut limit = libc::rlimit {
                     rlim_cur: 0,
                     rlim_max: 0,
@@ -448,9 +468,14 @@ pub(in crate::tools::shell) fn launch<Guard>(
             Ok(())
         });
     }
+    let supervisor = match group {
+        Some(group) => group.spawn(&mut child),
+        None => child.spawn(),
+    }?;
     let mut sandbox = Sandbox {
-        supervisor: child.spawn()?,
+        supervisor,
         namespace: None,
+        events,
     };
     drop(relay);
     drop(environment);
@@ -461,6 +486,7 @@ pub(in crate::tools::shell) fn launch<Guard>(
     let mut info_bytes = Vec::new();
     loop {
         if let Some(status) = sandbox.supervisor.try_wait()? {
+            sandbox.check_resources(filesystem.resources)?;
             let mut err = super::super::process::Capture::default();
             if let Some(stderr) = sandbox.supervisor.stderr.as_mut() {
                 nonblocking(stderr.as_raw_fd())?;
@@ -517,6 +543,7 @@ mod tests {
                 .spawn()
                 .unwrap(),
             namespace: Some(File::open("/dev/null").unwrap()),
+            events: None,
         };
         let close = sandbox.close();
         let reaped = sandbox.supervisor.try_wait().unwrap().is_some();

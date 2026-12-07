@@ -62,6 +62,7 @@ impl Page {
             credential: credential.map(Arc::from),
             available: None,
             publication_failures: None,
+            work_resources: None,
         }
         .one_shot(text, scope)
     }
@@ -110,6 +111,7 @@ impl From<NamedTempFile> for OverflowFile {
 /// Screens output and reserves space for overflow files before creating them.
 #[derive(Clone, Default)]
 pub struct ToolOutput {
+    pub(super) work_resources: Option<Arc<super::WorkResources>>,
     credential: Option<Arc<str>>,
     available: Option<Arc<AtomicUsize>>,
     publication_failures: Option<Arc<PublicationReportStore>>,
@@ -162,7 +164,18 @@ impl ToolOutput {
             credential: credential.map(Arc::from),
             available: Some(Arc::new(AtomicUsize::new(MAX_ARTIFACT_BYTES_PER_WORK))),
             publication_failures: Some(Arc::default()),
+            work_resources: None,
         }
+    }
+
+    pub(crate) fn with_work_resources(mut self, resources: Arc<super::WorkResources>) -> Self {
+        self.work_resources = Some(resources);
+        self
+    }
+
+    /// Resource ceilings applied to this tool call's work.
+    pub fn work_resource_limits(&self) -> Option<super::ResourceEvent> {
+        self.work_resources.as_ref()?.limits_in_effect()
     }
 
     pub(crate) fn publication_report_store(&self) -> Option<Arc<PublicationReportStore>> {

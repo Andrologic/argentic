@@ -1277,7 +1277,13 @@ mod tests {
         };
         let mut baselines = super::super::git::Baselines::default();
         let first = baselines
-            .prepare(0, &snapshot(true), &limits, &cancel)
+            .prepare(
+                0,
+                &snapshot(true),
+                &limits,
+                &cancel,
+                &crate::tools::WorkResources::new(&Settings::default()),
+            )
             .unwrap();
         let old_objects = object_files(&first);
         assert_eq!(old_objects.len(), 4);
@@ -1288,7 +1294,15 @@ mod tests {
         fs::write(&script, "new").unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
         let next = snapshot(true);
-        let updated = baselines.prepare(0, &next, &limits, &cancel).unwrap();
+        let updated = baselines
+            .prepare(
+                0,
+                &next,
+                &limits,
+                &cancel,
+                &crate::tools::WorkResources::new(&Settings::default()),
+            )
+            .unwrap();
         assert_eq!(updated, first, "retain the existing seed directory");
         let objects = object_files(&updated);
         assert_eq!(objects.len(), 5);
@@ -1308,7 +1322,15 @@ mod tests {
         fs::remove_dir_all(root.path.join("switch")).unwrap();
         fs::remove_file(root.path.join("same")).unwrap();
         let last = snapshot(true);
-        let updated = baselines.prepare(0, &last, &limits, &cancel).unwrap();
+        let updated = baselines
+            .prepare(
+                0,
+                &last,
+                &limits,
+                &cancel,
+                &crate::tools::WorkResources::new(&Settings::default()),
+            )
+            .unwrap();
         assert_eq!(updated, first);
         assert_eq!(object_files(&updated).len(), 2);
     }
@@ -1351,7 +1373,17 @@ mod tests {
                 .unwrap();
                 let staged = start.elapsed();
                 #[cfg(target_os = "linux")]
-                std::hint::black_box(baselines.prepare(0, &snapshot, &limits, &cancel).unwrap());
+                std::hint::black_box(
+                    baselines
+                        .prepare(
+                            0,
+                            &snapshot,
+                            &limits,
+                            &cancel,
+                            &crate::tools::WorkResources::new(&Settings::default()),
+                        )
+                        .unwrap(),
+                );
                 let total = start.elapsed();
                 if run == 0 {
                     println!(
@@ -1419,7 +1451,17 @@ mod tests {
                 )
                 .unwrap();
                 let staged = start.elapsed();
-                std::hint::black_box(baselines.prepare(0, &snapshot, &limits, &cancel).unwrap());
+                std::hint::black_box(
+                    baselines
+                        .prepare(
+                            0,
+                            &snapshot,
+                            &limits,
+                            &cancel,
+                            &crate::tools::WorkResources::new(&Settings::default()),
+                        )
+                        .unwrap(),
+                );
                 samples.push(start.elapsed() - staged);
             }
             samples[2..].sort_unstable();
