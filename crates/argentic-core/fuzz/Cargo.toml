@@ -1,0 +1,38 @@
+[package]
+name = "argentic-core-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+argentic-core = { path = ".." }
+libfuzzer-sys = "0.4"
+serde_json = "1"
+sha2 = "0.10"
+
+[workspace]
+resolver = "2"
+
+[[bin]]
+name = "json_codec"
+path = "fuzz_targets/json_codec.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "document_validation"
+path = "fuzz_targets/document_validation.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "graph_compile"
+path = "fuzz_targets/graph_compile.rs"
+test = false
+doc = false
+bench = false

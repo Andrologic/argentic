@@ -2655,6 +2655,76 @@ mod tests {
             epoch: "capture".into(),
         }
     }
+
+    #[test]
+    fn replay_of_graphless_completion_does_not_return_twice() {
+        let mut plan = plan();
+        plan.graphless_submission_contracts
+            .insert("worker".into(), "{}".into());
+        let state = FlowState030::new(identity());
+        let delivery = FlowEvent030 {
+            identity: state.identity.clone(),
+            event_id: "delivery".into(),
+            expected_revision: state.revision.clone(),
+            kind: FlowEventKind030::Deliver {
+                agent: "worker".into(),
+                instance: Instance030::Shared,
+                delivery: "queue".into(),
+                message_json: "{}".into(),
+                sender: "parent".into(),
+            },
+        };
+        let started = reduce(&plan, &state, &delivery).unwrap();
+        let FlowEffectKind030::Start { work, .. } = &started.effects[0].kind else {
+            panic!("delivery did not start work");
+        };
+        let mut result = FlowEvent030 {
+            identity: state.identity,
+            event_id: "completion".into(),
+            expected_revision: state.revision,
+            kind: FlowEventKind030::WorkResult {
+                work: work.clone(),
+                result: WorkResult030::Completed {
+                    output_json: r#"{"data":9007199254740993}"#.into(),
+                    route_key: None,
+                },
+                physical: Some(PhysicalEvidence030 {
+                    native_receipt_id: "ended".into(),
+                    descendants_joined: true,
+                }),
+            },
+        };
+        assert_eq!(
+            reduce(&plan, &started.state, &result),
+            Err(FlowInputError030::Revision)
+        );
+        result.expected_revision = started.state.revision.clone();
+        let completed = reduce(&plan, &started.state, &result).unwrap();
+        let returns: Vec<_> = completed
+            .effects
+            .iter()
+            .filter_map(|effect| match &effect.kind {
+                FlowEffectKind030::Return {
+                    sender,
+                    output_json,
+                    ..
+                } => Some((sender.as_str(), output_json.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(returns, [("parent", r#"{"data":9007199254740993}"#)]);
+        assert_eq!(completed.state.verdict.as_deref(), Some("succeeded"));
+        let replay = reduce(&plan, &completed.state, &result).unwrap();
+        assert_eq!(replay.state, completed.state);
+        assert_eq!(replay.receipt, completed.receipt);
+        assert!(replay.effects.is_empty());
+        result.kind = FlowEventKind030::Stop;
+        assert_eq!(
+            reduce(&plan, &completed.state, &result),
+            Err(FlowInputError030::Contradiction)
+        );
+    }
+
     #[test]
     fn shared_stop_preserves_the_failure_that_crosses_the_join_threshold() {
         for (failures, limit, triggering_branch) in [("fail", None, "b"), ("keep", Some("1"), "c")]
