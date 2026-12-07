@@ -239,6 +239,10 @@ impl ResponsesEvents {
                     "Responses tool snapshot disagrees with streamed arguments",
                 ));
             }
+        } else if !item.arguments.is_empty() || item.arguments_done {
+            return Err(invalid(
+                "Responses tool snapshot changed the streamed item type",
+            ));
         }
         item.value = value;
         item.done = true;
@@ -288,26 +292,29 @@ impl Events for ResponsesEvents {
         match wire_str(&event, "type")? {
             "response.output_item.added" => {
                 let index = wire_index(&event, "output_index")?;
-                if self.items.contains_key(&index) {
+                let item = self.items.entry(index).or_default();
+                if item.done || !item.value.is_null() {
                     return Err(invalid("Duplicate Responses output item").into());
                 }
                 let value = event["item"].take();
-                let arguments = value["arguments"].as_str().unwrap_or_default().to_owned();
-                self.items.insert(
-                    index,
-                    Item {
-                        value,
-                        arguments,
-                        ..Item::default()
-                    },
-                );
+                let initial = value["arguments"].as_str().unwrap_or_default();
+                if item.arguments.is_empty() && !item.arguments_done {
+                    item.arguments = initial.to_owned();
+                } else if value["type"] != "function_call" || !item.arguments.starts_with(initial) {
+                    return Err(
+                        invalid("Responses output item disagrees with streamed arguments").into(),
+                    );
+                }
+                item.value = value;
             }
             "response.function_call_arguments.delta" | "response.function_call_arguments.done" => {
                 let item = self
                     .items
-                    .get_mut(&wire_index(&event, "output_index")?)
-                    .filter(|item| !item.done && item.value["type"] == "function_call")
-                    .ok_or_else(|| invalid("Responses function call item is not open"))?;
+                    .entry(wire_index(&event, "output_index")?)
+                    .or_default();
+                if item.done || (!item.value.is_null() && item.value["type"] != "function_call") {
+                    return Err(invalid("Responses function call item is not open").into());
+                }
                 if event["type"] == "response.function_call_arguments.delta" {
                     if item.arguments_done {
                         return Err(invalid("Responses arguments arrived after completion").into());
@@ -499,6 +506,17 @@ mod tests {
     }
 
     #[test]
+    fn terminal_only_text_is_a_completed_reply() {
+        let chunks = check_decoding_across_partitions::<ResponsesEvents>(br#"data: {"type":"response.completed","response":{"output":[{"type":"message","content":[{"type":"output_text","text":"Hello"}]}]}}
+
+"#);
+        assert!(
+            matches!(chunks.as_slice(), [Chunk::Text(text), Chunk::Replay(_),
+            Chunk::End { finish: Finish::Stop, .. }] if text == "Hello")
+        );
+    }
+
+    #[test]
     fn terminal_snapshot_recovers_text_and_calls_once() {
         let added = json!({
             "type":"response.output_item.added", "output_index":0,
@@ -518,9 +536,16 @@ mod tests {
                 {"type":"function_call","id":"fc","call_id":"call_1","name":"read","arguments":"{}"}
             ]}
         });
+        let arguments = json!({
+            "type":"response.function_call_arguments.delta", "output_index":1,
+            "delta":"{"
+        });
         for (events, text) in [
             (vec![&terminal], vec!["Hello"]),
-            (vec![&added, &delta, &terminal], vec!["Hel", "lo"]),
+            (
+                vec![&added, &delta, &arguments, &terminal],
+                vec!["Hel", "lo"],
+            ),
             (vec![&added, &delta, &done, &terminal], vec!["Hel", "lo"]),
         ] {
             let stream: String = events
