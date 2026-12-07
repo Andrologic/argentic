@@ -130,7 +130,7 @@ impl Toolbox {
             ),
             file_tool(
                 "glob",
-                r"Find paths. * stays within a component, ** spans directories, \ escapes, and brackets, braces and ? are literal.",
+                r"Find paths with *, **, ?, [classes] and {alternates}. Use / between directories and \ to escape.",
                 &["pattern"],
                 with_properties(
                     directory_properties(),
@@ -226,7 +226,7 @@ impl Toolbox {
 fn directory_properties() -> Value {
     json!({
         "path": {"type":"string","description":"Root-relative directory (default .)."},
-        "include_ignored": {"type":"boolean","description":"Include ignored and hidden paths."}
+        "include_ignored": {"type":"boolean","description":"Include ignored and hidden paths and generated directories."}
     })
 }
 
@@ -944,20 +944,16 @@ impl Registry {
         let mut ignore_files = ignore::IgnoreFiles::new(self, root, policy, cancel);
         let mut rules = Vec::new();
         if !include_ignored {
-            // Explicit search roots inherit Git membership, but start a new
-            // ignore scope so rules like target/** do not hide their contents.
-            let in_repository = path.ancestors().skip(1).any(|parent| {
-                self.live_path_effect(policy, root, Action::Read, &root.path.join(parent))
-                    == Effect::Allow
-                    && ignore_files.is_repository(parent)
-            });
-            rules.push(ignore_files.load(path, in_repository)?);
+            // Explicit search roots start their own ignore scope.
+            rules.push(ignore_files.load(path)?);
         }
+        let recursive = !matches!(search, Search::List);
         let mut results = ScanResults::default();
         let mut entries = 0;
         let mut bytes_read = 0;
         let mut oversized = 0;
         let mut deep = 0;
+        let mut generated = 0;
         let mut stopped = None;
         while let Some((parent, iter, directory)) = stack.last_mut() {
             check_cancel(cancel)?;
@@ -992,7 +988,11 @@ impl Registry {
                 continue;
             }
             if !include_ignored {
-                let hidden = !matches!(search, Search::List) && name.starts_with('.');
+                if recursive && kind.is_dir() && ignore_files.generated_directory(&child, name) {
+                    generated += 1;
+                    continue;
+                }
+                let hidden = recursive && name.starts_with('.');
                 match ignore_files.ignored(&rules, &absolute, kind.is_dir(), hidden) {
                     Some(true) => continue,
                     Some(false) => {}
@@ -1049,14 +1049,13 @@ impl Registry {
                 stopped = Some(("search result limit (20,000 lines or 8 MiB)", "result line"));
                 break;
             }
-            if kind.is_dir() && !matches!(search, Search::List) {
+            if kind.is_dir() && recursive {
                 if stack.len() > MAX_DEPTH {
                     deep += 1;
                 } else if let Ok(dir) = confined::directory(&root.directory, &child) {
                     root.verify_location(&child, confined::location(&dir)?)?;
                     if !include_ignored {
-                        let in_repository = rules.last().is_some_and(|rule| rule.in_repository);
-                        rules.push(ignore_files.load(&child, in_repository)?);
+                        rules.push(ignore_files.load(&child)?);
                     }
                     stack.push((child, dir.entries()?, dir));
                 }
@@ -1082,22 +1081,35 @@ impl Registry {
                 ignore_files.skipped
             ));
         }
-        let notice = if reasons.is_empty() {
-            String::new()
-        } else {
+        let mut notices = Vec::new();
+        if !reasons.is_empty() {
             let narrow = match search {
                 Search::List => "path",
                 Search::Glob(_) => "path or pattern",
                 Search::Grep(_) => "path, pattern, or include",
             };
-            format!(
+            notices.push(format!(
                 "[Search truncated: {}. Narrow {narrow} to see more.]",
                 reasons.join("; ")
-            )
-        };
+            ));
+        }
+        if generated > 0 {
+            let noun = if generated == 1 {
+                "directory"
+            } else {
+                "directories"
+            };
+            notices.push(format!(
+                "[Skipped {generated} dependency or cache {noun}. Set include_ignored to true to search them.]"
+            ));
+        }
+        if results.records.is_empty() && matches!(search, Search::Glob(glob) if glob.hint_on_empty)
+        {
+            notices.push(format!("[No glob matches. {GLOB_HINT}]"));
+        }
         Ok(ScanResult {
             text: results.render(cancel)?,
-            notice,
+            notice: notices.join("\n"),
         })
     }
 }
@@ -1192,16 +1204,25 @@ fn check_pattern_size(pattern: &str) -> Result<(), String> {
     Ok(())
 }
 
-struct SearchGlob(regex::Regex);
+const GLOB_HINT: &str =
+    r"Use / as the path separator, including on Windows, and \ to escape a literal glob character.";
+
+struct SearchGlob {
+    matcher: regex::Regex,
+    hint_on_empty: bool,
+}
 
 impl SearchGlob {
     fn compile(pattern: &str) -> Result<Self, String> {
         let mut expression = String::from(r"(?s)\A");
         let mut chars = pattern.chars().peekable();
         let mut component_start = true;
+        let mut alternate_starts = Vec::new();
         while let Some(character) = chars.next() {
             let literal = match character {
-                '\\' => chars.next().ok_or("Glob ends with an escape")?,
+                '\\' => chars
+                    .next()
+                    .ok_or_else(|| format!("Glob ends with an escape. {GLOB_HINT}"))?,
                 '*' => {
                     if chars.next_if_eq(&'*').is_some() {
                         if component_start && chars.next_if_eq(&'/').is_some() {
@@ -1215,20 +1236,100 @@ impl SearchGlob {
                     component_start = false;
                     continue;
                 }
+                '?' => {
+                    expression.push_str("[^/]");
+                    component_start = false;
+                    continue;
+                }
+                '[' => {
+                    if let Some(class) = glob_class(&mut chars) {
+                        expression.push_str(&class);
+                        component_start = false;
+                        continue;
+                    }
+                    '['
+                }
+                '{' => {
+                    alternate_starts.push(component_start);
+                    expression.push_str("(?:");
+                    continue;
+                }
+                ',' => {
+                    if let Some(&start) = alternate_starts.last() {
+                        component_start = start;
+                        expression.push('|');
+                        continue;
+                    }
+                    ','
+                }
+                '}' if alternate_starts.pop().is_some() => {
+                    expression.push(')');
+                    component_start = false;
+                    continue;
+                }
                 literal => literal,
             };
             expression.push_str(&regex::escape(&literal.to_string()));
             component_start = literal == '/';
         }
         expression.push_str(r"\z");
-        regex::Regex::new(&expression)
-            .map(Self)
-            .map_err(|error| error.to_string())
+        let matcher =
+            regex::Regex::new(&expression).map_err(|error| format!("{error}. {GLOB_HINT}"))?;
+        Ok(Self {
+            matcher,
+            hint_on_empty: pattern.contains(['{', '[', '?', '\\']),
+        })
     }
 
     fn matches(&self, path: &str) -> bool {
-        self.0.is_match(path)
+        self.matcher.is_match(path)
     }
+}
+
+fn glob_class(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<String> {
+    let mut probe = chars.clone();
+    let negated = probe.next_if(|c| matches!(c, '!' | '^'));
+    let mut literal = String::from("[");
+    literal.extend(negated);
+    let mut members = Vec::new();
+    loop {
+        match probe.next()? {
+            ']' if !members.is_empty() => break,
+            '/' => return None,
+            '\\' => {
+                let escaped = probe.next()?;
+                if escaped == '/' {
+                    return None;
+                }
+                literal.push(escaped);
+                members.push((escaped, true));
+            }
+            member => {
+                literal.push(member);
+                members.push((member, false));
+            }
+        }
+    }
+    *chars = probe;
+    literal.push(']');
+    let literal = regex::escape(&literal);
+    let mut class = String::from(if negated.is_some() { "^" } else { "" });
+    let mut remaining = members.as_slice();
+    while let [(first, _), rest @ ..] = remaining {
+        class.push_str(&regex::escape(&first.to_string()));
+        remaining = if let [('-', false), (last, _), tail @ ..] = rest {
+            if first > last {
+                return Some(literal);
+            }
+            class.push('-');
+            class.push_str(&regex::escape(&last.to_string()));
+            tail
+        } else {
+            rest
+        };
+    }
+    // A class can also match its literal spelling, as in a route named [id].
+    Some(format!("(?:[[{class}]&&[^/]]|{literal})"))
 }
 
 struct GrepFilter {

@@ -240,22 +240,29 @@ relative `path`. The directory tools default to the root.
 Tool globs use `/` as the separator and backslash to escape the next
 character on every platform. `*` stays within a path component, `**` can
 cross directories, and a `**/` component can match zero directories.
-Brackets, braces and question marks are literal, so `app/[id]/*.tsx`
-matches files in the `[id]` directory.
+`?` matches one character within a component, `[0-9]` matches a digit, and
+`*.{ts,tsx}` matches either extension. Bracket expressions also match their
+literal spelling. `app/[id]/*.tsx` can find files in `[id]`, `i` and `d`.
+Use `app/\[id\]/*.tsx` to look only in `[id]`.
 
-Directory searches use nested `.ignore` rules. Within an admitted Git
-repository they also use `.gitignore` and the repository's `.git/info/exclude`.
-A nested repository starts a new scope for Git rules. `glob` and `grep` skip
-hidden entries by default. `list` shows readable dotfiles unless an ignore
-rule hides them. Build directories follow the same rules as other
-directories. Set `include_ignored: true` to bypass these filters, or set
-`path` to start a search that uses only the ignore rules at and below that
-directory. Git metadata outside an admitted root, as with linked worktrees,
-is outside the search.
+Directory searches use `.ignore` and `.gitignore` files inside the search
+tree, even when the admitted root has no `.git` directory. When Git metadata
+is available in the tree, searches also use `.git/info/exclude`. A nested
+repository starts a new scope for Git rules. Git metadata outside the
+admitted root stays outside the search.
+
+`glob` and `grep` skip hidden entries by default. They report when they skip
+`node_modules`, `__pycache__`, directories with a readable `CACHEDIR.TAG`,
+or `.venv` directories with a readable `pyvenv.cfg`. `list` shows these
+directories and readable dotfiles unless an ignore rule hides them. Set
+`include_ignored: true` to bypass these filters. Set `path` to start the
+search inside a directory and use only the ignore rules at and below it.
 
 Searches skip an ignore file if it exceeds 64 KiB, 256 rules, or 1 KiB per
 rule, or would put the scan over 1 MiB or 1,024 rules. They report skipped
-rule files. A separate matching budget can stop a scan with partial results.
+rule files. A scan can return partial results after spending 500 ms in
+compiled ignore matchers. Directory traversal and file reads have separate
+limits.
 
 File output is limited to 2,000 lines and 50 KiB per page. For the next
 page, pass `next_cursor` as `cursor` with the same query. You can change

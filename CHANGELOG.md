@@ -2,16 +2,17 @@
 
 ## Unreleased
 
-- Argentic file searches honor repository ignore rules and return partial
-  results at scan limits. Ignore files have byte, rule-count, and matching
-  budgets. An explicit search path starts a new ignore scope. Git rules apply
-  within repositories. Recursive searches skip hidden entries by default,
-  while list shows readable dotfiles. Build directories follow ignore rules.
-  Grep adds file globs, case folding, and context lines. File globs use
-  `*` and `**` with backslash escaping. Brackets, braces, and question marks
-  are literal. Read adds numbered line ranges and reports offsets beyond
-  its 8 MiB prefix. Edit reports ambiguous locations and can replace a unique
-  block with different edge whitespace.
+- Argentic file searches honor local `.ignore` and `.gitignore` files, even
+  when the admitted root has no Git metadata. Ignore files have byte and
+  rule-count caps, and searches return partial results at scan limits. An
+  explicit search path starts a new ignore scope. Recursive searches skip
+  hidden entries and common dependency and cache directories by default.
+  Grep adds file globs, case folding, and context lines. File globs support
+  `*`, `**`, `?`, character classes, brace alternation, and backslash escapes.
+  Bracket expressions also match literal names such as `[id]`. Read adds
+  numbered line ranges and reports offsets beyond its 8 MiB prefix. Edit
+  reports ambiguous locations and can replace a unique block with different
+  edge whitespace.
 - An Argentic agent whose visible text makes the work stop (for example
   `OUTPUT_LIMIT` when the work journal is full) now ends its provider attempt
   at once. The tool calls of that response no longer run.

@@ -1,6 +1,7 @@
 use std::{
     io::{self, Read},
     path::Path,
+    time::{Duration, Instant},
 };
 
 use ::ignore::{
@@ -17,19 +18,13 @@ const MAX_RULE_BYTES: usize = 1024 * 1024;
 const MAX_RULE_LENGTH: usize = 1024;
 const MAX_RULES_PER_FILE: usize = 256;
 const MAX_RULES_PER_SCAN: usize = 1024;
-const MAX_MATCH_WORK: usize = 64 * 1024 * 1024;
-
-struct RuleMatcher {
-    matcher: Gitignore,
-    pattern_bytes: usize,
-}
+const MAX_MATCH_TIME: Duration = Duration::from_millis(500);
 
 pub(super) struct DirectoryRules {
-    ignore: Option<RuleMatcher>,
-    git: Option<RuleMatcher>,
-    exclude: Option<RuleMatcher>,
+    ignore: Option<Gitignore>,
+    git: Option<Gitignore>,
+    exclude: Option<Gitignore>,
     repository: bool,
-    pub in_repository: bool,
 }
 
 pub(super) struct IgnoreFiles<'a> {
@@ -39,7 +34,7 @@ pub(super) struct IgnoreFiles<'a> {
     cancel: &'a CancellationToken,
     bytes: usize,
     rules: usize,
-    match_work: usize,
+    match_time: Duration,
     pub skipped: usize,
 }
 
@@ -57,12 +52,12 @@ impl<'a> IgnoreFiles<'a> {
             cancel,
             bytes: 0,
             rules: 0,
-            match_work: MAX_MATCH_WORK,
+            match_time: Duration::ZERO,
             skipped: 0,
         }
     }
 
-    pub fn is_repository(&self, directory: &Path) -> bool {
+    fn is_repository(&self, directory: &Path) -> bool {
         let git_dir = directory.join(".git");
         self.metadata_allowed(&git_dir)
             && self
@@ -72,9 +67,8 @@ impl<'a> IgnoreFiles<'a> {
                 .is_ok_and(|meta| meta.is_dir() || meta.is_file())
     }
 
-    pub fn load(&mut self, directory: &Path, in_repository: bool) -> io::Result<DirectoryRules> {
+    pub fn load(&mut self, directory: &Path) -> io::Result<DirectoryRules> {
         let repository = self.is_repository(directory);
-        let in_repository = in_repository || repository;
         let git_dir = directory.join(".git");
         let exclude = if repository
             && self.metadata_allowed(&git_dir.join("info"))
@@ -88,26 +82,40 @@ impl<'a> IgnoreFiles<'a> {
         };
         Ok(DirectoryRules {
             ignore: self.local(directory, ".ignore")?,
-            git: if in_repository {
-                self.local(directory, ".gitignore")?
-            } else {
-                None
-            },
+            git: self.local(directory, ".gitignore")?,
             exclude,
             repository,
-            in_repository,
         })
     }
 
-    fn local(&mut self, directory: &Path, name: &str) -> io::Result<Option<RuleMatcher>> {
-        let file = directory.join(name);
-        if self.registry.live_path_effect(
+    pub fn generated_directory(&self, path: &Path, name: &str) -> bool {
+        matches!(name, "node_modules" | "__pycache__")
+            || (name == ".venv" && self.has_marker(path, "pyvenv.cfg"))
+            || self.has_marker(path, "CACHEDIR.TAG")
+    }
+
+    fn has_marker(&self, directory: &Path, name: &str) -> bool {
+        let path = directory.join(name);
+        self.can_read(&path)
+            && confined::file(&self.root.directory, &path).is_ok_and(|handle| {
+                confined::location(&handle)
+                    .and_then(|location| self.root.verify_location(&path, location))
+                    .is_ok()
+            })
+    }
+
+    fn can_read(&self, path: &Path) -> bool {
+        self.registry.live_path_effect(
             self.policy,
             self.root,
             Action::Read,
-            &self.root.path.join(&file),
-        ) != Effect::Allow
-        {
+            &self.root.path.join(path),
+        ) == Effect::Allow
+    }
+
+    fn local(&mut self, directory: &Path, name: &str) -> io::Result<Option<Gitignore>> {
+        let file = directory.join(name);
+        if !self.can_read(&file) {
             return Ok(None);
         }
         self.matcher(directory, &file)
@@ -122,7 +130,7 @@ impl<'a> IgnoreFiles<'a> {
             })
     }
 
-    fn matcher(&mut self, directory: &Path, file: &Path) -> io::Result<Option<RuleMatcher>> {
+    fn matcher(&mut self, directory: &Path, file: &Path) -> io::Result<Option<Gitignore>> {
         check_cancel(self.cancel)?;
         let Ok(handle) = confined::file(&self.root.directory, file) else {
             return Ok(None);
@@ -161,20 +169,14 @@ impl<'a> IgnoreFiles<'a> {
         }
         self.rules += count;
         let mut builder = GitignoreBuilder::new(self.root.path.join(directory));
-        let mut pattern_bytes = 0;
         for line in lines() {
             check_cancel(self.cancel)?;
             // Like ripgrep, keep the valid rules in a partially malformed file.
-            if builder.add_line(None, line).is_ok() {
-                pattern_bytes += line.len() + 8;
-            }
+            let _ = builder.add_line(None, line);
         }
         match builder.build() {
             Ok(matcher) if matcher.is_empty() => Ok(None),
-            Ok(matcher) => Ok(Some(RuleMatcher {
-                matcher,
-                pattern_bytes,
-            })),
+            Ok(matcher) => Ok(Some(matcher)),
             Err(_) => {
                 self.skipped += 1;
                 Ok(None)
@@ -184,20 +186,21 @@ impl<'a> IgnoreFiles<'a> {
 
     fn matched<'m>(
         &mut self,
-        rule: Option<&'m RuleMatcher>,
+        rule: Option<&'m Gitignore>,
         path: &Path,
         is_dir: bool,
     ) -> Option<Match<&'m Glob>> {
         let Some(rule) = rule else {
             return Some(Match::None);
         };
-        // Bound regex-set work by charging both pattern and candidate size.
-        let relative = path.strip_prefix(rule.matcher.path()).unwrap_or(path);
-        let work = rule
-            .pattern_bytes
-            .saturating_mul(relative.as_os_str().len() + 1);
-        self.match_work = self.match_work.checked_sub(work)?;
-        Some(rule.matcher.matched(path, is_dir))
+        if self.match_time >= MAX_MATCH_TIME {
+            return None;
+        }
+        // Charge time in the compiled matcher, excluding directory and file I/O.
+        let start = Instant::now();
+        let result = rule.matched(path, is_dir);
+        self.match_time += start.elapsed();
+        Some(result)
     }
 
     /// None means the scan cannot evaluate another rule within its work budget.
