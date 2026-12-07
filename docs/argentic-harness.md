@@ -343,10 +343,14 @@ termine le travail avec `PLAN_REJECTED`.
 
 Le Host sélectionne le relecteur dans son catalogue de fournisseurs avec
 `reviewerModel`. Le modèle reçoit l’action exacte, son contexte de politique
-et des extraits bornés de la conversation. Sa réponse JSON est limitée à
-`APPROVE`, `DENY` ou `ESCALATE`. Une erreur, un délai dépassé ou une réponse
-invalide produit un refus. Le Host exige une personne pour les demandes
-`ask` du shell, du réseau via le proxy et de MCP. Il vérifie la politique
+et des extraits bornés de la conversation. La requête prévoit 2 048 jetons
+de sortie et un effort de raisonnement minimal ou faible selon le modèle.
+La réponse doit contenir un seul objet JSON dont le champ `verdict` vaut
+`APPROVE`, `DENY` ou `ESCALATE`. Un bloc de code Markdown et des champs
+supplémentaires compatibles avec le verdict sont acceptés. Une erreur, un
+délai dépassé ou une réponse invalide produit un refus. Le Host exige une
+personne pour les demandes `ask` du shell, du réseau via le proxy et de MCP.
+Il vérifie la politique
 courante avant d’appliquer une acceptation. Après la prise des verrous de
 l’outil, il revérifie chaque action sur un fichier, même si la politique
 capturée l’autorisait sans approbation. Si la politique courante exige une
@@ -355,8 +359,9 @@ d’un relecteur habilité. Une personne qui accepte une demande après
 escalade satisfait à l’exigence d’une approbation humaine. Le verrou de
 politique reste actif pendant les lectures et la publication. Les outils
 `list`, `glob` et `grep` appliquent cette politique à chaque chemin
-rencontré. Le journal conserve le verdict et sa provenance. Les arguments bruts transmis au relecteur ne figurent pas
-dans `reviewerDecision`.
+rencontré. Le journal conserve le verdict, sa provenance et le motif d’un
+refus ou d’une escalade. Les arguments bruts transmis au relecteur ne
+figurent pas dans `reviewerDecision`.
 [AgSDL 0.4.0, reviewer](https://github.com/Andrologic/AgSDL/blob/v0.4.0/spec/agents.md#reviewer)
 
 `delegate` applique les plafonds effectifs du parent à l’action de
@@ -385,9 +390,24 @@ leur code.
 
 ### Lot 6
 
-Bubblewrap installe le relais Rust embarqué sur sa racine en lecture seule.
-Le relais écoute sur le loopback privé et relaie les connexions au socket
-Unix du proxy hôte. La fin du namespace ferme les connexions restantes.
+Bubblewrap installe l’exécutable Rust embarqué sur sa racine en lecture seule.
+Avant de lancer Bash, l’exécutable applique une politique Landlock aux
+copies de travail, aux répertoires temporaires et aux chemins système
+nécessaires. La liste des répertoires du bac à sable reste accessible.
+La lecture des fichiers exige un droit distinct. Le répertoire privé
+`/dev/shm` permet d’utiliser les sémaphores et la mémoire partagée POSIX.
+Les racines modifiables et `/tmp` acceptent aussi les fichiers exécutables.
+
+L’ABI 1 de Landlock refuse les renommages entre répertoires, même dans
+l’espace de travail. Bubblewrap et seccomp assurent le confinement lorsqu’un
+noyau ne prend pas en charge Landlock. La sortie du shell indique si
+Landlock a été appliqué. `ARGENTIC_REQUIRE_LANDLOCK=1` rend son usage
+obligatoire. Une erreur de configuration empêche Bash de démarrer. Cela
+inclut le retour `EPERM` de `landlock_create_ruleset` si le profil seccomp
+du conteneur bloque cet appel système.
+Lorsque le réseau est autorisé, l’exécutable ouvre le relais TCP sur
+l’interface de loopback privée vers le socket Unix du proxy hôte. La fin
+du namespace ferme les connexions restantes.
 
 Chaque commande reçoit des inodes privés. Linux utilise `FICLONE` quand le
 système de fichiers permet de partager les blocs avec la source. Le repli
@@ -396,6 +416,11 @@ Pour le shell, le Host revérifie la commande après la prise des verrous
 des racines et maintient le verrou de politique pendant la préparation des
 copies. Il le libère pendant l’exécution de Bash. Avant la publication, il
 prend un nouveau verrou et revérifie la commande et chaque changement.
+
+Les règles shell portent sur le texte soumis au harnais. Les exécutables
+renommés et les scripts d’un projet peuvent lancer des commandes dont le
+nom est absent de ce texte. Les restrictions de chemin et de réseau du bac
+à sable s’appliquent à tous les processus descendants.
 
 La copie omet les chemins exclus par les fichiers `.gitignore` lisibles ou
 par `shellExcludes`, qui complète les exclusions intégrées comme `target/`,

@@ -6051,11 +6051,12 @@ async fn answer_person(
 #[tokio::test]
 async fn model_reviewer_decides_exact_actions_and_fails_closed() {
     for (reply, person, approved, verdict, source) in [
-        ("APPROVE", false, true, "APPROVE", "model"),
+        ("fenced", false, true, "APPROVE", "model"),
         ("DENY", true, false, "DENY", "model"),
         ("ESCALATE", true, true, "ESCALATE", "model"),
         ("ESCALATE", false, false, "ESCALATE", "model"),
         ("malformed", true, false, "DENY", "reviewUnavailable"),
+        ("conflicting", true, false, "DENY", "reviewUnavailable"),
         ("network", true, false, "DENY", "reviewUnavailable"),
     ] {
         let mut server = Server::start().await;
@@ -6085,6 +6086,8 @@ async fn model_reviewer_decides_exact_actions_and_fails_closed() {
             .next_for(&format!("the model review ({reply})"))
             .await;
         assert_eq!(review.body["model"], "reviewer");
+        assert_eq!(review.body["reasoning_effort"], "low");
+        assert_eq!(review.body["max_completion_tokens"], 2048);
         assert!(review.body["tools"].as_array().is_none_or(Vec::is_empty));
         let context: Value =
             serde_json::from_str(review.body["messages"][1]["content"].as_str().unwrap()).unwrap();
@@ -6102,10 +6105,14 @@ async fn model_reviewer_decides_exact_actions_and_fails_closed() {
         if reply == "network" {
             review.send(StatusCode::UNAUTHORIZED, "unavailable", "text/plain");
         } else {
-            let text = if reply == "malformed" {
-                "APPROVE!".into()
-            } else {
-                json!({"verdict":reply}).to_string()
+            let text = match reply {
+                "fenced" => format!(
+                    "```json\n{}\n```",
+                    json!({"verdict":"APPROVE","note":"requested edit"})
+                ),
+                "malformed" => r#"{"verdict":"APPROVE","verdict":"DENY"}"#.into(),
+                "conflicting" => r#"{"verdict":"APPROVE","decision":"DENY"}"#.into(),
+                _ => json!({"verdict":reply}).to_string(),
             };
             send_text(review, &text);
         }
@@ -6130,6 +6137,10 @@ async fn model_reviewer_decides_exact_actions_and_fails_closed() {
                 event["event"]["kind"] == "reviewerDecision"
                     && event["event"]["verdict"] == verdict
                     && event["event"]["source"] == source
+                    && (verdict == "APPROVE"
+                        || event["event"]["reason"]
+                            .as_str()
+                            .is_some_and(|reason| !reason.is_empty()))
                     && !event.to_string().contains("reviewArguments")
             }),
             "{events:?}"

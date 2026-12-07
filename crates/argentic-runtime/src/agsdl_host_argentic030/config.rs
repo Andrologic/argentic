@@ -432,6 +432,20 @@ impl ArgenticConfig030 {
         Ok((client, key))
     }
 
+    pub(super) fn reviewer_effort(&self, model: &ModelName) -> Option<&'static str> {
+        let provider = self.providers.get(model.provider())?;
+        match provider.capability(model.provider(), model.model()).ok()? {
+            Some(capability) => ["minimal", "low"].into_iter().find(|effort| {
+                capability
+                    .efforts
+                    .iter()
+                    .any(|supported| supported.as_str() == *effort)
+            }),
+            None if matches!(provider.protocol, Protocol::AnthropicMessages) => None,
+            None => Some("low"),
+        }
+    }
+
     pub(super) fn context_window(&self, model: &ModelName) -> Option<u32> {
         let provider = self.providers.get(model.provider())?;
         provider

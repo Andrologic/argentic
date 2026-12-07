@@ -12,6 +12,7 @@ fn main() {
     }
     let source = "src/tools/shell/linux/relay.rs";
     println!("cargo:rerun-if-changed={source}");
+    println!("cargo:rerun-if-changed=src/tools/shell/linux/landlock.rs");
     println!("cargo:rerun-if-env-changed=RUSTC_LINKER");
     let output = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
     let build = |crt_static: &str| {

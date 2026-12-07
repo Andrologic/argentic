@@ -295,6 +295,36 @@ preset and its zone. When several rules match, the strictest effect wins, in
 the order `deny`, `ask`, `allow`. The registry checks each ceiling separately
 and denies an `ask` without a reviewer.
 
+Shell rules match the original text of each parsed Bash subcommand, including
+its spaces, quoting and redirections. Patterns match the entire text. A `*`
+matches any text, and a final ` *` also matches zero arguments. For example,
+`git push * --force` is a valid pattern. Argentic's module uses AgSDL's text
+matching mode. It rejects invalid Bash syntax.
+
+Shell restrictions also check executable basenames and visible targets of
+wrappers such as `env` and `timeout`. Dynamic command words, inline code,
+known launchers and other constructs that can execute hidden commands take
+the strictest explicit shell `deny` or `ask` in each policy layer.
+
+The classifier treats known interpreters as opaque when they have no script,
+use stdin as the script, or receive a pipe, here-document or here-string.
+An explicit inline Awk or Sed program can still consume piped data. The
+classifier also recognizes Git's command-bearing options and `git am` hooks,
+indirect Bash expansions, and arithmetic that can evaluate variable contents.
+Literal arithmetic and simple C-style loops with a literal counter and a body
+limited to output and status builtins can pass under unrelated rules. Arithmetic
+with other variables stays opaque even after a literal assignment earlier in the
+script. Git author and committer metadata, `GIT_TERMINAL_PROMPT`, and literal
+`GIT_PAGER=cat` or an empty pager are allowed. All `PATH` assignments are opaque.
+
+These are best-effort checks on submitted Bash text. The classifier does
+not resolve renamed executables, track values through the script, or model
+every option spelling, interactive command or program-specific syntax.
+It does not inspect configuration on disk, including Git hooks, or project
+code run by commands such as `make test`, `cargo test`, `npm test` and
+`python3 script.py`. Use sandbox-enforced path and network policy when a
+restriction must hold for every descendant.
+
 The engine can enable `write`, `edit` and `apply_patch` for paths relative to
 the selected root. Edits and patch updates require read and write permission.
 Patch moves also require permission on the destination. Writes use per-file queues
@@ -344,9 +374,13 @@ For `"reviewer": "model"`, set `"reviewerModel": "local/reviewer-model"` at the
 top level of the Host's provider configuration and list `reviewer-model` in
 that provider's `models`. The reviewer receives the exact action and arguments,
 the policy context, the active mission, delivered steer messages and bounded
-excerpts from the recent conversation. It has no tools and must return a JSON
-object such as `{"verdict":"APPROVE"}`. The Host records `APPROVE`, `DENY` or
-`ESCALATE` as a `reviewerDecision` work event.
+excerpts from the recent conversation. It has no tools. The request reserves
+up to 2,048 output tokens and selects minimal or low reasoning effort when
+available. The reply must contain a single JSON object such as
+`{"verdict":"APPROVE"}`. A Markdown code fence and extra fields are accepted
+when the fields agree with the verdict.
+The Host records `APPROVE`, `DENY` or `ESCALATE` as a `reviewerDecision` work
+event, with a reason for denial or escalation.
 The Host rechecks policy before delivering an approval and records the final
 outcome as a `reviewerAuthorization` event with the same request ID. Provider
 errors, invalid replies and a 15-second deadline yield denial. Shell, proxy
@@ -382,7 +416,26 @@ Bubblewrap. CI disables the restriction on its disposable runners. Linux
 shells start with a cleared environment, private PID and network namespaces,
 private `/tmp`, `/dev` and `/proc`, and read-only system binaries and libraries.
 They drop capabilities, and seccomp blocks tracing and other privileged
-interfaces.
+interfaces. The filter keeps a deny-list so programs can use ordinary Linux
+syscalls across distributions and libc versions.
+
+The embedded Linux helper adds Landlock restrictions before starting Bash.
+It limits file access to staged roots, private scratch space and required
+system paths. Directory listings cover the visible sandbox tree. Reading
+files still requires a separate grant. Private `/dev/shm` supports POSIX
+shared memory and semaphores. Writable staged roots and `/tmp` can also
+contain executable files. The sandbox does not enforce write XOR execute
+(W^X) on those paths.
+
+Landlock uses the filesystem rights available on the running kernel. ABI 1
+lacks `REFER`, so Landlock refuses cross-directory renames and hard links,
+even within the workspace. Keep Landlock active on ABI 1 for its file
+restrictions. An isolated shell may fall back to Bubblewrap and seccomp
+when Landlock or the embedded helper is unavailable. Linux shell results
+report whether Landlock was applied. Set `ARGENTIC_REQUIRE_LANDLOCK=1` to
+require it at qualification and launch. A Landlock setup failure refuses
+the shell, including `EPERM` from `landlock_create_ruleset` under an outer
+container seccomp profile.
 
 macOS ARM64 qualification probes `sandbox-exec`. The generated Seatbelt profile
 exposes staged roots, private scratch space and required system files. Executable paths are limited to Bash and

@@ -16,6 +16,21 @@
 - Agent recovery uses the token limits reported by vLLM, SGLang, llama.cpp
   and Anthropic to lower output or compact history. Recovery summaries use
   the reported window, and Anthropic context stops retain reported usage.
+- Shell rules classify stdin-fed interpreters, Bash arithmetic and indirect
+  expansions, and more command-running Git and launcher options as opaque.
+  Literal arithmetic and safe Git metadata and pager assignments can pass
+  under unrelated shell restrictions.
+- Linux shells report Landlock status and support directory listings and
+  POSIX semaphores. Shell rules check visible wrapper targets and allow common
+  build and inspection commands under unrelated restrictions. Model reviews
+  reject conflicting verdict fields.
+- Argentic applies conservative shell deny and ask decisions to known
+  command wrappers and interpreters. Linux adds Landlock to Bubblewrap and
+  seccomp when available. The HTTP proxy strips each named hop-by-hop header
+  independently.
+- Argentic model review requests use a larger output budget and low or
+  minimal reasoning effort where supported. They accept one fenced JSON
+  verdict and record actionable denial reasons in work events.
 - Ctrl-C and Unix SIGTERM drain standalone runs. An interrupted command gets
   an `interrupted` response with an uncertain outcome and its available IDs.
   Ready results take precedence, including `quit`. Disconnect drainage
