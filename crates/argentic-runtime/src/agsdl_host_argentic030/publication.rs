@@ -40,6 +40,7 @@ impl Journal {
     }
 
     async fn record_intent(&self, planned_changes: i64) -> Result<bool> {
+        // Order the intent with this operator's admitted writes and read snapshots.
         let _admission = self.admission.lock().await;
         let mut connection = self.writable_connection().await?;
         let mut tx = connection.begin_with("BEGIN IMMEDIATE").await?;

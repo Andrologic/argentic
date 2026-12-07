@@ -11,6 +11,10 @@
   limit. Repeated tool exchanges prompt the agent sooner, and recognizable
   textual tool calls get one retry.
   The native prompt includes a bounded listing of visible workspace entries.
+- Flow transitions keep a plan digest in run state and read the compiled plan
+  from the immutable capture. Delivery validates messages against that plan.
+  Standalone WAL storage isolates run admission by shard and retains FULL sync.
+  See the plan migration and rollback checks in [HOST.md](crates/argentic-runtime/HOST.md).
 - Standalone storage upgrades to `standalone-011` through a transactional
   migration ledger with SHA-256 checksums. Existing `post-042` engine data
   stays in place. A retained Stop that fails correlation is quarantined and
@@ -22,7 +26,9 @@
   receipt after reconnecting. Rust struct literals for `HumanSubmission`
   supply `answer_id: None` to keep the previous behavior.
 - In-memory SQLite pools use database-level locking to keep human request
-  reads consistent while another connection writes.
+  reads consistent while another connection writes. The bundled `memdb` VFS
+  defaults to a 1 GiB limit per database. Writes past it fail with
+  `SQLITE_FULL`, reported as `STORAGE`.
 - Run the core fuzz targets weekly and on demand. The runtime denies
   undocumented unsafe blocks in Clippy.
 - Organize the Codex executor under `engine/executors/codex`, with separate

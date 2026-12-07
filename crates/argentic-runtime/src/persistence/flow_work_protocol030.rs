@@ -818,7 +818,10 @@ pub(crate) async fn finish_joined_agent030(
 ) -> Result<ProtocolDecision030> {
     let attempt = joined.attempt();
     let lease = host.start_lease().await?;
-    let gate = host.admission_lock().lock_owned().await;
+    let gate = host
+        .run_admission_lock(&attempt.identity().system_start_id)
+        .lock_owned()
+        .await;
     crate::agsdl_host_flow030::reconcile_admission030(
         host.flow030(),
         pool,
@@ -962,7 +965,10 @@ async fn transition_inner(
     cancelled: &CancellationToken,
 ) -> Result<ProtocolDecision030> {
     let lease = host.start_lease().await?;
-    let gate = host.admission_lock().lock_owned().await;
+    let gate = host
+        .run_admission_lock(&id.system_start_id)
+        .lock_owned()
+        .await;
     crate::agsdl_host_flow030::reconcile_admission030(host.flow030(), pool, &lease, id).await?;
     let mut db = pool.acquire().await?;
     sqlx::query("PRAGMA synchronous=FULL")
@@ -1079,7 +1085,10 @@ async fn transition_inner(
         None
     };
     let lease = host.start_lease().await?;
-    let _gate = host.admission_lock().lock_owned().await;
+    let _gate = host
+        .run_admission_lock(&id.system_start_id)
+        .lock_owned()
+        .await;
     crate::agsdl_host_flow030::reconcile_admission030(host.flow030(), pool, &lease, id).await?;
     if cancelled.is_cancelled() {
         return Err(failure(
@@ -1162,7 +1171,10 @@ pub(crate) async fn inspect_work_commit(
     event_id: &str,
 ) -> Result<Option<()>> {
     let lease = host.start_lease().await?;
-    let _gate = host.admission_lock().lock_owned().await;
+    let _gate = host
+        .run_admission_lock(&id.system_start_id)
+        .lock_owned()
+        .await;
     let Some(marker) = host.flow030().pending_work_commit(id, event_id)? else {
         return Ok(None);
     };

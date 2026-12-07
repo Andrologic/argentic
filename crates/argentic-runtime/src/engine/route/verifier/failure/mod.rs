@@ -4,7 +4,7 @@ use super::path_failure::{
     verify_preparation_origin_tx, verify_reduced_failure_tx, PathFailureOrigin030,
 };
 use super::{
-    exact, failure_output, require, same_flow_plan030, string, verify_call_source_tx,
+    exact, failure_output, require, state_plan_matches, string, verify_call_source_tx,
     verify_human_compose_source_tx, Verified,
 };
 use crate::persistence::{
@@ -37,14 +37,8 @@ pub(crate) async fn verify_join_error_source_tx(
     require(
         reference.activation_id == producer.activation_id && reference.route.source == *address,
     )?;
-    let raw: String = sqlx::query_scalar("SELECT state_json FROM engine_flow030_runs WHERE system_id=? AND invocation_id=? AND snapshot_id=? AND epoch=?")
-        .bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(&id.snapshot_id).bind(&id.epoch)
-        .fetch_optional(&mut *db).await?.ok_or(StoreError030::Authority)?;
-    let state: FlowState030 = serde_json::from_str(&raw)?;
+    let state = bound_failure_state(db, capture).await?;
     let plan: FlowPlan030 = serde_json::from_str(&capture.compiled_plan_json)?;
-    require(state.identity == *id)?;
-    let retained = state.plan_json.as_deref().ok_or(StoreError030::Authority)?;
-    require(same_flow_plan030(retained, &capture.compiled_plan_json)?)?;
     if state
         .groups
         .iter()
@@ -240,6 +234,34 @@ pub(crate) async fn verify_join_error_source_tx(
     require(failures == 1)
 }
 
+async fn bound_failure_state(
+    db: &mut SqliteConnection,
+    capture: &StartCapture030,
+) -> Verified<FlowState030> {
+    let id = &capture.identity;
+    let row = sqlx::query(
+        "SELECT state_json,plan_json FROM engine_flow030_runs
+         WHERE system_id=? AND invocation_id=? AND snapshot_id=? AND epoch=?",
+    )
+    .bind(&id.system_start_id)
+    .bind(&id.flow_invocation_id)
+    .bind(&id.snapshot_id)
+    .bind(&id.epoch)
+    .fetch_optional(db)
+    .await?
+    .ok_or(StoreError030::Authority)?;
+    let state: FlowState030 = serde_json::from_str(row.try_get("state_json")?)?;
+    require(
+        state.identity == *id
+            && state_plan_matches(
+                &state,
+                row.try_get("plan_json")?,
+                &capture.compiled_plan_json,
+            )?,
+    )?;
+    Ok(state)
+}
+
 /// Use the existing native failure effect and accepted event, including
 /// failures before a provider start. No authority is inferred from the code
 /// or activation phase alone.
@@ -251,17 +273,7 @@ pub(crate) async fn verify_native_failure_source_tx(
 ) -> Verified<bool> {
     let id = &capture.identity;
     require(owner.system_start_id == id.system_start_id)?;
-    let raw: String = sqlx::query_scalar("SELECT state_json FROM engine_flow030_runs WHERE system_id=? AND invocation_id=? AND snapshot_id=? AND epoch=?")
-        .bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(&id.snapshot_id).bind(&id.epoch)
-        .fetch_one(&mut *db).await?;
-    let state: FlowState030 = serde_json::from_str(&raw)?;
-    require(
-        state.identity == *id
-            && same_flow_plan030(
-                state.plan_json.as_deref().ok_or(StoreError030::Authority)?,
-                &capture.compiled_plan_json,
-            )?,
-    )?;
+    let state = bound_failure_state(db, capture).await?;
     let activations = state
         .activations
         .iter()
@@ -659,7 +671,8 @@ fn verify_failed_group_tx<'a>(
                     None => None,
                 };
                 let origin_event = original.as_ref().unwrap_or(&event);
-                let origin = PathFailureOrigin030::derive(origin_event, acts[0], state, error)?;
+                let origin =
+                    PathFailureOrigin030::derive(origin_event, acts[0], state, plan, error)?;
                 let address = step.as_ref().ok_or(StoreError030::Authority)?;
                 let declarations = plan
                     .steps

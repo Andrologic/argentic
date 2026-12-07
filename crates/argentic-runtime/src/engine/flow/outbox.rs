@@ -642,7 +642,10 @@ async fn claim_selected<'a>(
         })
         .await;
     let lease = host.start_lease().await?;
-    let admission = host.admission_lock().lock_owned().await;
+    let admission = host
+        .run_admission_lock(&id.system_start_id)
+        .lock_owned()
+        .await;
     // Even an empty queue is not a successful claim while a commit is unknown.
     // Retirement uses its separate opaque FlowControl, never this dispatcher.
     let owner = lease.owner(&id.system_start_id)?;

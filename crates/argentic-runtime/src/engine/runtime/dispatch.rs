@@ -40,7 +40,10 @@ pub(crate) async fn dispatch_source_route030(
     let attestor = RouteAttestor030::capture(host, owner).await?;
     let verifier = SqlRouteMaterialVerifier030::capture(host, owner).await?;
     let lease = host.start_lease().await?;
-    let gate = host.admission_lock().lock_owned().await;
+    let gate = host
+        .run_admission_lock(&owner.system_start_id)
+        .lock_owned()
+        .await;
     let mut pending = host.flow030().pending_route_source_commit(reference)?;
     let mut db = pool.acquire().await?;
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;

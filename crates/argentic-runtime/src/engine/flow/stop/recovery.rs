@@ -148,6 +148,10 @@ pub(crate) async fn interrupt_previous_runs030(pool: &SqlitePool) -> Result<()> 
 }
 
 /// Recover cleanup authority after exclusive reopening of a stopped 0.4 run.
+///
+/// Runs only at open, before any dispatcher exists: candidate rows are read
+/// before each run's shard is taken. A runtime caller must re-read them under
+/// the shard.
 pub(crate) async fn recover_pending_stops030(host: &HostState, pool: &SqlitePool) -> Result<()> {
     let rows = sqlx::query(
         "SELECT o.system_id,o.invocation_id,o.owner_epoch,o.generation,c.capture_json,s.request_json,
@@ -163,7 +167,9 @@ pub(crate) async fn recover_pending_stops030(host: &HostState, pool: &SqlitePool
     ).bind(flow040_contracts_json()?).fetch_all(pool).await?;
     for row in rows {
         let system_id: &str = row.try_get("system_id")?;
-        if let Err(error) = recover_stop(host, pool, &row, system_id).await {
+        let admission = host.run_admission_lock(system_id);
+        let _guard = admission.lock().await;
+        if let Err(error) = recover_stop(host, pool, &row, system_id, admission.clone()).await {
             if !matches!(error.code.as_str(), "CORRELATION" | "AUTHORITY") {
                 return Err(error);
             }
@@ -197,6 +203,7 @@ async fn recover_stop(
     pool: &SqlitePool,
     row: &SqliteRow,
     system_id: &str,
+    admission: Arc<tokio::sync::Mutex<()>>,
 ) -> Result<()> {
     // The originating Stop has a flow event; later aliases do not. Multiple
     // originating Stops leave cleanup authority ambiguous for the whole run.
@@ -220,7 +227,7 @@ async fn recover_stop(
         identity: capture.identity,
         owner,
         generation: stop_column(row, "generation")?,
-        admission: host.admission_lock().clone(),
+        admission,
     });
     let request: EngineStopRequest = serde_json::from_str(stop_column(row, "request_json")?)?;
     if request.system_start_id != system_id {
@@ -245,7 +252,7 @@ async fn recover_stop(
                 agent_instance_id: activation.instance_id.clone(),
             };
             if control
-                .settle_unadmitted(host.flow030(), pool, &work)
+                .settle_unadmitted_locked(host.flow030(), pool, &work)
                 .await?
                 .is_some()
             {
@@ -260,7 +267,9 @@ async fn recover_stop(
                         step.r#type == "approval" && Some(&step.address) == activation.step.as_ref()
                     })
             }) {
-                control.settle_reopened_approval(pool, work, stop).await?;
+                control
+                    .settle_reopened_approval_locked(pool, work, stop)
+                    .await?;
             }
         }
     }
@@ -268,13 +277,12 @@ async fn recover_stop(
 }
 
 impl FlowControl030 {
-    async fn settle_reopened_approval(
+    async fn settle_reopened_approval_locked(
         &self,
         pool: &SqlitePool,
         work: WorkRef030,
         stop: &str,
     ) -> Result<()> {
-        let _admission = self.admission.clone().lock_owned().await;
         let mut db = pool.acquire().await?;
         sqlx::query("PRAGMA synchronous=FULL")
             .execute(&mut *db)

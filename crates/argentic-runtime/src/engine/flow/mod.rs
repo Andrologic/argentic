@@ -178,10 +178,10 @@ impl FlowHost030 {
         self.controls.lock().unwrap().insert(
             identity.system_start_id.clone(),
             Arc::new(FlowControl030 {
+                admission: host.run_admission_lock(&owner.system_start_id),
                 owner,
                 identity,
                 generation: "generation".into(),
-                admission: host.admission_lock(),
             }),
         );
     }
@@ -874,7 +874,7 @@ impl FlowHost030 {
                 owner,
                 identity: identity.clone(),
                 generation: lease.generation().into(),
-                admission: host.admission_lock(),
+                admission: host.run_admission_lock(&identity.system_start_id),
             }),
         );
         Ok(())
@@ -1004,9 +1004,12 @@ async fn begin_run_inspection(
     if lease.owner(&owner.system_start_id)? != *owner {
         return Err(refused());
     }
-    // Keep the admission gate through the read snapshot, so a SQLite
-    // shared-cache reader cannot form an upgrade cycle with its writer.
-    let gate = host.admission_lock().lock_owned().await;
+    // Keep admission through the read snapshot to order it with this run's
+    // writes, and with all writes on single-gate (in-memory/embedded) hosts.
+    let gate = host
+        .run_admission_lock(&owner.system_start_id)
+        .lock_owned()
+        .await;
     let mut tx = pool.begin().await?;
     let raw: String =
         sqlx::query_scalar("SELECT capture_json FROM engine_start030_requests WHERE system_id=?")
@@ -1089,7 +1092,7 @@ pub(crate) use outbox::claim_next;
 pub(crate) use outbox::{
     claim_expected, claim_expected_stop_work, claim_expected_with_start_capacity, dispatch_eligible,
 };
-pub(crate) use ownership::{check_owner, Authority};
+pub(crate) use ownership::{check_owner, Authority, VerifiedCapture};
 
 #[cfg(test)]
 use stop::inspect_system_stop_request030;

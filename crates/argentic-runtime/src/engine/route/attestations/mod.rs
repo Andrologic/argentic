@@ -13,7 +13,7 @@ use crate::engine::flow::{
 };
 use crate::engine::host::{HostStartLease, HostState};
 use crate::engine::route::verifier::{
-    same_flow_plan030, unique_agent_work_event_tx, verify_join_error_source_tx,
+    state_plan_matches, unique_agent_work_event_tx, verify_join_error_source_tx,
     SqlRouteMaterialVerifier030,
 };
 use crate::persistence::{
@@ -296,7 +296,7 @@ impl RouteAttestor030 {
                 && self.owner.system_start_id == capture.identity.system_start_id,
         )?;
         let id = &capture.identity;
-        let row = sqlx::query("SELECT o.owner_epoch,o.generation,o.status,o.capture_sha256,s.capture_json,r.state_json FROM engine_flow030_owners o JOIN engine_start030_requests s ON s.system_id=o.system_id AND s.invocation_id=o.invocation_id AND s.snapshot_id=o.snapshot_id AND s.capture_epoch=o.capture_epoch JOIN engine_flow030_runs r ON r.system_id=o.system_id AND r.invocation_id=o.invocation_id WHERE o.system_id=? AND o.invocation_id=? AND o.snapshot_id=? AND o.capture_epoch=?")
+        let row = sqlx::query("SELECT o.owner_epoch,o.generation,o.status,o.capture_sha256,s.capture_json,r.state_json,r.plan_json FROM engine_flow030_owners o JOIN engine_start030_requests s ON s.system_id=o.system_id AND s.invocation_id=o.invocation_id AND s.snapshot_id=o.snapshot_id AND s.capture_epoch=o.capture_epoch JOIN engine_flow030_runs r ON r.system_id=o.system_id AND r.invocation_id=o.invocation_id WHERE o.system_id=? AND o.invocation_id=? AND o.snapshot_id=? AND o.capture_epoch=?")
             .bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(&id.snapshot_id).bind(&id.epoch)
             .fetch_optional(&mut *db).await?.ok_or_else(|| failure("AUTHORITY", "route", "Native route owner is absent"))?;
         let capture_json = serde_json::to_string(capture)?;
@@ -309,12 +309,9 @@ impl RouteAttestor030 {
         )?;
         let state: FlowState030 = serde_json::from_str(row.try_get("state_json")?)?;
         require(state.identity == *id && state.entered && !state.stopping)?;
-        let retained_plan = state
-            .plan_json
-            .as_deref()
-            .ok_or_else(|| failure("CORRELATION", "route", "Entered flow plan is absent"))?;
-        require(same_flow_plan030(
-            retained_plan,
+        require(state_plan_matches(
+            &state,
+            row.try_get("plan_json")?,
             &capture.compiled_plan_json,
         )?)?;
         let preparation = state

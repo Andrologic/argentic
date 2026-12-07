@@ -20,6 +20,7 @@ impl PathFailureOrigin030 {
         event: &Value,
         activation: &Activation030,
         state: &FlowState030,
+        plan: &FlowPlan030,
         error: &Failure030,
     ) -> Verified<Self> {
         if state
@@ -50,8 +51,6 @@ impl PathFailureOrigin030 {
             )?;
             return Ok(Self::Steer);
         }
-        let plan: crate::persistence::flow030::FlowPlan030 =
-            serde_json::from_str(state.plan_json.as_deref().ok_or(StoreError030::Authority)?)?;
         let step = plan
             .steps
             .iter()
@@ -422,5 +421,6 @@ pub(super) async fn verify_reduced_failure_tx(
                 .event_json = record.event_json.clone();
         }
     }
+    flow_store030::bind_recomputed_plan(&mut state, &retained, &capture.compiled_plan_json);
     require(found == 1 && state == retained)
 }

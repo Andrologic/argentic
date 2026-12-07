@@ -137,7 +137,10 @@ pub(crate) async fn apply_native_event(
         return Err(refused());
     }
     let lease = host.start_lease().await?;
-    let _admission = host.admission_lock().lock_owned().await;
+    let _admission = host
+        .run_admission_lock(&event.identity.system_start_id)
+        .lock_owned()
+        .await;
     // Cleanup under an unknown commit requires the retained opaque FlowControl.
     // A generic event cannot turn its variant into retirement authority.
     let mut db = pool.acquire().await?;
@@ -262,7 +265,10 @@ pub(crate) async fn reconcile_dispatch_events030(
     owner: &EngineOwner,
 ) -> Result<bool> {
     let lease = host.start_lease().await?;
-    let _admission = host.admission_lock().lock_owned().await;
+    let _admission = host
+        .run_admission_lock(&owner.system_start_id)
+        .lock_owned()
+        .await;
     reconcile_event_commits_locked030(host.flow030(), pool, &lease, owner).await
 }
 

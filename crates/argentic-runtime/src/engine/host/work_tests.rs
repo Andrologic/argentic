@@ -234,6 +234,7 @@ async fn fixture() -> (
         ready: AtomicBool::new(true),
         retired: Default::default(),
         owners: Mutex::new(BTreeMap::from([("system".into(), owner)])),
+        verified_captures: Default::default(),
     });
     let host = Arc::new(HostState::from_parts(
         Mutex::new(Some(OwnedHost {

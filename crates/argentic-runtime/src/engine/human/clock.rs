@@ -152,7 +152,10 @@ impl HumanBroker030 {
     pub(super) async fn event(&self, host: &HostState, event: Value) -> Result<()> {
         self.settle_pending_flow_clock(host).await?;
         let lease = host.start_lease().await?;
-        let _gate = host.admission_lock().lock_owned().await;
+        let _gate = host
+            .run_admission_lock(&self.identity.system_start_id)
+            .lock_owned()
+            .await;
         let mut connection = self.durable_connection().await?;
         let mut tx = connection.begin_with("BEGIN IMMEDIATE").await?;
         self.guard(&mut tx, &lease).await?;
@@ -171,7 +174,10 @@ impl HumanBroker030 {
     ) -> Result<Option<HostClockOutput030>> {
         let (input, mut segment) = {
             let lease = host.start_lease().await?;
-            let _gate = host.admission_lock().lock_owned().await;
+            let _gate = host
+                .run_admission_lock(&self.identity.system_start_id)
+                .lock_owned()
+                .await;
             let mut connection = self.durable_connection().await?;
             let mut tx = connection.begin_with("BEGIN IMMEDIATE").await?;
             self.guard(&mut tx, &lease).await?;
@@ -209,7 +215,10 @@ impl HumanBroker030 {
         #[cfg(test)]
         host.flow030().operator_test_yield("clock.evaluated").await;
         let lease = host.start_lease().await?;
-        let _gate = host.admission_lock().lock_owned().await;
+        let _gate = host
+            .run_admission_lock(&self.identity.system_start_id)
+            .lock_owned()
+            .await;
         let mut connection = self.durable_connection().await?;
         let mut tx = connection.begin_with("BEGIN IMMEDIATE").await?;
         let capture = self.guard(&mut tx, &lease).await?;

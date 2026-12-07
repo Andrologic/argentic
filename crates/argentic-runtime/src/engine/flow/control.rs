@@ -379,6 +379,17 @@ impl FlowControl030 {
         pool: &SqlitePool,
         work: &WorkRef030,
     ) -> Result<Option<Apply030>> {
+        let _admission = self.admission.clone().lock_owned().await;
+        self.settle_unadmitted_locked(runtime, pool, work).await
+    }
+
+    /// The caller holds this run's admission lock through settlement.
+    pub(super) async fn settle_unadmitted_locked(
+        &self,
+        runtime: &FlowHost030,
+        pool: &SqlitePool,
+        work: &WorkRef030,
+    ) -> Result<Option<Apply030>> {
         if !runtime
             .controls
             .lock()
@@ -388,7 +399,6 @@ impl FlowControl030 {
         {
             return Err(refused());
         }
-        let _admission = self.admission.clone().lock_owned().await;
         let mut db = pool.acquire().await?;
         sqlx::query("PRAGMA synchronous=FULL")
             .execute(&mut *db)

@@ -324,7 +324,11 @@ async fn native_no_admission_fixture(reason: &str) -> (tempfile::TempDir, PathBu
             },
         },
     };
-    let plan: FlowPlan030 = parse("plan", stopped.state.plan_json.as_deref().unwrap()).unwrap();
+    let plan_json: String = sqlx::query_scalar("SELECT plan_json FROM engine_flow030_runs")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    let plan: FlowPlan030 = parse("plan", &plan_json).unwrap();
     let transition = reduce(&plan, &stopped.state, &event).unwrap();
     persist_transition(&mut tx, &event, &transition).await;
     tx.commit().await.unwrap();

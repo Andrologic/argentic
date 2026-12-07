@@ -429,7 +429,10 @@ pub(crate) async fn emit_work_event030(
 ) -> Result<ProtocolDecision030> {
     let policies = PolicyLeases030::acquire(config, project_id).await?;
     let lease = host.start_lease().await?;
-    let gate = host.admission_lock().lock_owned().await;
+    let gate = host
+        .run_admission_lock(&attempt.identity().system_start_id)
+        .lock_owned()
+        .await;
     flow::reconcile_admission030(host.flow030(), pool, &lease, attempt.identity()).await?;
     let parent = format!(
         "flow030:{}:{}",

@@ -1082,7 +1082,7 @@ reader and harness-specific codes pass through unchanged.
 | `CAPTURE_CHANGED`, `SOURCE_UNAVAILABLE` | The approved capture changed or can no longer be read. |
 | `CODEX_OPT_IN_REQUIRED`, `HARNESS_OPT_IN_REQUIRED` | The named harness needs explicit operator consent. |
 | `CONFLICT` | A cursor or revision is stale, or an idempotency key already belongs to a different payload. Refresh stale pages or use a new key for a new submission. |
-| `DRAIN_FAILED` | Stdio exhausted its disconnect drain attempts and exits with status 1. Reopen the data directory and inspect retained runs. |
+| `DRAIN_FAILED` | Stdio reached the disconnect drain deadline or exhausted its hard-error retries and exits with status 1. Reopen the data directory and inspect retained runs. |
 | `CORRELATION` | The request, stored identities or evidence disagree. |
 | `DELIVERY_BUSY`, `RUN_CAPACITY`, `START_BUSY` | The configured backlog, active run count or concurrent Start limit was reached. |
 | `HOST_CAPABILITY`, `UNSUPPORTED`, `UNSUPPORTED_EDITION` | A requested capability, source or edition is outside native support. |
@@ -1198,12 +1198,13 @@ retirement after a Stop or shutdown waiter deadline. Once shutdown starts,
 admissions stay closed and physical owners stay attached while drainage
 is in progress. On disconnect, the host refreshes the active run inventory if a
 concurrent Start changes it. Three successive inventory changes report
-`SHUTDOWN_ACTIVITY_UNSTABLE`. The CLI allows up to 10 seconds per attempt and keeps retrying attempts that
-only time out, since retirement can wait on engine deadlines such as a 60 s
-remote MCP call, for at most five minutes in total. After a hard error it
-retries twice, after 250 milliseconds and then one second. Retry errors
-carry `retryingDrain: true`. If all attempts fail, it emits a final
-`DRAIN_FAILED` record with `retryingDrain: false` and exits with status 1.
+`SHUTDOWN_ACTIVITY_UNSTABLE`. The CLI allows up to 10 seconds per attempt.
+It retries timeouts because retirement can wait on engine deadlines such as a
+60 s remote MCP call. After the first hard error it waits 250 milliseconds
+before retrying, and after the second it waits one second. Retry errors carry
+`retryingDrain: true`. At the five-minute deadline or after the third hard
+error, the CLI emits a final `DRAIN_FAILED` record with the cause and
+`retryingDrain: false`, then exits with status 1.
 Reopen the directory to fence old owners and inspect interrupted or
 uncertain work. Further Ctrl-C and Unix SIGTERM signals leave the bounded
 drain in progress.
@@ -1358,7 +1359,9 @@ committed Stop keeps its existing recovery rules.
 opens a new engine-only database or validates and upgrades an existing
 standalone database before fencing earlier owners. `sqlite::memory()` uses
 the same migration sequence in an independent in-memory pool with
-database-level locks.
+database-level locks. The bundled SQLite `memdb` VFS defaults to a 1 GiB limit
+per database. Writes that exceed it fail with `SQLITE_FULL`, reported by the
+runtime as `STORAGE`.
 Application-owned pools and Macro keep their own schema lifecycle.
 
 After a crash, an ordinary unfinished 0.4.0 run reports
@@ -1532,6 +1535,49 @@ DROP TABLE IF EXISTS engine_flow030_clock_deltas_v1;
 COMMIT;
 ```
 
+### Compiled plan storage and rollback
+
+The compiled plan stays in the run's immutable `plan_json` column and its
+Start capture. New transitions store `planSha256` in the reducer state.
+The first accepted transition on a legacy run checks its inline `planJson`
+against the compiled plan and replaces it with the digest in the same commit
+as the event and outbox. There is no bulk rewrite. A transition during
+recovery follows the same rule. Replay accepts both layouts and checks the
+plan against the Start capture before comparing the recomputed state with
+the stored state.
+
+Back up the private data directory with the host stopped before upgrading.
+To downgrade, stop the new host and check whether it has written any
+digest-bound state.
+
+```sql
+SELECT COUNT(*) FROM engine_flow030_runs
+WHERE json_type(state_json, '$.planSha256') IS NOT NULL;
+```
+
+A zero count means the plan layout needs no rollback. If the count is
+nonzero, restore the pre-upgrade backup before opening with an earlier host.
+The older host requires the exact reducer-encoded inline plan. Restoring the
+backup also restores its earlier journal position. Apply the journal table
+checks above if the target host predates those tables.
+
+### Admission and durability
+
+Standalone WAL storage maps each run to one of 64 admission locks. A run
+holds its lock through transaction acknowledgment and any native handoff.
+Stop, Stop recovery, operator transitions, deliver, clock decisions, and work
+admission all use that same lock. Two runs on different shards can proceed independently
+when SQLite's writer is available. Start keeps the host-wide admission lock
+for request readback and capacity reservations, and SQLite enforces global
+Start entry identity. Shutdown locks Start admission, then the host-wide
+lock and all shards in index order for its consent snapshot. Retirement also
+drains generation leases before fencing the owners. In-memory pools use one
+admission lock to order native read snapshots and writes.
+
+SQLite commits still use `synchronous=FULL`. Each transition acknowledges
+its own commit before effects become claimable. WAL readers can overlap
+run-local work, while SQLite serializes the write transactions.
+
 ## Observation benchmark
 
 The report uses a file-backed SQLite WAL with 1,000 synthetic inventory rows
@@ -1593,6 +1639,28 @@ ticks twice, and retires each work. Near work 100 the median fell from
 105.81 ms to 0.26 ms. Near work 500 it was 0.50 ms. The legacy layout hit
 `INPUT_LIMIT` after 146 completed works and 586 decisions. The checkpoint
 layout completed 520 works and 2,080 decisions.
+
+The flow transition report adds seven appends after 4,000 retained events
+with a roughly 512 KiB plan. It reports the median commit time and the
+persisted plan and state sizes. The admission report averages 200 warm
+owner checks, measures seven deliveries into one run, and reports total
+deliveries per second across eight runs. A mock provider holds the active
+turn in each run, so the measurement covers delivery admission and queueing.
+
+Three paired release runs on the shared Linux ARM64 host used `db45f16` as
+the baseline. The table shows the median of the three reports.
+
+| Operation | Baseline | Updated |
+| --- | ---: | ---: |
+| Append at 4,000 events with a 512 KiB plan | 12.46 ms | 6.89 ms |
+| Warm owner check | 708 µs | 307 µs |
+| External delivery | 57.50 ms | 16.96 ms |
+| Eight-run throughput | 37.35 deliveries/s | 70.35 deliveries/s |
+
+The large-plan fixture's state dropped from 526,515 to 498 bytes. The
+observation fixture with 1,500 activations measured 15.25 ms before and
+14.74 ms after for the median append. Concurrent disk activity varied
+between runs, especially for single-delivery latency.
 
 ```sh
 cargo test --locked --manifest-path crates/argentic-runtime/Cargo.toml \

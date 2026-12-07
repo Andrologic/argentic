@@ -119,7 +119,7 @@ pub fn reduce(
     state: &FlowState030,
     event: &FlowEvent030,
 ) -> Result<FlowTransition030> {
-    reduce_state(plan, Cow::Borrowed(state), event)
+    reduce_state(plan, Cow::Borrowed(state), event, true)
 }
 
 /// Reduce a projection that the transaction loaded exclusively for this event.
@@ -129,13 +129,24 @@ pub fn reduce_owned(
     state: FlowState030,
     event: &FlowEvent030,
 ) -> Result<FlowTransition030> {
-    reduce_state(plan, Cow::Owned(state), event)
+    reduce_state(plan, Cow::Owned(state), event, true)
+}
+
+/// Reduce a projection whose host binds the immutable plan separately. Check
+/// the legacy inline plan on the first write that removes it.
+pub fn reduce_owned_detached(
+    plan: &FlowPlan030,
+    state: FlowState030,
+    event: &FlowEvent030,
+) -> Result<FlowTransition030> {
+    reduce_state(plan, Cow::Owned(state), event, false)
 }
 
 fn reduce_state(
     plan: &FlowPlan030,
     state: Cow<'_, FlowState030>,
     event: &FlowEvent030,
+    embed_plan: bool,
 ) -> Result<FlowTransition030> {
     if state.identity != event.identity || event.event_id.is_empty() {
         return Err(FlowInputError030::Identity);
@@ -154,8 +165,8 @@ fn reduce_state(
             }
         }
     }
-    let plan_json = encoded(plan);
-    if state.plan_json.as_ref().is_some_and(|p| p != &plan_json) {
+    let plan_json = (embed_plan || state.plan_json.is_some()).then(|| encoded(plan));
+    if state.plan_json.is_some() && state.plan_json != plan_json {
         return Err(FlowInputError030::Identity);
     }
     let event_json = encoded(event);
@@ -188,7 +199,10 @@ fn reduce_state(
         effects: vec![],
         reassembling_queues: BTreeSet::new(),
     };
-    engine.state.plan_json = Some(plan_json);
+    engine.state.plan_json = if embed_plan { plan_json } else { None };
+    if embed_plan {
+        engine.state.plan_sha256 = None;
+    }
     engine.state.revision = revision;
     engine.state.last_event_id = Some(event.event_id.clone());
     engine.apply(&event.kind)?;

@@ -171,7 +171,10 @@ pub(crate) async fn execute(
 ) -> Result<Value> {
     let policies = PolicyLeases030::acquire(config, project).await?;
     let lease = host.start_lease().await?;
-    let gate = host.admission_lock().lock_owned().await;
+    let gate = host
+        .run_admission_lock(&attempt.identity().system_start_id)
+        .lock_owned()
+        .await;
     let parent = format!(
         "flow030:{}:{}",
         attempt.identity().system_start_id,
