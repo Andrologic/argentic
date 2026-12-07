@@ -529,9 +529,48 @@ async fn unknown_window_preserves_output_and_compacts_only_on_rejection() {
         if rejected {
             assert_eq!(requests[1].max_output, 4096);
             assert_eq!(requests[1].messages, original);
+            assert_eq!(requests[2].max_output, 16_384);
             assert!(matches!(&requests[2].messages[3],
                 Message::Tool { content, .. } if content.ends_with("[truncated]")));
         }
+    }
+}
+
+#[tokio::test]
+async fn context_rejections_without_input_counts_cap_only_the_retry() {
+    for error in [
+        ProviderError::ContextWindowExceeded,
+        ProviderError::ContextBudgetExceeded {
+            window: 65_536,
+            input: None,
+            requested: 16_384,
+        },
+    ] {
+        let (_, script, harness) = fixture(
+            [
+                vec![call("read", "list", "{}"), finish(Finish::ToolCalls)],
+                vec![finish(Finish::Stop)],
+            ],
+            json!({}),
+        );
+        script
+            .open_errors
+            .lock()
+            .unwrap()
+            .insert(1, (DeliveryStatus::NotDelivered, error));
+        let (_, inbox) = mpsc::channel(1);
+        let report = harness
+            .run(work(false), &(), inbox, CancellationToken::new())
+            .await;
+        assert!(report.outcome.is_ok(), "{:?}", report.outcome);
+        let requests = script.requests.lock().unwrap();
+        assert_eq!(
+            requests
+                .iter()
+                .map(|request| request.max_output)
+                .collect::<Vec<_>>(),
+            [16_384, 4_096, 16_384],
+        );
     }
 }
 

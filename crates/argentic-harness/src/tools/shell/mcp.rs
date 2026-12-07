@@ -2,9 +2,9 @@
 use super::{linux, proxy::Proxy, workspace, Filesystem, Mount};
 use crate::{
     config::{Settings, ShellSettings},
-    policy::{Action, Effect, Policy},
+    policy::Policy,
     providers::ToolCall,
-    tools::{Registry, ShellNetwork, SHELL_NETWORK_PATTERN},
+    tools::{ignore::IgnoreFiles, Registry, ShellNetwork, SHELL_NETWORK_PATTERN},
 };
 use futures::future::BoxFuture;
 use std::{
@@ -208,14 +208,7 @@ impl Registry {
                         limits: &limits,
                         cancel,
                     },
-                    |relative| {
-                        let path = root.path.join(relative);
-                        self.path_effect(root, Action::Read, &path) == Effect::Allow
-                            && live.iter().all(|policy| {
-                                policy.path_effect(Action::Read, &path, self.base_zone(&path))
-                                    == Effect::Allow
-                            })
-                    },
+                    IgnoreFiles::new(self, root, live, cancel),
                 )
             })
             .collect::<io::Result<Vec<_>>>()?;

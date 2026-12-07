@@ -44,6 +44,7 @@ const DEFAULTS: &[(&str, u32)] = &[
     ("maxParallelReads", 4),
     ("maxTurnMs", 600_000),
     ("maxTurnBytes", 16 * 1024 * 1024),
+    ("shellGit", 1),
     ("shellStageEntries", 50_000),
     ("shellStageMiB", 512),
     ("shellStageFileMiB", 32),
@@ -75,6 +76,8 @@ const SHELL_EXCLUDES: &[&str] = &[
     allow(dead_code, reason = "Only supported shell sandboxes read these limits")
 )]
 pub(crate) struct ShellSettings {
+    #[cfg(target_os = "linux")]
+    pub git: bool,
     pub stage_entries: usize,
     pub stage_bytes: u64,
     pub stage_file_bytes: u64,
@@ -144,34 +147,27 @@ impl Settings {
                 }
             }
             if let Some(excludes) = data["shellExcludes"].as_array() {
-                for pattern in excludes.iter().filter_map(Value::as_str) {
-                    if pattern.is_empty()
-                        || pattern.starts_with(['!', '#'])
-                        || pattern.contains(['\n', '\r'])
-                    {
-                        return Err(format!(
-                            "{layer:?}: shellExcludes requires exclusion patterns"
-                        ));
-                    }
-                    let mut matcher = ignore::gitignore::GitignoreBuilder::new("");
-                    matcher
-                        .add_line(None, pattern)
-                        .map_err(|error| format!("{layer:?}: shellExcludes: {error}"))?;
-                    settings.shell_excludes.push(pattern.to_owned());
-                }
+                settings
+                    .shell_excludes
+                    .extend(excludes.iter().filter_map(Value::as_str).map(str::to_owned));
+                crate::tools::ignore::shell_exclusions(&settings.shell_excludes)
+                    .map_err(|error| format!("{layer:?}: {error}"))?;
             }
             for &(key, default) in DEFAULTS {
                 if let Some(value) = data.get(key) {
-                    // Integer-valued decimals are permitted by AgSDL.
-                    let number = value
-                        .as_f64()
-                        .filter(|number| (0.0..=f64::from(u32::MAX)).contains(number))
-                        .ok_or_else(|| {
-                            format!("{layer:?}: {key} must fit in an unsigned 32-bit integer")
-                        })?;
-                    let value = number as u32;
+                    let value = if key == "shellGit" {
+                        u32::from(value == true)
+                    } else {
+                        // Integer-valued decimals are permitted by AgSDL.
+                        value
+                            .as_f64()
+                            .filter(|number| (0.0..=f64::from(u32::MAX)).contains(number))
+                            .ok_or_else(|| {
+                                format!("{layer:?}: {key} must fit in an unsigned 32-bit integer")
+                            })? as u32
+                    };
                     let inherited = settings.get(key).map_or(default, |(value, _)| value);
-                    if value == 0 && key != "cancelGraceMs" {
+                    if value == 0 && !matches!(key, "cancelGraceMs" | "shellGit") {
                         return Err(format!("{layer:?}: {key} must be positive"));
                     }
                     if (layer == Layer::Project
@@ -190,6 +186,8 @@ impl Settings {
     pub(crate) fn shell(&self) -> ShellSettings {
         let mib = |key| u64::from(self.limit(key)) * 1024 * 1024;
         ShellSettings {
+            #[cfg(target_os = "linux")]
+            git: self.limit("shellGit") != 0,
             stage_entries: self.limit("shellStageEntries") as usize,
             stage_bytes: mib("shellStageMiB"),
             stage_file_bytes: mib("shellStageFileMiB"),
