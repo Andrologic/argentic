@@ -112,6 +112,21 @@ fn host_message(raw: &Value, document: &Object, budget: &SourceBudget) -> Result
         result => result,
     }
 }
+
+pub(crate) fn delivery_valid(
+    document_json: &str,
+    message_json: &str,
+    budget: &SourceBudget,
+) -> Result<bool, Error> {
+    budget
+        .json_input(document_json.as_bytes(), "/document")
+        .map_err(limit_error)?;
+    let document = exact::decode(document_json)?;
+    let document = exact::record(Some(&document), "")?;
+    Ok(host_message(&s(message_json), document, budget)?
+        .get("valid")
+        .truthy())
+}
 fn encode(
     mut result: Value,
     registry: &Value,

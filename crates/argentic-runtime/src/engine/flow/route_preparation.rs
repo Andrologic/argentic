@@ -212,7 +212,10 @@ pub(crate) async fn capture_route_preparation<V: RouteMaterialVerifier030>(
     verifier: &V,
 ) -> Result<CapturedRoutePreparation030> {
     let lease = host.start_lease().await?;
-    let _admission = host.admission_lock().lock_owned().await;
+    let _admission = host
+        .run_admission_lock(&owner.system_start_id)
+        .lock_owned()
+        .await;
     if lease.owner(&owner.system_start_id)? != *owner
         || reference.identity.system_start_id != owner.system_start_id
     {
@@ -225,7 +228,7 @@ pub(crate) async fn capture_route_preparation<V: RouteMaterialVerifier030>(
         owner: owner.clone(),
     };
     let mut db = pool.acquire().await?;
-    let mut tx = db.begin().await?;
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
     let capture = route_capture_tx(&mut tx, &authority, &reference.identity).await?;
     let state = flow_store030::read_state_tx(&mut tx, &authority, &reference.identity)
         .await
@@ -415,7 +418,10 @@ pub(crate) async fn apply_route_preparation<V: RouteMaterialVerifier030>(
 ) -> Result<Apply030> {
     let (prepared, provenance) = route_prepared_result(job, result_json)?;
     let lease = host.start_lease().await?;
-    let _admission = host.admission_lock().lock_owned().await;
+    let _admission = host
+        .run_admission_lock(&job.owner.system_start_id)
+        .lock_owned()
+        .await;
     if lease.generation() != job.generation || lease.owner(&job.owner.system_start_id)? != job.owner
     {
         return Err(refused());

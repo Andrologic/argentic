@@ -88,7 +88,7 @@ impl CallAuthority030 for NativeCallAuthority030<'_> {
         &self.host.flow030().call_commits
     }
     fn admission_lock(&self) -> Arc<Mutex<()>> {
-        self.host.admission_lock()
+        self.host.run_admission_lock(&self.owner.system_start_id)
     }
     fn qualify_tx<'a>(
         &'a self,

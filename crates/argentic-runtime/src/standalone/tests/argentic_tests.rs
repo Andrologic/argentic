@@ -1,6 +1,6 @@
 use super::*;
 #[path = "../../../tests/support/mock_chat.rs"]
-mod mock_chat;
+pub(super) mod mock_chat;
 use crate::harness::ArgenticConfig030;
 use axum::{body::Body, http::StatusCode};
 use futures::StreamExt;
@@ -24,6 +24,7 @@ async fn open(f: &Fixture, memory: bool) -> Host {
     if memory {
         host.pool.close().await;
         host.pool = crate::sqlite::memory().await.unwrap();
+        host.engine = Engine::new();
     }
     host
 }

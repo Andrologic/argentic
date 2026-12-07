@@ -168,9 +168,9 @@ pub(crate) async fn recover_pending_stops030(host: &HostState, pool: &SqlitePool
         };
         let control = Arc::new(FlowControl030 {
             identity: capture.identity,
+            admission: host.run_admission_lock(&owner.system_start_id),
             owner,
             generation: row.try_get("generation")?,
-            admission: host.admission_lock().clone(),
         });
         let request: EngineStopRequest = serde_json::from_str(row.try_get("request_json")?)?;
         let mut db = pool.acquire().await?;

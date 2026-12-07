@@ -184,23 +184,9 @@ pub(crate) async fn deliver030(
             "External messages require an agent in a document without a flow",
         ));
     }
-    let mut registry: Value = serde_json::from_str(&capture.registry_json)?;
-    registry["deliveryInput"] =
-        json!({"agentName":request.agent_name,"messageJson":request.message_json});
-    let receipt = host
-        .compile(
-            capture.source.clone(),
-            capture.authored_source,
-            registry.to_string(),
-            argentic_core::calculation::default_available_harnesses(),
-        )
-        .await?;
-    let validation: Value = serde_json::from_str(&receipt.result_json)?;
-    if receipt.generation != lease.generation()
-        || validation
-            .pointer("/deliveryValidation/valid")
-            .and_then(Value::as_bool)
-            != Some(true)
+    if !lease
+        .validate_delivery(plan.document_json, request.message_json.clone())
+        .await?
     {
         return Err(failure(
             "INPUT_CONSTRAINT",
@@ -252,7 +238,10 @@ pub(crate) async fn deliver030(
     host.flow030()
         .operator_test_yield("delivery.admission")
         .await;
-    let _admission = host.admission_lock().lock_owned().await;
+    let _admission = host
+        .run_admission_lock(&request.scope.system_start_id)
+        .lock_owned()
+        .await;
     let authority = Authority {
         runtime: host.flow030(),
         lease: &lease,
@@ -332,7 +321,12 @@ pub(crate) async fn deliver030(
         &lease,
         tx,
         &event,
-        broker.as_deref().map(|broker| (broker, &state)),
+        // Deliver can release a hold but only an operator transition creates
+        // one. With no existing hold there is no clock change to reserve.
+        broker
+            .as_deref()
+            .filter(|_| !state.operator_holds.is_empty())
+            .map(|broker| (broker, &state)),
     )
     .await?;
     host.flow030()

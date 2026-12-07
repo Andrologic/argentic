@@ -491,7 +491,10 @@ fn remote_tool_admission(
                 let authority = NativeCallAuthority030::capture(&host, &owner).await?;
                 let policy = lock_call_policy(&config, &project_id).await?;
                 require_current_call_policy(&policy.0, &policy.1)?;
-                let gate = host.admission_lock().lock_owned().await;
+                let gate = host
+                    .run_admission_lock(&owner.system_start_id)
+                    .lock_owned()
+                    .await;
                 let mut tx = pool.begin().await?;
                 crate::persistence::call_protocol030::admit_remote_tool_tx(
                     &mut tx, &authority, &attempt,

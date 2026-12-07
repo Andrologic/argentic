@@ -277,6 +277,7 @@ async fn exercise_handoff(mode: u8) {
         ready: AtomicBool::new(true),
         retired: Default::default(),
         owners: Mutex::new(BTreeMap::from([("system".into(), owner.clone())])),
+        verified_captures: Default::default(),
     });
     let host = HostState::from_parts(
         Mutex::new(Some(OwnedHost {

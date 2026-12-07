@@ -42,6 +42,16 @@ fn syntax(e: native::SyntaxError) -> Failure {
 /// Native harness and adapter pairs available to the compiling host.
 pub type AvailableHarnesses = std::collections::BTreeMap<String, String>;
 
+/// Validate a host message against an authenticated, already compiled document.
+/// The caller checks the delivery target and holds the run's native authority.
+pub fn validate_delivery(document_json: &str, message_json: &str) -> Result<bool, Failure> {
+    Ok(compile::host::delivery_valid(
+        document_json,
+        message_json,
+        &crate::SourceBudget::default(),
+    )?)
+}
+
 pub fn default_available_harnesses() -> AvailableHarnesses {
     AvailableHarnesses::from([("codex".into(), "codex-app-server-v1".into())])
 }

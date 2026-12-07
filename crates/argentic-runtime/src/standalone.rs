@@ -809,7 +809,14 @@ impl Host {
         let pool = crate::sqlite::open_standalone(&data.join("engine.sqlite")).await?;
         crate::sqlite::prepare_human_observation(&pool).await?;
         api::interrupt_previous_runs(&pool).await?;
-        let engine = Engine::new();
+        let journal_mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+            .fetch_one(&pool)
+            .await?;
+        let engine = if journal_mode == "wal" {
+            Engine::new_wal()
+        } else {
+            Engine::new()
+        };
         crate::agsdl_host_flow030::recover_pending_stops030(&engine, &pool).await?;
         let policies = Policies(Arc::new(RwLock::new(inputs)));
         let context = HostContext::new(data, Arc::new(policies.clone()));

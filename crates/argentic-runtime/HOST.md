@@ -1452,6 +1452,49 @@ DROP TABLE IF EXISTS engine_flow030_clock_deltas_v1;
 COMMIT;
 ```
 
+### Compiled plan storage and rollback
+
+The compiled plan stays in the run's immutable `plan_json` column and its
+Start capture. New transitions store `planSha256` in the reducer state.
+The first accepted transition on a legacy run checks its inline `planJson`
+against the compiled plan and replaces it with the digest in the same commit
+as the event and outbox. There is no bulk rewrite. A transition during
+recovery follows the same rule. Replay accepts both layouts and checks the
+plan against the Start capture before comparing the recomputed state with
+the stored state.
+
+Back up the private data directory with the host stopped before upgrading.
+To downgrade, stop the new host and check whether it has written any
+digest-bound state.
+
+```sql
+SELECT COUNT(*) FROM engine_flow030_runs
+WHERE json_type(state_json, '$.planSha256') IS NOT NULL;
+```
+
+A zero count means the plan layout needs no rollback. If the count is
+nonzero, restore the pre-upgrade backup before opening with an earlier host.
+The older host requires the exact reducer-encoded inline plan. Restoring the
+backup also restores its earlier journal position. Apply the journal table
+checks above if the target host predates those tables.
+
+### Admission and durability
+
+Standalone WAL storage maps each run to one of 64 admission locks. A run
+holds its lock through transaction acknowledgment and any native handoff.
+Stop, operator transitions, deliver, clock decisions, and work admission all
+use that same lock. Two runs on different shards can proceed independently
+when SQLite's writer is available. Start keeps the host-wide admission lock
+for request readback and capacity reservations, and SQLite enforces global
+Start entry identity. Shutdown locks Start admission, then the host-wide
+lock and all shards in index order for its consent snapshot. Retirement also
+drains generation leases before fencing the owners. Shared-cache in-memory
+storage uses one admission lock for reads and writes.
+
+SQLite commits still use `synchronous=FULL`. Each transition acknowledges
+its own commit before effects become claimable. WAL readers can overlap
+run-local work, while SQLite serializes the write transactions.
+
 ## Observation benchmark
 
 The report uses a file-backed SQLite WAL with 1,000 synthetic inventory rows
@@ -1513,6 +1556,28 @@ ticks twice, and retires each work. Near work 100 the median fell from
 105.81 ms to 0.26 ms. Near work 500 it was 0.50 ms. The legacy layout hit
 `INPUT_LIMIT` after 146 completed works and 586 decisions. The checkpoint
 layout completed 520 works and 2,080 decisions.
+
+The flow transition report adds seven appends after 4,000 retained events
+with a roughly 512 KiB plan. It reports the median commit time and the
+persisted plan and state sizes. The admission report averages 200 warm
+owner checks, measures seven deliveries into one run, and reports total
+deliveries per second across eight runs. A mock provider holds the active
+turn in each run, so the measurement covers delivery admission and queueing.
+
+Three paired release runs on the shared Linux ARM64 host used `db45f16` as
+the baseline. The table shows the median of the three reports.
+
+| Operation | Baseline | Updated |
+| --- | ---: | ---: |
+| Append at 4,000 events with a 512 KiB plan | 12.46 ms | 6.89 ms |
+| Warm owner check | 708 µs | 307 µs |
+| External delivery | 57.50 ms | 16.96 ms |
+| Eight-run throughput | 37.35 deliveries/s | 70.35 deliveries/s |
+
+The large-plan fixture's state dropped from 526,515 to 498 bytes. The
+observation fixture with 1,500 activations measured 15.25 ms before and
+14.74 ms after for the median append. Concurrent disk activity varied
+between runs, especially for single-delivery latency.
 
 ```sh
 cargo test --locked --manifest-path crates/argentic-runtime/Cargo.toml \

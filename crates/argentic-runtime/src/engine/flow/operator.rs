@@ -93,7 +93,7 @@ pub(crate) async fn control(
     }
     #[cfg(test)]
     runtime.operator_test_yield("operator.admission").await;
-    let _admission = host.admission_lock().lock_owned().await;
+    let _admission = host.run_admission_lock(system).lock_owned().await;
     let authority = Authority {
         runtime,
         lease: &lease,
@@ -277,7 +277,8 @@ impl AgentOperator030 {
     }
 
     pub(crate) fn admission_lock(&self) -> Arc<tokio::sync::Mutex<()>> {
-        self.host.admission_lock()
+        self.host
+            .run_admission_lock(&self.attempt.identity().system_start_id)
     }
 
     pub(crate) fn new(
@@ -300,7 +301,11 @@ impl AgentOperator030 {
     /// The guard is released before waiting for the server's response.
     pub async fn admit_turn(&self) -> Result<Option<OwnedMutexGuard<()>>> {
         let lease = self.host.start_lease().await?;
-        let guard = self.host.admission_lock().lock_owned().await;
+        let guard = self
+            .host
+            .run_admission_lock(&self.attempt.identity().system_start_id)
+            .lock_owned()
+            .await;
         reconcile_admission030(
             self.host.flow030(),
             &self.pool,
@@ -394,7 +399,10 @@ impl AgentOperator030 {
         let host = &self.host;
         let runtime = host.flow030();
         let lease = host.start_lease().await?;
-        let _admission = host.admission_lock().lock_owned().await;
+        let _admission = host
+            .run_admission_lock(&self.attempt.identity().system_start_id)
+            .lock_owned()
+            .await;
         let authority = Authority {
             runtime,
             lease: &lease,

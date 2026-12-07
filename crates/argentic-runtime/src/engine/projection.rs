@@ -225,6 +225,9 @@ pub(crate) async fn read(
         || row.try_get::<String, _>("snapshot_id")? != capture.identity.snapshot_id
         || row.try_get::<String, _>("epoch")? != capture.identity.epoch
         || row.try_get::<&str, _>("plan_json")? != capture.compiled_plan_json
+        || state.plan_sha256.as_ref().is_some_and(|digest| {
+            digest != &crate::source::sha256(capture.compiled_plan_json.as_bytes())
+        })
         || query
             .snapshot_id
             .as_ref()

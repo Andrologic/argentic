@@ -587,7 +587,9 @@ async fn linux_mcp_stdio_stop_cancels_snapshot_staging() {
     // Other host operations can hold the admission gate for a few
     // milliseconds. Staging itself must not hold it: once the gate is free,
     // the copy must still be in progress and no server may have started.
-    let gate = host.engine.admission_lock();
+    let gate = host
+        .engine
+        .run_admission_lock(&run.receipt.identity.system_start_id);
     let guard = tokio::time::timeout(Duration::from_secs(1), gate.lock())
         .await
         .expect("snapshot staging held the Stop admission gate");

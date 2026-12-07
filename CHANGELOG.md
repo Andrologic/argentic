@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Flow transitions keep a plan digest in run state and read the compiled plan
+  from the immutable capture. Delivery validates messages against that plan.
+  Standalone WAL storage isolates run admission by shard and retains FULL sync.
+  See the plan migration and rollback checks in [HOST.md](crates/argentic-runtime/HOST.md).
 - Rust integration API migration. `Engine::compile_document` and its
   harness-aware counterpart take a `CompileRegistry`. Use the corresponding
   `compile_document_json*` method to pass existing encoded registry input.

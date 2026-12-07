@@ -14,6 +14,12 @@ use crate::persistence::{
 use serde_json::{json, Value};
 use sqlx::{Row, SqliteConnection};
 
+pub(crate) struct VerifiedCapture {
+    pub(crate) raw: String,
+    pub(crate) sha256: String,
+    pub(crate) plan: String,
+}
+
 pub(crate) async fn check_owner(
     db: &mut SqliteConnection,
     lease: &HostStartLease,
@@ -21,6 +27,41 @@ pub(crate) async fn check_owner(
     creating: Option<&StartCapture030>,
 ) -> std::result::Result<EngineOwner, StoreError030> {
     lease.ensure_live().map_err(|_| StoreError030::Authority)?;
+    if creating.is_none() {
+        if let Some(verified) = lease.verified_capture(&identity.system_start_id) {
+            let owner = lease
+                .owner(&identity.system_start_id)
+                .map_err(|_| StoreError030::Authority)?;
+            // Compare the exact verified bytes in SQLite. An owner row alone
+            // cannot prove that the capture or the separately stored plan
+            // still matches what this generation verified.
+            let matches: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM engine_flow030_owners o
+                 JOIN engine_start030_requests s USING(system_id,invocation_id)
+                 JOIN engine_flow030_runs r USING(system_id,invocation_id)
+                 WHERE o.system_id=? AND o.invocation_id=? AND o.snapshot_id=?
+                 AND o.capture_epoch=? AND o.owner_epoch=? AND o.generation=? AND o.status='live'
+                 AND o.capture_sha256=? AND s.capture_json=? AND r.plan_json=?
+                 AND r.snapshot_id=o.snapshot_id AND r.epoch=o.capture_epoch)",
+            )
+            .bind(&identity.system_start_id)
+            .bind(&identity.flow_invocation_id)
+            .bind(&identity.snapshot_id)
+            .bind(&identity.epoch)
+            .bind(&owner.owner_epoch)
+            .bind(lease.generation())
+            .bind(&verified.sha256)
+            .bind(&verified.raw)
+            .bind(&verified.plan)
+            .fetch_one(&mut *db)
+            .await?;
+            if !matches {
+                return Err(StoreError030::Authority);
+            }
+            lease.ensure_live().map_err(|_| StoreError030::Authority)?;
+            return Ok(owner);
+        }
+    }
     let row = sqlx::query("SELECT invocation_id,snapshot_id,capture_epoch,owner_epoch,generation,status,capture_sha256 FROM engine_flow030_owners WHERE system_id=?")
         .bind(&identity.system_start_id).fetch_optional(&mut *db).await?
         .ok_or(StoreError030::Missing)?;
@@ -43,7 +84,7 @@ pub(crate) async fn check_owner(
     .bind(&identity.flow_invocation_id)
     .fetch_optional(&mut *db)
     .await?;
-    let capture: StartCapture030 = match retained {
+    let capture: StartCapture030 = match retained.as_deref() {
         Some(raw) => {
             // The final Start check runs after INSERT but before begin_commit
             // retains its owner in memory. Only this exact native capture may
@@ -67,18 +108,44 @@ pub(crate) async fn check_owner(
                     return Err(StoreError030::Authority);
                 }
             }
-            serde_json::from_str(&raw)?
+            serde_json::from_str(raw)?
         }
         None => creating
             .filter(|c| c.identity == *identity)
             .cloned()
             .ok_or(StoreError030::Authority)?,
     };
+    let sha256: String = row.try_get("capture_sha256")?;
     if capture.identity != *identity
-        || digest(&capture).map_err(|_| StoreError030::Authority)?
-            != row.try_get::<String, _>("capture_sha256")?
+        || digest(&capture).map_err(|_| StoreError030::Authority)? != sha256
     {
         return Err(StoreError030::Authority);
+    }
+    if let Some(raw) = retained {
+        let matches: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM engine_flow030_runs
+             WHERE system_id=? AND invocation_id=? AND snapshot_id=? AND epoch=? AND plan_json=?)",
+        )
+        .bind(&identity.system_start_id)
+        .bind(&identity.flow_invocation_id)
+        .bind(&identity.snapshot_id)
+        .bind(&identity.epoch)
+        .bind(&capture.compiled_plan_json)
+        .fetch_one(&mut *db)
+        .await?;
+        if !matches {
+            return Err(StoreError030::Authority);
+        }
+        if creating.is_none() {
+            lease.cache_verified_capture(
+                &identity.system_start_id,
+                VerifiedCapture {
+                    raw,
+                    sha256,
+                    plan: capture.compiled_plan_json,
+                },
+            );
+        }
     }
     lease.ensure_live().map_err(|_| StoreError030::Authority)?;
     Ok(owner)
