@@ -2,21 +2,41 @@
 
 ## Unreleased
 
+- Argentic now defaults to finite work and run budgets. The `local` profile
+  allows 96 turns, 16,384 output tokens per response, 2,000,000 total tokens
+  and 128 provider attempts per work. The `hosted` profile sets 32 turns,
+  4,096 output tokens per response, 256,000 total tokens and 48 provider
+  attempts. Set `settings.budgetProfile` and individual limits in the host
+  configuration. `maxRunProviderRequests` defaults to 512 across activations.
+  Deployments that previously relied on unrestricted token or request use
+  should set explicit ceilings before upgrading. When providers omit usage,
+  default token limits charge an estimate and explicit token limits still
+  require usage for completed turns.
+- Optional summaries reserve a main request and fall back to the original
+  conversation or a bounded trim. Provider and work usage are recorded in
+  `engine_argentic_usage`, added by the `standalone-012` SQLite migration.
+  The journal records request caps, latency, retries and fallbacks without
+  storing conversation content. Rust `Usage` literals now include
+  `reasoning_tokens`, and `ReviewBudget::reserve` returns a `Result`.
+- Textual tool calls after prose receive up to three reminders per work. Hosts
+  can opt into schema-validated dispatch with `recoverTextualToolCalls`.
+  `stripInlineThink` and `modelStripInlineThink` remove inline thinking from
+  generated text and replay for the selected provider or models.
+
 - Argentic's Linux shell and MCP stdio expose system headers, compiler helpers
   and selected toolchain data read-only. Under `/usr/share`, the toolchain
   mounts cover only `pkgconfig`, `locale` and `zoneinfo`. Shell qualification
   rejects read restrictions that overlap these mounts, including a deny rule
   for all of `/usr/share`. Rules for other subtrees still apply.
 - Work requiring a result gets a submission reminder near the turn or request
-  limit. Repeated tool exchanges prompt the agent sooner, and recognizable
-  textual tool calls get one retry.
+  limit. Repeated tool exchanges prompt the agent sooner.
   The native prompt includes a bounded listing of visible workspace entries.
 - Flow transitions keep a plan digest in run state and read the compiled plan
   from the immutable capture. Delivery validates messages against that plan.
   Standalone WAL storage isolates run admission by shard and retains FULL sync.
   See the plan migration and rollback checks in [HOST.md](crates/argentic-runtime/HOST.md).
-- Standalone storage upgrades to `standalone-011` through a transactional
-  migration ledger with SHA-256 checksums. Existing `post-042` engine data
+- Standalone storage uses a transactional migration ledger with SHA-256
+  checksums. Existing `post-042` engine data
   stays in place. A retained Stop that fails correlation is quarantined and
   reported without blocking other runs.
 - Install the standalone JSON-lines host with `cargo install --path

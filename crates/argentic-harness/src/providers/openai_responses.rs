@@ -366,6 +366,7 @@ fn parse_usage(usage: &Value) -> Option<Usage> {
                 .as_u64()
                 .unwrap_or(0),
             cache_creation_tokens: 0,
+            reasoning_tokens: usage["output_tokens_details"]["reasoning_tokens"].as_u64(),
         })
 }
 
@@ -392,6 +393,7 @@ mod tests {
                     completion_tokens: 21,
                     cache_read_tokens: 1024,
                     cache_creation_tokens: 0,
+                    reasoning_tokens: Some(8),
                 })
             }
         );

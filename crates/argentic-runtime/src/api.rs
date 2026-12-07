@@ -440,7 +440,7 @@ impl StartSession<'_> {
 /// Prepare the runtime publication journal and fence previous owners at startup.
 /// Embedded hosts call this after their migrations and before admitting runs.
 pub async fn interrupt_previous_runs(pool: &SqlitePool) -> Result<()> {
-    crate::sqlite::prepare_argentic_publication(pool).await?;
+    crate::sqlite::prepare_argentic_journals(pool).await?;
     flow::interrupt_previous_runs030(pool).await
 }
 

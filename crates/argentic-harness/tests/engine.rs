@@ -43,6 +43,7 @@ fn end_with_prompt_usage(finish: Finish, prompt_tokens: u64) -> Chunk {
             cache_creation_tokens: 0,
             prompt_tokens,
             completion_tokens: 5,
+            reasoning_tokens: None,
         }),
     }
 }
@@ -102,6 +103,7 @@ struct Trace(Mutex<Vec<String>>);
 impl WorkPort for Trace {
     async fn event(&self, event: Event<'_>, _: &CancellationToken) -> Result<(), Failure> {
         let entry = match event {
+            Event::ProviderUsage(_) => return Ok(()),
             Event::VisibleText { text, .. } => text.into(),
             Event::Reasoning { .. } => "reasoning".into(),
             Event::ToolResult { call, content, .. } => format!("{} {content}", call.id),
@@ -490,6 +492,7 @@ async fn compaction_reserves_tokens_for_the_next_agent_request() {
                         completion_tokens,
                         cache_read_tokens: 0,
                         cache_creation_tokens: 0,
+                        reasoning_tokens: None,
                     }),
                 }),
             ])))
@@ -674,12 +677,12 @@ async fn history_limit_includes_admitted_steering_before_delivery() {
     let (_dir, harness) = fixture_with_provider(provider, json!({}));
     let mut work = work(false);
     work.messages
-        .push(Message::User("x".repeat(32 * 1024 * 1024 - 4096)));
+        .push(Message::User("x".repeat(5 * 1024 * 1024)));
     let (send, steer) = mpsc::channel(1);
     let (consumed, receipt) = oneshot::channel();
     send.try_send(Steer {
         id: "large-steer".into(),
-        reference: Some("r".repeat(4096)),
+        reference: Some("r".repeat(27 * 1024 * 1024)),
         message: "s".repeat(4096),
         consumed,
     })
@@ -1569,11 +1572,12 @@ impl Authorizer for FixtureReview {
     ) -> Result<bool, String> {
         assert!(matches!(action, Approval::Delegate));
         let budget = self.0.lock().unwrap().clone().unwrap();
-        Ok(budget.reserve(5, 5).unwrap().settle(Some(Usage {
+        Ok(budget.reserve(5, 5).unwrap().unwrap().settle(Some(Usage {
             prompt_tokens: 45,
             completion_tokens: 5,
             cache_read_tokens: 0,
             cache_creation_tokens: 0,
+            reasoning_tokens: None,
         })))
     }
 }

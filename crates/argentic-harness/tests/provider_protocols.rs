@@ -351,7 +351,8 @@ async fn round_trip(protocol: Protocol) {
                     3
                 } else {
                     0
-                }
+                },
+                reasoning_tokens: None,
             }),
         }
     );
@@ -1675,6 +1676,7 @@ async fn responses_refusal_preserves_visible_text_and_filters_the_turn() {
                 completion_tokens: 7,
                 cache_read_tokens: 0,
                 cache_creation_tokens: 0,
+                reasoning_tokens: None,
             }),
         });
         assert_eq!(run(&mock, protocol, &[], &[]).await, expected);

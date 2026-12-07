@@ -7,7 +7,8 @@ use super::{Failure, Message, SUBMIT_RESULT};
 const WARN_AT: u32 = 3;
 const WARN_EXCHANGE_AT: u32 = 2;
 const STOP_AT: u32 = 5;
-pub(super) const PROMPT: &str = "You are repeating tool calls. Use the results you already have. Submit the result if the task is complete. If a tool failed, correct its arguments or try a different approach. Report the blocker if you cannot proceed.";
+pub(super) const PROMPT: &str = "Recent tool attempts have made no progress. Use the results you already have. If a tool failed, correct its arguments or try a different approach. Report the blocker if you cannot proceed.";
+pub(super) const SUBMISSION_PROMPT: &str = "Recent tool attempts have made no progress. Use the results you already have. If a tool failed, correct its arguments or try a different approach. Submit the required result when ready, including any blocker.";
 
 #[derive(Default)]
 pub(super) struct Repetition {

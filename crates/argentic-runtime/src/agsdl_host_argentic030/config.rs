@@ -55,6 +55,10 @@ struct ProviderConfig {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     model_reasoning_replay: BTreeMap<String, ReasoningReplay>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    strip_inline_think: Option<bool>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    model_strip_inline_think: BTreeMap<String, bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     prompt_cache_key: Option<String>,
 }
 
@@ -233,6 +237,15 @@ impl ArgenticConfig030 {
                 ));
             }
             if provider
+                .model_strip_inline_think
+                .keys()
+                .any(|model| !seen.contains(model))
+            {
+                return Err(config_error(
+                    "Each modelStripInlineThink entry must name a configured model",
+                ));
+            }
+            if provider
                 .model_reasoning_replay
                 .keys()
                 .any(|model| !seen.contains(model))
@@ -346,6 +359,19 @@ impl ArgenticConfig030 {
                 "Invalid Argentic settings or a limit exceeds the host ceiling",
             )
         })
+    }
+
+    pub(super) fn strip_inline_think(&self, model: &ModelName) -> bool {
+        self.providers
+            .get(model.provider())
+            .is_some_and(|provider| {
+                provider
+                    .model_strip_inline_think
+                    .get(configured_model_name(model).as_ref())
+                    .copied()
+                    .or(provider.strip_inline_think)
+                    .unwrap_or(false)
+            })
     }
 
     pub(super) fn settings_for_model(

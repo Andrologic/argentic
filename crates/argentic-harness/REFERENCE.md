@@ -17,14 +17,16 @@ engine module. Missing values inherit the previous layer.
 
 | Setting | Default | Scope |
 | --- | ---: | --- |
+| `budgetProfile` | `local` | Default work ceilings. `hosted` sets 32 turns, 4,096 output tokens, 256,000 total tokens and 48 provider attempts. |
 | `maxTurns` | 96 | Provider turns in one work |
 | `maxOutputTokens` | 16,384 | Output per response, also subject to model, context and remaining token budgets |
-| `maxTotalTokens` | Unset | Tokens per work, including reviews and delegation |
-| `maxProviderRequests` | Unset | HTTP attempts per work, including retries, summaries, reviews and delegation |
+| `maxTotalTokens` | 2,000,000 | Tokens per work, including reviews and delegation |
+| `maxProviderRequests` | 128 | HTTP attempts per work, including retries, summaries, reviews and delegation |
 | `cancelGraceMs` | 250 ms | Time to join callbacks and tool workers after Stop. May be zero. |
 | `maxParallelReads` | 4 | Concurrent read tools when no reviewer is attached |
 | `maxTurnMs` | 600,000 ms | Connection, retries and response reads for one turn |
 | `maxTurnBytes` | 16 MiB | Response bytes per turn, including error bodies and SSE comments |
+| `recoverTextualToolCalls` | `false` | Promote schema-valid textual calls to regular tool dispatch. |
 | `forceSubmissionOnCorrection` | `true` | Request the result tool after a missing required submission |
 | `compaction.enabled` | `true` | Allow proactive compaction and context recovery |
 | `compaction.threshold` | 0.8 | Proactive threshold as a fraction of the configured window. Strictly between zero and one. |
@@ -38,7 +40,8 @@ engine module. Missing values inherit the previous layer.
 | `shellTmpMiB` | 64 MiB | Each private Linux tmpfs at `/tmp` and `/dev/shm`, or the sampled temporary directory on macOS |
 | `shellExcludes` | [built-in patterns](#staging-and-publication) | Additional additive staging exclusions |
 
-The project layer can lower inherited numeric limits. In the crate API,
+The host or user can select the budget profile. Explicit limits take
+precedence. The project layer can lower inherited numeric limits. In the crate API,
 the user layer can override non-shell numeric limits, and can only lower
 numeric shell limits. A lower layer cannot re-enable `shellGit` once an
 upper layer turns it off. `Settings::get` reports the effective ceiling
@@ -244,16 +247,34 @@ the provider, Argentic charges the estimated prompt plus an output estimate
 of 1,024 tokens and one token per three received response bytes, bounded by
 the requested output allowance. A response that reaches its output limit
 without usage incurs the estimated prompt and full requested output allowance.
-Missing usage on a completed response still fails a token-limited work. A
-provider can charge more than the estimate for a request it has already taken.
+A completed response without usage incurs the same estimate under the default
+token ceiling. An explicitly configured work token ceiling requires reported
+usage for completed responses. A provider can charge more than the estimate
+for a request it has already taken.
 
 `maxProviderRequests` limits native HTTP attempts per work. Retries,
 summaries, model reviews and delegated agents share that limit. A recognized
 HTTP 400 or 422 tool-choice rejection is refunded before trying the fallback.
 The harness remembers that fallback for the provider and wire model ID in
 the session. The native host shares the fallback across a run's activations.
-The optional `maxRunProviderRequests` cap still counts every HTTP attempt
-across the run.
+The host's `maxRunProviderRequests` defaults to 512 and counts every HTTP
+attempt across activations. Summary calls share both ceilings. Compaction
+leaves a main wire attempt available and may spend at most eight summary
+attempts per work. If a summary cannot be used, the harness keeps the
+conversation when it fits and trims complete exchanges when space is needed.
+
+The runtime stores provider request and work budget events in the
+`engine_argentic_usage` journal, keyed by run, activation, attempt and sequence.
+A provider event records measured usage or the conservative charge, the output
+cap, latency, delivery, retries, fallbacks and finish reason. Work-end entries
+include cumulative run requests and charged tokens plus any exhaustion reason.
+
+The loop recognizes trailing `<tool_call>`, `<function=...>` and JSON calls,
+including after prose. It reminds the model to use native calls up to three
+times per work. With `recoverTextualToolCalls`, it validates the full batch
+against advertised schemas and sends it through normal tool policy. Set
+`stripInlineThink` on a provider or override it in `modelStripInlineThink`
+with configured model names to remove inline `<think>` blocks from new output.
 
 Three consecutive tool turns with identical calls and results, or identical
 error batches, prompt the model to change its approach. Five identical
@@ -778,8 +799,8 @@ at 4,096 output tokens if the requested allowance was higher. This cap
 applies to that request only. Later requests use the configured allowance,
 subject to the reported window if one is available. When the prompt still
 does not fit, Argentic compacts and retries once if the retained history
-shrinks. It keeps the mission and the latest tool exchange paired and can
-shorten large tool results. Recovery summaries use the reported context
+shrinks. It keeps the mission and preserves pairing when shortening or removing
+older tool exchanges. Recovery summaries use the reported context
 window when available. With a 32,768-token estimate and a smaller actual
 window, a summary can itself exceed the provider's limit. Set the context
 window for such endpoints. Disabling compaction disables the history retry.

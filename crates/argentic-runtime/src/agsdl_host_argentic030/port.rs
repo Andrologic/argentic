@@ -13,14 +13,18 @@ use crate::{
 use argentic_harness::{
     providers::{DeliveryStatus, ToolCall},
     r#loop::{
-        Decision, Event, Failure, Hook, PlanDecision, PlanStep, Proposal, Steer, SteerAdmission,
-        WorkPort,
+        Decision, Event, Failure, Hook, PlanDecision, PlanStep, Proposal, ProviderUsage, Steer,
+        SteerAdmission, WorkPort, WorkUsage,
     },
 };
 use serde_json::{json, Value};
-use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
-    Arc,
+use sqlx::SqlitePool;
+use std::{
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc,
+    },
+    time::Duration,
 };
 use tokio::sync::{oneshot, Mutex};
 use tokio_util::sync::CancellationToken;
@@ -30,6 +34,7 @@ pub(super) struct Port(Arc<PortState>);
 
 struct PortState {
     events: WorkEventSink030,
+    usage: Arc<UsageJournal>,
     attempt: FlowWorkAttempt030,
     tasks: StreamTasks,
     inbox: Mutex<SteerInbox030>,
@@ -49,6 +54,10 @@ struct PendingSteer {
 }
 
 impl Port {
+    pub(super) fn usage_journal(&self) -> &UsageJournal {
+        &self.0.usage
+    }
+
     pub(super) fn attempt(&self) -> &FlowWorkAttempt030 {
         &self.0.attempt
     }
@@ -69,9 +78,11 @@ impl Port {
         approvals: Option<Arc<dyn crate::harness::CommandApprovals030>>,
         sources: Arc<Mutex<Sources030>>,
         credential: Option<String>,
+        usage: Arc<UsageJournal>,
     ) -> Self {
         Self(Arc::new(PortState {
             events,
+            usage,
             attempt: work.attempt.clone(),
             tasks: work.tasks.clone(),
             inbox: Mutex::new(inbox),
@@ -83,6 +94,61 @@ impl Port {
             sequence: AtomicU64::new(0),
             credential,
         }))
+    }
+}
+
+pub(super) struct UsageJournal {
+    pool: SqlitePool,
+    attempt: FlowWorkAttempt030,
+    sequence: AtomicU64,
+}
+
+impl UsageJournal {
+    pub(super) fn new(work: &AgentWork030) -> Self {
+        Self {
+            pool: work.operator.work_store(),
+            attempt: work.attempt.clone(),
+            sequence: AtomicU64::new(0),
+        }
+    }
+
+    pub(super) async fn provider(&self, usage: ProviderUsage) {
+        self.record(json!({"kind": "argentic.providerUsage", "usage": usage}))
+            .await;
+    }
+
+    pub(super) async fn work(&self, usage: WorkUsage) {
+        self.record(json!({"kind": "argentic.workUsage", "usage": usage}))
+            .await;
+    }
+
+    async fn record(&self, entry: Value) {
+        let identity = self.attempt.identity();
+        let activation = &self.attempt.work().activation_id;
+        let sequence = self.sequence.fetch_add(1, Ordering::Relaxed) as i64;
+        let write = sqlx::query(
+            "INSERT INTO engine_argentic_usage
+             (system_id,invocation_id,activation_id,attempt_id,sequence,entry_json)
+             VALUES(?,?,?,?,?,?)",
+        )
+        .bind(&identity.system_start_id)
+        .bind(&identity.flow_invocation_id)
+        .bind(activation)
+        .bind(self.attempt.provider_attempt_id())
+        .bind(sequence)
+        .bind(entry.to_string())
+        .execute(&self.pool);
+        if !matches!(
+            tokio::time::timeout(Duration::from_secs(1), write).await,
+            Ok(Ok(_))
+        ) {
+            crate::agsdl_host_diagnostics030::report(json!({
+                "kind": "argentic.usageJournalUnavailable",
+                "identity": identity,
+                "activationId": activation,
+                "entry": entry,
+            }));
+        }
     }
 }
 
@@ -135,6 +201,10 @@ impl WorkPort for Port {
         _: &CancellationToken,
     ) -> std::result::Result<(), Failure> {
         let mut entry = match event {
+            Event::ProviderUsage(usage) => {
+                self.0.usage.provider(usage).await;
+                return Ok(());
+            }
             Event::ProjectInstructionsLoaded { file } => json!({
                 "kind": "argentic.projectInstructionsLoaded",
                 "root": 0,
@@ -146,6 +216,7 @@ impl WorkPort for Port {
                 after_tokens,
                 truncated_tool_results,
                 summarized_messages,
+                dropped_messages,
             } => json!({
                 "kind": "argentic.contextCompaction",
                 "turn": turn,
@@ -153,6 +224,7 @@ impl WorkPort for Port {
                 "afterTokens": after_tokens,
                 "truncatedToolResults": truncated_tool_results,
                 "summarizedMessages": summarized_messages,
+                "droppedMessages": dropped_messages,
             }),
             Event::HistoryPruned {
                 before_bytes,

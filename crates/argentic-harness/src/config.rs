@@ -15,6 +15,7 @@ pub struct Settings {
     limits: BTreeMap<&'static str, (u32, Layer)>,
     pub(crate) compaction: Compaction,
     pub(crate) force_submission_on_correction: bool,
+    pub(crate) recover_textual_tool_calls: bool,
     shell_excludes: Vec<String>,
 }
 
@@ -35,11 +36,20 @@ impl Default for Compaction {
     }
 }
 
+pub const DEFAULT_RUN_PROVIDER_REQUESTS: u32 = 512;
+
+const HOSTED_LIMITS: &[(&str, u32)] = &[
+    ("maxTurns", 32),
+    ("maxOutputTokens", 4_096),
+    ("maxTotalTokens", 256_000),
+    ("maxProviderRequests", 48),
+];
+
 const DEFAULTS: &[(&str, u32)] = &[
     ("maxTurns", 96),
     ("maxOutputTokens", 16_384),
-    ("maxTotalTokens", u32::MAX),
-    ("maxProviderRequests", u32::MAX),
+    ("maxTotalTokens", 2_000_000),
+    ("maxProviderRequests", 128),
     ("cancelGraceMs", 250),
     ("maxParallelReads", 4),
     ("maxTurnMs", 600_000),
@@ -101,6 +111,7 @@ impl Default for Settings {
                 .collect(),
             compaction: Compaction::default(),
             force_submission_on_correction: true,
+            recover_textual_tool_calls: false,
             shell_excludes: SHELL_EXCLUDES
                 .iter()
                 .map(|pattern| (*pattern).into())
@@ -114,6 +125,16 @@ impl Settings {
     /// only lower the inherited limits. Absent fields retain their source.
     pub fn resolve(host: &Value, user: &Value, project: &Value) -> Result<Self, String> {
         let mut settings = Self::default();
+        if user
+            .get("budgetProfile")
+            .or_else(|| host.get("budgetProfile"))
+            .and_then(Value::as_str)
+            == Some("hosted")
+        {
+            for &(key, limit) in HOSTED_LIMITS {
+                settings.limits.insert(key, (limit, Layer::Default));
+            }
+        }
         for (layer, data) in [
             (Layer::Host, host),
             (Layer::User, user),
@@ -123,6 +144,12 @@ impl Settings {
             schema
                 .validate(data)
                 .map_err(|e| format!("{layer:?}: {e}"))?;
+            if layer == Layer::Project && data.get("budgetProfile").is_some() {
+                return Err("Project: budgetProfile must be selected by the host or user".into());
+            }
+            if let Some(enabled) = data["recoverTextualToolCalls"].as_bool() {
+                settings.recover_textual_tool_calls = enabled;
+            }
             if let Some(force) = data["forceSubmissionOnCorrection"].as_bool() {
                 settings.force_submission_on_correction = force;
             }
@@ -200,6 +227,10 @@ impl Settings {
 
     pub fn get(&self, key: &str) -> Option<(u32, Layer)> {
         self.limits.get(key).copied()
+    }
+
+    pub(crate) fn requires_reported_usage(&self) -> bool {
+        self.limits["maxTotalTokens"].1 != Layer::Default
     }
 
     pub(crate) fn limit(&self, key: &'static str) -> u32 {

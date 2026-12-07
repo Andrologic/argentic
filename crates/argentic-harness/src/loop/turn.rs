@@ -2,11 +2,12 @@ use std::{borrow::Cow, time::Duration};
 
 use serde_json::Value;
 use tokio::time::{self, Instant};
+use tracing::Instrument;
 
 use super::{
     compaction, delegate, missing_submission_prompt, plan, Decision, Failure, Finish, Harness,
-    Instance, Message, Outcome, PlanMode, Proposal, ProviderError, Response, ReviewBudget, Work,
-    CREDENTIAL_ARGUMENTS, PLAN_REQUIRED, SUBMIT_RESULT,
+    Instance, Message, Outcome, PlanMode, Proposal, ProviderError, Response, ReviewBudget,
+    TurnAttempt, Work, CREDENTIAL_ARGUMENTS, PLAN_REQUIRED, SUBMIT_RESULT,
 };
 use crate::providers::{ModelName, ToolDefinition, LM_STUDIO_ENGINE_INTERRUPTION};
 
@@ -23,41 +24,7 @@ const LENGTH_PROMPT: &str = "The previous response was cut off and none of its t
 pub(super) const SUBMISSION_BUDGET_PROMPT: &str = "Few turns or requests remain. Call agsdl_submit_result before the budget runs out. Include what you verified and what remains unfinished.";
 pub(super) const TEXTUAL_CALL_PROMPT: &str = "The last reply contained a tool call written as text. It did not run. Send the call using the actual tool interface.";
 
-pub(super) fn textual_tool_call(text: &str, definitions: &[ToolDefinition]) -> bool {
-    let text = text.trim();
-    let text = text
-        .strip_prefix("<tool_call>")
-        .and_then(|text| text.strip_suffix("</tool_call>"))
-        .map_or(text, str::trim);
-    let known_tool = |name: &str| definitions.iter().any(|tool| tool.name == name);
-    if let Some((name, body)) = text
-        .strip_prefix("<function=")
-        .and_then(|text| text.split_once('>'))
-    {
-        return known_tool(name)
-            && body.strip_suffix("</function>").is_some_and(|body| {
-                let body = body.trim();
-                body.is_empty() || body.starts_with("<parameter=")
-            });
-    }
-    serde_json::from_str::<Value>(text).is_ok_and(|value| {
-        let call = value.get("function").unwrap_or(&value);
-        if !call["name"].as_str().is_some_and(known_tool) || call.get("description").is_some() {
-            return false;
-        }
-        if let Some(args) = call.get("arguments") {
-            return args.is_object()
-                || args.as_str().is_some_and(|args| {
-                    serde_json::from_str::<Value>(args).is_ok_and(|args| args.is_object())
-                });
-        }
-        let parameters = &call["parameters"];
-        parameters.is_object()
-            && parameters["$schema"].is_null()
-            && parameters["type"] != "object"
-            && !parameters["properties"].is_object()
-    })
-}
+const MAX_TEXTUAL_CALL_REMINDERS: u32 = 3;
 
 pub(super) fn settings_output_ceiling(harness: &Harness, model: &ModelName) -> u32 {
     let name = model.model().rsplit('/').next().unwrap_or_default();
@@ -143,7 +110,7 @@ impl Instance<'_> {
         let mut tools = TurnTools::new(self.harness);
         let mut truncated = 0;
         let mut budget_reminded = false;
-        let mut textual_call_reminded = false;
+        let mut textual_call_reminders = 0;
         for turn in 1..=self.turn_limit {
             let (remaining, max_output) = self.start_turn()?;
             if turn == 1 {
@@ -161,7 +128,7 @@ impl Instance<'_> {
                 budget_reminded = true;
                 self.remind(work, SUBMISSION_BUDGET_PROMPT);
             }
-            let response = self
+            let mut response = self
                 .request_turn(turn, work, &definitions, remaining, max_output)
                 .await?;
             let finish = response.finish;
@@ -175,16 +142,45 @@ impl Instance<'_> {
                 continue;
             }
             truncated = 0;
-            let retry_textual_call = !textual_call_reminded
-                && matches!(finish, Finish::Stop | Finish::ToolCalls)
-                && response.calls.is_empty()
-                && textual_tool_call(&response.text, &definitions)
-                && self.can_continue(turn)?
-                && self.delivery.remaining_attempts() > 0;
+            let mut retry_textual_call = false;
             let forced = self.force_submission;
-            if retry_textual_call {
-                self.discard_response_text();
+            if response.calls.is_empty() && matches!(finish, Finish::Stop | Finish::ToolCalls) {
+                if let Some(parsed) = super::output::textual_calls(&response.text, &definitions) {
+                    let prose = parsed.prose.to_owned();
+                    if let Some(calls) = self
+                        .harness
+                        .settings
+                        .recover_textual_tool_calls
+                        .then(|| parsed.recover(turn, self.harness.provider_credential.as_deref()))
+                        .flatten()
+                    {
+                        self.discard_response_text();
+                        self.text.push_str(&prose);
+                        response.text = prose;
+                        response.calls = calls;
+                        response.replay = None;
+                    } else if textual_call_reminders < MAX_TEXTUAL_CALL_REMINDERS
+                        && self.can_continue(turn)?
+                        && self.delivery.remaining_attempts() > 0
+                    {
+                        retry_textual_call = true;
+                        self.discard_response_text();
+                    } else {
+                        return Err(ProviderError::Invalid(
+                            "Textual tool call was not executed".into(),
+                        )
+                        .into());
+                    }
+                } else if finish == Finish::ToolCalls {
+                    return Err(ProviderError::Invalid(
+                        "Tool call finish without a tool call".into(),
+                    )
+                    .into());
+                }
             }
+            self.port
+                .assistant_message(turn, &response.text, self.cancel)
+                .await?;
             let dispatched = self.dispatch(turn, work, response).await?;
             for hook in &self.harness.hooks {
                 hook.finish_turn(turn, self.cancel).await?;
@@ -205,12 +201,19 @@ impl Instance<'_> {
                     .split_first()
                     .ok_or_else(|| Failure::Port("Missing recorded tool exchange".into()))?;
                 if self.repetition.observe(response, results)? {
-                    self.remind(work, super::repetition::PROMPT);
+                    self.remind(
+                        work,
+                        if work.submission_required {
+                            super::repetition::SUBMISSION_PROMPT
+                        } else {
+                            super::repetition::PROMPT
+                        },
+                    );
                 }
             } else {
                 self.repetition = Default::default();
                 if retry_textual_call {
-                    textual_call_reminded = true;
+                    textual_call_reminders += 1;
                     self.force_submission = forced;
                     self.remind(work, TEXTUAL_CALL_PROMPT);
                     continue;
@@ -269,19 +272,28 @@ impl Instance<'_> {
         let tool_bytes = compaction::tool_bytes(definitions);
         let compaction_bytes =
             tool_bytes.saturating_add(self.plan_context.as_ref().map_or(0, String::len));
-        let charged = self
-            .compact(turn, work, compaction_bytes, remaining, max_output, false)
-            .await;
-        let mut remaining = self.account(charged)?;
+        self.compact(turn, work, compaction_bytes, remaining, max_output, None)
+            .instrument(tracing::info_span!(
+                "argentic.compaction",
+                turn,
+                recovering = false
+            ))
+            .await?;
+        let mut remaining = self.budget()?.tokens;
         if turn > 1 && compaction::history_bytes(&work.messages) > compaction::MAX_HISTORY_BYTES {
             return Err(Failure::HistoryLimit);
         }
         let deadline = Instant::now()
             + Duration::from_millis(u64::from(self.harness.settings.limit("maxTurnMs")));
-        let recovery = async {
+        let response = async {
             let mut interruptions = 0;
             let mut compacted = false;
-            let mut reduced_output = false;
+            let mut attempt = TurnAttempt {
+                deadline,
+                retries: 0,
+                reduced_output: false,
+                requested_output: 0,
+            };
             let min_output = self.harness.provider.min_output_tokens().max(1);
             loop {
                 self.active()?;
@@ -289,16 +301,9 @@ impl Instance<'_> {
                     return Err(ProviderError::TurnTimeout.into());
                 }
                 self.response_text_start = Some(self.text.len());
-                let mut requested_output = 0;
+                attempt.requested_output = 0;
                 let response = self
-                    .request(
-                        turn,
-                        work,
-                        definitions,
-                        tool_bytes,
-                        remaining,
-                        &mut requested_output,
-                    )
+                    .request(turn, work, definitions, tool_bytes, remaining, &mut attempt)
                     .await;
                 self.persist_steer(&mut work.messages);
                 let lower = match &response {
@@ -335,13 +340,15 @@ impl Instance<'_> {
                     Err(Failure::Provider(ProviderError::ContextWindowExceeded))
                         if self.harness.context_window.is_none()
                             && self.reported_window.is_none()
-                            && requested_output > FALLBACK_OUTPUT_TOKENS =>
+                            && attempt.requested_output > FALLBACK_OUTPUT_TOKENS =>
                     {
                         Some(FALLBACK_OUTPUT_TOKENS)
                     }
                     _ => None,
                 };
-                if let Some(lower) = lower.filter(|&lower| !reduced_output && lower >= min_output) {
+                if let Some(lower) =
+                    lower.filter(|&lower| !attempt.reduced_output && lower >= min_output)
+                {
                     self.discard_response_text();
                     if matches!(
                         &response,
@@ -353,7 +360,8 @@ impl Instance<'_> {
                     }
                     remaining = self.budget()?.tokens;
                     self.reset_request_delivery();
-                    reduced_output = true;
+                    attempt.reduced_output = true;
+                    attempt.retries += 1;
                     continue;
                 }
                 match response {
@@ -374,10 +382,11 @@ impl Instance<'_> {
                         self.reset_request_delivery();
                         let delay = Duration::from_millis(100 << interruptions);
                         interruptions += 1;
+                        attempt.retries += 1;
                         tokio::select! {
                             biased;
                             _ = self.cancel.cancelled() => return Err(Failure::Cancelled),
-                            _ = time::sleep(delay) => {}
+                            _ = time::timeout_at(deadline, time::sleep(delay)) => {}
                         }
                     }
                     Err(
@@ -391,48 +400,42 @@ impl Instance<'_> {
                         let before = compaction::history_bytes(&work.messages);
                         remaining = self.budget()?.tokens;
                         self.reset_request_delivery();
-                        let charged = self
-                            .compact(
-                                turn,
-                                work,
-                                compaction_bytes,
-                                remaining,
-                                self.output_limit(remaining),
-                                true,
-                            )
-                            .await;
-                        remaining = self.account(charged)?;
+                        self.compact(
+                            turn,
+                            work,
+                            compaction_bytes,
+                            remaining,
+                            self.output_limit(remaining),
+                            Some(deadline),
+                        )
+                        .instrument(tracing::info_span!(
+                            "argentic.compaction",
+                            turn,
+                            recovering = true
+                        ))
+                        .await?;
+                        remaining = self.budget()?.tokens;
                         if compaction::history_bytes(&work.messages) >= before {
                             return response;
                         }
                         compacted = true;
+                        attempt.retries += 1;
                     }
                     _ => return response,
                 }
             }
-        };
-        let response = time::timeout_at(deadline, recovery)
-            .await
-            .unwrap_or(Err(ProviderError::TurnTimeout.into()));
+        }
+        .await;
         self.persist_steer(&mut work.messages);
-        let response = match response {
-            Ok(response) => response,
-            Err(error) => {
-                self.budget()?.exhaust();
-                return Err(error);
-            }
-        };
+        if response.is_err() && matches!(self.request_kind, super::RequestKind::Delegate) {
+            // A failed delegate cannot hand a submission back to its parent
+            // on the same budget. Report the measured charge independently.
+            self.budget()?.exhaust();
+        }
+        let response = response?;
         if response.finish == Finish::Length {
             self.discard_response_text();
         }
-        let charge = if response.finish == Finish::Length && response.usage.is_none() {
-            Ok(response
-                .input_tokens
-                .saturating_add(u64::from(response.max_output_tokens)))
-        } else {
-            compaction::token_charge(response.usage, remaining, response.max_output_tokens)
-        };
-        self.account(charge)?;
         Ok(response)
     }
 
@@ -512,6 +515,7 @@ impl Instance<'_> {
                     Proposal::Submit { turn, call },
                     validation.as_ref().err().map(String::as_str),
                 )
+                .instrument(tracing::info_span!("argentic.tool.submit", turn))
                 .await?;
             self.check_review_budget()?;
             let invalid = matches!(decision, Decision::CorrectSubmission(_));

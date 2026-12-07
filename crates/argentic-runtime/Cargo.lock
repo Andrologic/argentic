@@ -92,6 +92,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-util",
+ "tracing",
  "tree-sitter",
  "tree-sitter-bash",
  "windows-sys 0.61.2",

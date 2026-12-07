@@ -8,8 +8,11 @@ use crate::{
 };
 use argentic_harness::providers::contains_credential;
 use argentic_harness::{
-    providers::{Chunk, Finish, Message, ModelName, Provider, Request, ToolChoice, TurnLimits},
-    r#loop::{Failure, Hook, ReviewBudget},
+    providers::{
+        Chunk, DeliveryStatus, Finish, Message, ModelName, Provider, ProviderError, Request,
+        ToolChoice, TurnLimits,
+    },
+    r#loop::{Failure, Hook, RequestKind, RequestMeasurement, ReviewBudget},
 };
 use futures::{future::BoxFuture, StreamExt};
 use serde::{
@@ -24,6 +27,7 @@ use std::{
     time::Duration,
 };
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument;
 
 const REVIEW_TIME: Duration = Duration::from_secs(15);
 const MAX_ACTION_BYTES: usize = 64 * 1024;
@@ -39,6 +43,7 @@ pub(super) struct ModelReviewer {
     pub authorization: Arc<dyn CommandApprovals030>,
     pub operator: AgentOperator030,
     pub events: WorkEventSink030,
+    pub usage: Arc<super::port::UsageJournal>,
     pub policy_digest: String,
     pub credentials: Vec<String>,
     pub recent: Mutex<Vec<Value>>,
@@ -200,12 +205,17 @@ impl ModelReviewer {
             timeout: REVIEW_TIME,
             response_bytes: REVIEW_RESPONSE_BYTES,
         };
-        let provider_diagnostic =
-            |error| super::provider_failure("Reviewer provider", error).message;
+        let reservation = work_budget
+            .reserve(prompt_tokens, REVIEW_OUTPUT_TOKENS)
+            .map_err(|error| error.to_string())?
+            .ok_or("Reviewer work budget is exhausted")?;
+        let delivery = reservation.delivery();
+        let mut measurement = RequestMeasurement::new(
+            work_budget.turn(),
+            RequestKind::Review,
+            REVIEW_OUTPUT_TOKENS,
+        );
         let work = async {
-            let reservation = work_budget
-                .reserve(prompt_tokens, REVIEW_OUTPUT_TOKENS)
-                .ok_or("Reviewer work budget is exhausted")?;
             let mut response = provider
                 .stream(
                     Request {
@@ -217,59 +227,93 @@ impl ModelReviewer {
                         tool_choice_rejected: None,
                         max_output_tokens: REVIEW_OUTPUT_TOKENS,
                         limits,
-                        delivery: reservation.delivery(),
+                        delivery: delivery.clone(),
                     },
                     cancel.child_token(),
                 )
-                .await
-                .map_err(provider_diagnostic)?;
+                .await?;
+            delivery.report(DeliveryStatus::Accepted);
             let mut text = String::new();
             while let Some(chunk) = response.next().await {
-                match chunk.map_err(provider_diagnostic)? {
+                match chunk? {
                     Chunk::Text(part) => {
                         if text.len().saturating_add(part.len()) > REVIEW_RESPONSE_BYTES {
-                            return Err("Reviewer response exceeds its byte limit".into());
+                            return Err(Failure::Port(
+                                "Reviewer response exceeds its byte limit".into(),
+                            ));
                         }
                         text.push_str(&part);
                     }
                     Chunk::End { finish, usage } => {
-                        if !reservation.settle(usage) {
-                            return Err(
-                                "Reviewer token usage is unavailable or exceeds its budget".into(),
-                            );
-                        }
-                        return match finish {
-                            Finish::Stop => parse_verdict(&text).ok_or_else(|| {
-                                "Reviewer response must contain one unambiguous JSON verdict".into()
-                            }),
-                            Finish::Length => {
-                                Err("Reviewer response reached its output token limit".into())
-                            }
-                            Finish::Filtered => {
-                                Err("Reviewer response was filtered by the provider".into())
-                            }
-                            Finish::ToolCalls => {
-                                Err("Reviewer returned an unexpected tool call".into())
-                            }
-                            Finish::ContextWindowExceeded => {
-                                Err("Reviewer request exceeded the model context window".into())
-                            }
-                        };
+                        measurement.terminal(finish, usage);
+                        return Ok((text, finish, usage));
                     }
                     Chunk::ToolCall(_) => {
-                        return Err("Reviewer returned an unexpected tool call".into())
+                        return Err(Failure::Port(
+                            "Reviewer returned an unexpected tool call".into(),
+                        ));
                     }
                     _ => {}
                 }
             }
-            Err("Reviewer stream ended without a final verdict".into())
-        };
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => Err("Reviewer request was cancelled".into()),
-            decision = tokio::time::timeout(REVIEW_TIME, work) =>
-                decision.map_err(|_| "Reviewer request timed out")?,
+            Err(Failure::Port(
+                "Reviewer stream ended without a final verdict".into(),
+            ))
         }
+        .instrument(tracing::info_span!(
+            "argentic.provider.review",
+            turn = work_budget.turn()
+        ));
+        let response = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(Failure::Cancelled),
+            decision = tokio::time::timeout(REVIEW_TIME, work) =>
+                decision.unwrap_or(Err(ProviderError::TurnTimeout.into())),
+        };
+        let (charged, verdict) = match response {
+            Ok((text, finish, usage)) => {
+                let charged = usage
+                    .map_or(prompt_tokens + u64::from(REVIEW_OUTPUT_TOKENS), |usage| {
+                        usage.prompt_tokens.saturating_add(usage.completion_tokens)
+                    });
+                let verdict = if !reservation.settle(usage) {
+                    Err(if usage.is_some() {
+                        Failure::TokenLimit
+                    } else {
+                        Failure::MissingUsage
+                    })
+                } else {
+                    match finish {
+                        Finish::Stop => parse_verdict(&text).ok_or_else(|| {
+                            Failure::Port(
+                                "Reviewer response must contain one unambiguous JSON verdict"
+                                    .into(),
+                            )
+                        }),
+                        Finish::Length => Err(Failure::TokenLimit),
+                        Finish::Filtered => Err(Failure::Filtered),
+                        Finish::ToolCalls => Err(Failure::Port(
+                            "Reviewer returned an unexpected tool call".into(),
+                        )),
+                        Finish::ContextWindowExceeded => Err(Failure::ContextWindowLimit),
+                    }
+                };
+                (charged, verdict)
+            }
+            Err(error) if delivery.status() == DeliveryStatus::NotDelivered => {
+                reservation.release();
+                (0, Err(error))
+            }
+            Err(error) => (prompt_tokens + u64::from(REVIEW_OUTPUT_TOKENS), Err(error)),
+        };
+        self.usage
+            .provider(measurement.complete(&delivery, charged, verdict.as_ref().err()))
+            .await;
+        verdict.map_err(|error| match error {
+            Failure::Provider(error) => super::provider_failure("Reviewer provider", error).message,
+            Failure::Port(message) => message,
+            other => other.to_string(),
+        })
     }
 
     fn secret(&self, text: &str) -> bool {

@@ -394,6 +394,7 @@ impl Events for MessagesEvents {
                 completion_tokens,
                 cache_read_tokens,
                 cache_creation_tokens,
+                reasoning_tokens: self.usage["reasoning_tokens"].as_u64(),
             });
         if finish == Finish::ContextWindowExceeded {
             output.push_back(Chunk::End { finish, usage });
@@ -470,6 +471,7 @@ mod tests {
                     completion_tokens: 22,
                     cache_read_tokens: 2048,
                     cache_creation_tokens: 1024,
+                    reasoning_tokens: None,
                 })
             }
         );
@@ -493,6 +495,7 @@ data: {"type":"message_delta","delta":{"stop_reason":"model_context_window_excee
                     completion_tokens: 7,
                     cache_read_tokens: 3,
                     cache_creation_tokens: 0,
+                    reasoning_tokens: None,
                 }),
             }]
         );

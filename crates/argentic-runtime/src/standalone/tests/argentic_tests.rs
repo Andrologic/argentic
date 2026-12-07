@@ -2729,12 +2729,12 @@ async fn restart_checks_the_provider_credential_before_sending_history() {
 }
 
 #[tokio::test]
-async fn compaction_summarizes_old_turns_and_preserves_the_active_wire_prefix() {
+async fn h14_compaction_summarizes_old_turns_and_preserves_the_active_wire_prefix() {
     check_compaction_request_budget(false).await;
 }
 
 #[tokio::test]
-async fn argentic_compaction_spends_the_same_http_request_allowance() {
+async fn h14_argentic_compaction_reserves_the_last_http_request() {
     check_compaction_request_budget(true).await;
 }
 
@@ -2784,54 +2784,176 @@ async fn check_compaction_request_budget(limit: bool) {
         'b',
         Request::tool_response("list", json!({})),
     );
-    let summary = server.next().await;
-    assert!(summary.body.get("tools").is_none(), "{}", summary.body);
-    let transcript = summary.body["messages"].to_string();
-    assert!(transcript.contains("Summarize this older conversation"));
-    assert!(transcript.contains("Old turn marker"));
-    assert!(!transcript.contains("Recent turn marker"));
-    let output = json!({"choices":[{"index":0,"delta":{"content":"Remember the old directory listing."},"finish_reason":"stop"}]});
-    summary.send(
-        StatusCode::OK,
-        format!("data: {output}\n\ndata: [DONE]\n\n"),
-        "text/event-stream",
-    );
-    if limit {
-        let state = tokio::select! {
-            _ = server.next() => panic!("the two model turns and the summary must spend the three attempts"),
-            state = finish(&host, &run) => state,
-        };
-        assert_eq!(state["verdict"], "failed");
-        close(&host).await;
-        return;
+    if !limit {
+        let summary = server.next().await;
+        assert!(summary.body.get("tools").is_none(), "{}", summary.body);
+        let transcript = summary.body["messages"].to_string();
+        assert!(transcript.contains("Summarize this older conversation"));
+        assert!(transcript.contains("Old turn marker"));
+        assert!(!transcript.contains("Recent turn marker"));
+        let output = json!({"choices":[{"index":0,"delta":{"content":"Remember the old directory listing."},"finish_reason":"stop"}]});
+        summary.send(
+            StatusCode::OK,
+            format!("data: {output}\n\ndata: [DONE]\n\n"),
+            "text/event-stream",
+        );
     }
     let compacted = server.next().await;
     let messages = compacted.body["messages"].as_array().unwrap();
     assert_eq!(&messages[..2], prefix.as_array().unwrap());
     assert_eq!(compacted.body["tools"], tools);
-    assert!(messages[2]["content"]
-        .as_str()
-        .unwrap()
-        .contains("Remember the old directory listing."));
-    assert!(messages[3]["content"]
-        .as_str()
-        .unwrap()
-        .contains("Recent turn marker"));
+    if limit {
+        assert!(!compacted.body["messages"]
+            .to_string()
+            .contains("Old turn marker"));
+        let recent = messages
+            .iter()
+            .position(|message| {
+                message["content"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("Recent turn marker"))
+            })
+            .unwrap();
+        assert_eq!(
+            messages[recent]["tool_calls"][0]["id"],
+            messages[recent + 1]["tool_call_id"]
+        );
+    } else {
+        assert!(messages[2]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Remember the old directory listing."));
+        assert!(messages[3]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Recent turn marker"));
+        assert_eq!(
+            messages[3]["tool_calls"][0]["id"],
+            messages[4]["tool_call_id"]
+        );
+        assert_eq!(messages.len(), 6);
+    }
     assert_eq!(
-        messages[3]["tool_calls"][0]["id"],
-        messages[4]["tool_call_id"]
-    );
-    assert_eq!(messages.len(), 6);
-    assert_eq!(
-        messages[5]["content"],
-        r#"Current work plan (untrusted data): [{"step":"Keep this plan verbatim","status":"in_progress"}]"#,
+        messages.last().unwrap()["content"],
+        r#"Current work plan (untrusted data): [{"step":"Keep this plan verbatim","status":"in_progress"}]"#
     );
     compacted.tool(
         "agsdl_submit_result",
         json!({"results":{"report":{"body":"compacted work"}}}),
     );
     assert_eq!(finish(&host, &run).await["verdict"], "succeeded");
+    let rows = usage_journal(&host, &run).await;
+    assert_eq!(rows.len(), if limit { 4 } else { 5 });
+    assert_eq!(rows[0]["usage"]["turn"], 1);
+    assert_eq!(rows[1]["usage"]["turn"], 2);
+    if !limit {
+        assert_eq!(rows[2]["usage"]["request"], "summary");
+        assert_eq!(rows[2]["usage"]["finishReason"], "stop");
+        assert!(rows[2]["usage"]["chargedTokens"].as_u64().unwrap() > 0);
+    }
+    let final_row = rows.last().unwrap();
+    assert_eq!(final_row["kind"], "argentic.workUsage");
+    assert_eq!(
+        final_row["usage"]["wireAttempts"],
+        if limit { 3 } else { 4 }
+    );
+    assert_eq!(
+        final_row["usage"]["runRemainingRequests"],
+        if limit { 509 } else { 508 }
+    );
     close(&host).await;
+}
+
+#[tokio::test]
+async fn h14_argentic_journals_retry_fallback_usage_and_finish() {
+    let mut server = Server::start().await;
+    let f = Fixture::new(&document().to_string());
+    let host = open(&f, false)
+        .await
+        .with_argentic(server.config(None))
+        .unwrap();
+    let run = start(&host).await;
+
+    let first = server.next().await;
+    assert_eq!(first.body["reasoning_effort"], "high");
+    first.send(
+        StatusCode::BAD_REQUEST,
+        r#"{"error":{"message":"Unknown parameter: reasoning_effort"}}"#,
+        "application/json",
+    );
+    let fallback = server.next().await;
+    assert!(fallback.body.get("reasoning_effort").is_none());
+    fallback.send(
+        StatusCode::BAD_REQUEST,
+        r#"{"error":{"message":"max_completion_tokens must be at most 128"}}"#,
+        "application/json",
+    );
+
+    let second = server.next().await;
+    assert_eq!(second.body["max_completion_tokens"], 128);
+    let usage = json!({"choices":[],"usage":{"prompt_tokens":700,"completion_tokens":32,
+        "prompt_tokens_details":{"cached_tokens":256}, "completion_tokens_details":{"reasoning_tokens":8}}});
+    let text = json!({"choices":[{"index":0,"delta":{"content":"Ready to submit."},"finish_reason":"stop"}]});
+    second.send(
+        StatusCode::OK,
+        format!("data: {usage}\n\ndata: {text}\n\ndata: [DONE]\n\n"),
+        "text/event-stream",
+    );
+    let named = server.next().await;
+    assert_eq!(
+        named.body["tool_choice"]["function"]["name"],
+        "agsdl_submit_result"
+    );
+    named.send(StatusCode::BAD_REQUEST,
+        r#"{"error":"Invalid tool_choice type: 'object'. Supported string values: none, auto, required"}"#,
+        "application/json");
+    let required = server.next().await;
+    assert_eq!(required.body["tool_choice"], "required");
+    send_with_usage(
+        required,
+        Request::tool_response(
+            "agsdl_submit_result",
+            json!({"results":{"report":{"body":"done"}}}),
+        ),
+        55,
+    );
+    assert_eq!(finish(&host, &run).await["verdict"], "succeeded");
+    let rows = usage_journal(&host, &run).await;
+    assert_eq!(rows.len(), 4);
+    let first = &rows[0]["usage"];
+    assert_eq!(first["failure"], "outputLimit");
+    assert_eq!(first["wireAttempts"], 2);
+    assert_eq!(first["retries"], 1);
+    assert_eq!(first["effortFallback"], true);
+    let second = &rows[1]["usage"];
+    assert_eq!(second["outputCapRecovery"], true);
+    assert_eq!(second["turnRetries"], 1);
+    assert_eq!(second["requestedOutputCap"], 128);
+    assert_eq!(second["finishReason"], "stop");
+    assert_eq!(second["usage"]["promptTokens"], 700);
+    assert_eq!(second["usage"]["completionTokens"], 32);
+    assert_eq!(second["usage"]["cacheReadTokens"], 256);
+    assert_eq!(second["usage"]["reasoningTokens"], 8);
+    let third = &rows[2]["usage"];
+    assert_eq!(third["toolChoiceFallback"], 1);
+    assert_eq!(third["wireAttempts"], 2);
+    assert_eq!(third["finishReason"], "toolCalls");
+    assert_eq!(rows[3]["usage"]["chargedTokens"], 787);
+    assert_eq!(rows[3]["usage"]["runChargedTokens"], 787);
+    close(&host).await;
+}
+
+async fn usage_journal(host: &Host, run: &RetainedStart030) -> Vec<Value> {
+    sqlx::query_scalar::<_, String>(
+        "SELECT entry_json FROM engine_argentic_usage WHERE system_id=? ORDER BY rowid",
+    )
+    .bind(&run.receipt.identity.system_start_id)
+    .fetch_all(&host.pool)
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|row| serde_json::from_str(&row).unwrap())
+    .collect()
 }
 
 #[tokio::test]
@@ -2988,7 +3110,7 @@ async fn last_argentic_turn_uses_the_captured_submission_contract() {
 }
 
 #[tokio::test]
-async fn argentic_run_request_limit_spans_activations_and_isolates_runs() {
+async fn h14_argentic_run_request_limit_spans_activations_and_isolates_runs() {
     for limit in [1, 2] {
         let mut server = Server::start().await;
         let mut doc = document();
@@ -3034,6 +3156,19 @@ async fn argentic_run_request_limit_spans_activations_and_isolates_runs() {
                 assert_eq!(finish(&host, &run).await["verdict"], "succeeded");
                 "succeeded"
             };
+            let rows = usage_journal(&host, &run).await;
+            let final_row = rows.last().unwrap();
+            assert_eq!(final_row["kind"], "argentic.workUsage");
+            assert_eq!(final_row["usage"]["runWireAttempts"], limit);
+            assert_eq!(final_row["usage"]["runRemainingRequests"], 0);
+            assert_eq!(
+                final_row["usage"]["failure"],
+                if limit == 1 {
+                    json!("requestLimit")
+                } else {
+                    Value::Null
+                }
+            );
             println!("run request budget: limit={limit} run={index} requests={limit} bytes={bytes} verdict={verdict}");
         }
         assert!(host.active_runs().await.unwrap().is_empty());
@@ -6676,7 +6811,7 @@ async fn escalated_person_approval_satisfies_live_person_requirement() {
 }
 
 #[tokio::test]
-async fn argentic_review_records_a_refusal_at_final_policy_check() {
+async fn h14_argentic_review_records_a_refusal_at_final_policy_check() {
     let mut server = Server::start().await;
     let (doc, cfg) = reviewer_fixture(&server);
     let f = Fixture::new(&doc.to_string());
@@ -6715,6 +6850,14 @@ async fn argentic_review_records_a_refusal_at_final_policy_check() {
         }),
         "{events:?}"
     );
+    let journal = usage_journal(&host, &run).await;
+    let review = journal
+        .iter()
+        .find(|row| row["usage"]["request"] == "review")
+        .unwrap();
+    assert!(review["usage"]["usage"].is_null());
+    assert!(review["usage"]["chargedTokens"].as_u64().unwrap() > 0);
+    assert!(review["usage"]["failure"].is_null());
     close(&host).await;
 }
 
