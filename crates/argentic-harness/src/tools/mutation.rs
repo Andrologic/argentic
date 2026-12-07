@@ -373,6 +373,28 @@ impl Directories {
         }
     }
 
+    #[cfg(any(
+        all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ),
+        all(target_os = "macos", target_arch = "aarch64")
+    ))]
+    pub(super) fn destination_is_occupied(&self, root: &Root, path: &Path) -> io::Result<bool> {
+        let parent_path = path.parent().ok_or_else(denied)?;
+        if self.0.contains_key(parent_path) {
+            return Ok(false);
+        }
+        let parent = confined::directory(&root.directory, parent_path)?;
+        root.verify_location(parent_path, confined::location(&parent)?)?;
+        let name = path.file_name().ok_or_else(denied)?;
+        match parent.symlink_metadata(name) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     pub(super) fn add(&mut self, root: &Root, path: &Path) -> io::Result<()> {
         let target = self.target(root, path.to_owned())?;
         target.require_absent()?;
@@ -425,6 +447,7 @@ pub(super) struct Target {
     relative: PathBuf,
     parent: Option<Metadata>,
     before: Option<Metadata>,
+    remove_directory: bool,
     #[cfg(any(
         all(
             target_os = "linux",
@@ -449,6 +472,7 @@ impl Target {
             relative,
             parent: Some(parent.dir_metadata()?),
             before,
+            remove_directory: false,
             #[cfg(any(
                 all(
                     target_os = "linux",
@@ -468,6 +492,7 @@ impl Target {
             relative,
             parent: None,
             before: None,
+            remove_directory: false,
             #[cfg(any(
                 all(
                     target_os = "linux",
@@ -536,7 +561,43 @@ impl Target {
             relative,
             parent: Some(parent),
             before: Some(before),
+            remove_directory: false,
             digest: Some(digest),
+        }
+    }
+
+    #[cfg(any(
+        all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ),
+        all(target_os = "macos", target_arch = "aarch64")
+    ))]
+    pub(super) fn directory_from_snapshot(
+        relative: PathBuf,
+        parent: Metadata,
+        before: Metadata,
+    ) -> Self {
+        Self {
+            relative,
+            parent: Some(parent),
+            before: Some(before),
+            remove_directory: true,
+            digest: None,
+        }
+    }
+
+    #[cfg(any(
+        all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ),
+        all(target_os = "macos", target_arch = "aarch64")
+    ))]
+    pub(super) fn remove_directory(self) -> Change {
+        Change {
+            directory: true,
+            ..self.bytes(None)
         }
     }
 
@@ -567,11 +628,22 @@ impl Target {
     }
 
     fn check_parent(&self, current_parent: &Dir, expected_parent: &Metadata) -> io::Result<()> {
-        let current = metadata(current_parent, self.name()?)?;
-        let unchanged = match (&self.before, &current) {
-            (None, None) => true,
-            (Some(before), Some(current)) => same_file(before, current)?,
-            _ => false,
+        let name = self.name()?;
+        let unchanged = if self.remove_directory {
+            let current = current_parent.symlink_metadata(name)?;
+            confined::check_spelling(current_parent, name)?;
+            current.is_dir()
+                && self
+                    .before
+                    .as_ref()
+                    .is_some_and(|before| same_inode(before, &current))
+        } else {
+            let current = metadata(current_parent, name)?;
+            match (&self.before, &current) {
+                (None, None) => true,
+                (Some(before), Some(current)) => same_file(before, current)?,
+                _ => false,
+            }
         };
         if !same_inode(expected_parent, &current_parent.dir_metadata()?) || !unchanged {
             return Err(io::Error::other("Mutation target changed concurrently"));
@@ -820,12 +892,20 @@ impl Change {
         if self.directory {
             check_cancel(cancel)?;
             root.verify_location(parent_path, confined::location(&parent)?)?;
-            let result = parent.create_dir(name);
+            let result = if target.remove_directory {
+                // Refuse to remove any children not explicitly published as file deletions.
+                parent.remove_dir(name)
+            } else {
+                parent.create_dir(name)
+            };
             sync_parent().map_err(|reason| PublicationError::DirectorySync {
                 reason,
                 applied: result.is_ok(),
             })?;
             result?;
+            if target.remove_directory {
+                return Ok(None);
+            }
             return (|| {
                 let child = confined::directory(&parent, name)?;
                 root.verify_location(&target.relative, confined::location(&child)?)?;

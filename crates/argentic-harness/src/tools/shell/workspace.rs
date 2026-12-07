@@ -32,13 +32,23 @@ use std::os::fd::FromRawFd;
 
 use ring::digest::{digest, Digest, SHA256};
 
-type CopyJob = (PathBuf, File, Metadata, Metadata, bool);
-type Original = BTreeMap<PathBuf, (Target, Digest, u32)>;
+type CopyJob = (PathBuf, File, Metadata, Metadata);
+type Original = BTreeMap<PathBuf, StagedFile>;
+
+pub(super) struct StagedFile {
+    target: Target,
+    pub hash: Digest,
+    pub mode: u32,
+    pub len: u64,
+}
 
 #[derive(Default)]
 pub(super) struct Notices {
     items: Vec<String>,
     unlisted: usize,
+    discarded: usize,
+    removed_directories: usize,
+    discarded_examples: BTreeMap<PathBuf, &'static str>,
 }
 
 impl Notices {
@@ -50,8 +60,37 @@ impl Notices {
         }
     }
 
+    fn discard(&mut self, path: &Path, reason: &'static str) {
+        self.discarded += 1;
+        self.discarded_examples.insert(path.to_owned(), reason);
+        if self.discarded_examples.len() > 8 {
+            self.discarded_examples.pop_last();
+        }
+    }
+
+    pub(super) fn discarded(&self) -> usize {
+        self.discarded
+    }
+
     pub(super) fn write_to(&self, text: &mut String, root: usize) {
         use std::fmt::Write as _;
+        if self.discarded != 0 {
+            let _ = writeln!(
+                text,
+                "Shell workspace root {root}, {} discarded change path(s)",
+                self.discarded
+            );
+            for (path, reason) in &self.discarded_examples {
+                let _ = writeln!(text, "  {path:?}: {reason}");
+            }
+        }
+        if self.removed_directories != 0 {
+            let _ = writeln!(
+                text,
+                "Shell workspace root {root}, removed {} empty directories",
+                self.removed_directories
+            );
+        }
         for item in &self.items {
             let _ = writeln!(text, "Shell workspace root {root}, skipped {item}");
         }
@@ -68,7 +107,8 @@ impl Notices {
 pub(super) struct Snapshot {
     staging: tempfile::TempDir,
     original: Original,
-    directories: BTreeSet<PathBuf>,
+    directories: BTreeMap<PathBuf, Target>,
+    incomplete_directories: BTreeSet<PathBuf>,
     pub(super) excludes: Excludes,
     pub(super) notices: Notices,
 }
@@ -76,7 +116,7 @@ pub(super) struct Snapshot {
 pub(super) struct Admission<'a> {
     pub staging_parent: Option<&'a Path>,
     pub writable: bool,
-    pub git: bool,
+    pub hash_for_git: bool,
     pub limits: &'a ShellSettings,
     pub cancel: &'a CancellationToken,
 }
@@ -90,7 +130,7 @@ impl Snapshot {
         let Admission {
             staging_parent,
             writable,
-            git,
+            hash_for_git,
             limits,
             cancel,
         } = admission;
@@ -107,7 +147,8 @@ impl Snapshot {
         let staging = tempfile::tempdir_in(staging_parent)?;
         let mut excludes = Excludes::new(&limits.excludes)?;
         let mut notices = Notices::default();
-        let mut directories = BTreeSet::new();
+        let mut directories = BTreeMap::new();
+        let mut incomplete_directories = BTreeSet::new();
         let original = std::thread::scope(|scope| {
             let workers = std::thread::available_parallelism()
                 .map_or(1, usize::from)
@@ -128,7 +169,7 @@ impl Snapshot {
                                     io::Error::other("Shell staging queue is unavailable")
                                 })?
                                 .recv();
-                            let Ok((path, mut file, opened, parent, git_file)) = job else {
+                            let Ok((path, mut file, opened, parent)) = job else {
                                 return Ok(original);
                             };
                             check_cancel(cancel)?;
@@ -138,13 +179,22 @@ impl Snapshot {
                                 &opened,
                                 &staging.join(&path),
                                 mode,
-                                writable && !git_file,
+                                writable || hash_for_git,
                             )?;
-                            verify_file(root, &path, &file, &opened, git_file)?;
+                            verify_file(root, &path, &file, &opened)?;
                             if let Some(hash) = hash {
+                                let len = opened.len();
                                 let target =
                                     Target::from_snapshot(path.clone(), parent, opened, hash);
-                                original.insert(path, (target, hash, mode));
+                                original.insert(
+                                    path,
+                                    StagedFile {
+                                        target,
+                                        hash,
+                                        mode,
+                                        len,
+                                    },
+                                );
                             }
                         }
                     })
@@ -155,28 +205,33 @@ impl Snapshot {
                 root,
                 cancel,
                 limits,
-                source: Some(Source {
-                    readable: &mut readable,
-                    git,
-                }),
+                readable: Some(&mut readable),
             }
-            .run(&mut excludes, |path, entry| {
-                let git_file = path.starts_with(".git");
-                match entry {
-                    Entry::Directory => {
-                        if writable && !git_file {
-                            directories.insert(path.to_owned());
-                        }
-                        fs::create_dir(staging.path().join(path))
+            .run(&mut excludes, |path, entry| match entry {
+                Entry::Directory(parent, opened) => {
+                    if writable {
+                        directories.insert(
+                            path.to_owned(),
+                            Target::directory_from_snapshot(
+                                path.to_owned(),
+                                parent.clone(),
+                                opened,
+                            ),
+                        );
                     }
-                    Entry::File(file, opened, parent) => send
-                        .send((path.to_owned(), file, opened, parent.clone(), git_file))
-                        .map_err(|_| io::Error::other("Shell workspace copy workers stopped")),
-                    Entry::Excluded => Ok(()),
-                    Entry::Skipped(reason) => {
-                        notices.add(path, reason);
-                        Ok(())
-                    }
+                    fs::create_dir(staging.path().join(path))
+                }
+                Entry::File(file, opened, parent) => send
+                    .send((path.to_owned(), file, opened, parent.clone()))
+                    .map_err(|_| io::Error::other("Shell workspace copy workers stopped")),
+                Entry::Excluded | Entry::Hidden => {
+                    mark_incomplete(path, &mut incomplete_directories);
+                    Ok(())
+                }
+                Entry::Skipped(reason) => {
+                    mark_incomplete(path, &mut incomplete_directories);
+                    notices.add(path, reason);
+                    Ok(())
                 }
             });
             drop(send);
@@ -195,6 +250,7 @@ impl Snapshot {
             staging,
             original,
             directories,
+            incomplete_directories,
             excludes,
             notices,
         })
@@ -202,6 +258,11 @@ impl Snapshot {
 
     pub(super) fn path(&self) -> &Path {
         self.staging.path()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn files(&self) -> &BTreeMap<PathBuf, StagedFile> {
+        &self.original
     }
 
     pub(super) fn close(self) -> io::Result<()> {
@@ -223,12 +284,13 @@ impl Snapshot {
         let mut changes = Vec::new();
         let mut directories = Directories::default();
         let mut skipped = BTreeSet::new();
+        let mut present_directories = BTreeSet::new();
         let mut content = Vec::new();
         Walk {
             root: &staging,
             cancel,
             limits,
-            source: None,
+            readable: None,
         }
         .run(&mut self.excludes, |path, entry| {
             if path
@@ -239,42 +301,56 @@ impl Snapshot {
                 return Ok(());
             }
             let (mut file, opened) = match entry {
-                Entry::Directory => {
-                    if self.original.contains_key(path) {
-                        skipped.insert(path.to_owned());
-                        self.notices
-                            .add(path, "replacing a file with a directory is unsupported");
-                    } else if !self.directories.contains(path) {
+                Entry::Directory(..) => {
+                    let reason = if self.original.contains_key(path) {
+                        Some("replacing a file with a directory is unsupported")
+                    } else if self.directories.contains_key(path) {
+                        present_directories.insert(path.to_owned());
+                        None
+                    } else {
                         if !allowed(path) {
                             return Err(denied());
                         }
-                        directories.add(root, path)?;
+                        if directories.destination_is_occupied(root, path)? {
+                            Some("destination already exists outside the staged view")
+                        } else {
+                            directories.add(root, path)?;
+                            None
+                        }
+                    };
+                    if let Some(reason) = reason {
+                        skipped.insert(path.to_owned());
+                        self.notices.discard(path, reason);
                     }
                     return Ok(());
                 }
                 Entry::Excluded => {
                     skipped.insert(path.to_owned());
+                    self.notices.discard(path, "excluded from publication");
                     return Ok(());
                 }
                 Entry::Skipped(reason) => {
                     skipped.insert(path.to_owned());
-                    self.notices.add(path, reason);
+                    self.notices.discard(path, reason);
                     return Ok(());
                 }
+                Entry::Hidden => return Ok(()),
                 Entry::File(file, opened, _) => (file, opened),
             };
-            if self.directories.contains(path) {
+            if self.directories.contains_key(path) {
                 skipped.insert(path.to_owned());
                 self.notices
-                    .add(path, "replacing a directory with a file is unsupported");
+                    .discard(path, "replacing a directory with a file is unsupported");
                 return Ok(());
             }
             let mode = opened.permissions().mode() & 0o777;
             read_content(&mut file, opened.len(), &mut content)?;
-            verify_file(&staging, path, &file, &opened, false)?;
+            verify_file(&staging, path, &file, &opened)?;
             let original = self.original.remove(path);
-            if original.as_ref().is_some_and(|(_, old, old_mode)| {
-                *old_mode == mode && old.as_ref() == digest(&SHA256, &content).as_ref()
+            if original.as_ref().is_some_and(|old| {
+                old.mode == mode
+                    && old.len == opened.len()
+                    && old.hash.as_ref() == digest(&SHA256, &content).as_ref()
             }) {
                 return Ok(());
             }
@@ -282,11 +358,17 @@ impl Snapshot {
                 return Err(denied());
             }
             let target = match original {
-                Some((target, _, _)) => {
-                    target.revalidate(root)?;
-                    target
+                Some(old) => {
+                    old.target.revalidate(root)?;
+                    old.target
                 }
                 None => {
+                    if directories.destination_is_occupied(root, path)? {
+                        skipped.insert(path.to_owned());
+                        self.notices
+                            .discard(path, "destination already exists outside the staged view");
+                        return Ok(());
+                    }
                     let target = directories.target(root, path.to_owned())?;
                     target.require_absent()?;
                     target
@@ -299,18 +381,52 @@ impl Snapshot {
             changes.push(change);
             Ok(())
         })?;
-        for (path, (target, _, _)) in std::mem::take(&mut self.original) {
+        for (path, old) in std::mem::take(&mut self.original) {
             if path.ancestors().any(|parent| skipped.contains(parent)) {
                 continue;
             }
             if !allowed(&path) {
                 return Err(denied());
             }
+            old.target.revalidate(root)?;
+            changes.push(old.target.bytes(None));
+        }
+        for path in &skipped {
+            mark_incomplete(path, &mut self.incomplete_directories);
+        }
+        // Reverse path order visits children before their parents.
+        for (path, target) in std::mem::take(&mut self.directories).into_iter().rev() {
+            if present_directories.contains(&path) || skipped.contains(&path) {
+                continue;
+            }
+            if self.incomplete_directories.contains(&path)
+                || path
+                    .ancestors()
+                    .skip(1)
+                    .any(|parent| skipped.contains(parent))
+            {
+                self.notices
+                    .discard(&path, "directory may still contain unstaged entries");
+                continue;
+            }
+            if !allowed(&path) {
+                return Err(denied());
+            }
             target.revalidate(root)?;
-            changes.push(target.bytes(None));
+            changes.push(target.remove_directory());
+            self.notices.removed_directories += 1;
         }
         Ok(directories.changes().chain(changes).collect())
     }
+}
+
+fn mark_incomplete(path: &Path, incomplete: &mut BTreeSet<PathBuf>) {
+    incomplete.extend(
+        path.ancestors()
+            .skip(1)
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(Path::to_owned),
+    );
 }
 
 /// The shell has joined. Repair only directories inside this staging tree,
@@ -339,6 +455,27 @@ pub(super) fn remove_temp_dir(staging: tempfile::TempDir) -> io::Result<()> {
         Ok(_) => Err(io::Error::other(
             "Temporary directory still exists after removal",
         )),
+    }
+}
+
+pub(super) fn memory_filesystem(path: &Path) -> io::Result<bool> {
+    let path = CString::new(path.as_os_str().as_bytes())?;
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: path is NUL-terminated and statfs initializes stat on success.
+    if unsafe { libc::statfs(path.as_ptr(), stat.as_mut_ptr()) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    let stat = unsafe { stat.assume_init() };
+    #[cfg(target_os = "linux")]
+    {
+        const RAMFS_MAGIC: libc::c_long = 0x8584_58f6;
+        Ok(matches!(stat.f_type, libc::TMPFS_MAGIC | RAMFS_MAGIC))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: statfs returns a NUL-terminated filesystem type name.
+        let kind = unsafe { std::ffi::CStr::from_ptr(stat.f_fstypename.as_ptr()) };
+        Ok(matches!(kind.to_bytes(), b"tmpfs" | b"ramfs"))
     }
 }
 
@@ -476,27 +613,13 @@ fn changed() -> io::Error {
     io::Error::other("Shell workspace changed during snapshot")
 }
 
-fn verify_location(root: &Root, path: &Path, actual: PathBuf, git: bool) -> io::Result<()> {
-    if git {
-        // Only the Git allowlist reaches here. Private-path checks still guard
-        // all other source paths and every host mutation.
-        if root.path.join(path).as_os_str() != actual.as_os_str() {
-            return Err(denied());
-        }
-        Ok(())
-    } else {
-        root.verify_location(path, actual)
-    }
-}
-
 pub(super) fn verify_file(
     root: &Root,
     path: &Path,
     file: &File,
     opened: &Metadata,
-    git: bool,
 ) -> io::Result<()> {
-    verify_location(root, path, confined::location(file)?, git)?;
+    root.verify_location(path, confined::location(file)?)?;
     let current = file.metadata()?;
     if current.nlink() != 1
         || current.len() != opened.len()
@@ -571,8 +694,8 @@ impl<'a> Budget<'a> {
         self.scan(
             &self.root,
             &mut PathBuf::new(),
-            (0, false),
-            &mut [Usage::default(), Usage::default()],
+            (0, 0),
+            &mut std::array::from_fn(|_| Usage::default()),
             cancel,
             deadline,
         )
@@ -582,12 +705,12 @@ impl<'a> Budget<'a> {
         &self,
         dir: &Dir,
         path: &mut PathBuf,
-        location: (usize, bool),
-        usage: &mut [Usage; 2],
+        location: (usize, usize),
+        usage: &mut [Usage; 3],
         cancel: &CancellationToken,
         deadline: &impl Fn() -> Instant,
     ) -> io::Result<()> {
-        let (depth, inherited_exclusion) = location;
+        let (depth, inherited) = location;
         for entry in dir.entries()? {
             check_cancel(cancel)?;
             if Instant::now() >= deadline() {
@@ -600,29 +723,39 @@ impl<'a> Budget<'a> {
                 Err(error) => return Err(error),
             };
             path.push(&name);
-            let excluded = inherited_exclusion
-                || (!path.starts_with(".git")
-                    && self
-                        .excludes
-                        .is_some_and(|rules| rules.matches(path, meta.is_dir())));
-            let (index, limit) = if excluded {
-                (1, self.scratch_bytes)
+            let index = if inherited != 0 {
+                inherited
+            } else if let Some(rules) = self.excludes {
+                if cfg!(target_os = "linux") && path.starts_with(".git") {
+                    2
+                } else {
+                    usize::from(rules.matches(path, meta.is_dir()))
+                }
             } else {
-                (0, self.workspace_bytes)
+                0
             };
-            let context = if excluded {
-                " in excluded shell paths"
+            let (limit, context) = match index {
+                1 => (self.scratch_bytes, " in excluded shell paths"),
+                #[cfg(target_os = "linux")]
+                2 => (
+                    self.workspace_bytes.min(super::git::MAX_BYTES),
+                    " in shell Git metadata",
+                ),
+                _ => (self.workspace_bytes, " during execution"),
+            };
+            let entries = if index == 2 {
+                self.entries.saturating_add(1024)
             } else {
-                " during execution"
+                self.entries
             };
-            usage[index].entry(self.entries, depth, context)?;
+            usage[index].entry(entries, depth, context)?;
             let allocated = cap_std::fs::MetadataExt::blocks(&meta).saturating_mul(512);
             let logical = if meta.is_file() { meta.len() } else { 0 };
             usage[index].bytes(allocated.max(logical), limit, context)?;
             if meta.is_dir() {
                 match dir.open_dir_nofollow(&name) {
                     Ok(child) => {
-                        self.scan(&child, path, (depth + 1, excluded), usage, cancel, deadline)?
+                        self.scan(&child, path, (depth + 1, index), usage, cancel, deadline)?
                     }
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                     Err(error) => return Err(error),
@@ -634,62 +767,19 @@ impl<'a> Budget<'a> {
     }
 }
 
-// Git's local config can carry credentials, filters and external paths.
-// Copy only the index, refs and self-contained object store used by Git readers.
-fn git_metadata(path: &Path, dir: bool) -> bool {
-    let Ok(relative) = path.strip_prefix(".git") else {
-        return false;
-    };
-    if private_project_path(Path::new(".git"), path) {
-        return false;
-    }
-    let hex = |name: &OsStr, len| {
-        let bytes = name.as_bytes();
-        bytes.len() == len && bytes.iter().all(u8::is_ascii_hexdigit)
-    };
-    let parts: Vec<_> = relative.iter().collect();
-    match parts.as_slice() {
-        [] => dir,
-        [top]
-            if ["HEAD", "index", "packed-refs", "shallow"]
-                .iter()
-                .any(|name| top == name) =>
-        {
-            !dir
-        }
-        [top, ..] if *top == "refs" => parts.len() > 1 || dir,
-        [top] if *top == "objects" => dir,
-        [top, fanout] if *top == "objects" => dir && (*fanout == "pack" || hex(fanout, 2)),
-        [top, fanout, file] if *top == "objects" && !dir => {
-            if *fanout == "pack" {
-                Path::new(file)
-                    .extension()
-                    .is_some_and(|ext| ext == "pack" || ext == "idx" || ext == "rev")
-            } else {
-                hex(fanout, 2) && (hex(file, 38) || hex(file, 62))
-            }
-        }
-        _ => false,
-    }
-}
-
 enum Entry<'a> {
-    Directory,
+    Directory(&'a Metadata, Metadata),
     File(File, Metadata, &'a Metadata),
     Skipped(&'static str),
     Excluded,
-}
-
-struct Source<'a> {
-    readable: &'a mut dyn FnMut(&Path) -> bool,
-    git: bool,
+    Hidden,
 }
 
 struct Walk<'a> {
     root: &'a Root,
     cancel: &'a CancellationToken,
     limits: &'a ShellSettings,
-    source: Option<Source<'a>>,
+    readable: Option<&'a mut dyn FnMut(&Path) -> bool>,
 }
 
 impl Walk<'_> {
@@ -710,12 +800,7 @@ impl Walk<'_> {
                 break;
             };
             check_cancel(self.cancel)?;
-            verify_location(
-                root,
-                parent,
-                confined::location(directory)?,
-                parent.starts_with(".git"),
-            )?;
+            root.verify_location(parent, confined::location(directory)?)?;
             let Some(entry) = iter.next() else {
                 stack.pop();
                 continue;
@@ -723,46 +808,41 @@ impl Walk<'_> {
             let entry = entry?;
             let name = entry.file_name();
             let Some(name) = name.to_str().and_then(|name| relative_path(name).ok()) else {
-                if self.source.is_none() {
-                    visit(&parent.join(name), Entry::Skipped("unsupported filename"))?;
+                let path = parent.join(name);
+                if self.readable.is_some() {
+                    visit(&path, Entry::Hidden)?;
+                } else {
+                    visit(&path, Entry::Skipped("unsupported filename"))?;
                 }
                 continue;
             };
             let path = parent.join(&name);
-            let kind = entry.file_type()?;
-            let git = path.starts_with(".git");
-            if let Some(source) = &mut self.source {
-                if git && !(source.git && git_metadata(&path, kind.is_dir())) {
-                    continue;
-                }
-                if (!git && private_project_path(&root.path, &root.path.join(&path)))
-                    || !(source.readable)(&path)
-                {
-                    continue;
-                }
-            } else if git {
+            if path.starts_with(".git") {
                 continue;
             }
-            if !git && excludes.matches(&path, kind.is_dir()) {
-                if self.source.is_none() {
-                    visit(&path, Entry::Excluded)?;
-                }
+            if self.readable.as_mut().is_some_and(|readable| {
+                private_project_path(&root.path, &root.path.join(&path)) || !readable(&path)
+            }) {
+                visit(&path, Entry::Hidden)?;
+                continue;
+            }
+            let kind = entry.file_type()?;
+            if excludes.matches(&path, kind.is_dir()) {
+                visit(&path, Entry::Excluded)?;
                 continue;
             }
             usage.entry(self.limits.stage_entries, depth, "")?;
             if kind.is_dir() {
                 let child = confined::directory(directory, Path::new(&name))?;
-                verify_location(root, &path, confined::location(&child)?, git)?;
-                visit(&path, Entry::Directory)?;
+                root.verify_location(&path, confined::location(&child)?)?;
                 let metadata = child.dir_metadata()?;
+                visit(&path, Entry::Directory(parent_metadata, metadata.clone()))?;
                 self.load_rules(excludes, &child, &path, &mut visit)?;
                 stack.push((path, child.entries()?, child, metadata));
             } else if kind.is_file() {
                 let meta = directory.symlink_metadata(&name)?;
                 if !meta.is_file() || meta.nlink() != 1 {
-                    if self.source.is_none() {
-                        visit(&path, Entry::Skipped("multiply linked or replaced file"))?;
-                    }
+                    visit(&path, Entry::Skipped("multiply linked or replaced file"))?;
                     continue;
                 }
                 if meta.len() > self.limits.stage_file_bytes {
@@ -778,7 +858,7 @@ impl Walk<'_> {
                     .follow(FollowSymlinks::No)
                     .custom_flags(libc::O_NONBLOCK);
                 let file = directory.open_with(&name, &options)?;
-                verify_location(root, &path, confined::location(&file)?, git)?;
+                root.verify_location(&path, confined::location(&file)?)?;
                 let opened = file.metadata()?;
                 if !opened.is_file()
                     || opened.nlink() != 1
@@ -796,7 +876,7 @@ impl Walk<'_> {
                 }
                 usage.bytes(opened.len(), self.limits.stage_bytes, "")?;
                 visit(&path, Entry::File(file, opened, parent_metadata))?;
-            } else if self.source.is_none() {
+            } else {
                 visit(&path, Entry::Skipped("symlink or special file"))?;
             }
         }
@@ -810,9 +890,9 @@ impl Walk<'_> {
         parent: &Path,
         visit: &mut impl FnMut(&Path, Entry<'_>) -> io::Result<()>,
     ) -> io::Result<()> {
-        if let Some(source) = &mut self.source {
+        if let Some(readable) = &mut self.readable {
             let path = parent.join(".gitignore");
-            if !parent.starts_with(".git") && (source.readable)(&path) {
+            if readable(&path) {
                 if let Some(reason) =
                     excludes.load(self.root, directory, parent, self.limits.stage_file_bytes)?
                 {
@@ -880,7 +960,7 @@ mod tests {
             root: &root,
             cancel: &CancellationToken::new(),
             limits: &limits,
-            source: None,
+            readable: None,
         }
         .run(&mut Excludes::new(&[]).unwrap(), |_, _| {
             visited += 1;
@@ -888,6 +968,15 @@ mod tests {
         })
         .unwrap();
         assert_eq!(visited, 128);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn shell_staging_detects_tmpfs() -> io::Result<()> {
+        if Path::new("/dev/shm").is_dir() {
+            assert!(memory_filesystem(Path::new("/dev/shm"))?);
+        }
+        Ok(())
     }
 
     #[test]
@@ -923,7 +1012,7 @@ mod tests {
             Admission {
                 staging_parent: None,
                 writable: true,
-                git: false,
+                hash_for_git: false,
                 limits: &limits,
                 cancel: &cancel,
             },
@@ -973,27 +1062,45 @@ mod tests {
                 directory: Dir::open_ambient_dir(&path, ambient_authority()).unwrap(),
                 path,
             };
+            let limits = Settings::default().shell();
+            let cancel = CancellationToken::new();
+            #[cfg(target_os = "linux")]
+            let mut baselines = super::super::git::Baselines::default();
             let mut samples = Vec::new();
-            for _ in 0..3 {
+            for run in 0..4 {
                 let start = Instant::now();
                 let snapshot = Snapshot::new(
                     &root,
                     Admission {
                         staging_parent: None,
                         writable: true,
-                        git: false,
-                        limits: &Settings::default().shell(),
-                        cancel: &CancellationToken::new(),
+                        hash_for_git: cfg!(target_os = "linux"),
+                        limits: &limits,
+                        cancel: &cancel,
                     },
                     |_| true,
                 )
                 .unwrap();
+                let staged = start.elapsed();
+                #[cfg(target_os = "linux")]
+                std::hint::black_box(baselines.prepare(0, &snapshot, &limits, &cancel).unwrap());
+                let total = start.elapsed();
+                if run == 0 {
+                    println!(
+                        "shell staging {}: {staged:?} staging, {total:?} including cold Git",
+                        root.path.display()
+                    );
+                } else {
+                    samples.push(total);
+                }
                 std::hint::black_box(&snapshot);
-                samples.push(start.elapsed());
             }
             samples.sort_unstable();
             let median = samples[1];
-            println!("shell staging {}: {median:?} median", root.path.display());
+            println!(
+                "shell staging {}: {median:?} median including warm Git",
+                root.path.display()
+            );
             // Hosted CI runners only report timings; controlled runners enforce them.
             if std::env::var_os("ARGENTIC_PERF_REPORT_ONLY").is_none() {
                 assert!(median.as_secs() < 8, "shell staging exceeded 8 seconds");

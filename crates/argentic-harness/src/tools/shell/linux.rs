@@ -51,6 +51,7 @@ pub(super) fn preflight(network: bool) -> Result<(), String> {
                 path: dir.path(),
                 write: false,
                 excludes: None,
+                git_objects: None,
             }],
             scratch: None,
             limits: &crate::config::Settings::default().shell(),
@@ -310,12 +311,11 @@ fn run_inner(
             .arg(if mount.write { "--bind" } else { "--ro-bind" })
             .arg(mount.path)
             .arg(&destination);
-        let git = mount.path.join(".git");
-        if mount.write && git.is_dir() {
+        if let Some(objects) = mount.git_objects {
             child
                 .arg("--ro-bind")
-                .arg(git)
-                .arg(format!("{destination}/.git"));
+                .arg(objects)
+                .arg(format!("/run/argentic-git/{index}"));
         }
     }
     if let Some(scratch) = filesystem.scratch {
@@ -351,6 +351,15 @@ fn run_inner(
             "--setenv",
             "CARGO_TARGET_DIR",
             "/scratch/target",
+            "--setenv",
+            "CARGO_HOME",
+            "/scratch/cargo",
+            "--setenv",
+            "npm_config_cache",
+            "/scratch/npm",
+            "--setenv",
+            "PIP_CACHE_DIR",
+            "/scratch/pip",
         ]);
     }
     if let Some(proxy) = proxy {
@@ -555,6 +564,7 @@ mod tests {
                         path: dir.path(),
                         write: false,
                         excludes: None,
+                        git_objects: None,
                     }],
                     scratch: None,
                     limits: &crate::config::Settings::default().shell(),

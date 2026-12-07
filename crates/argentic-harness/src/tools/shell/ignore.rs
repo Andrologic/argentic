@@ -30,6 +30,16 @@ impl Excludes {
         if self.configured.matched(path, is_dir).is_ignore() {
             return true;
         }
+        // Common local configuration is part of the readable workspace even
+        // when Git ignores it. Explicit shell exclusions still take precedence.
+        if !is_dir
+            && path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name == ".env" || name.starts_with(".env."))
+        {
+            return false;
+        }
         for parent in path.ancestors().skip(1) {
             if let Some(rules) = self.workspace.get(parent) {
                 let found = rules.matched(path, is_dir);
@@ -65,7 +75,7 @@ impl Excludes {
         }
         let mut content = Vec::new();
         (&mut file).take(limit + 1).read_to_end(&mut content)?;
-        super::workspace::verify_file(root, &path, &file, &metadata, false)?;
+        super::workspace::verify_file(root, &path, &file, &metadata)?;
         if content.len() as u64 != metadata.len() {
             return Err(io::Error::other(
                 "Shell ignore rules changed during staging",

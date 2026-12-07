@@ -3,10 +3,11 @@
 ## Unreleased
 
 - Argentic workspace tools create permitted parent directories. The shell
-  skips ignored files, reuses private build output, and publishes new
-  directories and regular files. Linux can read a filtered Git snapshot
-  when the entire root is readable. Shell storage and file-size limits
-  are configurable.
+  publishes eligible regular file changes and empty directory removals. It
+  reports discarded writes, stages readable local `.env` files, and reuses
+  private build output and package caches within the same policy and network
+  mode. Linux Git commands use a separately budgeted baseline built from the
+  admitted snapshot, with no access to the host repository's objects or history.
 
 - An Argentic agent whose visible text makes the work stop (for example
   `OUTPUT_LIMIT` when the work journal is full) now ends its provider attempt

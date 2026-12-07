@@ -410,51 +410,71 @@ restricts reads or writes for a root makes its entire copy read-only. Direct
 file tools still operate under the policy for each individual path.
 
 The snapshot omits paths without a read grant, private metadata, symlinks,
-special files, and multiply linked files. It also omits paths matched by a
-readable `.gitignore` or `shellExcludes`. The latter adds exclusions to the
-built-in list (`target/`, `node_modules/`, `.venv/`, `__pycache__/` and common
-dot-prefixed caches). It accepts gitignore patterns without negation. Nested
-`.gitignore` files can override ancestor `.gitignore` patterns. The host
-freezes the rules at staging time and uses them again when publishing.
-Excluded workspace paths start absent. The process can create them in a
-writable copy, where they count toward a separate scratch budget and
-are discarded after the command. Regular files over the staging per-file
-limit are skipped with a note in the tool result.
+special files, and multiply linked files. A readable `.gitignore` can also
+exclude files and directories. Readable `.env` and `.env.*` files are staged
+within the file-size limit and can be published under the usual write policy.
+An explicit `shellExcludes` pattern still excludes them. The default shell
+exclusions include `target/`, `node_modules/`, `.venv/`, `__pycache__/` and
+common dot-prefixed caches. `shellExcludes` accepts gitignore patterns without
+negation. Nested `.gitignore` files can override ancestor patterns. The host
+freezes the rules at staging time.
+
+Excluded paths start absent. The shell can generate them in a writable copy
+for use during that call. Installations into `node_modules/` or `.venv/` are
+discarded when the call ends. The tool reports the number of excluded or
+otherwise discarded change paths, with examples. The count includes an
+excluded subtree as one path. For a virtual environment to survive a later
+call, create it inside `$ARGENTIC_SCRATCH` when available. Symlinks, special
+files, multiply linked files and files over the size limit are reported when
+skipped from the readable snapshot.
 
 When every admitted root has blanket read access and the primary root is
-writable, the registry keeps a separate build directory across shell calls.
-Use `$ARGENTIC_SCRATCH` (`/scratch` on Linux) for reusable build output.
-`CARGO_TARGET_DIR` points to its `target` subdirectory. A call with narrower
-reads cannot access the cache. It never publishes to the workspace and is
-removed when the registry is dropped. A failed sandbox or publication
-discards the current cache. On macOS, Seatbelt grants the same storage
-access through a host-side temporary path. Its system command allowlist
-and restrictions on executing staged programs still apply.
+writable, the registry keeps a build directory across calls. Use
+`$ARGENTIC_SCRATCH` (`/scratch` on Linux) for reusable build output. It holds
+`CARGO_TARGET_DIR` under `target/` and the package caches set by
+`CARGO_HOME`, `npm_config_cache` and `PIP_CACHE_DIR`. A later call can execute
+code left there by an earlier call, including with network access when that
+mode is permitted. Files in scratch stay outside workspace publication and its
+journal. Changes to live policy or network access retire the cache. A failed
+sandbox or publication discards the current cache. The cache is removed when
+the registry is dropped. On macOS, Seatbelt grants
+access through a host-side temporary path and retains its command allowlist
+and restrictions on executing staged programs.
 
-For a root with blanket read access, the shell stages a read-only Git view
-with `HEAD`, the index, refs and available objects. Git object packs can
-contain content for arbitrary paths, so any path-level read restriction
-that overlaps the root disables this view. The host skips repository config,
-hooks, worktree pointers, and alternates. Linux supports `git status`,
-`git diff` and `git log` for standard SHA-1 checkouts when the required
-metadata fits the staging limits. Omitted tracked files can appear as
-deletions. Git is outside the macOS command allowlist. Linux also supplies
-a synthetic `argentic` account in `/etc/passwd` and `/etc/group`.
+On Linux, ordinary Git checkouts and linked worktrees can get a synthetic
+`baseline` commit containing exactly the staged regular files. `git status`,
+`git diff` and `git diff --stat` compare against that snapshot. In a writable
+copy, `git add` and `git commit` work for the duration of the call. The host
+only publishes eligible workspace file changes. The project's Git history,
+index, configuration, refs and objects stay on the host. The baseline uses
+SHA-256 regardless of the host repository format. Argentic reuses the Git
+blobs of unchanged staged content when rebuilding the baseline. The
+read-only object store supplied to each call contains only its baseline's
+objects. An unavailable Git binary, denied Git metadata access or a baseline
+that exceeds its setup budget leaves the workspace usable without Git. Setup
+failures include a notice in the result. Git is outside the macOS command
+allowlist. Linux also supplies a synthetic `argentic` account.
 
 | Setting | Default | Applies to |
 | --- | ---: | --- |
 | `shellStageEntries` | 50,000 | Entries per staged root or scratch tree |
 | `shellStageMiB` | 512 MiB | Total staged and publishable data per root |
 | `shellStageFileMiB` | 32 MiB | Individual source and publishable files |
-| `shellScratchMiB` | 4 GiB | Reusable build directory and each root's generated exclusions, separately |
-| `shellFileMiB` | 2 GiB | Process file-size limit, including build outputs |
-| `shellTmpMiB` | 2 GiB | Linux `/tmp` tmpfs or sampled macOS temporary directory |
+| `shellScratchMiB` | 2 GiB | Reusable build directory and each root's generated exclusions, separately |
+| `shellFileMiB` | 512 MiB | Process file-size limit, including build outputs |
+| `shellTmpMiB` | 64 MiB | Linux `/tmp` tmpfs or sampled macOS temporary directory |
 
 The MiB settings take positive integers. Host settings can set new limits,
 and user and project settings can only lower inherited limits. Every layer
-can add exclusion patterns. The scratch and temporary limits accommodate
-compiler output and dependency trees measured in GiB. Separate snapshot
-limits bound copying, hashing and publication memory.
+can add exclusion patterns. Linux Git budgets the baseline store and
+call-local Git metadata separately, at up to 512 MiB each per root. Each is
+also capped by `shellStageMiB`. At the defaults, a writable Git-enabled root
+can use up to 3.5 GiB across these four budgets. Rebuilding can briefly keep
+the previous baseline on disk. A call can use another 2 GiB in shared build
+scratch and 64 MiB in temporary storage. When the staging volume reports
+`tmpfs` or `ramfs`, Argentic warns in the tool result, caps individual
+staging, exclusion and Git trees at 128 MiB, and disables reusable build
+scratch. For large output, use disk-backed staging and scratch.
 
 The launcher samples writable trees about every 50 ms and after all sandbox
 processes exit. It counts the greater of logical size and allocated blocks
@@ -470,9 +490,13 @@ the host's temporary directory.
 After a writable run, the host compares file bytes and modes with the
 originals. It checks read and write permission for each proposed change
 before applying any. It can publish regular files, regular-file deletions
-and new directories, including empty ones. It skips symlinks, special
-files, and hard-link aliases, reports their paths, and retains host files
-at those skipped paths. It publishes parent directories before their
+and new directories, including empty ones. It removes directories after
+their staged children have been deleted, using nonrecursive removal and
+reporting directories retained because they contain unstaged entries.
+It refuses writes to existing paths omitted from the snapshot without
+discarding unrelated eligible writes. The result preserves Bash's exit
+status and adds a `Publication status: partial` line when some changes are
+discarded. It publishes parent directories before their
 children, using capability handles to verify each new directory. Regular
 files use the same atomic replacement as the mutation tools.
 

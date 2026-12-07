@@ -145,13 +145,6 @@ fn profile(
             let _ = writeln!(result, "(allow file-write* {filter})");
         }
     }
-    for mount in filesystem.mounts.iter().filter(|mount| mount.write) {
-        let git = mount.path.join(".git");
-        if git.is_dir() {
-            let filter = path_filter(&git, true)?;
-            let _ = writeln!(result, "(deny file-write* {filter})");
-        }
-    }
     if let Some(bundle) = ca_bundle {
         let filter = path_filter(bundle, false)?;
         let _ = writeln!(result, "(allow file-read* file-test-existence {filter})");
@@ -239,7 +232,10 @@ fn execute(
     if let Some(cache) = filesystem.scratch {
         process
             .env("ARGENTIC_SCRATCH", cache)
-            .env("CARGO_TARGET_DIR", cache.join("target"));
+            .env("CARGO_TARGET_DIR", cache.join("target"))
+            .env("CARGO_HOME", cache.join("cargo"))
+            .env("npm_config_cache", cache.join("npm"))
+            .env("PIP_CACHE_DIR", cache.join("pip"));
     }
     if let Some(proxy) = proxy {
         process.envs(proxy.env());

@@ -86,6 +86,11 @@ pub struct Registry {
         all(target_os = "macos", target_arch = "aarch64")
     ))]
     shell_scratch: std::sync::Mutex<Option<shell::Scratch>>,
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    shell_git_baselines: std::sync::Mutex<shell::git::Baselines>,
     shell_network: ShellNetwork,
     root_gates: Vec<Arc<tokio::sync::RwLock<()>>>,
 }
@@ -189,11 +194,11 @@ impl Toolbox {
         self.shell = true;
         Arc::make_mut(&mut self.definitions).push(ToolDefinition {
             name: "shell".into(),
-            description: if cfg!(target_os = "macos") {
-                "Run Bash with the staged workspace as the current directory. Additional roots are in ARGENTIC_DIRECTORY_<index>. Output is capped."
+            description: format!("{} {}", if cfg!(target_os = "macos") {
+                "Run Bash with the staged workspace as the current directory. Additional roots are in ARGENTIC_DIRECTORY_<index>."
             } else {
-                "Run Bash in a sandbox with the admitted workspace at /workspace and additional roots under /directories. Output is capped."
-            }.into(),
+                "Run Bash in a sandbox with the staged workspace at /workspace and additional roots under /directories."
+            }, "Ignored build and dependency paths such as node_modules and .venv start absent and generated writes there are discarded and reported. Use $ARGENTIC_SCRATCH when available for reusable build output. Scratch never publishes. Output is capped."),
             parameters: json!({"type":"object","required":["command"],"additionalProperties":false,
                 "properties":{"command":{"type":"string"},"timeout_ms":{"type":"integer","minimum":1,"maximum":300000}}}),
         });
@@ -398,6 +403,11 @@ impl Registry {
                 all(target_os = "macos", target_arch = "aarch64")
             ))]
             shell_scratch: std::sync::Mutex::default(),
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            ))]
+            shell_git_baselines: std::sync::Mutex::default(),
             shell_network: ShellNetwork::default(),
             root_gates,
         })

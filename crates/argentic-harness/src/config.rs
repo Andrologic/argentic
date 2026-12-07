@@ -47,9 +47,9 @@ const DEFAULTS: &[(&str, u32)] = &[
     ("shellStageEntries", 50_000),
     ("shellStageMiB", 512),
     ("shellStageFileMiB", 32),
-    ("shellScratchMiB", 4096),
-    ("shellFileMiB", 2048),
-    ("shellTmpMiB", 2048),
+    ("shellScratchMiB", 2048),
+    ("shellFileMiB", 512),
+    ("shellTmpMiB", 64),
 ];
 
 const SHELL_EXCLUDES: &[&str] = &[
