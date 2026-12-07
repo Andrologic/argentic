@@ -1,4 +1,5 @@
 //! Owned AgSDL runtime.
+#![deny(clippy::undocumented_unsafe_blocks)]
 mod native_numbers;
 
 /// Native calculations preserve the integrated codec's scalar conversions.

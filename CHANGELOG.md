@@ -4,11 +4,24 @@
 
 - Recover durable Stops using retained Call executor evidence after restart.
   Operators can attest an unresolved Stop through `resolveStop` without
-  setting an AgSDL verdict.
+  setting an AgSDL verdict. The migration ledger adopts existing recovery
+  rows and the host quarantines corrupt recovery evidence.
 - Cap remote MCP SSE reconnect delays at 30 seconds. Rust hosts can set a
   lower limit with `HostContext::with_mcp_sse_retry_cap_ms`.
-- Open standalone hosts with named `HostOptions` fields via
+- Open standalone hosts with `HostOptions::new` and
   `Host::open_with_options`. The positional constructor is deprecated.
+- Standalone storage upgrades to `standalone-013` through a transactional
+  migration ledger with SHA-256 checksums. Existing `post-042` engine data
+  stays in place. A retained Stop that fails correlation is quarantined and
+  reported without blocking other runs.
+- Install the standalone JSON-lines host with `cargo install --path
+  crates/argentic-runtime`. Disconnect drainage attempts are bounded.
+  A final `DRAIN_FAILED` error exits with a nonzero status.
+- Human submissions accept a run-scoped `answerId` and replay the same
+  receipt after reconnecting. Rust struct literals for `HumanSubmission`
+  supply `answer_id: None` to keep the previous behavior.
+- Run the core fuzz targets weekly and on demand. The runtime denies
+  undocumented unsafe blocks in Clippy.
 
 - Rust integration API migration. `Engine::compile_document` and its
   harness-aware counterpart take a `CompileRegistry`. Use the corresponding

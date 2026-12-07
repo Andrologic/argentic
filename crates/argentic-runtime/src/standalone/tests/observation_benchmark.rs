@@ -476,17 +476,13 @@ async fn opens_and_replays_a_pre_checkpoint_standalone_directory() {
     let doc = WAIT.replace("agsdl-0.3.0", "agsdl-0.4.0");
     let f = Fixture::new(&doc);
     let host = f.open().await.unwrap();
-    // Generate the old layout from post042.sql and the existing observation
-    // migration, then write a run using the legacy journal branches.
-    crate::sqlite::use_legacy_clock_schema(&host.pool)
-        .await
-        .unwrap();
-    sqlx::raw_sql(
-        "DROP INDEX engine_flow030_diagnostics_v1; DROP TABLE engine_flow030_event_records_v1",
-    )
-    .execute(&host.pool)
-    .await
-    .unwrap();
+    // Restore a pre-checkpoint schema before writing the legacy journals.
+    for script in [
+        crate::sqlite::ledger_rollback_sql(),
+        crate::sqlite::journal_rollback_sql(),
+    ] {
+        sqlx::raw_sql(script).execute(&host.pool).await.unwrap();
+    }
     let started = host.start("old".into(), entry(), false).await.unwrap();
     let id = started.receipt.identity;
     let scope = HumanScope030 {
@@ -560,6 +556,7 @@ async fn next_approval(pool: &SqlitePool, system: &str) -> (String, String) {
 
 async fn approve(host: &Host, scope: &HumanScope030, request: (String, String), choice: &str) {
     host.submit_person(HumanSubmission {
+        answer_id: None,
         scope: scope.clone(),
         request_id: request.0,
         expected_revision: request.1,

@@ -41,4 +41,4 @@ for target in json_codec document_validation graph_compile; do
 done
 ```
 
-GitHub Actions also offers the manual **Argentic core fuzz** workflow.
+The **Argentic core fuzz** workflow runs weekly and on demand, with 60 seconds per target.

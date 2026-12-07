@@ -151,6 +151,8 @@ pub struct ArgenticPublicationReport {
 /// Native host configuration shared with harness executors.
 pub struct HostContext {
     root: PathBuf,
+    #[cfg(target_os = "linux")]
+    private_data_root: Option<PathBuf>,
     policy: Arc<dyn PolicySource>,
     network: Arc<dyn crate::content_network::ContentNetwork>,
     codex_auth_file: Option<PathBuf>,
@@ -171,6 +173,8 @@ impl HostContext {
     pub fn new(root: PathBuf, policy: Arc<dyn PolicySource>) -> Self {
         Self {
             root,
+            #[cfg(target_os = "linux")]
+            private_data_root: None,
             policy,
             network: Arc::new(crate::content_network::UnavailableNetwork),
             codex_auth_file: None,
@@ -187,6 +191,21 @@ impl HostContext {
             argentic_session_checkpoints: false,
         }
     }
+    /// Store Linux command Call reap witnesses in a host-owned private data root.
+    ///
+    /// The directory must exist, be owned by the host user with mode 0700,
+    /// and keep its Call witness directory outside every granted write scope.
+    #[cfg(target_os = "linux")]
+    pub fn with_private_data_root(mut self, root: PathBuf) -> Self {
+        self.private_data_root = Some(root);
+        self
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn private_data_root(&self) -> Option<&Path> {
+        self.private_data_root.as_deref()
+    }
+
     /// Install the native harness registry available to this host.
     pub fn with_harnesses(mut self, harnesses: crate::harness::HarnessRegistry030) -> Self {
         self.harnesses = harnesses;

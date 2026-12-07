@@ -1,4 +1,5 @@
-use super::{receipt::read_system_stop_tx, FlowHost030};
+use super::receipt::read_system_stop_tx;
+use crate::engine::host::HostState;
 use crate::persistence::{dto::EngineStopRequest, failure, Result};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -22,9 +23,6 @@ pub(crate) async fn read(
     db: &mut SqliteConnection,
     system: &str,
 ) -> Result<Option<StopResolution>> {
-    if !crate::sqlite::has_stop_resolutions(db).await? {
-        return Ok(None);
-    }
     let raw: Option<String> = sqlx::query_scalar(
         "SELECT resolution_json FROM engine_flow030_stop_resolutions WHERE system_id=?",
     )
@@ -43,7 +41,7 @@ pub(crate) async fn read(
 }
 
 pub(crate) async fn resolve(
-    runtime: &FlowHost030,
+    host: &HostState,
     pool: &SqlitePool,
     generation: &str,
     resolution: StopResolution,
@@ -62,7 +60,8 @@ pub(crate) async fn resolve(
             ));
         }
     }
-    if runtime
+    if host
+        .flow030()
         .supervisors
         .is_registered(&resolution.system_start_id)?
     {
@@ -77,10 +76,10 @@ pub(crate) async fn resolve(
         request_id: resolution.stop_request_id.clone(),
         activation_id: None,
     };
+    super::recover_stop030(host, pool, &request.system_start_id).await?;
+    let _recovery = host.flow030().stop_recovery.lock().await;
+    let _admission = host.admission_lock().clone().lock_owned().await;
     let mut db = pool.acquire().await?;
-    sqlx::query("PRAGMA synchronous=FULL")
-        .execute(&mut *db)
-        .await?;
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
     let (receipt, state) = read_system_stop_tx(&mut tx, &request, Some(generation))
         .await?
@@ -119,9 +118,6 @@ pub(crate) async fn resolve(
             "No unresolved durable whole-run Stop",
         ));
     }
-    sqlx::query(crate::sqlite::STOP_RESOLUTIONS_SCHEMA)
-        .execute(&mut *tx)
-        .await?;
     sqlx::query(
         "INSERT INTO engine_flow030_stop_resolutions(system_id,invocation_id,stop_request_id,resolution_json) VALUES(?,?,?,?)",
     )

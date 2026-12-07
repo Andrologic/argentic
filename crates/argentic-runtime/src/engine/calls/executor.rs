@@ -161,6 +161,10 @@ impl HostExecutor030 for CallExecutor030 {
                             Ok(Some(Ok(started))) => {
                                 let end = started.await?;
                                 record_transport_end(&pool, &owned_attempt).await?;
+                                #[cfg(test)]
+                                host.flow030()
+                                    .operator_test_yield("call.transport_joined")
+                                    .await;
                                 end
                             }
                             Ok(None) => crate::persistence::call_protocol030::CallEnd030::TimedOut,
@@ -500,9 +504,6 @@ fn remote_tool_admission(
                 require_current_call_policy(&policy.0, &policy.1)?;
                 let gate = host.admission_lock().lock_owned().await;
                 let mut db = pool.acquire().await?;
-                sqlx::query("PRAGMA synchronous=FULL")
-                    .execute(&mut *db)
-                    .await?;
                 let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
                 crate::persistence::call_protocol030::admit_remote_tool_tx(
                     &mut tx, &authority, &attempt,
@@ -532,9 +533,6 @@ pub(super) async fn record_executor_tx(
     attempt: &CallAttempt030,
     executor: Value,
 ) -> Result<()> {
-    sqlx::query(crate::sqlite::CALL_RECOVERY_SCHEMA)
-        .execute(&mut *tx)
-        .await?;
     sqlx::query(
         "INSERT INTO engine_flow030_call_recovery(call_id,executor_json) VALUES(?,?)
          ON CONFLICT(call_id) DO UPDATE SET executor_json=excluded.executor_json
@@ -559,9 +557,6 @@ impl CallRecovery {
         identity: Value,
     ) -> Result<()> {
         let mut db = self.pool.acquire().await?;
-        sqlx::query("PRAGMA synchronous=FULL")
-            .execute(&mut *db)
-            .await?;
         let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
         record_executor_tx(
             &mut tx,
@@ -576,17 +571,24 @@ impl CallRecovery {
 
 async fn record_transport_end(pool: &SqlitePool, attempt: &CallAttempt030) -> Result<()> {
     let mut db = pool.acquire().await?;
-    sqlx::query("PRAGMA synchronous=FULL")
-        .execute(&mut *db)
-        .await?;
-    sqlx::query(
-        "UPDATE engine_flow030_call_recovery
-         SET physical_end='transportJoined', executor_json=json_remove(executor_json,'$.identity.sessionId')
-         WHERE call_id=? AND physical_end IS NULL",
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    let executor: Option<Option<String>> = sqlx::query_scalar(
+        "INSERT INTO engine_flow030_call_recovery(call_id,physical_end) VALUES(?,'transportJoined')
+         ON CONFLICT(call_id) DO UPDATE SET physical_end=excluded.physical_end,
+             executor_json=json_remove(executor_json,'$.identity.sessionId')
+         WHERE physical_end IS NULL
+         RETURNING executor_json",
     )
     .bind(attempt.call_id())
-    .execute(&mut *db)
+    .fetch_optional(&mut *tx)
     .await?;
+    tx.commit().await?;
+    #[cfg(target_os = "linux")]
+    if let Some(executor) = executor.flatten() {
+        crate::persistence::call_protocol030::clean_reap_witness(&executor);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = executor;
     Ok(())
 }
 
@@ -621,14 +623,23 @@ impl CallTransport030 for NativeCallTransport030 {
     ) -> transport::Result<
         BoxFuture<'static, Result<crate::persistence::call_protocol030::CallEnd030>>,
     > {
-        let started = start_transport(&self.config, grant, &prepared, &capture, attempt.call_id())?;
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut started =
+            start_transport(&self.config, grant, &prepared, &capture, attempt.call_id())?;
         let humans = self
             .humans
             .clone()
             .unwrap_or_else(|| std::sync::Arc::new(NoHuman));
         Ok(Box::pin(async move {
             if let Some(identity) = started.local_identity() {
-                recovery.record_local(&attempt, identity).await?;
+                if let Err(error) = recovery.record_local(&attempt, identity).await {
+                    started.join_after_record_error().await?;
+                    return Err(error);
+                }
+                #[cfg(target_os = "linux")]
+                if let StartedTransport::Command(process, _) = &mut started {
+                    process.retain_reap_witness();
+                }
             }
             run_transport(
                 started,
@@ -659,6 +670,22 @@ impl StartedTransport {
             Self::RemoteMcp(_) => None,
         }
     }
+
+    async fn join_after_record_error(self) -> Result<()> {
+        let joined = match self {
+            Self::Command(mut process, _) => process.terminate_bounded().await.is_ok(),
+            Self::Mcp(session) => session.shutdown(false).await.1.is_none(),
+            Self::RemoteMcp(_) => unreachable!("only started local processes record an identity"),
+        };
+        if !joined {
+            return Err(failure(
+                "UNCERTAIN",
+                "call",
+                "Failed to join local Call after a storage error",
+            ));
+        }
+        Ok(())
+    }
 }
 
 fn start_transport(
@@ -672,16 +699,30 @@ fn start_transport(
         PreparedCall030::Command { command, .. } => {
             let program = Path::new("/bin/sh");
             let args = ["-c".into(), command.clone()];
-            let command = grant
-                .sandbox
-                .command(program, &args, &grant.workspace, &grant.environment)
-                .map_err(transport::CallError::transport)?;
+            #[cfg(all(test, target_os = "linux"))]
+            let fixture = tests::call_bwrap_fixture(&grant, program, &args);
+            #[cfg(not(all(test, target_os = "linux")))]
+            let fixture = None;
+            let command = match fixture {
+                Some(command) => command,
+                None => grant
+                    .sandbox
+                    .command(program, &args, &grant.workspace, &grant.environment)
+                    .map_err(transport::CallError::transport)?,
+            };
             #[cfg(target_os = "linux")]
-            let child = crate::process::ContainedBackgroundProcess::spawn_with_reap_witness(
-                command,
-                config.root(),
-                containment_id,
-            );
+            let child = match config.private_data_root() {
+                Some(root) => crate::process::ContainedBackgroundProcess::spawn_with_reap_witness(
+                    command,
+                    root,
+                    &grant.sandbox,
+                    containment_id,
+                ),
+                None => crate::process::ContainedBackgroundProcess::spawn_attributed(
+                    command,
+                    containment_id,
+                ),
+            };
             #[cfg(not(target_os = "linux"))]
             let child = crate::process::ContainedBackgroundProcess::spawn_attributed(
                 command,
@@ -1152,6 +1193,57 @@ fn no_human() -> transport::CallError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Exercise the real transport and reaper on Linux without enabling Linux
+    // Command Calls in production. The crash fixture runs in its own test binary.
+    #[cfg(target_os = "linux")]
+    pub(super) fn call_bwrap_fixture(
+        grant: &CommandGrant,
+        program: &Path,
+        args: &[String],
+    ) -> Option<tokio::process::Command> {
+        let bwrap = std::env::var_os("ARGENTIC_CALL_STOP_BWRAP")?;
+        let mut command = crate::process::background_tokio_command(bwrap);
+        command
+            .env_clear()
+            .args([
+                "--unshare-user",
+                "--unshare-net",
+                "--unshare-ipc",
+                "--unshare-uts",
+            ])
+            .args(["--ro-bind", "/usr", "/usr", "--ro-bind", "/bin", "/bin"])
+            .args([
+                "--ro-bind",
+                "/lib",
+                "/lib",
+                "--ro-bind-try",
+                "/lib64",
+                "/lib64",
+            ])
+            .args(["--dev", "/dev", "--proc", "/proc", "--bind"])
+            .arg(&grant.workspace)
+            .args([
+                "/workspace",
+                "--chdir",
+                "/workspace",
+                "--setenv",
+                "PATH",
+                "/usr/bin:/bin",
+            ])
+            .args([
+                "/bin/sh",
+                "-c",
+                "printf 'MACRO_SEATBELT_STARTED_V1\n'; exec \"$@\"",
+                "fixture",
+            ])
+            .arg(program)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        Some(command)
+    }
 
     #[tokio::test]
     async fn remote_handoff_policy_requires_both_current_workspace_grants() {

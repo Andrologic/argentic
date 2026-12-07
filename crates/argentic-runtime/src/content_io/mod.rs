@@ -29,6 +29,8 @@ pub(crate) fn single_link_metadata(file: &std::fs::File) -> std::io::Result<std:
             GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
         };
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: file keeps its handle alive, and info is writable storage for the Win32 file
+        // information.
         if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
             return Err(std::io::Error::last_os_error());
         }

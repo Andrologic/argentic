@@ -177,11 +177,10 @@ impl HostState {
         tasks: &StreamTasks,
         request: &EngineStopRequest,
     ) -> Result<persistence::public::PublicStopState> {
-        if !self
-            .flow030()
-            .supervisors
-            .is_registered(&request.system_start_id)?
-        {
+        let stops = self.flow030();
+        if !stops.supervisors.is_registered(&request.system_start_id)? {
+            crate::agsdl_host_stop030::require_unquarantined(pool, &request.system_start_id)
+                .await?;
             let generation = self.native_generation()?;
             if let Some(receipt) = flow::read_retained_stop(pool, request, &generation).await? {
                 if matches!(
@@ -190,6 +189,11 @@ impl HostState {
                 ) {
                     crate::agsdl_host_stop030::recover_stop030(
                         self,
+                        pool,
+                        &request.system_start_id,
+                    )
+                    .await?;
+                    crate::agsdl_host_stop030::require_unquarantined(
                         pool,
                         &request.system_start_id,
                     )
@@ -236,7 +240,7 @@ impl HostState {
         resolution: StopResolution,
     ) -> Result<StopResolution> {
         crate::agsdl_host_stop030::resolution::resolve(
-            self.flow030(),
+            self,
             pool,
             &self.native_generation()?,
             resolution,
@@ -320,6 +324,22 @@ impl HostState {
         pool: &SqlitePool,
         input: HumanSubmission,
     ) -> Result<HumanSubmissionReceipt> {
+        let answer_key = match &input.answer_id {
+            Some(id) => {
+                persistence::opaque(id).map_err(|_| {
+                    persistence::failure("INVALID_ANSWER_ID", "answerId", "Invalid answerId")
+                })?;
+                let key = crate::engine::human::HumanAnswerKey {
+                    id: id.clone(),
+                    payload_sha256: flow::digest(&input)?,
+                };
+                if let Some(receipt) = key.read_receipt(pool, &input.scope.system_start_id).await? {
+                    return Ok(HumanSubmissionReceipt { receipt });
+                }
+                Some(key)
+            }
+            None => None,
+        };
         let owner = {
             let lease = self.start_lease().await?;
             lease.owner(&input.scope.system_start_id)?
@@ -338,6 +358,11 @@ impl HostState {
             .broker(self, pool, &inspection.capture.identity)
             .await?;
         let _operation = broker.operation.lock().await;
+        if let Some(key) = &answer_key {
+            if let Some(receipt) = key.read_receipt(pool, &input.scope.system_start_id).await? {
+                return Ok(HumanSubmissionReceipt { receipt });
+            }
+        }
         let receipt = broker
             .submit(
                 self,
@@ -346,6 +371,7 @@ impl HostState {
                     request_id: input.request_id,
                     expected_revision: input.expected_revision,
                     answer: input.answer,
+                    key: answer_key,
                 },
                 crate::agsdl_host_human030::HumanOrigin030::Person,
             )
@@ -388,6 +414,9 @@ pub struct HumanSubmission {
     pub request_id: String,
     /// Revision originally read by the caller.
     pub expected_revision: String,
+    /// Optional idempotency key scoped to this run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_id: Option<String>,
     /// Answer supplied by the person.
     pub answer: HumanAnswer030,
 }

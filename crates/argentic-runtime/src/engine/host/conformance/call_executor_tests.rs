@@ -310,6 +310,7 @@ async fn stop_and_assert(mut doc: Value, shutdown: bool) {
     assert!(!f._temp.path().join("workspace/successor").exists());
     for pid in pids {
         assert_eq!(
+            // SAFETY: Signal zero probes each fixture PID without delivering a signal.
             unsafe { libc::kill(pid, 0) },
             -1,
             "Child {pid} survived Stop"
@@ -514,6 +515,7 @@ async fn native_command_deadline_waits_for_the_real_child_before_routing_timeout
         matches!(&view.state.activations[0].result,Some(WorkResultRecord030::Failed{error}) if error.code=="TIMEOUT")
     );
     assert_eq!(
+        // SAFETY: Signal zero checks the test child's PID without delivering a signal.
         unsafe { libc::kill(pid, 0) },
         -1,
         "Timed-out child must be absent before the route"
@@ -562,7 +564,7 @@ async fn native_mcp_question_answers_and_expires_while_machine_time_is_paused() 
                 .await
                 .unwrap();
             let _operation = broker.operation.lock().await;
-            broker.submit(host,crate::engine::human::HumanSubmission030 {scope:scope.clone(),request_id:page.requests[0].id.clone(),expected_revision:"0".into(),answer:crate::engine::human::HumanAnswer030::Question {answer_json:r#"{"action":"accept","content":{"text":"Écrit par une personne."}}"#.into()}},crate::engine::human::HumanOrigin030::Person).await.unwrap();
+            broker.submit(host,crate::engine::human::HumanSubmission030 {key: None,scope:scope.clone(),request_id:page.requests[0].id.clone(),expected_revision:"0".into(),answer:crate::engine::human::HumanAnswer030::Question {answer_json:r#"{"action":"accept","content":{"text":"Écrit par une personne."}}"#.into()}},crate::engine::human::HumanOrigin030::Person).await.unwrap();
             broker.pump(host, &CancellationToken::new()).await.unwrap();
         }
         let view = finish(&f).await;
@@ -645,6 +647,7 @@ async fn nested_entry_approval_keeps_host_prompt_provenance_through_its_output()
             .submit(
                 host,
                 crate::engine::human::HumanSubmission030 {
+                    key: None,
                     scope,
                     request_id: page.requests[0].id.clone(),
                     expected_revision: "0".into(),
@@ -933,6 +936,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":"person","method":"elicitation/create","par
         .submit_person(
             &f.pool,
             crate::api::HumanSubmission {
+                answer_id: None,
                 scope,
                 request_id: request_id.clone(),
                 expected_revision: "0".into(),
@@ -1362,6 +1366,7 @@ async fn lost_http_answer_response_projects_human_termination_uncertainty() {
         .submit_person(
             &f.pool,
             crate::api::HumanSubmission {
+                answer_id: None,
                 scope: scope.clone(),
                 request_id: request_id.clone(),
                 expected_revision: "0".into(),
@@ -1506,6 +1511,7 @@ async fn remote_mcp_unconfirmed(expire: bool) {
             .submit_person(
                 &f.pool,
                 crate::api::HumanSubmission {
+                    answer_id: None,
                     scope: crate::persistence::public030::HumanScope030 {
                         system_start_id: f.identity.system_start_id.clone(),
                         source: serde_json::from_value(f.plan.source.clone()).unwrap(),
@@ -2259,6 +2265,7 @@ async fn approval_payload_at_the_json_depth_limit_fails_its_target() {
         .submit_person(
             &f.pool,
             crate::api::HumanSubmission {
+                answer_id: None,
                 scope: scope.clone(),
                 request_id: request.id.clone(),
                 expected_revision: request.revision.clone(),

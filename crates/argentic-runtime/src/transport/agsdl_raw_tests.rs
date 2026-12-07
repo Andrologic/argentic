@@ -528,16 +528,22 @@ async fn http_connect_preserves_pinned_ipv6_link_local_scope() {
     use std::net::{Ipv6Addr, SocketAddrV6};
 
     let mut interfaces = std::ptr::null_mut();
+    // SAFETY: interfaces is writable pointer storage for the head of the new list.
     assert_eq!(unsafe { libc::getifaddrs(&mut interfaces) }, 0);
     let mut current = interfaces;
     let mut address = None;
     // The list and its socket addresses remain valid until freeifaddrs.
+    // SAFETY: A non-null current pointer comes from the live getifaddrs list.
     while let Some(entry) = unsafe { current.as_ref() } {
+        // SAFETY: An address is nullable and any non-null address is valid until the list is freed.
         if let Some(raw) = unsafe { entry.ifa_addr.as_ref() } {
             if raw.sa_family as i32 == libc::AF_INET6 {
+                // SAFETY: AF_INET6 identifies a full sockaddr_in6 allocated by getifaddrs.
                 let raw = unsafe { &*entry.ifa_addr.cast::<libc::sockaddr_in6>() };
                 let ip = Ipv6Addr::from(raw.sin6_addr.s6_addr);
                 if ip.is_unicast_link_local() && entry.ifa_flags & libc::IFF_UP as u32 != 0 {
+                    // SAFETY: ifa_name points to the NUL-terminated name owned by this live list
+                    // entry.
                     let scope = unsafe { libc::if_nametoindex(entry.ifa_name) };
                     if scope != 0 {
                         address = Some(SocketAddrV6::new(ip, 0, 0, scope));
@@ -549,6 +555,8 @@ async fn http_connect_preserves_pinned_ipv6_link_local_scope() {
         current = entry.ifa_next;
     }
     if !interfaces.is_null() {
+        // SAFETY: The non-null list came from the successful getifaddrs call and is freed exactly
+        // once.
         unsafe { libc::freeifaddrs(interfaces) };
     }
     let Some(address) = address else {
@@ -821,6 +829,7 @@ exec /bin/sleep 60
     };
     // Shrink the pipe so a form answer stalls and a short ping reply stalls
     // once the test fills the pipe. Linux rounds up to at least one page.
+    // SAFETY: stdin keeps the test pipe fd live and F_SETPIPE_SZ takes a byte count.
     let capacity = unsafe { libc::fcntl(stdin.as_raw_fd(), libc::F_SETPIPE_SZ, 4096) };
     assert!(capacity > 0);
     let answer_size = (capacity as usize).max(60 * 1024);
@@ -1180,13 +1189,15 @@ async fn policy_lease_is_released_before_http_response_headers() {
 async fn sse_retry_from_the_wire_is_capped() {
     let (server, fixture, task) = http_fixture("resume-large-retry").await;
     let mut session = start(server).unwrap();
+    let cap = Duration::from_millis(60);
+    session.set_sse_retry_cap_ms(std::num::NonZeroU64::new(60).unwrap());
     let host = dummy_host();
     let control = Control {
         stop: CancellationToken::new(),
         machine_timeout: CancellationToken::new(),
     };
     session
-        .initialize(host, &identity(), &control)
+        .initialize(host.clone(), &identity(), &control)
         .await
         .unwrap();
     let pending = session
@@ -1202,6 +1213,14 @@ async fn sse_retry_from_the_wire_is_capped() {
     let body = http.responses.front_mut().unwrap();
     assert!(body.next(true).await.unwrap().is_none());
     assert_eq!(body.retry_ms, 30_000);
+    let before_resume = tokio::time::Instant::now();
+    let result = tokio::time::timeout(Duration::from_secs(3), session.wire.receive())
+        .await
+        .expect("resumption must use the configured cap")
+        .unwrap();
+    assert!(result.contains("resumed"));
+    assert!(before_resume.elapsed() >= cap);
+    assert_eq!(resume_count(&fixture).await, 1);
     assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
     task.abort();
 }

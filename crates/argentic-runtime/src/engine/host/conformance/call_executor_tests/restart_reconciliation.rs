@@ -9,46 +9,13 @@ use std::{path::Path, time::Duration};
 const CRASH_ROOT: &str = "ARGENTIC_CALL_STOP_CRASH_ROOT";
 const STOP: &str = "stop-before-crash";
 
-#[cfg(target_os = "linux")]
-struct WitnessProcess(std::path::PathBuf);
+const CRASH_PEER: &str = "ARGENTIC_CALL_STOP_CRASH_PEER";
+const CRASH_JOINED: &str = "ARGENTIC_CALL_STOP_CRASH_JOINED";
 
 #[cfg(target_os = "linux")]
-impl CallTransport030 for WitnessProcess {
-    fn start(
-        &self,
-        _: crate::engine::calls::native::CommandGrant,
-        _: crate::engine::calls::PreparedCall030,
-        _: StartCapture030,
-        attempt: crate::engine::calls::CallAttempt030,
-        _: crate::engine::calls::native::Control,
-        recovery: crate::engine::calls::executor::CallRecovery,
-    ) -> crate::engine::calls::native::Result<
-        BoxFuture<'static, Result<crate::persistence::call_protocol030::CallEnd030>>,
-    > {
-        let mut command = tokio::process::Command::new("/bin/sh");
-        command.stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .current_dir(&self.0).args([
-            "-c",
-            "touch entered; for i in $(seq 1 400); do test -e release && exit 0; sleep .05; done",
-        ]);
-        let process = crate::process::ContainedBackgroundProcess::spawn_with_reap_witness(
-            command,
-            &self.0,
-            attempt.call_id(),
-        )
-        .map_err(|error| crate::engine::calls::native::CallError::transport(error.to_string()))?;
-        Ok(Box::pin(async move {
-            recovery
-                .record_local(&attempt, process.recovery_identity())
-                .await?;
-            // Leave this process and its supervisor alive when the fixture host
-            // exits. Only the OS supervisor can record the subsequent reap.
-            let _retained = process;
-            std::future::pending().await
-        }))
-    }
+fn private_data(root: &Path) -> std::path::PathBuf {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    root.join(OsStr::from_bytes(b"private-data-\xff"))
 }
 
 async fn wait_for_file(path: &Path) {
@@ -81,7 +48,16 @@ async fn crash(root: &Path, remote: Option<std::net::SocketAddr>) -> ! {
             .await
         }
         None => {
-            let mut doc = document(json!({"type":"call","command":"true"}));
+            let script = r#"(
+                setsid --wait /bin/sh -c '
+                    echo "$$" > entered
+                    for i in $(seq 1 400); do test -e release && exit 0; sleep .05; done
+                    exit 1
+                ' &
+                wait
+            ) &
+            wait"#;
+            let mut doc = document(json!({"type":"call","command":script}));
             doc["contract"] = json!("agsdl-0.4.0");
             Fixture::new_in(
                 &json!({"document":doc,"entry":{},"timeline":[]}).to_string(),
@@ -99,18 +75,34 @@ async fn crash(root: &Path, remote: Option<std::net::SocketAddr>) -> ! {
             assert!(names.is_empty());
             Some(Default::default())
         }));
-    let transport: Arc<dyn CallTransport030> = match remote {
-        Some(_) => Arc::new(NativeCallTransport030 {
-            config: config.clone(),
-            humans: None,
-        }),
-        #[cfg(target_os = "linux")]
-        None => Arc::new(WitnessProcess(root.to_owned())),
-        #[cfg(not(target_os = "linux"))]
-        None => unreachable!("the Linux reap witness requires Linux"),
+    #[cfg(target_os = "linux")]
+    let config = if remote.is_none() {
+        use std::os::unix::fs::DirBuilderExt;
+        let data = private_data(root);
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&data)
+            .unwrap();
+        config.with_private_data_root(data)
+    } else {
+        config
     };
+    let joined = std::env::var_os(CRASH_JOINED).map(|_| {
+        f.host
+            .flow030()
+            .install_operator_test_hook("call.transport_joined")
+    });
+    let transport: Arc<dyn CallTransport030> = Arc::new(NativeCallTransport030 {
+        config: config.clone(),
+        humans: None,
+    });
     let _tasks = start_calls(&f, config, transport);
-    wait_for_file(&root.join("entered")).await;
+    let entered = if remote.is_some() {
+        root.join("entered")
+    } else {
+        f._temp.path().join("workspace/entered")
+    };
+    wait_for_file(&entered).await;
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             let executor: Option<String> =
@@ -146,6 +138,12 @@ async fn crash(root: &Path, remote: Option<std::net::SocketAddr>) -> ! {
     )
     .await
     .unwrap();
+    if let Some(joined) = joined {
+        std::fs::write(root.join("stop-committed"), "").unwrap();
+        tokio::time::timeout(Duration::from_secs(15), joined.reached())
+            .await
+            .expect("transport did not persist its join");
+    }
     std::fs::write(
         root.join("database"),
         f._temp.path().join("run.db").as_os_str().as_encoded_bytes(),
@@ -158,6 +156,7 @@ async fn run_crashed_host(
     root: &Path,
     test: &str,
     remote: Option<std::net::SocketAddr>,
+    joined: bool,
 ) -> std::path::PathBuf {
     let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
     let test = test.split_once("::").unwrap().1;
@@ -166,7 +165,14 @@ async fn run_crashed_host(
         .env(CRASH_ROOT, root)
         .kill_on_drop(true);
     if let Some(addr) = remote {
-        child.env("ARGENTIC_CALL_STOP_CRASH_PEER", addr.to_string());
+        child.env(CRASH_PEER, addr.to_string());
+    }
+    if joined {
+        child.env(CRASH_JOINED, "1");
+    }
+    #[cfg(target_os = "linux")]
+    if remote.is_none() {
+        child.env("ARGENTIC_CALL_STOP_BWRAP", bwrap().unwrap());
     }
     let output = tokio::time::timeout(Duration::from_secs(40), child.output())
         .await
@@ -209,16 +215,23 @@ async fn open_after_exit(
 }
 
 #[cfg(target_os = "linux")]
+fn bwrap() -> Option<&'static str> {
+    ["/usr/bin/bwrap", "/bin/bwrap", "/usr/local/bin/bwrap"]
+        .into_iter()
+        .find(|path| Path::new(path).is_file())
+}
+
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn local_call_reconciles_after_the_orphan_reaper_confirms_end() {
     if let Some(root) = std::env::var_os(CRASH_ROOT) {
         crash(Path::new(&root), None).await;
     }
-    use std::os::unix::fs::PermissionsExt;
-    let directory = tempfile::Builder::new()
-        .permissions(std::fs::Permissions::from_mode(0o700))
-        .tempdir()
-        .unwrap();
+    if bwrap().is_none() {
+        assert_ne!(std::env::var("ARGENTIC_REQUIRE_BWRAP").as_deref(), Ok("1"));
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
     let path = run_crashed_host(
         root,
@@ -227,6 +240,7 @@ async fn local_call_reconciles_after_the_orphan_reaper_confirms_end() {
             "::local_call_reconciles_after_the_orphan_reaper_confirms_end"
         ),
         None,
+        false,
     )
     .await;
     let (host, pool, query) = open_after_exit(&path).await;
@@ -235,49 +249,75 @@ async fn local_call_reconciles_after_the_orphan_reaper_confirms_end() {
         .await
         .unwrap();
     assert!(page.stopping && page.termination_uncertain);
-    std::fs::write(root.join("release"), "").unwrap();
+    let tasks = crate::tasks::StreamTasks::default();
+    let (observed, recovered) = tokio::join!(
+        host.ensure_stop(&pool, &tasks, "system"),
+        host.recover_pending_stops(&pool),
+    );
+    recovered.unwrap();
+    assert!(matches!(
+        observed.unwrap(),
+        PublicStopState::Uncertain { .. }
+    ));
+    use std::os::unix::fs::PermissionsExt;
+    let reap = private_data(root).join("call-reap");
+    assert_eq!(reap.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+    let witness = std::fs::read_dir(&reap)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(std::fs::read(&witness).unwrap(), Vec::<u8>::new());
+    let workspace = path.parent().unwrap().join("workspace");
+    let descendant = std::fs::read_to_string(workspace.join("entered")).unwrap();
+    let proc = Path::new("/proc").join(descendant.trim());
+    assert!(proc.exists());
+    std::fs::write(workspace.join("release"), "").unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            host.recover_pending_stops(&pool).await.unwrap();
-            let page = host
-                .runtime_projection(&pool, query.clone(), None)
-                .await
-                .unwrap();
-            if !page.stopping {
-                assert_eq!(page.verdict.as_deref(), Some("cancelled"));
-                assert!(!page.termination_uncertain);
-                break;
-            }
+        while std::fs::read(&witness).unwrap() != [1] {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
     .unwrap();
+    assert!(!proc.exists());
+    let error = host.resolve_stop(&pool, resolution()).await.unwrap_err();
+    assert_eq!(error.code, "STALE_REFERENCE");
+    let page = host.runtime_projection(&pool, query, None).await.unwrap();
+    assert_eq!(page.verdict.as_deref(), Some("cancelled"));
+    assert!(!page.stopping && !page.termination_uncertain && page.stop_resolution.is_none());
+    assert!(!witness.exists());
     pool.close().await;
     let replay =
         crate::persistence::replay_verify030::verify_path030(&path, "system", "flow").await;
     assert!(replay.ok, "{:?}", replay.divergence);
 }
 
-#[tokio::test]
-async fn remote_call_crash_is_resolved_only_by_operator_attestation() {
+async fn remote_crash(
+    test: &str,
+    joined: bool,
+) -> (
+    tempfile::TempDir,
+    std::path::PathBuf,
+    tokio::task::JoinHandle<()>,
+) {
     if let Some(root) = std::env::var_os(CRASH_ROOT) {
-        let addr = std::env::var("ARGENTIC_CALL_STOP_CRASH_PEER")
-            .unwrap()
-            .parse()
-            .unwrap();
+        let addr = std::env::var(CRASH_PEER).unwrap().parse().unwrap();
         crash(Path::new(&root), Some(addr)).await;
     }
     use axum::{http::StatusCode, response::IntoResponse, routing::post, Router};
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
     let entered = root.join("entered");
+    let committed = root.join("stop-committed");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
         let app = Router::new().route("/mcp", post(
             move |headers: axum::http::HeaderMap, axum::Json(message): axum::Json<Value>| {
                 let entered = entered.clone();
+                let committed = committed.clone();
                 async move {
                     match message["method"].as_str().unwrap() {
                         "initialize" => (
@@ -289,7 +329,13 @@ async fn remote_call_crash_is_resolved_only_by_operator_attestation() {
                         "tools/call" => {
                             assert_eq!(headers["mcp-session-id"], "fixture-session");
                             std::fs::write(entered, message["id"].as_str().unwrap()).unwrap();
-                            std::future::pending::<axum::response::Response>().await
+                            if joined {
+                                wait_for_file(&committed).await;
+                                axum::Json(json!({"jsonrpc":"2.0","id":message["id"],
+                                    "result":{"content":[]}})).into_response()
+                            } else {
+                                std::future::pending::<axum::response::Response>().await
+                            }
                         }
                         method => panic!("unexpected MCP method {method}"),
                     }
@@ -298,15 +344,30 @@ async fn remote_call_crash_is_resolved_only_by_operator_attestation() {
         ));
         axum::serve(listener, app).await.unwrap();
     });
-    let path = run_crashed_host(
-        root,
+    let path = run_crashed_host(root, test, Some(addr), joined).await;
+    (directory, path, server)
+}
+
+fn resolution() -> StopResolution {
+    StopResolution {
+        system_start_id: "system".into(),
+        stop_request_id: STOP.into(),
+        operator: "fixture-operator".into(),
+        attestation: "Server administrator checked the blocked request".into(),
+    }
+}
+
+#[tokio::test]
+async fn remote_call_crash_is_resolved_only_by_operator_attestation() {
+    let (dir, path, server) = remote_crash(
         concat!(
             module_path!(),
             "::remote_call_crash_is_resolved_only_by_operator_attestation"
         ),
-        Some(addr),
+        false,
     )
     .await;
+    let root = dir.path();
     let (host, pool, query) = open_after_exit(&path).await;
     let executor: String =
         sqlx::query_scalar("SELECT executor_json FROM engine_flow030_call_recovery")
@@ -329,12 +390,7 @@ async fn remote_call_crash_is_resolved_only_by_operator_attestation() {
         .unwrap();
     assert!(page.stopping && page.termination_uncertain);
     assert!(page.verdict.is_none());
-    let resolution = StopResolution {
-        system_start_id: "system".into(),
-        stop_request_id: STOP.into(),
-        operator: "fixture-operator".into(),
-        attestation: "Server administrator checked the blocked request".into(),
-    };
+    let resolution = resolution();
     let mut wrong = resolution.clone();
     wrong.stop_request_id = "another-request".into();
     assert!(host.resolve_stop(&pool, wrong).await.is_err());
@@ -372,5 +428,106 @@ async fn remote_call_crash_is_resolved_only_by_operator_attestation() {
     .unwrap();
     assert_eq!(physical_ends, 0);
     pool.close().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn remote_call_crash_recovers_after_transport_joined() {
+    let (_dir, path, server) = remote_crash(
+        concat!(
+            module_path!(),
+            "::remote_call_crash_recovers_after_transport_joined"
+        ),
+        true,
+    )
+    .await;
+    let (host, pool, query) = open_after_exit(&path).await;
+    let proof: (String, Option<String>) = sqlx::query_as(
+        "SELECT physical_end, executor_json ->> '$.identity.sessionId'
+         FROM engine_flow030_call_recovery",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(proof, ("transportJoined".into(), None));
+    let page = host.runtime_projection(&pool, query, None).await.unwrap();
+    assert_eq!(page.verdict.as_deref(), Some("cancelled"));
+    assert!(!page.stopping && !page.termination_uncertain);
+    pool.close().await;
+    let replay =
+        crate::persistence::replay_verify030::verify_path030(&path, "system", "flow").await;
+    assert!(replay.ok, "{:?}", replay.divergence);
+    server.abort();
+}
+
+#[tokio::test]
+async fn corrupt_call_recovery_quarantines_even_if_the_proof_is_later_repaired() {
+    let (_dir, path, server) = remote_crash(
+        concat!(
+            module_path!(),
+            "::corrupt_call_recovery_quarantines_even_if_the_proof_is_later_repaired"
+        ),
+        false,
+    )
+    .await;
+    let pool = crate::sqlite::open_file(&path).await.unwrap();
+    let corrupt = if cfg!(target_os = "linux") {
+        r#"{"kind":"localProcess","identity":{"privateReapWitness":true}}"#
+    } else {
+        "[]"
+    };
+    sqlx::query("UPDATE engine_flow030_call_recovery SET executor_json=?")
+        .bind(corrupt)
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    let (host, pool, query) = open_after_exit(&path).await;
+    let quarantined: String = sqlx::query_scalar("SELECT system_id FROM engine_stop_quarantine")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(quarantined, "system");
+    sqlx::query(
+        "UPDATE engine_flow030_call_recovery SET executor_json=NULL,physical_end='transportJoined'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let tasks = crate::tasks::StreamTasks::default();
+    let request = EngineStopRequest {
+        system_start_id: "system".into(),
+        request_id: STOP.into(),
+        activation_id: None,
+    };
+    assert_eq!(
+        host.request_stop(&pool, &tasks, &request)
+            .await
+            .unwrap_err()
+            .code,
+        "STOP_RECOVERY_QUARANTINED"
+    );
+    assert_eq!(
+        host.ensure_stop(&pool, &tasks, "system")
+            .await
+            .unwrap_err()
+            .code,
+        "STOP_RECOVERY_QUARANTINED"
+    );
+    host.recover_pending_stops(&pool).await.unwrap();
+    let page = host
+        .runtime_projection(&pool, query.clone(), None)
+        .await
+        .unwrap();
+    assert!(page.stopping && page.termination_uncertain && page.verdict.is_none());
+
+    let resolution = resolution();
+    assert_eq!(
+        host.resolve_stop(&pool, resolution.clone()).await.unwrap(),
+        resolution
+    );
+    let page = host.runtime_projection(&pool, query, None).await.unwrap();
+    assert!(!page.stopping && page.termination_uncertain && page.verdict.is_none());
+    assert_eq!(page.stop_resolution.as_deref(), Some(&resolution));
     server.abort();
 }

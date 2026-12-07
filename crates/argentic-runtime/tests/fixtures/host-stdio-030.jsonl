@@ -9,6 +9,8 @@
 {"error":{"code":"INPUT_CONSTRAINT","message":"External messages require an agent in a document without a flow","pointer":"agent","work":null},"shutdownStarted":false}
 {"error":{"code":"HOST_CAPABILITY","message":"Operator controls require AgSDL 0.4.0","pointer":"operator","work":null},"shutdownStarted":false}
 {"result":{"receipt":"<uuid:9>"}}
+{"result":{"receipt":"<uuid:9>"}}
+{"error":{"code":"CONFLICT","message":"answerId was already used with a different submission","pointer":"answerId","work":null},"shutdownStarted":false}
 {"result":{"kind":"requested","requestId":"stop-1"}}
 {"result":{"drained":true}}
 {"result":{"drained":true}}

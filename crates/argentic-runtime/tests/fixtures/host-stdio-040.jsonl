@@ -10,6 +10,8 @@
 {"result":{"effectIds":[],"eventId":"operator:<sha256:9>","revision":"2"}}
 {"result":{"effectIds":[],"eventId":"operator:<sha256:10>","revision":"3"}}
 {"result":{"receipt":"<uuid:11>"}}
+{"result":{"receipt":"<uuid:11>"}}
+{"error":{"code":"CONFLICT","message":"answerId was already used with a different submission","pointer":"answerId","work":null},"shutdownStarted":false}
 {"result":{"kind":"requested","requestId":"stop-1"}}
 {"result":{"drained":true}}
 {"result":{"drained":true}}

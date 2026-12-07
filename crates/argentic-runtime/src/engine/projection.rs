@@ -91,6 +91,9 @@ pub struct RuntimeProjectionPage030 {
     /// Operator disposition of an unresolved Stop from a previous host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_resolution: Option<Box<crate::api::StopResolution>>,
+    /// The standalone host fenced this run after its Stop failed recovery checks.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stop_recovery_quarantined: bool,
     pub verdict: Option<String>,
     pub total: String,
     pub items: Vec<RuntimeProjectionItem030>,
@@ -180,6 +183,7 @@ fn page(
         model_overrides: Default::default(),
         termination_uncertain: false,
         stop_resolution: None,
+        stop_recovery_quarantined: false,
         verdict: view.verdict,
         total: total.to_string(),
         items,

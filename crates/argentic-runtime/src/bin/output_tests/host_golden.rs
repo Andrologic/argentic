@@ -118,10 +118,11 @@ async fn commands(session: &mut Session, edition: &str) {
             )
             .await;
     }
-    session
-        .send(json!({"op":"answer","input":{"scope":scope,"requestId":human["id"],
-            "expectedRevision":human["revision"],"answer":{"kind":"approval","choice":"yes","comment":""}}}))
-        .await;
+    let answer = json!({"op":"answer","input":{"scope":scope,"requestId":human["id"],
+        "expectedRevision":human["revision"],"answerId":"approval-1",
+        "answer":{"kind":"approval","choice":"yes","comment":""}}});
+    let receipt = session.send(answer.clone()).await;
+    assert!(receipt["result"]["receipt"].is_string(), "{receipt}");
     let inspect = inspect.to_string();
     loop {
         let page = session.send_line(&inspect, false).await;
@@ -131,6 +132,12 @@ async fn commands(session: &mut Session, edition: &str) {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    assert_eq!(session.send(answer.clone()).await, receipt);
+    let mut conflicting_answer = answer;
+    conflicting_answer["input"]["answer"]["choice"] = json!("no");
+    let conflict = session.send(conflicting_answer).await;
+    assert_eq!(conflict["error"]["code"], "CONFLICT");
+    assert_eq!(conflict["error"]["pointer"], "answerId");
     session
         .send(json!({"op":"stop","systemStartId":id,"requestId":"stop-1"}))
         .await;
@@ -218,22 +225,22 @@ async fn transcript(edition: &str) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn stdio_matches_golden_transcripts() {
+async fn stdio_matches_transcript() {
     let fixtures = [
         (
             "0.3.0",
             "host-stdio-030.jsonl",
-            include_str!("../../tests/fixtures/host-stdio-030.jsonl"),
+            include_str!("../../../tests/fixtures/host-stdio-030.jsonl"),
         ),
         (
             "0.4.0",
             "host-stdio-040.jsonl",
-            include_str!("../../tests/fixtures/host-stdio-040.jsonl"),
+            include_str!("../../../tests/fixtures/host-stdio-040.jsonl"),
         ),
         (
             "0.5.0",
             "host-stdio-050.jsonl",
-            include_str!("../../tests/fixtures/host-stdio-050.jsonl"),
+            include_str!("../../../tests/fixtures/host-stdio-050.jsonl"),
         ),
     ];
     for (edition, file, expected) in fixtures {

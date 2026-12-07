@@ -44,6 +44,8 @@ pub(crate) struct FlowHost030 {
     route_source_committing: Mutex<BTreeMap<(String, String), RouteSourceCommitMarker030>>,
     unadmitted: Mutex<BTreeMap<(String, String), Unadmitted030>>,
     controls: Mutex<BTreeMap<String, Arc<FlowControl030>>>,
+    // Serialize replacement of revoked cleanup controls and operator disposition.
+    stop_recovery: tokio::sync::Mutex<()>,
     joined_diagnostics: Mutex<BTreeMap<(String, String, String), JoinedOwnedAgent030>>,
     #[cfg(test)]
     operator_test_hooks: Mutex<BTreeMap<&'static str, (usize, Arc<CommitTestHook030>)>>,

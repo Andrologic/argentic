@@ -87,6 +87,8 @@ pub fn workspace_root_identity_from_handle(
     };
 
     let mut information = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: The checked handle is borrowed from a live file or directory, and information is
+    // writable output storage.
     let result = unsafe { GetFileInformationByHandle(handle as _, &mut information) };
     if result == 0 {
         return Err(io_error_to_backend_error(

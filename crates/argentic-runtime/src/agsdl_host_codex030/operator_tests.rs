@@ -657,6 +657,7 @@ async fn interrupt_codex_ask(plan: Option<&str>, answer_first: bool, expire_on_h
             .submit_person(
                 &f.pool,
                 crate::api::HumanSubmission {
+                    answer_id: None,
                     scope: crate::persistence::public030::HumanScope030 {
                         system_start_id: scope.system_start_id.clone(),
                         source: scope.source.clone(),
@@ -1097,6 +1098,7 @@ async fn check_operator_pause_approval(answer: bool) {
                 .submit_person(
                     &f.pool,
                     crate::api::HumanSubmission {
+                        answer_id: None,
                         scope: crate::persistence::public030::HumanScope030 {
                             system_start_id: scope.system_start_id.clone(),
                             source: scope.source.clone(),
@@ -1673,6 +1675,7 @@ async fn operator_stop_preserves_an_accepted_approval_that_has_not_routed() {
         .submit_person(
             &f.pool,
             crate::api::HumanSubmission {
+                answer_id: None,
                 scope: crate::persistence::public030::HumanScope030 {
                     system_start_id: scope.system_start_id.clone(),
                     source: scope.source.clone(),

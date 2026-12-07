@@ -10,8 +10,10 @@ pool lifetime and gives each pool its own memory database.
 names start with `engine_flow030_` or `engine_start030_`. It preserves the DDL of
 Macro migrations 030, 031 and 033–041, excluding only the four cross-edition
 triggers removed by migration 042 or by dropping their 0.2 owner tables. The
-Start-entry recording trigger remains. Initializing a standalone database also
-records `post-042` in `argentic_schema_revision`.
+Start-entry recording trigger remains. Standalone databases apply the
+ordered migrations in `src/sqlite.rs` and store their IDs, UTC timestamps and
+SHA-256 checksums in `argentic_schema_migrations`. The current revision in
+`argentic_schema_revision` is `standalone-013`.
 
 Macro retains every historical migration, its identities, ordering and backup
 validation. UI intentions, their 032/042 migrations and all other application
@@ -20,11 +22,10 @@ not invoke the standalone initializer. The integration test compares engine
 DDL, including indexes, foreign keys, checks and triggers, against that chain
 and exercises rollback, entry recording, immutability and foreign-key refusal.
 
-Future engine changes require additive SQL and a new runtime schema revision.
-Macro must apply the corresponding engine SQL in its own next migration, in its
-existing transaction and ledger. Existing databases must never silently receive
-the initial schema or have their history renumbered. No general migration system
-is introduced here.
+Add future standalone DDL as a new migration with a new revision. Keep applied
+migration IDs and SQL stable. Macro applies the engine changes it uses in its
+own next migration and transaction. The standalone opener upgrades `post-042`
+files after verifying the baseline and any optional objects already present.
 
 The filesystem permission implementation is runtime-owned because normalization
 resolves real paths and links. Its TypeScript wire mirrors remain in Macro.
@@ -93,9 +94,11 @@ configuration/command tests and TypeScript wire assertions live in Macro.
 human answers, Stop/drain and restart behavior. Its fixtures contain no registry,
 authority or credentials. Codex execution is an explicit operator action.
 
-`sqlite::open_file` checks the existing standalone revision and complete DDL
-without initializing or migrating it. `standalone::Host` also owns the exclusive
-process lock and fences previous unfinished runs. Macro retains its own opening
+From the repository root, install the executable with
+`cargo install --locked --path crates/argentic-runtime`. `sqlite::open_file`
+validates the standalone revision, ledger and DDL and upgrades legacy files
+in a transaction. `standalone::Host` also owns the process lock and fences
+previous unfinished runs. See the [storage upgrade guide](HOST.md#upgrade-standalone-storage). Macro retains its own opening
 and migration path. Push and pull-request CI and manual `full` runs execute the
 standalone suites and build `argentic-host`. Manual `reader` runs exercise native
 content reads.

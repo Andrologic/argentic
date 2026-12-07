@@ -218,6 +218,7 @@ impl UnixContainmentMarker {
             .write(true)
             .create_new(true)
             .open(&path)?;
+        // SAFETY: The live File owns the fd. F_SETFD takes an integer flag argument.
         if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
             let error = io::Error::last_os_error();
             drop(file);
@@ -250,29 +251,34 @@ pub fn apply_background_containment(command: &mut tokio::process::Command) {
 #[cfg(target_os = "linux")]
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ReapWitness {
-    path: PathBuf,
+    path_bytes: Vec<u8>,
     device: u64,
     inode: u64,
 }
 
 #[cfg(target_os = "linux")]
 impl ReapWitness {
+    fn path(&self) -> &Path {
+        use std::os::unix::ffi::OsStrExt;
+        Path::new(OsStr::from_bytes(&self.path_bytes))
+    }
+
+    fn matches_file(&self, metadata: &std::fs::Metadata) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        metadata.is_file()
+            && metadata.dev() == self.device
+            && metadata.ino() == self.inode
+            && metadata.mode() & 0o7777 == 0o600
+    }
+
     pub(crate) fn confirms_end(&self) -> bool {
-        use std::{
-            io::Read,
-            os::unix::fs::{MetadataExt, OpenOptionsExt},
-        };
+        use std::{io::Read, os::unix::fs::OpenOptionsExt};
         let check = || -> io::Result<bool> {
             let file = std::fs::OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(&self.path)?;
-            let metadata = file.metadata()?;
-            if !metadata.is_file()
-                || metadata.dev() != self.device
-                || metadata.ino() != self.inode
-                || metadata.mode() & 0o7777 != 0o600
-            {
+                .open(self.path())?;
+            if !self.matches_file(&file.metadata()?) {
                 return Ok(false);
             }
             let mut proof = Vec::new();
@@ -280,6 +286,16 @@ impl ReapWitness {
             Ok(proof == [1])
         };
         check().unwrap_or(false)
+    }
+
+    pub(crate) fn remove(&self) {
+        let path = self.path();
+        if path
+            .symlink_metadata()
+            .is_ok_and(|metadata| self.matches_file(&metadata))
+        {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 
@@ -330,19 +346,43 @@ impl ContainedBackgroundProcess {
     #[cfg(target_os = "linux")]
     pub(crate) fn spawn_with_reap_witness(
         command: tokio::process::Command,
-        private_directory: &Path,
+        private_data_root: &Path,
+        sandbox: &crate::agsdl_host_confinement::SandboxPolicy,
         containment_id: &str,
     ) -> io::Result<Self> {
-        use std::os::unix::fs::MetadataExt;
-        let directory = private_directory.canonicalize()?;
-        crate::sqlite::require_private(&directory, &directory.metadata()?, 0o700)
-            .map_err(|error| io::Error::other(error.message))?;
+        use std::os::unix::{
+            ffi::OsStrExt,
+            fs::{DirBuilderExt, MetadataExt},
+        };
+        let require_private = |path: &Path| -> io::Result<()> {
+            let metadata = path.symlink_metadata()?;
+            if !metadata.is_dir() {
+                return Err(io::Error::other("Call reap storage must be a directory"));
+            }
+            crate::sqlite::require_private(path, &metadata, 0o700)
+                .map_err(|error| io::Error::other(error.message))
+        };
+        let root = private_data_root.canonicalize()?;
+        require_private(&root)?;
+        let directory = root.join("call-reap");
+        if sandbox.overlaps_write_scope(&directory) {
+            return Err(io::Error::other(
+                "Call reap directory overlaps the granted write scope",
+            ));
+        }
+        match std::fs::DirBuilder::new().mode(0o700).create(&directory) {
+            Ok(()) => std::fs::File::open(&root)?.sync_all()?,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(error) => return Err(error),
+        }
+        require_private(&directory)?;
         let file = tempfile::Builder::new()
             .prefix("process-reap-")
-            .tempfile_in(directory)?;
+            .tempfile_in(&directory)?;
+        std::fs::File::open(&directory)?.sync_all()?;
         let metadata = file.as_file().metadata()?;
         let witness = ReapWitness {
-            path: file.path().to_owned(),
+            path_bytes: file.path().as_os_str().as_bytes().to_vec(),
             device: metadata.dev(),
             inode: metadata.ino(),
         };
@@ -368,6 +408,8 @@ impl ContainedBackgroundProcess {
 
             let marker = UnixContainmentMarker::create()?;
             let path = CString::new(marker.path.as_os_str().as_bytes())?;
+            // SAFETY: The child hook uses a captured NUL-terminated path and async-signal-safe open
+            // only.
             unsafe {
                 command.as_std_mut().pre_exec(move || {
                     // Open only after fork. This descriptor must survive exec
@@ -396,6 +438,8 @@ impl ContainedBackgroundProcess {
             // Drop signals the workload. The reaper must survive long enough
             // to wait for any children it adopts.
             command.kill_on_drop(false);
+            // SAFETY: Both writers stay open through spawn. The hook runs in the forked child and
+            // uses fork-safe operations on inherited descriptors.
             unsafe {
                 command.as_std_mut().pre_exec(move || {
                     install_linux_process_supervisor(
@@ -440,6 +484,7 @@ impl ContainedBackgroundProcess {
         };
         #[cfg(windows)]
         if let Err(error) = resume_child_process(&child) {
+            // SAFETY: The live job handle still owns the suspended child when resuming it fails.
             unsafe { TerminateJobObject(job_object.as_raw_handle() as _, ERROR_PROCESS_ABORTED) };
             return Err(error);
         }
@@ -487,9 +532,16 @@ impl ContainedBackgroundProcess {
         }
         #[cfg(target_os = "linux")]
         if let Some((_, witness)) = &self.reap_witness {
-            identity["reapWitness"] = serde_json::json!(witness);
+            identity["privateReapWitness"] = serde_json::json!(witness);
         }
         identity
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn retain_reap_witness(&mut self) {
+        if let Some((file, _)) = &mut self.reap_witness {
+            file.disable_cleanup(true);
+        }
     }
 
     pub fn take_stdin(&mut self) -> Option<tokio::process::ChildStdin> {
@@ -558,7 +610,11 @@ impl ContainedBackgroundProcess {
             // await: poll in a plain function and sleep outside it.
             let observe = || -> Option<io::Result<ExitStatus>> {
                 loop {
+                    // SAFETY: Darwin's siginfo_t contains integers and a nullable pointer. waitid
+                    // may leave it zeroed when no child is ready.
                     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                    // SAFETY: The child PID is unreaped and info is writable siginfo_t storage for
+                    // waitid.
                     if unsafe {
                         libc::waitid(
                             libc::P_PID,
@@ -574,9 +630,13 @@ impl ContainedBackgroundProcess {
                         }
                         return Some(Err(error));
                     }
+                    // SAFETY: waitid succeeded and info is initialized, or remains zeroed with no
+                    // child status.
                     if unsafe { info.si_pid() } == 0 {
                         return None;
                     }
+                    // SAFETY: The initialized record reports a child PID, so its status field is
+                    // available.
                     let status = unsafe { info.si_status() };
                     let raw = match info.si_code {
                         libc::CLD_EXITED => (status & 0xff) << 8,
@@ -737,6 +797,7 @@ impl ContainedBackgroundProcess {
         };
         let deadline = tokio::time::Instant::now() + reap_timeout;
         // The leader may already have exited while descendants remain active.
+        // SAFETY: self owns a live job object for the entire call, even if its process has exited.
         if unsafe {
             TerminateJobObject(self.job_object.as_raw_handle() as _, ERROR_PROCESS_ABORTED)
         } == 0
@@ -774,6 +835,8 @@ impl ContainedBackgroundProcess {
 #[cfg(windows)]
 fn windows_job_active_processes(job: &JobObjectHandle) -> io::Result<u32> {
     let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+    // SAFETY: The job is live and the buffer has the type and size required by
+    // JobObjectBasicAccountingInformation.
     if unsafe {
         QueryInformationJobObject(
             job.as_raw_handle() as _,
@@ -821,6 +884,8 @@ fn process_targets_exited(targets: &[UnixProcessTarget]) -> io::Result<bool> {
         let exited = target.exited()?;
         #[cfg(not(target_os = "linux"))]
         let exited = {
+            // SAFETY: Signal zero probes this PID without delivering a signal or dereferencing
+            // pointers.
             if unsafe { libc::kill(*target as libc::pid_t, 0) } == 0 {
                 false
             } else {
@@ -858,6 +923,7 @@ fn resume_child_process(child: &tokio::process::Child) -> io::Result<()> {
             "tokio child did not expose a raw process handle",
         ));
     };
+    // SAFETY: The child still owns the suspended process handle for the duration of this call.
     let status = unsafe { NtResumeProcess(process_handle) };
     if status == 0 {
         Ok(())
@@ -870,11 +936,13 @@ fn resume_child_process(child: &tokio::process::Child) -> io::Result<()> {
 
 #[cfg(unix)]
 fn signal_process_group(process_group_id: u32, signal: i32) {
+    // SAFETY: kill takes a process group number and signal without borrowing userspace memory.
     let _ = unsafe { libc::kill(-(process_group_id as libc::pid_t), signal) };
 }
 
 #[cfg(all(unix, any(not(target_os = "linux"), test)))]
 fn signal_process(process_id: u32, signal: i32) {
+    // SAFETY: kill takes a PID and signal without borrowing userspace memory.
     let _ = unsafe { libc::kill(process_id as libc::pid_t, signal) };
 }
 
@@ -909,6 +977,8 @@ fn install_linux_process_supervisor(
         Ok(None) => Ok(()),
         Ok(Some(command_process_id)) => {
             write_linux_status(startup_descriptor, 0);
+            // SAFETY: Only the supervisor owns and closes its inherited copy of the startup writer
+            // here.
             unsafe { libc::close(startup_descriptor) };
             supervise_linux_command(command_process_id, status_descriptor, witness)
         }
@@ -918,6 +988,7 @@ fn install_linux_process_supervisor(
                 error.raw_os_error().unwrap_or(libc::EIO),
             );
             // The descriptor sweep may have closed Rust's exec-error channel.
+            // SAFETY: This is the forked child. _exit skips process exit handlers and Rust cleanup.
             unsafe { libc::_exit(1) }
         }
     }
@@ -930,15 +1001,18 @@ fn setup_linux_supervisor(
     witness: Option<i32>,
     #[cfg(test)] fail_after_sweep: bool,
 ) -> io::Result<Option<libc::pid_t>> {
+    // SAFETY: PR_SET_CHILD_SUBREAPER expects the integer value 1 and no pointer arguments.
     if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } == -1 {
         return Err(io::Error::last_os_error());
     }
     // The workload inherits the supervisor's original group. Keep that
     // group's ID tied to the supervisor PID even after the command exits.
     // A short-lived child reserves a separate group for the supervisor.
+    // SAFETY: The child branch immediately calls _exit, so it cannot touch inherited locks.
     let supervisor_group = unsafe { libc::fork() };
     match supervisor_group {
         -1 => return Err(io::Error::last_os_error()),
+        // SAFETY: This branch is the forked child. _exit does not run inherited cleanup.
         0 => unsafe { libc::_exit(0) },
         _ => {}
     }
@@ -970,16 +1044,21 @@ fn start_linux_workload(
     };
 
     // Linux retains the group of an exited child until it is reaped.
+    // SAFETY: supervisor_group is the child PID returned by fork, with no pointer arguments.
     if unsafe { libc::setpgid(supervisor_group, supervisor_group) } == -1 {
         return Err(io::Error::last_os_error());
     }
     let (mut ready_reader, mut ready_writer) = UnixStream::pair()?;
+    // SAFETY: The child uses only inherited fd operations and _exit before returning to Command's
+    // exec path.
     let pid = unsafe { libc::fork() };
     if pid == -1 {
         return Err(io::Error::last_os_error());
     }
     if pid == 0 {
         drop(ready_writer);
+        // SAFETY: These are the child's inherited copies of the writers. Its exec path does not use
+        // them.
         unsafe {
             libc::close(status_descriptor);
             libc::close(startup_descriptor);
@@ -990,6 +1069,7 @@ fn start_linux_workload(
         // Do not exec until the supervisor is in its own group and has
         // closed its unrelated descriptors.
         if ready_reader.read_exact(&mut [0]).is_err() {
+            // SAFETY: The forked child must exit without running inherited handlers.
             unsafe { libc::_exit(1) };
         }
         return Ok(None);
@@ -997,6 +1077,7 @@ fn start_linux_workload(
 
     drop(ready_reader);
     let ready = (|| {
+        // SAFETY: The current process joins the supervisor group reserved by its unreaped child.
         if unsafe { libc::setpgid(0, supervisor_group) } == -1 {
             return Err(io::Error::last_os_error());
         }
@@ -1031,6 +1112,7 @@ fn start_linux_workload(
 
 #[cfg(target_os = "linux")]
 fn reap_linux_setup_child(pid: libc::pid_t) {
+    // SAFETY: pid comes from fork and waitpid accepts null when the exit status is unnecessary.
     while unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) } == -1
         && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
     {}
@@ -1042,15 +1124,19 @@ fn supervise_linux_command(
     status_descriptor: i32,
     witness: Option<i32>,
 ) -> ! {
+    // SAFETY: SIG_IGN is the valid disposition sentinel. This supervisor has no other threads.
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
     let mut command_status_reported = false;
     loop {
         let mut status = 0;
+        // SAFETY: waitpid writes one status integer, and -1 waits for any child of this supervisor.
         let waited = unsafe { libc::waitpid(-1, &mut status, 0) };
         if waited == command_process_id {
             write_linux_status(status_descriptor, status);
+            // SAFETY: The supervisor closes the writer exactly once when it reports the command
+            // status.
             unsafe {
                 libc::close(status_descriptor);
             }
@@ -1078,6 +1164,8 @@ fn supervise_linux_command(
                 // have been reaped. Exit without running inherited destructors.
                 unsafe { libc::_exit(0) }
             }
+            // SAFETY: An unrecoverable wait error ends this supervisor without invoking inherited
+            // cleanup.
             _ => unsafe { libc::_exit(1) },
         }
     }
@@ -1087,6 +1175,8 @@ fn supervise_linux_command(
 fn write_linux_status(descriptor: i32, status: i32) {
     let mut written_bytes = 0_usize;
     while written_bytes < std::mem::size_of::<i32>() {
+        // SAFETY: The offset stays within the live status value and the byte count is its unread
+        // suffix.
         let result = unsafe {
             libc::write(
                 descriptor,
@@ -1112,6 +1202,8 @@ fn close_linux_file_descriptors_except<const N: usize>(preserved: [i32; N]) -> i
     sorted.sort_unstable();
     for next in sorted.into_iter().chain([u32::MAX]) {
         if first < next
+            // SAFETY: close_range accepts inclusive integer fd bounds. first < next keeps the range
+            // nonempty without closing a preserved fd.
             && unsafe { libc::syscall(libc::SYS_close_range, first, next - 1, 0_u32) } != 0
         {
             return close_linux_file_descriptors_fallback(preserved);
@@ -1127,6 +1219,7 @@ fn close_linux_file_descriptors_fallback<const N: usize>(preserved: [i32; N]) ->
 
     // This runs after fork, so avoid allocating or acquiring libc/Rust locks.
     // A descriptor may exceed the current resource limit if the limit was lowered.
+    // SAFETY: The path is a NUL-terminated C string. No creation flags require a mode argument.
     let dir = unsafe {
         libc::open(
             c"/proc/self/fd".as_ptr(),
@@ -1136,11 +1229,14 @@ fn close_linux_file_descriptors_fallback<const N: usize>(preserved: [i32; N]) ->
     if dir < 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: A successful open returned a new descriptor, transferred to OwnedFd once.
     let directory = unsafe { OwnedFd::from_raw_fd(dir) };
     let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: stat is writable storage for one statfs result and dir stays live through the call.
     if unsafe { libc::fstatfs(dir, stat.as_mut_ptr()) } != 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: The preceding fstatfs call succeeded and initialized stat.
     if unsafe { stat.assume_init() }.f_type as u64 != libc::PROC_SUPER_MAGIC as u64 {
         return Err(io::Error::from_raw_os_error(libc::ENOTSUP));
     }
@@ -1149,6 +1245,8 @@ fn close_linux_file_descriptors_fallback<const N: usize>(preserved: [i32; N]) ->
     let mut buffer = [0_u8; 4096];
     loop {
         let len =
+            // SAFETY: The live directory fd and writable buffer cover all arguments required by
+            // getdents64.
             unsafe { libc::syscall(libc::SYS_getdents64, dir, buffer.as_mut_ptr(), buffer.len()) };
         if len == 0 {
             break;
@@ -1179,6 +1277,8 @@ fn close_linux_file_descriptors_fallback<const N: usize>(preserved: [i32; N]) ->
                     .ok_or_else(invalid_record)?;
                 if descriptor != dir
                     && !preserved.contains(&descriptor)
+                    // SAFETY: The enumerated fd is open in this single-threaded child and excludes
+                    // the directory and preserved fds.
                     && unsafe { libc::close(descriptor) } == -1
                 {
                     return Err(io::Error::last_os_error());
@@ -1187,6 +1287,7 @@ fn close_linux_file_descriptors_fallback<const N: usize>(preserved: [i32; N]) ->
             entries = &entries[size..];
         }
     }
+    // SAFETY: into_raw_fd transfers the live directory descriptor and disables the automatic close.
     if unsafe { libc::close(directory.into_raw_fd()) } == -1 {
         return Err(io::Error::last_os_error());
     }
@@ -1431,8 +1532,11 @@ fn bounded_process_inspection(
             },
         ];
         for descriptor in ready.iter().map(|pipe| pipe.fd).filter(|&fd| fd >= 0) {
+            // SAFETY: Each descriptor is still borrowed from stdout or stderr during the fcntl
+            // call.
             let flags = unsafe { libc::fcntl(descriptor, libc::F_GETFL) };
             if flags < 0
+                // SAFETY: The pipes remain open, and F_SETFL takes just the integer status flags.
                 || unsafe { libc::fcntl(descriptor, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
             {
                 return Err(io::Error::last_os_error());
@@ -1501,6 +1605,8 @@ fn bounded_process_inspection(
             } else {
                 // poll wakes as soon as more output arrives; a fixed sleep per
                 // pipe buffer would make a valid large inventory miss its budget.
+                // SAFETY: ready is a mutable array with exactly the number of pollfd entries passed
+                // to poll.
                 unsafe {
                     libc::poll(ready.as_mut_ptr(), ready.len() as libc::nfds_t, 5);
                 }
@@ -2012,11 +2118,13 @@ impl LinuxPidFd {
         if let Some(errno) = FAIL_PIDFD_OPEN.get() {
             return Err(io::Error::from_raw_os_error(errno));
         }
+        // SAFETY: pidfd_open takes the PID and zero flags, without pointer arguments.
         let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0_u32) };
         if fd == -1 {
             return Err(io::Error::last_os_error());
         }
         // pidfd_open returns a new close-on-exec descriptor.
+        // SAFETY: The successful syscall returned a new, exclusively owned descriptor.
         Ok(Self(unsafe {
             std::os::fd::OwnedFd::from_raw_fd(fd as i32)
         }))
@@ -2024,6 +2132,8 @@ impl LinuxPidFd {
 
     fn signal(&self, signal: i32) -> io::Result<()> {
         use std::os::fd::AsRawFd;
+        // SAFETY: self keeps the pidfd live. A null siginfo_t pointer selects default signal
+        // information.
         let result = unsafe {
             libc::syscall(
                 libc::SYS_pidfd_send_signal,
@@ -2050,6 +2160,7 @@ impl LinuxPidFd {
             revents: 0,
         };
         loop {
+            // SAFETY: poll points to one writable pollfd and self keeps its descriptor live.
             if unsafe { libc::poll(&mut poll, 1, 0) } == -1 {
                 let error = io::Error::last_os_error();
                 if error.kind() == io::ErrorKind::Interrupted {
@@ -2421,6 +2532,8 @@ fn attach_child_to_job_object(child: &tokio::process::Child) -> io::Result<JobOb
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
 
+    // SAFETY: Each Win32 output points to storage of the documented size. Take ownership of the new
+    // job handle only after success, and keep it and the child handle live through assignment.
     unsafe {
         let raw_job_object = CreateJobObjectW(std::ptr::null(), std::ptr::null());
         if raw_job_object.is_null() {
@@ -2461,6 +2574,7 @@ impl Drop for ContainedBackgroundProcess {
         }
         #[cfg(windows)]
         {
+            // SAFETY: self still owns the job handle during Drop. TerminateJobObject borrows it.
             unsafe {
                 TerminateJobObject(self.job_object.as_raw_handle() as _, ERROR_PROCESS_ABORTED)
             };
@@ -2476,6 +2590,46 @@ mod tests {
     };
     #[cfg(unix)]
     use std::fs;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn rejects_reap_storage_overlapping_a_granted_write_scope() {
+        use crate::agsdl_host_confinement::{FileAccess, OsCeiling, PathScope, SandboxPolicy};
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let data = root.path().canonicalize().unwrap();
+        let nested = data.join("call-reap");
+        fs::create_dir(&nested).unwrap();
+        fs::set_permissions(&nested, fs::Permissions::from_mode(0o700)).unwrap();
+        let inside = nested.join("writable");
+        fs::create_dir(&inside).unwrap();
+        for writable in [data.clone(), inside] {
+            let policy = SandboxPolicy::from_authorized_ceilings(
+                "fixture".into(),
+                &[OsCeiling {
+                    write: FileAccess {
+                        allow: vec![PathScope::Subtree(writable)],
+                        block: vec![],
+                    },
+                    ..Default::default()
+                }],
+            )
+            .unwrap();
+            let command = tokio::process::Command::new("/bin/true");
+            let error = super::ContainedBackgroundProcess::spawn_with_reap_witness(
+                command, &data, &policy, "fixture",
+            )
+            .unwrap_err();
+            assert!(error
+                .to_string()
+                .contains("overlaps the granted write scope"));
+            assert_eq!(fs::read_dir(&nested).unwrap().count(), 1);
+        }
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -2531,10 +2685,14 @@ mod tests {
 
         // Keep an unrelated child in the fork/exec window during cleanup.
         let (release, gate) = UnixStream::pair().unwrap();
+        // SAFETY: The child uses its inherited socket only through raw syscalls and exits without
+        // Rust cleanup.
         let unrelated = unsafe { libc::fork() };
         assert!(unrelated >= 0, "fork unrelated process");
         if unrelated == 0 {
             let mut byte = 0u8;
+            // SAFETY: The child owns gate and supplies a writable byte to read. It uses only raw
+            // syscalls until _exit.
             unsafe {
                 libc::close(release.as_raw_fd());
                 let count = libc::read(gate.as_raw_fd(), (&mut byte as *mut u8).cast(), 1);
@@ -2554,9 +2712,12 @@ mod tests {
         let _ = release.write_all(&[1]);
         drop(release);
         let mut status = 0;
+        // SAFETY: unrelated is the forked child and status is writable storage for the wait result.
         let waited = unsafe { libc::waitpid(unrelated, &mut status, libc::WUNTRACED) };
         assert_eq!(waited, unrelated);
         if libc::WIFSTOPPED(status) {
+            // SAFETY: waitpid confirmed this child is stopped. Both kill and waitpid use its
+            // unreaped PID.
             unsafe {
                 libc::kill(unrelated, libc::SIGKILL);
                 libc::waitpid(unrelated, std::ptr::null_mut(), 0);
@@ -2578,45 +2739,63 @@ mod tests {
     fn linux_descriptor_fallback_closes_high_descriptors() {
         // Isolate the descriptor table so the fallback can close everything
         // except the nominated status descriptor.
+        // SAFETY: The test child uses only inherited descriptors, syscall arguments on its stack
+        // and _exit.
         let child = unsafe { libc::fork() };
         assert!(child >= 0, "fork descriptor fixture");
         if child == 0 {
+            // SAFETY: The path has a NUL terminator and O_RDONLY does not require a mode argument.
             let preserved = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY) };
             let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
             if preserved < 0
+                // SAFETY: limit has writable storage for the getrlimit result.
                 || unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, limit.as_mut_ptr()) } != 0
             {
+                // SAFETY: The forked test child exits without running inherited cleanup.
                 unsafe { libc::_exit(2) }
             }
+            // SAFETY: Both the open and getrlimit succeeded, so limit is initialized.
             let mut limit = unsafe { limit.assume_init() };
             let minimum = if limit.rlim_max > 65_536 {
                 // Raise only the fixture's soft limit if the host permits it.
                 limit.rlim_cur = limit.rlim_cur.max(65_537);
+                // SAFETY: limit is an initialized rlimit living through the call.
                 if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } != 0 {
+                    // SAFETY: The forked test child exits without running inherited cleanup.
                     unsafe { libc::_exit(2) }
                 }
                 65_536
             } else {
                 3
             };
+            // SAFETY: preserved is a live fd and F_DUPFD_CLOEXEC takes a minimum fd number.
             let duplicate = unsafe { libc::fcntl(preserved, libc::F_DUPFD_CLOEXEC, minimum) };
             if duplicate < 0 {
+                // SAFETY: The forked test child exits without running inherited cleanup.
                 unsafe { libc::_exit(2) }
             }
+            // SAFETY: preserved is still open, and descriptor 3 is the valid minimum for this fcntl
+            // command.
             let ready = unsafe { libc::fcntl(preserved, libc::F_DUPFD_CLOEXEC, 3) };
             if ready < 0
                 || super::close_linux_file_descriptors_fallback([preserved, ready]).is_err()
             {
+                // SAFETY: The forked test child exits without running inherited cleanup.
                 unsafe { libc::_exit(2) }
             }
+            // SAFETY: F_GETFD takes an integer descriptor and is also valid when it reports EBADF.
             let closed = unsafe { libc::fcntl(duplicate, libc::F_GETFD) } == -1;
             let kept = [preserved, ready]
                 .into_iter()
+                // SAFETY: F_GETFD checks these descriptor numbers without borrowing memory.
                 .all(|fd| unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0);
+            // SAFETY: The forked child reports its assertions through its exit status without
+            // invoking inherited handlers.
             unsafe { libc::_exit(i32::from(!(closed && kept))) }
         }
         let mut status = 0;
         loop {
+            // SAFETY: child is the PID returned by fork and status is valid output storage.
             let waited = unsafe { libc::waitpid(child, &mut status, 0) };
             if waited == child {
                 break;
@@ -2790,7 +2969,11 @@ mod tests {
                         loop {
                             // Observe the stop without reaping the supervisor.
                             {
+                                // SAFETY: Darwin's siginfo_t permits a zeroed result when waitid
+                                // finds no exited process.
                                 let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                                // SAFETY: The helper remains unreaped and info is writable
+                                // siginfo_t storage.
                                 if unsafe {
                                     libc::waitid(
                                         libc::P_PID,
@@ -2807,6 +2990,8 @@ mod tests {
                                         io::Error::last_os_error().kind(),
                                         io::ErrorKind::Interrupted
                                     );
+                                // SAFETY: waitid succeeded, so this is either an exit record or the
+                                // zeroed no-status case.
                                 } else if unsafe { info.si_pid() } != 0 {
                                     assert_eq!(info.si_code, libc::CLD_STOPPED);
                                     break;
@@ -3175,10 +3360,12 @@ mod tests {
                 .parse()
                 .unwrap();
             let deadline = Instant::now() + Duration::from_secs(2);
+            // SAFETY: Signal zero probes the test child's PID without delivering a signal.
             while unsafe { libc::kill(pid as i32, 0) } == 0 && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(10));
             }
             assert_eq!(
+                // SAFETY: Signal zero checks the same PID and does not dereference memory.
                 unsafe { libc::kill(pid as i32, 0) },
                 -1,
                 "inspection descendant survived"
@@ -3214,6 +3401,7 @@ mod tests {
             .unwrap();
         let pid: u32 = pid.trim().parse().unwrap();
         assert!(child.wait().unwrap().success());
+        // SAFETY: Signal zero checks the test process without delivering a signal.
         assert_eq!(unsafe { libc::kill(pid as i32, 0) }, 0);
         tree.try_terminate().unwrap();
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
@@ -3351,6 +3539,8 @@ mod tests {
         ];
         let empty_environment = [std::ptr::null()];
 
+        // SAFETY: The forked children use only async-signal-safe calls. The execve path, argv and
+        // envp are NUL-terminated and live throughout the call.
         unsafe {
             let session_child = libc::fork();
             if session_child == -1 {
@@ -3478,10 +3668,13 @@ mod tests {
         let mut process = ContainedBackgroundProcess::spawn(command).expect("spawn command");
         assert!(process.wait().await.expect("wait command").success());
         let mut reduced = std::ptr::null_mut();
+        // SAFETY: GetCurrentProcess takes no arguments and returns a borrowed pseudohandle.
         let current = unsafe { GetCurrentProcess() };
         // Duplicate with zero access rights to exercise a real Win32 failure
         // after the leader's exit has already been observed.
         assert_ne!(
+            // SAFETY: Both process arguments are current-process pseudohandles. The live job handle
+            // is duplicated into writable storage.
             unsafe {
                 DuplicateHandle(
                     current,
@@ -3495,6 +3688,7 @@ mod tests {
             },
             0
         );
+        // SAFETY: DuplicateHandle succeeded and returned a new handle owned by this test.
         process.job_object = unsafe { OwnedHandle::from_raw_handle(reduced as _) };
         let error = process
             .terminate_with_grace(Duration::ZERO)
@@ -3616,10 +3810,12 @@ mod tests {
                 .contains(&descendant)
         );
         assert_eq!(
+            // SAFETY: getpgid reads the process group for this test PID, without pointer arguments.
             unsafe { libc::getpgid(descendant as libc::pid_t) },
             process.unix_process_group_id().unwrap() as libc::pid_t
         );
         let supervisor = process.child.id().unwrap() as libc::pid_t;
+        // SAFETY: getpgid accepts the supervisor's PID and does not borrow userspace memory.
         assert_ne!(unsafe { libc::getpgid(supervisor) }, supervisor);
         assert_eq!(process.wait().await.unwrap().code(), Some(23));
 
@@ -3634,6 +3830,7 @@ mod tests {
         assert_eq!(result.unwrap().code(), Some(23));
         assert!(acknowledgement.unwrap().success());
         assert!(process.unix_process_group_id().is_none());
+        // SAFETY: Signal zero probes this test PID without delivering a signal.
         assert_eq!(unsafe { libc::kill(descendant as libc::pid_t, 0) }, -1);
         assert_eq!(
             std::io::Error::last_os_error().raw_os_error(),
@@ -3821,6 +4018,8 @@ mod tests {
         process.wait().await.unwrap();
         process.terminate_bounded().await.unwrap();
         assert_eq!(
+            // SAFETY: Signal zero checks whether the test process survived without sending a
+            // signal.
             unsafe { libc::kill(pid, 0) },
             -1,
             "Detached descendant survived physical completion"

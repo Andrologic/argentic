@@ -68,13 +68,14 @@ use argentic_runtime::{api::EngineEntry, persistence::Result, standalone::{Host,
 use std::{collections::BTreeSet, path::Path};
 
 async fn run(approved_digest: &str) -> Result<()> {
-    let host = Host::open_with_options(HostOptions {
-        data: Path::new("private-data"),
-        workspace: Path::new("workspace"),
-        source: Path::new("plan.json"),
-        policy: Path::new("policy.json"),
-        approved_sha256: approved_digest,
-    }).await?;
+    let options = HostOptions::new(
+        Path::new("private-data"),
+        Path::new("workspace"),
+        Path::new("plan.json"),
+        Path::new("policy.json"),
+        approved_digest,
+    );
+    let host = Host::open_with_options(options).await?;
     let entry = EngineEntry { delivery_id: "entry-1".into(), message_json: "{}".into() };
     let allowed_harnesses = BTreeSet::new();
     let report = host.preflight_with_harnesses(Some(&entry), &allowed_harnesses).await.map_err(|error| {
@@ -810,16 +811,21 @@ the retained catalogue without contacting the provider.
 
 ## Build and open
 
-Keep `argentic-core` beside `argentic-runtime`. Each owns a manifest and lockfile.
-With the locked dependencies available locally:
+Run this from the repository root to install the host into Cargo's bin directory.
 
 ```sh
-cargo build --offline --locked --manifest-path crates/argentic-runtime/Cargo.toml --example argentic-host
+cargo install --locked --path crates/argentic-runtime
 ```
 
-The executable is in `crates/argentic-runtime/target/debug/examples/argentic-host`.
-If `CARGO_TARGET_DIR` is set, use its `debug/examples/argentic-host` instead.
-On macOS the runtime build requires the Swift toolchain. The example calls
+For a debug build with the locked dependencies available locally:
+
+```sh
+cargo build --offline --locked --manifest-path crates/argentic-runtime/Cargo.toml --bin argentic-host
+```
+
+The executable is in `crates/argentic-runtime/target/debug/argentic-host`.
+If `CARGO_TARGET_DIR` is set, use its `debug/argentic-host` instead.
+On macOS the runtime build requires the Swift toolchain. The binary calls
 `content_io::file_helper::initialize` before Tokio.
 The macOS content reader needs to collect its helpers' exit status. Initialization
 fails if the host ignores `SIGCHLD` with `SIG_IGN` or sets `SA_NOCLDWAIT`. Keep
@@ -1018,7 +1024,7 @@ login or synthetic peer does not qualify this opt-in for product use.
 
 ## Integrating over stdio
 
-Build the example as shown in [Build and open](#build-and-open). Start the host
+Build or install the binary as shown in [Build and open](#build-and-open). Start the host
 with the approved policy digest and `--stop-on-exit`. This authorizes drainage
 on disconnect, so run the child with only the source and workspace it owns.
 Keep stderr inherited or drain it independently. Send one command at a time
@@ -1070,7 +1076,7 @@ one shape, and rejects extra properties on structured reply objects. Match each
 result to the outstanding command, including the requested form of `runs`, and
 parse embedded JSON strings on the client. The host checks run state.
 Regenerate it with
-`cargo run --locked --example argentic-host -- --schema > schema/argentic-host.schema.json`
+`cargo run --locked --bin argentic-host -- --schema > schema/argentic-host.schema.json`
 from this crate.
 
 ### Error codes
@@ -1085,7 +1091,8 @@ reader and harness-specific codes pass through unchanged.
 | `CANCELLED` | The Start caller disconnected before native commit. |
 | `CAPTURE_CHANGED`, `SOURCE_UNAVAILABLE` | The approved capture changed or can no longer be read. |
 | `CODEX_OPT_IN_REQUIRED`, `HARNESS_OPT_IN_REQUIRED` | The named harness needs explicit operator consent. |
-| `CONFLICT` | The cursor or revision is stale. Refresh from the first page. |
+| `CONFLICT` | A cursor or revision is stale, or an idempotency key already belongs to a different payload. Refresh stale pages or use a new key for a new submission. |
+| `DRAIN_FAILED` | Stdio exhausted its disconnect drain attempts and exits with status 1. Reopen the data directory and inspect retained runs. |
 | `CORRELATION` | The request, stored identities or evidence disagree. |
 | `DELIVERY_BUSY`, `RUN_CAPACITY`, `START_BUSY` | The configured backlog, active run count or concurrent Start limit was reached. |
 | `HOST_CAPABILITY`, `UNSUPPORTED`, `UNSUPPORTED_EDITION` | A requested capability, source or edition is outside native support. |
@@ -1097,6 +1104,9 @@ reader and harness-specific codes pass through unchanged.
 | `OPERATOR_TRANSITION` | The current run or work state does not allow the requested transition. |
 | `PERMISSION` | The approved host policy refused the operation. |
 | `RUNTIME_UNAVAILABLE`, `STORAGE` | Native ownership or execution storage is unavailable. |
+| `STORAGE_SCHEMA` | The standalone revision, migration ledger or DDL is incompatible. Use the host version that wrote the database or restore a compatible backup. |
+| `STOP_RECOVERY_QUARANTINED` | The run's retained Stop failed restart checks. Inspect the quarantined run and preserve its storage for investigation. |
+| `INVALID_ANSWER_ID` | Choose a nonblank key of at most 512 UTF-8 bytes with no control characters. |
 | `SHUTDOWN_ACTIVITY_CHANGED`, `SHUTDOWN_ACTIVITY_UNSTABLE` | The active inventory changed during drainage. Refresh the active runs before retrying. |
 | `SHUTDOWN_PENDING`, `STOP_PENDING` | Retirement has not completed. Inspect and retry the same operation. |
 | `UNCERTAIN` | The engine has not established the operation's outcome. Reconcile using its original identity. |
@@ -1106,7 +1116,9 @@ reader and harness-specific codes pass through unchanged.
 Write one JSON object per stdin line. Stdout contains one JSON object per response.
 The first record contains `ready`, the exact `source` revision and digest, and the
 first 100 retained `runs` in Start request ID order. It includes `runsNextPage`
-when more runs exist. Each command response has a `result`, a typed `error`
+when more runs exist. If any retained Stop is quarantined, `quarantinedStops`
+counts those runs across all pages. The affected records in `ready.runs`, `runs`
+and `inspect` include `stopRecoveryQuarantined: true`. Each command response has a `result`, a typed `error`
 or an `interrupted` outcome. Shutdown errors also report `shutdownStarted`.
 Invalid commands leave the process available for another one.
 
@@ -1134,7 +1146,7 @@ snapshot identities, human request ids, revisions or decisions.
 ```text
 {"op":"inspect","query":{"systemStartId":"SYSTEM","source":SOURCE_OBJECT,"snapshotId":null}}
 {"op":"humans","scope":{"systemStartId":"SYSTEM","source":SOURCE_OBJECT}}
-{"op":"answer","input":{"scope":{"systemStartId":"SYSTEM","source":SOURCE_OBJECT},"requestId":"ACTUAL_REQUEST","expectedRevision":"ACTUAL_REVISION","answer":{"kind":"decision","decision":"yes","comment":"Reviewed the exact command and file grant."}}}
+{"op":"answer","input":{"scope":{"systemStartId":"SYSTEM","source":SOURCE_OBJECT},"requestId":"ACTUAL_REQUEST","expectedRevision":"ACTUAL_REVISION","answerId":"review-1","answer":{"kind":"decision","decision":"yes","comment":"Reviewed the exact command and file grant."}}}
 {"op":"stop","systemStartId":"SYSTEM","requestId":"stop-1"}
 {"op":"quit","approved":["SYSTEM"]}
 ```
@@ -1145,6 +1157,17 @@ Question answers use `{"kind":"question","answerJson":"..."}`. These are person
 submissions, not callbacks authorizing a physical response. The engine correlates
 and consumes them under its existing guards. A final result is validated by the
 work controller; the operator has no command to forge an agent result.
+
+Supply `answerId` to make a submission retriable. In Rust, set
+`HumanSubmission::answer_id` to `Some(key)` or use `None` for the previous
+behavior. Keys are scoped to a run. Reuse the same scope, request ID, revision
+and answer to recover the original receipt, including after the request
+closes or the host restarts. Keep the same encoded `answerJson` on a retry
+of a question. Reusing the key for a different payload returns `CONFLICT`
+at `answerId`. The receipt attests durable submission. Read `humans` to
+check the outcome. An application-owned `Engine` pool needs the
+[answer ID table](assets/schema/human_answer_ids.sql) in its own migration
+history before accepting keyed submissions.
 
 `inspect` and `humans` accept the returned `nextPage` as `continuation`. Revisions
 and scopes must still match. Pass the entire continuation unchanged. If a
@@ -1182,13 +1205,18 @@ at EOF.
 
 Wait for successful drainage to confirm physical termination. Retry the same
 retirement after a Stop or shutdown waiter deadline. Once shutdown starts,
-admissions stay closed and physical owners stay attached until drainage
-finishes. On disconnect, the host refreshes the active run inventory if a
+admissions stay closed and physical owners stay attached while drainage
+is in progress. On disconnect, the host refreshes the active run inventory if a
 concurrent Start changes it. Three successive inventory changes report
-`SHUTDOWN_ACTIVITY_UNSTABLE`. The CLI retries drainage errors while retaining
-owners. Further Ctrl-C and Unix SIGTERM signals during disconnect drainage
-leave that wait in progress. A forced process exit requires reopening and
-checking the retained run state.
+`SHUTDOWN_ACTIVITY_UNSTABLE`. The CLI allows up to 10 seconds per attempt and keeps retrying attempts that
+only time out, since retirement can wait on engine deadlines such as a 60 s
+remote MCP call, for at most five minutes in total. After a hard error it
+retries twice, after 250 milliseconds and then one second. Retry errors
+carry `retryingDrain: true`. If all attempts fail, it emits a final
+`DRAIN_FAILED` record with `retryingDrain: false` and exits with status 1.
+Reopen the directory to fence old owners and inspect interrupted or
+uncertain work. Further Ctrl-C and Unix SIGTERM signals leave the bounded
+drain in progress.
 
 A command line over 8 MiB, an unreadable stdin or a failed signal listener
 closes input and drains owned runs; the host first writes an `error` record
@@ -1196,7 +1224,7 @@ with `INPUT_LIMIT`, `INPUT_ERROR` or `SIGNAL_LISTENER_FAILED`.
 
 Native diagnostics go to stderr through a bounded queue and a detached writer,
 so a stalled stderr reader never holds up work, cleanup or shutdown. Lines
-that do not fit the queue are dropped and counted. The example host calls
+that do not fit the queue are dropped and counted. The binary calls
 `standalone::flush_diagnostics()` after drainage, which waits up to 100 ms and
 writes `{"kind":"argentic.diagnosticsDropped","count":N}` when lines were lost.
 Other embedders get that flush and count only if they call it before shutting
@@ -1337,16 +1365,11 @@ committed Stop keeps its existing recovery rules.
 ## Storage, API and limits
 
 `standalone::Host::open_with_options` owns an exclusive OS file lock for its lifetime. It
-opens a new engine-only database or verifies the complete existing schema and
-`post-042` revision before interruption/fencing. Extra, missing or modified DDL,
-unknown revisions and Macro databases are refused. The verified schema may
-include the clock evidence table created when fencing an interrupted run.
-The standalone host also installs the human projection indexes and initializes
-per-run counts in one transaction on first open. Historical requests and
-answers keep their original rows and insertion order. Raw-pool embedders own
-their process exclusion and can read the original schema without that
-migration. The fallback scans cursor metadata and reads content only for the
-requested page. `sqlite::memory()` is an independent shared-memory pool.
+opens a new engine-only database or validates and upgrades an existing
+standalone database before fencing earlier owners. `sqlite::memory()` uses
+the same migration sequence in an independent shared-memory pool.
+Application-owned pools and Macro keep their own schema lifecycle.
+
 After a crash, an ordinary unfinished 0.4.0 run reports
 `verdict: "interrupted"` in `inspect`. The `runs` list also reports
 `interrupted: true`. The host fences the old owner and does not retry its work
@@ -1356,45 +1379,68 @@ a confirmed response stays reserved; while its call's termination is uncertain,
 the human projection reports that request as `uncertain` with
 `phase: "afterResolution"` rather than `resolved`.
 
-A durable AgSDL 0.4 whole-run Stop survives restart. On open, the host
-rechecks Starts that never crossed the executor boundary, local approval
-waiters and Calls with retained physical-end evidence. The Linux native
-process supervisor can leave a private reap witness once it has reaped the
-workload and all its descendants. A repeated Stop with the original request
-ID checks the evidence from the original Call again.
+A durable whole-run Stop survives restart in editions with the 0.4 flow
+model. On open, the host rechecks Starts that never crossed the executor
+boundary, local approval waiters and Calls with retained physical-end
+evidence. Retrying Stop with the original request ID checks the evidence
+again. A Call handoff without a persisted `notStarted` receipt or physical-end
+proof remains uncertain.
 
-An admitted Call can outlive its host. The private
-`engine_flow030_call_recovery` table associates the retained native call ID
-with its process containment identifier or with the MCP server, session ID
-and JSON-RPC request ID recorded before tool dispatch. Treat session IDs as
-private. Use the retained agent handoff and provider attempt ID to investigate
-external agent work. There is no general MCP request-status query, and session
-closure cannot prove that a detached tool stopped. A PID or a missing marker
-alone also cannot prove that a process tree stopped. Native command
-qualification and sandbox checks are required as before.
+The private `engine_flow030_call_recovery` table associates the retained
+Call ID with its local process identity or with the MCP server, session ID
+and JSON-RPC request ID recorded before dispatch. Treat session IDs as
+private. Only a committed `transportJoined` record can settle a reopened
+stdio MCP Call. For HTTP MCP, session closure alone leaves detached
+tool execution uncertain.
 
-If there is no physical-end proof, `inspect` shows `stopping: true` and
-`terminationUncertain: true`. A trusted operator who investigates the
-executor outside Argentic can close the incident with `Host::resolve_stop`
-or the equivalent stdio command:
+The Linux native process supervisor can leave a witness after reaping the
+command and all its descendants. The host writes witnesses in `call-reap/`
+under its private data root. Both directories must be owned by the host
+user with mode 0700. The host refuses a witness directory that overlaps any
+granted write scope. Embedded hosts can supply the private root with
+`HostContext::with_private_data_root` on Linux. Without that setting, native
+command recovery relies on a committed transport join. A PID, missing
+marker or pre-ledger witness written alongside the workspace provides no
+physical-end proof. Native command qualification and sandbox checks still
+apply. Witnesses are removed after the physical-end proof is committed,
+including cleanup after reopening.
+
+A retained Stop that fails correlation or ownership checks goes into
+quarantine. Other runs can still recover. Stop and recovery refuse to act on
+the quarantined run, which remains inspectable with uncertain termination.
+The report `{"kind":"argentic.stopRecoveryQuarantined","count":N}` goes to
+stderr on open. Recovery can settle some activations before quarantining
+the run. A database-level read or write failure still aborts open.
+
+When inspection reports `stopping: true` and `terminationUncertain: true`,
+an operator who verifies the executor outside Argentic can record a
+disposition with `Host::resolve_stop` or the equivalent stdio command.
 
 ```json
 {"op":"resolveStop","input":{"systemStartId":"RUN","stopRequestId":"ORIGINAL-STOP","operator":"ops@example.test","attestation":"The executor administrator confirmed that the request ended."}}
 ```
 
-The operation requires the original durable Stop from a previous host.
+The operation requires the original durable Stop from a previous host and
+tries physical recovery first. It refuses the attestation if recovery settles
+the Stop. A trusted caller may close a quarantined incident if the original
+Stop still correlates. The quarantine remains recorded. The caller supplies
+its own `operator` identifier and is responsible for authenticating operators.
+The resolution is a trusted local record outside the replay-verified chain
+and offers no tamper evidence.
+
 Identical input returns the same receipt. A conflicting attestation is
 refused. Subsequent inspection shows the attestation in `stopResolution`
 and `stopping: false`. `terminationUncertain` still reports the absence
-of native proof, the AgSDL verdict stays unset, and retrying Stop returns
-`operatorAttested`. The operator action records its receipt locally.
+of native proof and the AgSDL verdict stays unset. Retrying a Stop outside
+quarantine returns `operatorAttested` if it has a resolution.
 
 Lower-level integrations that own an exclusive database can fence old owners
 with `api::interrupt_previous_runs` and call `Engine::recover_pending_stops`
-on open. Run history and projections remain available for 0.3.0 databases.
-The two recovery tables are added lazily when native Calls or operator
-resolutions need them. Keep a backup for rollback to a host that predates
-these tables.
+on open. Application-owned pools must apply the DDL for
+[Stop quarantine](assets/schema/stop_quarantine.sql),
+[Call recovery](assets/schema/call_recovery.sql) and
+[Stop resolutions](assets/schema/stop_resolutions.sql) before using these APIs.
+Run history and projections remain available for 0.3.0 databases.
 
 Upgrade note for work journals. Each transition replays the work's journal
 and requires every recorded receipt to be the one the current engine gives.
@@ -1421,15 +1467,68 @@ identity are rechecked with retained input guards. Changes are refused until a
 new process explicitly approves its inputs. `close` succeeds only after a
 successful native shutdown; dropping the host is not a Stop receipt.
 
+### Upgrade standalone storage
+
+Drain and close the current host and back up the entire private data directory
+before opening it with a new binary. Opening `post-042` validates the complete
+DDL of the baseline and any previously installed optional groups. The host
+records recognized groups without rebuilding their data, installs missing
+groups in migration order, and backfills human request counts from retained
+requests. The DDL, the `standalone-013` revision and the records in
+`argentic_schema_migrations` commit together. Each record contains a migration
+ID, a UTC timestamp and a SHA-256 checksum of that migration's SQL. Opening a
+versioned file checks both the complete DDL and every ledger row before recovery.
+The host refuses unfamiliar revisions and missing, modified or extra schema
+objects. Macro databases have a separate opener.
+
+A host from before the ledger refuses a versioned database as incompatible.
+Earlier CLI builds may report this as `STORAGE`. Use the newer binary or
+restore the pre-upgrade backup. The rollback steps
+below apply only when the target host supports the remaining objects and
+retained journal formats.
+
+### Roll back the migration ledger
+
+Restore the pre-upgrade backup to return to the exact former database. To
+return to a ledger-free host that understands the pre-existing event and clock
+tables, close the current host, back up the data and check these counts.
+
+```sql
+SELECT (SELECT COUNT(*) FROM engine_human_answer_ids),
+       (SELECT COUNT(*) FROM engine_stop_quarantine),
+       (SELECT COUNT(*) FROM engine_flow030_call_recovery),
+       (SELECT COUNT(*) FROM engine_flow030_stop_resolutions);
+```
+
+Continue only if all four counts are zero. Use the backup if any count is
+nonzero so the downgrade preserves keyed receipts, quarantine, Call
+evidence and operator dispositions.
+
+```sql
+BEGIN IMMEDIATE;
+DROP TABLE engine_flow030_stop_resolutions;
+DROP TABLE engine_flow030_call_recovery;
+DROP TABLE engine_human_answer_ids;
+DROP TABLE engine_stop_quarantine;
+DROP TABLE argentic_schema_migrations;
+UPDATE argentic_schema_revision SET revision='post-042';
+COMMIT;
+```
+
+If the target predates human observation, follow
+[Roll back human observation indexes](#roll-back-human-observation-indexes).
+If it predates the journal tables, follow
+[Roll back journal tables](#roll-back-journal-tables) and check the journal
+counts first. A host that predates any of the other engine objects requires
+its pre-upgrade backup.
+
 ### Roll back human observation indexes
 
-Opening a standalone data directory adds an observation table, two indexes
-and four triggers to `engine.sqlite` without changing the engine schema
-revision. Earlier hosts refuse the added objects. To roll back, first drain
-and close every host using the directory, then back up the private data
-directory. Open its `engine.sqlite` in SQLite and run the transaction below.
-It removes only derived observation data. The next open with a newer host
-rebuilds the indexes and request counts from retained history.
+Once the migration ledger is rolled back, this transaction removes the
+observation table, two indexes and four triggers for hosts that predate
+them. Close the host and back up the data directory first. The next open
+with a newer host rebuilds the indexes and request counts from retained
+history.
 
 ```sql
 BEGIN IMMEDIATE;
@@ -1445,8 +1544,8 @@ COMMIT;
 
 ### Journal format and rollback
 
-Opening standalone storage adds the flow event and clock checkpoint tables,
-indexes and triggers in one SQLite transaction. Existing clock journals
+The migration sequence includes the flow event and clock checkpoint tables,
+indexes and triggers. Existing clock journals
 keep their original format. A flow with 64 inline event records migrates on
 its next accepted transition. The host checks those records against their
 journal rows before moving them. Each later accepted event adds one
@@ -1463,8 +1562,8 @@ after such writes would discard the evidence required for replay.
 
 ### Roll back journal tables
 
-If no write used the new formats, stop the host and check that both counts
-are zero:
+After rolling back the migration ledger, keep the host closed and check that
+no write used the new formats. Both counts must be zero.
 
 ```sql
 SELECT (SELECT COUNT(*) FROM engine_flow030_event_records_v1),

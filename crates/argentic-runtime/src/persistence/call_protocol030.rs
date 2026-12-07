@@ -128,9 +128,6 @@ pub(crate) async fn recovered_call_end(
     generation: &str,
     observe_witness: bool,
 ) -> Result<Option<String>> {
-    if !crate::sqlite::has_call_recovery(db).await? {
-        return Ok(None);
-    }
     let row = sqlx::query(
         "SELECT c.call_id,c.attempt_json,r.executor_json,r.physical_end
          FROM engine_flow030_calls c JOIN engine_flow030_call_recovery r USING(call_id)
@@ -154,35 +151,94 @@ pub(crate) async fn recovered_call_end(
             && attempt.generation() == generation,
         "Recovered Call differs from its owned launch",
     )?;
-    if row.try_get::<Option<&str>, _>("physical_end")?.is_some() {
-        return Ok(Some(call_id));
+    let executor: Option<Value> = row
+        .try_get::<Option<&str>, _>("executor_json")?
+        .map(serde_json::from_str)
+        .transpose()?;
+    if let Some(executor) = &executor {
+        let correlated = match executor["kind"].as_str() {
+            Some("callLaunch") => executor["containmentId"] == call_id,
+            Some("localProcess" | "mcpHttp") => executor["identity"].is_object(),
+            _ => false,
+        };
+        require(correlated, "Invalid retained Call executor identity")?;
+    }
+    match row.try_get::<Option<&str>, _>("physical_end")? {
+        Some("transportJoined" | "linuxReaper") => return Ok(Some(call_id)),
+        None => (),
+        Some(_) => {
+            return Err(super::failure(
+                "CORRELATION",
+                "call",
+                "Invalid Call end evidence",
+            ))
+        }
     }
     #[cfg(target_os = "linux")]
     if observe_witness {
-        let executor: Option<&str> = row.try_get("executor_json")?;
-        if let Some(executor) = executor {
-            let executor: Value = serde_json::from_str(executor)?;
-            if executor["kind"] == "localProcess" {
-                if let Some(witness) = executor.pointer("/identity/reapWitness") {
-                    let witness: crate::process::ReapWitness =
-                        serde_json::from_value(witness.clone())?;
-                    if witness.confirms_end() {
-                        sqlx::query(
-                            "UPDATE engine_flow030_call_recovery SET physical_end='linuxReaper'
-                             WHERE call_id=? AND physical_end IS NULL",
-                        )
-                        .bind(&call_id)
-                        .execute(db)
-                        .await?;
-                        return Ok(Some(call_id));
-                    }
-                }
+        if let Some(witness) = executor
+            .as_ref()
+            .map(private_witness)
+            .transpose()?
+            .flatten()
+        {
+            if witness.confirms_end() {
+                sqlx::query(
+                    "UPDATE engine_flow030_call_recovery SET physical_end='linuxReaper'
+                     WHERE call_id=? AND physical_end IS NULL",
+                )
+                .bind(&call_id)
+                .execute(db)
+                .await?;
+                return Ok(Some(call_id));
             }
         }
     }
     #[cfg(not(target_os = "linux"))]
     let _ = observe_witness;
     Ok(None)
+}
+
+#[cfg(target_os = "linux")]
+fn private_witness(executor: &Value) -> Result<Option<crate::process::ReapWitness>> {
+    if executor["kind"] != "localProcess" {
+        return Ok(None);
+    }
+    // Older builds stored reapWitness beside the workspace. Its origin
+    // cannot be attested, even if the table itself passed schema migration.
+    Ok(executor
+        .pointer("/identity/privateReapWitness")
+        .map(|witness| serde_json::from_value(witness.clone()))
+        .transpose()?)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn clean_reap_witness(executor: &str) {
+    if let Ok(executor) = serde_json::from_str(executor) {
+        if let Ok(Some(witness)) = private_witness(&executor) {
+            witness.remove();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) async fn clean_reap_witnesses(
+    pool: &sqlx::SqlitePool,
+    system: Option<&str>,
+) -> Result<()> {
+    let executors: Vec<String> = sqlx::query_scalar(
+        "SELECT r.executor_json FROM engine_flow030_call_recovery r
+         JOIN engine_flow030_calls c USING(call_id)
+         WHERE r.physical_end IS NOT NULL AND (?1 IS NULL OR c.system_id=?1)
+         AND r.executor_json -> '$.identity.privateReapWitness' IS NOT NULL",
+    )
+    .bind(system)
+    .fetch_all(pool)
+    .await?;
+    for executor in executors {
+        clean_reap_witness(&executor);
+    }
+    Ok(())
 }
 
 impl CallAttempt030 {

@@ -102,7 +102,7 @@ data directory separate from the workspace.
 mkdir -p workspace
 printf '%s\n' 'The memo is ready.' > workspace/memo.txt
 cargo run --locked --manifest-path crates/argentic-runtime/Cargo.toml \
-  --example argentic-host -- \
+  --bin argentic-host -- \
   --data "$PWD/host-data" --workspace "$PWD/workspace" \
   --source "$PWD/read.json" --policy "$PWD/policy.json" \
   --approve-policy "$(shasum -a 256 policy.json | cut -d ' ' -f 1)" \
