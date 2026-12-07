@@ -545,6 +545,31 @@ async fn search_bounds_large_ignore_sets_and_matching_work() {
 }
 
 #[tokio::test]
+async fn search_bounds_rules_compiled_across_sibling_directories() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let rules = (0..256).map(|i| format!("x{i}y\n")).collect::<String>();
+    // 130 sibling rule files of 256 rules exceed the 32,768 compiled-rule cap.
+    for package in 0..130 {
+        let folder = root.join(format!("p{package:03}"));
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join(".ignore"), &rules).unwrap();
+        std::fs::write(folder.join("keep.rs"), "").unwrap();
+    }
+    let registry = registry(root, &[]);
+    let page = tool(&registry, "glob", json!({"pattern":"**/*.rs"}))
+        .await
+        .unwrap();
+    assert!(
+        page.text
+            .contains("(2 files skipped). Results may include ignored files."),
+        "{}",
+        page.text
+    );
+    assert!(page.text.contains("p129/keep.rs"), "{}", page.text);
+}
+
+#[tokio::test]
 async fn glob_and_grep_accept_literal_bracket_paths_and_escapes() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

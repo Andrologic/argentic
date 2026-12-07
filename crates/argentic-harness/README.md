@@ -289,9 +289,9 @@ search inside a directory and use only the ignore rules at and below it.
 
 Searches cap each ignore file at 64 KiB, 256 rules, and 1 KiB per rule. Up to
 1,024 rules can be active on a directory's ancestor chain. Across the scan,
-searches read at most 4,096 rule files and 16 MiB of rule input. The notice for
-skipped rule files names up to five paths and explains that results may include
-ignored files.
+searches read at most 4,096 rule files and 16 MiB of rule input, and compile
+at most 32,768 rules. The notice for skipped rule files names up to five paths
+and explains that results may include ignored files.
 
 Each ignore matcher call costs one unit plus one per compiled rule. A search
 reports partial results if it runs out of its 8 million units or hits the

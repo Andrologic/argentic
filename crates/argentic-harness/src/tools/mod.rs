@@ -1094,8 +1094,10 @@ impl Registry {
         let skipped = ignore_files.skipped;
         if skipped.count > 0 {
             notices.push(format!(
-                "[Ignore rules not applied for {} ({} files skipped). Results may include ignored files.]",
-                skipped.examples(), skipped.count
+                "[Ignore rules not applied for {} ({} {} skipped). Results may include ignored files.]",
+                skipped.examples(),
+                skipped.count,
+                if skipped.count == 1 { "file" } else { "files" }
             ));
         }
         if generated.count > 0 {

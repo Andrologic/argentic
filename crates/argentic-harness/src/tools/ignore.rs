@@ -20,6 +20,9 @@ const MAX_RULE_FILES: usize = 4_096;
 const MAX_RULE_LENGTH: usize = 1024;
 const MAX_RULES_PER_FILE: usize = 256;
 const MAX_ACTIVE_RULES: u64 = 1024;
+// Compiling rules costs time outside the matching budget, so bound the rules
+// compiled during one scan. A large monorepo compiles a few thousand.
+const MAX_COMPILED_RULES: u64 = 32_768;
 // At 20,000 entries this allows 400 units per entry, over twice the
 // cost of checking a 90-rule root matcher and a 90-rule package matcher.
 const MAX_MATCH_WORK: u64 = 8_000_000;
@@ -50,6 +53,7 @@ pub(super) struct IgnoreFiles<'a> {
     cancel: &'a CancellationToken,
     bytes: usize,
     files: usize,
+    compiled: u64,
     match_work: u64,
     match_time: Duration,
     pub skipped: SkippedPaths,
@@ -69,6 +73,7 @@ impl<'a> IgnoreFiles<'a> {
             cancel,
             bytes: 0,
             files: 0,
+            compiled: 0,
             match_work: MAX_MATCH_WORK,
             match_time: Duration::ZERO,
             skipped: SkippedPaths::default(),
@@ -213,6 +218,7 @@ impl<'a> IgnoreFiles<'a> {
         let count = lines().count();
         if count > MAX_RULES_PER_FILE
             || count as u64 > MAX_ACTIVE_RULES - *active_rules
+            || count as u64 > MAX_COMPILED_RULES.saturating_sub(self.compiled)
             || lines().any(|line| line.len() > MAX_RULE_LENGTH)
         {
             self.skipped.record(file);
@@ -228,6 +234,7 @@ impl<'a> IgnoreFiles<'a> {
             Ok(matcher) if matcher.is_empty() => Ok(None),
             Ok(matcher) => {
                 *active_rules += rule_count(&matcher);
+                self.compiled += rule_count(&matcher);
                 Ok(Some(matcher))
             }
             Err(_) => {
