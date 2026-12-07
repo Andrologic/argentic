@@ -8,7 +8,7 @@ use crate::persistence::{
         DeliveryOccurrence030, FlowEffect030, FlowEffectKind030, FlowIdentity030, FlowState030,
         PreparedBatch030, Producer030,
     },
-    flow_store030::{Authority030, CheckFuture, StoreError030},
+    flow_store030::{self, Authority030, CheckFuture, StoreError030},
     start030::StartCapture030,
 };
 use serde_json::{json, Value};
@@ -92,7 +92,8 @@ pub(crate) struct Authority<'a> {
 
 /// Resolve the occurrence against the committed native Prepared event, including
 /// its producer and batch position. Equal payloads at different indices stay distinct.
-fn check_occurrence(
+async fn check_occurrence(
+    db: &mut SqliteConnection,
     state: &FlowState030,
     occurrence: &DeliveryOccurrence030,
     message: &Option<String>,
@@ -112,7 +113,30 @@ fn check_occurrence(
         return Err(StoreError030::Authority);
     }
     let mut matching = Vec::new();
-    for record in state.events.values() {
+    let records = if state.events.is_empty() {
+        let id = &state.identity;
+        let ids: Vec<String> = sqlx::query_scalar(
+            "SELECT event_id FROM engine_flow030_events WHERE system_id=? AND invocation_id=?
+             AND receipt_json IS NOT NULL AND event_json ->> '$.kind.Prepared.native_receipt_id'=?",
+        )
+        .bind(&id.system_start_id)
+        .bind(&id.flow_invocation_id)
+        .bind(&occurrence.native_receipt_id)
+        .fetch_all(&mut *db)
+        .await?;
+        let mut records = Vec::new();
+        for id in ids {
+            records.push(
+                flow_store030::event_record_tx(db, state, &id)
+                    .await?
+                    .ok_or(StoreError030::Authority)?,
+            );
+        }
+        records
+    } else {
+        state.events.values().cloned().collect()
+    };
+    for record in records {
         let event: Value = serde_json::from_str(&record.event_json)?;
         if let Some(prepared) = event.pointer("/kind/Prepared") {
             if prepared.get("native_receipt_id").and_then(Value::as_str)
@@ -213,7 +237,8 @@ impl Authority030 for Authority<'_> {
                         return Err(StoreError030::Authority);
                     }
                     if let Some(occurrence) = occurrence {
-                        check_occurrence(&state, occurrence, message_json, item_json, sender)?;
+                        check_occurrence(db, &state, occurrence, message_json, item_json, sender)
+                            .await?;
                         check_persisted_occurrence(
                             db,
                             &effect.identity,
@@ -255,12 +280,14 @@ impl Authority030 for Authority<'_> {
                     }
                     if let Some(occurrence) = occurrence {
                         check_occurrence(
+                            db,
                             &state,
                             occurrence,
                             &delivery.message_json,
                             &delivery.item_json,
                             sender,
-                        )?;
+                        )
+                        .await?;
                         check_persisted_occurrence(
                             db,
                             &effect.identity,

@@ -71,6 +71,52 @@ pub(crate) const ARGENTIC_PUBLICATION_INTENTS_SCHEMA: &str =
 )";
 
 const HUMAN_OBSERVATION_SCHEMA: &str = include_str!("../assets/schema/human_observation.sql");
+const FLOW_EVENT_RECORDS_SCHEMA: &str = include_str!("../assets/schema/flow_event_records_v1.sql");
+const CLOCK_CHECKPOINTS_SCHEMA: &str = include_str!("../assets/schema/clock_checkpoints_v1.sql");
+const DROP_CLOCK_CHECKPOINTS: &str = "DROP INDEX engine_flow030_clock_answers_v1;
+    DROP INDEX engine_flow030_live_clock_requests_v1;
+    DROP INDEX engine_flow030_live_clock_works_v1;
+    DROP TABLE engine_flow030_clock_checkpoints_v1;
+    DROP TABLE engine_flow030_clock_deltas_v1";
+
+#[cfg(test)]
+pub(crate) async fn use_legacy_clock_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    sqlx::raw_sql(DROP_CLOCK_CHECKPOINTS).execute(pool).await?;
+    Ok(())
+}
+
+pub(crate) async fn has_flow_event_records(db: &mut SqliteConnection) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='engine_flow030_event_records_v1')",
+    )
+    .fetch_one(db)
+    .await
+}
+
+pub(crate) async fn has_clock_checkpoints(db: &mut SqliteConnection) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='engine_flow030_clock_checkpoints_v1')",
+    )
+    .fetch_one(db)
+    .await
+}
+
+async fn prepare_journals(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    let mut connection = pool.acquire().await?;
+    if !has_flow_event_records(&mut connection).await?
+        || !has_clock_checkpoints(&mut connection).await?
+    {
+        let mut tx = connection.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::raw_sql(FLOW_EVENT_RECORDS_SCHEMA)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::raw_sql(CLOCK_CHECKPOINTS_SCHEMA)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+    }
+    Ok(())
+}
 
 pub(crate) async fn has_human_observation(db: &mut SqliteConnection) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
@@ -153,6 +199,7 @@ pub async fn memory() -> Result<SqlitePool, sqlx::Error> {
     )
     .await?;
     initialize(&pool).await?;
+    prepare_journals(&pool).await?;
     Ok(pool)
 }
 
@@ -252,12 +299,12 @@ pub async fn create_file(path: &Path) -> Result<SqlitePool, sqlx::Error> {
     )
     .await?;
     initialize(&pool).await?;
+    prepare_journals(&pool).await?;
     Ok(pool)
 }
 
-/// Open an existing standalone database without migrations or initialization.
-/// Both revision and complete DDL must match this runtime. Macro databases and
-/// unknown revisions are rejected through a read-only connection first.
+/// Validate existing standalone storage before adding the journal tables.
+/// Macro databases and unknown revisions are rejected read-only first.
 pub async fn open_file(path: &Path) -> Result<SqlitePool, sqlx::Error> {
     let mut reader =
         SqliteConnection::connect_with(&options().filename(path).read_only(true)).await?;
@@ -268,6 +315,7 @@ pub async fn open_file(path: &Path) -> Result<SqlitePool, sqlx::Error> {
     let mut connection = pool.acquire().await?;
     validate_existing(&mut connection).await?;
     drop(connection);
+    prepare_journals(&pool).await?;
     Ok(pool)
 }
 
@@ -326,6 +374,24 @@ async fn validate_existing(connection: &mut SqliteConnection) -> Result<(), sqlx
             .execute(&expected)
             .await?;
     }
+    if !actual
+        .iter()
+        .any(|(_, name, _, _)| name == "engine_flow030_event_records_v1")
+    {
+        sqlx::raw_sql(
+            "DROP INDEX engine_flow030_diagnostics_v1; DROP TABLE engine_flow030_event_records_v1",
+        )
+        .execute(&expected)
+        .await?;
+    }
+    if !actual
+        .iter()
+        .any(|(_, name, _, _)| name == "engine_flow030_clock_checkpoints_v1")
+    {
+        sqlx::raw_sql(DROP_CLOCK_CHECKPOINTS)
+            .execute(&expected)
+            .await?;
+    }
     let wanted = sqlx::query_as::<_, (String, String, String, String)>(query)
         .fetch_all(&expected)
         .await?;
@@ -348,6 +414,17 @@ async fn validate_existing(connection: &mut SqliteConnection) -> Result<(), sqlx
 }
 
 #[cfg(test)]
+pub(crate) fn journal_rollback_sql() -> &'static str {
+    let (_, section) = include_str!("../HOST.md")
+        .split_once("### Roll back journal tables")
+        .unwrap();
+    // The section has the check query first, then the rollback script.
+    let sql = section.split("```sql").nth(2).unwrap();
+    let sql = sql.trim_start_matches(['\r', '\n']);
+    sql.split_once("```").unwrap().0
+}
+
+#[cfg(test)]
 pub(crate) fn human_observation_rollback_sql() -> &'static str {
     let (_, section) = include_str!("../HOST.md")
         .split_once("### Roll back human observation indexes")
@@ -361,6 +438,56 @@ pub(crate) fn human_observation_rollback_sql() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn journal_rollback_script_removes_only_the_added_objects() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("engine.sqlite");
+        let pool = create_file(&path).await.unwrap();
+        let schema_names = "SELECT name FROM sqlite_schema ORDER BY name";
+        let added = [
+            "engine_flow030_event_records_v1",
+            "engine_flow030_clock_checkpoints_v1",
+            "engine_flow030_clock_deltas_v1",
+        ];
+        let before: Vec<String> = sqlx::query_scalar(schema_names)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert!(added
+            .iter()
+            .all(|name| before.iter().any(|seen| seen == name)));
+        let unused: (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM engine_flow030_event_records_v1),
+                    (SELECT COUNT(*) FROM engine_flow030_clock_deltas_v1)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(unused, (0, 0));
+        sqlx::raw_sql(journal_rollback_sql())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let after: Vec<String> = sqlx::query_scalar(schema_names)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        let removed: Vec<&String> = before.iter().filter(|name| !after.contains(name)).collect();
+        assert!(
+            removed.iter().all(|name| name.contains("_v1")),
+            "{removed:?}"
+        );
+        assert!(after.iter().all(|name| !name.ends_with("_v1")), "{after:?}");
+        pool.close().await;
+        // This host recreates the objects when it opens the directory again.
+        let pool = open_file(&path).await.unwrap();
+        let reopened: Vec<String> = sqlx::query_scalar(schema_names)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(reopened, before);
+    }
 
     #[tokio::test]
     async fn human_observation_upgrade_counts_existing_requests_and_reopens() {

@@ -1863,6 +1863,12 @@ async fn run_all_37(compare_ts: bool, memory: bool) {
                 continue;
             }
         };
+        if compare_ts {
+            // The editor oracle implements the shared v1 clock protocol.
+            crate::sqlite::use_legacy_clock_schema(&f.pool)
+                .await
+                .unwrap();
+        }
         let fields: BTreeMap<String, Box<serde_json::value::RawValue>> =
             serde_json::from_str(raw).unwrap();
         let scenario = scenarios::PinnedScenario030::from_capture(

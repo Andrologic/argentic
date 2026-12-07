@@ -5,6 +5,7 @@ use crate::{
     engine::host::{HostStartLease, HostState},
     engine::runtime::clock::{Clock030, ClockBroker030},
     persistence::{
+        clock_journal030,
         dto::EngineOwner,
         failure,
         flow030::{
@@ -200,9 +201,15 @@ impl HumanBroker030 {
         let mut connection = broker.durable_connection().await?;
         let mut tx = connection.begin_with("BEGIN IMMEDIATE").await?;
         broker.guard(&mut tx, &lease).await?;
-        sqlx::query("INSERT INTO engine_flow030_clock(system_id,invocation_id,owner_epoch,generation,observed_ms) VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING")
+        let initial =
+            if broker.jobs.is_native() && crate::sqlite::has_clock_checkpoints(&mut tx).await? {
+                clock_journal030::initial_head()
+            } else {
+                String::new()
+            };
+        sqlx::query("INSERT INTO engine_flow030_clock(system_id,invocation_id,owner_epoch,generation,observed_ms,state_json) VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING")
             .bind(&broker.identity.system_start_id).bind(&broker.identity.flow_invocation_id)
-            .bind(&broker.owner.owner_epoch).bind(&broker.generation).bind(broker.clock.now_ms().to_string()).execute(&mut *tx).await?;
+            .bind(&broker.owner.owner_epoch).bind(&broker.generation).bind(broker.clock.now_ms().to_string()).bind(initial).execute(&mut *tx).await?;
         let row = broker.clock_row(&mut tx).await?;
         require(
             row.try_get::<&str, _>("owner_epoch")? == broker.owner.owner_epoch
@@ -243,16 +250,17 @@ impl HumanBroker030 {
                     == row.try_get::<&str, _>("capture_sha256")?,
             "Capture changed",
         )?;
-        let raw: String = sqlx::query_scalar(
-            "SELECT state_json FROM engine_flow030_runs WHERE system_id=? AND invocation_id=?",
+        let (raw, live): (String, bool) = sqlx::query_as(
+            "SELECT state_json ->> '$.identity', json_type(state_json,'$.stopping')='false'
+             FROM engine_flow030_runs WHERE system_id=? AND invocation_id=?",
         )
         .bind(&self.identity.system_start_id)
         .bind(&self.identity.flow_invocation_id)
         .fetch_one(&mut *db)
         .await?;
-        let state: FlowState030 = serde_json::from_str(&raw)?;
+        let identity: FlowIdentity030 = serde_json::from_str(&raw)?;
         require(
-            state.identity == self.identity && !state.stopping,
+            identity == self.identity && live,
             "Flow is stopped or terminal",
         )?;
         Ok(capture)

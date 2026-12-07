@@ -1,8 +1,10 @@
 use super::*;
+#[derive(serde::Serialize, serde::Deserialize)]
 struct RegisteredWork {
     clock: SharedClock,
     timeout: Option<String>,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Request {
     input: Value,
     signature: String,
@@ -10,17 +12,32 @@ struct Request {
     timeout: Option<String>,
     resolution: Option<Value>,
 }
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct HumanWaitRegistry {
     works: Keyed<RegisteredWork>,
     requests: Keyed<Request>,
     /// Requests without a resolution, by position. Requests are never removed.
     open: std::collections::BTreeSet<usize>,
     last: Option<BigInteger>,
-    registered: HashSet<Text>,
+    registered: BTreeSet<Text>,
     pending: Keyed<Value>,
 }
 impl HumanWaitRegistry {
+    /// The projection and registry share the same active clock objects.
+    pub(super) fn active_clocks(&self) -> Keyed<SharedClock> {
+        let mut clocks = Keyed::default();
+        for (id, work) in self.works.iter() {
+            put(&mut clocks, &s(id.clone()), work.clock.clone());
+        }
+        clocks
+    }
+    pub(super) fn request_is_live(&self, id: &Text) -> bool {
+        self.requests
+            .index
+            .get(id)
+            .is_some_and(|i| self.open.contains(i))
+            || self.pending.index.contains_key(id)
+    }
     pub(crate) fn register_work(
         &mut self,
         id: &Value,

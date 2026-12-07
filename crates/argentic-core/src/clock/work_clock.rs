@@ -1,4 +1,5 @@
 use super::*;
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct WorkClock {
     pub(crate) timeout: Option<String>,
     last: BigInteger,
