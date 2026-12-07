@@ -443,6 +443,12 @@ locales. Les limites de taille et les exclusions du shell s’appliquent aussi
 modifiable. Le résultat signale les changements écartés. Le Host publie
 les autres changements admissibles.
 
+Cinq niveaux de `.gitignore` d’environ 90 règles chacun peuvent épuiser le
+budget de 8 millions d’unités sur 20 000 entrées. Une entrée sans
+correspondance coûte environ 455 unités pour ces cinq niveaux. Les outils
+de recherche renvoient alors les résultats partiels et indiquent la limite
+atteinte.
+
 Si toutes les racines admettent la lecture sans restriction et que la racine
 principale admet l’écriture, les appels partagent un répertoire de compilation
 privé hors de l’espace de travail publié. Linux le monte sur `/scratch`.

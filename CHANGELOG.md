@@ -15,6 +15,8 @@
   how command text rules apply to descendants.
 - A context error without input counts caps only the retry at 4,096 output
   tokens. Explicit output-limit rejections still cap later requests.
+- Document when deeply nested ignore rules exhaust the search work budget.
+  The bounded-scan regression test now requires the deterministic limit.
 - Argentic now includes coding and workspace guidance in the native agent
   prompt. The host can replace or extend the base prompt. Root-level
   repository instructions pass through the confined read policy, with

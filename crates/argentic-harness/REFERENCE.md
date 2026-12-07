@@ -297,6 +297,11 @@ reports partial results if it runs out of its 8 million units or hits the
 5-second wall-clock backstop in matcher calls. Directory traversal and file
 reads have separate limits.
 
+Five nested `.gitignore` files with about 90 rules each can exceed the
+8-million-unit limit in a 20,000-entry scan. An entry that misses all five
+matchers costs about 455 units. Start a direct search at a narrower
+explicit `path` to reduce the entries and the active rule chain.
+
 File output is limited to 2,000 lines and 50 KiB per page. For the next
 page, pass `next_cursor` as `cursor` with the same query. You can change
 `limit` to change the page size. Start a new query if the result changes
