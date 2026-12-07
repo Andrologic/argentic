@@ -69,7 +69,6 @@ dependencies = [
  "cap-fs-ext",
  "cap-std",
  "futures",
- "globset",
  "http",
  "http-body-util",
  "httpdate",

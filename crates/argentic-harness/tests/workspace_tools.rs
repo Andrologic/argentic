@@ -66,14 +66,29 @@ fn file_tool_schemas_document_only_their_own_parameters() {
         assert_eq!(properties.len(), expected.clone().count(), "{name}");
         for field in expected {
             let schema = &properties[*field];
-            assert!(schema["description"]
-                .as_str()
-                .is_some_and(|text| !text.is_empty()));
+            assert!(schema["type"].is_string(), "{name}.{field}");
             for keyword in ["maxLength", "minLength", "pattern"] {
                 assert!(schema.get(keyword).is_none(), "{name}.{field}");
             }
         }
     }
+    let file_schema_bytes: usize = registry
+        .definitions()
+        .map(|(_, tool)| tool)
+        .filter(|tool| {
+            matches!(
+                tool.name.as_str(),
+                "read" | "list" | "glob" | "grep" | "write" | "edit" | "apply_patch"
+            )
+        })
+        .map(|tool| {
+            64 + tool.name.len() + tool.description.len() + tool.parameters.to_string().len()
+        })
+        .sum();
+    assert!(
+        file_schema_bytes.div_ceil(4) <= 1024,
+        "{file_schema_bytes} bytes"
+    );
 }
 
 #[test]
@@ -1308,5 +1323,35 @@ async fn edit_reports_ambiguity_and_preserves_line_endings() {
     assert_eq!(
         fs::read_to_string(&path).unwrap(),
         "start\n  done\r\n  last\r\nstop\r\n"
+    );
+}
+
+#[tokio::test]
+async fn edit_keeps_crlf_around_whitespace_and_exact_ranges() {
+    let fixture = tempfile::tempdir().unwrap();
+    let path = fixture.path().join("source");
+    let registry = Arc::new(registry(fixture.path(), Some(Preset::Workspace), &[]));
+    fs::write(&path, "start\r\n\told  \r\n  next\r\nstop\r\n").unwrap();
+    call(
+        &registry,
+        "edit",
+        json!({"path":"source","old_text":"old\nnext\n","new_text":"  updated\n  next\n"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "start\r\n  updated\r\n  next\r\nstop\r\n"
+    );
+    call(
+        &registry,
+        "edit",
+        json!({"path":"source","old_text":"\r\n  updated\r\n  next\r\n","new_text":"\n  done\n"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "start\r\n  done\r\nstop\r\n"
     );
 }

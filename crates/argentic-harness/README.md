@@ -225,24 +225,37 @@ relative `path`. The directory tools default to the root.
 - `read` opens a UTF-8 file. Use the one-based `offset` and the line `limit`
   to read a section. Lines have number and tab prefixes by default. Set
   `line_numbers: false` for plain text. Image and binary files return a
-  notice. A text file over 8 MiB returns its readable prefix.
+  notice. Read only examines the first 8 MiB. An offset beyond that prefix
+  returns a notice without file text.
 - `list` lists the immediate entries of a directory. `glob` searches
   recursively with a `pattern` relative to the directory, such as `**/*.rs`.
 - `grep` searches file contents with a regular expression. Use `include`
-  and `exclude` to filter by glob. Globs without a slash match basenames.
-  Globs with a slash match paths relative to `path`. Use `ignore_case: true`
+  and `exclude` to filter by glob. Filters without a slash match basenames.
+  Filters with a slash match paths relative to `path`. Use `ignore_case: true`
   for case-insensitive matching and `context` for up to 20 lines on each
   side of a match. Matches use `path:line:text` and context uses
   `path:line-text`. Results are sorted by path and line. Binary files are
   skipped and still count toward the byte budget for the bytes read.
 
-Directory searches use nested `.ignore` and `.gitignore` rules and the
-repository's `.git/info/exclude` when it is inside the admitted root. They
-skip hidden entries and common build directories by default. Set
-`include_ignored: true` to include them. Use `path` to search an ignored
-directory directly. Git metadata stored outside an admitted root, as with
-linked worktrees, is outside the search. Read policy applies to the walk
-and to ignore files used as filter input.
+Tool globs use `/` as the separator and backslash to escape the next
+character on every platform. `*` stays within a path component, `**` can
+cross directories, and a `**/` component can match zero directories.
+Brackets, braces and question marks are literal, so `app/[id]/*.tsx`
+matches files in the `[id]` directory.
+
+Directory searches use nested `.ignore` rules. Within an admitted Git
+repository they also use `.gitignore` and the repository's `.git/info/exclude`.
+A nested repository starts a new scope for Git rules. `glob` and `grep` skip
+hidden entries by default. `list` shows readable dotfiles unless an ignore
+rule hides them. Build directories follow the same rules as other
+directories. Set `include_ignored: true` to bypass these filters, or set
+`path` to start a search that uses only the ignore rules at and below that
+directory. Git metadata outside an admitted root, as with linked worktrees,
+is outside the search.
+
+Searches skip an ignore file if it exceeds 64 KiB, 256 rules, or 1 KiB per
+rule, or would put the scan over 1 MiB or 1,024 rules. They report skipped
+rule files. A separate matching budget can stop a scan with partial results.
 
 File output is limited to 2,000 lines and 50 KiB per page. For the next
 page, pass `next_cursor` as `cursor` with the same query. You can change
@@ -278,6 +291,10 @@ action from a reviewer the current policy accepts. The lease lasts through
 file I/O and publication. List, glob and grep check each discovered path
 against the policy held by the lease. A patch validates its whole plan
 before changing files.
+
+Read policy also applies to files used as ignore input. A caller can infer
+patterns from `.git/info/exclude` by probing which paths searches omit. Deny
+read access to `.git/info/exclude` in the policy to disable that filter.
 An I/O failure during publication can leave some files changed, and the reply
 reports the applied paths and the path at which publication stopped, with each
 root identified by its index. The same report applies to shell publication.

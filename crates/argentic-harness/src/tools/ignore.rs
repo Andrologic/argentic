@@ -4,7 +4,7 @@ use std::{
 };
 
 use ::ignore::{
-    gitignore::{Gitignore, GitignoreBuilder},
+    gitignore::{Gitignore, GitignoreBuilder, Glob},
     Match,
 };
 
@@ -14,12 +14,22 @@ use super::{
 
 const MAX_RULE_FILE_BYTES: usize = 64 * 1024;
 const MAX_RULE_BYTES: usize = 1024 * 1024;
+const MAX_RULE_LENGTH: usize = 1024;
+const MAX_RULES_PER_FILE: usize = 256;
+const MAX_RULES_PER_SCAN: usize = 1024;
+const MAX_MATCH_WORK: usize = 64 * 1024 * 1024;
+
+struct RuleMatcher {
+    matcher: Gitignore,
+    pattern_bytes: usize,
+}
 
 pub(super) struct DirectoryRules {
-    ignore: Option<Gitignore>,
-    git: Option<Gitignore>,
-    exclude: Option<Gitignore>,
+    ignore: Option<RuleMatcher>,
+    git: Option<RuleMatcher>,
+    exclude: Option<RuleMatcher>,
     repository: bool,
+    pub in_repository: bool,
 }
 
 pub(super) struct IgnoreFiles<'a> {
@@ -28,6 +38,8 @@ pub(super) struct IgnoreFiles<'a> {
     policy: &'a DispatchPolicy,
     cancel: &'a CancellationToken,
     bytes: usize,
+    rules: usize,
+    match_work: usize,
     pub skipped: usize,
 }
 
@@ -44,18 +56,26 @@ impl<'a> IgnoreFiles<'a> {
             policy,
             cancel,
             bytes: 0,
+            rules: 0,
+            match_work: MAX_MATCH_WORK,
             skipped: 0,
         }
     }
 
-    pub fn load(&mut self, directory: &Path) -> io::Result<DirectoryRules> {
+    pub fn is_repository(&self, directory: &Path) -> bool {
         let git_dir = directory.join(".git");
-        let repository = self.metadata_allowed(&git_dir)
+        self.metadata_allowed(&git_dir)
             && self
                 .root
                 .directory
                 .symlink_metadata(&git_dir)
-                .is_ok_and(|meta| meta.is_dir() || meta.is_file());
+                .is_ok_and(|meta| meta.is_dir() || meta.is_file())
+    }
+
+    pub fn load(&mut self, directory: &Path, in_repository: bool) -> io::Result<DirectoryRules> {
+        let repository = self.is_repository(directory);
+        let in_repository = in_repository || repository;
+        let git_dir = directory.join(".git");
         let exclude = if repository
             && self.metadata_allowed(&git_dir.join("info"))
             && self.metadata_allowed(&git_dir.join("info/exclude"))
@@ -68,13 +88,18 @@ impl<'a> IgnoreFiles<'a> {
         };
         Ok(DirectoryRules {
             ignore: self.local(directory, ".ignore")?,
-            git: self.local(directory, ".gitignore")?,
+            git: if in_repository {
+                self.local(directory, ".gitignore")?
+            } else {
+                None
+            },
             exclude,
             repository,
+            in_repository,
         })
     }
 
-    fn local(&mut self, directory: &Path, name: &str) -> io::Result<Option<Gitignore>> {
+    fn local(&mut self, directory: &Path, name: &str) -> io::Result<Option<RuleMatcher>> {
         let file = directory.join(name);
         if self.registry.live_path_effect(
             self.policy,
@@ -97,7 +122,7 @@ impl<'a> IgnoreFiles<'a> {
             })
     }
 
-    fn matcher(&mut self, directory: &Path, file: &Path) -> io::Result<Option<Gitignore>> {
+    fn matcher(&mut self, directory: &Path, file: &Path) -> io::Result<Option<RuleMatcher>> {
         check_cancel(self.cancel)?;
         let Ok(handle) = confined::file(&self.root.directory, file) else {
             return Ok(None);
@@ -121,57 +146,88 @@ impl<'a> IgnoreFiles<'a> {
             return Ok(None);
         }
         let text = String::from_utf8_lossy(&bytes);
+        let lines = || {
+            text.trim_start_matches('\u{feff}')
+                .lines()
+                .filter(|line| !line.starts_with('#') && !line.trim_end().is_empty())
+        };
+        let count = lines().count();
+        if count > MAX_RULES_PER_FILE
+            || count > MAX_RULES_PER_SCAN - self.rules
+            || lines().any(|line| line.len() > MAX_RULE_LENGTH)
+        {
+            self.skipped += 1;
+            return Ok(None);
+        }
+        self.rules += count;
         let mut builder = GitignoreBuilder::new(self.root.path.join(directory));
-        for line in text.trim_start_matches('\u{feff}').lines() {
+        let mut pattern_bytes = 0;
+        for line in lines() {
             check_cancel(self.cancel)?;
             // Like ripgrep, keep the valid rules in a partially malformed file.
-            let _ = builder.add_line(None, line);
+            if builder.add_line(None, line).is_ok() {
+                pattern_bytes += line.len() + 8;
+            }
         }
-        Ok(builder.build().ok().filter(|matcher| !matcher.is_empty()))
+        match builder.build() {
+            Ok(matcher) if matcher.is_empty() => Ok(None),
+            Ok(matcher) => Ok(Some(RuleMatcher {
+                matcher,
+                pattern_bytes,
+            })),
+            Err(_) => {
+                self.skipped += 1;
+                Ok(None)
+            }
+        }
     }
-}
 
-pub(super) fn ignored<'a>(
-    rules: impl DoubleEndedIterator<Item = &'a DirectoryRules> + Clone,
-    path: &Path,
-    name: &str,
-    is_dir: bool,
-) -> bool {
-    // ripgrep gives .ignore higher priority at every depth, followed by
-    // .gitignore and then info/exclude. Closest rules win within each source.
-    let mut exclude = Match::None;
-    for rule in rules.clone().rev() {
-        if let Some(result) = rule
-            .ignore
-            .as_ref()
-            .map(|matcher| matcher.matched(path, is_dir))
-        {
+    fn matched<'m>(
+        &mut self,
+        rule: Option<&'m RuleMatcher>,
+        path: &Path,
+        is_dir: bool,
+    ) -> Option<Match<&'m Glob>> {
+        let Some(rule) = rule else {
+            return Some(Match::None);
+        };
+        // Bound regex-set work by charging both pattern and candidate size.
+        let relative = path.strip_prefix(rule.matcher.path()).unwrap_or(path);
+        let work = rule
+            .pattern_bytes
+            .saturating_mul(relative.as_os_str().len() + 1);
+        self.match_work = self.match_work.checked_sub(work)?;
+        Some(rule.matcher.matched(path, is_dir))
+    }
+
+    /// None means the scan cannot evaluate another rule within its work budget.
+    pub fn ignored(
+        &mut self,
+        rules: &[DirectoryRules],
+        path: &Path,
+        is_dir: bool,
+        hidden: bool,
+    ) -> Option<bool> {
+        // Closest rules win within each source. .ignore precedes Git rules.
+        for rule in rules.iter().rev() {
+            let result = self.matched(rule.ignore.as_ref(), path, is_dir)?;
             if !result.is_none() {
-                return result.is_ignore();
+                return Some(result.is_ignore());
             }
         }
-    }
-    for rule in rules.rev() {
-        if let Some(result) = rule
-            .git
-            .as_ref()
-            .map(|matcher| matcher.matched(path, is_dir))
-        {
+        for rule in rules.iter().rev() {
+            let result = self.matched(rule.git.as_ref(), path, is_dir)?;
             if !result.is_none() {
-                return result.is_ignore();
+                return Some(result.is_ignore());
+            }
+            if rule.repository {
+                let result = self.matched(rule.exclude.as_ref(), path, is_dir)?;
+                if !result.is_none() {
+                    return Some(result.is_ignore());
+                }
+                break;
             }
         }
-        if rule.repository {
-            exclude = rule
-                .exclude
-                .as_ref()
-                .map_or(Match::None, |matcher| matcher.matched(path, is_dir));
-            break;
-        }
+        Some(hidden)
     }
-    if !exclude.is_none() {
-        return exclude.is_ignore();
-    }
-    name.starts_with('.')
-        || (is_dir && matches!(name, "target" | "node_modules" | "dist" | "build"))
 }

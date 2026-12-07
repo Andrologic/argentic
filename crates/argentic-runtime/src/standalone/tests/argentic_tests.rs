@@ -2812,7 +2812,7 @@ async fn resumed_work_keeps_its_current_reference_during_compaction() {
             "text/event-stream",
         );
     };
-    send_turn(first, "old turn to summarize", 4000);
+    send_turn(first, "old turn to summarize", 7000);
     let second = server.next().await;
     assert!(second.body["tools"].is_array());
     send_turn(second, "recent turn to keep", 14_000);
@@ -6141,7 +6141,7 @@ async fn argentic_review_reserves_and_charges_shared_tokens() {
             let reply = json!({"choices":[{"index":0,"delta":{"content":"{\"verdict\":\"DENY\"}"},"finish_reason":"stop"}]});
             send_with_usage(review, format!("data: {reply}\n\ndata: [DONE]\n\n"), 200);
             let read = Request::tool_response("list", json!({}));
-            let remaining = 2200;
+            let remaining = 1650;
             send_with_usage(server.next().await, read, 8192 - 20 - 200 - remaining);
             let next = server.next().await;
             assert_eq!(next.body["model"], "gpt-5.5");

@@ -297,18 +297,27 @@ async fn read_returns_line_ranges_and_binary_notices() {
     assert!(page.text.starts_with("1\tlarge text sample"));
     assert!(page.text.contains("8 MiB file limit"));
     assert!(page.next_cursor.is_some());
+    let page = tool(&registry, "read", json!({"path":"large","offset":470_000}))
+        .await
+        .unwrap();
+    assert_eq!(
+        page.text.trim(),
+        "[Read offset is past the 8 MiB file limit.]"
+    );
+    assert!(page.next_cursor.is_none());
 }
 
 #[tokio::test]
 async fn search_ignore_precedence_and_policy_match_on_all_directory_tools() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    for folder in [".git/info", ".next", "src", "target"] {
+    for folder in [".git/info", ".github", ".next", "src", "target"] {
         std::fs::create_dir_all(root.join(folder)).unwrap();
     }
     for path in [
         "top.rs",
         ".dot.rs",
+        ".env.example",
         ".next/hidden.rs",
         "target/build.rs",
         "ignored.rs",
@@ -343,13 +352,17 @@ async fn search_ignore_precedence_and_policy_match_on_all_directory_tools() {
     };
     let registry = registry(root, std::slice::from_ref(&deny));
     let list = tool(&registry, "list", json!({})).await.unwrap();
-    assert_eq!(list.text, ".dot.rs\nsrc\nsubtree-only.rs\ntop.rs\n");
+    assert_eq!(
+        list.text,
+        ".dot.rs\n.env.example\n.github\n.gitignore\n.ignore\n.next\nsrc\nsubtree-only.rs\ntarget\ntop.rs\n"
+    );
     let expected = [
         ".dot.rs",
         "src/default.rs",
         "src/keep.rs",
         "src/local.rs",
         "subtree-only.rs",
+        "target/build.rs",
         "top.rs",
     ];
     let glob = tool(&registry, "glob", json!({"pattern":"**/*.rs"}))
@@ -369,7 +382,15 @@ async fn search_ignore_precedence_and_policy_match_on_all_directory_tools() {
     let nested = tool(&registry, "glob", json!({"path":"src","pattern":"*.rs"}))
         .await
         .unwrap();
-    assert_eq!(nested.text.lines().collect::<Vec<_>>(), &expected[1..4]);
+    assert_eq!(
+        nested.text.lines().collect::<Vec<_>>(),
+        [
+            "src/default.rs",
+            "src/keep.rs",
+            "src/local.rs",
+            "src/overridden.rs"
+        ],
+    );
 
     for (name, pattern) in [("list", ""), ("glob", "**"), ("grep", "needle")] {
         let args = if name == "list" {
@@ -395,13 +416,141 @@ async fn search_ignore_precedence_and_policy_match_on_all_directory_tools() {
                 pattern: Some(".git/info/exclude".into()),
                 effect: Effect::Deny,
             },
+            ReadRule {
+                pattern: Some(".gitignore".into()),
+                effect: Effect::Deny,
+            },
         ],
     );
-    assert!(tool(&restricted, "list", json!({}))
+    let text = tool(&restricted, "list", json!({})).await.unwrap().text;
+    assert!(text.contains("excluded.rs") && text.contains("ignored.rs"));
+    assert!(!text.contains(".gitignore"));
+}
+
+#[tokio::test]
+async fn search_limits_git_rules_to_the_current_repository() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for path in ["outer/.git/info", "outer/inner/.git/info"] {
+        std::fs::create_dir_all(root.join(path)).unwrap();
+    }
+    for (path, text) in [
+        (".gitignore", "*.rs\n"),
+        ("outside.rs", "text"),
+        ("outer/.gitignore", "outer.rs\n"),
+        ("outer/.git/info/exclude", "outer-exclude.rs\n"),
+        ("outer/outer.rs", "text"),
+        ("outer/outer-exclude.rs", "text"),
+        ("outer/inner/.gitignore", "inner.rs\n"),
+        ("outer/inner/.git/info/exclude", "inner-exclude.rs\n"),
+        ("outer/inner/inner.rs", "text"),
+        ("outer/inner/inner-exclude.rs", "text"),
+        ("outer/inner/outer.rs", "text"),
+        ("outer/inner/outer-exclude.rs", "text"),
+    ] {
+        std::fs::write(root.join(path), text).unwrap();
+    }
+    let registry = registry(root, &[]);
+    let search = tool(&registry, "glob", json!({"pattern":"**/*.rs"}))
         .await
-        .unwrap()
-        .text
-        .contains("excluded.rs"));
+        .unwrap();
+    assert_eq!(
+        search.text,
+        "outer/inner/outer-exclude.rs\nouter/inner/outer.rs\noutside.rs\n"
+    );
+}
+
+#[tokio::test]
+async fn explicit_search_root_uses_its_own_ignore_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for folder in [".git", "target/sub"] {
+        std::fs::create_dir_all(root.join(folder)).unwrap();
+    }
+    for (path, text) in [
+        (".gitignore", "target/**\n"),
+        ("target/.gitignore", "local.rs\n"),
+        ("target/sub/local.rs", "text"),
+        ("target/sub/wanted.rs", "text"),
+    ] {
+        std::fs::write(root.join(path), text).unwrap();
+    }
+    let registry = registry(root, &[]);
+    let all = tool(&registry, "glob", json!({"pattern":"**/*.rs"}))
+        .await
+        .unwrap();
+    assert!(all.text.is_empty());
+    let targeted = tool(
+        &registry,
+        "glob",
+        json!({"path":"target","pattern":"**/*.rs"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(targeted.text, "target/sub/wanted.rs\n");
+}
+
+#[tokio::test]
+async fn search_bounds_large_ignore_sets_and_matching_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let rule_file = |count| {
+        (0..count)
+            .map(|i| format!("**/a{i}*b*c*d*e*f*g*h*\n"))
+            .collect::<String>()
+    };
+    std::fs::write(root.join(".ignore"), rule_file(2500)).unwrap();
+    let mut folder = root.to_path_buf();
+    for _ in 0..5 {
+        folder.push("subdirectory");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join(".ignore"), rule_file(256)).unwrap();
+    }
+    for i in 0..1000 {
+        std::fs::write(folder.join(format!("a{i}abcdefgh-candidate.rs")), "").unwrap();
+    }
+    let registry = registry(root, &[]);
+    let start = std::time::Instant::now();
+    let page = tool(&registry, "glob", json!({"pattern":"**/*.rs"}))
+        .await
+        .unwrap();
+    assert!(
+        page.text.contains("2 ignore rule file(s) skipped"),
+        "{}",
+        page.text
+    );
+    assert!(
+        page.text.contains("ignore rule matching limit"),
+        "{}",
+        page.text
+    );
+    let elapsed = start.elapsed();
+    assert!(elapsed < std::time::Duration::from_secs(8), "{elapsed:?}");
+}
+
+#[tokio::test]
+async fn glob_and_grep_accept_literal_bracket_paths_and_escapes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for folder in ["app/[id]", "app/i"] {
+        std::fs::create_dir_all(root.join(folder)).unwrap();
+        std::fs::write(root.join(folder).join("page.tsx"), "text\n").unwrap();
+    }
+    let registry = registry(root, &[]);
+    for pattern in ["app/[id]/*.tsx", r"app/\[id\]/*.tsx"] {
+        let glob = tool(&registry, "glob", json!({"pattern":pattern}))
+            .await
+            .unwrap();
+        assert_eq!(glob.text, "app/[id]/page.tsx\n");
+        let grep = tool(
+            &registry,
+            "grep",
+            json!({"pattern":"text","include":pattern}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(grep.text, "app/[id]/page.tsx:1:text\n");
+    }
 }
 
 #[cfg(unix)]

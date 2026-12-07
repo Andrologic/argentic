@@ -37,7 +37,7 @@ use serde_json::{json, Value};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::{
-    policy::{slash_path, Action, Effect, PathGlob, Policy, ReadPolicy, Zone},
+    policy::{slash_path, Action, Effect, Policy, ReadPolicy, Zone},
     providers::{ToolCall, ToolDefinition},
 };
 
@@ -112,43 +112,49 @@ impl Toolbox {
         let mut definitions = vec![
             file_tool(
                 "read",
-                "Read a UTF-8 text file with one-based line numbers. Use offset and limit for a specific section. Omit the line prefixes from edit text. Images and binary files return a notice.",
+                "Read UTF-8 text up to 8 MiB.",
                 &["path"],
                 json!({
-                    "path": file_path_property("File path relative to the selected root."),
-                    "offset": {"type":"integer","minimum":1,"description":"First line to read, starting at 1. Defaults to 1."},
-                    "line_numbers": {"type":"boolean","description":"Show a line number and tab before each line. Defaults to true. Use false for plain text."}
+                    "path": {"type":"string","description":"Root-relative file."},
+                    "offset": {"type":"integer","minimum":1,"description":"First line (1 by default)."},
+                    "line_numbers": {"type":"boolean","description":"Prefix line numbers (default true)."}
                 }),
-                Some("Maximum file lines per page. Defaults to 2000. Long pages also stop at the byte limit."),
+                true,
             ),
             file_tool(
                 "list",
-                "List the immediate readable files and directories at path. Use this to orient yourself before searching recursively.",
+                "List immediate readable entries.",
                 &[],
                 directory_properties(),
-                Some("Maximum paths per page. Defaults to 2000."),
+                true,
             ),
             file_tool(
                 "glob",
-                "Find readable paths by filename or extension without opening those files. Results are sorted by path.",
+                r"Find paths. * stays within a component, ** spans directories, \ escapes, and brackets, braces and ? are literal.",
                 &["pattern"],
-                with_properties(directory_properties(), json!({
-                    "pattern": {"type":"string","description":"Glob relative to path. Use *.rs for Rust files at this level or **/*.rs to search any depth."}
-                })),
-                Some("Maximum paths per page. Defaults to 2000."),
+                with_properties(
+                    directory_properties(),
+                    json!({
+                        "pattern": {"type":"string","description":"Path-relative glob, e.g. **/*.rs."}
+                    }),
+                ),
+                true,
             ),
             file_tool(
                 "grep",
-                "Search readable UTF-8 files line by line. Returns path:line:text in path and line order. Narrow broad searches with path or include. Binary files are skipped.",
+                "Find UTF-8 lines by regex. Returns path:line:text.",
                 &["pattern"],
-                with_properties(directory_properties(), json!({
-                    "pattern": {"type":"string","description":"Nonempty Rust regular expression, matched against each line separately. Escape regex characters to search for them literally."},
-                    "include": {"type":"string","description":"Only search files matching this glob, for example *.rs at any depth or src/**/*.rs relative to path."},
-                    "exclude": {"type":"string","description":"Skip files matching this glob, for example *.min.js. Takes precedence over include."},
-                    "ignore_case": {"type":"boolean","description":"Match without regard to case. Defaults to false."},
-                    "context": {"type":"integer","minimum":0,"maximum":20,"description":"Lines to show before and after each match, from 0 to 20. Defaults to 0."}
-                })),
-                Some("Maximum result lines per page, including context. Defaults to 2000."),
+                with_properties(
+                    directory_properties(),
+                    json!({
+                        "pattern": {"type":"string","description":"Rust regex, per line."},
+                        "include": {"type":"string","description":"Glob on basename or relative path if it contains /."},
+                        "exclude": {"type":"string","description":"Same glob syntax as include. Overrides include."},
+                        "ignore_case": {"type":"boolean"},
+                        "context": {"type":"integer","minimum":0,"maximum":20,"description":"Lines on each side."}
+                    }),
+                ),
+                true,
             ),
         ];
         definitions.push(ToolDefinition {
@@ -173,29 +179,29 @@ impl Toolbox {
                 "Create or atomically replace a workspace file. Its parent directory must exist.",
                 &["path", "content"],
                 json!({
-                    "path": file_path_property("File to create or replace, relative to the selected root."),
-                    "content": {"type":"string","description":"Complete new file contents. For a local change to an existing file, use edit."}
+                    "path": {"type":"string"},
+                    "content": {"type":"string"}
                 }),
-                None,
+                false,
             ),
             file_tool(
                 "edit",
-                "Atomically replace text in an existing UTF-8 file. Read first and supply enough surrounding text to identify one location. If an exact match is missing, edit can match a unique block of whole lines with different edge whitespace.",
+                "Replace text in a UTF-8 file. If exact matching fails, try unique whole lines with different edge whitespace.",
                 &["path", "old_text", "new_text"],
                 json!({
-                    "path": file_path_property("Existing file to edit, relative to the selected root."),
-                    "old_text": {"type":"string","description":"Nonempty text to replace, without line-number prefixes from read. Include surrounding text if the same snippet appears more than once."},
-                    "new_text": {"type":"string","description":"Replacement text with the indentation you want in the file. Use an empty string to delete the match."},
-                    "replace_all": {"type":"boolean","description":"Replace every exact match. Defaults to false, which requires a unique match. Whitespace-tolerant matching always requires a unique match."}
+                    "path": {"type":"string"},
+                    "old_text": {"type":"string","description":"Text without read's line prefixes."},
+                    "new_text": {"type":"string"},
+                    "replace_all": {"type":"boolean","description":"Replace all exact matches."}
                 }),
-                None,
+                false,
             ),
             file_tool(
                 "apply_patch",
                 "Apply a patch with Begin Patch and End Patch markers and Add File, Update File, Move to, or Delete File sections.",
                 &["patch_text"],
                 json!({"patch_text":{"type":"string"}}),
-                None,
+                false,
             ),
         ]);
         self
@@ -217,14 +223,10 @@ impl Toolbox {
     }
 }
 
-fn file_path_property(description: &str) -> Value {
-    json!({"type":"string","description":description})
-}
-
 fn directory_properties() -> Value {
     json!({
-        "path": file_path_property("Directory relative to the selected root. Defaults to the root (.)."),
-        "include_ignored": {"type":"boolean","description":"Include hidden entries, build directories, and paths ignored by .gitignore, .ignore, or Git's info/exclude. Defaults to false. Read permissions still apply."}
+        "path": {"type":"string","description":"Root-relative directory (default .)."},
+        "include_ignored": {"type":"boolean","description":"Include ignored and hidden paths."}
     })
 }
 
@@ -240,13 +242,12 @@ fn file_tool(
     description: &str,
     required: &[&str],
     mut properties: Value,
-    page_limit: Option<&str>,
+    paginated: bool,
 ) -> ToolDefinition {
-    properties["root"] = json!({"type":"integer","minimum":0,"description":"Zero-based index of the selected workspace root. Defaults to 0."});
-    if let Some(description) = page_limit {
-        properties["cursor"] = json!({"type":"string","description":"Opaque next_cursor from a previous call. Reuse the same query parameters to continue."});
-        properties["limit"] =
-            json!({"type":"integer","minimum":1,"maximum":2000,"description":description});
+    properties["root"] = json!({"type":"integer","minimum":0,"default":0});
+    if paginated {
+        properties["cursor"] = json!({"type":"string","description":"Same query's next_cursor."});
+        properties["limit"] = json!({"type":"integer","minimum":1,"maximum":2000});
     }
     ToolDefinition {
         name: name.into(),
@@ -871,7 +872,9 @@ impl Registry {
                             .nth(offset - 2)
                             .map_or(text.len(), |(index, _)| index + 1)
                     };
-                    let notice = if capped {
+                    let notice = if capped && start == text.len() && offset > 1 {
+                        "[Read offset is past the 8 MiB file limit.]"
+                    } else if capped {
                         "[Read truncated at the 8 MiB file limit.]"
                     } else if start == text.len() && offset > 1 {
                         "[Read offset is past the end of the file.]"
@@ -941,15 +944,14 @@ impl Registry {
         let mut ignore_files = ignore::IgnoreFiles::new(self, root, policy, cancel);
         let mut rules = Vec::new();
         if !include_ignored {
-            let ancestors: Vec<_> = path.ancestors().collect();
-            for parent in ancestors.into_iter().rev() {
-                if parent == path
-                    || self.live_path_effect(policy, root, Action::Read, &root.path.join(parent))
-                        == Effect::Allow
-                {
-                    rules.push(ignore_files.load(parent)?);
-                }
-            }
+            // Explicit search roots inherit Git membership, but start a new
+            // ignore scope so rules like target/** do not hide their contents.
+            let in_repository = path.ancestors().skip(1).any(|parent| {
+                self.live_path_effect(policy, root, Action::Read, &root.path.join(parent))
+                    == Effect::Allow
+                    && ignore_files.is_repository(parent)
+            });
+            rules.push(ignore_files.load(path, in_repository)?);
         }
         let mut results = ScanResults::default();
         let mut entries = 0;
@@ -989,8 +991,16 @@ impl Registry {
             if !kind.is_file() && !kind.is_dir() {
                 continue;
             }
-            if !include_ignored && ignore::ignored(rules.iter(), &absolute, name, kind.is_dir()) {
-                continue;
+            if !include_ignored {
+                let hidden = !matches!(search, Search::List) && name.starts_with('.');
+                match ignore_files.ignored(&rules, &absolute, kind.is_dir(), hidden) {
+                    Some(true) => continue,
+                    Some(false) => {}
+                    None => {
+                        stopped = Some(("ignore rule matching limit", "entry"));
+                        break;
+                    }
+                }
             }
             let display = slash_path(&child).ok_or_else(denied)?;
             let relative = child
@@ -1045,7 +1055,8 @@ impl Registry {
                 } else if let Ok(dir) = confined::directory(&root.directory, &child) {
                     root.verify_location(&child, confined::location(&dir)?)?;
                     if !include_ignored {
-                        rules.push(ignore_files.load(&child)?);
+                        let in_repository = rules.last().is_some_and(|rule| rule.in_repository);
+                        rules.push(ignore_files.load(&child, in_repository)?);
                     }
                     stack.push((child, dir.entries()?, dir));
                 }
@@ -1067,7 +1078,7 @@ impl Registry {
         }
         if ignore_files.skipped > 0 {
             reasons.push(format!(
-                "{} ignore rule file(s) over the rule byte limit skipped",
+                "{} ignore rule file(s) skipped (size, rule count, or complexity limit)",
                 ignore_files.skipped
             ));
         }
@@ -1181,34 +1192,42 @@ fn check_pattern_size(pattern: &str) -> Result<(), String> {
     Ok(())
 }
 
-enum SearchGlob {
-    Standard(globset::GlobMatcher),
-    Legacy(PathGlob),
-}
+struct SearchGlob(regex::Regex);
 
 impl SearchGlob {
     fn compile(pattern: &str) -> Result<Self, String> {
-        // Preserve the original cross-directory meaning of forms like **.rs.
-        if pattern
-            .split('/')
-            .any(|part| part != "**" && part.contains("**"))
-        {
-            return PathGlob::compile(pattern)
-                .map(Self::Legacy)
-                .map_err(|error| error.to_string());
+        let mut expression = String::from(r"(?s)\A");
+        let mut chars = pattern.chars().peekable();
+        let mut component_start = true;
+        while let Some(character) = chars.next() {
+            let literal = match character {
+                '\\' => chars.next().ok_or("Glob ends with an escape")?,
+                '*' => {
+                    if chars.next_if_eq(&'*').is_some() {
+                        if component_start && chars.next_if_eq(&'/').is_some() {
+                            expression.push_str("(?:[^/]+/)*");
+                            continue;
+                        }
+                        expression.push_str(".*");
+                    } else {
+                        expression.push_str("[^/]*");
+                    }
+                    component_start = false;
+                    continue;
+                }
+                literal => literal,
+            };
+            expression.push_str(&regex::escape(&literal.to_string()));
+            component_start = literal == '/';
         }
-        globset::GlobBuilder::new(pattern)
-            .literal_separator(true)
-            .build()
-            .map(|glob| Self::Standard(glob.compile_matcher()))
+        expression.push_str(r"\z");
+        regex::Regex::new(&expression)
+            .map(Self)
             .map_err(|error| error.to_string())
     }
 
     fn matches(&self, path: &str) -> bool {
-        match self {
-            Self::Standard(glob) => glob.is_match(path),
-            Self::Legacy(glob) => glob.matches(path),
-        }
+        self.0.is_match(path)
     }
 }
 

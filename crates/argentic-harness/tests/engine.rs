@@ -497,14 +497,14 @@ async fn compaction_reserves_tokens_for_the_next_agent_request() {
 
     let (_dir, harness) = fixture_with_provider(
         Arc::new(BudgetProvider),
-        json!({"maxTotalTokens":4400,"maxOutputTokens":256,
+        json!({"maxTotalTokens":4750,"maxOutputTokens":256,
             "compaction":{"threshold":0.60,"keepRecentTurns":1}}),
     );
     let mut work = work(true);
     work.messages
         .extend(recorded_tool_turn("old", "x".repeat(3000)));
     work.messages
-        .extend(recorded_tool_turn("recent", "x".repeat(9000)));
+        .extend(recorded_tool_turn("recent", "x".repeat(12_000)));
     let (_, steer) = mpsc::channel(1);
     let report = harness
         .with_context_window(Some(6000))
@@ -545,7 +545,7 @@ async fn compaction_rechecks_the_input_budget_after_summarizing_each_old_range()
         *text = "old ".repeat(3000);
     }
     work.messages.extend(old);
-    let mission = Message::User("mission ".repeat(1050));
+    let mission = Message::User("mission ".repeat(1500));
     work.messages.push(mission.clone());
     let (_, steer) = mpsc::channel(1);
     let report = harness
