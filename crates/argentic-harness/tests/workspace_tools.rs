@@ -222,6 +222,34 @@ async fn opaque_shell_commands_use_the_strictest_shell_rule() {
         "source helper",
         ". helper",
         "exec printf hello",
+        "command printf hello",
+        "builtin printf hello",
+        "env printf hello",
+        "env MODE=test printf hello",
+        "env -i -u MODE MODE=test printf hello",
+        "/usr/bin/env -- printf hello",
+        "timeout 1s printf hello",
+        "nice -n 5 printf hello",
+        "ionice -c 3 printf hello",
+        "nohup printf hello",
+        "stdbuf -oL printf hello",
+        "setsid printf hello",
+        "chronic printf hello",
+        "watch -n 1 printf hello",
+        "sudo -n printf hello",
+        "doas printf hello",
+        "flock lockfile printf hello",
+        "unbuffer printf hello",
+        "script -c 'printf hello' /dev/null",
+        "python -c 'print(1)'",
+        "python3.12 -c 'print(1)'",
+        "perl -e 'print 1'",
+        "ruby -e 'puts 1'",
+        "node -e 'console.log(1)'",
+        "awk 'BEGIN { print 1 }'",
+        "sed -n 'p' memo.txt",
+        "git -c color.ui=never status",
+        "make -f Makefile",
         "xargs printf",
         "find . -exec printf hello {} +",
         "alias greet='printf hello'; greet",
@@ -245,6 +273,7 @@ async fn opaque_shell_commands_use_the_strictest_shell_rule() {
             assert_eq!(policy.shell_effect(command), effect, "{command}");
         }
         assert_eq!(policy.shell_effect("printf hello"), Effect::Allow);
+        assert_eq!(policy.shell_effect("git status"), Effect::Allow);
         let registry = Arc::new(
             Registry::new(&[dir.path().to_owned()], policy, json!({}))
                 .unwrap()

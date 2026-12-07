@@ -86,7 +86,24 @@ fn opaque_command(node: Node<'_>, source: &str) -> bool {
     match name.rsplit('/').next().unwrap_or(name) {
         "eval" | "source" | "." | "exec" | "xargs" | "bash" | "sh" | "dash" | "zsh" | "ksh"
         | "ash" | "alias" | "unalias" | "command" | "builtin" | "enable" | "hash" | "shopt"
-        | "trap" | "time" | "coproc" => true,
+        | "trap" | "time" | "coproc"
+        // These launch another command. The target and even the syntax for
+        // selecting it can depend on options, expansions and the platform.
+        | "env" | "timeout" | "nice" | "ionice" | "nohup" | "stdbuf" | "setsid" | "chronic"
+        | "watch" | "sudo" | "doas" | "flock" | "unbuffer" | "script" | "busybox" | "toybox"
+        // Programs that evaluate code or execute recipes have no Bash AST
+        // for the program that will be run.
+        | "awk" | "gawk" | "mawk" | "nawk" | "sed" | "gsed" | "make" | "gmake" | "node"
+        | "nodejs" | "deno" | "bun" | "lua" | "luajit" | "fish" | "csh" | "tcsh" => true,
+        name if ["python", "pypy", "perl", "ruby", "php", "lua"].iter().any(|prefix| {
+            name.strip_prefix(prefix).is_some_and(|version| {
+                version.bytes().all(|byte| byte.is_ascii_digit() || byte == b'.')
+            })
+        }) => true,
+        "git" => node.child_by_field_name("argument").is_some_and(|argument| {
+            let argument = &source[argument.byte_range()];
+            !plain_word(argument) || argument.starts_with('-')
+        }),
         "find" => {
             let mut cursor = node.walk();
             let opaque = node

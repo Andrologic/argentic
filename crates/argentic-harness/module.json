@@ -71,7 +71,7 @@
       "allow": "harness",
       "ask": "harness",
       "deny": "harness",
-      "note": "Shell rules match the command text, including each subcommand of a compound command, but not programs that a matched command starts. Dynamic command words and shell constructs that indirectly execute commands take the most restrictive explicit shell rule. Shell requires system Bubblewrap and working PID and user namespaces on Linux ARM64 or x86-64, or Seatbelt on macOS ARM64."
+      "note": "Shell rules match the original text of each Bash subcommand. Patterns use text globs, with a final space and * also matching zero arguments. Dynamic command words, known launchers and interpreters take the most restrictive explicit shell deny or ask. Shell matching covers the submitted command, while filesystem and network restrictions apply to all descendants. Shell requires system Bubblewrap and working PID and user namespaces on Linux ARM64 or x86-64, or Seatbelt on macOS ARM64."
     },
     "network": {
       "allow": "sandbox",

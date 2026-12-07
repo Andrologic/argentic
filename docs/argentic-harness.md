@@ -304,8 +304,11 @@ termine le travail avec `PLAN_REJECTED`.
 
 Le Host sélectionne le relecteur dans son catalogue de fournisseurs avec
 `reviewerModel`. Le modèle reçoit l’action exacte, son contexte de politique
-et des extraits bornés de la conversation. Sa réponse JSON est limitée à
-`APPROVE`, `DENY` ou `ESCALATE`. Une erreur, un délai dépassé ou une réponse
+et des extraits bornés de la conversation. La requête prévoit 2 048 jetons
+de sortie et un effort de raisonnement minimal ou faible selon le modèle.
+La réponse doit contenir un seul objet JSON dont le champ `verdict` vaut
+`APPROVE`, `DENY` ou `ESCALATE`. Un bloc de code Markdown et des champs
+supplémentaires sont acceptés. Une erreur, un délai dépassé ou une réponse
 invalide produit un refus. Le Host exige une personne pour les demandes
 `ask` du shell, du réseau via le proxy et de MCP. Il vérifie la politique
 courante avant d’appliquer une acceptation. Après la prise des verrous de
@@ -316,8 +319,9 @@ d’un relecteur habilité. Une personne qui accepte une demande après
 escalade satisfait à l’exigence d’une approbation humaine. Le verrou de
 politique reste actif pendant les lectures et la publication. Les outils
 `list`, `glob` et `grep` appliquent cette politique à chaque chemin
-rencontré. Le journal conserve le verdict et sa provenance. Les arguments bruts transmis au relecteur ne figurent pas
-dans `reviewerDecision`.
+rencontré. Le journal conserve le verdict, sa provenance et le motif d’un
+refus ou d’une escalade. Les arguments bruts transmis au relecteur ne
+figurent pas dans `reviewerDecision`.
 [AgSDL 0.4.0, reviewer](https://github.com/Andrologic/AgSDL/blob/v0.4.0/spec/agents.md#reviewer)
 
 `delegate` applique les plafonds effectifs du parent à l’action de
@@ -346,9 +350,16 @@ leur code.
 
 ### Lot 6
 
-Bubblewrap installe le relais Rust embarqué sur sa racine en lecture seule.
-Le relais écoute sur le loopback privé et relaie les connexions au socket
-Unix du proxy hôte. La fin du namespace ferme les connexions restantes.
+Bubblewrap installe l’exécutable Rust embarqué sur sa racine en lecture seule.
+Avant de lancer Bash, il applique une politique Landlock aux copies de
+travail, aux répertoires temporaires et aux chemins système nécessaires.
+Les montages en lecture seule conservent cet accès. Le harnais détecte
+les droits disponibles selon la version de Landlock. Si le noyau expose
+Landlock et que la configuration échoue, Bash ne démarre pas. Sur un noyau
+sans Landlock, Bubblewrap et seccomp assurent le confinement.
+Lorsque le réseau est autorisé, l’exécutable ouvre le relais TCP sur
+l’interface de loopback privée vers le socket Unix du proxy hôte. La fin
+du namespace ferme les connexions restantes.
 
 Chaque commande reçoit des inodes privés. Linux utilise `FICLONE` quand le
 système de fichiers permet de partager les blocs avec la source. Le repli

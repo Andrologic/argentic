@@ -235,6 +235,20 @@ preset and its zone. When several rules match, the strictest effect wins, in
 the order `deny`, `ask`, `allow`. The registry checks each ceiling separately
 and denies an `ask` without a reviewer.
 
+Shell rules match the original text of each parsed Bash subcommand, including
+its spaces, quoting and redirections. Patterns match the entire text. A `*`
+matches any text, and a final ` *` also matches zero arguments. For example,
+`git push * --force` is a valid pattern. Argentic's module uses AgSDL's text
+matching mode. It rejects invalid Bash syntax.
+
+Dynamic command words, functions, known wrappers like `env` and `timeout`,
+interpreters, and commands such as `make` are opaque. An opaque command
+takes the strictest explicit shell `deny` or `ask` in each policy layer,
+even when the rule's pattern does not match the visible text. Shell rules
+inspect the submitted Bash source. Child processes remain subject to the
+filesystem and network sandbox, which also covers programs started by an
+ordinary command.
+
 The engine can enable `write`, `edit` and `apply_patch` for paths relative to
 the selected root. Edits and patch updates require read and write permission.
 Patch moves also require permission on the destination. Writes use per-file queues
@@ -282,9 +296,12 @@ For `"reviewer": "model"`, set `"reviewerModel": "local/reviewer-model"` at the
 top level of the Host's provider configuration and list `reviewer-model` in
 that provider's `models`. The reviewer receives the exact action and arguments,
 the policy context, the active mission, delivered steer messages and bounded
-excerpts from the recent conversation. It has no tools and must return a JSON
-object such as `{"verdict":"APPROVE"}`. The Host records `APPROVE`, `DENY` or
-`ESCALATE` as a `reviewerDecision` work event.
+excerpts from the recent conversation. It has no tools. The request reserves
+up to 2,048 output tokens and selects minimal or low reasoning effort when
+available. The reply must contain a single JSON object such as
+`{"verdict":"APPROVE"}`. A Markdown code fence and extra fields are accepted.
+The Host records `APPROVE`, `DENY` or `ESCALATE` as a `reviewerDecision` work
+event, with a reason for denial or escalation.
 The Host rechecks policy before delivering an approval and records the final
 outcome as a `reviewerAuthorization` event with the same request ID. Provider
 errors, invalid replies and a 15-second deadline yield denial. Shell, proxy
@@ -320,7 +337,17 @@ Bubblewrap. CI disables the restriction on its disposable runners. Linux
 shells start with a cleared environment, private PID and network namespaces,
 private `/tmp`, `/dev` and `/proc`, and read-only system binaries and libraries.
 They drop capabilities, and seccomp blocks tracing and other privileged
-interfaces.
+interfaces. The filter keeps a deny-list so programs can use ordinary Linux
+syscalls across distributions and libc versions.
+
+The embedded Linux helper adds Landlock restrictions before starting Bash.
+It limits file access to staged roots, private scratch space and required
+system paths. It grants only read access to read-only mounts and allows
+writes to writable staged roots, `/tmp` and the required virtual devices.
+It uses the filesystem rights available on the running kernel. A kernel
+without Landlock, or a build without the embedded helper, uses Bubblewrap
+and seccomp alone for isolated shell commands. If the kernel advertises
+Landlock and applying the policy fails, the shell refuses to start.
 
 macOS ARM64 qualification probes `sandbox-exec`. The generated Seatbelt profile
 exposes staged roots, private scratch space and required system files. Executable paths are limited to Bash and

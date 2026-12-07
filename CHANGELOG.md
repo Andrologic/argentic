@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Argentic applies conservative shell deny and ask decisions to known
+  command wrappers and interpreters. Linux adds Landlock to Bubblewrap and
+  seccomp when available. The HTTP proxy strips each named hop-by-hop header
+  independently.
+- Argentic model review requests use a larger output budget and low or
+  minimal reasoning effort where supported. They accept one fenced JSON
+  verdict and record actionable denial reasons in work events.
 - An Argentic agent whose visible text makes the work stop (for example
   `OUTPUT_LIMIT` when the work journal is full) now ends its provider attempt
   at once. The tool calls of that response no longer run.

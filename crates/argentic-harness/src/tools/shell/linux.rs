@@ -187,15 +187,11 @@ fn run_inner(
     cancel: &CancellationToken,
 ) -> io::Result<String> {
     super::super::check_cancel(cancel)?;
-    let relay_binary = socket
-        .map(|_| {
-            RELAY.ok_or_else(|| {
-                io::Error::other(
-                    "The shell network relay was unavailable at build time. Install a C linker and target libc development files, then run `cargo clean -p argentic-harness` and rebuild Argentic.",
-                )
-            })
-        })
-        .transpose()?;
+    if socket.is_some() && RELAY.is_none() {
+        return Err(io::Error::other(
+            "The shell network relay was unavailable at build time. Install a C linker and target libc development files, then run `cargo clean -p argentic-harness` and rebuild Argentic.",
+        ));
+    }
     let mut budgets = mounts
         .iter()
         .filter(|(_, write)| *write)
@@ -206,7 +202,7 @@ fn run_inner(
     let (mut info, info_writer) = io::pipe()?;
     let (gate_reader, mut gate) = io::pipe()?;
     nonblocking(info.as_raw_fd())?;
-    let relay = relay_binary
+    let relay = RELAY
         .map(|bytes| -> io::Result<File> {
             let mut file = tempfile::tempfile()?;
             file.write_all(bytes)?;
@@ -243,14 +239,19 @@ fn run_inner(
     ]);
     // Explicit execution prerequisites. Hosts may not place application data
     // or secrets in these system directories.
+    let mut read_only = vec!["/dev".into(), "/proc".into()];
+    let mut writable = vec!["/tmp".into()];
     for &system in super::RUNTIME_DIRS.iter().chain(&[super::LOADER_CACHE]) {
         child.args(["--ro-bind-try", system, system]);
+        read_only.push(system.into());
     }
-    if let (Some(socket), Some(relay_fd)) = (socket, relay_fd) {
+    if let Some(relay_fd) = relay_fd {
         child
             .args(["--perms", "0555", "--file"])
             .arg(relay_fd.to_string())
             .arg("/run/argentic-shell-relay");
+    }
+    if let Some(socket) = socket {
         child
             .args(["--ro-bind"])
             .arg(socket)
@@ -260,10 +261,12 @@ fn run_inner(
                 .arg("--ro-bind")
                 .arg(bundle)
                 .arg("/run/argentic-ca.pem");
+            read_only.push("/run/argentic-ca.pem".into());
         }
         for &(system, _) in super::NETWORK_MOUNTS {
             if let Ok(source) = fs::canonicalize(system) {
                 child.arg("--ro-bind").arg(source).arg(system);
+                read_only.push(system.into());
             }
         }
     }
@@ -276,7 +279,12 @@ fn run_inner(
         child
             .arg(if *write { "--bind" } else { "--ro-bind" })
             .arg(path)
-            .arg(destination);
+            .arg(&destination);
+        if *write {
+            writable.push(destination);
+        } else {
+            read_only.push(destination);
+        }
     }
     child.args([
         "--remount-ro",
@@ -306,8 +314,16 @@ fn run_inner(
         child.arg(name).arg(fd.to_string());
     }
     child.arg("--");
-    if socket.is_some() {
-        child.args(["/run/argentic-shell-relay", &RELAY_PORT.to_string()]);
+    if relay_fd.is_some() {
+        let port = if socket.is_some() { RELAY_PORT } else { 0 };
+        child.args(["/run/argentic-shell-relay", &port.to_string()]);
+        for path in read_only {
+            child.args(["--read-only", &path]);
+        }
+        for path in writable {
+            child.args(["--writable", &path]);
+        }
+        child.arg("--");
     }
     child.args(super::BASH_ARGS).arg(command);
     // Only the execution child gets these descriptors. Ambient host fds stay

@@ -1,9 +1,13 @@
 //! Standalone Linux helper embedded by build.rs. The host mounts it read-only
 //! and runs it as PID 1 so exiting also terminates outstanding proxy streams.
-#![cfg(target_os = "linux")]
+#![cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
 
 use std::{
     env,
+    ffi::OsStr,
     io::{self, Read, Write},
     net::{Ipv4Addr, Shutdown, TcpListener, TcpStream},
     os::{
@@ -14,6 +18,8 @@ use std::{
     sync::Arc,
     thread,
 };
+
+mod landlock;
 
 const POLLIN: i16 = 0x001;
 const POLLOUT: i16 = 0x004;
@@ -197,7 +203,29 @@ fn main() -> io::Result<()> {
         .next()
         .and_then(|port| port.to_str()?.parse::<u16>().ok())
         .ok_or(io::ErrorKind::InvalidInput)?;
+    let mut read_only = Vec::new();
+    let mut writable = Vec::new();
+    loop {
+        let flag = args.next().ok_or(io::ErrorKind::InvalidInput)?;
+        let paths = match flag.to_str() {
+            Some("--") => break,
+            Some("--read-only") => &mut read_only,
+            Some("--writable") => &mut writable,
+            _ => return Err(io::ErrorKind::InvalidInput.into()),
+        };
+        paths.push(args.next().ok_or(io::ErrorKind::InvalidInput)?);
+    }
     let program = args.next().ok_or(io::ErrorKind::InvalidInput)?;
+    landlock::restrict(&read_only, &writable).map_err(|error| {
+        io::Error::other(format!("Cannot apply shell Landlock policy: {error}"))
+    })?;
+    if port != 0 {
+        start_relay(port)?;
+    }
+    run_shell(&program, args)
+}
+
+fn start_relay(port: u16) -> io::Result<()> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
     thread::Builder::new().spawn(move || {
         let active = Arc::new(());
@@ -211,6 +239,10 @@ fn main() -> io::Result<()> {
             }
         }
     })?;
+    Ok(())
+}
+
+fn run_shell(program: &OsStr, args: impl Iterator<Item = std::ffi::OsString>) -> io::Result<()> {
     let shell = Command::new(program).args(args).spawn()?;
     let status = wait_for_shell(shell.id())?;
     process::exit(

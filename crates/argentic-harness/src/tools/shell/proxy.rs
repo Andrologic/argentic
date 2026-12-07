@@ -831,9 +831,8 @@ fn strip_hop_headers(headers: &mut HeaderMap) {
     let named: Vec<_> = headers
         .get_all(header::CONNECTION)
         .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(','))
-        .filter_map(|name| header::HeaderName::from_bytes(name.trim().as_bytes()).ok())
+        .flat_map(|value| value.as_bytes().split(|&byte| byte == b','))
+        .filter_map(|name| header::HeaderName::from_bytes(name.trim_ascii()).ok())
         .collect();
     // Content-Length is end-to-end framing and Hyper has already validated
     // it. Never allow Connection to remove framing from a streaming body.
@@ -1200,5 +1199,24 @@ mod tests {
         assert!(!excluded_address(loopback, 18999, None));
         assert!(excluded_address(loopback, 18999, Some(18999)));
         assert!(!excluded_address(loopback, 18998, Some(18999)));
+    }
+
+    #[test]
+    fn strips_connection_headers_independently_of_other_options() {
+        let mut headers = HeaderMap::new();
+        headers.append(
+            header::CONNECTION,
+            HeaderValue::from_bytes(b"x-local, \xff").unwrap(),
+        );
+        headers.append(
+            header::CONNECTION,
+            HeaderValue::from_static("x-other, content-length"),
+        );
+        headers.insert("x-local", HeaderValue::from_static("one hop"));
+        headers.insert("x-other", HeaderValue::from_static("one hop"));
+        headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
+        strip_hop_headers(&mut headers);
+        assert_eq!(headers.len(), 1);
+        assert_eq!(headers[header::CONTENT_LENGTH], "0");
     }
 }
