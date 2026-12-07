@@ -744,8 +744,7 @@ fn wait_for_terminal_targets(targets: &[UnixProcessTarget]) -> io::Result<()> {
 #[cfg(windows)]
 fn resume_child_process(child: &tokio::process::Child) -> io::Result<()> {
     let Some(process_handle) = child.raw_handle() else {
-        return Err(io::Error::new(
-            io::ErrorKind::Other,
+        return Err(io::Error::other(
             "tokio child did not expose a raw process handle",
         ));
     };
@@ -2295,8 +2294,7 @@ fn attach_child_to_job_object(child: &tokio::process::Child) -> io::Result<JobOb
             return Err(io::Error::last_os_error());
         }
         let Some(process_handle) = child.raw_handle() else {
-            return Err(io::Error::new(
-                io::ErrorKind::Other,
+            return Err(io::Error::other(
                 "tokio child did not expose a raw process handle",
             ));
         };
@@ -2491,6 +2489,7 @@ mod tests {
     async fn terminal_termination_ignores_a_recycled_group_id() {
         use portable_pty::{native_pty_system, CommandBuilder, PtySize};
         use std::{process::Stdio, time::Duration};
+        use tokio::io::{AsyncBufReadExt, BufReader};
 
         let tree = super::TerminalProcessTree::new().unwrap();
         let pair = native_pty_system().openpty(PtySize::default()).unwrap();
@@ -2508,12 +2507,20 @@ mod tests {
         // A new child stands in for an unrelated process that acquired the
         // retired PTY leader's numeric PID and process group.
         let mut replacement = tokio::process::Command::new("/bin/sh")
-            .args(["-c", "read value"])
+            .args(["-c", "echo ready; read value"])
             .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
             .process_group(0)
             .kill_on_drop(true)
             .spawn()
             .unwrap();
+        let mut stdout = BufReader::new(replacement.stdout.take().unwrap());
+        let mut ready = String::new();
+        tokio::time::timeout(Duration::from_secs(10), stdout.read_line(&mut ready))
+            .await
+            .expect("replacement process did not report readiness")
+            .unwrap();
+        assert_eq!(ready, "ready\n");
         let (targets, error) = super::suspend_unix_process_tree(
             replacement.id(),
             &tree.containment_id,
@@ -2527,7 +2534,8 @@ mod tests {
         assert!(error.unwrap().to_string().contains("group ownership"));
         assert!(
             targets.is_empty(),
-            "stale group ID selected an unrelated child"
+            "stale group ID selected an unrelated child ({} targets)",
+            targets.len()
         );
     }
 

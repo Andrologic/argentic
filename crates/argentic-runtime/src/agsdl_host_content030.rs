@@ -216,7 +216,7 @@ impl Sources030 {
             .map_err(content_error)?;
         let mut sources = Self::from_context(
             context,
-            serde_json::from_str(&capture.authored_source)?,
+            argentic_core::durable_json::value(&capture.authored_source)?,
             root,
             private,
         )?;

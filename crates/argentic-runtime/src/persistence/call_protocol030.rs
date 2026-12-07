@@ -12,13 +12,13 @@ use super::{
     validate_json, Result,
 };
 use crate::agsdl_host_calls030::{CallAuthority030, CallEvent030, JoinedCall030, PreparedCall030};
+use argentic_core::durable_json;
 use serde::{Deserialize, Serialize};
-use serde_json::{value::RawValue, Value};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sqlx::{Row, SqliteConnection};
 use std::collections::BTreeMap;
 
-type Object = BTreeMap<String, Box<RawValue>>;
 pub(crate) fn is_remote_mcp_call(document: &Value, step: &Value) -> bool {
     step["type"] == "call"
         && step["mcp"]["server"]
@@ -27,7 +27,7 @@ pub(crate) fn is_remote_mcp_call(document: &Value, step: &Value) -> bool {
 }
 
 fn clock_failure(attempt: &CallAttempt030) -> Result<CallResult030> {
-    let declaration: Object = serde_json::from_str(attempt.declaration_json())?;
+    let declaration = durable_json::object(attempt.declaration_json())?;
     Ok(CallResult030::failure(
         if declaration.contains_key("timeoutMs") {
             "TIMEOUT"
@@ -163,7 +163,7 @@ impl CallAttempt030 {
     }
     #[cfg(all(test, feature = "agsdl-engine-qa", debug_assertions))]
     pub(crate) fn answer_timeout_ms_json(&self) -> Result<Option<String>> {
-        let step: Object = serde_json::from_str(&self.declaration_json)?;
+        let step = durable_json::object(&self.declaration_json)?;
         Ok(step.get("answerTimeoutMs").map(|v| v.get().to_owned()))
     }
 }
@@ -257,17 +257,16 @@ impl CallResult030 {
     fn work_result(&self) -> Result<Option<WorkResult030>> {
         Ok(match self {
             Self::Completed { output_json } => {
-                let output: Value = serde_json::from_str(output_json)?;
-                let outcome = output["outcome"]
-                    .as_str()
+                let raw = durable_json::at_path(output_json, &["outcome"])?
                     .ok_or_else(|| denied("Call outcome missing"))?;
+                let outcome: String = serde_json::from_str(raw.get())?;
                 require(
-                    matches!(outcome, "passed" | "failed"),
+                    matches!(outcome.as_str(), "passed" | "failed"),
                     "Call outcome invalid",
                 )?;
                 Some(WorkResult030::Completed {
                     output_json: output_json.clone(),
-                    route_key: Some(outcome.into()),
+                    route_key: Some(outcome),
                 })
             }
             Self::Failed { code } => {
@@ -353,9 +352,11 @@ impl CallReceipt030 {
             CallResult030::Failed { .. } => "failed",
             CallResult030::Completed { output_json } => {
                 // Already validated by the native normalizer boundary.
-                if serde_json::from_str::<Value>(output_json)
+                if durable_json::at_path(output_json, &["outcome"])
                     .ok()
-                    .is_some_and(|v| v["outcome"] == "passed")
+                    .flatten()
+                    .and_then(|v| serde_json::from_str::<String>(v.get()).ok())
+                    .is_some_and(|v| v == "passed")
                 {
                     "succeeded"
                 } else {
@@ -473,10 +474,10 @@ impl CallStopCause030 {
             .try_get::<Option<&str>, _>("timeout_json")?
             .ok_or_else(|| denied("Clock work has no machine timeout budget"))?;
         require(
-            argentic_core::durable_json::positive_integer(timeout).is_some(),
+            durable_json::positive_integer(timeout).is_some(),
             "Clock timeout budget is not a positive exact integer",
         )?;
-        let declaration: Value = serde_json::from_str(attempt.declaration_json())?;
+        let declaration = durable_json::value(attempt.declaration_json())?;
         let capture: String=sqlx::query_scalar("SELECT capture_json FROM engine_start030_requests WHERE system_id=? AND invocation_id=?")
             .bind(&attempt.identity.system_start_id).bind(&attempt.identity.flow_invocation_id).fetch_one(&mut *db).await?;
         let capture: StartCapture030 = serde_json::from_str(&capture)?;
@@ -492,13 +493,13 @@ impl CallStopCause030 {
         ) {
             (Some(authored), Some(compiled)) => {
                 require(
-                    argentic_core::durable_json::equal(&authored.to_string(), compiled)?,
+                    durable_json::equal(&authored.to_string(), compiled)?,
                     "Clock budget differs from native compiled admission",
                 )?;
                 compiled.to_owned()
             }
             (None, None) => {
-                let document = serde_json::from_str(&plan.document_json)?;
+                let document = durable_json::value(&plan.document_json)?;
                 require(
                     is_remote_mcp_call(&document, &declaration)
                         && timeout.parse::<std::num::NonZeroU64>().is_ok(),
@@ -513,7 +514,7 @@ impl CallStopCause030 {
             }
         };
         require(
-            argentic_core::durable_json::equal(&budget, timeout)?,
+            durable_json::equal(&budget, timeout)?,
             "Clock timeout differs from captured call budget",
         )?;
         let receipt_id: &str = row.try_get("receipt_id")?;
@@ -781,7 +782,7 @@ fn declaration(
         "Call step is not independent",
     )?;
     validate_json(&step.declaration_json)?;
-    let value: Value = serde_json::from_str(&step.declaration_json)?;
+    let value = durable_json::value(&step.declaration_json)?;
     require(
         value["type"] == "call" && value.get("command").is_some() != value.get("mcp").is_some(),
         "Call declaration shape differs",
@@ -954,7 +955,7 @@ pub(crate) fn validate_prepared(
     attempt: &CallAttempt030,
     prepared: &PreparedCall030,
 ) -> Result<()> {
-    let step: Value = serde_json::from_str(attempt.declaration_json())?;
+    let step = durable_json::value(attempt.declaration_json())?;
     match prepared {
         PreparedCall030::Command { command, parse } => require(
             step.get("command").and_then(Value::as_str) == Some(command)
@@ -977,21 +978,22 @@ pub(crate) fn validate_prepared(
             validate_json(arguments_json)?;
             // Resolve exact operand selections for verification only. Execution
             // still uses prepareCall030's ticketed, lossless preparation.
-            let step: Object = serde_json::from_str(attempt.declaration_json())?;
-            let args: Object = match step.get("arguments") {
-                Some(raw) => serde_json::from_str(raw.get())?,
+            let step = durable_json::object(attempt.declaration_json())?;
+            let args = match step.get("arguments") {
+                Some(raw) => durable_json::object(raw.get())?,
                 None => BTreeMap::new(),
             };
-            let actual: Object = serde_json::from_str(arguments_json)?;
+            let actual = durable_json::object(arguments_json)?;
             require(args.len() == actual.len(), "MCP argument names differ")?;
             for (name, raw) in args {
-                let operand: Object = serde_json::from_str(raw.get())?;
-                let expected = resolve_operand(attempt, &operand)?;
+                let operand = durable_json::object(raw.get())?;
+                let expected = resolve_operand(attempt, &operand)?
+                    .ok_or_else(|| denied("MCP operand does not resolve"))?;
                 let actual = actual
                     .get(&name)
                     .ok_or_else(|| denied("MCP argument missing"))?;
                 require(
-                    argentic_core::durable_json::equal(expected.get(), actual.get())?,
+                    durable_json::equal(expected, actual.get())?,
                     "MCP argument differs from its native source",
                 )?;
             }
@@ -999,67 +1001,71 @@ pub(crate) fn validate_prepared(
         }
     }
 }
-fn resolve_operand(attempt: &CallAttempt030, operand: &Object) -> Result<Box<RawValue>> {
-    require(operand.len() == 1, "MCP operand shape differs")?;
+fn resolve_operand<'a>(
+    attempt: &'a CallAttempt030,
+    operand: &BTreeMap<String, durable_json::JsonFragment<'a>>,
+) -> Result<Option<&'a str>> {
+    if operand.len() != 1 {
+        return Ok(None);
+    }
     if let Some(raw) = operand.get("value") {
-        Ok(raw.clone())
+        Ok(Some(raw.get()))
     } else if let Some(path) = operand.get("path") {
         select_raw(attempt.input_json(), path.get())
     } else if let Some(path) = operand.get("input") {
-        let input = attempt
-            .run_input_json()
-            .ok_or_else(|| denied("Run input missing"))?;
-        select_raw(input, path.get())
+        match attempt.run_input_json() {
+            Some(input) => select_raw(input, path.get()),
+            None => Ok(None),
+        }
     } else {
-        Err(denied("MCP operand missing"))
+        Ok(None)
     }
 }
-fn select_raw(input: &str, path: &str) -> Result<Box<RawValue>> {
+
+fn select_raw<'a>(input: &'a str, path: &str) -> Result<Option<&'a str>> {
     validate_json(input)?;
-    let path: Vec<Box<RawValue>> = serde_json::from_str(path)?;
-    let mut value: Box<RawValue> = serde_json::from_str(input)?;
-    for part in path {
-        value = if part.get().starts_with('"') && value.get().starts_with('{') {
-            let name: String = serde_json::from_str(part.get())?;
-            let mut object: Object = serde_json::from_str(value.get())?;
-            object
-                .remove(&name)
-                .ok_or_else(|| denied("MCP selection property absent"))?
-        } else if value.get().starts_with('[') {
-            let array: Vec<Box<RawValue>> = serde_json::from_str(value.get())?;
-            let index = if argentic_core::durable_json::equal(part.get(), "0")? {
-                0
-            } else {
-                argentic_core::durable_json::positive_integer(part.get())
-                    .and_then(|v| v.parse::<usize>().ok())
-                    .ok_or_else(|| denied("MCP selection index invalid"))?
-            };
-            array
-                .into_iter()
-                .nth(index)
-                .ok_or_else(|| denied("MCP selection index absent"))?
-        } else {
-            return Err(denied("MCP selection container differs"));
-        };
+    if !path.starts_with('[') {
+        return Ok(None);
     }
-    Ok(value)
+    let mut value = durable_json::at_path(input, &[])?
+        .expect("an empty path selects the root")
+        .get();
+    for part in durable_json::array(path)? {
+        let next = if part.starts_with('"') && value.starts_with('{') {
+            let name: String = serde_json::from_str(part)?;
+            durable_json::at_path(value, &[&name])?.map(|raw| raw.get())
+        } else if value.starts_with('[') {
+            let index = if durable_json::equal(part, "0")? {
+                Some(0)
+            } else {
+                durable_json::positive_integer(part).and_then(|v| v.parse::<usize>().ok())
+            };
+            let Some(index) = index else { return Ok(None) };
+            durable_json::array(value)?.get(index).copied()
+        } else {
+            None
+        };
+        let Some(next) = next else { return Ok(None) };
+        value = next;
+    }
+    Ok(Some(value))
 }
 
 /// Independently verify a ticketed OPERAND against the captured MCP operands.
 /// A worker failure string alone cannot manufacture a failure or physical proof.
 pub(crate) fn require_operand_failure(attempt: &CallAttempt030) -> Result<()> {
-    let step: Object = serde_json::from_str(attempt.declaration_json())?;
+    let step = durable_json::object(attempt.declaration_json())?;
     require(
         step.contains_key("mcp") && !step.contains_key("command"),
         "Only MCP operands can fail preparation",
     )?;
-    let args: Object = match step.get("arguments") {
-        Some(raw) => serde_json::from_str(raw.get())?,
+    let args = match step.get("arguments") {
+        Some(raw) => durable_json::object(raw.get())?,
         None => BTreeMap::new(),
     };
     for raw in args.values() {
-        let operand: Object = serde_json::from_str(raw.get())?;
-        if resolve_operand(attempt, &operand).is_err() {
+        let operand = durable_json::object(raw.get())?;
+        if resolve_operand(attempt, &operand)?.is_none() {
             return Ok(());
         }
     }
@@ -1332,7 +1338,7 @@ pub(crate) fn validate_output(
     output_json: &str,
 ) -> Result<()> {
     validate_json(output_json)?;
-    let output: Object = serde_json::from_str(output_json)?;
+    let output = durable_json::object(output_json)?;
     require(output.len() == 2, "Call output shape differs")?;
     let outcome: String = serde_json::from_str(
         output
@@ -1356,7 +1362,7 @@ pub(crate) fn validate_output(
                 outcome == if *exit_code == 0 { "passed" } else { "failed" },
                 "Command outcome differs from its exit status",
             )?;
-            let data: Object = serde_json::from_str(data.get())?;
+            let data = durable_json::object(data.get())?;
             require(
                 data.len() == if parse.is_some() { 3 } else { 2 },
                 "Command output fields differ",
@@ -1381,7 +1387,7 @@ pub(crate) fn validate_output(
                     .ok_or_else(|| denied("Parsed command value absent"))?;
                 if parse == "json" {
                     require(
-                        argentic_core::durable_json::equal(stdout, value.get())?,
+                        durable_json::equal(stdout, value.get())?,
                         "Command JSON differs from original stdout",
                     )?;
                 } else {
@@ -1422,7 +1428,7 @@ pub(crate) fn validate_output(
                 .clone()
                 .unwrap_or(serde_json::to_string(text)?);
             require(
-                argentic_core::durable_json::equal(data.get(), &expected)?,
+                durable_json::equal(data.get(), &expected)?,
                 "MCP content differs from its receipt",
             )?;
         }
@@ -1962,7 +1968,7 @@ pub(crate) async fn verify_joined_mcp_failure_tx(
     let receipt = decode_receipt(&receipt)?;
     let attempt = decode_attempt(&attempt)?;
     let received = decode_received(&received)?;
-    let declaration: Value = serde_json::from_str(attempt.declaration_json())?;
+    let declaration = durable_json::value(attempt.declaration_json())?;
     if receipt.attempt != attempt
         || receipt.received != received
         || attempt.identity != *id

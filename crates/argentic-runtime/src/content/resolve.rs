@@ -1,6 +1,6 @@
 use super::*;
+use argentic_core::durable_json::{self, JsonFragment};
 use base64::Engine;
-use serde_json::value::RawValue;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 use url::Url;
@@ -75,12 +75,12 @@ fn path_from_local_uri(url: &Url) -> ContentResult<std::path::PathBuf> {
         .map_err(|_| error("CONTENT_URI", "Expected a local file path."))
 }
 
-fn raw_object(json: &str) -> ContentResult<BTreeMap<String, Box<RawValue>>> {
-    argentic_core::durable_json::validate(json).map_err(|e| error("PARSE", e))?;
-    serde_json::from_str(json).map_err(|e| error("INVALID_SOURCE", e))
+fn raw_object(json: &str) -> ContentResult<BTreeMap<String, JsonFragment<'_>>> {
+    durable_json::validate(json).map_err(|e| error("PARSE", e))?;
+    durable_json::object(json).map_err(|e| error("INVALID_SOURCE", e))
 }
 
-fn field_string(value: Option<&RawValue>) -> ContentResult<Option<String>> {
+fn field_string(value: Option<&JsonFragment<'_>>) -> ContentResult<Option<String>> {
     value
         .map(|raw| serde_json::from_str(raw.get()).map_err(|e| error("INVALID_SOURCE", e)))
         .transpose()
@@ -169,7 +169,7 @@ pub(super) async fn resolve_content_in_root(
         if source.len() != 1 {
             return Err(error("INVALID_SOURCE", "A ref cannot have other fields."));
         }
-        let name = field_string(source.get("ref").map(Box::as_ref))?
+        let name = field_string(source.get("ref"))?
             .ok_or_else(|| error("INVALID_SOURCE", "Missing ref."))?;
         let entry =
             argentic_core::durable_json::at_path(&context.document_json, &["content", &name])
@@ -193,7 +193,7 @@ pub(super) async fn resolve_content_in_root(
             "Expected exactly one value or URI.",
         ));
     }
-    let declared = field_string(source.get("mediaType").map(Box::as_ref))?;
+    let declared = field_string(source.get("mediaType"))?;
     let (bytes, payload, requested, final_uri, observed, media, file_parent_identity) =
         if let Some(value) = source.get("value") {
             let raw = value.get();
@@ -227,7 +227,7 @@ pub(super) async fn resolve_content_in_root(
                 )
             }
         } else {
-            let requested = field_string(source.get("uri").map(Box::as_ref))?
+            let requested = field_string(source.get("uri"))?
                 .ok_or_else(|| error("INVALID_SOURCE", "Missing URI."))?;
             let uri = resolved_uri(context, &requested)?;
             let (bytes, final_uri, observed, file_parent_identity) =

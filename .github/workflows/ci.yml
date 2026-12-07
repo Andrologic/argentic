@@ -87,6 +87,10 @@ jobs:
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
           rustc -Vv
 
+      - name: Install Clippy
+        if: matrix.lane == 'support'
+        run: rustup component add clippy
+
       - name: Optimize Cargo dependencies on macOS and Windows
         if: runner.os != 'Linux' && inputs.suite != 'reader'
         run: |
@@ -99,10 +103,11 @@ jobs:
       - name: Check Rust formatting
         if: runner.os == 'Linux' && matrix.lane == 'support'
         run: |
-          rustup component add rustfmt clippy
+          rustup component add rustfmt
           for crate in argentic-harness argentic-core argentic-runtime; do
             cargo fmt --manifest-path "crates/$crate/Cargo.toml" --all --check
           done
+          cargo fmt --manifest-path crates/argentic-core/fuzz/Cargo.toml --all --check
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -115,16 +120,20 @@ jobs:
           save-if: ${{ inputs.suite != 'reader' && (github.event_name == 'pull_request' || github.event_name == 'push') }}
 
       - name: Run Clippy
-        if: runner.os == 'Linux' && matrix.lane == 'support'
+        if: matrix.lane == 'support'
         run: |
-          for crate in argentic-harness argentic-core argentic-runtime; do
+          for crate in argentic-harness argentic-core; do
             (
               cd "crates/$crate"
               cargo clippy --locked --all-targets -- -D warnings
             )
           done
           cd crates/argentic-runtime
-          cargo clippy --locked --all-targets --features agsdl-engine-qa -- -D warnings
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            cargo clippy --locked --all-targets -- -D warnings
+            cargo clippy --locked --all-targets --features agsdl-engine-qa -- -D warnings
+          fi
+          # Includes the native host example and approval boundary tests on every platform.
           cargo clippy --locked --all-targets --features dev-support -- -D warnings
 
       - name: Check the macOS ARM64 runner

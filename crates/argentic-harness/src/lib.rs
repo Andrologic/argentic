@@ -2,6 +2,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
 pub mod config;
+mod json;
 pub mod r#loop;
 pub mod policy;
 pub mod providers;

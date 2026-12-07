@@ -192,7 +192,7 @@ pub(crate) async fn read(
     for row in rows {
         let id: String = row.try_get("request_id")?;
         let kind: &str = row.try_get("kind")?;
-        let parsed = serde_json::from_str::<Value>(row.try_get("payload_json")?);
+        let parsed = argentic_core::durable_json::value(row.try_get("payload_json")?);
         let readable = parsed.is_ok();
         let payload = parsed
             .unwrap_or_else(|_| {
@@ -205,7 +205,7 @@ pub(crate) async fn read(
         let work_ids: Vec<String> = serde_json::from_str(row.try_get("work_ids_json")?)?;
         let resolution: Option<Value> = row
             .try_get::<Option<String>, _>("resolution_json")?
-            .map(|s| serde_json::from_str(&s))
+            .map(|s| argentic_core::durable_json::value(&s))
             .transpose()?;
         let receipt_id: Option<&str> = row.try_get("receipt_id")?;
         let human_answer = receipt_id
@@ -216,7 +216,7 @@ pub(crate) async fn read(
                     "syntheticPerson"
                 };
                 Ok(json!({
-                    "answer": serde_json::from_str::<Value>(row.try_get("answer_json")?)?,
+                    "answer": argentic_core::durable_json::value(row.try_get("answer_json")?)?,
                     "origin": origin,
                     "receivedAtMs": row.try_get::<&str, _>("received_ms")?,
                 }))
@@ -289,7 +289,7 @@ pub(crate) async fn read(
         } else if let (Some(receipt), Some(answer)) = (receipt_id, &human_answer) {
             status = json!({"kind":"submitted","receiptId":receipt,"answer":answer});
         }
-        let deadline: Value = serde_json::from_str(row.try_get("deadline_json")?)?;
+        let deadline: Value = argentic_core::durable_json::value(row.try_get("deadline_json")?)?;
         let mut works = Vec::new();
         // Waiting for a person is the approval itself, so no machine clock
         // belongs to a flow choice.

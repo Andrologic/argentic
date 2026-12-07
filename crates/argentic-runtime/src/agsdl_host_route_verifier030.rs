@@ -18,8 +18,8 @@ use crate::persistence::{
     Result,
 };
 use base64::Engine;
-use serde::{Deserialize, Serialize};
-use serde_json::{json, value::RawValue, Value};
+use serde::Deserialize;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sqlx::{Row, SqliteConnection};
 use std::collections::BTreeSet;
@@ -54,21 +54,21 @@ fn exact(left: &str, right: &str) -> Verified<bool> {
         .map_err(|_| StoreError030::Authority)
 }
 
+fn failure_output(raw: &str) -> Verified<&str> {
+    let mut output = argentic_core::durable_json::object(raw)?;
+    require(output.len() == 1)?;
+    Ok(output
+        .remove("error")
+        .ok_or(StoreError030::Authority)?
+        .get())
+}
+
 /// Keep accepted numeric lexemes verbatim rather than decoding/re-encoding them.
 pub(crate) fn accepted_output_json(output: &Value) -> Verified<String> {
-    #[derive(Serialize)]
-    struct Output<'a> {
-        text: &'a str,
-        results: &'a RawValue,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        choice: Option<&'a Value>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        instructions: Option<&'a Value>,
-    }
     let results = string(output, "resultsJson")?;
     argentic_core::durable_json::validate(results)?;
-    let results: Box<RawValue> = serde_json::from_str(results)?;
-    require(results.get().starts_with('{'))?;
+    let results = results.trim_matches([' ', '\n', '\r', '\t']);
+    require(results.starts_with('{'))?;
     let choice = output.get("choice").filter(|v| !v.is_null());
     require(choice.is_none_or(Value::is_string))?;
     let instructions = output.get("instructions").filter(|v| !v.is_null());
@@ -77,12 +77,17 @@ pub(crate) fn accepted_output_json(output: &Value) -> Verified<String> {
             || v.as_array()
                 .is_some_and(|items| items.iter().all(Value::is_string))
     }))?;
-    Ok(serde_json::to_string(&Output {
-        text: string(output, "text")?,
-        results: &results,
-        choice,
-        instructions,
-    })?)
+    let text = serde_json::to_string(string(output, "text")?)?;
+    let mut encoded = format!(r#"{{"text":{text},"results":{results}"#);
+    for (name, value) in [("choice", choice), ("instructions", instructions)] {
+        if let Some(value) = value {
+            use std::fmt::Write as _;
+            write!(encoded, r#","{name}":{}"#, serde_json::to_string(value)?)
+                .expect("writing to a String");
+        }
+    }
+    encoded.push('}');
+    Ok(encoded)
 }
 
 fn content_identity(identity: &Value) -> Verified<()> {
@@ -148,7 +153,7 @@ impl SqlRouteMaterialVerifier030 {
         for text in [&material.source_json, &material.content_receipts_json] {
             argentic_core::durable_json::validate(text)?;
         }
-        let source: Value = serde_json::from_str(&material.source_json)?;
+        let source: Value = argentic_core::durable_json::value(&material.source_json)?;
         require(
             string(&source, "terminalId")? == producer.activation_id
                 && string(&source, "outputJson")? == producer.output_json
@@ -359,7 +364,7 @@ pub(crate) async fn verify_call_source_tx(
         .events
         .get(receipt.event_id())
         .ok_or(StoreError030::Authority)?;
-    let expected: Value = serde_json::from_str(&event.event_json)?;
+    let expected: Value = argentic_core::durable_json::value(&event.event_json)?;
     require(
         expected["identity"] == serde_json::to_value(&capture.identity)?
             && expected["eventId"] == receipt.event_id()
@@ -402,8 +407,8 @@ pub(crate) async fn unique_agent_work_event_tx(
         .await?;
     let mut terminals = Vec::new();
     for row in rows {
-        let decision: Value = serde_json::from_str(row.try_get("decision_json")?)?;
-        let receipt: Value = serde_json::from_str(string(&decision, "receiptJson")?)?;
+        let decision: Value = argentic_core::durable_json::value(row.try_get("decision_json")?)?;
+        let receipt: Value = argentic_core::durable_json::value(string(&decision, "receiptJson")?)?;
         let decision = receipt.get("decision").ok_or(StoreError030::Authority)?;
         if decision.get("kind").and_then(Value::as_str) == Some("finished")
             && decision.get("outcome").and_then(Value::as_str) == Some("success")
@@ -424,7 +429,7 @@ pub(crate) async fn unique_agent_work_event_tx(
         .await?
         .ok_or(StoreError030::Authority)?;
     let context: EngineContext = serde_json::from_str(row.try_get("context_json")?)?;
-    let event: Value = serde_json::from_str(row.try_get("event_json")?)?;
+    let event: Value = argentic_core::durable_json::value(row.try_get("event_json")?)?;
     let result = event
         .pointer("/kind/WorkResult")
         .ok_or(StoreError030::Authority)?;
@@ -521,14 +526,7 @@ pub(crate) async fn verify_join_error_source_tx(
         .filter(|j| j.address == *address)
         .collect::<Vec<_>>();
     require(joins.len() == 1)?;
-    let output: Value = serde_json::from_str(&producer.output_json)?;
-    require(
-        output
-            .as_object()
-            .is_some_and(|o| o.len() == 1 && o.contains_key("error")),
-    )?;
-    let output_error = argentic_core::durable_json::at_path(&producer.output_json, &["error"])?
-        .ok_or(StoreError030::Authority)?;
+    let output_error = failure_output(&producer.output_json)?;
     let pending = sqlx::query("SELECT event_id,effect_id,effect_json FROM engine_flow030_outbox WHERE system_id=? AND invocation_id=? AND owner_epoch=? AND status='pending'")
         .bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(&owner.owner_epoch).fetch_all(&mut *db).await?;
     let mut effects = Vec::new();
@@ -555,10 +553,10 @@ pub(crate) async fn verify_join_error_source_tx(
         else {
             continue;
         };
-        if !exact(error.get(), output_error.get())? {
+        if !exact(error.get(), output_error)? {
             continue;
         }
-        let event: Value = serde_json::from_str(event_json)?;
+        let event: Value = argentic_core::durable_json::value(event_json)?;
         if event.get("identity") != Some(&serde_json::to_value(id)?) {
             continue;
         }
@@ -639,13 +637,13 @@ pub(crate) async fn verify_join_error_source_tx(
         .fetch_optional(&mut *db).await?.ok_or(StoreError030::Authority)?;
     require(serde_json::from_str::<PrepareRef030>(prep.try_get("reference_json")?)? == previous)?;
     let result_json: &str = prep.try_get("result_json")?;
-    let result: Value = serde_json::from_str(result_json)?;
+    let result: Value = argentic_core::durable_json::value(result_json)?;
     let result_error = argentic_core::durable_json::at_path(result_json, &["error"])?
         .ok_or(StoreError030::Authority)?;
     require(
         result.get("kind").and_then(Value::as_str) == Some("failed")
             && result.get("targetOrdinal").and_then(Value::as_u64) == Some(ordinal as u64)
-            && exact(result_error.get(), output_error.get())?,
+            && exact(result_error.get(), output_error)?,
     )?;
     let rows = sqlx::query("SELECT effect_id,effect_json FROM engine_flow030_outbox WHERE system_id=? AND invocation_id=? AND event_id=? AND owner_epoch=?")
         .bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(event_id).bind(&owner.owner_epoch).fetch_all(&mut *db).await?;
@@ -672,7 +670,7 @@ pub(crate) async fn verify_join_error_source_tx(
                             .filter(|v| *v == &effect.id)
                             .count()
                             == 1
-                        && exact(error.get(), output_error.get())?,
+                        && exact(error.get(), output_error)?,
                 )?;
                 failures += 1;
             }
@@ -724,13 +722,17 @@ pub(crate) async fn verify_native_failure_source_tx(
         .filter(|s| Some(&s.address) == producer.step.as_ref())
         .collect::<Vec<_>>();
     require(steps.len() == 1 && steps[0].r#type == producer.kind)?;
-    let output: Value = serde_json::from_str(&producer.output_json)?;
-    require(
-        output
-            .as_object()
-            .is_some_and(|o| o.len() == 1 && o.contains_key("error")),
-    )?;
-    let error = serde_json::from_value(output["error"].clone())?;
+    let raw = failure_output(&producer.output_json)?;
+    let error = argentic_core::durable_json::value(raw)?;
+    require(error.as_object().is_some_and(|fields| fields.len() == 3))?;
+    let error = crate::persistence::flow030::Failure030 {
+        code: string(&error, "code")?.into(),
+        message: string(&error, "message")?.into(),
+        details: error
+            .get("details")
+            .ok_or(StoreError030::Authority)?
+            .clone(),
+    };
     verify_failure_effect_tx(db, id, owner, producer, &error, &state).await?;
     Ok(activation.start_effect_id.is_none())
 }
@@ -770,7 +772,7 @@ async fn verify_failure_effect_tx(
                     .ok_or(StoreError030::Authority)?;
                 let receipt: crate::persistence::flow030::FlowReceipt030 =
                     serde_json::from_str(receipt_json)?;
-                let event: Value = serde_json::from_str(event_json)?;
+                let event: Value = argentic_core::durable_json::value(event_json)?;
                 let record = state.events.get(event_id).ok_or(StoreError030::Authority)?;
                 require(
                     *counted
@@ -886,7 +888,7 @@ async fn verify_failed_group_source_tx(
     require(source_effects.len() == 1)?;
     let release = sqlx::query("SELECT rowid,event_json,receipt_json FROM engine_flow030_events WHERE system_id=? AND invocation_id=? AND event_id=? AND receipt_json IS NOT NULL AND diagnostic_json IS NULL")
         .bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(&source_effects[0].0).fetch_optional(&mut *db).await?.ok_or(StoreError030::Authority)?;
-    let release_event: Value = serde_json::from_str(release.try_get("event_json")?)?;
+    let release_event: Value = argentic_core::durable_json::value(release.try_get("event_json")?)?;
     let release_receipt: crate::persistence::flow030::FlowReceipt030 =
         serde_json::from_str(release.try_get("receipt_json")?)?;
     require(
@@ -1006,7 +1008,7 @@ fn verify_failed_group_tx<'a>(
                 .result_json
                 .as_ref()
                 .ok_or(StoreError030::Authority)?;
-            let result: Value = serde_json::from_str(expected)?;
+            let result: Value = argentic_core::durable_json::value(expected)?;
             require(result.get("ended").and_then(Value::as_str) == Some("failed"))?;
             let path_error = result.get("error").ok_or(StoreError030::Authority)?;
             let rows = sqlx::query("SELECT o.effect_id,o.effect_json,e.rowid,e.event_json,e.receipt_json FROM engine_flow030_outbox o JOIN engine_flow030_events e ON e.system_id=o.system_id AND e.invocation_id=o.invocation_id AND e.event_id=o.event_id WHERE o.system_id=? AND o.invocation_id=? AND o.owner_epoch=? AND e.receipt_json IS NOT NULL AND e.diagnostic_json IS NULL")
@@ -1039,7 +1041,7 @@ fn verify_failed_group_tx<'a>(
                 ) {
                     continue;
                 }
-                let event: Value = serde_json::from_str(row.try_get("event_json")?)?;
+                let event: Value = argentic_core::durable_json::value(row.try_get("event_json")?)?;
                 let receipt: crate::persistence::flow030::FlowReceipt030 =
                     serde_json::from_str(row.try_get("receipt_json")?)?;
                 let event_id = event
@@ -1083,7 +1085,8 @@ fn verify_failed_group_tx<'a>(
                             .events
                             .get(origin_id)
                             .ok_or(StoreError030::Authority)?;
-                        let value: Value = serde_json::from_str(&original.event_json)?;
+                        let value: Value =
+                            argentic_core::durable_json::value(&original.event_json)?;
                         require(
                             value["eventId"] == *origin_id
                                 && value["identity"] == event["identity"],
@@ -1292,7 +1295,7 @@ async fn verify_accepted_work(
             && row.try_get::<&str, _>("capture_sha256")? == sha(&serde_json::to_vec(capture)?),
     )?;
     let context: EngineContext = serde_json::from_str(row.try_get("context_json")?)?;
-    let ticket: Value = serde_json::from_str(row.try_get("ticket_json")?)?;
+    let ticket: Value = argentic_core::durable_json::value(row.try_get("ticket_json")?)?;
     require(
         context.owner == *owner
             && context.work.system_start_id == id.system_start_id
@@ -1304,11 +1307,11 @@ async fn verify_accepted_work(
             && ticket.pointer("/input/eventId").and_then(Value::as_str) == Some(event_id)
             && ticket.pointer("/input/context") == Some(&serde_json::to_value(&context)?),
     )?;
-    let decision: Value = serde_json::from_str(
+    let decision: Value = argentic_core::durable_json::value(
         row.try_get::<Option<&str>, _>("decision_json")?
             .ok_or(StoreError030::Authority)?,
     )?;
-    let receipt: Value = serde_json::from_str(string(&decision, "receiptJson")?)?;
+    let receipt: Value = argentic_core::durable_json::value(string(&decision, "receiptJson")?)?;
     let receipt_owner = json!({"systemStartId":owner.system_start_id,"activationId":producer.activation_id,"agentInstanceId":context.work.agent_instance_id,"ownerEpoch":owner.owner_epoch});
     require(receipt.get("owner") == Some(&receipt_owner))?;
     let accepted = receipt.get("decision").ok_or(StoreError030::Authority)?;
@@ -1321,8 +1324,8 @@ async fn verify_accepted_work(
         &accepted_output_json(output)?,
         &producer.output_json,
     )?)?;
-    let contract: Value = serde_json::from_str(row.try_get("contract_json")?)?;
-    let agent: Value = serde_json::from_str(string(&contract, "agentJson")?)?;
+    let contract: Value = argentic_core::durable_json::value(row.try_get("contract_json")?)?;
+    let agent: Value = argentic_core::durable_json::value(string(&contract, "agentJson")?)?;
     let plan: FlowPlan030 = serde_json::from_str(&capture.compiled_plan_json)?;
     let name = producer
         .step
@@ -1428,7 +1431,7 @@ async fn verify_content(
                     &serde_json::to_string(address)?,
                 )?
                 && value_equal(
-                    &serde_json::from_str::<Value>(row.try_get("identity_json")?)?,
+                    &argentic_core::durable_json::value(row.try_get("identity_json")?)?,
                     &use_.identity,
                 )?,
         )?;
@@ -1447,7 +1450,7 @@ async fn verify_content(
             let row=sqlx::query("SELECT source_json,native_receipt_json,transport_receipt_json FROM engine_flow030_route_content_receipts WHERE system_id=? AND invocation_id=? AND context_id=? AND receipt_sha256=?")
                 .bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(&use_.context_id).bind(&digest).fetch_optional(&mut *db).await?.ok_or(StoreError030::Authority)?;
             require(value_equal(
-                &serde_json::from_str::<Value>(row.try_get("transport_receipt_json")?)?,
+                &argentic_core::durable_json::value(row.try_get("transport_receipt_json")?)?,
                 &receipt,
             )?)?;
             let native: ResolvedContentReceipt =
@@ -1476,18 +1479,19 @@ fn verify_native_content(
     document_json: &str,
 ) -> Verified<()> {
     argentic_core::durable_json::validate(source_json)?;
-    let source: Value = serde_json::from_str(source_json)?;
-    let expanded: Box<RawValue> = if let Some(name) = source.get("ref").and_then(Value::as_str) {
+    let source: Value = argentic_core::durable_json::value(source_json)?;
+    let expanded = if let Some(name) = source.get("ref").and_then(Value::as_str) {
         require(source.as_object().is_some_and(|o| o.len() == 1))?;
         argentic_core::durable_json::at_path(document_json, &["content", name])?
             .ok_or(StoreError030::Authority)?
+            .get()
     } else {
-        serde_json::from_str(source_json)?
+        source_json
     };
     // Compare before decoding numeric values: serde_json's Value encoding may
     // normalize a number's exponent spelling even with arbitrary_precision.
-    require(exact(expanded.get(), string(receipt, "sourceJson")?)?)?;
-    let expanded: Value = serde_json::from_str(expanded.get())?;
+    require(exact(expanded, string(receipt, "sourceJson")?)?)?;
+    let expanded: Value = argentic_core::durable_json::value(expanded)?;
     let p = &native.provenance;
     require(
         p.source_json_digest == sha(source_json.as_bytes())

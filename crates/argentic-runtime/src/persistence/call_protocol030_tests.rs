@@ -370,6 +370,51 @@ async fn operand_failure_requires_an_actual_unreadable_native_operand() {
     );
 }
 
+#[test]
+fn operand_selection_preserves_literal_members_and_exact_array_values() {
+    let input = r#"{"doc":{"a":{"$serde_json::private::RawValue":1},"values":[-0,1e9999]},"z":2}"#;
+    for (path, expected) in [
+        (r#"["z"]"#, "2"),
+        (r#"["doc","a","$serde_json::private::RawValue"]"#, "1"),
+        (r#"["doc","values",1.0]"#, "1e9999"),
+    ] {
+        assert_eq!(select_raw(input, path).unwrap(), Some(expected));
+    }
+    assert_eq!(select_raw(input, r#"["absent"]"#).unwrap(), None);
+    assert!(select_raw(r#"{"z":1,"z":2}"#, r#"["z"]"#).is_err());
+}
+
+#[tokio::test]
+async fn prepared_mcp_operands_resolve_through_literal_private_members() {
+    let input = r#"{"doc":{"a":{"$serde_json::private::RawValue":1}},"z":2}"#;
+    let f = Fixture::new(
+        r#"{"type":"call","mcp":{"server":"server","tool":"tool"},"arguments":{"picked":{"input":["z"]},"doc":{"input":["doc"]}}}"#,
+    )
+    .await;
+    let mut attempt = f.reserve().await;
+    attempt.run_input_json = Some(input.into());
+    let prepared = |arguments_json: &str| PreparedCall030::Mcp {
+        server: "server".into(),
+        tool: "tool".into(),
+        arguments_json: arguments_json.into(),
+    };
+    validate_prepared(
+        &attempt,
+        &prepared(r#"{"picked":2,"doc":{"a":{"$serde_json::private::RawValue":1}}}"#),
+    )
+    .unwrap();
+    assert!(validate_prepared(
+        &attempt,
+        &prepared(r#"{"picked":3,"doc":{"a":{"$serde_json::private::RawValue":1}}}"#),
+    )
+    .is_err());
+    assert!(require_operand_failure(&attempt).is_err());
+    attempt.run_input_json = Some(r#"{"doc":{"a":{"$serde_json::private::RawValue":1}}}"#.into());
+    require_operand_failure(&attempt).unwrap();
+    attempt.run_input_json = Some(r#"{"doc":{},"doc":{}}"#.into());
+    assert!(require_operand_failure(&attempt).is_err());
+}
+
 /// Commit and native readback both re-validate a terminal result with
 /// `validate_result_tx` (offline replay does not check call receipts). An
 /// `OUTPUT_INVALID` is admitted only when the native recomputation refuses

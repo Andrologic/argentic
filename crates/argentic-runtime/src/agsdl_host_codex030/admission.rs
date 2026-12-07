@@ -30,7 +30,7 @@ pub(crate) fn prepare(prepared: PreparedEffectiveAgentWork030) -> Result<Atteste
     }
     validate_codex_document_at030(prepared.document(), prepared.document_location())?;
     codex_read_only030(prepared.policy())?;
-    let contract: Value = serde_json::from_str(prepared.contract_json())?;
+    let contract: Value = argentic_core::durable_json::value(prepared.contract_json())?;
     if !contract["planFirst"].is_null() && contract["planFirst"] != "auto" {
         return Err(failure(
             "HARNESS_CAPABILITY",

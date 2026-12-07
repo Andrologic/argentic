@@ -107,6 +107,30 @@ pub enum Message {
     },
 }
 
+impl Message {
+    /// Decode a checkpoint message whose JSON object keys were parsed literally.
+    pub fn from_checkpoint_value(mut value: Value) -> serde_json::Result<Self> {
+        // Serde interprets its private token keys again when deserializing
+        // generic Value fields. Move the opaque provider items directly.
+        let items = value
+            .pointer_mut("/Assistant/replay/items")
+            .and_then(|items| items.as_array_mut())
+            .map(std::mem::take);
+        let mut message = serde_json::from_value(value)?;
+        if let (
+            Self::Assistant {
+                replay: Some(replay),
+                ..
+            },
+            Some(items),
+        ) = (&mut message, items)
+        {
+            replay.items = items;
+        }
+        Ok(message)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 enum WireFormat {
     Anthropic,

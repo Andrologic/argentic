@@ -259,7 +259,7 @@ impl CleanupOwner {
 
 impl StreamTasks {
     /// Native operations still attached across all parents.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn attached_operations030(&self) -> usize {
         self.entries
             .lock()

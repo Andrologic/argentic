@@ -1,17 +1,10 @@
-use std::fmt;
-
-use serde::{
-    de::{self, MapAccess, Visitor},
-    Deserializer,
-};
-use serde_json::{value::RawValue, Map, Value};
+use serde_json::Value;
 
 pub(super) fn validate(
     validator: &jsonschema::Validator,
     arguments: &str,
 ) -> Result<Value, String> {
-    let input: &RawValue = serde_json::from_str(arguments).map_err(|e| e.to_string())?;
-    let value = exact_value(input, 0).map_err(|e| e.to_string())?;
+    let value = crate::json::value(arguments).map_err(|e| e.to_string())?;
     let object = value
         .as_object()
         .ok_or("Result tool arguments must be an object")?;
@@ -32,49 +25,28 @@ pub(super) fn validate(
     Ok(value)
 }
 
-fn exact_value(raw: &RawValue, depth: usize) -> serde_json::Result<Value> {
-    if depth >= 128 {
-        return Err(de::Error::custom(
-            "Result tool arguments exceed the nesting limit",
-        ));
-    }
-    let raw = raw.get();
-    match raw.as_bytes().first() {
-        Some(b'{') => {
-            serde_json::Deserializer::from_str(raw).deserialize_map(UniqueObject(depth + 1))
-        }
-        Some(b'[') => {
-            let values: Vec<&RawValue> = serde_json::from_str(raw)?;
-            values
-                .into_iter()
-                .map(|value| exact_value(value, depth + 1))
-                .collect::<Result<_, _>>()
-                .map(Value::Array)
-        }
-        _ => serde_json::from_str(raw),
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-struct UniqueObject(usize);
-
-impl<'de> Visitor<'de> for UniqueObject {
-    type Value = Value;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("JSON object without duplicate members")
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<Value, A::Error> {
-        let mut object = Map::new();
-        while let Some(key) = entries.next_key::<String>()? {
-            if object.contains_key(&key) {
-                return Err(de::Error::custom(format!(
-                    "Duplicate result tool object member: {key}"
-                )));
-            }
-            let raw = entries.next_value::<&RawValue>()?;
-            object.insert(key, exact_value(raw, self.0).map_err(de::Error::custom)?);
-        }
-        Ok(Value::Object(object))
+    #[test]
+    fn submissions_allow_literal_private_keys_at_each_result_depth() -> Result<(), String> {
+        let validator = jsonschema::validator_for(&Value::Bool(true)).map_err(|e| e.to_string())?;
+        let raw = r#" {"results":{"$serde_json::private::RawValue":[{"inner":{"$serde_json::private::RawValue":9007199254740993}}]}} "#;
+        let value = validate(&validator, raw)?;
+        assert_eq!(
+            value["results"]["$serde_json::private::RawValue"][0]["inner"]
+                ["$serde_json::private::RawValue"],
+            9007199254740993u64
+        );
+        let duplicate = r#"{"results":{"a":[{"$serde_json::private::RawValue":1,"$serde_json::private::RawValue":2}]}}"#;
+        let Err(error) = validate(&validator, duplicate) else {
+            panic!("duplicate literal member was accepted");
+        };
+        assert!(
+            error.contains("Duplicate result tool object member"),
+            "{error}"
+        );
+        Ok(())
     }
 }

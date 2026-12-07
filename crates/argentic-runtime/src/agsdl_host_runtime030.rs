@@ -587,6 +587,11 @@ pub(crate) async fn drain_effects030(
                             .operator_test_yield("failure.before_claim")
                             .await;
                     }
+                    FlowEffectKind030::Return { .. } => {
+                        host.flow030()
+                            .operator_test_yield("return.before_claim")
+                            .await;
+                    }
                     _ => {}
                 }
                 let claim = flow::claim_expected_with_start_capacity(
@@ -825,7 +830,7 @@ impl RuntimeRegistry030 {
             }
         }
     }
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn cancel(&self, system: &str) {
         if let Ok(handles) = self.handles.lock() {
             if let Some(SupervisorHandle030::Active(handle)) = handles.get(system) {

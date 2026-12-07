@@ -11,61 +11,52 @@ use super::{
     },
     messages,
 };
+use crate::argentic_core::{calls_data as c, native};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
 type Result<T> = std::result::Result<T, Failure>;
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct InstructionAuthority {
     pub(crate) path_json: String,
     pub(crate) producer_agent: String,
     pub(crate) terminal_id: String,
+    #[serde(skip)]
     snapshot_json: String,
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+impl InstructionAuthority {
+    fn from_native(value: &native::Value) -> c::Result<Self> {
+        let snapshot_json = value.stringify();
+        let mut authority: Self =
+            serde_json::from_str(&snapshot_json).map_err(|_| invalid_capture())?;
+        // A forwarded authority includes its extension fields in captured order.
+        authority.snapshot_json = snapshot_json;
+        Ok(authority)
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct ResultMetadata {
     pub(crate) path_json: String,
     pub(crate) media_type: String,
-    snapshot_json: String,
 }
-
-// These objects are returned by reference/spread in TS. Preserve their complete
-// captured serialization, including extension fields and member order. The host
-// supplies native snapshots; authored NumberToken trees stay a separate path.
-macro_rules! captured_dto {
-    ($ty:ident, $($field:ident : $fieldty:ty),+ $(,)?) => {
-        impl Serialize for $ty {
-            fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok,S::Error> {
-                let raw = serde_json::value::RawValue::from_string(self.snapshot_json.clone()).map_err(serde::ser::Error::custom)?;
-                raw.serialize(serializer)
-            }
-        }
-        impl<'de> Deserialize<'de> for $ty {
-            fn deserialize<D: serde::Deserializer<'de>>(deserializer:D)->std::result::Result<Self,D::Error> {
-                let raw=Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
-                #[derive(Deserialize)] #[serde(rename_all="camelCase")]
-                struct Fields { $($field:$fieldty),+ }
-                let fields:Fields=serde_json::from_str(raw.get()).map_err(serde::de::Error::custom)?;
-                Ok(Self { $($field:fields.$field),+, snapshot_json:raw.get().to_owned() })
-            }
-        }
-    }
-}
-captured_dto!(InstructionAuthority,path_json:String,producer_agent:String,terminal_id:String);
-captured_dto!(ResultMetadata,path_json:String,media_type:String);
 impl ResultMetadata {
     pub(crate) fn declared(path_json: String, media_type: String) -> Self {
-        let snapshot_json = exact::encode(&object([
-            ("pathJson", string(&path_json)),
-            ("mediaType", string(&media_type)),
-        ]));
         Self {
             path_json,
             media_type,
-            snapshot_json,
         }
     }
 }
+
+fn invalid_capture() -> c::Error {
+    c::Error::Exception {
+        name: native::Text::from("TypeError"),
+        message: native::Text::from("Invalid captured data."),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PromptProvenance {
     None,
@@ -86,60 +77,41 @@ impl PromptProvenance {
     pub(crate) fn is_none(&self) -> bool {
         matches!(self, Self::None | Self::Captured { none: true, .. })
     }
-}
-impl Serialize for PromptProvenance {
-    fn serialize<S: serde::Serializer>(
-        &self,
-        serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error> {
-        use serde::ser::SerializeStruct;
-        if let Self::Captured { snapshot_json, .. } = self {
-            return serde_json::value::RawValue::from_string(snapshot_json.clone())
-                .map_err(serde::ser::Error::custom)?
-                .serialize(serializer);
-        }
-        let mut object = serializer.serialize_struct(
-            "PromptProvenance",
-            if matches!(self, Self::Author { .. } | Self::Agent { .. }) {
-                2
-            } else {
-                1
-            },
-        )?;
-        match self {
-            Self::None => object.serialize_field("kind", "none")?,
-            Self::Host => object.serialize_field("kind", "host")?,
-            Self::Author { pointer } => {
-                object.serialize_field("kind", "author")?;
-                object.serialize_field("pointer", pointer)?;
-            }
-            Self::Agent { authority } => {
-                object.serialize_field("kind", "agent")?;
-                object.serialize_field("authority", authority)?;
-            }
-            Self::Captured { .. } => unreachable!(),
-        }
-        object.end()
-    }
-}
-impl<'de> Deserialize<'de> for PromptProvenance {
-    fn deserialize<D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Self, D::Error> {
-        let raw = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
+
+    fn from_native(value: &native::Value) -> c::Result<Self> {
         #[derive(Deserialize)]
         struct Kind {
             kind: String,
         }
-        let kind: Kind = serde_json::from_str(raw.get()).map_err(serde::de::Error::custom)?;
+        let snapshot_json = value.stringify();
+        let kind: Kind = serde_json::from_str(&snapshot_json).map_err(|_| invalid_capture())?;
         Ok(Self::Captured {
-            snapshot_json: raw.get().to_owned(),
+            snapshot_json,
             none: kind.kind == "none",
         })
     }
+
+    pub(crate) fn to_json(&self) -> String {
+        match self {
+            Self::None => r#"{"kind":"none"}"#.into(),
+            Self::Host => r#"{"kind":"host"}"#.into(),
+            Self::Author { pointer } => {
+                format!(
+                    r#"{{"kind":"author","pointer":{}}}"#,
+                    serde_json::to_string(pointer).expect("JSON string")
+                )
+            }
+            Self::Agent { authority } => {
+                format!(
+                    r#"{{"kind":"agent","authority":{}}}"#,
+                    authority.snapshot_json
+                )
+            }
+            Self::Captured { snapshot_json, .. } => snapshot_json.clone(),
+        }
+    }
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Provenance {
     pub(crate) instructions: Vec<InstructionAuthority>,
     pub(crate) results: Option<Vec<ResultMetadata>>,
@@ -155,7 +127,7 @@ pub(crate) enum SourceKind {
     Join,
     Error,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RouteSource {
     pub(crate) terminal_id: String,
@@ -163,14 +135,38 @@ pub(crate) struct RouteSource {
     pub(crate) producer_agent: Option<String>,
     pub(crate) kind: SourceKind,
     pub(crate) output_json: String,
+    #[serde(skip)]
     pub(crate) provenance: Provenance,
 }
-#[derive(Clone, Debug, Serialize)]
-#[serde(
-    tag = "kind",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase"
-)]
+impl RouteSource {
+    pub(crate) fn from_native(value: &native::Value) -> c::Result<Self> {
+        let mut source: Self = c::dto(value)?;
+        let provenance = value.get("provenance");
+        let instructions = provenance
+            .get("instructions")
+            .array()
+            .ok_or_else(invalid_capture)?
+            .iter()
+            .map(InstructionAuthority::from_native)
+            .collect::<c::Result<_>>()?;
+        let results = match provenance.get("results") {
+            native::Value::Null | native::Value::Undefined => None,
+            results => Some(c::dto(results)?),
+        };
+        let prompt = match provenance.get("prompt") {
+            native::Value::Null | native::Value::Undefined => None,
+            prompt => Some(PromptProvenance::from_native(prompt)?),
+        };
+        source.provenance = Provenance {
+            instructions,
+            results,
+            prompt,
+        };
+        Ok(source)
+    }
+}
+
+#[derive(Clone, Debug)]
 pub(crate) enum ItemContext {
     Absent,
     Element {
@@ -179,41 +175,6 @@ pub(crate) enum ItemContext {
         mission: bool,
         instruction_authority: Option<InstructionAuthority>,
     },
-}
-impl<'de> Deserialize<'de> for ItemContext {
-    fn deserialize<D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Self, D::Error> {
-        let raw = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Fields {
-            kind: String,
-            index: Option<String>,
-            value_json: Option<String>,
-            mission: Option<bool>,
-            instruction_authority: Option<InstructionAuthority>,
-        }
-        let fields: Fields = serde_json::from_str(raw.get()).map_err(serde::de::Error::custom)?;
-        if fields.kind == "absent" {
-            return Ok(Self::Absent);
-        }
-        if fields.kind != "element" {
-            return Err(serde::de::Error::custom("Unknown item kind"));
-        }
-        Ok(Self::Element {
-            index: fields
-                .index
-                .ok_or_else(|| serde::de::Error::missing_field("index"))?,
-            value_json: fields
-                .value_json
-                .ok_or_else(|| serde::de::Error::missing_field("valueJson"))?,
-            mission: fields
-                .mission
-                .ok_or_else(|| serde::de::Error::missing_field("mission"))?,
-            instruction_authority: fields.instruction_authority,
-        })
-    }
 }
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -262,12 +223,7 @@ pub(crate) enum RouteTarget {
         name: String,
     },
 }
-#[derive(Clone, Debug, Serialize)]
-#[serde(
-    tag = "kind",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase"
-)]
+#[derive(Clone, Debug)]
 pub(crate) enum TargetBatch {
     Fixed {
         target: RouteTarget,
@@ -275,29 +231,17 @@ pub(crate) enum TargetBatch {
     Fanout {
         target: RouteTarget,
         list_json: String,
-        length: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        concurrency_json: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        max_json: Option<String>,
         mission: bool,
-        #[serde(skip_serializing_if = "Option::is_none")]
         instruction_authority: Option<InstructionAuthority>,
     },
 }
-#[derive(Clone, Debug, Serialize)]
-#[serde(
-    tag = "kind",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase"
-)]
+#[derive(Clone, Debug)]
 pub(crate) enum Expansion {
     Ready {
         batches: Vec<TargetBatch>,
     },
     Failed {
         target_index: usize,
-        code: &'static str,
         error_json: String,
     },
 }
@@ -502,7 +446,6 @@ pub(crate) fn preflight_expansion(
     for (target_index, target) in targets.iter().enumerate() {
         let RouteTarget::Step {
             each_path_json: Some(each),
-            concurrency_json,
             max_json,
             ..
         } = target
@@ -547,9 +490,6 @@ pub(crate) fn preflight_expansion(
             Ok(TargetBatch::Fanout {
                 target: target.clone(),
                 list_json: value_json,
-                length: values.len().to_string(),
-                concurrency_json: concurrency_json.clone(),
-                max_json: max_json.clone(),
                 mission,
                 instruction_authority: authority,
             })
@@ -559,7 +499,6 @@ pub(crate) fn preflight_expansion(
             Err(error) if ["OPERAND", "FANOUT_LIMIT"].contains(&error.code) => {
                 return Ok(Expansion::Failed {
                     target_index,
-                    code: error.code,
                     error_json: exact::encode(&object([(
                         "error",
                         object([
@@ -740,4 +679,37 @@ pub(crate) fn instruction_kind<'a>(
     } else {
         "string"
     })
+}
+
+#[cfg(test)]
+mod capture_tests {
+    use super::*;
+    use crate::argentic_core::{native::JsonDecoder, native_json::Decoder};
+
+    #[test]
+    fn route_captures_forward_literal_private_keys_in_order() {
+        let authority = r#"{"$serde_json::private::RawValue":{"nested":true},"pathJson":"[]","producerAgent":"agent","terminalId":"terminal"}"#;
+        let prompt =
+            r#"{"kind":"host","extension":[{"$serde_json::private::RawValue":"literal"}]}"#;
+        let metadata = r#"{"pathJson":"[]","mediaType":"application/json","extension":{"$serde_json::private::RawValue":1}}"#;
+        let raw = format!(
+            r#"{{"terminalId":"terminal","producerAgent":"agent","kind":"agent","outputJson":"{{}}","provenance":{{"instructions":[{authority}],"prompt":{prompt},"results":[{metadata}]}}}}"#
+        );
+        let native = Decoder(|number| Ok(number.to_owned()))
+            .parse(&native::Text::from(raw))
+            .unwrap();
+        let source = RouteSource::from_native(&native).unwrap();
+        assert_eq!(source.provenance.prompt.unwrap().to_json(), prompt);
+        assert_eq!(
+            PromptProvenance::Agent {
+                authority: source.provenance.instructions[0].clone()
+            }
+            .to_json(),
+            format!(r#"{{"kind":"agent","authority":{authority}}}"#)
+        );
+        assert_eq!(
+            source.provenance.results.unwrap()[0].media_type,
+            "application/json"
+        );
+    }
 }

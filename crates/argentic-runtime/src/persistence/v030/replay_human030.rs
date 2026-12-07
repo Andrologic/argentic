@@ -38,7 +38,7 @@ pub struct HumanProjection030 {
     pub timeout_ids: Vec<String>,
 }
 fn parsed(row: &sqlx::sqlite::SqliteRow, key: &str) -> Result<Value> {
-    Ok(serde_json::from_str(row.try_get(key)?)?)
+    Ok(argentic_core::durable_json::value(row.try_get(key)?)?)
 }
 fn rows_json(value: &Value, key: &str) -> Result<Vec<Value>> {
     Ok(value[key].as_array().ok_or("Missing clock array")?.clone())
@@ -100,7 +100,7 @@ pub(super) async fn verify(
                         agent["agentName"] == *name
                             && agent["agentDeclarationJson"]
                                 .as_str()
-                                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                                .and_then(|s| argentic_core::durable_json::value(s).ok())
                                 .is_some_and(|a| {
                                     a.get("answerTimeoutMs").is_some() || a["planFirst"] == "ask"
                                 })
@@ -162,7 +162,7 @@ pub(super) async fn verify(
             .events
             .get(event_id)
             .ok_or("Missing native Stop event")?;
-        let event: Value = serde_json::from_str(&record.event_json)?;
+        let event: Value = argentic_core::durable_json::value(&record.event_json)?;
         require(
             state.stopping
                 && receipt.identity == *id
@@ -271,12 +271,12 @@ pub(super) async fn verify(
                 && ticket.state_json == previous,
             "Clock ticket correlation",
         )?;
-        let options: Value = serde_json::from_str(&ticket.options_json)?;
+        let options: Value = argentic_core::durable_json::value(&ticket.options_json)?;
         require(
             options == json!({"maxSliceMs":2147483647}),
             "Clock options differ",
         )?;
-        let envelope: Value = serde_json::from_str(&ticket.event_json)?;
+        let envelope: Value = argentic_core::durable_json::value(&ticket.event_json)?;
         let event = &envelope["event"];
         let kind = event["kind"].as_str().ok_or("Clock event kind absent")?;
         let now = ms(envelope["nowMs"].as_str().ok_or("Clock time absent")?)?;
@@ -310,7 +310,7 @@ pub(super) async fn verify(
                 };
                 let work_kind = step.map(|s| s.r#type.as_str()).unwrap_or("agent");
                 let declaration: Value = step
-                    .map(|s| serde_json::from_str(&s.declaration_json))
+                    .map(|s| argentic_core::durable_json::value(&s.declaration_json))
                     .transpose()?
                     .unwrap_or(Value::Null);
 
@@ -318,7 +318,7 @@ pub(super) async fn verify(
                 let mut timeout = step.and_then(|s| s.timeout_ms_json.clone());
                 if work_kind == "call" && timeout.is_none() && recorded_timeout.is_some() {
                     if document.is_none() {
-                        document = Some(serde_json::from_str(&plan.document_json)?);
+                        document = Some(argentic_core::durable_json::value(&plan.document_json)?);
                     }
                     require(
                         crate::persistence::call_protocol030::is_remote_mcp_call(
@@ -379,7 +379,7 @@ pub(super) async fn verify(
                     .as_ref()
                     .and_then(|name| plan.agents.iter().find(|a| a["agentName"] == *name))
                     .and_then(|a| a["agentDeclarationJson"].as_str())
-                    .map(serde_json::from_str::<Value>)
+                    .map(argentic_core::durable_json::value)
                     .transpose()?;
                 let answer_limit = agent_declaration
                     .as_ref()
@@ -496,7 +496,7 @@ pub(super) async fn verify(
                         && event["answer"] == json!({"decision":decision,"comment":comment})
                 }
                 HumanAnswer030::Question { answer_json } => {
-                    let _: Value = serde_json::from_str(answer_json)?;
+                    let _: Value = argentic_core::durable_json::value(answer_json)?;
                     kind == "answer" && event["answer"].is_null()
                 }
             };
@@ -529,7 +529,7 @@ pub(super) async fn verify(
                 .events
                 .get(operator_id)
                 .ok_or("Missing operator event record")?;
-            let operator: Value = serde_json::from_str(&event_record.event_json)?;
+            let operator: Value = argentic_core::durable_json::value(&event_record.event_json)?;
             let hold = &operator["kind"]["Operator"];
             require(
                 operator["eventId"] == operator_id
@@ -652,8 +652,8 @@ pub(super) async fn verify(
             )?;
             break;
         };
-        let output: Value = serde_json::from_str(output)?;
-        let receipt: Value = serde_json::from_str(
+        let output: Value = argentic_core::durable_json::value(output)?;
+        let receipt: Value = argentic_core::durable_json::value(
             output["receiptJson"]
                 .as_str()
                 .ok_or("Clock receipt absent")?,
@@ -668,7 +668,7 @@ pub(super) async fn verify(
         )?;
         journal.push(json!({"eventJson":ticket.event_json,"receiptJson":output["receiptJson"]}));
         let state_json = output["stateJson"].as_str().ok_or("Clock state absent")?;
-        let clock_state: Value = serde_json::from_str(state_json)?;
+        let clock_state: Value = argentic_core::durable_json::value(state_json)?;
         require(
             clock_state
                 == json!({"format":"macro-agsdl-human-clock-journal/1","owner":owner,"options":options,"entries":journal}),
@@ -842,7 +842,7 @@ pub(super) async fn verify(
                 "Native resolution proof differs",
             )?;
             let proof_output = parsed(&proof, "output_json")?;
-            let proof_receipt: Value = serde_json::from_str(
+            let proof_receipt: Value = argentic_core::durable_json::value(
                 proof_output["receiptJson"]
                     .as_str()
                     .ok_or("Proof receipt absent")?,
@@ -863,7 +863,8 @@ pub(super) async fn verify(
                     .iter()
                     .find(|s| Some(&s.address) == a.step.as_ref())
                     .ok_or("Approval step absent")?;
-                let declaration: Value = serde_json::from_str(&step.declaration_json)?;
+                let declaration: Value =
+                    argentic_core::durable_json::value(&step.declaration_json)?;
                 let choices = declaration["next"]
                     .as_object()
                     .ok_or("Approval choices absent")?
@@ -873,7 +874,7 @@ pub(super) async fn verify(
                 let message = a
                     .message_json
                     .as_ref()
-                    .map(|s| serde_json::from_str::<Value>(s))
+                    .map(|s| argentic_core::durable_json::value(s))
                     .transpose()?
                     .unwrap_or(json!({}));
                 require(
@@ -1007,10 +1008,11 @@ pub(super) async fn verify(
         let mut proven = false;
         for event in events.iter().take(journal.len()) {
             let ticket = parsed(event, "ticket_json")?;
-            let envelope: Value =
-                serde_json::from_str(ticket["eventJson"].as_str().ok_or("Clock event absent")?)?;
+            let envelope: Value = argentic_core::durable_json::value(
+                ticket["eventJson"].as_str().ok_or("Clock event absent")?,
+            )?;
             let output = parsed(event, "output_json")?;
-            let receipt: Value = serde_json::from_str(
+            let receipt: Value = argentic_core::durable_json::value(
                 output["receiptJson"]
                     .as_str()
                     .ok_or("Clock output absent")?,

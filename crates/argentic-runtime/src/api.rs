@@ -426,7 +426,7 @@ impl StartSession<'_> {
         let capture = inspected.capture;
         let plan: persistence::flow030::FlowPlan030 =
             serde_json::from_str(&capture.compiled_plan_json)?;
-        let document: Value = serde_json::from_str(&plan.document_json)?;
+        let document: Value = argentic_core::durable_json::value(&plan.document_json)?;
         let needs_clock = argentic_core::uses_040_flow(&plan.versions.contract)
             || plan.steps.iter().any(|step| {
                 step.r#type == "approval" || step.r#type == "call" || step.timeout_ms_json.is_some()
@@ -441,7 +441,7 @@ impl StartSession<'_> {
             pool: pool.clone(),
             policy: current_policy,
         });
-        let authored: Value = serde_json::from_str(&capture.authored_source)?;
+        let authored: Value = argentic_core::durable_json::value(&capture.authored_source)?;
         let mut agents = std::collections::BTreeMap::new();
         for (name, agent) in authored["agents"].as_object().into_iter().flatten() {
             let id = agent["harness"].as_str().unwrap_or_default();

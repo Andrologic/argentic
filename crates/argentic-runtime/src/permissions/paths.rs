@@ -259,7 +259,7 @@ fn path_glob(pattern: &str, subject: &str, _deny: bool) -> Result<bool> {
                 false,
             );
         }
-        return glob(&pattern, &subject, true, false);
+        glob(&pattern, &subject, true, false)
     }
     #[cfg(not(windows))]
     glob(pattern, subject, true, false)

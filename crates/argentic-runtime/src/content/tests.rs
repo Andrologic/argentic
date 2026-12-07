@@ -64,18 +64,15 @@ fn context_binding_uses_native_policy_and_rejects_revocation() {
 #[tokio::test]
 async fn inline_values_and_inline_refs_remain_opaque_without_file_reads() {
     let temp = TempDir::new().unwrap();
-    let document = r#"{"agents":{"worker":{}},"content":{"item":{"value":{"uri":"file:///forbidden","ref":"x","n":9007199254740993}}}}"#;
-    let ctx = context(temp.path(), document, None, "read-only");
-    for input in [
-        r#"{"value":{"uri":"file:///forbidden","ref":"x","n":9007199254740993}}"#,
-        r#"{"ref":"item"}"#,
-    ] {
+    let opaque = r#"{"$serde_json::private::RawValue":{"uri":"file:///forbidden","ref":"x","n":9007199254740993}}"#;
+    let entry = format!(r#"{{"value":{opaque}}}"#);
+    let document = format!(r#"{{"agents":{{"worker":{{}}}},"content":{{"item":{entry}}}}}"#);
+    let ctx = context(temp.path(), &document, None, "read-only");
+    for input in [entry.as_str(), r#"{"ref":"item"}"#] {
         let receipt = resolve_content(&ctx, use_source(input, ContentUsage::Resource))
             .await
             .unwrap();
-        assert!(
-            matches!(receipt.payload, ContentPayload::Json { ref json } if json.contains("9007199254740993") && json.contains("file:///forbidden"))
-        );
+        assert!(matches!(receipt.payload, ContentPayload::Json { ref json } if json == opaque));
         assert_eq!(
             receipt.provenance.source_json_digest,
             digest(input.as_bytes())

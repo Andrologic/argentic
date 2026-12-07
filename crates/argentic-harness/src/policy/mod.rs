@@ -356,6 +356,13 @@ impl Policy {
     }
 
     /// A whole mount needs a grant that covers every file under it.
+    #[cfg(any(
+        all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ),
+        all(target_os = "macos", target_arch = "aarch64")
+    ))]
     pub(crate) fn blanket_allows_mount(&self, action: Action, root: &Path, zone: Zone) -> bool {
         if action == Action::Write
             && self.directories.iter().any(|(path, mode)| {
@@ -423,6 +430,13 @@ impl Policy {
         (restriction, exact_grant)
     }
 
+    #[cfg(any(
+        all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ),
+        all(target_os = "macos", target_arch = "aarch64")
+    ))]
     fn blanket_allow(&self, action: Action, zone: Zone) -> bool {
         self.default_effect(action, zone) == Effect::Allow
             || self.rules.iter().any(|(kind, matcher, effect)| {

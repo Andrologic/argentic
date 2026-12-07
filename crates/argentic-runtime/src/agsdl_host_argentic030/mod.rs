@@ -461,7 +461,7 @@ impl AgentExecutor030 for Executor {
             shell,
             &pointer,
         )?;
-        let contract: Value = serde_json::from_str(work.contract_json())?;
+        let contract: Value = argentic_core::durable_json::value(work.contract_json())?;
         AttestedWorkPolicy030::new(
             work,
             ADAPTER,
@@ -490,7 +490,7 @@ impl Executor {
         cancel: CancellationToken,
     ) -> Result<()> {
         let plan: FlowPlan030 = serde_json::from_str(&work.capture.compiled_plan_json)?;
-        let document: Value = serde_json::from_str(&plan.document_json)?;
+        let document: Value = argentic_core::durable_json::value(&plan.document_json)?;
         let agent = work.attempt.agent();
         let frozen = plan
             .agents
@@ -531,7 +531,7 @@ impl Executor {
                     .iter()
                     .find(|step| &step.address == address)
                     .ok_or_else(|| missing("step"))?;
-                Ok::<_, crate::persistence::dto::EngineFailure>(serde_json::from_str(
+                Ok::<_, crate::persistence::dto::EngineFailure>(argentic_core::durable_json::value(
                     &step.declaration_json,
                 )?)
             })
@@ -542,10 +542,10 @@ impl Executor {
             .clone()
             .ok_or_else(|| missing("instance"))?;
         let continuous = declaration["instance"] != "new";
-        let mut input: Value = serde_json::from_str(input_json)?;
+        let mut input: Value = argentic_core::durable_json::value(input_json)?;
         let mut message: Value = message_json
             .as_deref()
-            .map(serde_json::from_str)
+            .map(argentic_core::durable_json::value)
             .transpose()?
             .unwrap_or_default();
         let mut sources = Sources030::new(
@@ -589,7 +589,7 @@ impl Executor {
             .map(port::prompt_text)
             .transpose()?
             .unwrap_or_default();
-        let contract: Value = serde_json::from_str(&captured_work_contract030(
+        let contract: Value = argentic_core::durable_json::value(&captured_work_contract030(
             &CapturedWorkPlan030 {
                 system_start_id: &work.capture.identity.system_start_id,
                 source: &work.capture.source,

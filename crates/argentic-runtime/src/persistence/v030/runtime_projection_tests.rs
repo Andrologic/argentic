@@ -395,7 +395,7 @@ fn message_projection_distinguishes_queue_consumption_and_steer_fallback() {
     let mut first = activation("first", vec![], "done", false);
     first.start_effect_id = Some("start-first".into());
     first.result = Some(WorkResultRecord030::Completed {
-        output_json: r#"{"text":"Mission accomplie","results":{}}"#.into(),
+        output_json: r#"{"text":"Mission accomplie","results":{"message":{"$serde_json::private::RawValue":"literal"}}}"#.into(),
         route_key: None,
     });
     let queued = activation("queued", vec![], "queued", false);

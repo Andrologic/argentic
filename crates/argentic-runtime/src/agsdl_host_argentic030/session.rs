@@ -8,10 +8,11 @@ use std::{
     },
 };
 
+use argentic_core::durable_json;
 use argentic_harness::{providers::Message, r#loop::history_bytes};
 use flate2::{read::DeflateDecoder, write::DeflateEncoder, Compression};
-use serde::{Deserialize, Serialize};
-use serde_json::{value::RawValue, Value};
+use serde::{de::IgnoredAny, Deserialize, Serialize};
+use serde_json::Value;
 use sqlx::{SqliteConnection, SqlitePool};
 
 use self::credential::{ProviderBinding, ProviderCredential};
@@ -272,18 +273,20 @@ async fn load_checkpoint(
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
-    let history: Vec<Message> = if raw.first() == Some(&b'[') {
+    let raw = std::str::from_utf8(&raw).map_err(|_| unavailable())?;
+    let messages = if raw.starts_with('[') {
         // Existing arrays remain available to the native operator, but the
         // eligibility check refuses to send them to a provider.
-        serde_json::from_slice(&raw).map_err(|_| unavailable())?
+        raw
     } else {
-        let history: CheckpointHistory<&RawValue> =
-            serde_json::from_slice(&raw).map_err(|_| unavailable())?;
+        let history: CheckpointHistory<IgnoredAny> =
+            serde_json::from_str(raw).map_err(|_| unavailable())?;
         if let Some(provider) = provider {
             provider.verify(system_id, activation_id, &history.provider_binding)?;
         }
-        serde_json::from_str(history.messages.get()).map_err(|_| unavailable())?
+        checkpoint_messages(raw)?
     };
+    let history = decode_history(messages).map_err(|_| unavailable())?;
     if history
         .iter()
         .any(|message| matches!(message, Message::System(_)))
@@ -291,6 +294,23 @@ async fn load_checkpoint(
         return Err(unavailable());
     }
     Ok(history)
+}
+
+fn checkpoint_messages(raw: &str) -> Result<&str> {
+    Ok(durable_json::at_path(raw, &["messages"])
+        .map_err(|_| unavailable())?
+        .ok_or_else(unavailable)?
+        .get())
+}
+
+fn decode_history(raw: &str) -> serde_json::Result<Vec<Message>> {
+    let Value::Array(messages) = durable_json::value(raw)? else {
+        return Err(serde::de::Error::custom("Expected a message history array"));
+    };
+    messages
+        .into_iter()
+        .map(Message::from_checkpoint_value)
+        .collect()
 }
 
 /// Stage context before the controller's terminal transaction. A row is
@@ -313,7 +333,10 @@ pub(super) async fn stage_checkpoint(
     let mut history = Vec::new();
     serde_json::to_writer(&mut history, &checkpoint)?;
     if history.len() > MAX_IDLE_JSON_BYTES
-        || serde_json::from_slice::<CheckpointHistory<Vec<Message>>>(&history).is_err()
+        || std::str::from_utf8(&history)
+            .ok()
+            .and_then(|raw| checkpoint_messages(raw).ok())
+            .is_none_or(|messages| decode_history(messages).is_err())
     {
         return Err(failure(
             "ARGENTIC_SESSION_HISTORY",
@@ -425,7 +448,8 @@ impl IdleHistory {
                 "The decoded Argentic session history exceeds its byte limit",
             ));
         }
-        Ok(serde_json::from_slice(&json)?)
+        let raw = std::str::from_utf8(&json).map_err(std::io::Error::other)?;
+        Ok(decode_history(raw)?)
     }
 
     /// Removes the instance history and decodes it outside the sessions lock.
@@ -467,6 +491,15 @@ impl IdleHistory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkpoint_history_preserves_private_keys_in_provider_replay() {
+        let messages = r#"[{"Assistant":{"text":"","reasoning":"","calls":[],"replay":{"format":"Responses","model":{"provider":"local","model":"model","variant":null},"items":[{"$serde_json::private::RawValue":1,"type":"reasoning"}]}}}]"#;
+        let checkpoint = format!(r#"{{"providerBinding":{{}},"messages":{messages}}}"#);
+        let raw = checkpoint_messages(&checkpoint).unwrap();
+        let history = decode_history(raw).unwrap();
+        assert!(durable_json::equal(raw, &serde_json::to_string(&history).unwrap()).unwrap());
+    }
 
     #[test]
     fn idle_history_decode_bounds_inflated_bytes() {
