@@ -77,3 +77,59 @@ bout en bout restent à relancer sur un runner compatible.
 - **Shell Windows.** Qualifier un backend dédié si les workflows Windows
   doivent lancer des commandes. Le corpus Linux ne renseigne ni sur les
   garanties de confinement ni sur la fin physique des processus Windows.
+
+## Campagne 3 avec LM Studio
+
+Le binaire de référence correspond à `b08cfa6`, qui réunit `main` à
+`db45f16` et la PR #77. Le binaire corrigé correspond à `f5be4fa`.
+Le banc et les vérificateurs sont ceux de la PR #72 à `cb593f6`.
+[PR #77](https://github.com/Andrologic/argentic/pull/77) ·
+[PR #72](https://github.com/Andrologic/argentic/pull/72)
+
+Les deux binaires tournent sur le même hôte Linux ARM64, avec LM Studio sur
+la boucle locale. GPT OSS 20B utilise Responses avec un effort `medium` et
+Qwen3-Coder 30B utilise Chat Completions. Chaque essai dispose de 180 s,
+20 requêtes comptées, 32 768 jetons de contexte et jusqu’à 4 096 jetons de
+sortie par réponse. Le banc alterne le premier binaire d’une répétition à
+l’autre et répète cinq fois les tâches `shell-build`, `module-rename`, `new-module`
+et `json-config`, ainsi que les tâches témoins `project-instructions` et
+`readme-from-code`.
+
+Une réussite exige une fin acceptée par le harnais et un vérificateur au vert.
+Les intervalles de Wilson à 95 % décrivent les taux observés sur ce corpus.
+L’appariement compare les deux binaires pour la même tâche et la même
+répétition.
+
+| Modèle | Avant, IC 95 % | Après, IC 95 % | Avant seul | Après seul | Égalités |
+| --- | --- | --- | ---: | ---: | ---: |
+| GPT OSS 20B | 15/30 [33,2 % à 66,8 %] | 22/30 [55,6 % à 85,8 %] | 5 | 12 | 13 |
+| Qwen3-Coder 30B | 23/30 [59,1 % à 88,2 %] | 29/30 [83,3 % à 99,4 %] | 1 | 7 | 22 |
+
+Chaque cellule ci-dessous donne les nombres de paires où seul le binaire de
+référence réussit, où seul le binaire corrigé réussit et où les deux verdicts
+sont identiques, dans cet ordre.
+
+| Tâche | GPT OSS 20B | Qwen3-Coder 30B |
+| --- | ---: | ---: |
+| `shell-build` | 0 / 5 / 0 | 1 / 0 / 4 |
+| `module-rename` | 1 / 3 / 1 | 0 / 1 / 4 |
+| `new-module` | 1 / 2 / 2 | 0 / 0 / 5 |
+| `json-config` | 1 / 0 / 4 | 0 / 4 / 1 |
+| `project-instructions` | 1 / 2 / 2 | 0 / 2 / 3 |
+| `readme-from-code` | 1 / 0 / 4 | 0 / 0 / 5 |
+
+GPT OSS termine les cinq essais `shell-build` avec le binaire corrigé,
+contre zéro avec la référence. Le nombre d’essais où le vérificateur passe
+sans fin acceptée descend de sept à deux. Le nombre médian de requêtes
+passe de 18,5 à 9. Les résultats incluent quatre erreurs du moteur LM Studio
+avec le binaire corrigé et un échec de stockage à l’ouverture du binaire de
+référence.
+
+Qwen3-Coder passe de 1/5 à 5/5 sur `json-config` et de 5/5 à 4/5 sur
+`shell-build`. Sa médiane reste à 13,5 requêtes. Les essais comparent les
+quatre changements ensemble, ce qui empêche d’isoler l’effet de chacun.
+
+Le surcoût médian sur la première requête, mesuré par paire, est de 30 jetons
+d’entrée pour les deux modèles. Les écarts vont de 23 à 34 jetons sur les
+29 paires GPT OSS et les 30 paires Qwen3-Coder qui ont un décompte dans les
+deux versions. Cette mesure inclut l’aperçu du dépôt et l’indication `python3`.
