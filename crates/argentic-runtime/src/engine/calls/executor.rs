@@ -301,7 +301,7 @@ fn require_current_call_policy(
     ) || !matches!(
         project.agsdl_host_permissions,
         RequestedPermissions::Preset(Preset::Workspace)
-    ) || project.tools.get("readOnly").and_then(Value::as_bool) == Some(true)
+    ) || project.tools.read_only
     {
         return Err(failure(
             "PERMISSION",

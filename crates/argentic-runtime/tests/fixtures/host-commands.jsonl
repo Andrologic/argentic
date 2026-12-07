@@ -1,0 +1,12 @@
+{"entry":{"deliveryId":"entry","messageJson":"{\"prompt\":\"text\",\"data\":9007199254740993123456789.0012300e+99}"},"op":"preflight"}
+{"entry":{"deliveryId":"entry","messageJson":"{\"prompt\":\"text\",\"data\":9007199254740993123456789.0012300e+99}"},"op":"start","requestId":"start-1"}
+{"continuation":{"offset":10,"revision":"1","scope":{"snapshotId":"snapshot","source":{"owner":{"branch":"main","planId":"plan","projectId":"project"},"revision":"1","sourceSha256":"sha"},"systemStartId":"sys"}},"op":"inspect","query":{"snapshotId":"snapshot","source":{"owner":{"branch":"main","planId":"plan","projectId":"project"},"revision":"1","sourceSha256":"sha"},"systemStartId":"sys"}}
+{"continuation":{"cursor":"cur","offset":1,"scope":{"source":{"owner":{"branch":"main","planId":"plan","projectId":"project"},"revision":"1","sourceSha256":"sha"},"systemStartId":"sys"}},"op":"humans","scope":{"source":{"owner":{"branch":"main","planId":"plan","projectId":"project"},"revision":"1","sourceSha256":"sha"},"systemStartId":"sys"}}
+{"input":{"answer":{"answerJson":"{\"prompt\":\"text\",\"data\":9007199254740993123456789.0012300e+99}","kind":"question"},"expectedRevision":"1","requestId":"answer-1","scope":{"source":{"owner":{"branch":"main","planId":"plan","projectId":"project"},"revision":"1","sourceSha256":"sha"},"systemStartId":"sys"}},"op":"answer"}
+{"input":{"action":{"activationId":"activation","kind":"interruptWork"},"requestId":"pause-1","scope":{"snapshotId":"snapshot","source":{"owner":{"branch":"main","planId":"plan","projectId":"project"},"revision":"1","sourceSha256":"sha"},"systemStartId":"sys"}},"op":"controlRun"}
+{"input":{"agentName":"agent","delivery":"queue","deliveryId":"delivery","instance":null,"messageJson":"{\"prompt\":\"text\",\"data\":9007199254740993123456789.0012300e+99}","scope":{"snapshotId":"snapshot","source":{"owner":{"branch":"main","planId":"plan","projectId":"project"},"revision":"1","sourceSha256":"sha"},"systemStartId":"sys"}},"op":"deliver"}
+{"op":"stop","requestId":"stop-1","systemStartId":"sys"}
+{"op":"runs"}
+{"op":"runs","page":{"afterRequestId":"start-1"}}
+{"approved":["sys"],"op":"shutdown"}
+{"approved":["sys"],"op":"quit"}

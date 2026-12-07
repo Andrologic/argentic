@@ -437,10 +437,10 @@ async fn exercise_project_sources() {
                 "modules":[{"harness":"codex","moduleJson":argentic_runtime::api::codex_module()}],
                 "harnesses":[harness],"agents":agents,"hostCapabilities":[]});
             let result = argentic_runtime::Engine::new()
-                .compile_document(source.clone(), authored.clone(), registry.to_string())
+                .compile_document_json(source.clone(), authored.clone(), registry.to_string())
                 .await
                 .unwrap();
-            let report: serde_json::Value = serde_json::from_str(&result.result_json).unwrap();
+            let report: serde_json::Value = serde_json::to_value(&result.report).unwrap();
             assert_eq!(report["static"]["valid"], true, "{report}");
             assert_eq!(report["runtime"]["supported"], true, "{report}");
             (

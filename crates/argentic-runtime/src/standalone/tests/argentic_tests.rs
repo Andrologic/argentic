@@ -189,6 +189,7 @@ async fn missing_skill_in_later_agent_blocks_preflight_and_start() {
     else {
         panic!("Preflight must refuse the missing skill");
     };
+    let error = error.into_failure();
     assert_eq!(error.code, "CONTENT_SOURCE_UNSUPPORTED", "{error:?}");
     assert_eq!(error.pointer, "/agents/later/skills");
     let Err(error) = host
@@ -2176,7 +2177,7 @@ async fn a_host_restart_interrupts_argentic_runs_and_new_runs_start_fresh() {
         .await
         .with_argentic(server.config(None))
         .unwrap();
-    assert_eq!(host.runs().await.unwrap()[0]["interrupted"], true);
+    assert!(host.runs().await.unwrap()[0].interrupted);
     assert!(host.active_runs().await.unwrap().is_empty());
     let rows: Vec<(String, Vec<u8>)> = sqlx::query_as(
         "SELECT c.activation_id,c.history FROM engine_argentic_session_checkpoints c
@@ -3252,12 +3253,17 @@ async fn qualification_refuses_unregistered_and_opted_out_adapters() {
     let error = host
         .preflight_with_harnesses(entry().as_ref(), &opt_in())
         .await
-        .unwrap_err();
+        .unwrap_err()
+        .into_failure();
     assert_eq!(error.pointer, "/agents/worker/harness");
     let host = host
         .with_argentic(serde_json::from_value(config("http://127.0.0.1:1/v1", None)).unwrap())
         .unwrap();
-    let error = host.preflight(entry().as_ref(), false).await.unwrap_err();
+    let error = host
+        .preflight(entry().as_ref(), false)
+        .await
+        .unwrap_err()
+        .into_failure();
     assert_eq!(error.code, "HARNESS_OPT_IN_REQUIRED");
     close(&host).await;
 }
@@ -3329,7 +3335,8 @@ async fn uses_the_configured_default_model_when_the_agent_omits_name() {
     let error = unconfigured
         .preflight_with_harnesses(entry().as_ref(), &opt_in())
         .await
-        .unwrap_err();
+        .unwrap_err()
+        .into_failure();
     assert_eq!(error.pointer, "/agents/worker/model/name");
     close(&unconfigured).await;
 
@@ -3398,7 +3405,7 @@ async fn qualification_rejects_read_restrictions_on_shell_runtime_paths() {
                 .await;
             if shell {
                 assert_eq!(
-                    report.unwrap_err().pointer,
+                    report.unwrap_err().failure().pointer,
                     format!("/agents/worker/permissions/{suffix}")
                 );
             } else {
@@ -3752,7 +3759,7 @@ async fn restart_fences_an_unconfirmed_workspace_publication() {
         .await
         .unwrap();
         assert!(host.active_runs().await.unwrap().is_empty());
-        assert_eq!(host.runs().await.unwrap()[0]["interrupted"], true);
+        assert!(host.runs().await.unwrap()[0].interrupted);
         let intents = host
             .read_argentic_publication_intents(&system_start_id)
             .await

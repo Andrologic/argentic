@@ -294,12 +294,16 @@ pub(crate) async fn read(
         // Waiting for a person is the approval itself, so no machine clock
         // belongs to a flow choice.
         if kind != "approval" {
-            let clock_works: Vec<ClockWork> = serde_json::from_str(row.try_get("clock_works")?)?;
+            let clock_works: Vec<ClockWork> =
+                argentic_core::durable_json::array(row.try_get("clock_works")?)?
+                    .into_iter()
+                    .map(serde_json::from_str)
+                    .collect::<serde_json::Result<_>>()?;
             if clock_works.len() != work_ids.len() {
                 return Err(sqlx::Error::RowNotFound.into());
             }
             for (work, clock) in work_ids.iter().zip(clock_works) {
-                let snapshot: Value = serde_json::from_str(&clock.snapshot)?;
+                let snapshot = argentic_core::durable_json::value(&clock.snapshot)?;
                 let elapsed = snapshot["elapsedMachineMs"].as_str().unwrap_or("0");
                 let remaining = clock
                     .timeout

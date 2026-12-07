@@ -1471,7 +1471,11 @@ mod tests {
         fn lock_project<'a>(&'a self, _: &'a str) -> PolicyFuture<'a, ProjectPolicyLease> {
             Box::pin(async move {
                 let guard = self.project.clone().read_owned().await;
-                Ok(ProjectPolicyLease::new(Value::Null, guard.clone(), guard))
+                Ok(ProjectPolicyLease::new(
+                    Default::default(),
+                    guard.clone(),
+                    guard,
+                ))
             })
         }
     }

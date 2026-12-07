@@ -1,23 +1,30 @@
 use serde::{Deserialize, Serialize};
 
 macro_rules! dto {
-    ($name:ident { $($field:ident : $ty:ty),* $(,)? }) => {
+    ($(#[$attr:meta])* $name:ident { $($field:ident : $ty:ty),* $(,)? }) => {
+        $(#[$attr])*
         #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
         pub struct $name { $(pub $field: $ty),* }
     };
 }
-dto!(EngineSourceOwner {
-    project_id: String,
-    plan_id: String,
-    branch: String
-});
-dto!(EngineSourceRevision {
-    owner: EngineSourceOwner,
-    revision: String,
-    source_sha256: String
-});
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+dto!(
+    #[derive(schemars::JsonSchema)]
+    EngineSourceOwner {
+        project_id: String,
+        plan_id: String,
+        branch: String
+    }
+);
+dto!(
+    #[derive(schemars::JsonSchema)]
+    EngineSourceRevision {
+        owner: EngineSourceOwner,
+        revision: String,
+        source_sha256: String
+    }
+);
+#[derive(schemars::JsonSchema, Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EngineAssociations {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -27,14 +34,17 @@ pub struct EngineAssociations {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub conversation_id: Option<String>,
 }
-dto!(EngineVersions {
-    snapshot: String,
-    contract: String,
-    compiler: String,
-    runtime: String,
-    registry: String,
-    profile: String
-});
+dto!(
+    #[derive(schemars::JsonSchema)]
+    EngineVersions {
+        snapshot: String,
+        contract: String,
+        compiler: String,
+        runtime: String,
+        registry: String,
+        profile: String
+    }
+);
 dto!(EngineAgentConfiguration {
     agent_name: String,
     configuration_name: String,
@@ -46,17 +56,21 @@ dto!(EngineAgentConfiguration {
     scope_json: String
 });
 dto!(EngineSnapshot { system_start_id: String, source: EngineSourceRevision, authored_source: String, versions: EngineVersions, agents: Vec<EngineAgentConfiguration>, compiled_plan_json: String, associations: EngineAssociations });
-dto!(EngineEntry {
-    delivery_id: String,
-    message_json: String
-});
+dto!(
+    #[derive(schemars::JsonSchema)]
+    EngineEntry {
+        delivery_id: String,
+        message_json: String
+    }
+);
 dto!(EngineStartRequest { source: EngineSourceRevision, profile: String, associations: EngineAssociations, request_id: String, entry: Option<EngineEntry> });
 dto!(EngineStartReceipt {
     system_start_id: String,
     flow_invocation_id: String,
     snapshot: EngineSnapshot
 });
-dto!(EngineWork { system_start_id: String, flow_invocation_id: String, activation_id: String, step: Option<Vec<String>>, agent_instance_id: Option<String> });
+dto!(#[derive(schemars::JsonSchema)]
+EngineWork { system_start_id: String, flow_invocation_id: String, activation_id: String, step: Option<Vec<String>>, agent_instance_id: Option<String> });
 dto!(EngineValue {
     origin: String,
     value_json: String
@@ -166,20 +180,25 @@ dto!(EngineSettlement {
     status: String,
     evidence_json: String
 });
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SourceErrorKind {
     Io,
     InvalidContent,
 }
 
-dto!(SourceDiagnostic {
-    path: String,
-    pointer: String,
-    kind: SourceErrorKind,
-});
+dto!(
+    #[derive(schemars::JsonSchema)]
+    SourceDiagnostic {
+        path: String,
+        pointer: String,
+        kind: SourceErrorKind,
+    }
+);
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Failure from a native engine operation. The wire code stays open to
+/// compiler, source and harness-specific diagnostics.
+#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EngineFailure {
     pub code: String,
@@ -189,3 +208,11 @@ pub struct EngineFailure {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<Box<SourceDiagnostic>>,
 }
+
+impl std::fmt::Display for EngineFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} at {}: {}", self.code, self.pointer, self.message)
+    }
+}
+
+impl std::error::Error for EngineFailure {}

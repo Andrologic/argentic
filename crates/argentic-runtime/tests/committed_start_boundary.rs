@@ -39,7 +39,7 @@ impl PolicySource for Policy {
     fn lock_project<'a>(&'a self, _: &'a str) -> PolicyFuture<'a, ProjectPolicyLease> {
         Box::pin(async {
             Ok(ProjectPolicyLease::new(
-                json!({}),
+                Default::default(),
                 serde_json::from_value(json!("workspace")).unwrap(),
                 (),
             ))

@@ -9,7 +9,9 @@ use std::{
 };
 
 /// A host-selected model and optional effort for one agent in a run.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[derive(
+    schemars::JsonSchema, Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize,
+)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ModelOverride {
     pub name: String,
@@ -364,7 +366,7 @@ mod tests {
                 &document,
                 source["sourceSha256"].as_str().unwrap(),
                 &scope,
-                &observed.into(),
+                &observed.try_into().unwrap(),
             );
             if let Some(expected) = expected_error {
                 let error = captured.unwrap_err();
