@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- Standalone storage upgrades to `standalone-011` through a transactional
+  migration ledger with SHA-256 checksums. Existing `post-042` engine data
+  stays in place. A retained Stop that fails correlation is quarantined and
+  reported without blocking other runs.
+- Install the standalone JSON-lines host with `cargo install --path
+  crates/argentic-runtime`. Disconnect drainage attempts are bounded.
+  A final `DRAIN_FAILED` error exits with a nonzero status.
+- Human submissions accept a run-scoped `answerId` and replay the same
+  receipt after reconnecting. Rust struct literals for `HumanSubmission`
+  supply `answer_id: None` to keep the previous behavior.
+- Run the core fuzz targets weekly and on demand. The runtime denies
+  undocumented unsafe blocks in Clippy.
+
 - Rust integration API migration. `Engine::compile_document` and its
   harness-aware counterpart take a `CompileRegistry`. Use the corresponding
   `compile_document_json*` method to pass existing encoded registry input.

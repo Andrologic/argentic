@@ -266,10 +266,12 @@ async fn darwin_calls_checks_stop_and_finish_loss() {
     };
     let pid: i32 = receipt.stdout.parse().unwrap();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    // SAFETY: Signal zero probes the descendant's reported PID without delivering a signal.
     while unsafe { libc::kill(pid, 0) } == 0 && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(
+        // SAFETY: Signal zero checks the same PID without delivering a signal.
         unsafe { libc::kill(pid, 0) },
         -1,
         "descendant survived Stop"

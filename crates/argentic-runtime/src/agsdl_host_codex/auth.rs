@@ -134,6 +134,8 @@ async fn read_file(source: &Path) -> Result<Credentials> {
     }
     let unavailable = || error("CODEX_AUTH_SOURCE_UNAVAILABLE");
     if !meta.is_file()
+        // SAFETY: geteuid takes no arguments and returns the effective UID used for this ownership
+        // check.
         || meta.uid() != unsafe { libc::geteuid() }
         || meta.mode() & 0o077 != 0
         || meta.nlink() != 1
@@ -371,6 +373,7 @@ mod tests {
         let fifo = root.join("fifo");
         use std::os::unix::ffi::OsStrExt;
         let c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: c is the fixture's live NUL-terminated FIFO path.
         assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
         assert!(
             tokio::time::timeout(std::time::Duration::from_secs(1), read(&fifo))

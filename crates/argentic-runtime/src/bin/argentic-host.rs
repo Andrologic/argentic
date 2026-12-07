@@ -1,4 +1,5 @@
-//! Explicit JSON-lines operator for the standalone host. See ../HOST.md.
+//! Explicit JSON-lines operator for the standalone host. See ../../HOST.md.
+#![deny(clippy::undocumented_unsafe_blocks)]
 use argentic_runtime::{
     persistence::{self, dto::EngineStopRequest},
     standalone::{stdio::*, Host},
@@ -225,6 +226,7 @@ async fn serve<F: Future<Output = persistence::Result<(CommandResult, bool)>>>(
             let page = host.runs_page(None).await?;
             Ok::<_, persistence::dto::EngineFailure>(Reply::Ready(Ready {
                 ready: true,
+                quarantined_stops: host.quarantined_stops(),
                 source: host.source().await,
                 runs: page.runs,
                 runs_next_page: page.next_page,
@@ -319,27 +321,70 @@ async fn serve<F: Future<Output = persistence::Result<(CommandResult, bool)>>>(
     if let Some(notice) = closing_notice {
         let _ = output.try_send((notice, oneshot::channel().0));
     }
-    // EOF/Ctrl-C/output loss never abandons physical owners. The explicit startup
-    // consent covers these runs. Retry the same retirement until it is joined.
-    loop {
-        match host.drain_on_disconnect().await {
-            Ok(()) => {
-                write_final_output(&output, Reply::Drained(Drained { drained: true })).await;
+    drain_disconnect(
+        &output,
+        || host.shutdown_started(),
+        || host.drain_on_disconnect(),
+    )
+    .await
+}
+
+async fn drain_disconnect<F: Future<Output = persistence::Result<()>>>(
+    output: &Output,
+    shutdown_started: impl Fn() -> bool,
+    mut drain: impl FnMut() -> F,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // Give retirement three attempts. A persistent storage or join failure
+    // must release the process lock so another host can recover the run.
+    let delays = [
+        Duration::ZERO,
+        Duration::from_millis(250),
+        Duration::from_secs(1),
+    ];
+    for (attempt, delay) in delays.into_iter().enumerate() {
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        let error = match tokio::time::timeout(Duration::from_secs(10), drain()).await {
+            Ok(Ok(())) => {
+                write_final_output(output, Reply::Drained(Drained { drained: true })).await;
                 return Ok(());
             }
-            Err(e) => {
-                let _ = output.try_send((
-                    Reply::Error {
-                        error: ReplyError::Engine(e),
-                        shutdown_started: Some(host.shutdown_started()),
-                        retrying_drain: Some(true),
-                    },
-                    oneshot::channel().0,
-                ));
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            Ok(Err(error)) => error,
+            Err(_) => {
+                persistence::failure("SHUTDOWN_PENDING", "host", "Retirement attempt timed out")
             }
+        };
+        if attempt + 1 == delays.len() {
+            let message = format!(
+                "Drain failed after {} attempts ({}). Reopen the data directory to inspect interrupted or uncertain runs.",
+                delays.len(), error.code,
+            );
+            write_final_output(
+                output,
+                Reply::Error {
+                    error: ReplyError::Engine(persistence::failure(
+                        "DRAIN_FAILED",
+                        "host",
+                        &message,
+                    )),
+                    shutdown_started: Some(shutdown_started()),
+                    retrying_drain: Some(false),
+                },
+            )
+            .await;
+            return Err(message.into());
         }
+        let _ = output.try_send((
+            Reply::Error {
+                error: ReplyError::Engine(error),
+                shutdown_started: Some(shutdown_started()),
+                retrying_drain: Some(true),
+            },
+            oneshot::channel().0,
+        ));
     }
+    unreachable!("the final attempt returns")
 }
 
 fn protocol_error(
@@ -374,13 +419,18 @@ fn main() {
             std::process::exit(1);
         }
     }
-    let result = run_on_runtime(async {
+    let success = run_on_runtime(async {
         let result = run().await;
         argentic_runtime::standalone::flush_diagnostics().await;
-        result
+        if let Err(error) = result {
+            let message = error.to_string();
+            let report = tokio::task::spawn_blocking(move || eprintln!("{message}"));
+            let _ = tokio::time::timeout(Duration::from_millis(100), report).await;
+            return false;
+        }
+        true
     });
-    if let Err(e) = result {
-        eprintln!("{e}");
+    if !success {
         std::process::exit(1);
     }
 }
@@ -392,7 +442,7 @@ fn run_on_runtime<F: std::future::Future>(future: F) -> F::Output {
         .expect("Tokio runtime");
     let result = runtime.block_on(future);
     // Tokio's blocking stdin read may outlive an interrupted command loop.
-    // The host has already drained its owned resources by this point.
+    // Drain attempts and final output have already finished by this point.
     runtime.shutdown_background();
     result
 }
@@ -452,6 +502,8 @@ mod tests {
             .expect("Child did not install the signal handler");
             // The child has installed its signal handler and submitted the stdin read.
             assert_eq!(
+                // SAFETY: child owns the still-running fixture process and signal is SIGINT or
+                // SIGTERM.
                 unsafe { libc::kill(child.id().unwrap() as libc::pid_t, signal) },
                 0
             );
@@ -476,6 +528,55 @@ mod output_tests {
     use tokio::io::AsyncWriteExt;
 
     mod host_golden;
+
+    #[tokio::test(start_paused = true)]
+    async fn persistent_storage_error_ends_drain_with_a_final_record() {
+        let (output, mut pending) = mpsc::channel::<(Reply, oneshot::Sender<bool>)>(1);
+        let reader = tokio::spawn(async move {
+            let mut replies = Vec::new();
+            while let Some((reply, ack)) = pending.recv().await {
+                replies.push(serde_json::to_value(reply).unwrap());
+                let _ = ack.send(true);
+            }
+            replies
+        });
+        let start = tokio::time::Instant::now();
+        let mut attempts = Vec::new();
+        let result = drain_disconnect(
+            &output,
+            || true,
+            || {
+                attempts.push(start.elapsed());
+                std::future::ready(Err(persistence::failure(
+                    "STORAGE",
+                    "host",
+                    "Test storage failure",
+                )))
+            },
+        )
+        .await;
+        drop(output);
+
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("after 3 attempts (STORAGE)"));
+        assert_eq!(
+            attempts,
+            [
+                Duration::ZERO,
+                Duration::from_millis(250),
+                Duration::from_millis(1250)
+            ]
+        );
+        let replies = reader.await.unwrap();
+        assert_eq!(replies.len(), 3);
+        assert_eq!(replies[0]["retryingDrain"], true);
+        assert_eq!(replies[1]["retryingDrain"], true);
+        assert_eq!(replies[2]["error"]["code"], "DRAIN_FAILED");
+        assert_eq!(replies[2]["retryingDrain"], false);
+        assert_eq!(replies[2]["shutdownStarted"], true);
+    }
 
     async fn waiting_host(dir: &Path) -> Host {
         let workspace = dir.join("workspace");

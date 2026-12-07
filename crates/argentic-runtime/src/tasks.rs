@@ -1295,6 +1295,7 @@ mod process_tests {
             .await
             .unwrap()
             .unwrap());
+        // SAFETY: Signal zero checks the fixture PID without delivering a signal.
         assert_eq!(unsafe { libc::kill(pid as libc::pid_t, 0) }, -1);
         assert!(registry.unjoined_flow_effects("system").unwrap().is_empty());
     }
@@ -1351,6 +1352,7 @@ mod process_tests {
             .await
             .unwrap()
             .unwrap();
+        // SAFETY: Signal zero checks the fixture PID without delivering a signal.
         assert_eq!(unsafe { libc::kill(pid as libc::pid_t, 0) }, -1);
         assert!(matches!(
             registry.entries.lock().unwrap().requests["synthetic-copilot"],

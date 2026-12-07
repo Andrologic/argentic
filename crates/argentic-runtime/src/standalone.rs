@@ -421,6 +421,7 @@ pub struct Host {
     database_lock: Arc<Mutex<DatabaseLock>>,
     shutdown_complete: Arc<AtomicBool>,
     start_slots: Option<Arc<Semaphore>>,
+    quarantined: u32,
 }
 
 const RUN_INVENTORY_PAGE_SIZE: i64 = 100;
@@ -435,6 +436,13 @@ pub struct RunRecord {
     pub source: EngineSourceRevision,
     /// Whether a previous native owner was interrupted.
     pub interrupted: bool,
+    /// A retained Stop failed its restart checks and needs operator attention.
+    #[serde(
+        default,
+        rename = "stopRecoveryQuarantined",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub stop_recovery_quarantined: bool,
 }
 
 /// A retained Start with its caller-supplied request ID.
@@ -807,10 +815,18 @@ impl Host {
         };
         inputs.verify()?;
         let pool = crate::sqlite::open_standalone(&data.join("engine.sqlite")).await?;
-        crate::sqlite::prepare_human_observation(&pool).await?;
         api::interrupt_previous_runs(&pool).await?;
         let engine = Engine::new();
         crate::agsdl_host_flow030::recover_pending_stops030(&engine, &pool).await?;
+        let quarantined = sqlx::query_scalar("SELECT count(*) FROM engine_stop_quarantine")
+            .fetch_one(&pool)
+            .await?;
+        if quarantined != 0 {
+            crate::agsdl_host_diagnostics030::report(serde_json::json!({
+                "kind": "argentic.stopRecoveryQuarantined",
+                "count": quarantined,
+            }));
+        }
         let policies = Policies(Arc::new(RwLock::new(inputs)));
         let context = HostContext::new(data, Arc::new(policies.clone()));
         Ok(Self {
@@ -822,6 +838,7 @@ impl Host {
             database_lock: Arc::new(Mutex::new(lock)),
             shutdown_complete: Arc::new(AtomicBool::new(false)),
             start_slots: None,
+            quarantined,
         })
     }
     /// Returns the source revision authenticated at open, including exact bytes' digest.
@@ -1108,6 +1125,7 @@ impl Host {
             database_lock: self.database_lock.clone(),
             shutdown_complete: self.shutdown_complete.clone(),
             start_slots: None,
+            quarantined: self.quarantined,
         };
         let allowed_harnesses = allowed_harnesses.clone();
         let (mut reply, result) = oneshot::channel();
@@ -1317,9 +1335,10 @@ impl Host {
     }
 
     async fn run_inventory(&self, after: Option<&str>, limit: i64) -> Result<RunInventoryPage> {
-        let rows: Vec<(String, String, String, bool)> = sqlx::query_as(
+        let rows: Vec<(String, String, String, bool, bool)> = sqlx::query_as(
             "SELECT s.request_id,s.receipt_json,r.source_json,
-                EXISTS(SELECT 1 FROM engine_flow030_interruptions i WHERE i.system_id=s.system_id)
+                EXISTS(SELECT 1 FROM engine_flow030_interruptions i WHERE i.system_id=s.system_id),
+                EXISTS(SELECT 1 FROM engine_stop_quarantine q WHERE q.system_id=s.system_id)
              FROM engine_start030_requests s
              JOIN engine_flow030_runs r USING(system_id,invocation_id)
              WHERE s.request_id >= ? AND (? IS NULL OR s.request_id <> ?)
@@ -1344,28 +1363,54 @@ impl Host {
         let runs = rows
             .into_iter()
             .take(len)
-            .map(|(request_id, receipt, source, interrupted)| {
-                Ok(RunInventoryEntry {
-                    request_id,
-                    run: RunRecord {
-                        source: serde_json::from_str(&source)?,
-                        receipt: serde_json::from_str(&receipt)?,
-                        interrupted,
-                    },
-                })
-            })
+            .map(
+                |(request_id, receipt, source, interrupted, stop_recovery_quarantined)| {
+                    Ok(RunInventoryEntry {
+                        request_id,
+                        run: RunRecord {
+                            source: serde_json::from_str(&source)?,
+                            receipt: serde_json::from_str(&receipt)?,
+                            interrupted,
+                            stop_recovery_quarantined,
+                        },
+                    })
+                },
+            )
             .collect::<Result<_>>()?;
         Ok(RunInventoryPage { runs, next_page })
     }
+    /// Number of retained runs whose Stop recovery needs operator attention.
+    pub fn quarantined_stops(&self) -> u32 {
+        self.quarantined
+    }
+
+    async fn stop_recovery_quarantined(&self, system: &str) -> Result<bool> {
+        if self.quarantined == 0 {
+            return Ok(false);
+        }
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM engine_stop_quarantine WHERE system_id=?)",
+        )
+        .bind(system)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
     /// Read a page of a retained run projection. Pass back its cursor unchanged.
     pub async fn projection(
         &self,
         query: api::RuntimeProjectionQuery030,
         next: Option<api::RuntimeProjectionContinuation030>,
     ) -> Result<api::RuntimeProjectionPage030> {
-        self.engine
+        let mut page = self
+            .engine
             .runtime_projection(&self.pool, query, next)
-            .await
+            .await?;
+        page.stop_recovery_quarantined = self
+            .stop_recovery_quarantined(&page.scope.system_start_id)
+            .await?;
+        page.termination_uncertain |= page.stop_recovery_quarantined;
+        Ok(page)
     }
     /// Read a page of attested human requests for a retained run.
     pub async fn humans(
@@ -1398,6 +1443,16 @@ impl Host {
         &self,
         request: EngineStopRequest,
     ) -> Result<persistence::public::PublicStopState> {
+        if self
+            .stop_recovery_quarantined(&request.system_start_id)
+            .await?
+        {
+            return Err(failure(
+                "STOP_RECOVERY_QUARANTINED",
+                "systemStartId",
+                "Retained Stop failed recovery checks and needs operator attention",
+            ));
+        }
         self.engine
             .request_stop(&self.pool, &self.tasks, &request)
             .await
@@ -2422,6 +2477,7 @@ mod tests {
         }
         host.shutdown(&[]).await.unwrap();
         host.close().await.unwrap();
+        // SAFETY: geteuid takes no arguments and returns the effective UID for the fixture.
         let uid = unsafe { libc::geteuid() };
         for (name, expected, actual) in [
             ("engine.sqlite", "0600", 0o644),
@@ -2824,6 +2880,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn answer_id_replays_concurrently_and_after_reopen() {
+        let f = Fixture::new(&WAIT.replace("agsdl-0.3.0", argentic_core::AGSDL_040));
+        let host = f.open().await.unwrap();
+        let started = host.start("start".into(), entry(), false).await.unwrap();
+        let scope = persistence::public030::HumanScope030 {
+            system_start_id: started.receipt.identity.system_start_id,
+            source: started.capture.source,
+        };
+        let request = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let page = host.humans(scope.clone(), None).await.unwrap();
+                if let Some(request) = page.requests.into_iter().next() {
+                    break request;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let input = HumanSubmission {
+            answer_id: Some("review-1".into()),
+            scope,
+            request_id: request.id,
+            expected_revision: request.revision,
+            answer: api::HumanAnswer030::Approval {
+                choice: "yes".into(),
+                comment: "Reviewed".into(),
+            },
+        };
+        let (first, retry) = tokio::join!(
+            host.submit_person(input.clone()),
+            host.submit_person(input.clone())
+        );
+        let first = first.unwrap();
+        assert_eq!(retry.unwrap(), first);
+        let submissions: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM engine_flow030_human_submissions")
+                .fetch_one(&host.pool)
+                .await
+                .unwrap();
+        assert_eq!(submissions, 1);
+        host.drain_on_disconnect().await.unwrap();
+        drop(host);
+
+        let host = f.open().await.unwrap();
+        assert_eq!(host.submit_person(input.clone()).await.unwrap(), first);
+        let mut different = input;
+        different.expected_revision = "different".into();
+        let conflict = host.submit_person(different).await.unwrap_err();
+        assert_eq!(conflict.code, "CONFLICT");
+        assert_eq!(conflict.pointer, "answerId");
+        host.drain_on_disconnect().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn standalone_real_start_human_submission_stop_and_reopen() {
         let mut document: Value = serde_json::from_str(WAIT).unwrap();
         document["mcpServers"] = json!({"unused":{"url":"http://example.invalid/mcp"}});
@@ -2859,6 +2970,7 @@ mod tests {
         .unwrap();
         let request = &page.requests[0];
         let stale = HumanSubmission {
+            answer_id: None,
             scope: scope.clone(),
             request_id: request.id.clone(),
             expected_revision: "foreign".into(),
@@ -2869,6 +2981,7 @@ mod tests {
         };
         assert!(host.submit_person(stale).await.is_err());
         host.submit_person(HumanSubmission {
+            answer_id: None,
             scope: scope.clone(),
             request_id: request.id.clone(),
             expected_revision: request.revision.clone(),
@@ -2969,6 +3082,7 @@ mod tests {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             };
             host.submit_person(HumanSubmission {
+                answer_id: None,
                 scope,
                 request_id: request.id,
                 expected_revision: request.revision,
@@ -3256,10 +3370,11 @@ mod tests {
         host.close().await.unwrap();
     }
 
+    const STOPPED_APPROVAL_CHILD: &str = "ARGENTIC_TEST_STOPPED_APPROVAL_ROOT";
+
     #[tokio::test]
     async fn reopening_finishes_a_committed_stop_of_a_local_approval() {
-        const CHILD: &str = "ARGENTIC_TEST_STOPPED_APPROVAL_ROOT";
-        if let Some(root) = std::env::var_os(CHILD) {
+        if let Some(root) = std::env::var_os(STOPPED_APPROVAL_CHILD) {
             let root = PathBuf::from(root);
             let policy = root.join("policy.json");
             let host = Host::open(
@@ -3325,12 +3440,11 @@ mod tests {
             }
         }
         for &contract in argentic_core::SUPPORTED_CONTRACTS {
-            verify_reopened_approval_stop(contract, CHILD).await;
+            verify_reopened_approval_stop(contract).await;
         }
     }
 
-    async fn verify_reopened_approval_stop(contract: &str, child_env: &str) {
-        let f = Fixture::new(&WAIT.replace("agsdl-0.3.0", contract));
+    async fn crash_after_approval_stop(f: &Fixture) {
         let child = tokio::time::timeout(
             std::time::Duration::from_secs(15),
             tokio::process::Command::new(std::env::current_exe().unwrap())
@@ -3338,7 +3452,7 @@ mod tests {
                     "--exact",
                     "standalone::tests::reopening_finishes_a_committed_stop_of_a_local_approval",
                 ])
-                .env(child_env, f._temp.path())
+                .env(STOPPED_APPROVAL_CHILD, f._temp.path())
                 .kill_on_drop(true)
                 .output(),
         )
@@ -3346,19 +3460,77 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(child.status.success(), "{child:?}");
-        // Recovery reads persisted Stop columns; a wrongly typed value must
-        // refuse opening with a storage error instead of panicking.
-        let path = f.data.join("engine.sqlite");
-        let pool = crate::sqlite::open_file(&path).await.unwrap();
-        let generation: String = sqlx::query_scalar("SELECT generation FROM engine_flow030_owners")
-            .fetch_one(&pool)
+    }
+
+    #[tokio::test]
+    async fn a_bad_stop_is_quarantined_without_blocking_a_new_run() {
+        let f = Fixture::new(&WAIT.replace("agsdl-0.3.0", argentic_core::AGSDL_040));
+        crash_after_approval_stop(&f).await;
+        let pool = crate::sqlite::open_file(&f.data.join("engine.sqlite"))
             .await
             .unwrap();
-        sqlx::query("UPDATE engine_flow030_owners SET generation=x'00'")
+        // Keep the durable Stop immutable. Change its retained correlation
+        // evidence so the next open refuses recovery of just this run.
+        sqlx::query("UPDATE engine_flow030_owners SET generation='other-owner'")
             .execute(&pool)
             .await
             .unwrap();
         pool.close().await;
+
+        let host = f.open().await.unwrap();
+        let runs = host.runs_page(None).await.unwrap();
+        assert_eq!(host.quarantined_stops(), 1);
+        assert!(runs.runs[0].run.stop_recovery_quarantined);
+        let id = runs.runs[0].run.receipt.identity.system_start_id.clone();
+        let page = host
+            .projection(
+                api::RuntimeProjectionQuery030 {
+                    system_start_id: id.clone(),
+                    source: runs.runs[0].run.source.clone(),
+                    snapshot_id: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(page.stop_recovery_quarantined && page.termination_uncertain && page.stopping);
+        let failure = host
+            .stop(EngineStopRequest {
+                system_start_id: id,
+                request_id: "stop".into(),
+                activation_id: None,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(failure.code, "STOP_RECOVERY_QUARANTINED");
+
+        let mut healthy_entry = entry().unwrap();
+        healthy_entry.delivery_id = "healthy-entry".into();
+        let healthy = host
+            .start("healthy".into(), Some(healthy_entry), false)
+            .await
+            .unwrap();
+        host.shutdown(&[healthy.receipt.identity.system_start_id])
+            .await
+            .unwrap();
+        host.close().await.unwrap();
+        drop(host);
+
+        let host = f.open().await.unwrap();
+        assert_eq!(host.quarantined_stops(), 1);
+        let inventory = host.runs_page(None).await.unwrap();
+        assert_eq!(inventory.runs.len(), 2);
+        assert!(inventory
+            .runs
+            .iter()
+            .any(|entry| entry.request_id == "healthy" && !entry.run.stop_recovery_quarantined));
+        host.shutdown(&[]).await.unwrap();
+        host.close().await.unwrap();
+    }
+
+    async fn verify_reopened_approval_stop(contract: &str) {
+        let f = Fixture::new(&WAIT.replace("agsdl-0.3.0", contract));
+        crash_after_approval_stop(&f).await;
         if !argentic_core::uses_040_flow(contract) {
             let host = f.open().await.unwrap();
             let interrupted: i64 =
@@ -3371,14 +3543,6 @@ mod tests {
             host.close().await.unwrap();
             return;
         }
-        assert_eq!(f.open().await.err().unwrap().code, "STORAGE");
-        let pool = crate::sqlite::open_file(&path).await.unwrap();
-        sqlx::query("UPDATE engine_flow030_owners SET generation=?")
-            .bind(generation)
-            .execute(&pool)
-            .await
-            .unwrap();
-        pool.close().await;
         for reopening in 0..2 {
             let host = f.open().await.unwrap();
             let runs = host.runs().await.unwrap();

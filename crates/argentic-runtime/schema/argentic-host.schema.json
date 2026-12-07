@@ -1406,6 +1406,13 @@
             }
           ]
         },
+        "answerId": {
+          "description": "Optional idempotency key scoped to this run.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "expectedRevision": {
           "description": "Revision originally read by the caller.",
           "type": "string"
@@ -2272,6 +2279,12 @@
         "source"
       ],
       "properties": {
+        "quarantinedStops": {
+          "description": "Number of retained Stops needing operator attention, across all pages.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
         "ready": {
           "description": "Readiness flag, always true when emitted.",
           "const": true
@@ -2484,6 +2497,10 @@
               "$ref": "#/definitions/EngineSourceRevision"
             }
           ]
+        },
+        "stopRecoveryQuarantined": {
+          "description": "A retained Stop failed its restart checks and needs operator attention.",
+          "type": "boolean"
         }
       },
       "additionalProperties": false
@@ -2554,6 +2571,10 @@
               "$ref": "#/definitions/EngineSourceRevision"
             }
           ]
+        },
+        "stopRecoveryQuarantined": {
+          "description": "A retained Stop failed its restart checks and needs operator attention.",
+          "type": "boolean"
         }
       },
       "additionalProperties": false
@@ -3159,6 +3180,10 @@
         },
         "scope": {
           "$ref": "#/definitions/RuntimeProjectionScope030"
+        },
+        "stopRecoveryQuarantined": {
+          "description": "The standalone host fenced this run after its Stop failed recovery checks.",
+          "type": "boolean"
         },
         "stopping": {
           "type": "boolean"

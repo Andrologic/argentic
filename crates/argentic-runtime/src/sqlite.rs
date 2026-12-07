@@ -1,4 +1,5 @@
 //! Embedded SQLite uses one schema and transaction implementation in both modes.
+use sha2::{Digest, Sha256};
 use sqlx::{
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
     Connection, SqliteConnection, SqlitePool,
@@ -8,18 +9,24 @@ use std::{path::Path, time::Duration};
 /// Initial engine-only schema equivalent to Macro after its migration 042.
 /// Macro keeps its migration ledger and must not replay this initializer.
 pub const INITIAL_SCHEMA: &str = include_str!("../assets/schema/post042.sql");
-pub const SCHEMA_REVISION: &str = "post-042";
+pub const SCHEMA_REVISION: &str = "standalone-011";
+const LEGACY_REVISION: &str = "post-042";
+const REVISION_SCHEMA: &str =
+    "CREATE TABLE argentic_schema_revision (revision TEXT PRIMARY KEY NOT NULL)";
+const LEDGER_SCHEMA: &str = "CREATE TABLE argentic_schema_migrations (
+    id TEXT PRIMARY KEY NOT NULL,
+    applied_at TEXT NOT NULL CHECK(datetime(applied_at) IS NOT NULL),
+    checksum TEXT NOT NULL CHECK(length(checksum) = 64)
+)";
 
-// Created with the first fenced interruption. Embedded hosts and existing
-// standalone files can retain the post-042 schema until recovery needs it.
+// External embedders can still create this table when fencing an interruption.
 pub(crate) const INTERRUPTION_CLOCK_SCHEMA: &str =
     "CREATE TABLE IF NOT EXISTS engine_flow030_interruption_clock (
     system_id TEXT PRIMARY KEY NOT NULL REFERENCES engine_flow030_interruptions(system_id),
     ticket_json TEXT CHECK(ticket_json IS NULL OR json_valid(ticket_json))
 )";
 
-// Opt-in: old standalone files retain their original schema until an
-// Argentic executor first stages a checkpoint.
+// Also used by external embedders that opt in to session checkpoints.
 pub(crate) const ARGENTIC_CHECKPOINT_SCHEMA: &str =
     "CREATE TABLE IF NOT EXISTS engine_argentic_session_checkpoints (
     system_id TEXT NOT NULL,
@@ -73,6 +80,96 @@ pub(crate) const ARGENTIC_PUBLICATION_INTENTS_SCHEMA: &str =
 const HUMAN_OBSERVATION_SCHEMA: &str = include_str!("../assets/schema/human_observation.sql");
 const FLOW_EVENT_RECORDS_SCHEMA: &str = include_str!("../assets/schema/flow_event_records_v1.sql");
 const CLOCK_CHECKPOINTS_SCHEMA: &str = include_str!("../assets/schema/clock_checkpoints_v1.sql");
+const HUMAN_ANSWER_IDS_SCHEMA: &str = include_str!("../assets/schema/human_answer_ids.sql");
+const STOP_QUARANTINE_SCHEMA: &str = include_str!("../assets/schema/stop_quarantine.sql");
+const HUMAN_OBSERVATION_SEED: &str = "INSERT INTO engine_human_observation
+    SELECT system_id, invocation_id, count(*), 0
+    FROM engine_flow030_human_requests GROUP BY system_id, invocation_id";
+
+struct Migration {
+    id: &'static str,
+    sql: &'static str,
+    // A legacy release may have installed this entire group without a ledger.
+    legacy_marker: Option<&'static str>,
+    seed: &'static str,
+}
+
+impl Migration {
+    const fn new(id: &'static str, sql: &'static str) -> Self {
+        Self {
+            id,
+            sql,
+            legacy_marker: None,
+            seed: "",
+        }
+    }
+
+    const fn legacy(mut self, marker: &'static str) -> Self {
+        self.legacy_marker = Some(marker);
+        self
+    }
+
+    const fn with_seed(mut self, seed: &'static str) -> Self {
+        self.seed = seed;
+        self
+    }
+
+    fn checksum(&self) -> String {
+        let mut hash = Sha256::new();
+        hash.update(self.sql.replace("\r\n", "\n"));
+        hash.update([0]);
+        hash.update(self.seed.replace("\r\n", "\n"));
+        format!("{:x}", hash.finalize())
+    }
+
+    async fn apply(&self, db: &mut SqliteConnection) -> Result<(), sqlx::Error> {
+        sqlx::raw_sql(self.sql).execute(&mut *db).await?;
+        if !self.seed.is_empty() {
+            sqlx::query(self.seed).execute(db).await?;
+        }
+        Ok(())
+    }
+
+    async fn record(&self, db: &mut SqliteConnection) -> Result<(), sqlx::Error> {
+        sqlx::query("INSERT INTO argentic_schema_migrations VALUES(?,strftime('%Y-%m-%dT%H:%M:%fZ','now'),?)")
+            .bind(self.id)
+            .bind(self.checksum())
+            .execute(db)
+            .await?;
+        Ok(())
+    }
+}
+
+const MIGRATIONS: &[Migration] = &[
+    Migration::new("001-post-042", INITIAL_SCHEMA),
+    Migration::new("002-interruption-clock", INTERRUPTION_CLOCK_SCHEMA)
+        .legacy("engine_flow030_interruption_clock"),
+    Migration::new("003-session-checkpoints", ARGENTIC_CHECKPOINT_SCHEMA)
+        .legacy("engine_argentic_session_checkpoints"),
+    Migration::new("004-agent-mcp-http-intents", AGENT_MCP_HTTP_INTENTS_SCHEMA)
+        .legacy("engine_flow030_agent_mcp_http_intents"),
+    Migration::new(
+        "005-publication-summaries",
+        ARGENTIC_PUBLICATION_SUMMARIES_SCHEMA,
+    )
+    .legacy("engine_argentic_publication_summaries"),
+    Migration::new(
+        "006-publication-intents",
+        ARGENTIC_PUBLICATION_INTENTS_SCHEMA,
+    )
+    .legacy("engine_argentic_publication_intents"),
+    Migration::new("007-human-observation", HUMAN_OBSERVATION_SCHEMA)
+        .legacy("engine_human_observation")
+        .with_seed(HUMAN_OBSERVATION_SEED),
+    Migration::new("008-flow-event-records", FLOW_EVENT_RECORDS_SCHEMA)
+        .legacy("engine_flow030_event_records_v1"),
+    Migration::new("009-clock-checkpoints", CLOCK_CHECKPOINTS_SCHEMA)
+        .legacy("engine_flow030_clock_checkpoints_v1"),
+    Migration::new("010-human-answer-ids", HUMAN_ANSWER_IDS_SCHEMA),
+    Migration::new("011-stop-quarantine", STOP_QUARANTINE_SCHEMA),
+];
+
+#[cfg(test)]
 const DROP_CLOCK_CHECKPOINTS: &str = "DROP INDEX engine_flow030_clock_answers_v1;
     DROP INDEX engine_flow030_live_clock_requests_v1;
     DROP INDEX engine_flow030_live_clock_works_v1;
@@ -101,50 +198,12 @@ pub(crate) async fn has_clock_checkpoints(db: &mut SqliteConnection) -> Result<b
     .await
 }
 
-async fn prepare_journals(pool: &SqlitePool) -> Result<(), sqlx::Error> {
-    let mut connection = pool.acquire().await?;
-    if !has_flow_event_records(&mut connection).await?
-        || !has_clock_checkpoints(&mut connection).await?
-    {
-        let mut tx = connection.begin_with("BEGIN IMMEDIATE").await?;
-        sqlx::raw_sql(FLOW_EVENT_RECORDS_SCHEMA)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::raw_sql(CLOCK_CHECKPOINTS_SCHEMA)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
-    }
-    Ok(())
-}
-
 pub(crate) async fn has_human_observation(db: &mut SqliteConnection) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='engine_human_observation')",
     )
     .fetch_one(db)
     .await
-}
-
-// Run only after standalone schema validation, under the exclusive host lock.
-// A legacy file gets its initial count and indexes in the same transaction.
-pub(crate) async fn prepare_human_observation(pool: &SqlitePool) -> Result<(), sqlx::Error> {
-    let mut connection = pool.acquire().await?;
-    if has_human_observation(&mut connection).await? {
-        return Ok(());
-    }
-    let mut tx = connection.begin_with("BEGIN IMMEDIATE").await?;
-    sqlx::raw_sql(HUMAN_OBSERVATION_SCHEMA)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query(
-        "INSERT INTO engine_human_observation
-         SELECT system_id, invocation_id, count(*), 0
-         FROM engine_flow030_human_requests GROUP BY system_id, invocation_id",
-    )
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await
 }
 
 fn options() -> SqliteConnectOptions {
@@ -174,14 +233,16 @@ async fn initialize(pool: &SqlitePool) -> Result<(), sqlx::Error> {
             "Standalone engine initialization requires an empty database".into(),
         ));
     }
-    sqlx::raw_sql(INITIAL_SCHEMA).execute(&mut *tx).await?;
-    sqlx::query("CREATE TABLE argentic_schema_revision (revision TEXT PRIMARY KEY NOT NULL)")
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(REVISION_SCHEMA).execute(&mut *tx).await?;
     sqlx::query("INSERT INTO argentic_schema_revision VALUES (?)")
         .bind(SCHEMA_REVISION)
         .execute(&mut *tx)
         .await?;
+    sqlx::query(LEDGER_SCHEMA).execute(&mut *tx).await?;
+    for migration in MIGRATIONS {
+        migration.apply(&mut tx).await?;
+        migration.record(&mut tx).await?;
+    }
     tx.commit().await
 }
 
@@ -199,7 +260,6 @@ pub async fn memory() -> Result<SqlitePool, sqlx::Error> {
     )
     .await?;
     initialize(&pool).await?;
-    prepare_journals(&pool).await?;
     Ok(pool)
 }
 
@@ -269,7 +329,12 @@ pub(crate) async fn open_standalone(path: &Path) -> crate::persistence::Result<S
         // BEGIN IMMEDIATE before submitting any schema changes.
         Ok(create_file(path).await?)
     } else {
-        Ok(open_file(path).await?)
+        open_file(path).await.map_err(|error| match error {
+            sqlx::Error::Protocol(message) => {
+                crate::persistence::failure("STORAGE_SCHEMA", "data", &message)
+            }
+            other => other.into(),
+        })
     }
 }
 
@@ -299,118 +364,170 @@ pub async fn create_file(path: &Path) -> Result<SqlitePool, sqlx::Error> {
     )
     .await?;
     initialize(&pool).await?;
-    prepare_journals(&pool).await?;
     Ok(pool)
 }
 
-/// Validate existing standalone storage before adding the journal tables.
-/// Macro databases and unknown revisions are rejected read-only first.
+/// Validate and upgrade only standalone databases. Callers must exclude other
+/// application processes. Macro uses its own migration history and opener.
 pub async fn open_file(path: &Path) -> Result<SqlitePool, sqlx::Error> {
     let mut reader =
         SqliteConnection::connect_with(&options().filename(path).read_only(true)).await?;
-    validate_existing(&mut reader).await?;
+    let mut snapshot = reader.begin().await?;
+    validate_existing(&mut snapshot).await?;
+    snapshot.commit().await?;
     reader.close().await?;
+
     let pool = connect(options().filename(path).create_if_missing(false)).await?;
-    // Recheck the connection actually used; a replacement cannot bypass validation.
+    // Verify the same snapshot we upgrade. The revision, all changes and all
+    // ledger rows commit together, including adoption of any legacy groups.
     let mut connection = pool.acquire().await?;
-    validate_existing(&mut connection).await?;
+    let mut tx = connection.begin_with("BEGIN IMMEDIATE").await?;
+    match validate_existing(&mut tx).await? {
+        StandaloneSchema::Legacy(installed) => {
+            sqlx::query(LEDGER_SCHEMA).execute(&mut *tx).await?;
+            for (migration, present) in MIGRATIONS.iter().zip(installed) {
+                if !present {
+                    migration.apply(&mut tx).await?;
+                }
+                migration.record(&mut tx).await?;
+            }
+            set_current_revision(&mut tx).await?;
+        }
+        StandaloneSchema::Versioned(applied) if applied < MIGRATIONS.len() => {
+            for migration in &MIGRATIONS[applied..] {
+                migration.apply(&mut tx).await?;
+                migration.record(&mut tx).await?;
+            }
+            set_current_revision(&mut tx).await?;
+        }
+        StandaloneSchema::Versioned(_) => {}
+    }
+    tx.commit().await?;
     drop(connection);
-    prepare_journals(&pool).await?;
     Ok(pool)
 }
 
-async fn validate_existing(connection: &mut SqliteConnection) -> Result<(), sqlx::Error> {
-    let expected = memory().await?;
-    let query = "SELECT type,name,tbl_name,coalesce(sql,'') FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' ORDER BY type,name";
-    let mut tx = connection.begin().await?;
-    let actual = sqlx::query_as::<_, (String, String, String, String)>(query)
-        .fetch_all(&mut *tx)
+async fn set_current_revision(db: &mut SqliteConnection) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE argentic_schema_revision SET revision=?")
+        .bind(SCHEMA_REVISION)
+        .execute(db)
         .await?;
-    if actual
-        .iter()
-        .any(|(_, name, _, _)| name == "engine_flow030_interruption_clock")
-    {
-        sqlx::query(INTERRUPTION_CLOCK_SCHEMA)
-            .execute(&expected)
-            .await?;
+    Ok(())
+}
+
+enum StandaloneSchema {
+    Legacy(Vec<bool>),
+    Versioned(usize),
+}
+
+type SchemaObject = (String, String, String, String);
+
+async fn schema_objects(db: &mut SqliteConnection) -> Result<Vec<SchemaObject>, sqlx::Error> {
+    let mut objects: Vec<SchemaObject> = sqlx::query_as(
+        "SELECT type,name,tbl_name,coalesce(sql,'') FROM sqlite_schema
+         WHERE name NOT GLOB 'sqlite_*' ORDER BY type,name",
+    )
+    .fetch_all(db)
+    .await?;
+    for (_, _, _, sql) in &mut objects {
+        *sql = sql.replace("\r\n", "\n");
     }
-    if actual
-        .iter()
-        .any(|(_, name, _, _)| name == "engine_argentic_session_checkpoints")
-    {
-        sqlx::query(ARGENTIC_CHECKPOINT_SCHEMA)
-            .execute(&expected)
-            .await?;
-    }
-    if actual
-        .iter()
-        .any(|(_, name, _, _)| name == "engine_flow030_agent_mcp_http_intents")
-    {
-        sqlx::query(AGENT_MCP_HTTP_INTENTS_SCHEMA)
-            .execute(&expected)
-            .await?;
-    }
-    if actual
-        .iter()
-        .any(|(_, name, _, _)| name == "engine_argentic_publication_summaries")
-    {
-        sqlx::query(ARGENTIC_PUBLICATION_SUMMARIES_SCHEMA)
-            .execute(&expected)
-            .await?;
-    }
-    if actual
-        .iter()
-        .any(|(_, name, _, _)| name == "engine_argentic_publication_intents")
-    {
-        sqlx::query(ARGENTIC_PUBLICATION_INTENTS_SCHEMA)
-            .execute(&expected)
-            .await?;
-    }
-    if actual
-        .iter()
-        .any(|(_, name, _, _)| name == "engine_human_observation")
-    {
-        sqlx::raw_sql(HUMAN_OBSERVATION_SCHEMA)
-            .execute(&expected)
-            .await?;
-    }
-    if !actual
-        .iter()
-        .any(|(_, name, _, _)| name == "engine_flow030_event_records_v1")
-    {
-        sqlx::raw_sql(
-            "DROP INDEX engine_flow030_diagnostics_v1; DROP TABLE engine_flow030_event_records_v1",
-        )
-        .execute(&expected)
-        .await?;
-    }
-    if !actual
-        .iter()
-        .any(|(_, name, _, _)| name == "engine_flow030_clock_checkpoints_v1")
-    {
-        sqlx::raw_sql(DROP_CLOCK_CHECKPOINTS)
-            .execute(&expected)
-            .await?;
-    }
-    let wanted = sqlx::query_as::<_, (String, String, String, String)>(query)
-        .fetch_all(&expected)
-        .await?;
-    expected.close().await;
-    if actual != wanted {
+    Ok(objects)
+}
+
+async fn validate_existing(db: &mut SqliteConnection) -> Result<StandaloneSchema, sqlx::Error> {
+    let actual = schema_objects(db).await?;
+    let has = |needle| actual.iter().any(|(_, name, _, _)| name == needle);
+    if !actual.iter().any(|(kind, name, _, sql)| {
+        kind == "table" && name == "argentic_schema_revision" && sql == REVISION_SCHEMA
+    }) {
         return Err(sqlx::Error::Protocol(
-            "Incompatible standalone engine schema".into(),
+            "Missing or incompatible standalone schema revision table. Open a standalone Argentic data directory.".into(),
         ));
     }
     let revisions: Vec<String> =
-        sqlx::query_scalar("SELECT revision FROM argentic_schema_revision ORDER BY revision")
-            .fetch_all(&mut *tx)
+        sqlx::query_scalar("SELECT revision FROM argentic_schema_revision")
+            .fetch_all(&mut *db)
             .await?;
-    if revisions != [SCHEMA_REVISION] {
+    let schema = match revisions.as_slice() {
+        [revision] if revision == LEGACY_REVISION => StandaloneSchema::Legacy(
+            MIGRATIONS
+                .iter()
+                .enumerate()
+                .map(|(index, migration)| index == 0 || migration.legacy_marker.is_some_and(has))
+                .collect(),
+        ),
+        [revision] => StandaloneSchema::Versioned(
+            revision
+                .strip_prefix("standalone-")
+                .and_then(|number| number.parse::<usize>().ok())
+                .filter(|&version| {
+                    (1..=MIGRATIONS.len()).contains(&version)
+                        && revision == &format!("standalone-{version:03}")
+                })
+                .ok_or_else(|| sqlx::Error::Protocol(format!(
+                    "Unsupported standalone schema revision. Use the host version that wrote the database, or restore a compatible backup. This host supports revisions through {SCHEMA_REVISION}."
+                )))?,
+        ),
+        _ => return Err(sqlx::Error::Protocol(
+            "Invalid standalone schema revision. The revision table must have exactly one row.".into(),
+        )),
+    };
+    let mut expected = SqliteConnection::connect("sqlite::memory:").await?;
+    sqlx::query(REVISION_SCHEMA).execute(&mut expected).await?;
+    if matches!(schema, StandaloneSchema::Versioned(_)) {
+        sqlx::query(LEDGER_SCHEMA).execute(&mut expected).await?;
+    }
+    for (index, migration) in MIGRATIONS.iter().enumerate() {
+        let present = match &schema {
+            StandaloneSchema::Legacy(installed) => installed[index],
+            StandaloneSchema::Versioned(applied) => index < *applied,
+        };
+        if present {
+            sqlx::raw_sql(migration.sql).execute(&mut expected).await?;
+        }
+    }
+    if actual != schema_objects(&mut expected).await? {
         return Err(sqlx::Error::Protocol(
-            "Incompatible standalone engine revision".into(),
+            "Incompatible standalone engine schema. Restore a compatible backup or use the host version that wrote it.".into(),
         ));
     }
-    tx.commit().await
+    expected.close().await?;
+    let StandaloneSchema::Versioned(applied) = schema else {
+        return Ok(schema);
+    };
+
+    let ledger: Vec<(String, String, bool)> = sqlx::query_as(
+        "SELECT id,checksum,datetime(applied_at) IS NOT NULL
+         FROM argentic_schema_migrations ORDER BY id",
+    )
+    .fetch_all(db)
+    .await?;
+    if ledger.len() != applied
+        || ledger
+            .iter()
+            .zip(MIGRATIONS)
+            .any(|((id, checksum, dated), migration)| {
+                id != migration.id || checksum != &migration.checksum() || !dated
+            })
+    {
+        return Err(sqlx::Error::Protocol(
+            "Standalone migration ledger differs from this host. Use the host version that wrote it or restore a compatible backup.".into(),
+        ));
+    }
+    Ok(schema)
+}
+
+#[cfg(test)]
+pub(crate) fn ledger_rollback_sql() -> &'static str {
+    let (_, section) = include_str!("../HOST.md")
+        .split_once("### Roll back the migration ledger")
+        .unwrap();
+    let sql = section.split("```sql").nth(2).unwrap();
+    sql.trim_start_matches(['\r', '\n'])
+        .split_once("```")
+        .unwrap()
+        .0
 }
 
 #[cfg(test)]
@@ -439,61 +556,48 @@ pub(crate) fn human_observation_rollback_sql() -> &'static str {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn journal_rollback_script_removes_only_the_added_objects() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("engine.sqlite");
-        let pool = create_file(&path).await.unwrap();
-        let schema_names = "SELECT name FROM sqlite_schema ORDER BY name";
-        let added = [
-            "engine_flow030_event_records_v1",
-            "engine_flow030_clock_checkpoints_v1",
-            "engine_flow030_clock_deltas_v1",
-        ];
-        let before: Vec<String> = sqlx::query_scalar(schema_names)
-            .fetch_all(&pool)
+    async fn legacy_file(path: &Path) -> SqlitePool {
+        // Keep the legacy fixture independent of the current initializer.
+        let pool = connect(options().filename(path).create_if_missing(true))
             .await
             .unwrap();
-        assert!(added
-            .iter()
-            .all(|name| before.iter().any(|seen| seen == name)));
-        let unused: (i64, i64) = sqlx::query_as(
-            "SELECT (SELECT COUNT(*) FROM engine_flow030_event_records_v1),
-                    (SELECT COUNT(*) FROM engine_flow030_clock_deltas_v1)",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        assert_eq!(unused, (0, 0));
-        sqlx::raw_sql(journal_rollback_sql())
+        sqlx::raw_sql(INITIAL_SCHEMA).execute(&pool).await.unwrap();
+        sqlx::query(REVISION_SCHEMA).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO argentic_schema_revision VALUES ('post-042')")
             .execute(&pool)
             .await
             .unwrap();
-        let after: Vec<String> = sqlx::query_scalar(schema_names)
-            .fetch_all(&pool)
-            .await
-            .unwrap();
-        let removed: Vec<&String> = before.iter().filter(|name| !after.contains(name)).collect();
-        assert!(
-            removed.iter().all(|name| name.contains("_v1")),
-            "{removed:?}"
+        pool
+    }
+
+    async fn assert_current_ledger(pool: &SqlitePool) {
+        let mut connection = pool.acquire().await.unwrap();
+        assert_eq!(
+            SCHEMA_REVISION,
+            format!("standalone-{:03}", MIGRATIONS.len())
         );
-        assert!(after.iter().all(|name| !name.ends_with("_v1")), "{after:?}");
-        pool.close().await;
-        // This host recreates the objects when it opens the directory again.
-        let pool = open_file(&path).await.unwrap();
-        let reopened: Vec<String> = sqlx::query_scalar(schema_names)
-            .fetch_all(&pool)
-            .await
-            .unwrap();
-        assert_eq!(reopened, before);
+        assert!(matches!(
+            validate_existing(&mut connection).await.unwrap(),
+            StandaloneSchema::Versioned(applied) if applied == MIGRATIONS.len()
+        ));
     }
 
     #[tokio::test]
-    async fn human_observation_upgrade_counts_existing_requests_and_reopens() {
+    async fn fresh_file_has_a_complete_migration_ledger() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("engine.sqlite");
         let pool = create_file(&path).await.unwrap();
+        assert_current_ledger(&pool).await;
+        pool.close().await;
+        let pool = open_file(&path).await.unwrap();
+        assert_current_ledger(&pool).await;
+    }
+
+    #[tokio::test]
+    async fn upgrade_backfills_legacy_requests_without_changing_their_history() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("engine.sqlite");
+        let pool = legacy_file(&path).await;
         sqlx::raw_sql(
             "INSERT INTO engine_flow030_runs VALUES('system','flow','snapshot','epoch','{}','{}','{}');
              INSERT INTO engine_flow030_clock(system_id,invocation_id,owner_epoch,generation,observed_ms)
@@ -505,59 +609,148 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        let schema_names = "SELECT name FROM sqlite_schema ORDER BY name";
-        let original_schema: Vec<String> = sqlx::query_scalar(schema_names)
-            .fetch_all(&pool)
-            .await
-            .unwrap();
-        pool.close().await;
-        let pool = open_file(&path).await.unwrap();
-        prepare_human_observation(&pool).await.unwrap();
         pool.close().await;
 
-        let pool = open_file(&path).await.unwrap();
-        prepare_human_observation(&pool).await.unwrap();
-        let metadata: (i64, i64) =
-            sqlx::query_as("SELECT request_count,revision FROM engine_human_observation")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        assert_eq!(metadata, (1, 0));
-        let retained: String =
-            sqlx::query_scalar("SELECT request_id FROM engine_flow030_human_requests")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        assert_eq!(retained, "one");
+        for _ in 0..2 {
+            let pool = open_file(&path).await.unwrap();
+            assert_current_ledger(&pool).await;
+            let metadata: (i64, i64) =
+                sqlx::query_as("SELECT request_count,revision FROM engine_human_observation")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(metadata, (1, 0));
+            let retained: String =
+                sqlx::query_scalar("SELECT request_id FROM engine_flow030_human_requests")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(retained, "one");
+            pool.close().await;
+        }
+    }
 
-        sqlx::raw_sql(human_observation_rollback_sql())
+    #[tokio::test]
+    async fn adopts_existing_legacy_groups_and_installs_missing_groups() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("engine.sqlite");
+        let pool = legacy_file(&path).await;
+        for sql in [
+            HUMAN_OBSERVATION_SCHEMA,
+            CLOCK_CHECKPOINTS_SCHEMA,
+            ARGENTIC_CHECKPOINT_SCHEMA,
+        ] {
+            sqlx::raw_sql(sql).execute(&pool).await.unwrap();
+        }
+        sqlx::query("INSERT INTO engine_human_observation VALUES('system','flow',1,27)")
             .execute(&pool)
             .await
             .unwrap();
         pool.close().await;
 
         let pool = open_file(&path).await.unwrap();
-        assert_eq!(
-            sqlx::query_scalar::<_, String>(schema_names)
-                .fetch_all(&pool)
-                .await
-                .unwrap(),
-            original_schema
-        );
-        assert_eq!(
-            sqlx::query_scalar::<_, String>("SELECT request_id FROM engine_flow030_human_requests")
-                .fetch_one(&pool)
-                .await
-                .unwrap(),
-            retained
-        );
-        prepare_human_observation(&pool).await.unwrap();
+        assert_current_ledger(&pool).await;
+        let revision: i64 = sqlx::query_scalar("SELECT revision FROM engine_human_observation")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(revision, 27);
+    }
+
+    #[tokio::test]
+    async fn resumes_from_a_verified_ledger_prefix_without_rewriting_history() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("engine.sqlite");
+        let pool = legacy_file(&path).await;
+        sqlx::query(LEDGER_SCHEMA).execute(&pool).await.unwrap();
+        sqlx::query("UPDATE argentic_schema_revision SET revision='standalone-001'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO argentic_schema_migrations VALUES('001-post-042','2026-01-01T00:00:00.000Z',?)")
+            .bind(MIGRATIONS[0].checksum()).execute(&pool).await.unwrap();
+        pool.close().await;
+
+        let pool = open_file(&path).await.unwrap();
+        assert_current_ledger(&pool).await;
+        let timestamp: String = sqlx::query_scalar(
+            "SELECT applied_at FROM argentic_schema_migrations WHERE id='001-post-042'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(timestamp, "2026-01-01T00:00:00.000Z");
+    }
+
+    #[tokio::test]
+    async fn tampered_ledger_and_incomplete_legacy_groups_are_refused_read_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("engine.sqlite");
+        let pool = create_file(&path).await.unwrap();
+        sqlx::query("UPDATE argentic_schema_migrations SET checksum=hex(zeroblob(32)) WHERE id='007-human-observation'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+        let before = std::fs::read(&path).unwrap();
+        let Err(error) = open_file(&path).await else {
+            panic!("tampered ledger accepted")
+        };
+        assert!(error.to_string().contains("migration ledger"));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        let path = temp.path().join("legacy.sqlite");
+        let pool = legacy_file(&path).await;
+        sqlx::raw_sql(HUMAN_OBSERVATION_SCHEMA)
+            .execute(&pool)
+            .await
+            .unwrap();
         sqlx::query("DROP INDEX engine_human_observation_submissions")
             .execute(&pool)
             .await
             .unwrap();
         pool.close().await;
+        let before = std::fs::read(&path).unwrap();
         assert!(open_file(&path).await.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn rollback_scripts_leave_a_valid_legacy_database() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("engine.sqlite");
+        let pool = create_file(&path).await.unwrap();
+        for script in [
+            ledger_rollback_sql(),
+            journal_rollback_sql(),
+            human_observation_rollback_sql(),
+        ] {
+            sqlx::raw_sql(script).execute(&pool).await.unwrap();
+        }
+        let mut connection = pool.acquire().await.unwrap();
+        let StandaloneSchema::Legacy(installed) = validate_existing(&mut connection).await.unwrap()
+        else {
+            panic!("rollback did not restore the legacy revision");
+        };
+        let missing: Vec<_> = MIGRATIONS
+            .iter()
+            .zip(installed)
+            .filter_map(|(migration, present)| (!present).then_some(migration.id))
+            .collect();
+        assert_eq!(
+            missing,
+            [
+                "007-human-observation",
+                "008-flow-event-records",
+                "009-clock-checkpoints",
+                "010-human-answer-ids",
+                "011-stop-quarantine",
+            ]
+        );
+        drop(connection);
+        pool.close().await;
+        let pool = open_file(&path).await.unwrap();
+        assert_current_ledger(&pool).await;
     }
 
     #[tokio::test]

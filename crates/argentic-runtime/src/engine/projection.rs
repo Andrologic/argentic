@@ -88,6 +88,9 @@ pub struct RuntimeProjectionPage030 {
     pub model_overrides: std::collections::BTreeMap<String, crate::capture::ModelOverride>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub termination_uncertain: bool,
+    /// The standalone host fenced this run after its Stop failed recovery checks.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stop_recovery_quarantined: bool,
     pub verdict: Option<String>,
     pub total: String,
     pub items: Vec<RuntimeProjectionItem030>,
@@ -176,6 +179,7 @@ fn page(
         operator_works: Default::default(),
         model_overrides: Default::default(),
         termination_uncertain: false,
+        stop_recovery_quarantined: false,
         verdict: view.verdict,
         total: total.to_string(),
         items,

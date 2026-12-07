@@ -1182,6 +1182,7 @@ async fn native_flow_choices_preserve_received_prompt_through_entry_and_route() 
                 .submit(
                     host,
                     HumanSubmission030 {
+                        key: None,
                         scope: crate::persistence::public030::HumanScope030 {
                             source: source.source,
                             system_start_id: identity.system_start_id.clone(),
