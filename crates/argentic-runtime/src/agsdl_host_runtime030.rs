@@ -830,7 +830,7 @@ impl RuntimeRegistry030 {
             }
         }
     }
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn cancel(&self, system: &str) {
         if let Ok(handles) = self.handles.lock() {
             if let Some(SupervisorHandle030::Active(handle)) = handles.get(system) {

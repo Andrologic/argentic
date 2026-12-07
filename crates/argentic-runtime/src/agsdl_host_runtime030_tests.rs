@@ -122,6 +122,7 @@ struct Fixture {
     host: Arc<HostState>,
     pool: sqlx::SqlitePool,
     config: crate::host::HostContext,
+    #[cfg(unix)]
     policy: Arc<crate::test_context::Policy>,
     incarnation: Arc<Incarnation>,
     owner: EngineOwner,
@@ -160,7 +161,7 @@ impl Fixture {
         let metadata = root.join("metadata");
         std::fs::create_dir(&workspace).unwrap();
         std::fs::create_dir(&metadata).unwrap();
-        let (config, policy) = crate::test_context::context_with_policy(root.join("config"));
+        let (config, _policy) = crate::test_context::context_with_policy(root.join("config"));
         let authored = opened.as_ref().map_or_else(
             || document.to_string(),
             |source| source.authored_json().to_owned(),
@@ -274,7 +275,8 @@ impl Fixture {
             host,
             pool,
             config,
-            policy,
+            #[cfg(unix)]
+            policy: _policy,
             incarnation,
             owner,
             identity,

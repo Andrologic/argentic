@@ -6,6 +6,9 @@
   RUSTSEC-2026-0649 and RUSTSEC-2026-0650. `durable_json::at_path`
   returns a borrowed `JsonFragment`. Its `get()` method preserves
   the original JSON bytes, including member names used internally by Serde.
+  Native work journals, submissions and route verification also accept those
+  member names literally. Materialized JSON still encodes integer `-0` as `0`,
+  preserving assembled project source hashes. Exact slices retain `-0`.
 - CI runs strict Clippy on Linux, macOS and Windows. Argentic core checks exact
   JSON, validation and routing with generated cases, with three fuzz targets
   available in a manual CI workflow.

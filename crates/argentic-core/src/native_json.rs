@@ -1,13 +1,10 @@
 //! Structural half of the existing ordinary JSON codec. Scalar conversion is
 //! supplied explicitly by the runtime; authored values retain their own scanner.
 use crate::argentic_core::native::{JsonDecoder, Number, SyntaxError, Text, Value};
+use crate::durable_json;
 #[path = "native_json_syntax.rs"]
 mod syntax;
-use serde::{
-    de::{MapAccess, Visitor},
-    Deserialize, Deserializer,
-};
-use serde_json::value::RawValue;
+use serde::{de::Visitor, Deserialize, Deserializer};
 use std::fmt;
 #[derive(Debug)]
 pub(crate) struct Error(pub(crate) String);
@@ -58,26 +55,6 @@ fn text(bytes: &[u8]) -> Text {
     }
     Text::from_units(units)
 }
-struct Members<'a>(Vec<(Text, &'a RawValue)>);
-impl<'de> Deserialize<'de> for Members<'de> {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = Members<'de>;
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str("native JSON object")
-            }
-            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
-                let mut entries = vec![];
-                while let Some((key, value)) = map.next_entry::<Bytes, &RawValue>()? {
-                    entries.push((text(&key.0), value));
-                }
-                Ok(Members(entries))
-            }
-        }
-        d.deserialize_map(V)
-    }
-}
 pub(crate) fn parse(raw: &str, number: super::calculation::NativeNumber) -> Result<Value, Error> {
     parse_charged(raw, number, |_| Ok(()))
 }
@@ -87,9 +64,9 @@ fn parse_charged(
     number: super::calculation::NativeNumber,
     mut visit: impl FnMut(&str) -> Result<(), Error>,
 ) -> Result<Value, Error> {
-    let root: &RawValue = serde_json::from_str(raw).map_err(|e| Error(e.to_string()))?;
+    let root = durable_json::fragment(raw).map_err(|e| Error(e.to_string()))?;
     enum Task<'a> {
-        Visit(&'a RawValue),
+        Visit(&'a str),
         Array(usize),
         Object(Vec<Text>),
     }
@@ -97,8 +74,7 @@ fn parse_charged(
     let mut values = vec![];
     while let Some(task) = tasks.pop() {
         match task {
-            Task::Visit(raw) => {
-                let json = raw.get();
+            Task::Visit(json) => {
                 visit(json)?;
                 match json.as_bytes()[0] {
                     b'n' => values.push(Value::Null),
@@ -110,18 +86,20 @@ fn parse_charged(
                         values.push(Value::String(text(&bytes.0)));
                     }
                     b'[' => {
-                        let items: Vec<&RawValue> =
-                            serde_json::from_str(json).map_err(|e| Error(e.to_string()))?;
+                        let items = durable_json::items(json).map_err(|e| Error(e.to_string()))?;
                         tasks.push(Task::Array(items.len()));
                         tasks.extend(items.into_iter().rev().map(Task::Visit));
                     }
                     b'{' => {
-                        let Members(entries) =
-                            serde_json::from_str(json).map_err(|e| Error(e.to_string()))?;
-                        tasks.push(Task::Object(
-                            entries.iter().map(|(k, _)| k.clone()).collect(),
-                        ));
-                        tasks.extend(entries.into_iter().rev().map(|(_, v)| Task::Visit(v)));
+                        let (mut keys, mut members) = (Vec::new(), Vec::new());
+                        durable_json::for_each_member(json, |key: Bytes, value| {
+                            keys.push(text(&key.0));
+                            members.push(value);
+                            Ok(())
+                        })
+                        .map_err(|e| Error(e.to_string()))?;
+                        tasks.push(Task::Object(keys));
+                        tasks.extend(members.into_iter().rev().map(Task::Visit));
                     }
                     _ => {
                         let normalized = number(json).map_err(Error)?;
@@ -228,6 +206,39 @@ mod tests {
             r#"{"n":9007199254740993}"#
         );
     }
+    #[test]
+    fn native_json_keeps_literal_private_keys_and_utf16_member_names() {
+        for raw in [
+            r#"{"$serde_json::private::RawValue":"literal"}"#,
+            r#"[{"nested":[{"$serde_json::private::RawValue":1}]}]"#,
+            r#"{"\ud800":{"$serde_json::private::RawValue":[true]}}"#,
+        ] {
+            assert_eq!(
+                Decoder(boundary)
+                    .parse(&Text::from(raw))
+                    .unwrap()
+                    .stringify(),
+                raw
+            );
+        }
+    }
+
+    #[test]
+    fn route_normalization_forwards_literal_private_keys() {
+        let raw =
+            r#"{"$serde_json::private::RawValue":[{"deep":{"$serde_json::private::RawValue":1}}]}"#;
+        let input = format!(r#"{{"operation":"normalize","receipt":{{"text":{raw}}}}}"#);
+        let result = crate::calculation::route(&input, boundary).unwrap();
+        let result: serde_json::Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(result["kind"], "ready");
+        let normalized: serde_json::Value =
+            serde_json::from_str(result["resultJson"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            normalized["outputJson"],
+            format!(r#"{{"outcome":"passed","data":{raw}}}"#)
+        );
+    }
+
     #[test]
     fn native_json_respects_source_depth_limit() {
         let depth = crate::MAX_SOURCE_JSON_DEPTH;

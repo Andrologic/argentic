@@ -58,6 +58,24 @@ fn refused(result: Result<OpenedSource>) -> String {
 }
 
 #[test]
+fn assembled_project_identity_canonicalizes_integer_negative_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    project(dir.path(), "../notes.md", None);
+    let path = dir.path().join("agsdl.json");
+    let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    manifest["content"] = json!({"measurement":{"value":0}});
+    let positive = manifest.to_string();
+    std::fs::write(&path, &positive).unwrap();
+    let canonical = OpenedSource::open_path(dir.path()).unwrap();
+    let negative = positive.replace(r#""value":0"#, r#""value":-0"#);
+    assert_ne!(positive, negative);
+    std::fs::write(&path, negative).unwrap();
+    let upgraded = OpenedSource::open_path(dir.path()).unwrap();
+    assert_eq!(upgraded.authored_json(), canonical.authored_json());
+    assert_eq!(upgraded.source_sha256(), canonical.source_sha256());
+}
+
+#[test]
 fn dot_dot_after_a_file_or_an_absent_directory_matches_the_official_reader() {
     for reference in ["../agsdl.json/../notes.md", "../ghost/../notes.md"] {
         let temp = tempfile::tempdir().unwrap();

@@ -184,7 +184,7 @@ impl CodexExecutor030 {
         });
         self
     }
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn test_thread_references(
         &self,
     ) -> std::sync::Weak<Mutex<BTreeMap<(String, String), String>>> {
@@ -1000,10 +1000,12 @@ impl CodexExecutor030 {
                 let params = json!({"threadId":thread,"turnId":turn});
                 let drain_steer = current_steer && pending_steer.delivery.is_some();
                 let interrupt = async {
+                    #[cfg(test)]
+                    let observed = interrupt_observer.as_ref().map(|_| params.clone());
                     let request = client.begin_request("turn/interrupt", params).await?;
                     #[cfg(test)]
-                    if let Some(operator) = &interrupt_observer {
-                        operator.test_yield("codex.interrupt.sent").await;
+                    if let (Some(operator), Some(observed)) = (&interrupt_observer, observed) {
+                        operator.test_interrupt_sent(observed).await;
                     }
                     if !drain_steer {
                         client.response(request).await?;

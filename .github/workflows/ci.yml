@@ -107,6 +107,7 @@ jobs:
           for crate in argentic-harness argentic-core argentic-runtime; do
             cargo fmt --manifest-path "crates/$crate/Cargo.toml" --all --check
           done
+          cargo fmt --manifest-path crates/argentic-core/fuzz/Cargo.toml --all --check
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3

@@ -19,7 +19,7 @@ fn invalid(message: &str) -> FlowInputError030 {
     FlowInputError030::InvalidEvent(message.into())
 }
 fn exact(s: &str) -> Result<Value> {
-    serde_json::from_str(s).map_err(|_| invalid("Invalid exact JSON"))
+    crate::durable_json::value(s).map_err(|_| invalid("Invalid exact JSON"))
 }
 fn encoded<T: serde::Serialize + ?Sized>(v: &T) -> String {
     serde_json::to_string(v).expect("serializable flow value")

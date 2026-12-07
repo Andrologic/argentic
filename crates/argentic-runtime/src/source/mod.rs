@@ -195,7 +195,7 @@ impl OpenedSource {
         Self::open_archive(Cursor::new(bytes), budget)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn folder(dir: Dir, manifest: Option<ProjectFile>) -> Result<Self> {
         Self::assembled(project::assemble_folder(dir, manifest, cfg!(unix))?)
     }

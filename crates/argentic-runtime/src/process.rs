@@ -744,8 +744,7 @@ fn wait_for_terminal_targets(targets: &[UnixProcessTarget]) -> io::Result<()> {
 #[cfg(windows)]
 fn resume_child_process(child: &tokio::process::Child) -> io::Result<()> {
     let Some(process_handle) = child.raw_handle() else {
-        return Err(io::Error::new(
-            io::ErrorKind::Other,
+        return Err(io::Error::other(
             "tokio child did not expose a raw process handle",
         ));
     };
@@ -2295,8 +2294,7 @@ fn attach_child_to_job_object(child: &tokio::process::Child) -> io::Result<JobOb
             return Err(io::Error::last_os_error());
         }
         let Some(process_handle) = child.raw_handle() else {
-            return Err(io::Error::new(
-                io::ErrorKind::Other,
+            return Err(io::Error::other(
                 "tokio child did not expose a raw process handle",
             ));
         };

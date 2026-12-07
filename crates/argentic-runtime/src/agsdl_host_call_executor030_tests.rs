@@ -286,7 +286,7 @@ async fn stop_and_assert(mut doc: Value, shutdown: bool) {
             .find(|control| control.identity().system_start_id == f.owner.system_start_id)
             .unwrap();
         let approved = host.shutdown_active_runs(&f.pool).await.unwrap();
-        assert_eq!(approved, [f.owner.system_start_id.clone()]);
+        assert_eq!(approved, std::slice::from_ref(&f.owner.system_start_id));
         tokio::time::timeout(
             std::time::Duration::from_secs(20),
             host.prepare_shutdown(&f.pool, &tasks, &approved),
@@ -570,12 +570,12 @@ async fn native_mcp_question_answers_and_expires_while_machine_time_is_paused() 
             let broker = host
                 .flow030()
                 .humans
-                .broker(&host, &f.pool, &f.identity)
+                .broker(host, &f.pool, &f.identity)
                 .await
                 .unwrap();
             let _operation = broker.operation.lock().await;
-            broker.submit(&host,crate::agsdl_host_human030::HumanSubmission030 {scope:scope.clone(),request_id:page.requests[0].id.clone(),expected_revision:"0".into(),answer:crate::agsdl_host_human030::HumanAnswer030::Question {answer_json:r#"{"action":"accept","content":{"text":"Écrit par une personne."}}"#.into()}},crate::agsdl_host_human030::HumanOrigin030::Person).await.unwrap();
-            broker.pump(&host, &CancellationToken::new()).await.unwrap();
+            broker.submit(host,crate::agsdl_host_human030::HumanSubmission030 {scope:scope.clone(),request_id:page.requests[0].id.clone(),expected_revision:"0".into(),answer:crate::agsdl_host_human030::HumanAnswer030::Question {answer_json:r#"{"action":"accept","content":{"text":"Écrit par une personne."}}"#.into()}},crate::agsdl_host_human030::HumanOrigin030::Person).await.unwrap();
+            broker.pump(host, &CancellationToken::new()).await.unwrap();
         }
         let view = finish(&f).await;
         assert_eq!(
@@ -648,14 +648,14 @@ async fn nested_entry_approval_keeps_host_prompt_provenance_through_its_output()
     let broker = host
         .flow030()
         .humans
-        .broker(&host, &f.pool, &f.identity)
+        .broker(host, &f.pool, &f.identity)
         .await
         .unwrap();
     {
         let _operation = broker.operation.lock().await;
         broker
             .submit(
-                &host,
+                host,
                 crate::agsdl_host_human030::HumanSubmission030 {
                     scope,
                     request_id: page.requests[0].id.clone(),
@@ -669,7 +669,7 @@ async fn nested_entry_approval_keeps_host_prompt_provenance_through_its_output()
             )
             .await
             .unwrap();
-        broker.pump(&host, &CancellationToken::new()).await.unwrap();
+        broker.pump(host, &CancellationToken::new()).await.unwrap();
     }
     let view = finish(&f).await;
     assert_eq!(view.state.verdict.as_deref(), Some("succeeded"));
@@ -3174,7 +3174,7 @@ impl AgentExecutor030 for ReleaseCheckingAgent {
             }
             events
                 .emit(
-                    json!({"kind":"submit","callId":"result","argumentsJson":"{\"results\":{\"data\":true}}"}),
+                    json!({"kind":"submit","callId":"result","argumentsJson":r#"{"results":{"data":{"$serde_json::private::RawValue":[{"$serde_json::private::RawValue":true}]}}}"#}),
                     &cancel,
                 )
                 .await?;
@@ -3214,6 +3214,10 @@ async fn committed_work_events_release_their_owned_operations() {
     let view = finish(&f).await;
     assert_eq!(view.state.verdict.as_deref(), Some("succeeded"));
     assert_eq!(*attached.lock().unwrap(), [0; 6]);
+    assert!(view.state.activations.iter().any(|activation| {
+        matches!(&activation.result, Some(WorkResultRecord030::Completed { output_json, .. })
+            if output_json.contains("$serde_json::private::RawValue"))
+    }));
     let replay = crate::persistence::replay_verify030::verify_path030(
         &f._temp.path().join("run.db"),
         &f.identity.system_start_id,

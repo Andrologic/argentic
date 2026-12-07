@@ -2,6 +2,21 @@
 use super::*;
 
 #[test]
+fn route_reverification_retains_literal_private_keys_and_number_tokens() {
+    let results = r#"{"$serde_json::private::RawValue":[{"nested":{"$serde_json::private::RawValue":1e9999}}],"n":1.2300}"#;
+    let receipt = json!({
+        "text":"a \"quote\"", "resultsJson":format!(" {results}\n"),
+        "choice":"approve", "instructions":["next"]
+    });
+    assert_eq!(
+        accepted_output_json(&receipt).unwrap(),
+        format!(
+            r#"{{"text":"a \"quote\"","results":{results},"choice":"approve","instructions":["next"]}}"#
+        )
+    );
+}
+
+#[test]
 fn exact_comparison_preserves_numeric_lexemes() {
     assert!(exact(
         r#"{"results":[1e0,9007199254740993]}"#,

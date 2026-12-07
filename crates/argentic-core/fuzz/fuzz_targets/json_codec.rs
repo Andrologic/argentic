@@ -1,6 +1,6 @@
 #![no_main]
 
-use argentic_core::{calculation, durable_json, SourceBudget};
+use argentic_core::{calculation, durable_json, json_depth, SourceBudget, MAX_SOURCE_JSON_DEPTH};
 use libfuzzer_sys::fuzz_target;
 
 // Use the runtime's production scalar conversion without building the runtime.
@@ -22,7 +22,16 @@ fuzz_target!(|input: &str| {
         )
         .unwrap());
     }
-    // Both operations decode the ordinary native envelope, including its numbers.
-    let _ = calculation::work(input, native_numbers::normalize);
-    let _ = calculation::route(input, native_numbers::normalize);
+    // Syntax-only validation also accepts isolated UTF-16 escape sequences.
+    // Leave room for the two containers surrounding the input in the route.
+    if durable_json::at_path(input, &[]).is_ok() && json_depth(input) + 2 <= MAX_SOURCE_JSON_DEPTH {
+        if let Err(error) = calculation::work(input, native_numbers::normalize) {
+            assert_ne!(error.code, "NATIVE_JSON", "{error}");
+        }
+
+        let envelope = format!(r#"{{"operation":"normalize","receipt":{{"text":{input}}}}}"#);
+        let result = calculation::route(&envelope, native_numbers::normalize).unwrap();
+        let result: serde_json::Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(result["kind"], "ready", "{result}");
+    }
 });

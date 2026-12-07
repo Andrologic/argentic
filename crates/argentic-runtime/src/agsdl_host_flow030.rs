@@ -122,6 +122,7 @@ impl FlowHost030 {
         }
     }
 
+    #[cfg(unix)]
     pub(crate) fn mcp_dispatch_holds_gate(&self) -> bool {
         self.mcp_dispatch_gate.lock().unwrap().upgrade().is_some()
     }
@@ -136,10 +137,7 @@ impl FlowHost030 {
         occurrence: usize,
     ) -> Arc<CommitTestHook030> {
         assert!(occurrence > 0);
-        let hook = Arc::new(CommitTestHook030 {
-            reached: tokio::sync::Semaphore::new(0),
-            proceed: tokio::sync::Semaphore::new(0),
-        });
+        let hook = Arc::new(CommitTestHook030::new());
         assert!(
             self.operator_test_hooks
                 .lock()
@@ -152,6 +150,14 @@ impl FlowHost030 {
     }
 
     pub(crate) async fn operator_test_yield(&self, point: &'static str) -> bool {
+        self.operator_test_yield_with(point, None).await
+    }
+
+    pub(crate) async fn operator_test_yield_with(
+        &self,
+        point: &'static str,
+        payload: Option<serde_json::Value>,
+    ) -> bool {
         let hook = {
             let mut hooks = self.operator_test_hooks.lock().unwrap();
             let Some((remaining, _)) = hooks.get_mut(point) else {
@@ -164,6 +170,7 @@ impl FlowHost030 {
             hooks.remove(point).map(|(_, hook)| hook)
         };
         let hook = hook.expect("reached hook");
+        *hook.payload.lock().unwrap() = payload;
         hook.reached.add_permits(1);
         hook.proceed.acquire().await.unwrap().forget();
         true
@@ -271,9 +278,23 @@ pub(crate) fn work_terminal_event_id030(
 pub(crate) struct CommitTestHook030 {
     reached: tokio::sync::Semaphore,
     proceed: tokio::sync::Semaphore,
+    payload: std::sync::Mutex<Option<serde_json::Value>>,
 }
 #[cfg(test)]
 impl CommitTestHook030 {
+    fn new() -> Self {
+        Self {
+            reached: tokio::sync::Semaphore::new(0),
+            proceed: tokio::sync::Semaphore::new(0),
+            payload: std::sync::Mutex::new(None),
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn take_payload(&self) -> Option<serde_json::Value> {
+        self.payload.lock().unwrap().take()
+    }
+
     pub(crate) async fn reached(&self) {
         self.reached
             .acquire()
@@ -331,10 +352,7 @@ impl FlowHost030 {
         &self,
         request_id: &str,
     ) -> Arc<CommitTestHook030> {
-        let hook = Arc::new(CommitTestHook030 {
-            reached: tokio::sync::Semaphore::new(0),
-            proceed: tokio::sync::Semaphore::new(0),
-        });
+        let hook = Arc::new(CommitTestHook030::new());
         assert!(
             self.stop_commit_hooks
                 .lock()
@@ -367,10 +385,7 @@ impl FlowHost030 {
         identity: &FlowIdentity030,
         event_id: &str,
     ) -> Arc<CommitTestHook030> {
-        let hook = Arc::new(CommitTestHook030 {
-            reached: tokio::sync::Semaphore::new(0),
-            proceed: tokio::sync::Semaphore::new(0),
-        });
+        let hook = Arc::new(CommitTestHook030::new());
         assert!(
             self.work_commit_hooks
                 .lock()
@@ -412,10 +427,7 @@ impl FlowHost030 {
         identity: &FlowIdentity030,
         effect_id: &str,
     ) -> Arc<CommitTestHook030> {
-        let hook = Arc::new(CommitTestHook030 {
-            reached: tokio::sync::Semaphore::new(0),
-            proceed: tokio::sync::Semaphore::new(0),
-        });
+        let hook = Arc::new(CommitTestHook030::new());
         assert!(
             self.handoff_commit_hooks
                 .lock()

@@ -268,14 +268,12 @@ pub(crate) fn project_runtime030(
                     .filter(|_| a.agent.is_some())
                     .and_then(|r| match r {
                         super::flow030::WorkResultRecord030::Completed { output_json, .. } => {
-                            serde_json::from_str::<serde_json::Value>(output_json).ok()
+                            let text = argentic_core::durable_json::at_path(output_json, &["text"])
+                                .ok()
+                                .flatten()?;
+                            serde_json::from_str(text.get()).ok()
                         }
                         _ => None,
-                    })
-                    .and_then(|v| {
-                        v.get("text")
-                            .and_then(serde_json::Value::as_str)
-                            .map(str::to_owned)
                     }),
                 call_result_json: if a.agent.is_none()
                     && a.step.as_ref().is_some_and(|address| {

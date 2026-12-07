@@ -279,6 +279,8 @@ pub fn parse_source_json(
             Exact::Null => Value::Null,
             Exact::Bool(value) => Value::Bool(*value),
             Exact::String(value) => Value::String(value.clone()),
+            // Preserve the assembled source bytes produced with serde_json 1.0.151.
+            Exact::Number(value) if value.raw() == "-0" => Value::from(0),
             Exact::Number(value) => {
                 Value::Number(serde_json::from_str(value.raw()).expect("scanned JSON number"))
             }

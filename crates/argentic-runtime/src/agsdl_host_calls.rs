@@ -580,12 +580,14 @@ pub(crate) async fn run_command(
         status.as_ref().and_then(|s| s.signal())
     };
     #[cfg(not(unix))]
-    let signal: Option<i32> = None;
+    let signal = None;
+    #[cfg(unix)]
+    let missing_exit_code = 128 + signal.unwrap_or(0);
+    #[cfg(not(unix))]
+    let missing_exit_code = 128;
     // Signals retain their identity and use the shell convention for05's integer
     // exit status. A stopped/timed-out effect is still a failure, not failed outcome.
-    let code = status
-        .and_then(|s| s.code())
-        .unwrap_or_else(|| 128 + signal.unwrap_or(0));
+    let code = status.and_then(|s| s.code()).unwrap_or(missing_exit_code);
     let output = format!("{stdout}{stderr}");
     let receipt = CommandReceipt {
         stdout,

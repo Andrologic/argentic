@@ -598,6 +598,10 @@ async fn budget_interrupts_turn(ask: bool) {
         _ = reached(&interrupted, "codex.interrupt.sent") => (),
         result = &mut joined => panic!("Supervisor ended before writing turn/interrupt (ask={ask}): {result:?}; requests: {:?}", requests(&trace, "turn/interrupt")),
     }
+    let params = interrupted
+        .take_payload()
+        .expect("flushed interrupt params");
+    assert_eq!(params["turnId"], "turn1");
     interrupted.release();
     let error = tokio::time::timeout(WAIT, joined)
         .await

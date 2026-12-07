@@ -10,7 +10,7 @@ fn whitespace(c: char) -> bool {
     matches!(c, ' ' | '\n' | '\t' | '\r')
 }
 
-fn fragment(text: &str) -> serde_json::Result<&str> {
+pub(crate) fn fragment(text: &str) -> serde_json::Result<&str> {
     // Validate as JSON without letting serde's private RawValue token change
     // the meaning of an ordinary object member.
     serde_json::from_str::<IgnoredAny>(text)?;
@@ -34,22 +34,32 @@ fn read_fragment<'a>(remaining: &mut &'a str) -> serde_json::Result<&'a str> {
 }
 
 // These helpers receive complete, syntax-checked JSON objects and arrays.
-fn fields(text: &str) -> serde_json::Result<BTreeMap<String, &str>> {
+pub(crate) fn for_each_member<'a, K: Deserialize<'a>>(
+    text: &'a str,
+    mut visit: impl FnMut(K, &'a str) -> serde_json::Result<()>,
+) -> serde_json::Result<()> {
     let mut remaining = text[1..text.len() - 1].trim_matches(whitespace);
-    let mut fields = BTreeMap::new();
     while !remaining.is_empty() {
-        let key = read::<String>(&mut remaining)?;
+        let key = read::<K>(&mut remaining)?;
         remaining = &remaining[1..]; // Skip the colon.
-        let raw = read_fragment(&mut remaining)?;
+        visit(key, read_fragment(&mut remaining)?)?;
+        remaining = remaining.strip_prefix(',').unwrap_or(remaining);
+    }
+    Ok(())
+}
+
+fn fields(text: &str) -> serde_json::Result<BTreeMap<String, &str>> {
+    let mut fields = BTreeMap::new();
+    for_each_member(text, |key, raw| {
         if fields.insert(key, raw).is_some() {
             return Err(de::Error::custom("Duplicate JSON key"));
         }
-        remaining = remaining.strip_prefix(',').unwrap_or(remaining);
-    }
+        Ok(())
+    })?;
     Ok(fields)
 }
 
-fn items(text: &str) -> serde_json::Result<Vec<&str>> {
+pub(crate) fn items(text: &str) -> serde_json::Result<Vec<&str>> {
     let mut remaining = text[1..text.len() - 1].trim_matches(whitespace);
     let mut items = Vec::new();
     while !remaining.is_empty() {
@@ -201,6 +211,8 @@ pub fn value(text: &str) -> serde_json::Result<Value> {
                     .map(|raw| at_depth(raw, depth + 1))
                     .collect::<serde_json::Result<_>>()?,
             )),
+            // Match the integer representation used by serde_json 1.0.151.
+            _ if text == "-0" => Ok(Value::from(0)),
             _ => serde_json::from_str(text),
         }
     }
@@ -289,6 +301,20 @@ pub fn record_equal<T: Serialize>(a: &T, b: &T) -> serde_json::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn materialized_integer_negative_zero_matches_existing_source_bytes() {
+        let raw = r#"{"values":[-0,-0.0,1e9999]}"#;
+        let expected = r#"{"values":[0,-0.0,1e+9999]}"#;
+        assert_eq!(value(raw).unwrap().to_string(), expected);
+        assert_eq!(
+            crate::parse_source_json(raw.as_bytes(), &crate::SourceBudget::default())
+                .unwrap()
+                .to_string(),
+            expected
+        );
+        assert_eq!(at_path("-0", &[]).unwrap().unwrap().get(), "-0");
+    }
+
     #[test]
     fn deep_input_is_rejected_before_native_stack_exhaustion() {
         let nested = format!(

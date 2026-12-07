@@ -18,8 +18,8 @@ use crate::persistence::{
     Result,
 };
 use base64::Engine;
-use serde::{Deserialize, Serialize};
-use serde_json::{json, value::RawValue, Value};
+use serde::Deserialize;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sqlx::{Row, SqliteConnection};
 use std::collections::BTreeSet;
@@ -56,19 +56,10 @@ fn exact(left: &str, right: &str) -> Verified<bool> {
 
 /// Keep accepted numeric lexemes verbatim rather than decoding/re-encoding them.
 pub(crate) fn accepted_output_json(output: &Value) -> Verified<String> {
-    #[derive(Serialize)]
-    struct Output<'a> {
-        text: &'a str,
-        results: &'a RawValue,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        choice: Option<&'a Value>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        instructions: Option<&'a Value>,
-    }
     let results = string(output, "resultsJson")?;
     argentic_core::durable_json::validate(results)?;
-    let results: Box<RawValue> = serde_json::from_str(results)?;
-    require(results.get().starts_with('{'))?;
+    let results = results.trim_matches([' ', '\n', '\r', '\t']);
+    require(results.starts_with('{'))?;
     let choice = output.get("choice").filter(|v| !v.is_null());
     require(choice.is_none_or(Value::is_string))?;
     let instructions = output.get("instructions").filter(|v| !v.is_null());
@@ -77,12 +68,17 @@ pub(crate) fn accepted_output_json(output: &Value) -> Verified<String> {
             || v.as_array()
                 .is_some_and(|items| items.iter().all(Value::is_string))
     }))?;
-    Ok(serde_json::to_string(&Output {
-        text: string(output, "text")?,
-        results: &results,
-        choice,
-        instructions,
-    })?)
+    let text = serde_json::to_string(string(output, "text")?)?;
+    let mut encoded = format!(r#"{{"text":{text},"results":{results}"#);
+    for (name, value) in [("choice", choice), ("instructions", instructions)] {
+        if let Some(value) = value {
+            use std::fmt::Write as _;
+            write!(encoded, r#","{name}":{}"#, serde_json::to_string(value)?)
+                .expect("writing to a String");
+        }
+    }
+    encoded.push('}');
+    Ok(encoded)
 }
 
 fn content_identity(identity: &Value) -> Verified<()> {
