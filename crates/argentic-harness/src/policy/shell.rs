@@ -77,7 +77,9 @@ pub(crate) fn parse(source: &str) -> Result<ParsedShell<'_>, String> {
                 "arithmetic_expansion" => !literal_arithmetic(node),
                 "compound_statement" if arithmetic_command(node) => !literal_arithmetic(node),
                 "c_style_for_statement" => !literal_counter_loop(node, source),
-                "binary_expression" => {
+                // Only `[[ ]]` evaluates numeric operands as arithmetic;
+                // `[` and `test` require plain integers.
+                "binary_expression" if inside_double_bracket(node, source) => {
                     node.child_by_field_name("operator")
                         .is_some_and(|op| commands::numeric_operator(&source[op.byte_range()]))
                         && ["left", "right"].iter().any(|field| {
@@ -237,6 +239,18 @@ fn redirection_end(node: Node<'_>) -> usize {
         })
         .max()
         .unwrap_or(node.end_byte())
+}
+
+fn inside_double_bracket(node: Node<'_>, source: &str) -> bool {
+    let mut current = node.parent();
+    while let Some(parent) = current {
+        if parent.kind() == "test_command" {
+            return source[parent.byte_range()].starts_with("[[");
+        }
+        current = parent.parent();
+    }
+    // A numeric comparison outside any test command: stay conservative.
+    true
 }
 
 fn attached_stdin(command: Node<'_>, source: &str) -> bool {

@@ -371,7 +371,6 @@ pub(super) fn opaque(name: &str, args: &[&str], has_stdin: impl Fn() -> bool) ->
         "nix-shell" => options(b"", &["--run", "--command"]),
         "awk" | "gawk" | "mawk" | "nawk" => awk(args),
         "sed" | "gsed" => sed(args),
-        "test" | "[" => numeric_test(args),
         "printf" => args
             .first()
             .is_some_and(|arg| unquote(arg).starts_with("-v")),
@@ -499,7 +498,10 @@ fn interpreter(
             }
         }
     }
-    true
+    // No script operand: the interpreter reads the shell's stdin, which is
+    // /dev/null unless a pipe, heredoc or redirect attaches one (checked by
+    // the caller).
+    false
 }
 
 fn stdin_script(word: &str) -> bool {
@@ -512,15 +514,15 @@ pub(super) fn numeric_operator(word: &str) -> bool {
 
 pub(super) fn literal_integer(word: &str) -> bool {
     let word = unquote(word);
+    // These special parameters always expand to decimal integers.
+    if matches!(
+        word,
+        "$?" | "$#" | "$$" | "$!" | "${?}" | "${#}" | "${$}" | "${!}"
+    ) {
+        return true;
+    }
     let digits = word.strip_prefix(['+', '-']).unwrap_or(word);
     !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
-}
-
-fn numeric_test(args: &[&str]) -> bool {
-    args.windows(3).any(|words| {
-        numeric_operator(unquote(words[1]))
-            && (!literal_integer(words[0]) || !literal_integer(words[2]))
-    })
 }
 
 fn awk(args: &[&str]) -> bool {
