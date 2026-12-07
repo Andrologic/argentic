@@ -77,27 +77,58 @@ fn public_context(context: &[Frame030]) -> Vec<RuntimeFrame030> {
         .collect()
 }
 
-fn index_for_context(
+fn index_for_context<'a>(
     context: &[Frame030],
-    indexes: &BTreeMap<&str, Option<String>>,
-) -> Result<Option<String>, ProjectionError030> {
+    indexes: &'a BTreeMap<&str, Option<String>>,
+) -> Result<Option<&'a str>, ProjectionError030> {
     for frame in context.iter().rev() {
         if let Frame030::Path { path_id, .. } = frame {
             let index = indexes
                 .get(path_id.as_str())
                 .ok_or(ProjectionError030::InvalidState)?;
-            if index.is_some() {
-                return Ok(index.clone());
+            if let Some(index) = index {
+                return Ok(Some(index));
             }
         }
     }
     Ok(None)
 }
 
+// Sort references before the page bounds are applied. Keep the reducer order
+// as the message sequence, even though the public items are sorted by ID.
+fn sorted_page<'a, T>(
+    items: &'a [T],
+    id: impl Fn(&T) -> &str,
+    skip: &mut usize,
+    remaining: &mut usize,
+) -> Result<impl Iterator<Item = (usize, &'a T)>, ProjectionError030> {
+    let mut sorted: Vec<_> = items.iter().enumerate().collect();
+    sorted.sort_unstable_by_key(|(_, item)| id(item));
+    if sorted.windows(2).any(|pair| id(pair[0].1) == id(pair[1].1)) {
+        return Err(ProjectionError030::InvalidState);
+    }
+    let start = (*skip).min(sorted.len());
+    let len = (*remaining).min(sorted.len() - start);
+    *skip -= start;
+    *remaining -= len;
+    Ok(sorted.into_iter().skip(start).take(len))
+}
+
+#[cfg(test)]
 pub(crate) fn project_runtime030(
     plan: &FlowPlan030,
     state: &FlowState030,
     handoffs: &std::collections::BTreeSet<String>,
+) -> Result<RuntimeProjection030, ProjectionError030> {
+    project_runtime_page030(plan, state, handoffs, 0, usize::MAX)
+}
+
+pub(crate) fn project_runtime_page030(
+    plan: &FlowPlan030,
+    state: &FlowState030,
+    handoffs: &std::collections::BTreeSet<String>,
+    mut offset: usize,
+    mut limit: usize,
 ) -> Result<RuntimeProjection030, ProjectionError030> {
     if let Some(bound) = &state.plan_json {
         if serde_json::to_string(plan).map_err(|_| ProjectionError030::InvalidState)? != *bound {
@@ -142,10 +173,18 @@ pub(crate) fn project_runtime030(
     if indexes.len() != state.paths.len() {
         return Err(ProjectionError030::InvalidState);
     }
-    let mut instances = state
-        .instances
+    // Validate path references across the retained state before slicing the
+    // page. This only borrows context frames and does not project other items.
+    for context in state
+        .activations
         .iter()
-        .map(|instance| {
+        .map(|activation| &activation.context)
+        .chain(state.paths.iter().map(|path| &path.context))
+    {
+        index_for_context(context, &indexes)?;
+    }
+    let instances = sorted_page(&state.instances, |i| &i.id, &mut offset, &mut limit)?
+        .map(|(_, instance)| {
             let (kind, name) = match &instance.selector {
                 Instance030::Shared => ("shared", None),
                 Instance030::Named { name } => ("named", Some(name.clone())),
@@ -162,30 +201,30 @@ pub(crate) fn project_runtime030(
             }
         })
         .collect::<Vec<_>>();
-    instances.sort_by(|a, b| a.id.cmp(&b.id));
-    if instances.windows(2).any(|pair| pair[0].id == pair[1].id) {
-        return Err(ProjectionError030::InvalidState);
-    }
-    let confirmed_after_stop =
-        if argentic_core::uses_040_flow(&plan.versions.contract) && state.stopping {
-            state
-                .events
-                .values()
-                .filter_map(|record| {
-                    let event: serde_json::Value = serde_json::from_str(&record.event_json).ok()?;
-                    event
-                        .pointer("/kind/SteerConsumed/delivery_activation_id")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_owned)
-                })
-                .collect::<std::collections::BTreeSet<_>>()
-        } else {
-            Default::default()
-        };
-    let mut activations = state
-        .activations
-        .iter()
-        .enumerate()
+    let activation_page: Vec<_> =
+        sorted_page(&state.activations, |a| &a.id, &mut offset, &mut limit)?.collect();
+    let confirmed_after_stop = if argentic_core::uses_040_flow(&plan.versions.contract)
+        && state.stopping
+        && activation_page
+            .iter()
+            .any(|(_, a)| a.message_json.is_some() && a.agent.is_some())
+    {
+        state
+            .events
+            .values()
+            .filter_map(|record| {
+                let event: serde_json::Value = serde_json::from_str(&record.event_json).ok()?;
+                event
+                    .pointer("/kind/SteerConsumed/delivery_activation_id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+    } else {
+        Default::default()
+    };
+    let activations = activation_page
+        .into_iter()
         .map(|(sequence, a)| {
             Ok(RuntimeActivation030 {
                 id: a.id.clone(),
@@ -206,7 +245,7 @@ pub(crate) fn project_runtime030(
                         _ => None,
                     })
                     .collect(),
-                nearest_fanout_index: index_for_context(&a.context, &indexes)?,
+                nearest_fanout_index: index_for_context(&a.context, &indexes)?.map(str::to_owned),
                 message: a
                     .message_json
                     .as_ref()
@@ -292,14 +331,8 @@ pub(crate) fn project_runtime030(
             })
         })
         .collect::<Result<Vec<_>, ProjectionError030>>()?;
-    activations.sort_by(|a, b| a.id.cmp(&b.id));
-    if activations.windows(2).any(|pair| pair[0].id == pair[1].id) {
-        return Err(ProjectionError030::InvalidState);
-    }
-    let mut groups = state
-        .groups
-        .iter()
-        .map(|g| {
+    let groups = sorted_page(&state.groups, |g| &g.id, &mut offset, &mut limit)?
+        .map(|(_, g)| {
             let branches = g
                 .branches
                 .iter()
@@ -322,14 +355,8 @@ pub(crate) fn project_runtime030(
             }
         })
         .collect::<Vec<_>>();
-    groups.sort_by(|a, b| a.id.cmp(&b.id));
-    if groups.windows(2).any(|pair| pair[0].id == pair[1].id) {
-        return Err(ProjectionError030::InvalidState);
-    }
-    let mut projected_paths = state
-        .paths
-        .iter()
-        .map(|path| {
+    let projected_paths = sorted_page(&state.paths, |p| &p.id, &mut offset, &mut limit)?
+        .map(|(_, path)| {
             let mut memberships = path
                 .memberships
                 .iter()
@@ -347,12 +374,12 @@ pub(crate) fn project_runtime030(
                 batch_id: path.batch_id.clone(),
                 phase: path.phase.clone(),
                 context: public_context(&path.context),
-                nearest_fanout_index: index_for_context(&path.context, &indexes)?,
+                nearest_fanout_index: index_for_context(&path.context, &indexes)?
+                    .map(str::to_owned),
                 memberships,
             })
         })
         .collect::<Result<Vec<_>, ProjectionError030>>()?;
-    projected_paths.sort_by(|a, b| a.id.cmp(&b.id));
     Ok(RuntimeProjection030 {
         system_start_id: state.identity.system_start_id.clone(),
         flow_invocation_id: state.identity.flow_invocation_id.clone(),

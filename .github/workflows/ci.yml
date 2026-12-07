@@ -227,6 +227,12 @@ jobs:
         env: *runtime-tests
         run: cargo test --locked --features agsdl-engine-qa --lib idle_history_round_trips_provider_replay -- --nocapture
 
+      - name: Measure standalone host observation
+        if: runner.os == 'Linux' && inputs.suite != 'reader' && matrix.lane == 'runtime'
+        working-directory: crates/argentic-runtime
+        env: *runtime-tests
+        run: cargo test --locked --features agsdl-engine-qa --lib host_observation_report -- --ignored --nocapture
+
       - name: Build standalone host
         if: matrix.lane == 'support'
         working-directory: crates/argentic-runtime

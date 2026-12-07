@@ -234,6 +234,18 @@ fn phases_physical_barriers_groups_and_fifo_are_retained() {
     assert!(!p.groups[0].released);
     assert_eq!(p.paths[0].memberships[0].phase, "excluded");
     assert!(!serde_json::to_string(&p).unwrap().contains("PRIVATE_"));
+
+    let handoffs = Default::default();
+    let middle = project_runtime_page030(&plan, &state, &handoffs, 1, 4).unwrap();
+    assert_eq!(middle.instances, p.instances[1..]);
+    assert_eq!(middle.activations, p.activations);
+    assert_eq!(middle.groups, p.groups);
+    assert!(middle.paths.is_empty());
+    let last = project_runtime_page030(&plan, &state, &handoffs, 5, 4).unwrap();
+    assert!(last.instances.is_empty());
+    assert!(last.activations.is_empty());
+    assert!(last.groups.is_empty());
+    assert_eq!(last.paths, p.paths);
 }
 #[test]
 fn invalid_batch_reference_and_wrong_plan_are_rejected() {
@@ -252,6 +264,35 @@ fn invalid_batch_reference_and_wrong_plan_are_rejected() {
     assert_eq!(
         project_runtime030(&plan, &state, &Default::default()).unwrap_err(),
         ProjectionError030::PlanMismatch
+    );
+}
+#[test]
+fn a_page_refuses_invalid_path_references_outside_its_bounds() {
+    let (plan, mut state) = setup();
+    let contexts = make_batch(&mut state, "batch", &[], true, 1);
+    state
+        .activations
+        .push(activation("first", vec![], "done", false));
+    state
+        .activations
+        .push(activation("later", contexts[0].clone(), "done", false));
+    let handoffs = Default::default();
+    let page = project_runtime_page030(&plan, &state, &handoffs, 0, 1).unwrap();
+    assert_eq!(page.activations[0].id, "first");
+    let missing_path = Frame030::Path {
+        path_id: "missing".into(),
+        departed_groups: vec![],
+    };
+    state.activations[1].context = vec![missing_path.clone()];
+    assert_eq!(
+        project_runtime_page030(&plan, &state, &handoffs, 0, 1).unwrap_err(),
+        ProjectionError030::InvalidState
+    );
+    state.activations[1].context = contexts[0].clone();
+    state.paths[0].context = vec![missing_path];
+    assert_eq!(
+        project_runtime_page030(&plan, &state, &handoffs, 0, 1).unwrap_err(),
+        ProjectionError030::InvalidState
     );
 }
 #[test]

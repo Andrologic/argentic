@@ -390,6 +390,17 @@ pub struct Host {
     shutdown_complete: Arc<AtomicBool>,
     start_slots: Option<Arc<Semaphore>>,
 }
+
+const RUN_INVENTORY_PAGE_SIZE: i64 = 100;
+
+/// A page of retained Starts ordered by their original request ids.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunInventoryPage {
+    pub runs: Vec<Value>,
+    pub next_page: Option<String>,
+}
+
 impl Host {
     /// Limit outstanding Start attempts, including commit readback and attachment.
     /// At capacity, a new attempt returns `START_BUSY` before it opens a session.
@@ -691,6 +702,7 @@ impl Host {
         };
         inputs.verify()?;
         let pool = crate::sqlite::open_standalone(&data.join("engine.sqlite")).await?;
+        crate::sqlite::prepare_human_observation(&pool).await?;
         api::interrupt_previous_runs(&pool).await?;
         let engine = Engine::new();
         crate::agsdl_host_flow030::recover_pending_stops030(&engine, &pool).await?;
@@ -717,7 +729,20 @@ impl Host {
         allowed_harnesses: &BTreeSet<String>,
     ) -> Result<Prepared> {
         let inputs = self.policies.acquire().await?;
-        let doc: Value = argentic_core::durable_json::value(inputs.opened.authored_json())?;
+        let doc = argentic_core::durable_json::value(inputs.opened.authored_json())?;
+        if !doc["contract"]
+            .as_str()
+            .is_some_and(argentic_core::supports_contract)
+        {
+            return Err(failure(
+                "UNSUPPORTED_EDITION",
+                "/contract",
+                &format!(
+                    "Standalone host accepts these AgSDL contracts: {}",
+                    argentic_core::SUPPORTED_CONTRACTS.join(", ")
+                ),
+            ));
+        }
         let registered = self.context.harnesses();
         let qualification = api::qualify_product_with_harnesses(
             &doc,
@@ -730,16 +755,6 @@ impl Host {
             return Err(inputs
                 .opened
                 .locate_error(failure(&d.code, &d.pointer, &d.message)));
-        }
-        if !doc["contract"]
-            .as_str()
-            .is_some_and(argentic_core::supports_contract)
-        {
-            return Err(failure(
-                "UNSUPPORTED_EDITION",
-                "/contract",
-                "Standalone host requires AgSDL 0.3.0 or 0.4.0",
-            ));
         }
         if api::declared_steps(&doc).any(|(_, step)| step["type"] == "call") {
             return Err(failure(
@@ -1147,12 +1162,53 @@ impl Host {
     }
     /// Captured source identities and receipts, including interrupted earlier runs.
     pub async fn runs(&self) -> Result<Vec<Value>> {
-        let rows: Vec<(String, String, bool)> = sqlx::query_as("SELECT s.receipt_json,s.capture_json,EXISTS(SELECT 1 FROM engine_flow030_interruptions i WHERE i.system_id=s.system_id) FROM engine_start030_requests s ORDER BY s.request_id")
-            .fetch_all(&self.pool).await?;
-        rows.into_iter().map(|(receipt,capture,interrupted)| {
-            let capture:StartCapture030=serde_json::from_str(&capture)?;
-            Ok(json!({"receipt":argentic_core::durable_json::value(&receipt)?,"source":capture.source,"interrupted":interrupted}))
-        }).collect()
+        self.run_inventory(None, -1).await.map(|page| page.runs)
+    }
+
+    /// Fetch at most 100 retained Starts. Pass back `next_page` unchanged.
+    pub async fn runs_page(&self, after: Option<&str>) -> Result<RunInventoryPage> {
+        self.run_inventory(after, RUN_INVENTORY_PAGE_SIZE + 1).await
+    }
+
+    async fn run_inventory(&self, after: Option<&str>, limit: i64) -> Result<RunInventoryPage> {
+        let rows: Vec<(String, String, String, bool)> = sqlx::query_as(
+            "SELECT s.request_id,s.receipt_json,r.source_json,
+                EXISTS(SELECT 1 FROM engine_flow030_interruptions i WHERE i.system_id=s.system_id)
+             FROM engine_start030_requests s
+             JOIN engine_flow030_runs r USING(system_id,invocation_id)
+             WHERE s.request_id >= ? AND (? IS NULL OR s.request_id <> ?)
+             ORDER BY s.request_id LIMIT ?",
+        )
+        .bind(after.unwrap_or(""))
+        .bind(after)
+        .bind(after)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut next_page = None;
+        let len = if limit < 0 {
+            rows.len()
+        } else {
+            let len = rows.len().min(RUN_INVENTORY_PAGE_SIZE as usize);
+            if rows.len() > len {
+                next_page = Some(rows[len - 1].0.clone());
+            }
+            len
+        };
+        let runs = rows
+            .into_iter()
+            .take(len)
+            .map(|(request_id, receipt, source, interrupted)| {
+                let source: EngineSourceRevision = serde_json::from_str(&source)?;
+                let receipt = argentic_core::durable_json::value(&receipt)?;
+                let mut run = json!({"receipt":receipt,"source":source,"interrupted":interrupted});
+                if limit >= 0 {
+                    run["requestId"] = json!(request_id);
+                }
+                Ok(run)
+            })
+            .collect::<Result<_>>()?;
+        Ok(RunInventoryPage { runs, next_page })
     }
     pub async fn projection(
         &self,
@@ -1204,6 +1260,35 @@ impl Host {
         self.shutdown_complete
             .store(true, std::sync::atomic::Ordering::SeqCst);
         Ok(())
+    }
+    /// Retire this host after losing its operator. The caller must have consent
+    /// to stop all of this process's runs, including Starts that finish committing.
+    pub async fn drain_on_disconnect(&self) -> Result<()> {
+        const MAX_ACTIVITY_ATTEMPTS: usize = 3;
+        for _ in 0..MAX_ACTIVITY_ATTEMPTS {
+            if self
+                .shutdown_complete
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return self.close().await;
+            }
+            let active = self.active_runs().await?;
+            #[cfg(test)]
+            self.engine
+                .flow030()
+                .operator_test_yield("disconnect.active_runs")
+                .await;
+            match self.shutdown(&active).await {
+                Ok(()) => return self.close().await,
+                Err(error) if error.code == "SHUTDOWN_ACTIVITY_CHANGED" => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(failure(
+            "SHUTDOWN_ACTIVITY_UNSTABLE",
+            "host",
+            "Could not settle the active run inventory for disconnect drainage after three attempts",
+        ))
     }
     /// Releases storage only after real retirement. Failure retains the host so
     /// the caller can inspect and retry instead of discarding physical owners.
@@ -1518,6 +1603,7 @@ mod tests {
         }
     }
     mod argentic_tests;
+    mod observation_benchmark;
 
     const WAIT: &str = r#"{"contract":"agsdl-0.3.0","id":"standalone","agents":{},"flow":{"entry":"wait","steps":{"wait":{"type":"approval","title":"Continue?","timeoutMs":86400000,"next":{"yes":[],"no":[]}}}}}"#;
     #[tokio::test]
@@ -1558,6 +1644,20 @@ mod tests {
             message_json: "{}".into(),
         })
     }
+
+    #[tokio::test]
+    async fn unsupported_edition_lists_every_contract_accepted_by_core() {
+        let fixture = Fixture::new(&WAIT.replace("agsdl-0.3.0", "agsdl-1.0.0"));
+        let host = fixture.open().await.unwrap();
+        let error = host.preflight(None, false).await.unwrap_err();
+        assert_eq!(error.code, "UNSUPPORTED_EDITION");
+        assert_eq!(error.pointer, "/contract");
+        for contract in argentic_core::SUPPORTED_CONTRACTS {
+            assert!(error.message.contains(contract), "{error:?}");
+        }
+        host.drain_on_disconnect().await.unwrap();
+    }
+
     #[tokio::test]
     async fn declared_input_is_checked_before_start_and_retained_in_the_plan() {
         let doc = json!({
@@ -1945,16 +2045,99 @@ mod tests {
                 result = &mut start => panic!("Start returned before {boundary}: {result:?}"),
             }
             drop(start);
+            let drain = host.drain_on_disconnect();
+            tokio::pin!(drain);
+            assert!(futures::poll!(&mut drain).is_pending(), "{boundary}");
             hook.release();
-            let approved = host.active_runs().await.unwrap();
-            assert_eq!(approved.len(), 1, "{boundary}");
-            tokio::time::timeout(std::time::Duration::from_secs(3), host.shutdown(&approved))
+            tokio::time::timeout(std::time::Duration::from_secs(3), drain)
                 .await
                 .unwrap_or_else(|_| {
                     panic!("shutdown waited on an orphaned reservation at {boundary}")
                 })
                 .unwrap();
-            host.close().await.unwrap();
+            let reopened = f.open().await.unwrap();
+            let runs = reopened.runs().await.unwrap();
+            assert_eq!(runs.len(), 1, "{boundary}");
+            let retry = reopened.start("start".into(), entry(), false).await;
+            assert_eq!(retry.unwrap_err().code, "AUTHORITY");
+            let retained = &reopened.runs_page(None).await.unwrap().runs[0];
+            assert_eq!(retained["requestId"], "start");
+            assert_eq!(retained["receipt"], runs[0]["receipt"]);
+            let page = reopened
+                .projection(
+                    serde_json::from_value(json!({
+                        "systemStartId":retained["receipt"]["identity"]["systemStartId"],
+                        "source":retained["source"],
+                    }))
+                    .unwrap(),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(page.verdict.is_some(), "{boundary}");
+            assert!(
+                page.items.iter().all(|item| !matches!(
+                    item,
+                    api::RuntimeProjectionItem030::Activation { value } if value.physical
+                )),
+                "{boundary}"
+            );
+            assert_eq!(reopened.runs().await.unwrap().len(), 1, "{boundary}");
+            assert!(reopened.active_runs().await.unwrap().is_empty());
+            reopened.drain_on_disconnect().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn disconnect_retries_when_a_start_settles_after_the_activity_snapshot() {
+        for starts in [1, 3] {
+            let f = Fixture::new(WAIT);
+            let host = f.open().await.unwrap();
+            let pause_snapshot = || {
+                host.engine
+                    .flow030()
+                    .install_operator_test_hook("disconnect.active_runs")
+            };
+            let mut snapshot = pause_snapshot();
+            let drain = host.drain_on_disconnect();
+            let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                tokio::join!(drain, async {
+                    for sequence in 0..starts {
+                        snapshot.reached().await;
+                        let key = format!("late-{sequence}");
+                        host.start(
+                            key.clone(),
+                            entry().map(|mut entry| {
+                                entry.delivery_id = key;
+                                entry
+                            }),
+                            false,
+                        )
+                        .await
+                        .unwrap();
+                        assert_eq!(host.active_runs().await.unwrap().len(), sequence + 1);
+                        let next = (sequence + 1 < starts).then(pause_snapshot);
+                        snapshot.release();
+                        if let Some(next) = next {
+                            snapshot = next;
+                        }
+                    }
+                })
+                .0
+            })
+            .await
+            .unwrap();
+            if starts == 1 {
+                outcome.unwrap();
+            } else {
+                assert_eq!(outcome.unwrap_err().code, "SHUTDOWN_ACTIVITY_UNSTABLE");
+                assert_eq!(host.active_runs().await.unwrap().len(), starts);
+                host.drain_on_disconnect().await.unwrap();
+            }
+            let reopened = f.open().await.unwrap();
+            assert_eq!(reopened.runs().await.unwrap().len(), starts);
+            assert!(reopened.active_runs().await.unwrap().is_empty());
+            reopened.drain_on_disconnect().await.unwrap();
         }
     }
 
