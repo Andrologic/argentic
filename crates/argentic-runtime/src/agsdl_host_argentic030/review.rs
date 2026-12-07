@@ -251,6 +251,9 @@ impl ModelReviewer {
                             Finish::ToolCalls => {
                                 Err("Reviewer returned an unexpected tool call".into())
                             }
+                            Finish::ContextWindowExceeded => {
+                                Err("Reviewer request exceeded the model context window".into())
+                            }
                         };
                     }
                     Chunk::ToolCall(_) => {
