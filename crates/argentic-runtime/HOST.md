@@ -61,18 +61,23 @@ Use `standalone::Host` when the runtime owns storage and execution. Create a
 private data directory, prepare a trusted workspace and source, and approve the
 exact bytes of the policy file. The approval digest is the hex SHA-256 of those
 bytes. Register and explicitly allow any harness the source needs.
+The positional `Host::open` constructor remains available as a deprecated shim.
 
 ```rust
-use argentic_runtime::{api::EngineEntry, persistence::Result, standalone::Host};
-use std::path::Path;
+use argentic_runtime::{api::EngineEntry, persistence::Result, standalone::{Host, HostOptions}};
+use std::{collections::BTreeSet, path::Path};
 
 async fn run(approved_digest: &str) -> Result<()> {
-    let host = Host::open(
-        Path::new("private-data"), Path::new("workspace"),
-        Path::new("plan.json"), Path::new("policy.json"), approved_digest,
-    ).await?;
+    let host = Host::open_with_options(HostOptions {
+        data: Path::new("private-data"),
+        workspace: Path::new("workspace"),
+        source: Path::new("plan.json"),
+        policy: Path::new("policy.json"),
+        approved_sha256: approved_digest,
+    }).await?;
     let entry = EngineEntry { delivery_id: "entry-1".into(), message_json: "{}".into() };
-    let report = host.preflight(Some(&entry), false).await.map_err(|error| {
+    let allowed_harnesses = BTreeSet::new();
+    let report = host.preflight_with_harnesses(Some(&entry), &allowed_harnesses).await.map_err(|error| {
         if let Some(report) = error.report() {
             for diagnostic in &report.static_assessment.diagnostics {
                 eprintln!("{} {} {}", diagnostic.code, diagnostic.location(), diagnostic.message);
@@ -81,7 +86,7 @@ async fn run(approved_digest: &str) -> Result<()> {
         error.into_failure()
     })?;
     assert!(report.compilation.runtime.supported);
-    let run = host.start("start-1".into(), Some(entry), false).await?;
+    let run = host.start_with_harnesses("start-1".into(), Some(entry), &allowed_harnesses).await?;
     host.shutdown(&[run.receipt.identity.system_start_id]).await?;
     host.close().await
 }
@@ -108,6 +113,7 @@ receipt IDs, revisions and cursors as opaque.
 | `runs`, `runs_page` | No arguments or an exclusive Start request-ID cursor | `Vec<RunRecord>` or `RunInventoryPage` |
 | `projection`, `humans` | Run query or human scope, with the corresponding optional continuation | `RuntimeProjectionPage030` or `HumanPage030` |
 | `submit_person`, `control_run`, `deliver`, `stop` | `HumanSubmission`, `OperatorRequest`, `DeliveryRequest030` or `EngineStopRequest` | `HumanSubmissionReceipt`, `FlowReceipt030`, `DeliveryReceipt030` or `PublicStopState`, respectively |
+| `resolve_stop` | `StopResolution` referencing the original request from a previous host | Durable operator attestation |
 | `active_runs`, `shutdown_started` | No arguments | Run IDs that need shutdown consent or whether admission has closed |
 | `shutdown`, `drain_on_disconnect`, `close` | An approved run-ID list for shutdown. Disconnect drainage uses the caller's prior consent. | Completion or failure |
 | `read_argentic_session_checkpoint`, `read_argentic_publication_summary` | Run and activation IDs | Optional eligible checkpoint or publication summary |
@@ -120,6 +126,7 @@ receipt IDs, revisions and cursors as opaque.
 | --- | --- | --- |
 | `Engine::compile_document*` | Source revision, exact authored text and typed or encoded registry. The harness-aware entry points also take the native harness registry. | `Compilation` with the engine generation and `CompileReport` |
 | `Engine::request_stop`, `ensure_stop` | Host pool and stream tasks with a Stop request or run ID | Public Stop state |
+| `Engine::recover_pending_stops`, `resolve_stop` | Fenced, exclusively owned pool and a `StopResolution` for the operator action | Automated recovery or durable operator attestation |
 | `Engine::runtime_projection`, `human_page`, `submit_person`, `control_run`, `deliver_message` | Host pool with the same operation inputs as the standalone methods | The corresponding read page or receipt |
 | `Engine::begin_start`, `inspect_start_session` | Current native engine | `StartSession` with a generation lease |
 | `StartSession::generation`, `ensure_live`, `require_clear`, `lock_admission` | Held session, with the Start request for `require_clear` | Generation, lifecycle or admission check, or admission guard |
@@ -130,7 +137,7 @@ receipt IDs, revisions and cursors as opaque.
 | `api::validate_codex_document`, `validate_codex_permissions`, `codex_read_only`, `qualify_skill_folders`, `declared_steps` | Edition-specific authored document or permission node, effective policy or skill root as applicable | Validation, read-only decision or iterator over step pointers and authored nodes |
 | `api::qualify_product`, `qualify_product_with_harnesses`, `product_slice` | Authored document, optional compiled-plan text and optional approved ceiling or harness registry as applicable | Product qualification or first blocking diagnostic |
 | `HostContext::new`, `root`, `network`, `harnesses` | Native root and policy source for construction | Configuration or its root, network or registry |
-| `HostContext::with_harnesses`, `with_network`, `with_codex_auth_file`, `with_max_active_work_per_run`, `with_remote_mcp_tool_budget_ms`, `with_mcp_secrets`, `with_mcp_http`, `with_argentic_publication_reports` | Native configuration, limits, callbacks or report channel | Configured context |
+| `HostContext::with_harnesses`, `with_network`, `with_codex_auth_file`, `with_max_active_work_per_run`, `with_remote_mcp_tool_budget_ms`, `with_mcp_sse_retry_cap_ms`, `with_mcp_secrets`, `with_mcp_http`, `with_argentic_publication_reports` | Native configuration, limits, callbacks or report channel | Configured context |
 | `HostContext::lock_execution_tools`, `lock_agsdl_host_permissions` and `PolicySource::lock_project`, `lock_ceiling`, `lock_ceiling_and_project` | Project ID for project lookups | Locked project, ceiling or paired policy leases |
 | `ActionPolicySource::lock_current` | Native capture and harness-specific approval payload | Guarded action-policy decision |
 | `ProjectPolicyLease::new`, `HostPolicyLease::new`, `ActionPolicyLease::new`, `with_argentic_policy` | Typed policy decision or scope with its native guard | Lease retained through the corresponding operation |
@@ -613,7 +620,9 @@ gives a stateful server up to two seconds to accept a session DELETE at the
 same pinned endpoint. The DELETE carries the protocol version when known.
 Argentic relies on the tool's terminal response to confirm that a dispatched
 remote call ended. A legacy SSE stream can resume with a GET from the last
-complete event ID. Each stream allows up to three consecutive resumes without
+complete event ID. The host caps the reconnect delay at 30 seconds. Set a
+lower cap with `HostContext::with_mcp_sse_retry_cap_ms`. Each stream allows up
+to three consecutive resumes without
 a new event or an advancing cursor. Heartbeats and incomplete events do not
 reset this limit. Exhaustion closes the independent GET notification listener.
 If the POST response stream exhausts its own limit, the call reports a transport
@@ -1327,7 +1336,7 @@ committed Stop keeps its existing recovery rules.
 
 ## Storage, API and limits
 
-`standalone::Host::open` owns an exclusive OS file lock for its lifetime. It
+`standalone::Host::open_with_options` owns an exclusive OS file lock for its lifetime. It
 opens a new engine-only database or verifies the complete existing schema and
 `post-042` revision before interruption/fencing. Extra, missing or modified DDL,
 unknown revisions and Macro databases are refused. The verified schema may
@@ -1347,16 +1356,45 @@ a confirmed response stays reserved; while its call's termination is uncertain,
 the human projection reports that request as `uncertain` with
 `phase: "afterResolution"` rather than `resolved`.
 
-An explicit 0.4.0 whole-run stop survives reopening the file. Recovery can
-settle a Start that never crossed the executor boundary and a local approval
-whose in-memory wait ended with the previous host. If other previously admitted
-work still lacks physical termination evidence, inspection continues to show
-`stopping: true` with `terminationUncertain: true`. This includes a Call
-whose handoff was committed before the crash if the host did not persist its
-`notStarted` receipt. Reopen does not use an absent launch record to complete
-the former owner's Call. The standalone host has no transport for reconnecting
-to a lost external executor. Run history and projections remain available for
-0.3.0 databases.
+A durable AgSDL 0.4 whole-run Stop survives restart. On open, the host
+rechecks Starts that never crossed the executor boundary, local approval
+waiters and Calls with retained physical-end evidence. The Linux native
+process supervisor can leave a private reap witness once it has reaped the
+workload and all its descendants. A repeated Stop with the original request
+ID checks the evidence from the original Call again.
+
+An admitted Call can outlive its host. The private
+`engine_flow030_call_recovery` table associates the retained native call ID
+with its process containment identifier or with the MCP server, session ID
+and JSON-RPC request ID recorded before tool dispatch. Treat session IDs as
+private. Use the retained agent handoff and provider attempt ID to investigate
+external agent work. There is no general MCP request-status query, and session
+closure cannot prove that a detached tool stopped. A PID or a missing marker
+alone also cannot prove that a process tree stopped. Native command
+qualification and sandbox checks are required as before.
+
+If there is no physical-end proof, `inspect` shows `stopping: true` and
+`terminationUncertain: true`. A trusted operator who investigates the
+executor outside Argentic can close the incident with `Host::resolve_stop`
+or the equivalent stdio command:
+
+```json
+{"op":"resolveStop","input":{"systemStartId":"RUN","stopRequestId":"ORIGINAL-STOP","operator":"ops@example.test","attestation":"The executor administrator confirmed that the request ended."}}
+```
+
+The operation requires the original durable Stop from a previous host.
+Identical input returns the same receipt. A conflicting attestation is
+refused. Subsequent inspection shows the attestation in `stopResolution`
+and `stopping: false`. `terminationUncertain` still reports the absence
+of native proof, the AgSDL verdict stays unset, and retrying Stop returns
+`operatorAttested`. The operator action records its receipt locally.
+
+Lower-level integrations that own an exclusive database can fence old owners
+with `api::interrupt_previous_runs` and call `Engine::recover_pending_stops`
+on open. Run history and projections remain available for 0.3.0 databases.
+The two recovery tables are added lazily when native Calls or operator
+resolutions need them. Keep a backup for rollback to a host that predates
+these tables.
 
 Upgrade note for work journals. Each transition replays the work's journal
 and requires every recorded receipt to be the one the current engine gives.

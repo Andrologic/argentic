@@ -218,7 +218,7 @@ async fn transcript(edition: &str) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn stdio_matches_origin_main() {
+async fn stdio_matches_golden_transcripts() {
     let fixtures = [
         (
             "0.3.0",

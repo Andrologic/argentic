@@ -777,7 +777,7 @@ impl crate::engine::calls::executor::CallTransport030 for RetainedStdio {
         capture: StartCapture030,
         attempt: crate::engine::calls::CallAttempt030,
         control: crate::engine::calls::native::Control,
-        admit_tool: crate::engine::calls::native::raw_mcp::ToolAdmission,
+        recovery: crate::engine::calls::executor::CallRecovery,
     ) -> crate::engine::calls::native::Result<
         BoxFuture<'static, Result<crate::persistence::call_protocol030::CallEnd030>>,
     > {
@@ -795,7 +795,7 @@ impl crate::engine::calls::executor::CallTransport030 for RetainedStdio {
                 &attempt,
                 &control,
                 humans,
-                admit_tool,
+                recovery.admit_tool,
             )
             .await
         }))
@@ -1856,7 +1856,7 @@ impl crate::engine::calls::executor::CallTransport030 for ScheduledCommand {
         _: StartCapture030,
         _: crate::engine::calls::CallAttempt030,
         _: crate::engine::calls::native::Control,
-        _: crate::engine::calls::native::raw_mcp::ToolAdmission,
+        _: crate::engine::calls::executor::CallRecovery,
     ) -> crate::engine::calls::native::Result<
         BoxFuture<'static, Result<crate::persistence::call_protocol030::CallEnd030>>,
     > {
@@ -1882,7 +1882,7 @@ impl crate::engine::calls::executor::CallTransport030 for ReturnedStdout {
         _: StartCapture030,
         _: crate::engine::calls::CallAttempt030,
         _: crate::engine::calls::native::Control,
-        _: crate::engine::calls::native::raw_mcp::ToolAdmission,
+        _: crate::engine::calls::executor::CallRecovery,
     ) -> crate::engine::calls::native::Result<
         BoxFuture<'static, Result<crate::persistence::call_protocol030::CallEnd030>>,
     > {
@@ -1972,7 +1972,7 @@ impl crate::engine::calls::executor::CallTransport030 for ReturnedStructured {
         _: StartCapture030,
         _: crate::engine::calls::CallAttempt030,
         _: crate::engine::calls::native::Control,
-        _: crate::engine::calls::native::raw_mcp::ToolAdmission,
+        _: crate::engine::calls::executor::CallRecovery,
     ) -> crate::engine::calls::native::Result<
         BoxFuture<'static, Result<crate::persistence::call_protocol030::CallEnd030>>,
     > {
@@ -2121,7 +2121,7 @@ impl crate::engine::calls::executor::CallTransport030 for PrintedStdout {
         _: StartCapture030,
         _: crate::engine::calls::CallAttempt030,
         _: crate::engine::calls::native::Control,
-        _: crate::engine::calls::native::raw_mcp::ToolAdmission,
+        _: crate::engine::calls::executor::CallRecovery,
     ) -> crate::engine::calls::native::Result<
         BoxFuture<'static, Result<crate::persistence::call_protocol030::CallEnd030>>,
     > {
@@ -2524,7 +2524,7 @@ impl crate::engine::calls::executor::CallTransport030 for RunsUntilStopped {
         _: StartCapture030,
         _: crate::engine::calls::CallAttempt030,
         control: crate::engine::calls::native::Control,
-        _: crate::engine::calls::native::raw_mcp::ToolAdmission,
+        _: crate::engine::calls::executor::CallRecovery,
     ) -> crate::engine::calls::native::Result<
         BoxFuture<'static, Result<crate::persistence::call_protocol030::CallEnd030>>,
     > {
@@ -2685,7 +2685,7 @@ impl crate::engine::calls::executor::CallTransport030 for BranchTransport {
         _: StartCapture030,
         _: crate::engine::calls::CallAttempt030,
         _: crate::engine::calls::native::Control,
-        _: crate::engine::calls::native::raw_mcp::ToolAdmission,
+        _: crate::engine::calls::executor::CallRecovery,
     ) -> crate::engine::calls::native::Result<
         BoxFuture<'static, Result<crate::persistence::call_protocol030::CallEnd030>>,
     > {
@@ -3490,3 +3490,6 @@ async fn follow_up_reopening_does_not_repeat_a_returned_mcp_call() {
         assert!(replay.ok, "{boundary}: {:?}", replay.divergence);
     }
 }
+
+#[cfg(unix)]
+mod restart_reconciliation;

@@ -158,6 +158,7 @@ pub struct HostContext {
     mcp_secrets: Option<Arc<McpSecretProvider>>,
     mcp_http: Option<Arc<McpHttpAuthorizer>>,
     remote_mcp_tool_budget_ms: NonZeroU64,
+    pub(crate) mcp_sse_retry_cap_ms: NonZeroU64,
     pub(crate) max_active_work_per_run: Option<NonZeroU32>,
     argentic_publication_reports: Option<tokio::sync::mpsc::Sender<ArgenticPublicationReport>>,
     pub(crate) argentic_session_checkpoints: bool,
@@ -177,6 +178,10 @@ impl HostContext {
             mcp_secrets: None,
             mcp_http: None,
             remote_mcp_tool_budget_ms: Self::DEFAULT_REMOTE_MCP_TOOL_BUDGET_MS,
+            mcp_sse_retry_cap_ms: NonZeroU64::new(
+                crate::agsdl_host_calls::raw_mcp::MAX_SSE_RETRY_MS,
+            )
+            .unwrap(),
             max_active_work_per_run: None,
             argentic_publication_reports: None,
             argentic_session_checkpoints: false,
@@ -281,6 +286,13 @@ impl HostContext {
     ) -> Option<BTreeMap<String, String>> {
         self.mcp_secrets.as_ref()?(source, server, names)
     }
+    /// Set a lower local cap for MCP SSE retry delays, in milliseconds.
+    /// The transport always caps the delay at 30 seconds.
+    pub fn with_mcp_sse_retry_cap_ms(mut self, cap: NonZeroU64) -> Self {
+        self.mcp_sse_retry_cap_ms = cap;
+        self
+    }
+
     /// Borrow the native workspace root.
     pub fn root(&self) -> &Path {
         &self.root

@@ -134,7 +134,7 @@ pub(in crate::engine::flow) async fn stored_system_stop(
     Ok(Some(receipt))
 }
 
-async fn read_system_stop_tx(
+pub(super) async fn read_system_stop_tx(
     db: &mut SqliteConnection,
     request: &EngineStopRequest,
     current_generation: Option<&str>,
@@ -196,9 +196,16 @@ pub(crate) async fn read_retained_stop(
     validate_system_stop_request(request)?;
     let mut db = pool.acquire().await?;
     let retained = read_system_stop_tx(&mut db, request, Some(current_generation)).await?;
+    let resolution = if retained.is_some() {
+        super::resolution::read(&mut db, &request.system_start_id).await?
+    } else {
+        None
+    };
     Ok(retained.map(|(receipt, state)| {
         let request_id = receipt.request_id;
-        if state.verdict.is_some() && !state.activations.iter().any(|work| work.physical) {
+        if resolution.is_some() {
+            PublicStopState::OperatorAttested { request_id }
+        } else if state.verdict.is_some() && !state.activations.iter().any(|work| work.physical) {
             PublicStopState::Confirmed { request_id }
         } else {
             PublicStopState::Uncertain { request_id }

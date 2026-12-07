@@ -88,6 +88,9 @@ pub struct RuntimeProjectionPage030 {
     pub model_overrides: std::collections::BTreeMap<String, crate::capture::ModelOverride>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub termination_uncertain: bool,
+    /// Operator disposition of an unresolved Stop from a previous host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_resolution: Option<Box<crate::api::StopResolution>>,
     pub verdict: Option<String>,
     pub total: String,
     pub items: Vec<RuntimeProjectionItem030>,
@@ -176,6 +179,7 @@ fn page(
         operator_works: Default::default(),
         model_overrides: Default::default(),
         termination_uncertain: false,
+        stop_resolution: None,
         verdict: view.verdict,
         total: total.to_string(),
         items,
@@ -249,6 +253,11 @@ pub(crate) async fn read(
             .await
             .map_err(|_| failure("CORRELATION", "projection", "Retained steer proof differs"))?;
     }
+    let resolution = if current && state.stopping && state.verdict.is_none() {
+        crate::agsdl_host_stop030::resolution::read(&mut tx, &scope.system_start_id).await?
+    } else {
+        None
+    };
     tx.commit().await?;
     let interrupted: bool = row.try_get("interrupted")?;
     let revoked: bool = row.try_get("revoked")?;
@@ -257,9 +266,13 @@ pub(crate) async fn read(
             .flow030()
             .supervisor_registry()
             .mcp_termination_uncertain(&scope.system_start_id);
-    let snapshot_version = current
+    let mut snapshot_version = current
         .then(|| snapshot_version(&handoffs, interrupted, revoked, mcp_uncertain))
         .transpose()?;
+    if let Some(resolution) = &resolution {
+        let facts = serde_json::to_vec(&(snapshot_version, resolution))?;
+        snapshot_version = Some(format!("{:x}", Sha256::digest(facts)));
+    }
     let total =
         state.instances.len() + state.activations.len() + state.groups.len() + state.paths.len();
     let mut page = page(
@@ -284,7 +297,8 @@ pub(crate) async fn read(
             page.verdict = Some("interrupted".into());
             page.stopping = false;
         }
-        page.stopping &= page.verdict.is_none();
+        page.stopping &= page.verdict.is_none() && resolution.is_none();
+        page.stop_resolution = resolution.map(Box::new);
         page.paused = state.paused && page.verdict.is_none();
         page.interrupted_while_paused = state.paused && interrupted;
         page.operator_works = state

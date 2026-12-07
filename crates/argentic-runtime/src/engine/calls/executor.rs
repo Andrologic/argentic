@@ -18,7 +18,7 @@ use crate::{
 };
 use futures::future::BoxFuture;
 use serde_json::Value;
-use sqlx::SqlitePool;
+use sqlx::{Connection, SqlitePool};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -138,14 +138,17 @@ impl HostExecutor030 for CallExecutor030 {
                                             inspection.capture.clone(),
                                             owned_attempt.clone(),
                                             control.clone(),
-                                            remote_tool_admission(
-                                                host.clone(),
-                                                pool.clone(),
-                                                owner.clone(),
-                                                owned_attempt.clone(),
-                                                config.clone(),
-                                                project_id.clone(),
-                                            ),
+                                            CallRecovery {
+                                                pool: pool.clone(),
+                                                admit_tool: remote_tool_admission(
+                                                    host.clone(),
+                                                    pool.clone(),
+                                                    owner.clone(),
+                                                    owned_attempt.clone(),
+                                                    config.clone(),
+                                                    project_id.clone(),
+                                                ),
+                                            },
                                         )
                                     })
                             },
@@ -155,7 +158,11 @@ impl HostExecutor030 for CallExecutor030 {
                         drop(global);
                         // A Stop can win the preparation/launch race. It authorizes no IO.
                         let end = match started {
-                            Ok(Some(Ok(started))) => started.await?,
+                            Ok(Some(Ok(started))) => {
+                                let end = started.await?;
+                                record_transport_end(&pool, &owned_attempt).await?;
+                                end
+                            }
                             Ok(None) => crate::persistence::call_protocol030::CallEnd030::TimedOut,
                             Ok(Some(Err(_))) => {
                                 crate::persistence::call_protocol030::CallEnd030::Returned {
@@ -477,7 +484,7 @@ fn remote_tool_admission(
     config: HostContext,
     project_id: String,
 ) -> raw_mcp::ToolAdmission {
-    std::sync::Arc::new(move || {
+    std::sync::Arc::new(move |identity| {
         let (host, pool, owner, attempt, config, project_id) = (
             host.clone(),
             pool.clone(),
@@ -492,11 +499,23 @@ fn remote_tool_admission(
                 let policy = lock_call_policy(&config, &project_id).await?;
                 require_current_call_policy(&policy.0, &policy.1)?;
                 let gate = host.admission_lock().lock_owned().await;
-                let mut tx = pool.begin().await?;
+                let mut db = pool.acquire().await?;
+                sqlx::query("PRAGMA synchronous=FULL")
+                    .execute(&mut *db)
+                    .await?;
+                let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
                 crate::persistence::call_protocol030::admit_remote_tool_tx(
                     &mut tx, &authority, &attempt,
                 )
                 .await?;
+                if let Some(identity) = identity {
+                    record_executor_tx(
+                        &mut tx,
+                        &attempt,
+                        serde_json::json!({"kind":"mcpHttp","identity":identity}),
+                    )
+                    .await?;
+                }
                 tx.commit().await?;
                 let guard: Box<dyn Send> = Box::new((gate, policy));
                 Ok::<_, crate::persistence::dto::EngineFailure>(guard)
@@ -506,6 +525,69 @@ fn remote_tool_admission(
                 .map_err(|e| transport::CallError::new(&e.code, e.message))
         })
     })
+}
+
+pub(super) async fn record_executor_tx(
+    tx: &mut sqlx::SqliteConnection,
+    attempt: &CallAttempt030,
+    executor: Value,
+) -> Result<()> {
+    sqlx::query(crate::sqlite::CALL_RECOVERY_SCHEMA)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO engine_flow030_call_recovery(call_id,executor_json) VALUES(?,?)
+         ON CONFLICT(call_id) DO UPDATE SET executor_json=excluded.executor_json
+         WHERE physical_end IS NULL",
+    )
+    .bind(attempt.call_id())
+    .bind(executor.to_string())
+    .execute(tx)
+    .await?;
+    Ok(())
+}
+
+pub(crate) struct CallRecovery {
+    pub pool: SqlitePool,
+    pub admit_tool: raw_mcp::ToolAdmission,
+}
+
+impl CallRecovery {
+    pub(crate) async fn record_local(
+        &self,
+        attempt: &CallAttempt030,
+        identity: Value,
+    ) -> Result<()> {
+        let mut db = self.pool.acquire().await?;
+        sqlx::query("PRAGMA synchronous=FULL")
+            .execute(&mut *db)
+            .await?;
+        let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+        record_executor_tx(
+            &mut tx,
+            attempt,
+            serde_json::json!({"kind":"localProcess","identity":identity}),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+}
+
+async fn record_transport_end(pool: &SqlitePool, attempt: &CallAttempt030) -> Result<()> {
+    let mut db = pool.acquire().await?;
+    sqlx::query("PRAGMA synchronous=FULL")
+        .execute(&mut *db)
+        .await?;
+    sqlx::query(
+        "UPDATE engine_flow030_call_recovery
+         SET physical_end='transportJoined', executor_json=json_remove(executor_json,'$.identity.sessionId')
+         WHERE call_id=? AND physical_end IS NULL",
+    )
+    .bind(attempt.call_id())
+    .execute(&mut *db)
+    .await?;
+    Ok(())
 }
 
 /// start is synchronous under native admission. The future owns every resource
@@ -518,7 +600,7 @@ pub(crate) trait CallTransport030: Send + Sync {
         capture: StartCapture030,
         attempt: CallAttempt030,
         control: Control,
-        admit_tool: raw_mcp::ToolAdmission,
+        recovery: CallRecovery,
     ) -> transport::Result<
         BoxFuture<'static, Result<crate::persistence::call_protocol030::CallEnd030>>,
     >;
@@ -535,17 +617,28 @@ impl CallTransport030 for NativeCallTransport030 {
         capture: StartCapture030,
         attempt: CallAttempt030,
         control: Control,
-        admit_tool: raw_mcp::ToolAdmission,
+        recovery: CallRecovery,
     ) -> transport::Result<
         BoxFuture<'static, Result<crate::persistence::call_protocol030::CallEnd030>>,
     > {
-        let started = start_transport(&self.config, grant, &prepared, &capture)?;
+        let started = start_transport(&self.config, grant, &prepared, &capture, attempt.call_id())?;
         let humans = self
             .humans
             .clone()
             .unwrap_or_else(|| std::sync::Arc::new(NoHuman));
         Ok(Box::pin(async move {
-            run_transport(started, &prepared, &attempt, &control, humans, admit_tool).await
+            if let Some(identity) = started.local_identity() {
+                recovery.record_local(&attempt, identity).await?;
+            }
+            run_transport(
+                started,
+                &prepared,
+                &attempt,
+                &control,
+                humans,
+                recovery.admit_tool,
+            )
+            .await
         }))
     }
 }
@@ -558,23 +651,43 @@ pub(crate) enum StartedTransport {
     Mcp(Box<raw_mcp::Session>),
     RemoteMcp(Box<RemoteMcp>),
 }
+impl StartedTransport {
+    fn local_identity(&self) -> Option<Value> {
+        match self {
+            Self::Command(process, _) => Some(process.recovery_identity()),
+            Self::Mcp(session) => session.local_recovery_identity(),
+            Self::RemoteMcp(_) => None,
+        }
+    }
+}
+
 fn start_transport(
     config: &HostContext,
     grant: CommandGrant,
     prepared: &PreparedCall030,
     capture: &StartCapture030,
+    containment_id: &str,
 ) -> transport::Result<StartedTransport> {
     match prepared {
         PreparedCall030::Command { command, .. } => {
-            let child = grant
+            let program = Path::new("/bin/sh");
+            let args = ["-c".into(), command.clone()];
+            let command = grant
                 .sandbox
-                .spawn(
-                    Path::new("/bin/sh"),
-                    &["-c".into(), command.clone()],
-                    &grant.workspace,
-                    &grant.environment,
-                )
+                .command(program, &args, &grant.workspace, &grant.environment)
                 .map_err(transport::CallError::transport)?;
+            #[cfg(target_os = "linux")]
+            let child = crate::process::ContainedBackgroundProcess::spawn_with_reap_witness(
+                command,
+                config.root(),
+                containment_id,
+            );
+            #[cfg(not(target_os = "linux"))]
+            let child = crate::process::ContainedBackgroundProcess::spawn_attributed(
+                command,
+                containment_id,
+            );
+            let child = child.map_err(|e| transport::CallError::transport(e.to_string()))?;
             Ok(StartedTransport::Command(
                 Box::new(child),
                 Box::new(grant.sandbox),
@@ -588,8 +701,11 @@ fn start_transport(
                 Ok(StartedTransport::RemoteMcp(Box::new(remote)))
             } else {
                 raw_mcp::require_stdio()?;
-                raw_mcp::start(mcp_server(config, grant, capture, server)?)
-                    .map(|session| StartedTransport::Mcp(Box::new(session)))
+                raw_mcp::start_attributed(
+                    mcp_server(config, grant, capture, server)?,
+                    Some(containment_id),
+                )
+                .map(|session| StartedTransport::Mcp(Box::new(session)))
             }
         }
     }
@@ -871,6 +987,7 @@ pub(crate) async fn run_transport(
         StartedTransport::RemoteMcp(remote) => match remote.start(control).await {
             Ok(mut session) => {
                 session.set_tool_admission(admit_tool);
+                session.set_tool_request_scope(attempt.call_id());
                 StartedTransport::Mcp(Box::new(session))
             }
             Err(_) if control.stop.is_cancelled() => return Ok(CallEnd030::Stopped),

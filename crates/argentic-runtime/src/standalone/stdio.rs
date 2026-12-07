@@ -3,7 +3,7 @@ use crate::{
     api::{
         DeliveryReceipt030, DeliveryRequest030, EngineEntry, EngineSourceRevision, HumanSubmission,
         HumanSubmissionReceipt, OperatorRequest, PreflightReport, RuntimeProjectionContinuation030,
-        RuntimeProjectionPage030, RuntimeProjectionQuery030,
+        RuntimeProjectionPage030, RuntimeProjectionQuery030, StopResolution,
     },
     persistence::{
         dto::EngineFailure,
@@ -81,6 +81,11 @@ pub enum Command {
         #[serde(rename = "requestId")]
         request_id: String,
     },
+    /// Record an operator attestation for a previous host's unresolved Stop.
+    ResolveStop {
+        /// Run, original Stop request, and the operator's attestation.
+        input: StopResolution,
+    },
     /// Retire the approved runs and leave inspection available.
     Shutdown {
         /// Run identities the caller consents to stop.
@@ -132,6 +137,12 @@ impl Command {
                 Some(request_id),
                 None,
             ),
+            Self::ResolveStop { input } => (
+                Operation::ResolveStop,
+                Some(&input.system_start_id),
+                Some(&input.stop_request_id),
+                None,
+            ),
             Self::Shutdown { .. } => (Operation::Shutdown, None, None, None),
             Self::Quit { .. } => (Operation::Quit, None, None, None),
         };
@@ -169,6 +180,8 @@ pub enum Operation {
     Deliver,
     /// Request retirement of a run.
     Stop,
+    /// Resolve a previous host's unresolved Stop by operator attestation.
+    ResolveStop,
     /// Retire the approved runs and leave inspection available.
     Shutdown,
     /// Retire the approved runs and close the host.
@@ -254,7 +267,10 @@ fn interrupt_correlation_schema() -> Vec<schemars::schema::Schema> {
         (&[Preflight, Runs, Shutdown, Quit], &[]),
         (&[Start], &["requestId"]),
         (&[Inspect, Humans], &["systemStartId"]),
-        (&[Answer, ControlRun, Stop], &["systemStartId", "requestId"]),
+        (
+            &[Answer, ControlRun, Stop, ResolveStop],
+            &["systemStartId", "requestId"],
+        ),
         (&[Deliver], &["systemStartId", "deliveryId"]),
     ];
     cases
@@ -359,6 +375,8 @@ pub enum CommandResult {
     Deliver(DeliveryReceipt030),
     /// Stop state.
     Stop(PublicStopState),
+    /// Durable operator attestation.
+    ResolveStop(StopResolution),
     /// Successful shutdown or quit.
     Drained(Drained),
 }

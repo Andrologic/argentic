@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Recover durable Stops using retained Call executor evidence after restart.
+  Operators can attest an unresolved Stop through `resolveStop` without
+  setting an AgSDL verdict.
+- Cap remote MCP SSE reconnect delays at 30 seconds. Rust hosts can set a
+  lower limit with `HostContext::with_mcp_sse_retry_cap_ms`.
+- Open standalone hosts with named `HostOptions` fields via
+  `Host::open_with_options`. The positional constructor is deprecated.
+
 - Rust integration API migration. `Engine::compile_document` and its
   harness-aware counterpart take a `CompileRegistry`. Use the corresponding
   `compile_document_json*` method to pass existing encoded registry input.

@@ -149,6 +149,18 @@ pub(crate) async fn interrupt_previous_runs030(pool: &SqlitePool) -> Result<()> 
 
 /// Recover cleanup authority after exclusive reopening of a stopped 0.4 run.
 pub(crate) async fn recover_pending_stops030(host: &HostState, pool: &SqlitePool) -> Result<()> {
+    recover_stops(host, pool, None).await
+}
+
+pub(crate) async fn recover_stop030(
+    host: &HostState,
+    pool: &SqlitePool,
+    system: &str,
+) -> Result<()> {
+    recover_stops(host, pool, Some(system)).await
+}
+
+async fn recover_stops(host: &HostState, pool: &SqlitePool, system: Option<&str>) -> Result<()> {
     let rows = sqlx::query(
         "SELECT o.system_id,o.owner_epoch,o.generation,c.capture_json,s.request_json
          FROM engine_flow030_owners o
@@ -157,8 +169,8 @@ pub(crate) async fn recover_pending_stops030(host: &HostState, pool: &SqlitePool
          JOIN engine_flow030_system_stop_requests s USING(system_id,invocation_id)
          WHERE o.status='revoked' AND json_extract(r.plan_json,'$.versions.contract') IN (SELECT value FROM json_each(?))
          AND json_extract(r.state_json,'$.stopping') AND json_extract(r.state_json,'$.verdict') IS NULL
-         AND s.event_id IS NOT NULL"
-    ).bind(flow040_contracts_json()?).fetch_all(pool).await?;
+         AND s.event_id IS NOT NULL AND (?2 IS NULL OR o.system_id=?2)"
+    ).bind(flow040_contracts_json()?).bind(system).fetch_all(pool).await?;
     for row in rows {
         let capture: StartCapture030 = serde_json::from_str(row.try_get("capture_json")?)?;
         let plan: FlowPlan030 = serde_json::from_str(&capture.compiled_plan_json)?;
@@ -174,6 +186,12 @@ pub(crate) async fn recover_pending_stops030(host: &HostState, pool: &SqlitePool
         });
         let request: EngineStopRequest = serde_json::from_str(row.try_get("request_json")?)?;
         let mut db = pool.acquire().await?;
+        if super::resolution::read(&mut db, &request.system_start_id)
+            .await?
+            .is_some()
+        {
+            continue;
+        }
         stored_system_stop(&mut db, &control, &request)
             .await?
             .ok_or_else(refused)?;
@@ -198,17 +216,28 @@ pub(crate) async fn recover_pending_stops030(host: &HostState, pool: &SqlitePool
                 {
                     continue;
                 }
-                // The autonomous approval executor only owns an in-memory
-                // wait. It cannot outlive the previous exclusive host.
-                if let Some(stop) = activation.stop_effect_id.as_ref().filter(|_| {
-                    activation.agent.is_none()
-                        && activation.instance_id.is_none()
-                        && plan.steps.iter().any(|step| {
-                            step.r#type == "approval"
-                                && Some(&step.address) == activation.step.as_ref()
-                        })
-                }) {
-                    control.settle_reopened_approval(pool, work, stop).await?;
+                if let Some(stop) = activation
+                    .stop_effect_id
+                    .as_ref()
+                    .filter(|_| activation.agent.is_none() && activation.instance_id.is_none())
+                {
+                    let step = plan
+                        .steps
+                        .iter()
+                        .find(|step| Some(&step.address) == activation.step.as_ref());
+                    if let Some(step) = step {
+                        // Only the in-memory approval waiter is known to have
+                        // ended with its host. Calls need positive evidence.
+                        match step.r#type.as_str() {
+                            "approval" => {
+                                control
+                                    .settle_reopened_work(pool, work, stop, false)
+                                    .await?
+                            }
+                            "call" => control.settle_reopened_work(pool, work, stop, true).await?,
+                            _ => (),
+                        }
+                    }
                 }
             }
         }
@@ -217,11 +246,12 @@ pub(crate) async fn recover_pending_stops030(host: &HostState, pool: &SqlitePool
 }
 
 impl FlowControl030 {
-    async fn settle_reopened_approval(
+    async fn settle_reopened_work(
         &self,
         pool: &SqlitePool,
         work: WorkRef030,
         stop: &str,
+        is_call: bool,
     ) -> Result<()> {
         let _admission = self.admission.clone().lock_owned().await;
         let mut db = pool.acquire().await?;
@@ -232,6 +262,14 @@ impl FlowControl030 {
         let state = flow_store030::read_state_tx(&mut tx, self, &self.identity)
             .await
             .map_err(store_error)?;
+        if !state.activations.iter().any(|a| {
+            a.id == work.activation_id && a.physical && a.stop_effect_id.as_deref() == Some(stop)
+        }) || super::resolution::read(&mut tx, &self.identity.system_start_id)
+            .await?
+            .is_some()
+        {
+            return Ok(());
+        }
         let start: Option<String> = sqlx::query_scalar(
             "SELECT receipt_json FROM engine_flow030_handoffs
              WHERE system_id=? AND invocation_id=? AND effect_id=? AND owner_epoch=? AND generation=?",
@@ -249,6 +287,10 @@ impl FlowControl030 {
         );
         if start["kind"] != "nativeOwnedHandoff030"
             || start["requestId"] != expected_start
+            || start["identity"] != serde_json::to_value(&self.identity)?
+            || start["effectId"] != work.start_effect_id
+            || start["ownerEpoch"] != self.owner.owner_epoch
+            || start["generation"] != self.generation
             || start.get("workAttempt").is_some()
             || !state.stopping
         {
@@ -271,15 +313,40 @@ impl FlowControl030 {
         {
             return Err(refused());
         }
+        let (kind, event_id, native_receipt_id) = if is_call {
+            let Some(call_id) = crate::persistence::call_protocol030::recovered_call_end(
+                &mut tx,
+                &self.identity,
+                &work,
+                &self.owner.owner_epoch,
+                &self.generation,
+                true,
+            )
+            .await?
+            else {
+                return Ok(());
+            };
+            (
+                "nativeReopenedCallStop030",
+                format!("reopened-call-stop:{stop}"),
+                format!("recovered-call:{call_id}"),
+            )
+        } else {
+            (
+                "nativeReopenedApprovalStop030",
+                format!("reopened-approval-stop:{stop}"),
+                expected_start,
+            )
+        };
         let event = FlowEvent030 {
             identity: self.identity.clone(),
-            event_id: format!("reopened-approval-stop:{stop}"),
+            event_id,
             expected_revision: state.revision,
             kind: FlowEventKind030::PhysicalEnded {
                 work: work.clone(),
                 stop_effect_id: Some(stop.into()),
                 evidence: PhysicalEvidence030 {
-                    native_receipt_id: expected_start,
+                    native_receipt_id,
                     descendants_joined: true,
                 },
             },
@@ -290,9 +357,11 @@ impl FlowControl030 {
         if !matches!(result, Apply030::Applied(_)) {
             return Err(refused());
         }
+        super::receipt::settle_stopped_timeout_tx(&mut tx, &self.identity, &work.activation_id)
+            .await?;
         if row.try_get::<&str, _>("status")? != "settled" {
             let receipt = json!({
-                "kind":"nativeReopenedApprovalStop030", "eventId":event.event_id,
+                "kind":kind, "eventId":event.event_id,
                 "startEffectId":work.start_effect_id, "stopEffectId":stop,
                 "requestId":start["requestId"], "ownerEpoch":self.owner.owner_epoch,
                 "generation":self.generation

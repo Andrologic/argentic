@@ -247,6 +247,42 @@ pub fn apply_background_containment(command: &mut tokio::process::Command) {
     command.process_group(0);
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ReapWitness {
+    path: PathBuf,
+    device: u64,
+    inode: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl ReapWitness {
+    pub(crate) fn confirms_end(&self) -> bool {
+        use std::{
+            io::Read,
+            os::unix::fs::{MetadataExt, OpenOptionsExt},
+        };
+        let check = || -> io::Result<bool> {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&self.path)?;
+            let metadata = file.metadata()?;
+            if !metadata.is_file()
+                || metadata.dev() != self.device
+                || metadata.ino() != self.inode
+                || metadata.mode() & 0o7777 != 0o600
+            {
+                return Ok(false);
+            }
+            let mut proof = Vec::new();
+            file.take(2).read_to_end(&mut proof)?;
+            Ok(proof == [1])
+        };
+        check().unwrap_or(false)
+    }
+}
+
 #[derive(Debug)]
 pub struct ContainedBackgroundProcess {
     #[cfg(target_os = "linux")]
@@ -257,6 +293,8 @@ pub struct ContainedBackgroundProcess {
     command_status: tokio::net::unix::pipe::Receiver,
     #[cfg(target_os = "linux")]
     command_exit: Option<ExitStatus>,
+    #[cfg(target_os = "linux")]
+    reap_witness: Option<(tempfile::NamedTempFile, ReapWitness)>,
     #[cfg(unix)]
     process_group_id: Option<u32>,
     #[cfg(unix)]
@@ -268,12 +306,59 @@ pub struct ContainedBackgroundProcess {
 }
 
 impl ContainedBackgroundProcess {
-    pub fn spawn(mut command: tokio::process::Command) -> io::Result<Self> {
+    pub fn spawn(command: tokio::process::Command) -> io::Result<Self> {
+        Self::spawn_inner(
+            command,
+            None,
+            #[cfg(target_os = "linux")]
+            None,
+        )
+    }
+
+    pub(crate) fn spawn_attributed(
+        command: tokio::process::Command,
+        containment_id: &str,
+    ) -> io::Result<Self> {
+        Self::spawn_inner(
+            command,
+            Some(containment_id),
+            #[cfg(target_os = "linux")]
+            None,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn spawn_with_reap_witness(
+        command: tokio::process::Command,
+        private_directory: &Path,
+        containment_id: &str,
+    ) -> io::Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let directory = private_directory.canonicalize()?;
+        crate::sqlite::require_private(&directory, &directory.metadata()?, 0o700)
+            .map_err(|error| io::Error::other(error.message))?;
+        let file = tempfile::Builder::new()
+            .prefix("process-reap-")
+            .tempfile_in(directory)?;
+        let metadata = file.as_file().metadata()?;
+        let witness = ReapWitness {
+            path: file.path().to_owned(),
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        };
+        Self::spawn_inner(command, Some(containment_id), Some((file, witness)))
+    }
+
+    fn spawn_inner(
+        mut command: tokio::process::Command,
+        _containment_id: Option<&str>,
+        #[cfg(target_os = "linux")] reap_witness: Option<(tempfile::NamedTempFile, ReapWitness)>,
+    ) -> io::Result<Self> {
         #[cfg(target_os = "linux")]
         LinuxPidFd::require_support()?;
         apply_background_containment(&mut command);
         #[cfg(unix)]
-        let containment_id = next_containment_id();
+        let containment_id = _containment_id.map_or_else(next_containment_id, str::to_owned);
         #[cfg(unix)]
         command.env(CONTAINMENT_ID_ENV, &containment_id);
         #[cfg(target_os = "macos")]
@@ -303,6 +388,9 @@ impl ContainedBackgroundProcess {
             let descriptor = writer.as_raw_fd();
             let (startup_reader, startup_writer) = UnixStream::pair()?;
             let startup_descriptor = startup_writer.as_raw_fd();
+            let witness = reap_witness
+                .as_ref()
+                .map(|(file, _)| file.as_file().as_raw_fd());
             #[cfg(test)]
             let fail_after_sweep = FAIL_LINUX_SETUP_AFTER_SWEEP.take();
             // Drop signals the workload. The reaper must survive long enough
@@ -313,6 +401,7 @@ impl ContainedBackgroundProcess {
                     install_linux_process_supervisor(
                         descriptor,
                         startup_descriptor,
+                        witness,
                         #[cfg(test)]
                         fail_after_sweep,
                     )
@@ -363,6 +452,8 @@ impl ContainedBackgroundProcess {
             command_status,
             #[cfg(target_os = "linux")]
             command_exit: None,
+            #[cfg(target_os = "linux")]
+            reap_witness,
             #[cfg(unix)]
             process_group_id,
             #[cfg(unix)]
@@ -380,6 +471,25 @@ impl ContainedBackgroundProcess {
 
     pub fn id(&self) -> Option<u32> {
         self.child.id()
+    }
+
+    pub(crate) fn recovery_identity(&self) -> serde_json::Value {
+        #[allow(unused_mut)]
+        let mut identity = serde_json::json!({"pid": self.id()});
+        #[cfg(unix)]
+        {
+            identity["processGroup"] = serde_json::json!(self.process_group_id);
+            identity["containmentId"] = serde_json::json!(self.containment_id);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            identity["containmentMarker"] = serde_json::json!(self.containment_marker.path);
+        }
+        #[cfg(target_os = "linux")]
+        if let Some((_, witness)) = &self.reap_witness {
+            identity["reapWitness"] = serde_json::json!(witness);
+        }
+        identity
     }
 
     pub fn take_stdin(&mut self) -> Option<tokio::process::ChildStdin> {
@@ -786,11 +896,13 @@ thread_local! {
 fn install_linux_process_supervisor(
     status_descriptor: i32,
     startup_descriptor: i32,
+    witness: Option<i32>,
     #[cfg(test)] fail_after_sweep: bool,
 ) -> io::Result<()> {
     match setup_linux_supervisor(
         status_descriptor,
         startup_descriptor,
+        witness,
         #[cfg(test)]
         fail_after_sweep,
     ) {
@@ -798,7 +910,7 @@ fn install_linux_process_supervisor(
         Ok(Some(command_process_id)) => {
             write_linux_status(startup_descriptor, 0);
             unsafe { libc::close(startup_descriptor) };
-            supervise_linux_command(command_process_id, status_descriptor)
+            supervise_linux_command(command_process_id, status_descriptor, witness)
         }
         Err(error) => {
             write_linux_status(
@@ -815,6 +927,7 @@ fn install_linux_process_supervisor(
 fn setup_linux_supervisor(
     status_descriptor: i32,
     startup_descriptor: i32,
+    witness: Option<i32>,
     #[cfg(test)] fail_after_sweep: bool,
 ) -> io::Result<Option<libc::pid_t>> {
     if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } == -1 {
@@ -833,6 +946,7 @@ fn setup_linux_supervisor(
         supervisor_group,
         status_descriptor,
         startup_descriptor,
+        witness,
         #[cfg(test)]
         fail_after_sweep,
     );
@@ -847,6 +961,7 @@ fn start_linux_workload(
     supervisor_group: libc::pid_t,
     status_descriptor: i32,
     startup_descriptor: i32,
+    witness: Option<i32>,
     #[cfg(test)] fail_after_sweep: bool,
 ) -> io::Result<Option<libc::pid_t>> {
     use std::{
@@ -868,6 +983,9 @@ fn start_linux_workload(
         unsafe {
             libc::close(status_descriptor);
             libc::close(startup_descriptor);
+            if let Some(witness) = witness {
+                libc::close(witness);
+            }
         };
         // Do not exec until the supervisor is in its own group and has
         // closed its unrelated descriptors.
@@ -882,11 +1000,21 @@ fn start_linux_workload(
         if unsafe { libc::setpgid(0, supervisor_group) } == -1 {
             return Err(io::Error::last_os_error());
         }
-        close_linux_file_descriptors_except([
+        let preserved = [
             status_descriptor,
             startup_descriptor,
             ready_writer.as_raw_fd(),
-        ])?;
+        ];
+        if let Some(witness) = witness {
+            close_linux_file_descriptors_except([
+                preserved[0],
+                preserved[1],
+                preserved[2],
+                witness,
+            ])?;
+        } else {
+            close_linux_file_descriptors_except(preserved)?;
+        }
         #[cfg(test)]
         if fail_after_sweep {
             return Err(io::Error::from_raw_os_error(libc::EIO));
@@ -909,7 +1037,11 @@ fn reap_linux_setup_child(pid: libc::pid_t) {
 }
 
 #[cfg(target_os = "linux")]
-fn supervise_linux_command(command_process_id: libc::pid_t, status_descriptor: i32) -> ! {
+fn supervise_linux_command(
+    command_process_id: libc::pid_t,
+    status_descriptor: i32,
+    witness: Option<i32>,
+) -> ! {
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
@@ -932,7 +1064,20 @@ fn supervise_linux_command(command_process_id: libc::pid_t, status_descriptor: i
         let error = io::Error::last_os_error();
         match error.raw_os_error() {
             Some(libc::EINTR) => continue,
-            Some(libc::ECHILD) if command_status_reported => unsafe { libc::_exit(0) },
+            Some(libc::ECHILD) if command_status_reported => {
+                if let Some(witness) = witness {
+                    // SAFETY: this supervisor owns an open descriptor for the
+                    // private witness, and the one-byte buffer lives until write returns.
+                    unsafe {
+                        if libc::write(witness, [1_u8].as_ptr().cast(), 1) == 1 {
+                            libc::fdatasync(witness);
+                        }
+                    }
+                }
+                // SAFETY: this is the forked supervisor. All workload children
+                // have been reaped. Exit without running inherited destructors.
+                unsafe { libc::_exit(0) }
+            }
             _ => unsafe { libc::_exit(1) },
         }
     }

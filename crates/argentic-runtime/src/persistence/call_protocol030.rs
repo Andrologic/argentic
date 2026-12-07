@@ -118,6 +118,73 @@ fn decode_attempt(raw: &str) -> Result<CallAttempt030> {
     Ok(attempt)
 }
 
+/// Reads positive physical-end evidence for an exact admitted Call. On Linux
+/// the OS supervisor can still record its reap after the host process dies.
+pub(crate) async fn recovered_call_end(
+    db: &mut SqliteConnection,
+    id: &FlowIdentity030,
+    work: &WorkRef030,
+    owner_epoch: &str,
+    generation: &str,
+    observe_witness: bool,
+) -> Result<Option<String>> {
+    if !crate::sqlite::has_call_recovery(db).await? {
+        return Ok(None);
+    }
+    let row = sqlx::query(
+        "SELECT c.call_id,c.attempt_json,r.executor_json,r.physical_end
+         FROM engine_flow030_calls c JOIN engine_flow030_call_recovery r USING(call_id)
+         WHERE c.system_id=? AND c.invocation_id=? AND c.activation_id=? AND c.start_effect_id=?
+         AND c.status IN ('launched','received')",
+    )
+    .bind(&id.system_start_id)
+    .bind(&id.flow_invocation_id)
+    .bind(&work.activation_id)
+    .bind(&work.start_effect_id)
+    .fetch_optional(&mut *db)
+    .await?;
+    let Some(row) = row else { return Ok(None) };
+    let attempt = decode_attempt(row.try_get("attempt_json")?)?;
+    let call_id: String = row.try_get("call_id")?;
+    require(
+        attempt.identity() == id
+            && attempt.work() == work
+            && attempt.call_id() == call_id
+            && attempt.owner_epoch() == owner_epoch
+            && attempt.generation() == generation,
+        "Recovered Call differs from its owned launch",
+    )?;
+    if row.try_get::<Option<&str>, _>("physical_end")?.is_some() {
+        return Ok(Some(call_id));
+    }
+    #[cfg(target_os = "linux")]
+    if observe_witness {
+        let executor: Option<&str> = row.try_get("executor_json")?;
+        if let Some(executor) = executor {
+            let executor: Value = serde_json::from_str(executor)?;
+            if executor["kind"] == "localProcess" {
+                if let Some(witness) = executor.pointer("/identity/reapWitness") {
+                    let witness: crate::process::ReapWitness =
+                        serde_json::from_value(witness.clone())?;
+                    if witness.confirms_end() {
+                        sqlx::query(
+                            "UPDATE engine_flow030_call_recovery SET physical_end='linuxReaper'
+                             WHERE call_id=? AND physical_end IS NULL",
+                        )
+                        .bind(&call_id)
+                        .execute(db)
+                        .await?;
+                        return Ok(Some(call_id));
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = observe_witness;
+    Ok(None)
+}
+
 impl CallAttempt030 {
     pub(crate) fn identity(&self) -> &FlowIdentity030 {
         &self.identity

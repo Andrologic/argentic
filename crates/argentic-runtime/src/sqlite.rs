@@ -70,6 +70,37 @@ pub(crate) const ARGENTIC_PUBLICATION_INTENTS_SCHEMA: &str =
         REFERENCES engine_flow030_work_admissions(system_id, invocation_id, activation_id)
 )";
 
+pub(crate) const CALL_RECOVERY_SCHEMA: &str =
+    "CREATE TABLE IF NOT EXISTS engine_flow030_call_recovery (
+       call_id TEXT NOT NULL PRIMARY KEY REFERENCES engine_flow030_calls(call_id),
+       executor_json TEXT CHECK(json_valid(executor_json)),
+       physical_end TEXT CHECK(physical_end IN ('transportJoined','linuxReaper'))
+     )";
+
+pub(crate) async fn has_call_recovery(db: &mut SqliteConnection) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='engine_flow030_call_recovery')",
+    )
+    .fetch_one(db)
+    .await
+}
+
+pub(crate) const STOP_RESOLUTIONS_SCHEMA: &str =
+    "CREATE TABLE IF NOT EXISTS engine_flow030_stop_resolutions (
+       system_id TEXT NOT NULL PRIMARY KEY, invocation_id TEXT NOT NULL,
+       stop_request_id TEXT NOT NULL REFERENCES engine_flow030_system_stop_requests(request_id),
+       resolution_json TEXT NOT NULL CHECK(json_valid(resolution_json)),
+       FOREIGN KEY(system_id,invocation_id) REFERENCES engine_flow030_runs(system_id,invocation_id)
+     )";
+
+pub(crate) async fn has_stop_resolutions(db: &mut SqliteConnection) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='engine_flow030_stop_resolutions')",
+    )
+    .fetch_one(db)
+    .await
+}
+
 const HUMAN_OBSERVATION_SCHEMA: &str = include_str!("../assets/schema/human_observation.sql");
 const FLOW_EVENT_RECORDS_SCHEMA: &str = include_str!("../assets/schema/flow_event_records_v1.sql");
 const CLOCK_CHECKPOINTS_SCHEMA: &str = include_str!("../assets/schema/clock_checkpoints_v1.sql");
@@ -391,6 +422,20 @@ async fn validate_existing(connection: &mut SqliteConnection) -> Result<(), sqlx
         sqlx::raw_sql(DROP_CLOCK_CHECKPOINTS)
             .execute(&expected)
             .await?;
+    }
+    if actual
+        .iter()
+        .any(|(_, name, _, _)| name == "engine_flow030_stop_resolutions")
+    {
+        sqlx::query(STOP_RESOLUTIONS_SCHEMA)
+            .execute(&expected)
+            .await?;
+    }
+    if actual
+        .iter()
+        .any(|(_, name, _, _)| name == "engine_flow030_call_recovery")
+    {
+        sqlx::query(CALL_RECOVERY_SCHEMA).execute(&expected).await?;
     }
     let wanted = sqlx::query_as::<_, (String, String, String, String)>(query)
         .fetch_all(&expected)

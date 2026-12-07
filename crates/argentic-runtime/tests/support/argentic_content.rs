@@ -31,13 +31,13 @@ impl Fixture {
         let root = self.root.path();
         let policy = br#"{"owner":{"projectId":"project","planId":"plan","branch":"standalone"},"sourceRevision":"1","permissions":"workspace","readOnly":false}"#;
         fs::write(root.join("policy.json"), policy).unwrap();
-        Host::open(
-            &root.join("data"),
-            &self.workspace,
-            &root.join("source.json"),
-            &root.join("policy.json"),
-            &format!("{:x}", Sha256::digest(policy)),
-        )
+        Host::open_with_options(argentic_runtime::standalone::HostOptions {
+            data: &root.join("data"),
+            workspace: &self.workspace,
+            source: &root.join("source.json"),
+            policy: &root.join("policy.json"),
+            approved_sha256: &format!("{:x}", Sha256::digest(policy)),
+        })
         .await
         .unwrap()
         .with_argentic(provider)

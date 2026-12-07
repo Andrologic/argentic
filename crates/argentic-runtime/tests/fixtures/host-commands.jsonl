@@ -10,3 +10,4 @@
 {"op":"runs","page":{"afterRequestId":"start-1"}}
 {"approved":["sys"],"op":"shutdown"}
 {"approved":["sys"],"op":"quit"}
+{"op":"resolveStop","input":{"systemStartId":"sys","stopRequestId":"stop-1","operator":"ops@example.test","attestation":"The executor administrator confirmed that the request ended."}}
