@@ -15,6 +15,7 @@ pub struct Settings {
     limits: BTreeMap<&'static str, (u32, Layer)>,
     pub(crate) compaction: Compaction,
     pub(crate) force_submission_on_correction: bool,
+    shell_excludes: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -34,7 +35,7 @@ impl Default for Compaction {
     }
 }
 
-const DEFAULTS: [(&str, u32); 8] = [
+const DEFAULTS: &[(&str, u32)] = &[
     ("maxTurns", 32),
     ("maxOutputTokens", 4096),
     ("maxTotalTokens", u32::MAX),
@@ -43,7 +44,35 @@ const DEFAULTS: [(&str, u32); 8] = [
     ("maxParallelReads", 4),
     ("maxTurnMs", 600_000),
     ("maxTurnBytes", 16 * 1024 * 1024),
+    ("shellStageEntries", 50_000),
+    ("shellStageMiB", 512),
+    ("shellStageFileMiB", 32),
+    ("shellScratchMiB", 2048),
+    ("shellFileMiB", 512),
+    ("shellTmpMiB", 64),
 ];
+
+const SHELL_EXCLUDES: &[&str] = &[
+    "target/",
+    "node_modules/",
+    ".venv/",
+    "__pycache__/",
+    ".cache/",
+    ".pytest_cache/",
+    ".mypy_cache/",
+    ".ruff_cache/",
+];
+
+#[derive(Clone, Debug)]
+pub(crate) struct ShellSettings {
+    pub stage_entries: usize,
+    pub stage_bytes: u64,
+    pub stage_file_bytes: u64,
+    pub scratch_bytes: u64,
+    pub file_bytes: u64,
+    pub tmp_bytes: u64,
+    pub excludes: Vec<String>,
+}
 
 static SCHEMA: LazyLock<Result<jsonschema::Validator, String>> = LazyLock::new(|| {
     let module: Value = serde_json::from_str(crate::MODULE_JSON).map_err(|e| e.to_string())?;
@@ -54,11 +83,15 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             limits: DEFAULTS
-                .into_iter()
-                .map(|(key, value)| (key, (value, Layer::Default)))
+                .iter()
+                .map(|&(key, value)| (key, (value, Layer::Default)))
                 .collect(),
             compaction: Compaction::default(),
             force_submission_on_correction: true,
+            shell_excludes: SHELL_EXCLUDES
+                .iter()
+                .map(|pattern| (*pattern).into())
+                .collect(),
         }
     }
 }
@@ -100,7 +133,24 @@ impl Settings {
                         as usize;
                 }
             }
-            for (key, default) in DEFAULTS {
+            if let Some(excludes) = data["shellExcludes"].as_array() {
+                for pattern in excludes.iter().filter_map(Value::as_str) {
+                    if pattern.is_empty()
+                        || pattern.starts_with(['!', '#'])
+                        || pattern.contains(['\n', '\r'])
+                    {
+                        return Err(format!(
+                            "{layer:?}: shellExcludes requires exclusion patterns"
+                        ));
+                    }
+                    let mut matcher = ignore::gitignore::GitignoreBuilder::new("");
+                    matcher
+                        .add_line(None, pattern)
+                        .map_err(|error| format!("{layer:?}: shellExcludes: {error}"))?;
+                    settings.shell_excludes.push(pattern.to_owned());
+                }
+            }
+            for &(key, default) in DEFAULTS {
                 if let Some(value) = data.get(key) {
                     // Integer-valued decimals are permitted by AgSDL.
                     let number = value
@@ -114,14 +164,30 @@ impl Settings {
                     if value == 0 && key != "cancelGraceMs" {
                         return Err(format!("{layer:?}: {key} must be positive"));
                     }
-                    if layer == Layer::Project && value > inherited {
-                        return Err(format!("Project: {key} exceeds the inherited limit"));
+                    if (layer == Layer::Project
+                        || (layer == Layer::User && key.starts_with("shell")))
+                        && value > inherited
+                    {
+                        return Err(format!("{layer:?}: {key} exceeds the inherited limit"));
                     }
                     settings.limits.insert(key, (value, layer));
                 }
             }
         }
         Ok(settings)
+    }
+
+    pub(crate) fn shell(&self) -> ShellSettings {
+        let mib = |key| u64::from(self.limit(key)) * 1024 * 1024;
+        ShellSettings {
+            stage_entries: self.limit("shellStageEntries") as usize,
+            stage_bytes: mib("shellStageMiB"),
+            stage_file_bytes: mib("shellStageFileMiB"),
+            scratch_bytes: mib("shellScratchMiB"),
+            file_bytes: mib("shellFileMiB"),
+            tmp_bytes: mib("shellTmpMiB"),
+            excludes: self.shell_excludes.clone(),
+        }
     }
 
     pub fn get(&self, key: &str) -> Option<(u32, Layer)> {
