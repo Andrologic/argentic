@@ -582,6 +582,74 @@ async fn context_recovery_fits_summary_to_the_reported_window() {
 }
 
 #[tokio::test]
+async fn reported_window_retry_needs_useful_room_and_is_one_shot() {
+    // Useful room: one retry capped at the room the provider reported.
+    let (_, script, harness) = fixture([vec![finish(Finish::Stop)]], json!({}));
+    script.open_errors.lock().unwrap().insert(
+        1,
+        (
+            DeliveryStatus::NotDelivered,
+            ProviderError::ContextBudgetExceeded {
+                window: 16_384,
+                input: Some(8_000),
+                requested: 16_384,
+            },
+        ),
+    );
+    let (_, inbox) = mpsc::channel(1);
+    let report = harness
+        .run(work(false), &(), inbox, CancellationToken::new())
+        .await;
+    assert!(report.outcome.is_ok(), "{:?}", report.outcome);
+    {
+        let requests = script.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].max_output, 16_384 - 8_000 - 16);
+    }
+
+    // A nearly full prompt compacts instead of retrying with a few tokens.
+    let (_, script, harness) = fixture(
+        [
+            vec![
+                Ok(Chunk::Text("Earlier findings".into())),
+                finish(Finish::Stop),
+            ],
+            vec![finish(Finish::Stop)],
+        ],
+        json!({}),
+    );
+    script.open_errors.lock().unwrap().insert(
+        1,
+        (
+            DeliveryStatus::NotDelivered,
+            ProviderError::ContextBudgetExceeded {
+                window: 8_192,
+                input: Some(8_170),
+                requested: 16_384,
+            },
+        ),
+    );
+    let mut work = work(false);
+    for id in 0..4 {
+        add_tool_result(&mut work, &id.to_string(), "x".repeat(8_192));
+    }
+    let (_, inbox) = mpsc::channel(1);
+    let report = harness
+        .run(work, &(), inbox, CancellationToken::new())
+        .await;
+    assert!(report.outcome.is_ok(), "{:?}", report.outcome);
+    let requests = script.requests.lock().unwrap();
+    assert!(
+        requests.iter().all(|request| request.max_output >= 1_024),
+        "{:?}",
+        requests
+            .iter()
+            .map(|request| request.max_output)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
 async fn midstream_context_recovery_charges_reported_usage() {
     let (_, _, harness) = fixture(
         [

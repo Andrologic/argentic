@@ -492,6 +492,7 @@ impl Harness {
                 uncertain_steers: 0,
                 output_ceiling: turn::settings_output_ceiling(self, &work.model),
                 reported_window: None,
+                retry_output_cap: None,
                 plan_locked: self.plan.locked(),
                 plan_context: None,
                 budget,
@@ -749,6 +750,9 @@ struct Instance<'a> {
     uncertain_steers: usize,
     output_ceiling: u32,
     reported_window: Option<u32>,
+    // One-shot output cap for the retry after a provider reported that the
+    // prompt and the requested output exceed its window.
+    retry_output_cap: Option<u32>,
     plan_locked: bool,
     plan_context: Option<String>,
     budget: Arc<Mutex<Budget>>,
@@ -846,6 +850,18 @@ impl Instance<'_> {
                 return Err(Failure::ContextWindowLimit);
             }
             max_output_tokens = max_output_tokens.min(room);
+        }
+        if let Some(cap) = self.retry_output_cap.take() {
+            max_output_tokens = max_output_tokens.min(cap);
+        } else if let Some(window) = self.reported_window {
+            // Keep later turns inside the window the provider reported, as
+            // long as the remaining room is useful. Otherwise let the provider
+            // reject the request so that compaction frees space.
+            let room = (u64::from(window).saturating_sub(input) as u32)
+                .saturating_sub(turn::CONTEXT_MARGIN_TOKENS);
+            if room >= turn::useful_output(max_output_tokens) {
+                max_output_tokens = max_output_tokens.min(room);
+            }
         }
         if max_output_tokens < min_output_tokens {
             return Err(Failure::TokenLimit);

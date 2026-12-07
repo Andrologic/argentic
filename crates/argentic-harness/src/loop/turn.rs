@@ -14,6 +14,11 @@ const MAX_INTERRUPTION_RETRIES: u32 = 2;
 const MAX_LENGTH_RETRIES: u32 = 2;
 const FALLBACK_OUTPUT_TOKENS: u32 = 4_096;
 pub(super) const CONTEXT_MARGIN_TOKENS: u32 = 16;
+
+/// The smallest output worth a retry instead of compaction.
+pub(super) fn useful_output(requested: u32) -> u32 {
+    FALLBACK_OUTPUT_TOKENS.min(requested / 2).max(1)
+}
 const LENGTH_PROMPT: &str = "The previous response was cut off and none of its tool calls ran. Continue the mission from the last completed step. Keep text short and split large writes or edits into smaller tool calls.";
 
 pub(super) fn settings_output_ceiling(harness: &Harness, model: &ModelName) -> u32 {
@@ -247,10 +252,24 @@ impl Instance<'_> {
                             Some(self.reported_window.unwrap_or(*window).min(*window));
                         match input {
                             Some(input) => {
-                                let room = window.saturating_sub(*input);
-                                let lower =
-                                    room.saturating_sub(CONTEXT_MARGIN_TOKENS).max(min_output);
-                                (room >= min_output && lower < *requested).then_some(lower)
+                                // Retry with the room the provider reported only when it
+                                // is useful. A nearly full prompt needs compaction.
+                                let lower = window
+                                    .saturating_sub(*input)
+                                    .saturating_sub(CONTEXT_MARGIN_TOKENS);
+                                if lower >= useful_output(*requested)
+                                    && lower >= min_output
+                                    && lower < *requested
+                                    && !reduced_output
+                                {
+                                    self.retry_output_cap = Some(lower);
+                                    self.discard_response_text();
+                                    remaining = self.budget()?.tokens;
+                                    self.reset_request_delivery();
+                                    reduced_output = true;
+                                    continue;
+                                }
+                                None
                             }
                             None => (self.harness.context_window.is_none()
                                 && *requested > FALLBACK_OUTPUT_TOKENS)

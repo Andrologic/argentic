@@ -992,9 +992,14 @@ async fn output_limit_rejection_retries_once_with_a_lower_ceiling() {
         let requests = mock.requests.lock().unwrap();
         assert_eq!(requests.len(), if succeeds { 3 } else { 2 });
         assert_eq!(requests[0].1["max_tokens"], 16_384);
-        assert!(requests[1..]
-            .iter()
-            .all(|(_, body, _)| body["max_tokens"] == expected));
+        assert_eq!(requests[1].1["max_tokens"], expected);
+        if succeeds {
+            // A model cap holds for the session. A cap derived from the
+            // context the provider reported only applies to that retry.
+            let window_limited = message.contains("exceed context limit");
+            let next = if window_limited { 16_384 } else { expected };
+            assert_eq!(requests[2].1["max_tokens"], next, "{message}");
+        }
         assert_eq!(requests[0].1["messages"], requests[1].1["messages"]);
     }
 }
