@@ -1198,10 +1198,14 @@ impl Host {
         let runs = rows
             .into_iter()
             .take(len)
-            .map(|(_, receipt, source, interrupted)| {
+            .map(|(request_id, receipt, source, interrupted)| {
                 let source: EngineSourceRevision = serde_json::from_str(&source)?;
                 let receipt: Value = serde_json::from_str(&receipt)?;
-                Ok(json!({"receipt":receipt,"source":source,"interrupted":interrupted}))
+                let mut run = json!({"receipt":receipt,"source":source,"interrupted":interrupted});
+                if limit >= 0 {
+                    run["requestId"] = json!(request_id);
+                }
+                Ok(run)
             })
             .collect::<Result<_>>()?;
         Ok(RunInventoryPage { runs, next_page })
@@ -1260,14 +1264,31 @@ impl Host {
     /// Retire this host after losing its operator. The caller must have consent
     /// to stop all of this process's runs, including Starts that finish committing.
     pub async fn drain_on_disconnect(&self) -> Result<()> {
-        if !self
-            .shutdown_complete
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
+        const MAX_ACTIVITY_ATTEMPTS: usize = 3;
+        for _ in 0..MAX_ACTIVITY_ATTEMPTS {
+            if self
+                .shutdown_complete
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return self.close().await;
+            }
             let active = self.active_runs().await?;
-            self.shutdown(&active).await?;
+            #[cfg(test)]
+            self.engine
+                .flow030()
+                .operator_test_yield("disconnect.active_runs")
+                .await;
+            match self.shutdown(&active).await {
+                Ok(()) => return self.close().await,
+                Err(error) if error.code == "SHUTDOWN_ACTIVITY_CHANGED" => continue,
+                Err(error) => return Err(error),
+            }
         }
-        self.close().await
+        Err(failure(
+            "SHUTDOWN_ACTIVITY_UNSTABLE",
+            "host",
+            "Could not settle the active run inventory for disconnect drainage after three attempts",
+        ))
     }
     /// Releases storage only after real retirement. Failure retains the host so
     /// the caller can inspect and retry instead of discarding physical owners.
@@ -2035,7 +2056,86 @@ mod tests {
                 })
                 .unwrap();
             let reopened = f.open().await.unwrap();
+            let runs = reopened.runs().await.unwrap();
+            assert_eq!(runs.len(), 1, "{boundary}");
+            let retry = reopened.start("start".into(), entry(), false).await;
+            assert_eq!(retry.unwrap_err().code, "AUTHORITY");
+            let retained = &reopened.runs_page(None).await.unwrap().runs[0];
+            assert_eq!(retained["requestId"], "start");
+            assert_eq!(retained["receipt"], runs[0]["receipt"]);
+            let page = reopened
+                .projection(
+                    serde_json::from_value(json!({
+                        "systemStartId":retained["receipt"]["identity"]["systemStartId"],
+                        "source":retained["source"],
+                    }))
+                    .unwrap(),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(page.verdict.is_some(), "{boundary}");
+            assert!(
+                page.items.iter().all(|item| !matches!(
+                    item,
+                    api::RuntimeProjectionItem030::Activation { value } if value.physical
+                )),
+                "{boundary}"
+            );
             assert_eq!(reopened.runs().await.unwrap().len(), 1, "{boundary}");
+            assert!(reopened.active_runs().await.unwrap().is_empty());
+            reopened.drain_on_disconnect().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn disconnect_retries_when_a_start_settles_after_the_activity_snapshot() {
+        for starts in [1, 3] {
+            let f = Fixture::new(WAIT);
+            let host = f.open().await.unwrap();
+            let pause_snapshot = || {
+                host.engine
+                    .flow030()
+                    .install_operator_test_hook("disconnect.active_runs")
+            };
+            let mut snapshot = pause_snapshot();
+            let drain = host.drain_on_disconnect();
+            let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                tokio::join!(drain, async {
+                    for sequence in 0..starts {
+                        snapshot.reached().await;
+                        let key = format!("late-{sequence}");
+                        host.start(
+                            key.clone(),
+                            entry().map(|mut entry| {
+                                entry.delivery_id = key;
+                                entry
+                            }),
+                            false,
+                        )
+                        .await
+                        .unwrap();
+                        assert_eq!(host.active_runs().await.unwrap().len(), sequence + 1);
+                        let next = (sequence + 1 < starts).then(pause_snapshot);
+                        snapshot.release();
+                        if let Some(next) = next {
+                            snapshot = next;
+                        }
+                    }
+                })
+                .0
+            })
+            .await
+            .unwrap();
+            if starts == 1 {
+                outcome.unwrap();
+            } else {
+                assert_eq!(outcome.unwrap_err().code, "SHUTDOWN_ACTIVITY_UNSTABLE");
+                assert_eq!(host.active_runs().await.unwrap().len(), starts);
+                host.drain_on_disconnect().await.unwrap();
+            }
+            let reopened = f.open().await.unwrap();
+            assert_eq!(reopened.runs().await.unwrap().len(), starts);
             assert!(reopened.active_runs().await.unwrap().is_empty());
             reopened.drain_on_disconnect().await.unwrap();
         }

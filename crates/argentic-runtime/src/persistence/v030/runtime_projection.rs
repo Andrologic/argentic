@@ -77,17 +77,17 @@ fn public_context(context: &[Frame030]) -> Vec<RuntimeFrame030> {
         .collect()
 }
 
-fn index_for_context(
+fn index_for_context<'a>(
     context: &[Frame030],
-    indexes: &BTreeMap<&str, Option<String>>,
-) -> Result<Option<String>, ProjectionError030> {
+    indexes: &'a BTreeMap<&str, Option<String>>,
+) -> Result<Option<&'a str>, ProjectionError030> {
     for frame in context.iter().rev() {
         if let Frame030::Path { path_id, .. } = frame {
             let index = indexes
                 .get(path_id.as_str())
                 .ok_or(ProjectionError030::InvalidState)?;
-            if index.is_some() {
-                return Ok(index.clone());
+            if let Some(index) = index {
+                return Ok(Some(index));
             }
         }
     }
@@ -173,6 +173,16 @@ pub(crate) fn project_runtime_page030(
     if indexes.len() != state.paths.len() {
         return Err(ProjectionError030::InvalidState);
     }
+    // Validate path references across the retained state before slicing the
+    // page. This only borrows context frames and does not project other items.
+    for context in state
+        .activations
+        .iter()
+        .map(|activation| &activation.context)
+        .chain(state.paths.iter().map(|path| &path.context))
+    {
+        index_for_context(context, &indexes)?;
+    }
     let instances = sorted_page(&state.instances, |i| &i.id, &mut offset, &mut limit)?
         .map(|(_, instance)| {
             let (kind, name) = match &instance.selector {
@@ -235,7 +245,7 @@ pub(crate) fn project_runtime_page030(
                         _ => None,
                     })
                     .collect(),
-                nearest_fanout_index: index_for_context(&a.context, &indexes)?,
+                nearest_fanout_index: index_for_context(&a.context, &indexes)?.map(str::to_owned),
                 message: a
                     .message_json
                     .as_ref()
@@ -366,7 +376,8 @@ pub(crate) fn project_runtime_page030(
                 batch_id: path.batch_id.clone(),
                 phase: path.phase.clone(),
                 context: public_context(&path.context),
-                nearest_fanout_index: index_for_context(&path.context, &indexes)?,
+                nearest_fanout_index: index_for_context(&path.context, &indexes)?
+                    .map(str::to_owned),
                 memberships,
             })
         })

@@ -114,20 +114,26 @@ pub(crate) async fn read(
         &physical,
         version,
     ))?;
-    let cursor = format!("{:x}", Sha256::digest(facts));
+    let cursor = format!("{:x}", Sha256::digest(&facts));
+    let cursor_digest = |offset: u32, rowid: i64| {
+        let digest = Sha256::new()
+            .chain_update(&facts)
+            .chain_update(offset.to_be_bytes())
+            .chain_update(rowid.to_be_bytes())
+            .finalize();
+        format!("{digest:x}")
+    };
     let stale = || failure("CONFLICT", "continuation", "Human projection changed");
     let (offset, after) = if let Some(next) = continuation {
-        let (version, rowid) = next.cursor.rsplit_once(':').ok_or_else(stale)?;
+        let (digest, rowid) = next.cursor.split_once(':').ok_or_else(stale)?;
+        let rowid = rowid.parse::<i64>().map_err(|_| stale())?;
         if next.scope != scope
-            || version != format!("{cursor}:{}", next.offset)
             || i64::from(next.offset) > total
+            || digest != cursor_digest(next.offset, rowid)
         {
             return Err(stale());
         }
-        (
-            next.offset,
-            Some(rowid.parse::<i64>().map_err(|_| stale())?),
-        )
+        (next.offset, Some(rowid))
     } else {
         (0, None)
     };
@@ -176,7 +182,7 @@ pub(crate) async fn read(
         })?;
         Some(HumanContinuation030 {
             scope: scope.clone(),
-            cursor: format!("{cursor}:{offset}:{rowid}"),
+            cursor: format!("{}:{rowid}", cursor_digest(offset, rowid)),
             offset,
         })
     } else {

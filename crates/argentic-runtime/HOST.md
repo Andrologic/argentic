@@ -880,12 +880,12 @@ login or synthetic peer does not qualify this opt-in for product use.
 
 ## Commands
 
-One JSON object per stdin line; stdout contains one JSON object per response.
+Write one JSON object per stdin line. Stdout contains one JSON object per response.
 The first record contains `ready`, the exact `source` revision and digest, and the
 first 100 retained `runs` in Start request ID order. It includes `runsNextPage`
-when more runs exist. Responses contain `result` or a typed `error`. Shutdown
-errors also report `shutdownStarted`. Invalid commands leave the process
-available for another one.
+when more runs exist. Each command response has a `result`, a typed `error`
+or an `interrupted` outcome. Shutdown errors also report `shutdownStarted`.
+Invalid commands leave the process available for another one.
 
 ```json
 {"op":"preflight","entry":{"deliveryId":"entry-1","messageJson":"{\"prompt\":\"Perform the bounded write-review.\"}"}}
@@ -896,7 +896,8 @@ available for another one.
 ```
 
 `runs` without `page` still returns the complete inventory array. With `page`,
-the result is `{"runs":[...],"nextPage":...}`. Put the previous `nextPage` or
+the result is `{"runs":[...],"nextPage":...}`. Records in `ready.runs` and
+paged `runs` include the Start `requestId`. Put the previous `nextPage` or
 `runsNextPage` value in `page.afterRequestId`. A null `nextPage` or an absent
 `runsNextPage` marks the end. Each page reflects the current inventory at
 request IDs strictly after its cursor. Refresh from the beginning to pick up
@@ -926,25 +927,45 @@ work controller; the operator has no command to forge an agent result.
 and scopes must still match. Pass the entire continuation unchanged. If a
 human cursor predates this host upgrade or returns `CONFLICT`, restart at the
 first page. `deliver` accepts the existing `DeliveryRequest030`
-contract from `api`. Start ids are idempotency keys: after an uncertain reply,
-inspect `runs` and use the same request, never submit a new id to guess success.
+contract from `api`.
 `shutdown` has the same `approved` list as `quit` but keeps inspection available.
 
-Ctrl-C or SIGTERM on Unix can interrupt an in-flight command. The command may
-lose its reply. A Start past the commit boundary retains its worker through
-commit settlement and supervisor attachment. Use the same Start request ID
-to reconcile the outcome. The host drains its owned runs before closing.
+Ctrl-C or SIGTERM on Unix can interrupt an in-flight command. If its result
+is ready, the host queues the regular response. Otherwise it queues an
+`interrupted` response before draining. It includes the operation and any
+`systemStartId`, `requestId` or `deliveryId` supplied by the command.
 
-Shutdown output is best-effort. After successful drainage, the host allows one
-second to write and flush its final stdout record, including the response to
-`quit`. The stream can end with a missing or partial record. Read complete
-newline-terminated records and discard any trailing partial line at EOF.
+```json
+{"interrupted":{"op":"start","outcome":"uncertain","requestId":"start-1"}}
+```
 
-Stop/shutdown waiter deadlines do not prove a physical end. Retry the same
-retirement. Once shutdown starts, admissions stay closed; the operator never
-resumes work or releases storage before successful drainage. EOF drainage retries
-errors while retaining owners. Fix the reported storage/resource issue instead
-of interpreting a timeout or forced process exit as success.
+Treat `interrupted` or a missing command response as an uncertain outcome. A
+Start past the commit boundary keeps its worker through commit and supervisor
+attachment. After reopening the same data directory, search `ready.runs` by
+`requestId` and follow `runsNextPage` through `runs` pages. A matching record
+contains the committed receipt. Replaying a retired Start can return
+`AUTHORITY`. If you need to re-send the Start, use the identical request with
+its original `requestId` to prevent a second run. For an answer, inspect the
+human request and its revision before submitting again. For a delivery or
+operator action, inspect the run and correlate the retained state with the
+original operation.
+
+Disconnect drainage records describe host shutdown. A standalone
+`{"drained":true}` confirms that the host drained and closed. All shutdown
+output is best effort. After successful drainage, the host allows one second
+to write its final stdout record, including the response to `quit`. Read
+complete newline-terminated records and discard any trailing partial line
+at EOF.
+
+Wait for successful drainage to confirm physical termination. Retry the same
+retirement after a Stop or shutdown waiter deadline. Once shutdown starts,
+admissions stay closed and physical owners stay attached until drainage
+finishes. On disconnect, the host refreshes the active run inventory if a
+concurrent Start changes it. Three successive inventory changes report
+`SHUTDOWN_ACTIVITY_UNSTABLE`. The CLI retries drainage errors while retaining
+owners. Further Ctrl-C and Unix SIGTERM signals during disconnect drainage
+leave that wait in progress. A forced process exit requires reopening and
+checking the retained run state.
 
 A command line over 8 MiB, an unreadable stdin or a failed signal listener
 closes input and drains owned runs; the host first writes an `error` record
@@ -1147,6 +1168,28 @@ adapter and native capabilities private. Source, policy bytes and workspace
 identity are rechecked with retained input guards. Changes are refused until a
 new process explicitly approves its inputs. `close` succeeds only after a
 successful native shutdown; dropping the host is not a Stop receipt.
+
+### Roll back human observation indexes
+
+Opening a standalone data directory adds an observation table, two indexes
+and four triggers to `engine.sqlite` without changing the engine schema
+revision. Earlier hosts refuse the added objects. To roll back, first drain
+and close every host using the directory, then back up the private data
+directory. Open its `engine.sqlite` in SQLite and run the transaction below.
+It removes only derived observation data. The next open with a newer host
+rebuilds the indexes and request counts from retained history.
+
+```sql
+BEGIN IMMEDIATE;
+DROP TRIGGER engine_human_observation_insert_request;
+DROP TRIGGER engine_human_observation_update_request;
+DROP TRIGGER engine_human_observation_insert_submission;
+DROP TRIGGER engine_human_observation_update_submission;
+DROP INDEX engine_human_observation_requests;
+DROP INDEX engine_human_observation_submissions;
+DROP TABLE engine_human_observation;
+COMMIT;
+```
 
 ## Observation benchmark
 

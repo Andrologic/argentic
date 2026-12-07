@@ -58,6 +58,52 @@ enum Command {
         approved: Vec<String>,
     },
 }
+impl Command {
+    fn interrupted(&self) -> Value {
+        let (op, system_start_id, request_id, delivery_id) = match self {
+            Self::Preflight { .. } => ("preflight", None, None, None),
+            Self::Start { request_id, .. } => ("start", None, Some(request_id), None),
+            Self::Runs { .. } => ("runs", None, None, None),
+            Self::Inspect { query, .. } => ("inspect", Some(&query.system_start_id), None, None),
+            Self::Humans { scope, .. } => ("humans", Some(&scope.system_start_id), None, None),
+            Self::Answer { input } => (
+                "answer",
+                Some(&input.scope.system_start_id),
+                Some(&input.request_id),
+                None,
+            ),
+            Self::ControlRun { input } => (
+                "controlRun",
+                Some(&input.scope.system_start_id),
+                Some(&input.request_id),
+                None,
+            ),
+            Self::Deliver { input } => (
+                "deliver",
+                Some(&input.scope.system_start_id),
+                None,
+                Some(&input.delivery_id),
+            ),
+            Self::Stop {
+                system_start_id,
+                request_id,
+            } => ("stop", Some(system_start_id), Some(request_id), None),
+            Self::Shutdown { .. } => ("shutdown", None, None, None),
+            Self::Quit { .. } => ("quit", None, None, None),
+        };
+        let mut interrupted = json!({"op":op,"outcome":"uncertain"});
+        for (field, value) in [
+            ("systemStartId", system_start_id),
+            ("requestId", request_id),
+            ("deliveryId", delivery_id),
+        ] {
+            if let Some(value) = value {
+                interrupted[field] = json!(value);
+            }
+        }
+        json!({"interrupted":interrupted})
+    }
+}
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RunPageQuery {
@@ -274,10 +320,16 @@ async fn serve<F: Future<Output = persistence::Result<(Value, bool)>>>(
             response = ready => response.map_err(|e| e.code)?,
         };
         loop {
+            // The previous record has been acknowledged. Queue the response
+            // before polling for signals so a ready result keeps its place.
+            let (written, receipt) = oneshot::channel();
+            if output.try_send((response, written)).is_err() {
+                break 'commands None;
+            }
             let writable = tokio::select! {
                 biased;
                 signal = &mut interrupt => break 'commands signal.err().map(|_| signal_listener_error()),
-                written = write_output(&output, response) => written,
+                written = receipt => written.unwrap_or(false),
             };
             if !writable {
                 break 'commands None;
@@ -307,20 +359,26 @@ async fn serve<F: Future<Output = persistence::Result<(Value, bool)>>>(
                 Err(e) => {
                     json!({"error":{"code":"INVALID_COMMAND","message":e.to_string()},"shutdownStarted":host.shutdown_started()})
                 }
-                Ok(command) => match tokio::select! {
-                    biased;
-                    // Dropping the reply cancels a preparing Start. Once commit
-                    // starts, its worker keeps ownership until it settles.
-                    signal = &mut interrupt => break 'commands signal.err().map(|_| signal_listener_error()),
-                    result = execute_command(command) => result,
-                } {
-                    Ok((value, true)) => {
-                        write_final_output(&output, json!({"result":value})).await;
-                        return Ok(());
+                Ok(command) => {
+                    let interrupted = command.interrupted();
+                    match tokio::select! {
+                        biased;
+                        result = execute_command(command) => result,
+                        // Dropping the reply cancels a preparing Start. Once commit
+                        // starts, its worker keeps ownership until it settles.
+                        signal = &mut interrupt => {
+                            let _ = output.try_send((interrupted, oneshot::channel().0));
+                            break 'commands signal.err().map(|_| signal_listener_error());
+                        }
+                    } {
+                        Ok((value, true)) => {
+                            write_final_output(&output, json!({"result":value})).await;
+                            return Ok(());
+                        }
+                        Ok((value, false)) => json!({"result":value}),
+                        Err(e) => json!({"error":e,"shutdownStarted":host.shutdown_started()}),
                     }
-                    Ok((value, false)) => json!({"result":value}),
-                    Err(e) => json!({"error":e,"shutdownStarted":host.shutdown_started()}),
-                },
+                }
             };
         }
     };
@@ -462,7 +520,6 @@ mod output_tests {
         let workspace = dir.join("workspace");
         let source = dir.join("source.json");
         let policy = dir.join("policy.json");
-        let data = dir.join("data");
         std::fs::create_dir(&workspace).unwrap();
         std::fs::write(
             &source,
@@ -471,10 +528,21 @@ mod output_tests {
         .unwrap();
         let bytes = br#"{"owner":{"projectId":"project","planId":"plan","branch":"standalone"},"sourceRevision":"1","permissions":"workspace","readOnly":false}"#;
         std::fs::write(&policy, bytes).unwrap();
-        let digest = format!("{:x}", Sha256::digest(bytes));
-        Host::open(&data, &workspace, &source, &policy, &digest)
-            .await
-            .unwrap()
+        reopen_host(dir).await
+    }
+
+    async fn reopen_host(dir: &Path) -> Host {
+        let policy = dir.join("policy.json");
+        let digest = format!("{:x}", Sha256::digest(std::fs::read(&policy).unwrap()));
+        Host::open(
+            &dir.join("data"),
+            &dir.join("workspace"),
+            &dir.join("source.json"),
+            &policy,
+            &digest,
+        )
+        .await
+        .unwrap()
     }
 
     #[tokio::test]
@@ -550,18 +618,7 @@ mod output_tests {
             .expect("shutdown must finish while the writer is blocked")
             .unwrap()
             .unwrap();
-        let root = dir.path();
-        let policy = root.join("policy.json");
-        let digest = format!("{:x}", Sha256::digest(std::fs::read(&policy).unwrap()));
-        let reopened = Host::open(
-            &root.join("data"),
-            &root.join("workspace"),
-            &root.join("source.json"),
-            &policy,
-            &digest,
-        )
-        .await
-        .unwrap();
+        let reopened = reopen_host(dir.path()).await;
         assert!(reopened.active_runs().await.unwrap().is_empty());
         reopened.shutdown(&[]).await.unwrap();
         reopened.close().await.unwrap();
@@ -572,14 +629,14 @@ mod output_tests {
         let dir = tempfile::tempdir().unwrap();
         let host = waiting_host(dir.path()).await;
         let allowed = BTreeSet::new();
-        let input = br#"{"op":"start","requestId":"start-1","entry":{"deliveryId":"entry","messageJson":"{}"}}"#;
+        const START: &str = r#"{"op":"start","requestId":"start-1","entry":{"deliveryId":"entry","messageJson":"{}"}}"#;
         let (interrupt, interrupted) = oneshot::channel();
         let (started, reached) = oneshot::channel();
         let mut started = Some(started);
         let (send, received) = std::sync::mpsc::channel();
         let serve = serve(
             &host,
-            tokio::io::BufReader::new(&input[..]),
+            tokio::io::BufReader::new(START.as_bytes()),
             move |value| send.send(value).is_ok(),
             async { interrupted.await.map_err(io::Error::other) },
             |command| {
@@ -588,24 +645,104 @@ mod output_tests {
                 async move {
                     let (result, _) = command.await?;
                     assert!(result["receipt"].is_object());
-                    started.send(()).unwrap();
+                    started.send(result["receipt"].clone()).unwrap();
                     std::future::pending().await
                 }
             },
         );
-        tokio::time::timeout(Duration::from_secs(10), async {
+        let (served, retained) = tokio::time::timeout(Duration::from_secs(10), async {
             tokio::join!(serve, async {
-                reached.await.unwrap();
+                let receipt = reached.await.unwrap();
                 interrupt.send(()).unwrap();
+                receipt
             })
-            .0
         })
         .await
-        .expect("drain must finish while the command is still waiting")
-        .unwrap();
+        .expect("drain must finish while the command is still waiting");
+        served.unwrap();
         let output: Vec<_> = received.try_iter().collect();
-        assert_eq!(output.len(), 2);
+        assert_eq!(output.len(), 3);
         assert_eq!(output[0]["ready"], true);
-        assert_eq!(output[1], json!({"drained":true}));
+        assert_eq!(
+            output[1],
+            json!({"interrupted":{"op":"start","outcome":"uncertain","requestId":"start-1"}})
+        );
+        assert_eq!(output[2], json!({"drained":true}));
+        let reopened = reopen_host(dir.path()).await;
+        let retry = execute(&reopened, serde_json::from_str(START).unwrap(), &allowed).await;
+        assert_eq!(retry.unwrap_err().code, "AUTHORITY");
+        let inventory = reopened.runs_page(None).await.unwrap();
+        assert_eq!(inventory.runs.len(), 1);
+        assert_eq!(inventory.runs[0]["requestId"], "start-1");
+        assert_eq!(inventory.runs[0]["receipt"], retained);
+        let query = serde_json::from_value(json!({
+            "systemStartId":retained["identity"]["systemStartId"],
+            "source":inventory.runs[0]["source"],
+        }))
+        .unwrap();
+        let page = reopened.projection(query, None).await.unwrap();
+        assert!(page.verdict.is_some());
+        assert!(page.items.iter().all(|item| !matches!(
+            item,
+            RuntimeProjectionItem030::Activation { value } if value.physical
+        )));
+        assert!(reopened.active_runs().await.unwrap().is_empty());
+        reopened.drain_on_disconnect().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ready_command_and_quit_results_win_over_a_ready_signal() {
+        for (command, result, drains) in [
+            (r#"{"op":"runs"}"#, json!([]), true),
+            (
+                r#"{"op":"quit","approved":[]}"#,
+                json!({"drained":true}),
+                false,
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let host = waiting_host(dir.path()).await;
+            let allowed = BTreeSet::new();
+            let (interrupt, interrupted) = oneshot::channel();
+            let (ready, completed) = oneshot::channel();
+            let (release, reply) = oneshot::channel();
+            let mut gate = Some((ready, reply));
+            let (send, received) = std::sync::mpsc::channel();
+            let serving = serve(
+                &host,
+                tokio::io::BufReader::new(command.as_bytes()),
+                move |value| send.send(value).is_ok(),
+                async { interrupted.await.map_err(io::Error::other) },
+                |command| {
+                    let (ready, reply) = gate.take().unwrap();
+                    let command = execute(&host, command, &allowed);
+                    async move {
+                        let result = command.await;
+                        ready.send(()).unwrap();
+                        reply.await.unwrap();
+                        result
+                    }
+                },
+            );
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(serving, async {
+                    completed.await.unwrap();
+                    interrupt.send(()).unwrap();
+                    release.send(()).unwrap();
+                })
+                .0
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            let output: Vec<_> = received.try_iter().collect();
+            assert_eq!(output[0]["ready"], true);
+            assert_eq!(output[1], json!({"result":result}));
+            if drains {
+                assert_eq!(output[2..], [json!({"drained":true})]);
+            } else {
+                assert_eq!(output.len(), 2);
+            }
+        }
     }
 }

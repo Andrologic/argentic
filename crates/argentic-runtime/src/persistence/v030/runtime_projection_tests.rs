@@ -267,6 +267,35 @@ fn invalid_batch_reference_and_wrong_plan_are_rejected() {
     );
 }
 #[test]
+fn a_page_refuses_invalid_path_references_outside_its_bounds() {
+    let (plan, mut state) = setup();
+    let contexts = make_batch(&mut state, "batch", &[], true, 1);
+    state
+        .activations
+        .push(activation("first", vec![], "done", false));
+    state
+        .activations
+        .push(activation("later", contexts[0].clone(), "done", false));
+    let handoffs = Default::default();
+    let page = project_runtime_page030(&plan, &state, &handoffs, 0, 1).unwrap();
+    assert_eq!(page.activations[0].id, "first");
+    let missing_path = Frame030::Path {
+        path_id: "missing".into(),
+        departed_groups: vec![],
+    };
+    state.activations[1].context = vec![missing_path.clone()];
+    assert_eq!(
+        project_runtime_page030(&plan, &state, &handoffs, 0, 1).unwrap_err(),
+        ProjectionError030::InvalidState
+    );
+    state.activations[1].context = contexts[0].clone();
+    state.paths[0].context = vec![missing_path];
+    assert_eq!(
+        project_runtime_page030(&plan, &state, &handoffs, 0, 1).unwrap_err(),
+        ProjectionError030::InvalidState
+    );
+}
+#[test]
 fn no_fanout_is_none_and_output_json_is_stable() {
     let (plan, mut state) = setup();
     let context = make_batch(&mut state, "fixed", &[], false, 1).remove(0);

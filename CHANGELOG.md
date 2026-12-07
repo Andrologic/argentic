@@ -2,12 +2,18 @@
 
 ## Unreleased
 
-- Ctrl-C and Unix SIGTERM interrupt standalone commands and drain owned runs.
-  The host keeps Starts that are already committing under worker ownership.
-- Standalone startup lists the first 100 retained runs. The optional
-  `runs.page` request continues the inventory and the original `runs` request
-  still returns an array. Human and runtime inspection build only the
-  requested page. Replay database and WAL copies use a blocking worker.
+- Ctrl-C and Unix SIGTERM drain standalone runs. An interrupted command gets
+  an `interrupted` response with an uncertain outcome and its available IDs.
+  Ready results take precedence, including `quit`. Disconnect drainage
+  refreshes the run inventory when a committing Start changes it.
+- The standalone protocol caps `ready.runs` at 100. Follow `runsNextPage` with
+  `runs.page` and match `requestId` to reconcile an uncertain Start. An
+  unpaged `runs` request still returns the complete array. Human and runtime
+  inspection build only the requested page. Replay database and WAL copies
+  use a blocking worker.
+- Standalone startup adds a derived human observation table and indexes.
+  See HOST.md for the SQL rollback required before reopening with an older
+  host.
 - Standalone preflight lists all accepted AgSDL document contracts in
   `UNSUPPORTED_EDITION`. HOST.md records the format and executor matrix.
 

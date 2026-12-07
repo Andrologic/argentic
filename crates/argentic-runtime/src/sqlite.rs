@@ -348,6 +348,15 @@ async fn validate_existing(connection: &mut SqliteConnection) -> Result<(), sqlx
 }
 
 #[cfg(test)]
+pub(crate) fn human_observation_rollback_sql() -> &'static str {
+    let (_, section) = include_str!("../HOST.md")
+        .split_once("### Roll back human observation indexes")
+        .unwrap();
+    let sql = section.split("```sql\n").nth(1).unwrap();
+    sql.split_once("```").unwrap().0
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -367,6 +376,11 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
+        let schema_names = "SELECT name FROM sqlite_schema ORDER BY name";
+        let original_schema: Vec<String> = sqlx::query_scalar(schema_names)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
         pool.close().await;
         let pool = open_file(&path).await.unwrap();
         prepare_human_observation(&pool).await.unwrap();
@@ -386,6 +400,29 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(retained, "one");
+
+        sqlx::raw_sql(human_observation_rollback_sql())
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+
+        let pool = open_file(&path).await.unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, String>(schema_names)
+                .fetch_all(&pool)
+                .await
+                .unwrap(),
+            original_schema
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("SELECT request_id FROM engine_flow030_human_requests")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            retained
+        );
+        prepare_human_observation(&pool).await.unwrap();
         sqlx::query("DROP INDEX engine_human_observation_submissions")
             .execute(&pool)
             .await

@@ -122,10 +122,18 @@ async fn inventory_and_human_pages_seek_and_keep_the_latest_submission() {
     let second = host.runs_page(first.next_page.as_deref()).await.unwrap();
     assert_eq!(second.runs.len(), 2);
     assert_eq!(second.next_page, None);
-    assert_eq!(
-        [first.runs, second.runs].concat(),
-        host.runs().await.unwrap()
-    );
+    assert_eq!(first.next_page.as_deref(), Some("run-0099"));
+    assert_eq!(second.runs[0]["requestId"], "run-0100");
+    assert_eq!(second.runs[1]["requestId"], "seed");
+    let runs = [first.runs, second.runs]
+        .concat()
+        .into_iter()
+        .map(|mut run| {
+            run.as_object_mut().unwrap().remove("requestId");
+            run
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(runs, host.runs().await.unwrap());
 
     let system = "run-0000";
     let state = FlowState030::new(FlowIdentity030 {
@@ -149,6 +157,16 @@ async fn inventory_and_human_pages_seek_and_keep_the_latest_submission() {
     assert_eq!(first.total, "65");
     assert_eq!(first.requests.len(), 64);
     let next = first.next_page.unwrap();
+    let mut tampered = next.clone();
+    let (digest, rowid) = tampered.cursor.split_once(':').unwrap();
+    tampered.cursor = format!("{digest}:{}", rowid.parse::<i64>().unwrap() + 1);
+    assert_eq!(
+        host.humans(scope.clone(), Some(tampered))
+            .await
+            .unwrap_err()
+            .code,
+        "CONFLICT"
+    );
     let second = host
         .humans(scope.clone(), Some(next.clone()))
         .await
@@ -167,6 +185,109 @@ async fn inventory_and_human_pages_seek_and_keep_the_latest_submission() {
         host.humans(scope, Some(next)).await.unwrap_err().code,
         "CONFLICT"
     );
+    host.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn human_pages_match_unpaged_approval_and_question_facts() {
+    let f = Fixture::new(WAIT);
+    let host = f.open().await.unwrap();
+    let started = host.start("seed".into(), entry(), false).await.unwrap();
+    host.shutdown(&host.active_runs().await.unwrap())
+        .await
+        .unwrap();
+    seed_inventory(&host.pool, &started.capture, 1).await;
+    let state = FlowState030::new(FlowIdentity030 {
+        system_start_id: "run-0000".into(),
+        flow_invocation_id: "flow".into(),
+        snapshot_id: "snapshot".into(),
+        epoch: "epoch".into(),
+    });
+    sqlx::query("UPDATE engine_flow030_runs SET state_json=? WHERE system_id='run-0000'")
+        .bind(serde_json::to_string(&state).unwrap())
+        .execute(&host.pool)
+        .await
+        .unwrap();
+    seed_humans(&host.pool, "run-0000", "flow", 64).await;
+    sqlx::raw_sql(
+        r#"INSERT INTO engine_flow030_events VALUES('run-0000','flow','event','{}','{}',NULL);
+        INSERT INTO engine_flow030_outbox VALUES('run-0000','flow','work-start','event','{}','owner','uncertain',NULL);
+        INSERT INTO engine_flow030_handoffs VALUES('run-0000','flow','work-start','owner','generation','{}');
+        INSERT INTO engine_flow030_clock_works(
+            system_id,invocation_id,activation_id,start_effect_id,owner_epoch,generation,
+            kind,work_json,admitted_ms,timeout_json,snapshot_json
+        ) VALUES('run-0000','flow','work','work-start','owner','generation','agent','{}','0','1e3',
+            '{"elapsedMachineMs":"250","openHumanRequests":["question"]}');
+        INSERT INTO engine_flow030_human_requests(
+            system_id,invocation_id,request_id,kind,work_ids_json,payload_json,opened_ms,deadline_json,
+            revision,resolution_json,delivery
+        ) VALUES('run-0000','flow','question','question','["work"]',
+            '{"question":"Which file?","expectedResponse":"A file name","schema":{"type":"string"}}',
+            '0','{"openedAtMs":"0","timeoutMs":1000}','2','{"resolvedAtMs":"1"}','acknowledged');
+        INSERT INTO engine_flow030_human_submissions
+            VALUES('run-0000','flow','question:answer','question','1','synthetic-person',
+            '{"kind":"question","answerJson":"\"notes.txt\""}',1);"#,
+    )
+    .execute(&host.pool)
+    .await
+    .unwrap();
+
+    let scope = HumanScope030 {
+        system_start_id: "run-0000".into(),
+        source: started.capture.source,
+    };
+    let activation_scope = json!({
+        "systemStartId":scope.system_start_id,"source":scope.source,"snapshotId":"snapshot",
+    });
+    // The full-build projection put these facts on opposite sides of its
+    // 64-item slice. Verify the complete flowJson for both kinds.
+    let approval = json!({
+        "scope":scope, "id":"human-0063", "revision":"0", "workIds":[], "occurrences":[],
+        "content":{"kind":"flowChoice","title":"Continue?","description":"",
+            "messageJson":json!({"text":"a".repeat(2048)}).to_string(),"choices":["yes","no"]},
+        "state":{"kind":"submitted","receiptId":"human-0063:last","answer":{
+            "answer":{"choice":"yes"},"origin":"person","receivedAtMs":"2"}},
+        "clock":{"kind":"available","value":{"openedAtMs":"0","observedAtMs":"1",
+            "timeoutMs":86400000,"works":[]}},
+    });
+    let question = json!({
+        "scope":scope, "id":"question", "revision":"2", "workIds":["work"],
+        "occurrences":[{"workId":"work","activation":{
+            "kind":"available","scope":activation_scope,"activationId":"work"}}],
+        "content":{"kind":"question","question":"Which file?","expectedResponse":"A file name",
+            "answerContract":{"kind":"available","value":{"protocol":"mcp","schemaJson":r#"{"type":"string"}"#}}},
+        "state":{"kind":"consumed","receiptId":"question:answer","resolutionReceiptId":"question",
+            "resolution":{"receiptId":"question:answer","resolvedAtMs":"1","accepted":true,"reason":"person",
+                "answer":{"answer":{"kind":"question","answerJson":"\"notes.txt\""},
+                          "origin":"syntheticPerson","receivedAtMs":"1"}}},
+        "clock":{"kind":"available","value":{"openedAtMs":"0","observedAtMs":"1","timeoutMs":1000,
+            "works":[{"workId":"work","machineElapsedMs":"250","machineRemainingMs":"750","machinePaused":true}]}},
+    });
+
+    let read = || async {
+        let first = host.humans(scope.clone(), None).await.unwrap();
+        assert_eq!(first.total, "65");
+        assert_eq!(first.requests.len(), 64);
+        let second = host.humans(scope.clone(), first.next_page).await.unwrap();
+        assert_eq!(second.total, "65");
+        assert_eq!(second.requests.len(), 1);
+        assert!(second.next_page.is_none());
+        assert_eq!(
+            first.requests[63].flow_json.as_deref(),
+            Some(approval.to_string().as_str())
+        );
+        assert_eq!(
+            second.requests[0].flow_json.as_deref(),
+            Some(question.to_string().as_str())
+        );
+        [first.requests, second.requests].concat()
+    };
+    let indexed = read().await;
+    sqlx::raw_sql(crate::sqlite::human_observation_rollback_sql())
+        .execute(&host.pool)
+        .await
+        .unwrap();
+    assert_eq!(read().await, indexed);
     host.close().await.unwrap();
 }
 
