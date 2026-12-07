@@ -106,7 +106,8 @@ enregistré. Un sélecteur `{"input":["city"]}` lit la valeur de lancement.
 Un sélecteur `path` lit la sortie de l’étape précédente.
 
 Les nouveaux projets utilisent `agsdl-project-2` et le contrat `agsdl-0.5.0`.
-Leurs archives utilisent `agsdl-archive-2`. Argentic continue à ouvrir les
-documents, projets et archives créés avec les marqueurs expérimentaux.
+Leurs archives utilisent `agsdl-archive-2`. L’hôte accepte aussi les documents
+0.3.0 et 0.4.0 ainsi que les formats expérimentaux indiqués dans la
+[matrice de compatibilité de l’hôte](crates/argentic-runtime/HOST.md#support-matrix).
 Réexporter un ancien projet utilise le format d’archive 2 et préserve le
 manifeste. Voir [AgSDL #23](https://github.com/Andrologic/AgSDL/issues/23).
