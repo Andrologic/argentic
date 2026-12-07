@@ -311,8 +311,9 @@ fn private_snapshot(path: &Path) -> std::io::Result<tempfile::TempDir> {
 /// even in read-only mode, so only a private temporary copy is opened by SQLite.
 /// The caller must quiesce a live writer before copying its database files.
 pub async fn verify_path030(path: &Path, system_id: &str, invocation_id: &str) -> ReplayVerdict030 {
-    let result = async {
-        let wal = companion(path, "-wal");
+    let owned_path = path.to_owned();
+    let prepare_snapshot = tokio::task::spawn_blocking(move || {
+        let wal = companion(&owned_path, "-wal");
         let immutable = match std::fs::metadata(&wal) {
             Ok(meta) => meta.len() == 0,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
@@ -324,18 +325,25 @@ pub async fn verify_path030(path: &Path, system_id: &str, invocation_id: &str) -
                 ))
             }
         };
-        let snapshot = if immutable {
-            None
+        if immutable {
+            Ok(None)
         } else {
-            Some(private_snapshot(path).map_err(snapshot_error)?)
-        };
+            private_snapshot(&owned_path)
+                .map(Some)
+                .map_err(snapshot_error)
+        }
+    });
+    let result = async {
+        let snapshot = prepare_snapshot
+            .await
+            .map_err(|error| snapshot_error(std::io::Error::other(error)))??;
         let read_path = snapshot
             .as_ref()
             .map(|directory| directory.path().join("journal.sqlite"));
         let options = SqliteConnectOptions::new()
             .filename(read_path.as_deref().unwrap_or(path))
             .read_only(true)
-            .immutable(immutable)
+            .immutable(snapshot.is_none())
             .pragma("query_only", "ON");
         let mut db = SqliteConnection::connect_with(&options)
             .await
