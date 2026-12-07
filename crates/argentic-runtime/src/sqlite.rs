@@ -70,6 +70,37 @@ pub(crate) const ARGENTIC_PUBLICATION_INTENTS_SCHEMA: &str =
         REFERENCES engine_flow030_work_admissions(system_id, invocation_id, activation_id)
 )";
 
+const HUMAN_OBSERVATION_SCHEMA: &str = include_str!("../assets/schema/human_observation.sql");
+
+pub(crate) async fn has_human_observation(db: &mut SqliteConnection) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='engine_human_observation')",
+    )
+    .fetch_one(db)
+    .await
+}
+
+// Run only after standalone schema validation, under the exclusive host lock.
+// A legacy file gets its initial count and indexes in the same transaction.
+pub(crate) async fn prepare_human_observation(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    let mut connection = pool.acquire().await?;
+    if has_human_observation(&mut connection).await? {
+        return Ok(());
+    }
+    let mut tx = connection.begin_with("BEGIN IMMEDIATE").await?;
+    sqlx::raw_sql(HUMAN_OBSERVATION_SCHEMA)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO engine_human_observation
+         SELECT system_id, invocation_id, count(*), 0
+         FROM engine_flow030_human_requests GROUP BY system_id, invocation_id",
+    )
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await
+}
+
 fn options() -> SqliteConnectOptions {
     SqliteConnectOptions::new()
         .foreign_keys(true)
@@ -287,6 +318,14 @@ async fn validate_existing(connection: &mut SqliteConnection) -> Result<(), sqlx
             .execute(&expected)
             .await?;
     }
+    if actual
+        .iter()
+        .any(|(_, name, _, _)| name == "engine_human_observation")
+    {
+        sqlx::raw_sql(HUMAN_OBSERVATION_SCHEMA)
+            .execute(&expected)
+            .await?;
+    }
     let wanted = sqlx::query_as::<_, (String, String, String, String)>(query)
         .fetch_all(&expected)
         .await?;
@@ -311,6 +350,50 @@ async fn validate_existing(connection: &mut SqliteConnection) -> Result<(), sqlx
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn human_observation_upgrade_counts_existing_requests_and_reopens() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("engine.sqlite");
+        let pool = create_file(&path).await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO engine_flow030_runs VALUES('system','flow','snapshot','epoch','{}','{}','{}');
+             INSERT INTO engine_flow030_clock(system_id,invocation_id,owner_epoch,generation,observed_ms)
+             VALUES('system','flow','owner','generation','1');
+             INSERT INTO engine_flow030_human_requests(
+                 system_id,invocation_id,request_id,kind,work_ids_json,payload_json,opened_ms,deadline_json
+             ) VALUES('system','flow','one','approval','[]','{}','0','{}');",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+        let pool = open_file(&path).await.unwrap();
+        prepare_human_observation(&pool).await.unwrap();
+        pool.close().await;
+
+        let pool = open_file(&path).await.unwrap();
+        prepare_human_observation(&pool).await.unwrap();
+        let metadata: (i64, i64) =
+            sqlx::query_as("SELECT request_count,revision FROM engine_human_observation")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(metadata, (1, 0));
+        let retained: String =
+            sqlx::query_scalar("SELECT request_id FROM engine_flow030_human_requests")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(retained, "one");
+        sqlx::query("DROP INDEX engine_human_observation_submissions")
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+        assert!(open_file(&path).await.is_err());
+    }
+
     #[tokio::test]
     async fn reopen_preserves_data_and_refuses_incompatible_storage_without_writes() {
         let temp = tempfile::tempdir().unwrap();

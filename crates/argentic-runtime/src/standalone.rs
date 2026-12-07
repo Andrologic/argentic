@@ -390,6 +390,17 @@ pub struct Host {
     shutdown_complete: Arc<AtomicBool>,
     start_slots: Option<Arc<Semaphore>>,
 }
+
+const RUN_INVENTORY_PAGE_SIZE: i64 = 100;
+
+/// A page of retained Starts ordered by their original request ids.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunInventoryPage {
+    pub runs: Vec<Value>,
+    pub next_page: Option<String>,
+}
+
 impl Host {
     /// Limit outstanding Start attempts, including commit readback and attachment.
     /// At capacity, a new attempt returns `START_BUSY` before it opens a session.
@@ -691,6 +702,7 @@ impl Host {
         };
         inputs.verify()?;
         let pool = crate::sqlite::open_standalone(&data.join("engine.sqlite")).await?;
+        crate::sqlite::prepare_human_observation(&pool).await?;
         api::interrupt_previous_runs(&pool).await?;
         let engine = Engine::new();
         crate::agsdl_host_flow030::recover_pending_stops030(&engine, &pool).await?;
@@ -718,6 +730,19 @@ impl Host {
     ) -> Result<Prepared> {
         let inputs = self.policies.acquire().await?;
         let doc: Value = serde_json::from_str(inputs.opened.authored_json())?;
+        if !doc["contract"]
+            .as_str()
+            .is_some_and(argentic_core::supports_contract)
+        {
+            return Err(failure(
+                "UNSUPPORTED_EDITION",
+                "/contract",
+                &format!(
+                    "Standalone host accepts these AgSDL contracts: {}",
+                    argentic_core::SUPPORTED_CONTRACTS.join(", ")
+                ),
+            ));
+        }
         let registered = self.context.harnesses();
         let qualification = api::qualify_product_with_harnesses(
             &doc,
@@ -730,16 +755,6 @@ impl Host {
             return Err(inputs
                 .opened
                 .locate_error(failure(&d.code, &d.pointer, &d.message)));
-        }
-        if !doc["contract"]
-            .as_str()
-            .is_some_and(argentic_core::supports_contract)
-        {
-            return Err(failure(
-                "UNSUPPORTED_EDITION",
-                "/contract",
-                "Standalone host requires AgSDL 0.3.0 or 0.4.0",
-            ));
         }
         if api::declared_steps(&doc).any(|(_, step)| step["type"] == "call") {
             return Err(failure(
@@ -1147,12 +1162,49 @@ impl Host {
     }
     /// Captured source identities and receipts, including interrupted earlier runs.
     pub async fn runs(&self) -> Result<Vec<Value>> {
-        let rows: Vec<(String, String, bool)> = sqlx::query_as("SELECT s.receipt_json,s.capture_json,EXISTS(SELECT 1 FROM engine_flow030_interruptions i WHERE i.system_id=s.system_id) FROM engine_start030_requests s ORDER BY s.request_id")
-            .fetch_all(&self.pool).await?;
-        rows.into_iter().map(|(receipt,capture,interrupted)| {
-            let capture:StartCapture030=serde_json::from_str(&capture)?;
-            Ok(json!({"receipt":serde_json::from_str::<Value>(&receipt)?,"source":capture.source,"interrupted":interrupted}))
-        }).collect()
+        self.run_inventory(None, -1).await.map(|page| page.runs)
+    }
+
+    /// Fetch at most 100 retained Starts. Pass back `next_page` unchanged.
+    pub async fn runs_page(&self, after: Option<&str>) -> Result<RunInventoryPage> {
+        self.run_inventory(after, RUN_INVENTORY_PAGE_SIZE + 1).await
+    }
+
+    async fn run_inventory(&self, after: Option<&str>, limit: i64) -> Result<RunInventoryPage> {
+        let rows: Vec<(String, String, String, bool)> = sqlx::query_as(
+            "SELECT s.request_id,s.receipt_json,r.source_json,
+                EXISTS(SELECT 1 FROM engine_flow030_interruptions i WHERE i.system_id=s.system_id)
+             FROM engine_start030_requests s
+             JOIN engine_flow030_runs r USING(system_id,invocation_id)
+             WHERE s.request_id >= ? AND (? IS NULL OR s.request_id <> ?)
+             ORDER BY s.request_id LIMIT ?",
+        )
+        .bind(after.unwrap_or(""))
+        .bind(after)
+        .bind(after)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut next_page = None;
+        let len = if limit < 0 {
+            rows.len()
+        } else {
+            let len = rows.len().min(RUN_INVENTORY_PAGE_SIZE as usize);
+            if rows.len() > len {
+                next_page = Some(rows[len - 1].0.clone());
+            }
+            len
+        };
+        let runs = rows
+            .into_iter()
+            .take(len)
+            .map(|(_, receipt, source, interrupted)| {
+                let source: EngineSourceRevision = serde_json::from_str(&source)?;
+                let receipt: Value = serde_json::from_str(&receipt)?;
+                Ok(json!({"receipt":receipt,"source":source,"interrupted":interrupted}))
+            })
+            .collect::<Result<_>>()?;
+        Ok(RunInventoryPage { runs, next_page })
     }
     pub async fn projection(
         &self,
@@ -1204,6 +1256,18 @@ impl Host {
         self.shutdown_complete
             .store(true, std::sync::atomic::Ordering::SeqCst);
         Ok(())
+    }
+    /// Retire this host after losing its operator. The caller must have consent
+    /// to stop all of this process's runs, including Starts that finish committing.
+    pub async fn drain_on_disconnect(&self) -> Result<()> {
+        if !self
+            .shutdown_complete
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            let active = self.active_runs().await?;
+            self.shutdown(&active).await?;
+        }
+        self.close().await
     }
     /// Releases storage only after real retirement. Failure retains the host so
     /// the caller can inspect and retry instead of discarding physical owners.
@@ -1518,6 +1582,7 @@ mod tests {
         }
     }
     mod argentic_tests;
+    mod observation_benchmark;
 
     const WAIT: &str = r#"{"contract":"agsdl-0.3.0","id":"standalone","agents":{},"flow":{"entry":"wait","steps":{"wait":{"type":"approval","title":"Continue?","timeoutMs":86400000,"next":{"yes":[],"no":[]}}}}}"#;
     #[tokio::test]
@@ -1558,6 +1623,20 @@ mod tests {
             message_json: "{}".into(),
         })
     }
+
+    #[tokio::test]
+    async fn unsupported_edition_lists_every_contract_accepted_by_core() {
+        let fixture = Fixture::new(&WAIT.replace("agsdl-0.3.0", "agsdl-1.0.0"));
+        let host = fixture.open().await.unwrap();
+        let error = host.preflight(None, false).await.unwrap_err();
+        assert_eq!(error.code, "UNSUPPORTED_EDITION");
+        assert_eq!(error.pointer, "/contract");
+        for contract in argentic_core::SUPPORTED_CONTRACTS {
+            assert!(error.message.contains(contract), "{error:?}");
+        }
+        host.drain_on_disconnect().await.unwrap();
+    }
+
     #[tokio::test]
     async fn declared_input_is_checked_before_start_and_retained_in_the_plan() {
         let doc = json!({
@@ -1945,16 +2024,20 @@ mod tests {
                 result = &mut start => panic!("Start returned before {boundary}: {result:?}"),
             }
             drop(start);
+            let drain = host.drain_on_disconnect();
+            tokio::pin!(drain);
+            assert!(futures::poll!(&mut drain).is_pending(), "{boundary}");
             hook.release();
-            let approved = host.active_runs().await.unwrap();
-            assert_eq!(approved.len(), 1, "{boundary}");
-            tokio::time::timeout(std::time::Duration::from_secs(3), host.shutdown(&approved))
+            tokio::time::timeout(std::time::Duration::from_secs(3), drain)
                 .await
                 .unwrap_or_else(|_| {
                     panic!("shutdown waited on an orphaned reservation at {boundary}")
                 })
                 .unwrap();
-            host.close().await.unwrap();
+            let reopened = f.open().await.unwrap();
+            assert_eq!(reopened.runs().await.unwrap().len(), 1, "{boundary}");
+            assert!(reopened.active_runs().await.unwrap().is_empty());
+            reopened.drain_on_disconnect().await.unwrap();
         }
     }
 

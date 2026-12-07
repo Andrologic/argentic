@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Ctrl-C and Unix SIGTERM interrupt standalone commands and drain owned runs.
+  The host keeps Starts that are already committing under worker ownership.
+- Standalone startup lists the first 100 retained runs. The optional
+  `runs.page` request continues the inventory and the original `runs` request
+  still returns an array. Human and runtime inspection build only the
+  requested page. Replay database and WAL copies use a blocking worker.
+- Standalone preflight lists all accepted AgSDL document contracts in
+  `UNSUPPORTED_EDITION`. HOST.md records the format and executor matrix.
+
 - An Argentic agent whose visible text makes the work stop (for example
   `OUTPUT_LIMIT` when the work journal is full) now ends its provider attempt
   at once. The tool calls of that response no longer run.

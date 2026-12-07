@@ -234,6 +234,18 @@ fn phases_physical_barriers_groups_and_fifo_are_retained() {
     assert!(!p.groups[0].released);
     assert_eq!(p.paths[0].memberships[0].phase, "excluded");
     assert!(!serde_json::to_string(&p).unwrap().contains("PRIVATE_"));
+
+    let handoffs = Default::default();
+    let middle = project_runtime_page030(&plan, &state, &handoffs, 1, 4).unwrap();
+    assert_eq!(middle.instances, p.instances[1..]);
+    assert_eq!(middle.activations, p.activations);
+    assert_eq!(middle.groups, p.groups);
+    assert!(middle.paths.is_empty());
+    let last = project_runtime_page030(&plan, &state, &handoffs, 5, 4).unwrap();
+    assert!(last.instances.is_empty());
+    assert!(last.activations.is_empty());
+    assert!(last.groups.is_empty());
+    assert_eq!(last.paths, p.paths);
 }
 #[test]
 fn invalid_batch_reference_and_wrong_plan_are_rejected() {
