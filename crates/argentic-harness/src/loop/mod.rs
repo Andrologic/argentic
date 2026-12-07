@@ -533,8 +533,13 @@ impl Harness {
                     biased;
                     _ = cancel.cancelled() => {
                         let deadline = tokio::time::Instant::now() + grace;
-                        let forced = tokio::time::timeout_at(deadline, &mut future).await.is_err();
-                        (Err(Failure::Cancelled), Some(deadline), forced)
+                        let stopped = tokio::time::timeout_at(deadline, &mut future).await;
+                        let forced = stopped.is_err();
+                        let outcome = match stopped {
+                            Ok(Err(error @ Failure::Port(_))) => Err(error),
+                            _ => Err(Failure::Cancelled),
+                        };
+                        (outcome, Some(deadline), forced)
                     }
                     outcome = &mut future => (outcome, None, false),
                 }
@@ -570,8 +575,14 @@ impl Harness {
                 }
             }
             instance.persist_steer(&mut work.messages);
-            let outcome = if cancel.is_cancelled() {
-                Err(Failure::Cancelled)
+            let cancelled = cancel.is_cancelled();
+            let outcome = if cancelled {
+                match (outcome, steer_result) {
+                    (Err(error @ Failure::Port(_)), _) | (_, Err(error @ Failure::Port(_))) => {
+                        Err(error)
+                    }
+                    _ => Err(Failure::Cancelled),
+                }
             } else {
                 outcome.and_then(|outcome| steer_result.map(|()| outcome))
             };
@@ -593,7 +604,8 @@ impl Harness {
                 }
             }
             // Once a tool result is recorded, keep its batch paired in history.
-            if matches!(outcome, Err(Failure::Cancelled))
+            if cancelled
+                || matches!(outcome, Err(Failure::Cancelled))
                 || work.messages.len() > instance.history_end + 1
             {
                 instance.finish_interrupted_history(&mut work.messages);
@@ -896,8 +908,17 @@ impl Instance<'_> {
         // An admitted steer may request other tools. Otherwise, force the
         // result tool by name when armed. The HTTP layer applies the fallback
         // learned in this session and keeps the full tool list to restore.
+        let final_submission = work.submission_required
+            && !self.plan_locked
+            && self.harness.settings.force_submission_on_correction
+            && (turn == self.turn_limit
+                || self.budget()?.turns == 0
+                || self.delivery.remaining_attempts() == 1);
         let tool_choice = if index == 0
-            && self.force_submission
+            && (self.force_submission || final_submission)
+            // A tool-choice rejection refunds the work cap only. Keep the
+            // last shared wire attempt available for inference.
+            && self.delivery.remaining_run_attempts() > 1
             && self.tool_choice_rejected.load(Ordering::Relaxed) < 2
         {
             ToolChoice::Named(SUBMIT_RESULT)

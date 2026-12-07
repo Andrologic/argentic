@@ -87,6 +87,11 @@ pub(super) const RUNTIME_DIRS: &[&str] = &[
     "/lib64",
     "/usr/lib",
     "/usr/lib64",
+    "/usr/libexec",
+    "/usr/include",
+    "/usr/share/pkgconfig",
+    "/usr/share/locale",
+    "/usr/share/zoneinfo",
 ];
 #[cfg(target_os = "linux")]
 pub(super) const LOADER_CACHE: &str = "/etc/ld.so.cache";
@@ -99,7 +104,10 @@ const BASE_RUNTIME_FILES: &[(&str, bool)] = &[
     ("/etc/group", false),
 ];
 #[cfg(not(target_os = "macos"))]
-pub(super) const NETWORK_MOUNTS: &[(&str, bool)] = &[("/etc/ssl/certs", true)];
+pub(super) const NETWORK_MOUNTS: &[(&str, bool)] = &[
+    ("/etc/ssl/certs", true),
+    ("/usr/share/ca-certificates", true),
+];
 #[cfg(target_os = "macos")]
 pub(super) const RUNTIME_DIRS: &[&str] = &["/bin", "/usr/bin", "/usr/lib", "/System/Library"];
 // dyld reads the root directory entry during startup. Keep this a literal

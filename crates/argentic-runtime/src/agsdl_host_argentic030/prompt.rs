@@ -19,8 +19,10 @@ const BASE: &str = "You are a coding agent working on the current AgSDL mission.
 
 const PROJECT_FILES: [&str; 2] = ["AGENTS.md", "CLAUDE.md"];
 const MAX_PROJECT_FILE_BYTES: usize = 8192;
+const MAX_WORKSPACE_NAMES: usize = 12;
+const MAX_WORKSPACE_OVERVIEW_BYTES: usize = 256;
 
-fn path_effect(policies: &[Policy], action: Action, path: &Path, zone: Zone) -> Effect {
+pub(super) fn path_effect(policies: &[Policy], action: Action, path: &Path, zone: Zone) -> Effect {
     policies
         .iter()
         .map(|policy| policy.path_effect(action, path, zone))
@@ -67,10 +69,34 @@ pub(super) async fn project_instructions(
     None
 }
 
+pub(super) fn workspace_overview(names: &[String], credentials: &[&str]) -> String {
+    let mut names = names
+        .iter()
+        .filter(|name| !credentials.iter().any(|key| contains_credential(name, key)));
+    let mut overview = String::from("[");
+    for (index, name) in names.by_ref().enumerate() {
+        let quoted = json!(name).to_string();
+        // Reserve room for the closing bracket and the omission marker.
+        if index == MAX_WORKSPACE_NAMES
+            || overview.len() + quoted.len() + 6 > MAX_WORKSPACE_OVERVIEW_BYTES
+        {
+            overview.push_str("] …");
+            return overview;
+        }
+        if index > 0 {
+            overview.push(',');
+        }
+        overview.push_str(&quoted);
+    }
+    overview.push(']');
+    overview
+}
+
 pub(super) struct SystemPrompt<'a> {
     pub config: &'a ArgenticConfig030,
     pub instructions: &'a str,
     pub workspace: &'a Path,
+    pub workspace_overview: Option<&'a str>,
     pub extra_roots: &'a [PathBuf],
     pub policies: &'a [Policy],
     pub writes: bool,
@@ -115,12 +141,19 @@ impl SystemPrompt<'_> {
                 json!(path.to_string_lossy())
             );
         }
+        if let Some(overview) = self.workspace_overview {
+            let _ = writeln!(
+                prompt,
+                "- Root 0 visible entries at start (filenames only): {overview}"
+            );
+        }
         prompt.push_str("These decisions apply at the root path. Check path rules and live tool decisions for specific files. Use paths relative to the selected root, with . for its top directory. Use list or glob to locate files, grep with a regular expression, and read for UTF-8 text. Narrow large searches and use next_cursor to continue paged results.\n");
         if self.writes {
             prompt.push_str("Use edit for an exact, unique old_text match. Add surrounding context if it matches twice. Use apply_patch for patches and write to create or replace a file. Read targets before changing them and verify the result.\n");
         }
         if self.shell {
             prompt.push_str("The shell runs Bash in a staged workspace. Use it for targeted repository commands and tests. Output is capped and only authorized changes can be published.\n");
+            prompt.push_str("Use python3 for Python when installed.\n");
             if cfg!(target_os = "linux") {
                 prompt.push_str("The shell starts at /workspace. Additional roots are at /directories/<index>.\n");
             } else if cfg!(target_os = "macos") {
@@ -186,6 +219,7 @@ mod tests {
             config: &config,
             instructions: "Authored method",
             workspace: &workspace,
+            workspace_overview: Some(r#"["src"]"#),
             extra_roots: &extra_roots,
             policies: &[policy],
             writes: true,
@@ -208,6 +242,8 @@ mod tests {
             json!(extra_roots[0]),
         )));
         assert!(builtin.contains("Use the plan tool"));
+        assert!(builtin.contains(r#"Root 0 visible entries at start (filenames only): ["src"]"#));
+        assert!(builtin.contains("Use python3 for Python"));
         prompt.config = &host;
         let custom = prompt.render();
         assert!(custom.starts_with("Custom method\n\nHost guidance"));
@@ -269,6 +305,25 @@ mod tests {
                 assert_eq!(fallback, Some(("CLAUDE.md", format!("Secret: {KEY}"))));
             }
         }
+    }
+
+    #[test]
+    fn workspace_overview_quotes_and_caps_names_and_screens_credentials() {
+        let names = [
+            "quoted\nfile\"name".to_owned(),
+            "provider-key-hidden".to_owned(),
+        ];
+        assert_eq!(
+            workspace_overview(&names, &["provider-key-hidden"]),
+            r#"["quoted\nfile\"name"]"#
+        );
+        let many = (0..20).map(|i| format!("file-{i}")).collect::<Vec<_>>();
+        let preview = workspace_overview(&many, &[]);
+        assert!(preview.contains("file-11") && !preview.contains("file-12"));
+        assert!(preview.ends_with("] …"));
+        let long = vec!["é".repeat(125); 4];
+        let preview = workspace_overview(&long, &[]);
+        assert!(preview.len() <= MAX_WORKSPACE_OVERVIEW_BYTES && preview.ends_with("] …"));
     }
 
     #[cfg(unix)]

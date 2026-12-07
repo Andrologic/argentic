@@ -102,6 +102,7 @@ From the repository root, install the executable with
 validates the standalone revision, ledger and DDL and upgrades legacy files
 in a transaction. `standalone::Host` also owns the process lock and fences
 previous unfinished runs. See the [storage upgrade guide](HOST.md#upgrade-standalone-storage). Macro retains its own opening
-and migration path. Push and pull-request CI and manual `full` runs execute the
+and migration path. `api::interrupt_previous_runs` prepares the Argentic
+publication journal at startup for embedded hosts. Push and pull-request CI and manual `full` runs execute the
 standalone suites and build `argentic-host`. Manual `reader` runs exercise native
 content reads.
