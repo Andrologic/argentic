@@ -22,7 +22,9 @@ use super::{
 };
 
 pub(super) const MAX_EVENT_BYTES: usize = 1024 * 1024;
+const TRUNCATED_EVENT: &str = "Response ended in the middle of an SSE event";
 const MAX_RETRIES: u32 = 6;
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 const DEFAULT_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub(super) fn secret(value: &str) -> Result<HeaderValue, ProviderError> {
@@ -197,29 +199,57 @@ impl HttpStream {
             budget.check(&cancel)?;
             delivery.charge_attempt()?;
             delivery.report(DeliveryStatus::Uncertain);
-            let mut response = match budget.wait(&cancel, client.execute(wire)).await? {
-                Ok(response) => response,
-                Err(error) => {
-                    if error.is_connect() {
-                        if !uncertain_attempt {
-                            delivery.report(DeliveryStatus::NotDelivered);
+            let response = budget
+                .wait(
+                    &cancel,
+                    tokio::time::timeout(self.idle_timeout, client.execute(wire)),
+                )
+                .await?
+                .map_err(|_| {
+                    uncertain_attempt = true;
+                    (
+                        true,
+                        ProviderError::Transport(
+                            "No response headers before the idle timeout".into(),
+                        ),
+                    )
+                })
+                .and_then(|response| {
+                    response.map_err(|error| {
+                        if error.is_connect() {
+                            if !uncertain_attempt {
+                                delivery.report(DeliveryStatus::NotDelivered);
+                            }
+                        } else {
+                            uncertain_attempt = true;
                         }
-                    } else {
-                        uncertain_attempt = true;
-                    }
-                    if error.is_connect() || is_connection_loss(&error) {
+                        let retryable = error.is_connect() || is_connection_loss(&error);
+                        (retryable, transport(error))
+                    })
+                });
+            let mut response = match response {
+                Ok(response) => response,
+                Err((retryable, error)) => {
+                    if retryable {
                         if let Some(delay) = backoff(retries, None) {
                             budget.retry_wait(&cancel, delay).await?;
                             retries += 1;
                             continue;
                         }
                     }
-                    return Err(transport(error));
+                    return Err(error);
                 }
             };
             let status = response.status();
             let retry_after = response.headers().get(RETRY_AFTER).and_then(retry_delay);
-            let delay = backoff(retries, retry_after);
+            let retry_after_fits = || {
+                retry_after
+                    .is_none_or(|delay| delay <= MAX_RETRY_AFTER && delay < budget.remaining())
+            };
+            let retry_backoff = || {
+                backoff(retries, retry_after)
+                    .filter(|&delay| retry_after.is_none() || delay < budget.remaining())
+            };
             if status.is_success() {
                 delivery.report(DeliveryStatus::Accepted);
                 let mut output = Box::pin(decode::<E>(
@@ -241,7 +271,7 @@ impl HttpStream {
                     {
                         continue;
                     }
-                    if let Some(delay) = delay.filter(|_| error.retryable()) {
+                    if let Some(delay) = retry_backoff().filter(|_| error.retryable()) {
                         drop(output);
                         budget.retry_wait(&cancel, delay).await?;
                         retries += 1;
@@ -263,7 +293,9 @@ impl HttpStream {
             if !uncertain_attempt {
                 delivery.report(DeliveryStatus::NotDelivered);
             }
-            if matches!(status.as_u16(), 400 | 413 | 422 | 500) {
+            if matches!(status.as_u16(), 400 | 413 | 422)
+                || (status.as_u16() == 500 && retry_after_fits())
+            {
                 let message = if status.as_u16() == 500 {
                     // Some local servers use 500 for overflow. Don't let a
                     // stalled error body prevent a retry for an ordinary 500.
@@ -300,7 +332,7 @@ impl HttpStream {
                 }
             }
             if let Some(delay) =
-                delay.filter(|_| status.as_u16() == 429 || status.is_server_error())
+                retry_backoff().filter(|_| status.as_u16() == 429 || status.is_server_error())
             {
                 drop(response);
                 budget.retry_wait(&cancel, delay).await?;
@@ -309,14 +341,17 @@ impl HttpStream {
             }
             return Err(ProviderError::Http {
                 status: status.as_u16(),
-                message: "Provider refused the request".into(),
+                message: match retry_after {
+                    Some(delay) => format!("Provider refused the request (Retry-After: {delay:?})"),
+                    None => "Provider refused the request".into(),
+                },
             });
         }
     }
 }
 
 fn backoff(retries: u32, retry_after: Option<Duration>) -> Option<Duration> {
-    if retries >= MAX_RETRIES {
+    if retries >= MAX_RETRIES || retry_after.is_some_and(|delay| delay > MAX_RETRY_AFTER) {
         return None;
     }
     let base_ms = 500 * (1 << retries);
@@ -331,6 +366,11 @@ pub(super) trait Events: Default + Send + 'static {
     }
 
     fn frame(&mut self, data: &str, output: &mut VecDeque<Chunk>) -> Result<bool, DecodeError>;
+
+    fn can_finish_at_eof(&self) -> bool {
+        false
+    }
+
     fn end(
         &mut self,
         output: &mut VecDeque<Chunk>,
@@ -409,11 +449,13 @@ impl TurnBudget {
         cancel: &CancellationToken,
         delay: Duration,
     ) -> Result<(), ProviderError> {
-        let remaining = self
-            .deadline
-            .saturating_duration_since(tokio::time::Instant::now());
-        self.wait(cancel, tokio::time::sleep(delay.min(remaining)))
+        self.wait(cancel, tokio::time::sleep(delay.min(self.remaining())))
             .await
+    }
+
+    fn remaining(&self) -> Duration {
+        self.deadline
+            .saturating_duration_since(tokio::time::Instant::now())
     }
 }
 
@@ -523,6 +565,12 @@ fn is_context_message(message: &str) -> bool {
     ]
     .iter()
     .any(|phrase| message.contains(phrase))
+        || ((message.contains("max_tokens") || message.contains("max_completion_tokens"))
+            && message.contains("is too large:"))
+        || (message.contains("tokens in the completion")
+            && !["prompt", "messages", "input tokens"]
+                .iter()
+                .any(|phrase| message.contains(phrase)))
     {
         return false;
     }
@@ -725,16 +773,21 @@ impl Sse {
         Ok(())
     }
 
-    fn pending_event(&self) -> bool {
-        self.has_data
-            || self.line.starts_with(b"data:")
-            || b"data".starts_with(&self.line) && !self.line.is_empty()
+    fn finish(&mut self, events: &mut Vec<String>) -> Result<(), ProviderError> {
+        if std::str::from_utf8(&self.line).is_err_and(|error| error.error_len().is_none()) {
+            return Err(ProviderError::interrupted(TRUNCATED_EVENT));
+        }
+        self.line_end(events)?;
+        self.line_end(events)
     }
 }
 
 #[derive(Debug)]
 pub(super) enum DecodeError {
     Public(ProviderError),
+    InvalidSseJson {
+        truncated: bool,
+    },
     Remote {
         rejects_effort: bool,
         retryable: bool,
@@ -748,6 +801,12 @@ impl From<ProviderError> for DecodeError {
 }
 
 impl DecodeError {
+    pub(super) fn sse_json(error: serde_json::Error) -> Self {
+        Self::InvalidSseJson {
+            truncated: error.is_eof(),
+        }
+    }
+
     pub(super) fn remote(error: &Value) -> Self {
         if is_context_error(error) {
             return ProviderError::ContextWindowExceeded.into();
@@ -793,6 +852,7 @@ impl DecodeError {
                 ProviderError::Transport(message.into())
             }
             Self::Public(error) => error,
+            Self::InvalidSseJson { .. } => ProviderError::Invalid("Invalid SSE JSON".into()),
             Self::Remote {
                 retryable: true, ..
             } if started => ProviderError::interrupted("Provider reported a transient error"),
@@ -818,10 +878,7 @@ impl<E: Events> Decoder<E> {
         let mut frames = Vec::new();
         let framing = match bytes {
             Some(bytes) => self.sse.push(bytes, &mut frames),
-            None if self.sse.pending_event() => Err(ProviderError::interrupted(
-                "Response ended in the middle of an SSE event",
-            )),
-            None => Ok(()),
+            None => self.sse.finish(&mut frames),
         };
         for frame in frames {
             match self.assembled.frame(&frame, &mut self.output) {
@@ -830,6 +887,12 @@ impl<E: Events> Decoder<E> {
                     break;
                 }
                 Ok(false) => {}
+                Err(DecodeError::InvalidSseJson { truncated: true }) if bytes.is_none() => {
+                    if !self.assembled.can_finish_at_eof() {
+                        self.error = Some(ProviderError::interrupted(TRUNCATED_EVENT).into());
+                        return;
+                    }
+                }
                 Err(error) => {
                     // Earlier output still precedes this error if the server
                     // batched both frames in a single network chunk.
@@ -838,8 +901,12 @@ impl<E: Events> Decoder<E> {
                 }
             }
         }
-        if !self.ended {
-            if let Err(error) = framing {
+        if let Err(error) = framing {
+            let completed = self.ended
+                || (bytes.is_none()
+                    && self.assembled.can_finish_at_eof()
+                    && matches!(error, ProviderError::Interrupted { .. }));
+            if !completed {
                 self.error = Some(error.into());
                 return;
             }
@@ -886,7 +953,14 @@ fn decode<E: Events>(
                     return Ok(None);
                 }
 
-                let next = budget.chunk(&cancel, &mut response).await?;
+                let next = match budget.chunk(&cancel, &mut response).await {
+                    Err(ProviderError::Interrupted { .. })
+                        if state.assembled.can_finish_at_eof() =>
+                    {
+                        None
+                    }
+                    result => result?,
+                };
                 state.receive(next.as_ref().map(AsRef::as_ref), &model);
             }
         },
@@ -956,8 +1030,8 @@ pub(super) mod tests {
             for chunk in chunks {
                 assert!(sse.push(chunk, &mut events).is_ok());
             }
+            assert!(sse.finish(&mut events).is_ok());
             assert_eq!(events, ["café\n🍵", ""]);
-            assert!(!sse.pending_event());
         });
     }
 
@@ -970,8 +1044,23 @@ pub(super) mod tests {
             );
         }
         assert!(backoff(6, None).is_none());
-        let retry_after = Duration::from_secs(90);
+        let retry_after = Duration::from_secs(60);
         assert_eq!(backoff(0, Some(retry_after)), Some(retry_after));
+        assert!(backoff(0, Some(Duration::from_secs(90))).is_none());
+    }
+
+    #[test]
+    fn completion_token_limit_errors_do_not_signal_an_oversized_prompt() {
+        for message in [
+            "'max_tokens' or 'max_completion_tokens' is too large: 8192. This model's maximum context length is 4096 tokens.",
+            "This model's maximum context length is 4096 tokens. You requested 8192 tokens in the completion (max_tokens).",
+            "This model's maximum context length is 4096 tokens. You requested 8192 tokens in the completion.",
+        ] {
+            assert!(!is_context_message(message), "{message}");
+        }
+        assert!(is_context_message(
+            "This model's maximum context length is 4096 tokens. You requested 8192 tokens (5000 in the messages, 3192 in the completion)."
+        ));
     }
 
     #[test]

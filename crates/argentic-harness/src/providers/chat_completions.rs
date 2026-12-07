@@ -139,7 +139,7 @@ fn message_json(message: &Message, reasoning_replay: ReasoningReplay) -> Value {
             ..
         } => {
             let mut message = json!({"role":"assistant","content":text});
-            if let Some(field) = reasoning_replay.field() {
+            if let Some(field) = reasoning_replay.field().filter(|_| !reasoning.is_empty()) {
                 message[field] = json!(reasoning);
             }
             if !calls.is_empty() {
@@ -197,6 +197,7 @@ struct FunctionDelta {
 #[derive(Default)]
 struct Accumulator {
     calls: BTreeMap<u32, (String, String, String)>,
+    unindexed_positions: BTreeMap<u32, u32>,
     usage: Option<Usage>,
     finish: Option<Finish>,
     refused: bool,
@@ -205,6 +206,36 @@ struct Accumulator {
 }
 
 const SYNTHETIC_ID_PREFIX: &str = "call_argentic_";
+const MAX_TOOL_CALLS: u32 = 128;
+
+impl Accumulator {
+    fn unindexed_call(&mut self, position: u32, id: &str) -> u32 {
+        let current = self
+            .unindexed_positions
+            .get(&position)
+            .copied()
+            .unwrap_or(position);
+        if id.is_empty() || current >= MAX_TOOL_CALLS {
+            return current;
+        }
+        let existing = self.calls.iter().find(|(_, (seen, ..))| seen == id);
+        let index = if let Some((&index, _)) = existing {
+            index
+        } else if self
+            .calls
+            .get(&current)
+            .is_some_and(|(seen, ..)| !seen.is_empty())
+        {
+            (position..MAX_TOOL_CALLS)
+                .find(|index| !self.calls.contains_key(index))
+                .unwrap_or(MAX_TOOL_CALLS)
+        } else {
+            current
+        };
+        self.unindexed_positions.insert(position, index);
+        index
+    }
+}
 
 impl Events for Accumulator {
     fn for_messages(messages: &[Message]) -> Self {
@@ -227,8 +258,7 @@ impl Events for Accumulator {
         if data == "[DONE]" {
             return Ok(true);
         }
-        let frame: Frame = serde_json::from_str(data)
-            .map_err(|_| ProviderError::Invalid("Invalid SSE JSON".into()))?;
+        let frame: Frame = serde_json::from_str(data).map_err(DecodeError::sse_json)?;
         if let Some(error) = frame.error {
             return Err(DecodeError::remote(&error));
         }
@@ -261,8 +291,12 @@ impl Events for Accumulator {
                     output.push_back(Chunk::Reasoning(reasoning));
                 }
                 for (position, call) in delta.tool_calls.into_iter().flatten().enumerate() {
-                    let index = call.index.unwrap_or(position as u32);
-                    if index >= 128 || call.kind.as_deref().is_some_and(|kind| kind != "function") {
+                    let index = call.index.unwrap_or_else(|| {
+                        self.unindexed_call(position as u32, call.id.as_deref().unwrap_or_default())
+                    });
+                    if index >= MAX_TOOL_CALLS
+                        || call.kind.as_deref().is_some_and(|kind| kind != "function")
+                    {
                         return Err(ProviderError::Invalid(
                             "Unsupported tool call index or type".into(),
                         )
@@ -274,9 +308,11 @@ impl Events for Accumulator {
                         *id = value;
                     }
                     if let Some(function) = call.function {
-                        if let Some(value) = function.name.filter(|name| !name.is_empty()) {
-                            self.call_bytes = self.call_bytes - name.len() + value.len();
-                            *name = value;
+                        if let Some(part) = function.name {
+                            // Some servers repeat the full name they have assembled so far.
+                            let part = part.strip_prefix(name.as_str()).unwrap_or(&part);
+                            self.call_bytes += part.len();
+                            name.push_str(part);
                         }
                         if let Some(part) = function.arguments {
                             self.call_bytes += part.len();
@@ -312,6 +348,10 @@ impl Events for Accumulator {
             }
         }
         Ok(frame.done)
+    }
+
+    fn can_finish_at_eof(&self) -> bool {
+        self.finish.is_some()
     }
 
     fn end(
@@ -438,6 +478,73 @@ mod tests {
                 if usage.prompt_tokens == prompt_tokens && usage.cache_read_tokens == cached_tokens)
             );
         }
+    }
+
+    #[test]
+    fn unindexed_tool_calls_keep_distinct_ids_and_reuse_repeated_ids() {
+        let chunks = check_decoding_across_partitions::<Accumulator>(br#"data: {"choices":[{"delta":{"tool_calls":[{"id":"a","function":{"name":"read","arguments":"{}"}}]}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"id":"b","function":{"name":"grep","arguments":"{\"query\":"}}]}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"id":"b","function":{"name":"grep","arguments":"\"word\""}}]}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"}"}}]},"finish_reason":"tool_calls"}]}
+
+"#);
+        assert!(
+            matches!(chunks.as_slice(), [Chunk::ToolCall(a), Chunk::ToolCall(b), Chunk::End { finish: Finish::ToolCalls, .. }]
+            if a.id == "a" && a.name == "read" && a.arguments == "{}"
+            && b.id == "b" && b.name == "grep" && b.arguments == r#"{"query":"word"}"#)
+        );
+    }
+
+    #[test]
+    fn a_split_tool_name_is_joined_and_a_repeated_name_is_kept_once() {
+        let chunks = check_decoding_across_partitions::<Accumulator>(br#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"re"}}]}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"ad"}}]}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{}"}}]},"finish_reason":"tool_calls"}]}
+
+"#);
+        assert!(matches!(&chunks[0], Chunk::ToolCall(call) if call.name == "read"));
+        let repeated = check_decoding_across_partitions::<Accumulator>(include_bytes!(
+            "../../tests/fixtures/providers/lm-studio.sse"
+        ));
+        assert!(matches!(&repeated[1], Chunk::ToolCall(call) if call.name == "read"));
+    }
+
+    #[test]
+    fn chat_completes_at_eof_with_or_without_a_final_blank_line() {
+        const FINISH: &str =
+            r#"data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}"#;
+        const USAGE: &str = r#"data: {"usage":{"prompt_tokens":10,"completion_tokens":2}}"#;
+        for tail in ["[DONE]\n", "[DONE]", "{\"usage\":"] {
+            let bytes = format!("{FINISH}\n\ndata: {tail}");
+            let chunks = check_decoding_across_partitions::<Accumulator>(bytes.as_bytes());
+            assert_eq!(
+                chunks,
+                [
+                    Chunk::Text("ok".into()),
+                    Chunk::End {
+                        finish: Finish::Stop,
+                        usage: None,
+                    }
+                ]
+            );
+        }
+        let chunks = check_decoding_across_partitions::<Accumulator>(FINISH.as_bytes());
+        assert!(matches!(
+            chunks[1],
+            Chunk::End {
+                finish: Finish::Stop,
+                ..
+            }
+        ));
+        let bytes = format!("{FINISH}\n\n{USAGE}\n");
+        let chunks = check_decoding_across_partitions::<Accumulator>(bytes.as_bytes());
+        assert!(matches!(chunks[1], Chunk::End { usage: Some(usage), .. }
+            if usage.prompt_tokens == 10 && usage.completion_tokens == 2));
     }
 
     #[test]

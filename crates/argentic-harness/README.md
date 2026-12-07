@@ -105,14 +105,17 @@ thinking with tools. It defaults to `"off"`. `modelReasoningReplay` maps an exac
 entry in `models`, including its variant suffix, to an override. A model can
 override a provider-wide mode with `"off"`. [DeepSeek thinking mode](https://api-docs.deepseek.com/guides/thinking_mode/)
 
-Set `streamIdleTimeoutMs` on any provider to change the maximum wait between
-response body fragments. It defaults to 300,000 ms. `maxTurnMs` covers the
-whole turn, including initial connection, retries and stream reads. Before
-the first decoded chunk, transient HTTP 429 and 5xx responses, disconnects,
-idle timeouts and transient stream errors can be retried up to six times
-within that deadline and the request and response budgets. Exponential backoff
-starts at 500 ms with jitter and honors longer `Retry-After` delays. After the
-first chunk, the provider reports a retryable interruption to the loop.
+Set `streamIdleTimeoutMs` on any provider to change how long each request can
+wait for response headers or between response body fragments. It defaults to
+300,000 ms. `maxTurnMs` covers the whole turn, including initial connection,
+retries and stream reads. Before the first decoded chunk, transient HTTP 429
+and 5xx responses, disconnects, idle timeouts and transient stream errors can
+be retried up to six times within that deadline and the request and response
+budgets. Exponential backoff starts at 500 ms with jitter. A retry waits at
+least as long as the provider's `Retry-After` delay. If that delay exceeds
+60 seconds or would exhaust the remaining turn time, the provider returns the
+HTTP error with the delay. After the first chunk, an interruption can be
+retried by the loop.
 The Host remembers a provider's explicit effort rejection for the rest of the
 work attempt.
 

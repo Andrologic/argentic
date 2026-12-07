@@ -265,7 +265,7 @@ impl MessagesEvents {
 
 impl Events for MessagesEvents {
     fn frame(&mut self, data: &str, output: &mut VecDeque<Chunk>) -> Result<bool, DecodeError> {
-        let event: Value = serde_json::from_str(data).map_err(|_| invalid("Invalid SSE JSON"))?;
+        let event: Value = serde_json::from_str(data).map_err(DecodeError::sse_json)?;
         match wire_str(&event, "type")? {
             "message_start" => self.usage(&event["message"]["usage"]),
             "content_block_start" => {

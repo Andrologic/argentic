@@ -44,16 +44,28 @@ impl Drop for Mock {
 
 impl Mock {
     async fn start(replies: Vec<Reply>) -> Self {
-        type StateData = (Log, Arc<Mutex<VecDeque<Reply>>>);
+        Self::start_with_timeouts(replies, Duration::ZERO, None).await
+    }
+
+    async fn start_with_timeouts(
+        replies: Vec<Reply>,
+        first_header_delay: Duration,
+        idle_timeout: Option<Duration>,
+    ) -> Self {
+        type StateData = (Log, Arc<Mutex<VecDeque<Reply>>>, Duration);
         async fn reply(
-            State((requests, replies)): State<StateData>,
+            State((requests, replies, first_header_delay)): State<StateData>,
             Json(body): Json<Value>,
         ) -> Response {
-            requests
-                .lock()
-                .unwrap()
-                .push((tokio::time::Instant::now(), body));
+            let first = {
+                let mut requests = requests.lock().unwrap();
+                requests.push((tokio::time::Instant::now(), body));
+                requests.len() == 1
+            };
             let reply = replies.lock().unwrap().pop_front();
+            if first && !first_header_delay.is_zero() {
+                tokio::time::sleep(first_header_delay).await;
+            }
             let (status, retry_after, fragments) = reply.expect("unexpected HTTP request");
             let chunks = stream::iter(fragments).then(|fragment| async move {
                 tokio::task::yield_now().await;
@@ -79,7 +91,11 @@ impl Mock {
         let requests = Log::default();
         let app = Router::new()
             .route("/v1/chat/completions", post(reply))
-            .with_state((requests.clone(), Arc::new(Mutex::new(replies.into()))));
+            .with_state((
+                requests.clone(),
+                Arc::new(Mutex::new(replies.into())),
+                first_header_delay,
+            ));
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("binding the mock SSE server");
@@ -93,6 +109,10 @@ impl Mock {
             None,
         )
         .unwrap();
+        let client = match idle_timeout {
+            Some(timeout) => client.with_stream_idle_timeout(timeout),
+            None => client,
+        };
         Self {
             client: Arc::new(client),
             requests,
@@ -234,6 +254,57 @@ async fn retries_429_after_retry_after_and_transient_5xx() {
 }
 
 #[tokio::test]
+async fn retry_after_beyond_the_cap_or_turn_budget_preserves_the_http_error() {
+    for (retry_after, timeout) in [("3600", 7200), ("2", 1)] {
+        let mock = Mock::start(vec![(
+            StatusCode::TOO_MANY_REQUESTS,
+            Some(retry_after),
+            vec![],
+        )])
+        .await;
+        let request = mock.request_with_limits(
+            None,
+            TurnLimits {
+                timeout: Duration::from_secs(timeout),
+                ..TurnLimits::default()
+            },
+        );
+        let error = tokio::time::timeout(Duration::from_secs(3), request)
+            .await
+            .expect("an excessive Retry-After must fail immediately")
+            .unwrap_err();
+        assert!(
+            matches!(error, ProviderError::Http { status: 429, ref message }
+            if message.contains(&format!("Retry-After: {retry_after}s"))),
+            "{error}"
+        );
+        assert_eq!(mock.requests.lock().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn delayed_response_headers_trigger_a_retry_before_the_turn_deadline() {
+    let mock = Mock::start_with_timeouts(
+        vec![(StatusCode::OK, None, vec![STOP, b"\n"]); 2],
+        Duration::from_secs(10),
+        Some(Duration::from_millis(150)),
+    )
+    .await;
+    let chunks = mock
+        .request_with_limits(
+            None,
+            TurnLimits {
+                timeout: Duration::from_secs(3),
+                ..TurnLimits::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(&chunks[0], Chunk::Text(text) if text == "ok"));
+    assert_eq!(mock.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
 async fn a_truncated_stream_cannot_return_a_completed_tool_call() {
     let mock = Mock::start(vec![
         (StatusCode::OK, None, vec![
@@ -346,7 +417,7 @@ async fn comment_bytes_count_toward_the_turn_budget() {
 async fn turn_deadline_covers_retry_delays_and_keepalive_bodies() {
     let mock = Mock::start(vec![(
         StatusCode::TOO_MANY_REQUESTS,
-        Some("2"),
+        None,
         vec![b"retry later"],
     )])
     .await;

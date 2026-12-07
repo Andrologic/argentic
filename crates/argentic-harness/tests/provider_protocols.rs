@@ -576,6 +576,14 @@ async fn chat_replays_the_configured_reasoning_field() {
                 call_id: call.id.clone(),
                 content: "memo".into(),
             });
+            if history.len() == 3 {
+                history.push(Message::Assistant {
+                    text: "The memo is ready.".into(),
+                    reasoning: String::new(),
+                    calls: vec![],
+                    replay: None,
+                });
+            }
         }
         let requests = mock.requests.lock().unwrap();
         let assistant = &requests[1].1["messages"][1];
@@ -584,6 +592,7 @@ async fn chat_replays_the_configured_reasoning_field() {
                 assistant[key].as_str(),
                 (field == Some(key)).then_some("Lire le mémo.")
             );
+            assert!(requests[1].1["messages"][3].get(key).is_none());
         }
         assert_eq!(assistant["tool_calls"][0]["id"], "call_argentic_0");
         assert_eq!(
@@ -591,7 +600,7 @@ async fn chat_replays_the_configured_reasoning_field() {
             "call_argentic_0"
         );
         assert!(
-            matches!(&history[4], Message::Tool { call_id, .. } if call_id == "call_argentic_0_1")
+            matches!(&history[5], Message::Tool { call_id, .. } if call_id == "call_argentic_0_1")
         );
     }
 }
