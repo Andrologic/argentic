@@ -461,7 +461,7 @@ impl AgentExecutor030 for Executor {
             shell,
             &pointer,
         )?;
-        let contract: Value = serde_json::from_str(work.contract_json())?;
+        let contract: Value = argentic_core::durable_json::value(work.contract_json())?;
         AttestedWorkPolicy030::new(
             work,
             ADAPTER,
@@ -589,7 +589,7 @@ impl Executor {
             .map(port::prompt_text)
             .transpose()?
             .unwrap_or_default();
-        let contract: Value = serde_json::from_str(&captured_work_contract030(
+        let contract: Value = argentic_core::durable_json::value(&captured_work_contract030(
             &CapturedWorkPlan030 {
                 system_start_id: &work.capture.identity.system_start_id,
                 source: &work.capture.source,

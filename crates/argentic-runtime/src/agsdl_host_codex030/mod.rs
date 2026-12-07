@@ -17,7 +17,7 @@ pub(crate) fn output_schema030() -> Value {
 
 /// Expose the result tool's public arguments, not the host's controller state.
 fn result_instructions030(contract_json: &str) -> HostResult<String> {
-    let contract: Value = serde_json::from_str(contract_json)?;
+    let contract: Value = argentic_core::durable_json::value(contract_json)?;
     let agent: Value =
         argentic_core::durable_json::value(required(&contract, "agentJson")?.as_str())?;
     let requirements = json!({

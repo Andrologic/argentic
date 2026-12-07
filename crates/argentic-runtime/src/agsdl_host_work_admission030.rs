@@ -76,7 +76,7 @@ impl AttestedWorkPolicy030 {
         let work = &prepared.work;
         let registry: serde_json::Value = serde_json::from_str(&work.registry_json)?;
         qualified_observation030(&registry, &work.agent, &work.agent_harness, adapter_id)?;
-        let contract: serde_json::Value = serde_json::from_str(&work.inputs.contract_json)?;
+        let contract = argentic_core::durable_json::value(&work.inputs.contract_json)?;
         if (contract["planFirst"] == "ask") != enforce_plan_lock {
             return Err(failure(
                 "HARNESS_CAPABILITY",
@@ -176,7 +176,7 @@ impl AttestedWorkPolicy030 {
                     && entry.get("qualified").and_then(serde_json::Value::as_bool) == Some(true)
             })
             .count();
-        let contract: serde_json::Value = serde_json::from_str(&work.inputs.contract_json)?;
+        let contract = argentic_core::durable_json::value(&work.inputs.contract_json)?;
         if work.agent_harness != "example"
             || matches != 1
             || contract.get("completionCheck") != Some(&serde_json::Value::Null)

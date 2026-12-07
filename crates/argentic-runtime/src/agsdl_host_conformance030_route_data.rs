@@ -19,10 +19,11 @@ pub(super) fn operation(raw_job: &str) -> String {
     match input["operation"].as_str() {
         Some("humanClock") => "humanClock".into(),
         Some("prepare") => {
-            let step: Value = serde_json::from_str(input["stepJson"].as_str().unwrap()).unwrap();
+            let step =
+                argentic_core::durable_json::object(input["stepJson"].as_str().unwrap()).unwrap();
             format!(
                 "prepare.{}",
-                if step.as_object().unwrap().contains_key("command") {
+                if step.contains_key("command") {
                     "command"
                 } else {
                     "mcp"

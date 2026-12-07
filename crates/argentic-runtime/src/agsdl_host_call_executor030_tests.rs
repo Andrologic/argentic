@@ -332,7 +332,7 @@ async fn native_stdio_mcp_preserves_structured_error_result_and_operands() {
     // stdio server. No model-side result shortcuts or global MCP clients.
     let server = r#"while IFS= read -r line; do case "$line" in *'"method":"initialize"'*) printf '%s\n' '{"jsonrpc":"2.0","id":"1","result":{"protocolVersion":"2025-11-25","capabilities":{},"serverInfo":{"name":"fixture","version":"1"}}}' ;; *'"method":"tools/call"'*) case "$line" in *'9007199254740993'*) printf '%s\n' '{"jsonrpc":"2.0","id":"2","result":{"content":[{"type":"text","text":"failed check"}],"structuredContent":{"n":9007199254740993},"isError":true}}' ;; *) exit 12 ;; esac ;; esac; done"#;
     let mut doc = document(
-        json!({"type":"call","mcp":{"server":"local","tool":"check"},"arguments":{"n":{"value":9007199254740993u64}},"next":{"passed":[],"failed":"after"}}),
+        json!({"type":"call","mcp":{"server":"local","tool":"check"},"arguments":{"n":{"value":{"$serde_json::private::RawValue":9007199254740993u64}}},"next":{"passed":[],"failed":"after"}}),
     );
     doc["mcpServers"] = json!({"local":{"command":["/bin/sh","-c",server]}});
     doc["flow"]["steps"]["after"] = json!({"type":"call","command":"printf after"});
@@ -1200,8 +1200,12 @@ async fn native_remote_mcp_routes_safe_budget_expiration_and_honors_authored_tim
                 axum::serve(listener, app).await.unwrap();
             }
         });
-        let mut step =
-            json!({"type":"call","mcp":{"server":"first","tool":"check"},"onError":"after"});
+        let mut step = json!({
+            "type":"call",
+            "mcp":{"server":"first","tool":"check"},
+            "arguments":{"n":{"value":{"$serde_json::private::RawValue":1}}},
+            "onError":"after"
+        });
         if let Some(authored) = authored {
             step["timeoutMs"] = json!(authored);
         }

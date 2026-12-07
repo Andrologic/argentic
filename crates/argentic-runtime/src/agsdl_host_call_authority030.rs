@@ -106,7 +106,7 @@ impl CallAuthority030 for NativeCallAuthority030<'_> {
             {
                 return Ok(());
             }
-            let step: serde_json::Value = serde_json::from_str(declaration)?;
+            let step = argentic_core::durable_json::value(declaration)?;
             let document: serde_json::Value =
                 argentic_core::durable_json::value(&capture.authored_source)?;
             if crate::agsdl_host_qualification030::product_diagnostic030(

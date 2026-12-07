@@ -202,7 +202,7 @@ impl Fixture {
         Self::new_with_project(raw, memory, None).await
     }
     async fn new_with_project(raw: &str, memory: bool, project: Option<&std::path::Path>) -> Self {
-        let fixture: Value = serde_json::from_str(raw).unwrap();
+        let fixture = argentic_core::durable_json::value(raw).unwrap();
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let workspace = root.join("workspace");
@@ -212,8 +212,7 @@ impl Fixture {
         let (config, policy) = crate::test_context::context_with_policy(root.join("config"));
         policy.workspace().await;
         // Read exact source text from the fixture, preserving numeric tokens.
-        let fields: BTreeMap<String, Box<serde_json::value::RawValue>> =
-            serde_json::from_str(raw).unwrap();
+        let fields = argentic_core::durable_json::object(raw).unwrap();
         let opened = project.map(|path| crate::source::OpenedSource::open_path(path).unwrap());
         let authored = match &opened {
             Some(source) => source.authored_json().to_owned(),
@@ -221,7 +220,7 @@ impl Fixture {
                 .unwrap()
                 .to_owned(),
         };
-        let document: Value = serde_json::from_str(&authored).unwrap();
+        let document = argentic_core::durable_json::value(&authored).unwrap();
         let source = json!({"owner":{"projectId":"project","planId":"source","branch":"develop"},"revision":"1","sourceSha256":format!("{:x}",Sha256::digest(authored.as_bytes()))});
         let mut scope = json!({"projectId":"project","root":workspace,"rootIdentity":crate::content_io::admitted::workspace_root_identity(&workspace).unwrap().observation_key().unwrap(),"sourceOwner":source["owner"]});
         if let Some(opened) = opened {
