@@ -10,6 +10,8 @@ pub use shell::{
 };
 
 mod confined;
+mod edit;
+mod ignore;
 mod output;
 mod submission;
 pub(crate) use output::PublicationReportStore;
@@ -18,6 +20,7 @@ pub use output::{
 };
 
 use std::{
+    fmt::Write as _,
     io::{self, Read},
     panic::AssertUnwindSafe,
     path::{Component, Path, PathBuf},
@@ -34,7 +37,7 @@ use serde_json::{json, Value};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::{
-    policy::{slash_path, Action, Effect, PathGlob, Policy, ReadPolicy, Zone},
+    policy::{slash_path, Action, Effect, Policy, ReadPolicy, Zone},
     providers::{ToolCall, ToolDefinition},
 };
 
@@ -119,44 +122,54 @@ impl Toolbox {
     pub fn new(submission_schema: Value) -> Result<Self, String> {
         let submission =
             jsonschema::validator_for(&submission_schema).map_err(|e| e.to_string())?;
-        let mut definitions = Vec::new();
-        for (name, description, required) in [
-            (
+        let mut definitions = vec![
+            file_tool(
                 "read",
-                "Read a UTF-8 file relative to the selected workspace root.",
-                vec!["path"],
-            ),
-            (
-                "list",
-                "List the readable entries of a workspace directory.",
-                vec![],
-            ),
-            (
-                "glob",
-                "Find readable paths matching a glob relative to the selected directory.",
-                vec!["pattern"],
-            ),
-            (
-                "grep",
-                "Search readable UTF-8 files for a regular expression.",
-                vec!["pattern"],
-            ),
-        ] {
-            definitions.push(ToolDefinition {
-                name: name.into(),
-                description: description.into(),
-                parameters: json!({
-                    "type": "object", "required": required, "additionalProperties": false,
-                    "properties": {
-                        "path": {"type":"string"},
-                        "root": {"type":"integer","minimum":0},
-                        "pattern": {"type":"string"},
-                        "cursor": {"type":"string"},
-                        "limit": {"type":"integer","minimum":1,"maximum":2000}
-                    }
+                "Read UTF-8 text up to 8 MiB.",
+                &["path"],
+                json!({
+                    "path": {"type":"string","description":"Root-relative file."},
+                    "offset": {"type":"integer","minimum":1,"description":"First line (1 by default)."},
+                    "line_numbers": {"type":"boolean","description":"Prefix line numbers (default true)."}
                 }),
-            });
-        }
+                true,
+            ),
+            file_tool(
+                "list",
+                "List immediate readable entries.",
+                &[],
+                directory_properties(),
+                true,
+            ),
+            file_tool(
+                "glob",
+                r"Find paths with *, **, ?, [classes] and {alternates}. Use / between directories and \ to escape.",
+                &["pattern"],
+                with_properties(
+                    directory_properties(),
+                    json!({
+                        "pattern": {"type":"string","description":"Path-relative glob, e.g. **/*.rs."}
+                    }),
+                ),
+                true,
+            ),
+            file_tool(
+                "grep",
+                "Find UTF-8 lines by regex. Returns path:line:text.",
+                &["pattern"],
+                with_properties(
+                    directory_properties(),
+                    json!({
+                        "pattern": {"type":"string","description":"Rust regex, per line."},
+                        "include": {"type":"string","description":"Glob on basename or relative path if it contains /."},
+                        "exclude": {"type":"string","description":"Same glob syntax as include. Overrides include."},
+                        "ignore_case": {"type":"boolean"},
+                        "context": {"type":"integer","minimum":0,"maximum":20,"description":"Lines on each side."}
+                    }),
+                ),
+                true,
+            ),
+        ];
         definitions.push(ToolDefinition {
             name: SUBMIT_RESULT.into(),
             description:
@@ -173,20 +186,37 @@ impl Toolbox {
 
     pub fn with_writes(mut self) -> Self {
         self.writes = true;
-        for (name, description, required, mut properties) in [
-            ("write", "Create or atomically replace a workspace file. Creates missing parent directories when permitted.",
-                json!(["path","content"]), json!({"path":{"type":"string"},"content":{"type":"string"}})),
-            ("edit", "Replace one exact match in a workspace file, or all matches when requested.",
-                json!(["path","old_text","new_text"]), json!({"path":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"},"replace_all":{"type":"boolean"}})),
-            ("apply_patch", "Apply a patch with Begin Patch and End Patch markers and Add File, Update File, Move to, or Delete File sections.",
-                json!(["patch_text"]), json!({"patch_text":{"type":"string"}})),
-        ] {
-            properties["root"] = json!({"type":"integer","minimum":0});
-            Arc::make_mut(&mut self.definitions).push(ToolDefinition {
-                name: name.into(), description: description.into(),
-                parameters: json!({"type":"object","required":required,"properties":properties,"additionalProperties":false}),
-            });
-        }
+        Arc::make_mut(&mut self.definitions).extend([
+            file_tool(
+                "write",
+                "Create or atomically replace a workspace file. Creates missing parent directories when permitted.",
+                &["path", "content"],
+                json!({
+                    "path": {"type":"string"},
+                    "content": {"type":"string"}
+                }),
+                false,
+            ),
+            file_tool(
+                "edit",
+                "Replace text in a UTF-8 file. If exact matching fails, try unique whole lines with different edge whitespace.",
+                &["path", "old_text", "new_text"],
+                json!({
+                    "path": {"type":"string"},
+                    "old_text": {"type":"string","description":"Text without read's line prefixes."},
+                    "new_text": {"type":"string"},
+                    "replace_all": {"type":"boolean","description":"Replace all exact matches."}
+                }),
+                false,
+            ),
+            file_tool(
+                "apply_patch",
+                "Apply a patch with Begin Patch and End Patch markers and Add File, Update File, Move to, or Delete File sections.",
+                &["patch_text"],
+                json!({"patch_text":{"type":"string"}}),
+                false,
+            ),
+        ]);
         self
     }
 
@@ -203,6 +233,39 @@ impl Toolbox {
                 "properties":{"command":{"type":"string"},"timeout_ms":{"type":"integer","minimum":1,"maximum":300000}}}),
         });
         self
+    }
+}
+
+fn directory_properties() -> Value {
+    json!({
+        "path": {"type":"string","description":"Root-relative directory (default .)."},
+        "include_ignored": {"type":"boolean","description":"Include ignored and hidden paths and generated directories."}
+    })
+}
+
+fn with_properties(mut properties: Value, extra: Value) -> Value {
+    if let (Some(properties), Value::Object(extra)) = (properties.as_object_mut(), extra) {
+        properties.extend(extra);
+    }
+    properties
+}
+
+fn file_tool(
+    name: &str,
+    description: &str,
+    required: &[&str],
+    mut properties: Value,
+    paginated: bool,
+) -> ToolDefinition {
+    properties["root"] = json!({"type":"integer","minimum":0,"default":0});
+    if paginated {
+        properties["cursor"] = json!({"type":"string","description":"Same query's next_cursor."});
+        properties["limit"] = json!({"type":"integer","minimum":1,"maximum":2000});
+    }
+    ToolDefinition {
+        name: name.into(),
+        description: description.into(),
+        parameters: json!({"type":"object","required":required,"properties":properties,"additionalProperties":false}),
     }
 }
 
@@ -476,6 +539,10 @@ impl Registry {
         if private_project_path(&root.path, path) {
             return Effect::Deny;
         }
+        self.captured_path_effect(action, path)
+    }
+
+    fn captured_path_effect(&self, action: Action, path: &Path) -> Effect {
         let zone = self.base_zone(path);
         self.policy
             .iter()
@@ -824,46 +891,81 @@ impl Registry {
         output: &ToolOutput,
     ) -> Result<Page, String> {
         let root = &self.roots[args.root];
-        let raw_path = args.path.as_deref().unwrap_or(".");
-        let text = match call.name.as_str() {
-            "read" if args.path.is_some() => self
-                .read_one(root, path, cancel, &mut 0, usize::MAX)
-                .map(|text| text.replace("\r\n", "\n")),
-            "list" => self.scan(root, path, Search::List, cancel, policy),
-            "glob" => {
-                let pattern = args.pattern.as_deref().ok_or("glob requires pattern")?;
-                let glob = PathGlob::compile(pattern).map_err(|e| e.to_string())?;
-                self.scan(root, path, Search::Glob(glob), cancel, policy)
+        let scope = json!([
+            call.name,
+            args.root,
+            args.path,
+            args.pattern,
+            args.include_ignored,
+            args.include,
+            args.exclude,
+            args.ignore_case,
+            args.context,
+            args.offset,
+            args.line_numbers
+        ])
+        .to_string();
+        let (text, numbers, notice) = if call.name == "read" {
+            if args.path.is_none() {
+                return Err("read requires path".into());
             }
-            "grep" => {
-                let pattern = args
-                    .pattern
-                    .as_deref()
-                    .filter(|pattern| !pattern.is_empty())
-                    .ok_or("grep requires a nonempty pattern")?;
-                let pattern = regex::Regex::new(pattern).map_err(|e| e.to_string())?;
-                self.scan(root, path, Search::Grep(pattern), cancel, policy)
+            let offset = args.offset.unwrap_or(1);
+            if offset == 0 {
+                return Err("read offset starts at 1".into());
             }
-            _ => return Err("Unknown read tool or missing arguments".into()),
-        }
-        .map_err(|e| e.to_string())?;
-        let scope = json!([call.name, args.root, raw_path, args.pattern]).to_string();
-        check_cancel(cancel).map_err(|e| e.to_string())?;
+            let file = confined::file(&root.directory, path).map_err(|error| error.to_string())?;
+            match self
+                .read_open_file(root, path, file, cancel, &mut 0, usize::MAX)
+                .map_err(|error| error.to_string())?
+            {
+                TextFile::Text(text, capped) => {
+                    let start = if offset == 1 {
+                        0
+                    } else {
+                        text.match_indices('\n')
+                            .nth(offset - 2)
+                            .map_or(text.len(), |(index, _)| index + 1)
+                    };
+                    let notice = if capped && start == text.len() && offset > 1 {
+                        "[Read offset is past the 8 MiB file limit.]"
+                    } else if capped {
+                        "[Read truncated at the 8 MiB file limit.]"
+                    } else if start == text.len() && offset > 1 {
+                        "[Read offset is past the end of the file.]"
+                    } else {
+                        ""
+                    };
+                    (
+                        text[start..].replace("\r\n", "\n"),
+                        args.line_numbers.unwrap_or(true).then_some(offset),
+                        notice.into(),
+                    )
+                }
+                TextFile::Image => (
+                    "[Image file. Read only displays UTF-8 text.]".into(),
+                    None,
+                    String::new(),
+                ),
+                TextFile::Binary => (
+                    "[Binary or non-UTF-8 file. Read only displays UTF-8 text.]".into(),
+                    None,
+                    String::new(),
+                ),
+                TextFile::TooLarge | TextFile::ScanLimit => {
+                    unreachable!("read does not use a search budget")
+                }
+            }
+        } else {
+            let search = Search::compile(&call.name, &args)?;
+            let scan = self
+                .scan(root, path, &search, args.include_ignored, cancel, policy)
+                .map_err(|error| error.to_string())?;
+            (scan.text, None, scan.notice)
+        };
+        check_cancel(cancel).map_err(|error| error.to_string())?;
         output
-            .paginate(&text, &scope, args.cursor.as_deref(), args.limit)
-            .map_err(|e| e.to_string())
-    }
-
-    fn read_one(
-        &self,
-        root: &Root,
-        path: &Path,
-        cancel: &CancellationToken,
-        bytes_read: &mut usize,
-        limit: usize,
-    ) -> io::Result<String> {
-        let file = confined::file(&root.directory, path)?;
-        self.read_open_file(root, path, file, cancel, bytes_read, limit)
+            .paginate_file(&text, &scope, &args, numbers, &notice)
+            .map_err(|error| error.to_string())
     }
 
     fn read_open_file(
@@ -874,9 +976,9 @@ impl Registry {
         cancel: &CancellationToken,
         bytes_read: &mut usize,
         limit: usize,
-    ) -> io::Result<String> {
+    ) -> io::Result<TextFile> {
         root.verify_location(path, confined::location(&file)?)?;
-        let text = bounded_file_text(&mut file, cancel, bytes_read, limit)?;
+        let text = probe_text(&mut file, cancel, bytes_read, limit)?;
         root.verify_location(path, confined::location(&file)?)?;
         Ok(text)
     }
@@ -885,44 +987,53 @@ impl Registry {
         &self,
         root: &Root,
         path: &Path,
-        search: Search,
+        search: &Search,
+        include_ignored: bool,
         cancel: &CancellationToken,
         policy: &DispatchPolicy,
-    ) -> io::Result<String> {
+    ) -> io::Result<ScanResult> {
         let directory = confined::directory(&root.directory, path)?;
         root.verify_location(path, confined::location(&directory)?)?;
         let mut stack = vec![(path.to_path_buf(), directory.entries()?, directory)];
-        let mut records = Vec::new();
+        let mut ignore_files = ignore::IgnoreFiles::new(self, root, policy, cancel);
+        let mut rules = Vec::new();
+        if !include_ignored {
+            // Explicit search roots start their own ignore scope.
+            rules.push(ignore_files.load(path, None)?);
+        }
+        let recursive = !matches!(search, Search::List);
+        let mut results = ScanResults::default();
         let mut entries = 0;
         let mut bytes_read = 0;
-        let mut output_bytes = 0;
-        loop {
-            let depth = stack.len();
-            let Some((parent, iter, directory)) = stack.last_mut() else {
-                break;
-            };
+        let mut oversized = 0;
+        let mut deep = 0;
+        let mut generated = SkippedPaths::default();
+        let mut stopped = None;
+        while let Some((parent, iter, directory)) = stack.last_mut() {
             check_cancel(cancel)?;
             let entry = iter.next();
             root.verify_location(parent, confined::location(directory)?)?;
             let Some(entry) = entry else {
                 stack.pop();
+                rules.pop();
                 continue;
             };
             entries += 1;
             if entries > MAX_ENTRIES {
-                return Err(io::Error::other(
-                    "Search entry budget exceeded. Select a narrower directory",
-                ));
+                stopped = Some(("20,000-entry scan limit", "entry"));
+                break;
             }
             let entry = entry?;
             let name = entry.file_name();
-            let Some(name) = name.to_str().and_then(|name| relative_path(name).ok()) else {
+            let Some(name) = name.to_str() else {
                 continue;
             };
-            let child = parent.join(&name);
-            if self.live_path_effect(policy, root, Action::Read, &root.path.join(&child))
-                != Effect::Allow
-            {
+            let Ok(component) = relative_path(name) else {
+                continue;
+            };
+            let child = parent.join(component);
+            let absolute = root.path.join(&child);
+            if self.live_path_effect(policy, root, Action::Read, &absolute) != Effect::Allow {
                 continue;
             }
             let kind = entry.file_type()?;
@@ -930,66 +1041,171 @@ impl Registry {
             if !kind.is_file() && !kind.is_dir() {
                 continue;
             }
-            let Some(display) = slash_path(&child) else {
-                continue;
-            };
+            if !include_ignored {
+                if recursive && kind.is_dir() && ignore_files.generated_directory(&child, name) {
+                    generated.record(&child);
+                    continue;
+                }
+                let hidden = recursive && name.starts_with('.');
+                match ignore_files.ignored(&rules, &absolute, kind.is_dir(), hidden) {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(limit) => {
+                        let reason = match limit {
+                            ignore::MatchLimit::Work => "ignore rule matching work budget",
+                            ignore::MatchLimit::Time => "5-second ignore rule matching backstop",
+                        };
+                        stopped = Some((reason, "entry"));
+                        break;
+                    }
+                }
+            }
+            let display = slash_path(&child).ok_or_else(denied)?;
             let relative = child
                 .strip_prefix(path)
                 .ok()
                 .and_then(slash_path)
                 .ok_or_else(denied)?;
-            match &search {
-                Search::List => records.push((display, 0, String::new())),
+            let output_fits = match search {
+                Search::List => results.push(&display, 0, "", false),
                 Search::Glob(glob) if glob.matches(&relative) => {
-                    records.push((display, 0, String::new()))
+                    results.push(&display, 0, "", false)
                 }
-                Search::Grep(pattern) if kind.is_file() => {
-                    let content =
-                        self.read_one(root, &child, cancel, &mut bytes_read, MAX_SCAN_BYTES);
-                    if bytes_read > MAX_SCAN_BYTES {
-                        return Err(scan_budget_exceeded());
-                    }
-                    let Ok(content) = content else {
+                Search::Grep(grep) if kind.is_file() && grep.includes(&relative, name) => {
+                    let Ok(file) = confined::file(&root.directory, &child) else {
                         continue;
                     };
-                    for (index, line) in content.lines().enumerate() {
-                        check_cancel(cancel)?;
-                        if pattern.is_match(line) {
-                            output_bytes += display.len() + line.len() + 24;
-                            if output_bytes > MAX_FILE_BYTES || records.len() >= MAX_ENTRIES {
-                                return Err(io::Error::other(
-                                    "Search output budget exceeded. Narrow the pattern",
-                                ));
-                            }
-                            records.push((display.clone(), index + 1, line.into()));
+                    match self.read_open_file(
+                        root,
+                        &child,
+                        file,
+                        cancel,
+                        &mut bytes_read,
+                        MAX_SCAN_BYTES,
+                    ) {
+                        Ok(TextFile::Text(text, false)) => {
+                            grep.collect(&text, &display, &mut results, cancel)?
                         }
+                        Ok(TextFile::ScanLimit) => {
+                            stopped = Some(("64 MiB scan limit", "file"));
+                            break;
+                        }
+                        Ok(TextFile::TooLarge | TextFile::Text(_, true)) => {
+                            oversized += 1;
+                            true
+                        }
+                        Err(_) => {
+                            check_cancel(cancel)?;
+                            true
+                        }
+                        Ok(TextFile::Binary | TextFile::Image) => true,
                     }
                 }
-                _ => {}
+                _ => true,
+            };
+            if !output_fits {
+                stopped = Some(("search result limit (20,000 lines or 8 MiB)", "result line"));
+                break;
             }
-            if kind.is_dir() && !matches!(search, Search::List) {
-                if depth > MAX_DEPTH {
-                    return Err(io::Error::other("Search depth budget exceeded"));
-                }
-                if let Ok(dir) = confined::directory(&root.directory, &child) {
+            if kind.is_dir() && recursive {
+                if stack.len() > MAX_DEPTH {
+                    deep += 1;
+                } else if let Ok(dir) = confined::directory(&root.directory, &child) {
                     root.verify_location(&child, confined::location(&dir)?)?;
+                    if !include_ignored {
+                        rules.push(ignore_files.load(&child, rules.last())?);
+                    }
                     stack.push((child, dir.entries()?, dir));
                 }
             }
         }
-        records.sort_unstable();
-        let mut text = String::new();
-        for (path, line, content) in records {
-            check_cancel(cancel)?;
-            use std::fmt::Write;
-            let formatted = if line == 0 {
-                writeln!(text, "{path}")
-            } else {
-                writeln!(text, "{path}:{line}:{content}")
-            };
-            formatted.map_err(io::Error::other)?;
+        let mut reasons = Vec::new();
+        if let Some((reason, item)) = stopped {
+            reasons.push(format!(
+                "{reason} reached, at least 1 additional {item} skipped"
+            ));
         }
-        Ok(text)
+        if oversized > 0 {
+            reasons.push(format!("{oversized} file(s) over 8 MiB skipped"));
+        }
+        if deep > 0 {
+            reasons.push(format!(
+                "{deep} subtree(s) beyond depth {MAX_DEPTH} skipped"
+            ));
+        }
+        let mut notices = Vec::new();
+        if !reasons.is_empty() {
+            let narrow = match search {
+                Search::List => "path",
+                Search::Glob(_) => "path or pattern",
+                Search::Grep(_) => "path, pattern, or include",
+            };
+            notices.push(format!(
+                "[Search truncated: {}. Narrow {narrow} to see more.]",
+                reasons.join("; ")
+            ));
+        }
+        let skipped = ignore_files.skipped;
+        if skipped.count > 0 {
+            notices.push(format!(
+                "[Ignore rules not applied for {} ({} {} skipped). Results may include ignored files.]",
+                skipped.examples(),
+                skipped.count,
+                if skipped.count == 1 { "file" } else { "files" }
+            ));
+        }
+        if generated.count > 0 {
+            let noun = if generated.count == 1 {
+                "directory"
+            } else {
+                "directories"
+            };
+            notices.push(format!(
+                "[Skipped {} dependency or cache {noun} including {}. Set include_ignored to true to search them.]",
+                generated.count, generated.examples()
+            ));
+        }
+        if results.records.is_empty() && matches!(search, Search::Glob(glob) if glob.hint_on_empty)
+        {
+            notices.push(format!("[No glob matches. {GLOB_HINT}]"));
+        }
+        Ok(ScanResult {
+            text: results.render(cancel)?,
+            notice: notices.join("\n"),
+        })
+    }
+}
+
+#[derive(Default)]
+struct SkippedPaths {
+    count: usize,
+    paths: Vec<String>,
+}
+
+impl SkippedPaths {
+    fn record(&mut self, path: &Path) {
+        self.count += 1;
+        let Some(path) = slash_path(path) else {
+            return;
+        };
+        // Keep the samples stable across pages regardless of directory iteration order.
+        let index = self.paths.partition_point(|entry| entry < &path);
+        if index < 5 {
+            self.paths.insert(index, path);
+            self.paths.truncate(5);
+        }
+    }
+
+    fn examples(&self) -> String {
+        self.paths
+            .iter()
+            .map(|path| {
+                let end = path.floor_char_boundary(256);
+                let suffix = if end < path.len() { "…" } else { "" };
+                format!("{:?}{suffix}", &path[..end])
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 }
 
@@ -1016,12 +1232,323 @@ struct Arguments {
     pattern: Option<String>,
     cursor: Option<String>,
     limit: Option<usize>,
+    offset: Option<usize>,
+    line_numbers: Option<bool>,
+    #[serde(default)]
+    include_ignored: bool,
+    include: Option<String>,
+    exclude: Option<String>,
+    #[serde(default)]
+    ignore_case: bool,
+    #[serde(default)]
+    context: usize,
 }
 
 enum Search {
     List,
-    Glob(PathGlob),
-    Grep(regex::Regex),
+    Glob(SearchGlob),
+    Grep(GrepSearch),
+}
+
+impl Search {
+    fn compile(name: &str, args: &Arguments) -> Result<Self, String> {
+        let pattern = || {
+            let pattern = args
+                .pattern
+                .as_deref()
+                .filter(|pattern| !pattern.is_empty())
+                .ok_or_else(|| format!("{name} requires a nonempty pattern"))?;
+            check_pattern_size(pattern)?;
+            Ok::<_, String>(pattern)
+        };
+        match name {
+            "list" => Ok(Self::List),
+            "glob" => SearchGlob::compile(pattern()?).map(Self::Glob),
+            "grep" => {
+                if args.context > 20 {
+                    return Err("grep context must be between 0 and 20".into());
+                }
+                let regex = regex::RegexBuilder::new(pattern()?)
+                    .case_insensitive(args.ignore_case)
+                    .build()
+                    .map_err(|error| error.to_string())?;
+                Ok(Self::Grep(GrepSearch {
+                    regex,
+                    include: args
+                        .include
+                        .as_deref()
+                        .map(GrepFilter::compile)
+                        .transpose()?,
+                    exclude: args
+                        .exclude
+                        .as_deref()
+                        .map(GrepFilter::compile)
+                        .transpose()?,
+                    context: args.context,
+                }))
+            }
+            _ => Err("Unknown search tool".into()),
+        }
+    }
+}
+
+fn check_pattern_size(pattern: &str) -> Result<(), String> {
+    if pattern.len() > 4096 {
+        return Err("Search patterns and globs can use up to 4096 bytes".into());
+    }
+    Ok(())
+}
+
+const GLOB_HINT: &str =
+    r"Use / as the path separator, including on Windows, and \ to escape a literal glob character.";
+
+struct SearchGlob {
+    matcher: regex::Regex,
+    hint_on_empty: bool,
+}
+
+impl SearchGlob {
+    fn compile(pattern: &str) -> Result<Self, String> {
+        let mut expression = String::from(r"(?s)\A");
+        let mut chars = pattern.chars().peekable();
+        let mut component_start = true;
+        let mut alternate_starts = Vec::new();
+        while let Some(character) = chars.next() {
+            let literal = match character {
+                '\\' => chars
+                    .next()
+                    .ok_or_else(|| format!("Glob ends with an escape. {GLOB_HINT}"))?,
+                '*' => {
+                    if chars.next_if_eq(&'*').is_some() {
+                        if component_start && chars.next_if_eq(&'/').is_some() {
+                            expression.push_str("(?:[^/]+/)*");
+                            continue;
+                        }
+                        expression.push_str(".*");
+                    } else {
+                        expression.push_str("[^/]*");
+                    }
+                    component_start = false;
+                    continue;
+                }
+                '?' => {
+                    expression.push_str("[^/]");
+                    component_start = false;
+                    continue;
+                }
+                '[' => {
+                    if let Some(class) = glob_class(&mut chars) {
+                        expression.push_str(&class);
+                        component_start = false;
+                        continue;
+                    }
+                    '['
+                }
+                '{' => {
+                    alternate_starts.push(component_start);
+                    expression.push_str("(?:");
+                    continue;
+                }
+                ',' => {
+                    if let Some(&start) = alternate_starts.last() {
+                        component_start = start;
+                        expression.push('|');
+                        continue;
+                    }
+                    ','
+                }
+                '}' if alternate_starts.pop().is_some() => {
+                    expression.push(')');
+                    component_start = false;
+                    continue;
+                }
+                literal => literal,
+            };
+            expression.push_str(&regex::escape(&literal.to_string()));
+            component_start = literal == '/';
+        }
+        if !alternate_starts.is_empty() {
+            return Err(format!("Glob has an unclosed `{{` in pattern. {GLOB_HINT}"));
+        }
+        expression.push_str(r"\z");
+        let matcher =
+            regex::Regex::new(&expression).map_err(|error| format!("{error}. {GLOB_HINT}"))?;
+        Ok(Self {
+            matcher,
+            hint_on_empty: pattern.contains(['{', '[', '?', '\\']),
+        })
+    }
+
+    fn matches(&self, path: &str) -> bool {
+        self.matcher.is_match(path)
+    }
+}
+
+fn glob_class(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<String> {
+    let mut probe = chars.clone();
+    let negated = probe.next_if(|c| matches!(c, '!' | '^'));
+    let mut literal = String::from("[");
+    literal.extend(negated);
+    let mut members = Vec::new();
+    loop {
+        match probe.next()? {
+            ']' if !members.is_empty() => break,
+            '/' => return None,
+            '\\' => {
+                let escaped = probe.next()?;
+                if escaped == '/' {
+                    return None;
+                }
+                literal.push(escaped);
+                members.push((escaped, true));
+            }
+            member => {
+                literal.push(member);
+                members.push((member, false));
+            }
+        }
+    }
+    *chars = probe;
+    literal.push(']');
+    let literal = regex::escape(&literal);
+    let mut class = String::from(if negated.is_some() { "^" } else { "" });
+    let mut remaining = members.as_slice();
+    while let [(first, _), rest @ ..] = remaining {
+        class.push_str(&regex::escape(&first.to_string()));
+        remaining = if let [('-', false), (last, _), tail @ ..] = rest {
+            if first > last {
+                return Some(literal);
+            }
+            class.push('-');
+            class.push_str(&regex::escape(&last.to_string()));
+            tail
+        } else {
+            rest
+        };
+    }
+    // A class can also match its literal spelling, as in a route named [id].
+    Some(format!("(?:[[{class}]&&[^/]]|{literal})"))
+}
+
+struct GrepFilter {
+    glob: SearchGlob,
+    basename: bool,
+}
+
+impl GrepFilter {
+    fn compile(pattern: &str) -> Result<Self, String> {
+        check_pattern_size(pattern)?;
+        Ok(Self {
+            glob: SearchGlob::compile(pattern)?,
+            basename: !pattern.contains('/'),
+        })
+    }
+
+    fn matches(&self, path: &str, name: &str) -> bool {
+        self.glob.matches(if self.basename { name } else { path })
+    }
+}
+
+struct GrepSearch {
+    regex: regex::Regex,
+    include: Option<GrepFilter>,
+    exclude: Option<GrepFilter>,
+    context: usize,
+}
+
+impl GrepSearch {
+    fn includes(&self, path: &str, name: &str) -> bool {
+        self.include
+            .as_ref()
+            .is_none_or(|filter| filter.matches(path, name))
+            && !self
+                .exclude
+                .as_ref()
+                .is_some_and(|filter| filter.matches(path, name))
+    }
+
+    fn collect(
+        &self,
+        text: &str,
+        path: &str,
+        results: &mut ScanResults,
+        cancel: &CancellationToken,
+    ) -> io::Result<bool> {
+        let mut before = std::collections::VecDeque::with_capacity(self.context);
+        let mut after = 0;
+        for (index, line) in text.lines().enumerate() {
+            check_cancel(cancel)?;
+            let number = index + 1;
+            let matched = self.regex.is_match(line);
+            if matched {
+                for (number, line) in before.drain(..) {
+                    if !results.push(path, number, line, true) {
+                        return Ok(false);
+                    }
+                }
+            }
+            if matched || after > 0 {
+                if !results.push(path, number, line, !matched) {
+                    return Ok(false);
+                }
+                after = if matched { self.context } else { after - 1 };
+            } else if self.context > 0 {
+                if before.len() == self.context {
+                    before.pop_front();
+                }
+                before.push_back((number, line));
+            }
+        }
+        Ok(true)
+    }
+}
+
+struct ScanResult {
+    text: String,
+    notice: String,
+}
+
+#[derive(Default)]
+struct ScanResults {
+    records: Vec<(String, usize, String, bool)>,
+    bytes: usize,
+}
+
+impl ScanResults {
+    fn push(&mut self, path: &str, line: usize, content: &str, context: bool) -> bool {
+        let content = if content.len() > 2048 {
+            format!(
+                "{} [line truncated]",
+                &content[..content.floor_char_boundary(2048)]
+            )
+        } else {
+            content.to_owned()
+        };
+        let bytes = path.len() + content.len() + 24;
+        if self.records.len() >= MAX_ENTRIES || self.bytes + bytes > MAX_FILE_BYTES {
+            return false;
+        }
+        self.bytes += bytes;
+        self.records.push((path.to_owned(), line, content, context));
+        true
+    }
+
+    fn render(mut self, cancel: &CancellationToken) -> io::Result<String> {
+        self.records.sort_unstable();
+        let mut text = String::new();
+        for (path, line, content, context) in self.records {
+            check_cancel(cancel)?;
+            let result = if line == 0 {
+                writeln!(text, "{path}")
+            } else if context {
+                writeln!(text, "{path}:{line}-{content}")
+            } else {
+                writeln!(text, "{path}:{line}:{content}")
+            };
+            result.map_err(io::Error::other)?;
+        }
+        Ok(text)
+    }
 }
 
 fn denied() -> io::Error {
@@ -1088,31 +1615,12 @@ fn check_cancel(cancel: &CancellationToken) -> io::Result<()> {
     Ok(())
 }
 
-fn scan_budget_exceeded() -> io::Error {
-    io::Error::other("Search byte budget exceeded. Select a narrower directory")
-}
-
 fn file_text(file: &mut File, cancel: &CancellationToken) -> io::Result<String> {
-    bounded_file_text(file, cancel, &mut 0, usize::MAX)
-}
-
-fn bounded_file_text(
-    file: &mut File,
-    cancel: &CancellationToken,
-    bytes_read: &mut usize,
-    limit: usize,
-) -> io::Result<String> {
     let mut bytes = Vec::new();
     let mut chunk = [0; 16 * 1024];
     loop {
         check_cancel(cancel)?;
-        // Read at most one byte past the budget to distinguish EOF.
-        let capacity = chunk.len().min((limit - *bytes_read).saturating_add(1));
-        let len = file.read(&mut chunk[..capacity])?;
-        *bytes_read += len;
-        if *bytes_read > limit {
-            return Err(scan_budget_exceeded());
-        }
+        let len = file.read(&mut chunk)?;
         if len == 0 {
             break;
         }
@@ -1124,11 +1632,124 @@ fn bounded_file_text(
     String::from_utf8(bytes).map_err(io::Error::other)
 }
 
+#[derive(Debug)]
+enum TextFile {
+    Text(String, bool),
+    Binary,
+    Image,
+    TooLarge,
+    ScanLimit,
+}
+
+fn probe_text(
+    file: &mut File,
+    cancel: &CancellationToken,
+    bytes_read: &mut usize,
+    scan_limit: usize,
+) -> io::Result<TextFile> {
+    let search = scan_limit != usize::MAX;
+    let limit = MAX_FILE_BYTES.min(scan_limit - *bytes_read);
+    let mut bytes = Vec::new();
+    let mut chunk = [0; 8 * 1024];
+    loop {
+        check_cancel(cancel)?;
+        let capacity = chunk.len().min(limit - bytes.len() + 1);
+        let len = file.read(&mut chunk[..capacity])?;
+        *bytes_read += len;
+        if *bytes_read > scan_limit {
+            return Ok(TextFile::ScanLimit);
+        }
+        if len == 0 {
+            return Ok(String::from_utf8(bytes)
+                .map_or(TextFile::Binary, |text| TextFile::Text(text, false)));
+        }
+        let chunk = &chunk[..len];
+        if bytes.is_empty() {
+            if image_signature(chunk) {
+                return Ok(TextFile::Image);
+            }
+            if std::str::from_utf8(chunk).is_err_and(|error| error.error_len().is_some()) {
+                return Ok(TextFile::Binary);
+            }
+        }
+        if chunk.contains(&0) {
+            return Ok(TextFile::Binary);
+        }
+        if search && bytes.is_empty() && file.metadata()?.len() > MAX_FILE_BYTES as u64 {
+            return Ok(TextFile::TooLarge);
+        }
+        if bytes.len() + len > limit {
+            if search {
+                return Ok(TextFile::TooLarge);
+            }
+            bytes.extend_from_slice(&chunk[..limit - bytes.len()]);
+            if let Err(error) = std::str::from_utf8(&bytes) {
+                if error.error_len().is_some() {
+                    return Ok(TextFile::Binary);
+                }
+                bytes.truncate(error.valid_up_to());
+            }
+            return Ok(String::from_utf8(bytes)
+                .map_or(TextFile::Binary, |text| TextFile::Text(text, true)));
+        }
+        bytes.extend_from_slice(chunk);
+    }
+}
+
+fn image_signature(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        || bytes.starts_with(b"\xff\xd8\xff")
+        || bytes.starts_with(b"GIF87a")
+        || bytes.starts_with(b"GIF89a")
+        || bytes.starts_with(b"II*\0")
+        || bytes.starts_with(b"MM\0*")
+        || (bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"))
+}
+
 #[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use crate::policy::Preset;
+
+    #[test]
+    fn scan_keeps_results_on_a_slow_matcher_clock_and_reports_the_backstop() {
+        use std::time::Duration;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let workspace_path = workspace.path().canonicalize().unwrap();
+        std::fs::write(workspace_path.join(".gitignore"), "*.tmp\n").unwrap();
+        for index in 0..64 {
+            std::fs::write(workspace_path.join(format!("{index}.rs")), "").unwrap();
+        }
+        let policy =
+            ReadPolicy::compile(&workspace_path, None, Some(Preset::ReadOnly), None, &[]).unwrap();
+        let registry = Registry::new(&[workspace_path], policy, json!({})).unwrap();
+        let search = Search::Glob(SearchGlob::compile("*.rs").unwrap());
+        let scan = |millis| {
+            let previous = ignore::TEST_MATCH_TIME.replace(Some(Duration::from_millis(millis)));
+            let result = registry.scan(
+                &registry.roots[0],
+                Path::new(""),
+                &search,
+                false,
+                &CancellationToken::new(),
+                &DispatchPolicy::new(()),
+            );
+            ignore::TEST_MATCH_TIME.set(previous);
+            result.unwrap()
+        };
+
+        let complete = scan(50);
+        assert_eq!(complete.text.lines().count(), 64);
+        assert!(complete.notice.is_empty(), "{}", complete.notice);
+
+        let partial = scan(100);
+        assert!(partial.text.lines().count() < 64);
+        assert!(partial
+            .notice
+            .contains("5-second ignore rule matching backstop reached"));
+    }
 
     #[test]
     fn refuses_an_open_file_at_a_different_path() {
