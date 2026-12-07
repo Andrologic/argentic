@@ -637,7 +637,9 @@ fn run(
                                     == Effect::Allow
                             })
                         })
-                        .map_err(|error| format!("Shell workspace publication: {error}"))?;
+                        .map_err(|error| {
+                            format!("Shell workspace publication: root {index}, {error}. No changes published.")
+                        })?;
                     pending.extend(changes.into_iter().map(|change| (index, root, change)));
                 }
                 if let Some(reason) = snapshot.excludes.sampling_limit.get() {
@@ -904,6 +906,30 @@ mod dispatch_tests {
             .unwrap();
         assert!(output.text.starts_with("Exit status: 0"), "{}", output.text);
         assert!(output.text.contains("\"too-large\": file exceeds"));
+
+        let error = registry
+            .execute(
+                ToolCall {
+                    id: "shell-publication-limits".into(),
+                    name: "shell".into(),
+                    arguments: serde_json::json!({
+                        "command": "set -e; echo new > new; truncate -s 2M oversized"
+                    })
+                    .to_string(),
+                },
+                CancellationToken::new(),
+                &TaskTracker::new(),
+                &super::super::ToolOutput::default(),
+                &settings,
+            )
+            .await
+            .err()
+            .unwrap();
+        assert!(error.contains("\"oversized\" exceeds"), "{error}");
+        assert!(error.contains("2097152 bytes, limit 1048576"), "{error}");
+        assert!(error.contains("No changes published"), "{error}");
+        assert!(!dir.path().join("new").exists());
+        assert!(!dir.path().join("oversized").exists());
     }
 
     #[tokio::test]
@@ -1057,6 +1083,79 @@ mod dispatch_tests {
             "{}",
             output.text
         );
+    }
+
+    #[tokio::test]
+    async fn shell_publishes_all_changes_after_sampling_reaches_the_ignore_work_cap() {
+        if let Err(error) = preflight() {
+            assert_ne!(
+                std::env::var("ARGENTIC_REQUIRE_BWRAP").as_deref(),
+                Ok("1"),
+                "{error}"
+            );
+            return;
+        }
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        let rules: String = (0..8_000).map(|i| format!("*.cache-{i}\n")).collect();
+        std::fs::write(root.join(".gitignore"), rules).unwrap();
+        for i in 0..10_000 {
+            std::fs::write(root.join(format!("old-{i}")), "").unwrap();
+        }
+        let (registry, _) = setup(root, false);
+        let output = shell_call(
+            registry,
+            "set -e; for ((i=0;i<12000;i++)); do : > \"new-$i\"; done; \
+             for ((i=0;i<10;i++)); do echo edited > \"old-$i\"; done; rm old-10"
+                .into(),
+        )
+        .await
+        .unwrap();
+        assert!(output.text.starts_with("Exit status: 0"), "{}", output.text);
+        assert!(
+            output
+                .text
+                .contains("ignore rule matching work budget during sampling"),
+            "{}",
+            output.text
+        );
+        for i in 0..12_000 {
+            assert!(root.join(format!("new-{i}")).is_file(), "new-{i}");
+        }
+        for i in 0..10 {
+            assert_eq!(
+                std::fs::read_to_string(root.join(format!("old-{i}"))).unwrap(),
+                "edited\n"
+            );
+        }
+        assert!(!root.join("old-10").exists());
+    }
+
+    #[tokio::test]
+    async fn shell_refuses_to_run_with_an_uncompiled_ignore_file_in_a_writable_root() {
+        if let Err(error) = preflight() {
+            assert_ne!(
+                std::env::var("ARGENTIC_REQUIRE_BWRAP").as_deref(),
+                Ok("1"),
+                "{error}"
+            );
+            return;
+        }
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        // Even a directory containing only the rule file must stop staging.
+        std::fs::create_dir(root.join("nested")).unwrap();
+        let rules: String = (0..12_000).map(|i| format!("*a{i}*z\n")).collect();
+        std::fs::write(root.join("nested/.gitignore"), rules).unwrap();
+        let (registry, _) = setup(root, false);
+        let error = shell_call(registry, "echo ran > ran".into())
+            .await
+            .err()
+            .unwrap();
+        assert!(error.contains("incomplete ignore rules"), "{error}");
+        assert!(error.contains("nested/.gitignore"), "{error}");
+        assert!(error.contains("Command was not run"), "{error}");
+        assert!(!root.join("ran").exists());
     }
 
     #[tokio::test]

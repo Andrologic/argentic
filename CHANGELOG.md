@@ -10,8 +10,10 @@
   staging freezes local `.ignore`, `.gitignore` and permitted
   `.git/info/exclude` rules for sampling and publication. It accepts rule
   files up to 1 MiB and scales matching work with the staging entry limit and
-  active rules. An exhausted budget reports a partial snapshot and keeps
-  unclassified paths out of staging and publication.
+  active rules. Incomplete rules or an exhausted matching budget prevent
+  shell execution on writable roots. Read-only roots report partial
+  snapshots. Publication has no work-unit cap and rejects the whole batch
+  if a matching timeout or publication size limit prevents a complete scan.
 - The harness guide leads with a local-model quick start. Its reference
   collects settings, provider configuration, tools and the shell sandbox.
 - Document shell command-rule limits and the open AgSDL question about

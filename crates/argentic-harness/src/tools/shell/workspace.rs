@@ -48,7 +48,6 @@ pub(super) struct Notices {
     items: Vec<String>,
     ignore: Option<String>,
     staging_cutoff: Option<&'static str>,
-    publication_cutoff: Option<&'static str>,
     unlisted: usize,
     discarded: usize,
     removed_directories: usize,
@@ -102,12 +101,6 @@ impl Notices {
             let _ = writeln!(
                 text,
                 "Shell workspace root {root}, staging stopped at {reason}. Remaining paths were omitted."
-            );
-        }
-        if let Some(reason) = self.publication_cutoff {
-            let _ = writeln!(
-                text,
-                "Shell workspace root {root}, publication stopped at {reason}. Remaining paths and deletions were omitted."
             );
         }
         for item in &self.items {
@@ -244,7 +237,7 @@ impl Snapshot {
                 Entry::File(file, opened, parent) => send
                     .send((path.to_owned(), file, opened, parent.clone()))
                     .map_err(|_| io::Error::other("Shell workspace copy workers stopped")),
-                Entry::Excluded | Entry::Hidden | Entry::Unclassified => {
+                Entry::Excluded | Entry::Hidden => {
                     mark_incomplete(path, &mut incomplete_directories);
                     Ok(())
                 }
@@ -265,13 +258,27 @@ impl Snapshot {
             }
             Ok::<_, io::Error>((original, scanned?))
         })?;
-        notices.staging_cutoff = cutoff;
         if ignore_files.skipped.count != 0 {
-            notices.ignore = Some(format!(
-                "ignore rules not applied for {} ({} files skipped)",
+            let detail = format!(
+                "incomplete ignore rules for {} ({} rule file(s) skipped)",
                 ignore_files.skipped.examples(),
                 ignore_files.skipped.count,
-            ));
+            );
+            if writable {
+                return Err(io::Error::other(format!(
+                    "Shell workspace staging: {detail}. Command was not run."
+                )));
+            }
+            notices.ignore = Some(detail);
+        }
+        if let Some(reason) = cutoff {
+            if writable {
+                return Err(io::Error::other(format!(
+                    "Shell workspace staging stopped at {reason} after staging {} file(s). Command was not run.",
+                    original.len()
+                )));
+            }
+            notices.staging_cutoff = Some(reason);
         }
         Ok(Self {
             staging,
@@ -313,7 +320,7 @@ impl Snapshot {
         let mut skipped = BTreeSet::new();
         let mut present_directories = BTreeSet::new();
         let mut content = Vec::new();
-        let cutoff = Walk {
+        Walk {
             root: &staging,
             cancel,
             limits,
@@ -361,7 +368,7 @@ impl Snapshot {
                     self.notices.discard(path, reason);
                     return Ok(());
                 }
-                Entry::Hidden | Entry::Unclassified => return Ok(()),
+                Entry::Hidden => return Ok(()),
                 Entry::File(file, opened, _) => (file, opened),
             };
             if self.directories.contains_key(path) {
@@ -408,12 +415,6 @@ impl Snapshot {
             changes.push(change);
             Ok(())
         })?;
-        if let Some(reason) = cutoff {
-            self.notices.publication_cutoff = Some(reason);
-            // Unvisited entries may still be present. Only publish changes
-            // verified during the walk, and leave all deletions to a later call.
-            return Ok(directories.changes().chain(changes).collect());
-        }
         for (path, old) in std::mem::take(&mut self.original) {
             if path.ancestors().any(|parent| skipped.contains(parent)) {
                 continue;
@@ -676,7 +677,8 @@ impl Usage {
         self.entries += 1;
         if self.entries > limit || depth > MAX_DEPTH {
             return Err(io::Error::other(format!(
-                "Shell workspace entry or depth budget exceeded{context}"
+                "Shell workspace entry or depth budget exceeded{context} ({} entries, limit {limit}, depth {depth}, limit {MAX_DEPTH})",
+                self.entries
             )));
         }
         Ok(())
@@ -686,7 +688,8 @@ impl Usage {
         self.bytes = self.bytes.saturating_add(size);
         if self.bytes > limit {
             return Err(io::Error::other(format!(
-                "Shell workspace byte budget exceeded{context}"
+                "Shell workspace byte budget exceeded{context} ({} bytes, limit {limit})",
+                self.bytes
             )));
         }
         Ok(())
@@ -838,7 +841,6 @@ enum Entry<'a> {
     Skipped(&'static str),
     Excluded,
     Hidden,
-    Unclassified,
 }
 
 struct Walk<'a, 'rules> {
@@ -849,6 +851,18 @@ struct Walk<'a, 'rules> {
 }
 
 impl Walk<'_, '_> {
+    fn oversized_file(&self, path: &Path, len: u64) -> io::Result<Entry<'_>> {
+        let limit = self.limits.stage_file_bytes;
+        if self.ignore_files.is_none() {
+            return Err(io::Error::other(format!(
+                "{path:?} exceeds the shell staging per-file limit ({len} bytes, limit {limit})"
+            )));
+        }
+        Ok(Entry::Skipped(
+            "file exceeds the shell staging per-file limit",
+        ))
+    }
+
     fn run(
         mut self,
         excludes: &mut Excludes,
@@ -858,9 +872,18 @@ impl Walk<'_, '_> {
         let mut usage = Usage::default();
         let directory = root.directory.try_clone()?;
         let metadata = directory.dir_metadata()?;
-        let mut match_budget = MatchBudget::default();
+        let mut match_budget = if self.ignore_files.is_some() {
+            MatchBudget::default()
+        } else {
+            // Publication collects the complete batch before changing the host.
+            // The final storage sample bounds paths. Keep the time backstop.
+            MatchBudget::without_work_limit()
+        };
         if let Some(source) = &mut self.ignore_files {
             excludes.load(source, Path::new(""))?;
+            if source.skipped.count != 0 {
+                return Ok(Some("incomplete ignore rules"));
+            }
         }
         let mut stack = vec![(PathBuf::new(), directory.entries()?, directory, metadata)];
         while !stack.is_empty() {
@@ -903,8 +926,14 @@ impl Walk<'_, '_> {
                     continue;
                 }
                 Err(limit) => {
-                    visit(&path, Entry::Unclassified)?;
-                    return Ok(Some(limit.reason()));
+                    let reason = limit.reason();
+                    if self.ignore_files.is_some() {
+                        return Ok(Some(reason));
+                    }
+                    return Err(io::Error::other(format!(
+                        "{reason} after checking {} included entries",
+                        usage.entries
+                    )));
                 }
             }
             usage.entry(self.limits.stage_entries, depth, "")?;
@@ -915,6 +944,9 @@ impl Walk<'_, '_> {
                 visit(&path, Entry::Directory(parent_metadata, metadata.clone()))?;
                 if let Some(source) = &mut self.ignore_files {
                     excludes.load(source, &path)?;
+                    if source.skipped.count != 0 {
+                        return Ok(Some("incomplete ignore rules"));
+                    }
                 }
                 stack.push((path, child.entries()?, child, metadata));
             } else if kind.is_file() {
@@ -924,10 +956,7 @@ impl Walk<'_, '_> {
                     continue;
                 }
                 if meta.len() > self.limits.stage_file_bytes {
-                    visit(
-                        &path,
-                        Entry::Skipped("file exceeds the shell staging per-file limit"),
-                    )?;
+                    visit(&path, self.oversized_file(&path, meta.len())?)?;
                     continue;
                 }
                 let mut options = OpenOptions::new();
@@ -946,10 +975,7 @@ impl Walk<'_, '_> {
                     return Err(denied());
                 }
                 if opened.len() > self.limits.stage_file_bytes {
-                    visit(
-                        &path,
-                        Entry::Skipped("file exceeds the shell staging per-file limit"),
-                    )?;
+                    visit(&path, self.oversized_file(&path, opened.len())?)?;
                     continue;
                 }
                 usage.bytes(opened.len(), self.limits.stage_bytes, "")?;
@@ -1056,7 +1082,7 @@ mod tests {
     }
 
     #[test]
-    fn shell_ignore_work_cap_omits_unclassified_paths_and_preserves_host_files() {
+    fn shell_ignore_work_cap_refuses_writable_snapshots() {
         let fixture = tempfile::tempdir().unwrap();
         let path = fixture.path().canonicalize().unwrap();
         let root = Root {
@@ -1067,12 +1093,53 @@ mod tests {
         rules.push_str("*.pem\n");
         fs::write(root.path.join(".gitignore"), rules).unwrap();
         fs::write(root.path.join("private.pem"), "private").unwrap();
-        let files: Vec<_> = (0..4_200).map(|i| format!("file-{i}")).collect();
-        for name in &files {
-            fs::write(root.path.join(name), "").unwrap();
+        for i in 0..4_200 {
+            fs::write(root.path.join(format!("file-{i}")), "").unwrap();
         }
         let cancel = CancellationToken::new();
         let limits = Settings::default().shell();
+        let snapshot = |writable| {
+            Snapshot::new(
+                &root,
+                Admission {
+                    staging_parent: None,
+                    writable,
+                    hash_for_git: false,
+                    limits: &limits,
+                    cancel: &cancel,
+                },
+                IgnoreFiles::test_fixture(&root, &cancel),
+            )
+        };
+        let error = snapshot(true).err().unwrap().to_string();
+        assert!(
+            error.contains("ignore rule matching work budget"),
+            "{error}"
+        );
+        assert!(error.contains("Command was not run"), "{error}");
+
+        let snapshot = snapshot(false).unwrap();
+        assert_eq!(
+            snapshot.notices.staging_cutoff,
+            Some("ignore rule matching work budget")
+        );
+        assert!(!snapshot.path().join("private.pem").exists());
+        assert!(fs::read_dir(snapshot.path()).unwrap().count() < 4_200);
+    }
+
+    #[test]
+    fn publication_rejects_the_batch_at_the_matching_time_limit() {
+        use crate::tools::ignore::TEST_MATCH_TIME;
+        use std::time::Duration;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().canonicalize().unwrap();
+        let root = Root {
+            directory: Dir::open_ambient_dir(&path, ambient_authority()).unwrap(),
+            path,
+        };
+        let limits = Settings::default().shell();
+        let cancel = CancellationToken::new();
         let mut snapshot = Snapshot::new(
             &root,
             Admission {
@@ -1085,46 +1152,19 @@ mod tests {
             IgnoreFiles::test_fixture(&root, &cancel),
         )
         .unwrap();
-        assert_eq!(
-            snapshot.notices.staging_cutoff,
-            Some("ignore rule matching work budget")
-        );
-        assert!(!snapshot.path().join("private.pem").exists());
-        assert!(snapshot.original.len() < files.len());
-
-        for name in &files {
-            fs::write(snapshot.path().join(name), "").unwrap();
+        for i in 0..3 {
+            fs::write(snapshot.path().join(format!("new-{i}")), "").unwrap();
         }
-        let removed = snapshot
-            .original
-            .keys()
-            .find(|path| path.as_path() != Path::new(".gitignore"))
-            .unwrap()
-            .clone();
-        fs::remove_file(snapshot.path().join(&removed)).unwrap();
-        let deadline = Instant::now() + std::time::Duration::from_secs(30);
-        Budget::open(
-            snapshot.path(),
-            Some(&snapshot.excludes),
-            &limits,
-            limits.stage_bytes,
-        )
-        .unwrap()
-        .check(&cancel, &|| deadline)
-        .unwrap();
-        assert_eq!(
-            snapshot.excludes.sampling_limit.get(),
-            Some("ignore rule matching work budget")
+        let previous = TEST_MATCH_TIME.replace(Some(Duration::from_secs(2)));
+        let result = snapshot.changes(&root, &limits, &cancel, |_| true);
+        TEST_MATCH_TIME.set(previous);
+        let error = result.err().unwrap().to_string();
+        assert!(error.contains("5-second ignore rule matching backstop"));
+        assert!(
+            error.contains("after checking 2 included entries"),
+            "{error}"
         );
-        assert!(snapshot
-            .changes(&root, &limits, &cancel, |_| true)
-            .unwrap()
-            .is_empty());
-        assert_eq!(
-            snapshot.notices.publication_cutoff,
-            Some("ignore rule matching work budget")
-        );
-        assert!(root.path.join(removed).exists());
+        assert_eq!(fs::read_dir(&root.path).unwrap().count(), 0);
     }
 
     #[test]

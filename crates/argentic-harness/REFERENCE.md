@@ -572,20 +572,32 @@ The snapshot omits paths without a read grant, private metadata, symlinks,
 special files and multiply linked files. Staging shares the confined
 `.ignore`, `.gitignore` and `.git/info/exclude` matcher with
 [direct tools](#direct-tools). The host freezes these rules at staging
-time and uses them during budget sampling and publication. Skipped rule
-files appear in the tool results. Shell rule files can be up to 1 MiB each,
-subject to `shellStageFileMiB`, with no per-file rule-count or rule-length
+time and uses them during budget sampling and publication. Shell rule
+files can be up to 1 MiB each, subject to `shellStageFileMiB`, with no
+per-file rule-count or rule-length
 limit. Across a root, staging reads at most 4,096 rule files and 16 MiB of
 rules and compiles at most 524,288 rule lines. Direct tools use their own
 smaller rule and scan limits.
 
-The shell scales matching work with `shellStageEntries` and the largest
-active rule chain, up to 128 million work units and five seconds spent
-matching per walk. Staging and publication stop their walks when a path
-cannot be classified and report the cutoff. Publication skips deletions
-when its walk stops early. During budget sampling,
-unclassified paths count against both the workspace and excluded-path
-budgets.
+Staging and budget sampling scale matching work with `shellStageEntries`
+and the largest active rule chain, up to 128 million work units. One match
+costs one unit plus the number of rules in the matcher. To size the budget,
+staging allows up to two units per rule in the active chain to cover matcher
+overhead. Each walk also has a five-second matching backstop.
+
+If staging reaches a matching limit or encounters a rule file it cannot
+read, parse or compile within the rule limits, a writable root prevents
+the command from starting. The error identifies the limit or skipped rule
+files. A read-only root can use the partial snapshot and reports where
+staging stopped. Staging entry, depth and total byte limits reject the
+call before Bash starts. An ordinary file that exceeds the staging
+per-file limit is skipped with a notice.
+
+During sampling, paths beyond the matching limit count against both the
+workspace and excluded-path budgets. Publication uses the frozen rules
+without the work-unit cap. A matching timeout or a publication entry,
+depth, total byte or per-file limit rejects the entire batch before any
+root changes. The error includes the observed counts or file size.
 
 Shell staging includes readable dotfiles by default. Allowable `.env`
 and `.env.*` bypass the ignore files and remain subject to ordinary path

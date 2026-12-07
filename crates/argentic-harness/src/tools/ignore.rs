@@ -39,7 +39,6 @@ pub(super) fn rule_count(matcher: &Gitignore) -> u64 {
 pub(super) enum MatchLimit {
     Work,
     Time,
-    IncompleteRules,
 }
 
 impl MatchLimit {
@@ -47,7 +46,6 @@ impl MatchLimit {
         match self {
             Self::Work => "ignore rule matching work budget",
             Self::Time => "5-second ignore rule matching backstop",
-            Self::IncompleteRules => "incomplete ignore rules",
         }
     }
 }
@@ -59,7 +57,6 @@ pub(super) struct DirectoryRules {
     repository: bool,
     active_rules: u64,
     active_ignore_rules: u64,
-    incomplete: bool,
 }
 
 impl DirectoryRules {
@@ -71,7 +68,7 @@ impl DirectoryRules {
         all(target_os = "macos", target_arch = "aarch64")
     ))]
     pub fn affects_descendants(&self) -> bool {
-        self.repository || self.ignore.is_some() || self.git.is_some() || self.incomplete
+        self.repository || self.ignore.is_some() || self.git.is_some()
     }
 
     #[cfg(any(
@@ -166,7 +163,6 @@ impl<'a> IgnoreFiles<'a> {
         directory: &Path,
         parent: Option<&DirectoryRules>,
     ) -> io::Result<DirectoryRules> {
-        let skipped = self.skipped.count;
         let repository = self.is_repository(directory);
         let mut active_ignore_rules = parent.map_or(0, |rules| rules.active_ignore_rules);
         let mut active_rules = if repository {
@@ -196,7 +192,6 @@ impl<'a> IgnoreFiles<'a> {
             repository,
             active_rules,
             active_ignore_rules,
-            incomplete: self.shell_file_bytes.is_some() && self.skipped.count != skipped,
         })
     }
 
@@ -254,8 +249,20 @@ impl<'a> IgnoreFiles<'a> {
         active_rules: &mut u64,
     ) -> io::Result<Option<Gitignore>> {
         check_cancel(self.cancel)?;
-        let Ok(handle) = confined::file(&self.root.directory, file) else {
-            return Ok(None);
+        let shell = self.shell_file_bytes.is_some();
+        let handle = match confined::file(&self.root.directory, file) {
+            Ok(handle) => handle,
+            Err(error) => {
+                if shell
+                    && !matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    )
+                {
+                    self.skipped.record(file);
+                }
+                return Ok(None);
+            }
         };
         let expected = self.root.path.join(file);
         if confined::location(&handle)? != expected {
@@ -301,13 +308,16 @@ impl<'a> IgnoreFiles<'a> {
             return Ok(None);
         }
         let text = String::from_utf8_lossy(&bytes);
+        if shell && matches!(&text, std::borrow::Cow::Owned(_)) {
+            self.skipped.record(file);
+            return Ok(None);
+        }
         let lines = || {
             text.trim_start_matches('\u{feff}')
                 .lines()
                 .filter(|line| !line.starts_with('#') && !line.trim_end().is_empty())
         };
         let count = lines().count();
-        let shell = self.shell_file_bytes.is_some();
         let compile_limit = if shell {
             MAX_SHELL_COMPILED_RULES
         } else {
@@ -328,8 +338,11 @@ impl<'a> IgnoreFiles<'a> {
         let mut builder = GitignoreBuilder::new(directory);
         for line in lines() {
             check_cancel(self.cancel)?;
-            // Like ripgrep, keep the valid rules in a partially malformed file.
-            let _ = builder.add_line(None, line);
+            // Direct searches keep valid rules in a partially malformed file.
+            if builder.add_line(None, line).is_err() && shell {
+                self.skipped.record(file);
+                return Ok(None);
+            }
         }
         match builder.build() {
             Ok(matcher) if matcher.is_empty() => Ok(None),
@@ -350,7 +363,7 @@ impl<'a> IgnoreFiles<'a> {
 
 pub(super) struct MatchBudget {
     match_work: u64,
-    work_limit: u64,
+    work_limit: Option<u64>,
     match_time: Duration,
 }
 
@@ -358,7 +371,7 @@ impl Default for MatchBudget {
     fn default() -> Self {
         Self {
             match_work: 0,
-            work_limit: MAX_MATCH_WORK,
+            work_limit: Some(MAX_MATCH_WORK),
             match_time: Duration::ZERO,
         }
     }
@@ -372,8 +385,24 @@ impl MatchBudget {
         ),
         all(target_os = "macos", target_arch = "aarch64")
     ))]
+    pub fn without_work_limit() -> Self {
+        Self {
+            work_limit: None,
+            ..Self::default()
+        }
+    }
+
+    #[cfg(any(
+        all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ),
+        all(target_os = "macos", target_arch = "aarch64")
+    ))]
     pub fn set_work_limit(&mut self, limit: u64) {
-        self.work_limit = limit;
+        if let Some(work_limit) = &mut self.work_limit {
+            *work_limit = limit;
+        }
     }
 
     pub fn matched<'m>(
@@ -385,11 +414,13 @@ impl MatchBudget {
         let Some(rule) = rule.filter(|rule| !rule.is_empty()) else {
             return Ok(Match::None);
         };
-        let work = self.match_work + rule_count(rule) + 1;
-        if work > self.work_limit {
-            return Err(MatchLimit::Work);
+        if let Some(limit) = self.work_limit {
+            let work = self.match_work + rule_count(rule) + 1;
+            if work > limit {
+                return Err(MatchLimit::Work);
+            }
+            self.match_work = work;
         }
-        self.match_work = work;
         if self.match_time >= MAX_MATCH_TIME {
             return Err(MatchLimit::Time);
         }
@@ -400,6 +431,9 @@ impl MatchBudget {
         #[cfg(test)]
         let elapsed = TEST_MATCH_TIME.get().unwrap_or(elapsed);
         self.match_time += elapsed;
+        if self.work_limit.is_none() && self.match_time > MAX_MATCH_TIME {
+            return Err(MatchLimit::Time);
+        }
         Ok(result)
     }
 
@@ -412,9 +446,6 @@ impl MatchBudget {
     ) -> Result<bool, MatchLimit> {
         // Closest rules win within each source. .ignore precedes Git rules.
         for rule in closest_first.clone() {
-            if rule.incomplete {
-                return Err(MatchLimit::IncompleteRules);
-            }
             let result = self.matched(rule.ignore.as_ref(), path, is_dir)?;
             if !result.is_none() {
                 return Ok(result.is_ignore());
