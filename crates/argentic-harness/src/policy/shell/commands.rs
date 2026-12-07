@@ -21,8 +21,20 @@ fn expansion(raw: &str) -> bool {
     !(raw.starts_with('\'') && raw.ends_with('\'')) && raw.contains(['$', '`', '\\'])
 }
 
-pub(super) fn code_running_env(name: &str) -> bool {
-    name.starts_with("GIT_")
+pub(super) fn code_running_env(name: &str, value: Option<&str>) -> bool {
+    let git_metadata = matches!(
+        name,
+        "GIT_TERMINAL_PROMPT"
+            | "GIT_AUTHOR_NAME"
+            | "GIT_AUTHOR_EMAIL"
+            | "GIT_AUTHOR_DATE"
+            | "GIT_COMMITTER_NAME"
+            | "GIT_COMMITTER_EMAIL"
+            | "GIT_COMMITTER_DATE"
+    );
+    (name.starts_with("GIT_")
+        && !git_metadata
+        && !(name == "GIT_PAGER" && value.map(unquote).is_some_and(|v| matches!(v, "" | "cat"))))
         || matches!(
             name,
             "BASH_ENV"
@@ -36,6 +48,8 @@ pub(super) fn code_running_env(name: &str) -> bool {
                 | "DYLD_INSERT_LIBRARIES"
                 | "DYLD_LIBRARY_PATH"
                 | "PAGER"
+                | "MANPAGER"
+                | "LESSOPEN"
                 | "EDITOR"
                 | "VISUAL"
                 | "NODE_OPTIONS"
@@ -167,8 +181,10 @@ pub(super) fn wrapper_target(name: &str, args: &[&str]) -> Result<Option<usize>,
         index += 1;
     }
     if name == "env" {
-        while let Some((key, _)) = args.get(index).and_then(|arg| unquote(arg).split_once('=')) {
-            if key.is_empty() || code_running_env(key) || dynamic(unquote(args[index])) {
+        while let Some((key, value)) = args.get(index).and_then(|arg| unquote(arg).split_once('='))
+        {
+            if key.is_empty() || code_running_env(key, Some(value)) || dynamic(unquote(args[index]))
+            {
                 return Err(());
             }
             index += 1;
@@ -183,8 +199,18 @@ fn negative_number(word: &str) -> bool {
     })
 }
 
-pub(super) fn opaque(name: &str, args: &[&str]) -> bool {
+pub(super) fn opaque(name: &str, args: &[&str], has_stdin: impl Fn() -> bool) -> bool {
     let any = |test: fn(&str) -> bool| args.iter().any(|arg| test(unquote(arg)));
+    let options = |short: &[u8], long: &[&str]| has_option(args, short, long);
+    if name == "ld.so"
+        || name.starts_with("ld-linux") && name.contains(".so")
+        || name.starts_with("ld-musl") && name.contains(".so")
+    {
+        return true;
+    }
+    let interpreter = |code: &[u8], values: &[u8], long_code: &[&str], long_values: &[&str]| {
+        interpreter(name, args, code, values, long_code, long_values) || has_stdin()
+    };
     match name {
         "eval" | "source" | "." | "exec" | "xargs" | "bash" | "sh" | "dash" | "zsh" | "ksh"
         | "ash" | "fish" | "csh" | "tcsh" | "alias" | "unalias" | "command" | "builtin"
@@ -192,12 +218,13 @@ pub(super) fn opaque(name: &str, args: &[&str]) -> bool {
         | "readarray" | "complete" | "compgen" | "watch" | "sudo" | "doas" | "flock"
         | "unbuffer" | "script" | "busybox" | "toybox" | "strace" | "chroot" | "unshare"
         | "nsenter" | "taskset" | "chrt" | "prlimit" | "systemd-run" | "parallel" | "su"
-        | "runuser" | "ed" | "expect" | "npx" => true,
-        "python" | "pypy" => interpreter(args, b"c", b"WX", &[], &[]),
-        "perl" => interpreter(args, b"eEpMm", b"I", &[], &[]),
-        "ruby" => interpreter(args, b"epr", b"I", &[], &[]),
+        | "runuser" | "ed" | "expect" | "npx" | "setpriv" | "setarch" | "linux32" | "linux64"
+        | "capsh" | "fakeroot" | "proot" | "ltrace" | "valgrind" | "catchsegv" | "pkexec"
+        | "dbus-run-session" | "xvfb-run" | "tmux" | "screen" | "bunx" | "uvx" => true,
+        "python" | "pypy" | "ipython" => interpreter(b"ci", b"WX", &[], &[]),
+        "perl" => interpreter(b"eEpMm", b"I", &[], &[]),
+        "ruby" => interpreter(b"epr", b"I", &[], &[]),
         "php" => interpreter(
-            args,
             b"rBRFE",
             b"c",
             &[
@@ -211,8 +238,7 @@ pub(super) fn opaque(name: &str, args: &[&str]) -> bool {
             &[],
         ),
         "node" | "nodejs" => interpreter(
-            args,
-            b"epr",
+            b"epri",
             b"",
             &[
                 "--eval",
@@ -221,45 +247,96 @@ pub(super) fn opaque(name: &str, args: &[&str]) -> bool {
                 "--import",
                 "--loader",
                 "--experimental-loader",
+                "--interactive",
             ],
             &[],
         ),
-        "lua" | "luajit" => interpreter(args, b"elj", b"", &[], &[]),
+        "lua" | "luajit" => interpreter(b"elji", b"", &[], &[]),
         "julia" => interpreter(
-            args,
             b"eEL",
             b"JpO",
             &["--eval", "--print", "--load"],
             &["--project", "--threads"],
         ),
-        "Rscript" => interpreter(args, b"e", b"", &[], &[]),
-        "osascript" => interpreter(args, b"e", b"ls", &[], &[]),
-        "pwsh" | "powershell" => any(|arg| {
-            matches!(
-                arg.to_ascii_lowercase().as_str(),
-                "-c" | "-command" | "-commandwithargs" | "-encodedcommand" | "-e" | "-ec" | "-enc"
-            )
-        }),
-        "tclsh" => args.is_empty() || interpreter(args, b"c", b"", &[], &[]),
-        "deno" | "bun" => args.first().is_some_and(|arg| {
-            matches!(
-                unquote(arg),
-                "eval" | "repl" | "exec" | "x" | "bunx" | "-e" | "--eval" | "-p" | "--print"
-            )
-        }),
-        "vim" | "vi" | "nvim" => {
+        "Rscript" | "R" | "groovy" | "elixir" | "ghci" | "racket" => {
+            interpreter(b"e", b"", &[], &[])
+        }
+        "guile" => interpreter(b"c", b"Ls", &[], &[]),
+        "osascript" => interpreter(b"e", b"ls", &[], &[]),
+        "pwsh" | "powershell" => {
+            args.is_empty()
+                || has_stdin()
+                || any(|arg| {
+                    matches!(
+                        arg.to_ascii_lowercase().as_str(),
+                        "-" | "-c"
+                            | "-command"
+                            | "-commandwithargs"
+                            | "-encodedcommand"
+                            | "-e"
+                            | "-ec"
+                            | "-enc"
+                    )
+                })
+        }
+        "tclsh" => interpreter(b"c", b"", &[], &[]),
+        "erl" | "sbcl" => args.is_empty() || options(b"", &["-eval", "--eval"]) || has_stdin(),
+        "deno" | "bun" => {
+            has_stdin()
+                || args.first().is_none_or(|arg| {
+                    matches!(
+                        unquote(arg),
+                        "eval"
+                            | "repl"
+                            | "exec"
+                            | "x"
+                            | "bunx"
+                            | "-e"
+                            | "--eval"
+                            | "-p"
+                            | "--print"
+                    )
+                })
+        }
+        "vim" | "vi" | "nvim" | "ex" | "view" => {
             any(|arg| arg.starts_with('+') || short_flag(arg, b"cS") || arg == "--cmd")
         }
+        "less" => any(|arg| arg.starts_with('+')),
+        "sg" => options(b"c", &[]),
+        "gdb" => options(
+            b"x",
+            &[
+                "-ex",
+                "--ex",
+                "-iex",
+                "--iex",
+                "-batch",
+                "--batch",
+                "--command",
+            ],
+        ),
+        "xterm" => options(b"e", &[]),
+        "emacs" => options(b"", &["--eval", "-eval", "--execute", "-batch", "--batch"]),
+        "ssh" => ssh_command(args),
+        "scp" | "sftp" => options(b"S", &[]),
         "tar" => args
             .iter()
             .map(|arg| unquote(arg))
             .enumerate()
             .any(|(index, arg)| {
-                short_flag(arg, b"I")
+                short_flag(arg, b"FI")
+                    || (index == 0 && !arg.starts_with('-') && arg.contains(['F', 'I']))
                     || valued_option(
                         arg,
                         b"",
-                        &["--to-command", "--use-compress-program", "--rsh-command"],
+                        &[
+                            "--to-command",
+                            "--use-compress-program",
+                            "--rsh-command",
+                            "--rmt-command",
+                            "--info-script",
+                            "--new-volume-script",
+                        ],
                     )
                     .is_some()
                     || arg.starts_with("--checkpoint-action=exec=")
@@ -271,27 +348,96 @@ pub(super) fn opaque(name: &str, args: &[&str]) -> bool {
         "rsync" => any(|arg| {
             short_flag(arg, b"e") || valued_option(arg, b"", &["--rsh", "--rsync-path"]).is_some()
         }),
-        "npm" => npm_exec(args),
+        "zip" => options(b"", &["-TT", "--unzip-command"]),
+        "sqlite3" => any(|arg| arg.contains(".shell") || arg.contains(".system")) || has_stdin(),
+        "dc" => any(|arg| arg.contains('!')) || has_stdin(),
+        "psql" => any(|arg| arg.contains("\\!") || arg.starts_with('!')) || has_stdin(),
+        "make" | "gmake" => {
+            options(b"E", &["--eval"])
+                || any(|arg| {
+                    arg.split_once('=').is_some_and(|(key, _)| {
+                        matches!(
+                            key.trim_end_matches([':', '+', '?', '!', ' ']),
+                            "SHELL" | ".SHELLFLAGS" | "CC" | "CXX"
+                        )
+                    })
+                })
+        }
+        "npm" => package_subcommand(args, &["exec", "x"]),
+        "pnpm" | "yarn" => package_subcommand(args, &["exec", "dlx"]),
+        "uv" | "poetry" | "pipx" | "rustup" | "nix" => package_subcommand(args, &["run"]),
+        "bundle" | "asdf" => package_subcommand(args, &["exec"]),
+        "mise" => package_subcommand(args, &["exec", "x"]),
+        "nix-shell" => options(b"", &["--run", "--command"]),
         "awk" | "gawk" | "mawk" | "nawk" => awk(args),
         "sed" | "gsed" => sed(args),
+        "test" | "[" => numeric_test(args),
+        "printf" => args
+            .first()
+            .is_some_and(|arg| unquote(arg).starts_with("-v")),
+        "read" => any(|arg| arg.contains('[')),
         "find" => any(|arg| dynamic(arg) || matches!(arg, "-exec" | "-execdir" | "-ok" | "-okdir")),
         _ => false,
     }
 }
 
-fn npm_exec(args: &[&str]) -> bool {
+fn has_option(args: &[&str], short: &[u8], long: &[&str]) -> bool {
+    args.iter()
+        .map(|arg| unquote(arg))
+        .take_while(|arg| *arg != "--")
+        .any(|arg| valued_option(arg, short, long).is_some())
+}
+
+fn ssh_command(args: &[&str]) -> bool {
+    let mut args = args
+        .iter()
+        .map(|arg| unquote(arg))
+        .take_while(|arg| *arg != "--");
+    while let Some(arg) = args.next() {
+        let Some(option) = arg.strip_prefix("-o") else {
+            continue;
+        };
+        let option = if option.is_empty() {
+            args.next().unwrap_or_default()
+        } else {
+            option
+        };
+        let key = option.split(['=', ' ', '\t']).next().unwrap_or_default();
+        if dynamic(option)
+            || key.eq_ignore_ascii_case("ProxyCommand")
+            || key.eq_ignore_ascii_case("LocalCommand")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn package_subcommand(args: &[&str], launchers: &[&str]) -> bool {
     let mut args = args.iter().map(|arg| unquote(arg));
     while let Some(arg) = args.next() {
         if dynamic(arg) {
             return true;
         }
         if !arg.starts_with('-') {
-            return matches!(arg, "exec" | "x");
+            return launchers.contains(&arg);
         }
         if valued_option(
             arg,
             b"Cw",
-            &["--prefix", "--workspace", "--cache", "--userconfig"],
+            &[
+                "--prefix",
+                "--workspace",
+                "--cache",
+                "--userconfig",
+                "--cwd",
+                "--dir",
+                "--directory",
+                "--project",
+                "--python",
+                "--cd",
+                "--env",
+            ],
         ) == Some(2)
         {
             args.next();
@@ -301,6 +447,7 @@ fn npm_exec(args: &[&str]) -> bool {
 }
 
 fn interpreter(
+    name: &str,
     args: &[&str],
     code: &[u8],
     values: &[u8],
@@ -312,7 +459,16 @@ fn interpreter(
         if dynamic(word) {
             return true;
         }
-        if word == "--" || word == "-" || !word.starts_with('-') {
+        if word == "--" {
+            return args.next().is_none_or(stdin_script);
+        }
+        if !word.starts_with('-') || word == "-" {
+            return stdin_script(word);
+        }
+        if matches!(word, "--help" | "--version")
+            || word == "-v" && matches!(name, "perl" | "node" | "nodejs" | "php")
+            || word == "-V" && matches!(name, "python" | "pypy")
+        {
             return false;
         }
         if valued_option(word, b"", long_code).is_some() {
@@ -329,21 +485,42 @@ fn interpreter(
             .strip_prefix('-')
             .filter(|group| !group.starts_with('-'))
         {
-            for flag in group.bytes() {
+            for (index, flag) in group.bytes().enumerate() {
                 if code.contains(&flag) {
                     return true;
                 }
-                if values.contains(&flag) || flag == b'm' {
+                if flag == b'm' && matches!(name, "python" | "pypy" | "ipython") {
+                    // Python's -m selects a module and ends interpreter options.
+                    return index + 1 == group.len() && args.next().is_none_or(dynamic);
+                }
+                if values.contains(&flag) {
                     break;
                 }
             }
-            // Python's -m selects a module and ends interpreter options.
-            if code == b"c" && short_flag(word, b"m") {
-                return false;
-            }
         }
     }
-    false
+    true
+}
+
+fn stdin_script(word: &str) -> bool {
+    matches!(word, "-" | "/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0") || dynamic(word)
+}
+
+pub(super) fn numeric_operator(word: &str) -> bool {
+    matches!(word, "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge")
+}
+
+pub(super) fn literal_integer(word: &str) -> bool {
+    let word = unquote(word);
+    let digits = word.strip_prefix(['+', '-']).unwrap_or(word);
+    !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn numeric_test(args: &[&str]) -> bool {
+    args.windows(3).any(|words| {
+        numeric_operator(unquote(words[1]))
+            && (!literal_integer(words[0]) || !literal_integer(words[2]))
+    })
 }
 
 fn awk(args: &[&str]) -> bool {
@@ -355,7 +532,7 @@ fn awk(args: &[&str]) -> bool {
         if options && arg == "--" {
             options = false;
         } else if options && arg.starts_with('-') && arg != "-" {
-            if valued_option(arg, b"fi", &["--file", "--include", "--load"]).is_some() {
+            if valued_option(arg, b"fiE", &["--file", "--include", "--load", "--exec"]).is_some() {
                 return true;
             }
             if let Some(count) = valued_option(arg, b"e", &["--source"]) {
@@ -605,16 +782,75 @@ fn git_code_config(setting: &str) -> bool {
                 | "sequence.editor"
                 | "diff.external"
                 | "gpg.program"
+                | "protocol.allow"
+                | "protocol.ext.allow"
         )
         || (key.starts_with("diff.") && (key.ends_with(".textconv") || key.ends_with(".command")))
         || (key.starts_with("merge.") && key.ends_with(".driver"))
 }
 
-pub(super) fn git_config_writes(args: &[&str]) -> bool {
-    if args.first().is_none_or(|arg| unquote(arg) != "config") {
+pub(super) fn opaque_git(args: &[&str]) -> bool {
+    let Some((&subcommand, args)) = args.split_first() else {
         return false;
+    };
+    let subcommand = unquote(subcommand);
+    if dynamic(subcommand) {
+        return true;
     }
-    let mut args = args[1..].iter().map(|arg| unquote(arg));
+    let options = |short: &[u8], long: &[&str]| has_option(args, short, long);
+    match subcommand {
+        "config" => git_config_writes(args),
+        "rebase" => options(b"x", &["--exec"]) || git_switch_group(args, b"x", b"iqv"),
+        "bisect" | "submodule" => args
+            .iter()
+            .map(|arg| unquote(arg))
+            .find(|arg| !arg.starts_with('-'))
+            .is_some_and(|arg| {
+                dynamic(arg)
+                    || matches!(
+                        (subcommand, arg),
+                        ("bisect", "run") | ("submodule", "foreach")
+                    )
+            }),
+        "filter-branch" | "am" => true,
+        "fetch" | "ls-remote" | "clone" | "push" | "pull" | "archive" => {
+            options(
+                if subcommand == "clone" { b"u" } else { b"" },
+                &["--upload-pack", "--receive-pack", "--exec"],
+            ) || (subcommand == "clone" && git_switch_group(args, b"u", b"qvnls"))
+                || args
+                    .iter()
+                    .map(|arg| unquote(arg))
+                    .any(|arg| dynamic(arg) || arg.starts_with("ext::") || arg.contains("=ext::"))
+        }
+        "grep" => {
+            options(b"O", &["--open-files-in-pager"])
+                || git_switch_group(args, b"O", b"invwFGEPhHIlLczq")
+        }
+        "difftool" | "mergetool" => {
+            options(b"x", &["--extcmd"]) || git_switch_group(args, b"x", b"ydg")
+        }
+        _ => false,
+    }
+}
+
+// Only skip known switches before an attached value. A value-taking switch
+// such as grep's -e makes later characters part of the operand.
+fn git_switch_group(args: &[&str], code: &[u8], switches: &[u8]) -> bool {
+    args.iter()
+        .map(|arg| unquote(arg))
+        .take_while(|arg| *arg != "--")
+        .filter_map(|arg| arg.strip_prefix('-'))
+        .any(|group| {
+            group
+                .bytes()
+                .find(|flag| !switches.contains(flag))
+                .is_some_and(|flag| code.contains(&flag))
+        })
+}
+
+fn git_config_writes(args: &[&str]) -> bool {
+    let mut args = args.iter().map(|arg| unquote(arg));
     let mut operands = Vec::new();
     let mut reading = false;
     while let Some(arg) = args.next() {

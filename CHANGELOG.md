@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Shell rules classify stdin-fed interpreters, Bash arithmetic and indirect
+  expansions, and more command-running Git and launcher options as opaque.
+  Literal arithmetic and safe Git metadata and pager assignments can pass
+  under unrelated shell restrictions.
 - Linux shells report Landlock status and support directory listings and
   POSIX semaphores. Shell rules check visible wrapper targets and allow common
   build and inspection commands under unrelated restrictions. Model reviews

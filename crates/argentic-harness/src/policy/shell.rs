@@ -73,20 +73,57 @@ pub(crate) fn parse(source: &str) -> Result<ParsedShell<'_>, String> {
         }
         opaque = opaque
             || match node.kind() {
-                "function_definition" | "arithmetic_expansion" | "c_style_for_statement" => true,
-                "variable_assignment" => node
-                    .child_by_field_name("name")
-                    .is_some_and(|name| commands::code_running_env(&source[name.byte_range()])),
+                "function_definition" => true,
+                "arithmetic_expansion" => !literal_arithmetic(node),
+                "compound_statement" if arithmetic_command(node) => !literal_arithmetic(node),
+                "c_style_for_statement" => !literal_counter_loop(node, source),
+                "binary_expression" => {
+                    node.child_by_field_name("operator")
+                        .is_some_and(|op| commands::numeric_operator(&source[op.byte_range()]))
+                        && ["left", "right"].iter().any(|field| {
+                            node.child_by_field_name(*field).is_none_or(|operand| {
+                                !literal_arithmetic(operand)
+                                    && !commands::literal_integer(&source[operand.byte_range()])
+                            })
+                        })
+                }
+                "variable_assignment" => node.child_by_field_name("name").is_some_and(|name| {
+                    if let Some(array) = name.child_by_field_name("name") {
+                        return commands::code_running_env(&source[array.byte_range()], None);
+                    }
+                    let start = node
+                        .child_by_field_name("value")
+                        .map_or(node.end_byte(), |value| value.start_byte());
+                    let value = (&source[name.end_byte()..start] == "=")
+                        .then(|| &source[start..node.end_byte()]);
+                    commands::code_running_env(&source[name.byte_range()], value)
+                }),
                 "declaration_command" => {
                     let mut cursor = node.walk();
                     let sensitive = node.named_children(&mut cursor).any(|word| {
                         let text = commands::unquote(&source[word.byte_range()]);
-                        commands::code_running_env(text) || commands::short_flag(text, b"i")
+                        let (name, value) = text
+                            .split_once('=')
+                            .map_or((text, None), |(name, value)| (name, Some(value)));
+                        commands::code_running_env(name, value) || commands::short_flag(text, b"in")
                     });
                     sensitive
                 }
-                "word" | "string" | "raw_string" | "ansi_c_string" | "concatenation"
-                | "subscript" => {
+                "expansion" => {
+                    let mut cursor = node.walk();
+                    source[node.byte_range()].starts_with("${!")
+                        || (node
+                            .child_by_field_name("operator")
+                            .is_some_and(|op| op.kind() == ":")
+                            && node
+                                .named_children(&mut cursor)
+                                .skip(1)
+                                .any(|part| !literal_arithmetic(part)))
+                }
+                "subscript" => node.child_by_field_name("index").is_none_or(|index| {
+                    !literal_arithmetic(index) && !matches!(&source[index.byte_range()], "@" | "*")
+                }),
+                "word" | "string" | "raw_string" | "ansi_c_string" | "concatenation" => {
                     let word = &source[node.byte_range()];
                     word.contains('[')
                         && (word.contains('`') || word.contains("$(") || word.contains("${"))
@@ -126,7 +163,7 @@ fn command_restrictions<'a>(
     // Bound the work on nested wrappers, which each add a matching subject.
     for _ in 0..16 {
         let word = words[index];
-        if !plain_word(word) {
+        if !plain_word(word) && word != "[" {
             return true;
         }
         let basename = word.rsplit('/').next().unwrap_or(word);
@@ -157,9 +194,9 @@ fn command_restrictions<'a>(
                                 .into(),
                         );
                     }
-                    return commands::git_config_writes(&args[subcommand..]);
+                    return commands::opaque_git(&args[subcommand..]);
                 }
-                return commands::opaque(name, args);
+                return commands::opaque(name, args, || attached_stdin(node, source));
             }
         }
     }
@@ -202,6 +239,41 @@ fn redirection_end(node: Node<'_>) -> usize {
         .unwrap_or(node.end_byte())
 }
 
+fn attached_stdin(command: Node<'_>, source: &str) -> bool {
+    let mut node = command;
+    for _ in 0..32 {
+        let mut cursor = node.walk();
+        let redirects_stdin =
+            node.children_by_field_name("redirect", &mut cursor)
+                .any(|redirect| {
+                    matches!(redirect.kind(), "heredoc_redirect" | "herestring_redirect")
+                        && redirect
+                            .child_by_field_name("descriptor")
+                            .is_none_or(|fd| &source[fd.byte_range()] == "0")
+                });
+        if redirects_stdin
+            && node
+                .child_by_field_name("body")
+                .and_then(last_command)
+                .is_none_or(|last| last == command)
+        {
+            return true;
+        }
+        let Some(parent) = node.parent() else {
+            return false;
+        };
+        if parent.kind() == "pipeline"
+            && node
+                .prev_sibling()
+                .is_some_and(|prev| matches!(prev.kind(), "|" | "|&"))
+        {
+            return true;
+        }
+        node = parent;
+    }
+    true
+}
+
 fn last_command(mut node: Node<'_>) -> Option<Node<'_>> {
     while matches!(node.kind(), "pipeline" | "negated_command") {
         node = node.named_child((node.named_child_count().checked_sub(1)?) as u32)?;
@@ -216,6 +288,7 @@ fn is_command(node: Node<'_>) -> bool {
         | "unset_command"
         | "test_command"
         | "variable_assignments" => true,
+        "compound_statement" => arithmetic_command(node),
         "variable_assignment" => node.parent().is_none_or(|parent| {
             !matches!(
                 parent.kind(),
@@ -224,4 +297,87 @@ fn is_command(node: Node<'_>) -> bool {
         }),
         _ => false,
     }
+}
+
+fn arithmetic_command(node: Node<'_>) -> bool {
+    node.child(0).is_some_and(|child| child.kind() == "((")
+}
+
+fn literal_arithmetic(node: Node<'_>) -> bool {
+    let mut pending = vec![node];
+    while let Some(node) = pending.pop() {
+        match node.kind() {
+            "number" if node.named_child_count() == 0 => continue,
+            "arithmetic_expansion"
+            | "compound_statement"
+            | "binary_expression"
+            | "parenthesized_expression"
+            | "unary_expression"
+            | "ternary_expression" => {
+                let mut cursor = node.walk();
+                pending.extend(node.named_children(&mut cursor));
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn literal_counter_loop(node: Node<'_>, source: &str) -> bool {
+    let (Some(init), Some(test), Some(update), Some(body)) = (
+        node.child_by_field_name("initializer"),
+        node.child_by_field_name("condition"),
+        node.child_by_field_name("update"),
+        node.child_by_field_name("body"),
+    ) else {
+        return false;
+    };
+    let mut cursor = node.walk();
+    for field in ["initializer", "condition", "update"] {
+        if node.children_by_field_name(field, &mut cursor).count() != 1 {
+            return false;
+        }
+    }
+    let Some(counter) = init.child_by_field_name("name") else {
+        return false;
+    };
+    let counter = &source[counter.byte_range()];
+    // Exclude Bash's special variables, whose reads can differ from the
+    // value assigned in the initializer.
+    if !counter
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_lowercase)
+        || !init
+            .child_by_field_name("value")
+            .is_some_and(literal_arithmetic)
+        || !test
+            .child_by_field_name("left")
+            .is_some_and(|left| &source[left.byte_range()] == counter)
+        || !test
+            .child_by_field_name("operator")
+            .is_some_and(|op| matches!(op.kind(), "<" | "<=" | ">" | ">=" | "==" | "!="))
+        || !test
+            .child_by_field_name("right")
+            .is_some_and(literal_arithmetic)
+    {
+        return false;
+    }
+    let update = &source[update.byte_range()];
+    let advances_counter = ["++", "--"].iter().any(|op| {
+        update.strip_prefix(op) == Some(counter) || update.strip_suffix(op) == Some(counter)
+    });
+    // Only admit bodies that cannot change the counter in the current shell.
+    advances_counter
+        && body.named_children(&mut cursor).all(|statement| {
+            statement.kind() == "comment"
+                || (statement.kind() == "command"
+                    && statement.child_by_field_name("name").is_some_and(|name| {
+                        matches!(
+                            &source[name.byte_range()],
+                            ":" | "true" | "false" | "echo" | "printf"
+                        )
+                    })
+                    && statement.named_child(0) == statement.child_by_field_name("name"))
+        })
 }

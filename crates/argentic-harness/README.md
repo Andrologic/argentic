@@ -246,10 +246,23 @@ wrappers such as `env` and `timeout`. Dynamic command words, inline code,
 known launchers and other constructs that can execute hidden commands take
 the strictest explicit shell `deny` or `ask` in each policy layer.
 
-These are best-effort checks on submitted Bash text. A copied or renamed
-executable may evade a command-name rule. Commands such as `make test`,
-`cargo test`, `npm test` and `python3 script.py` run project code that can
-start other programs. Use sandbox-enforced path and network policy when a
+The classifier treats known interpreters as opaque when they have no script,
+use stdin as the script, or receive a pipe, here-document or here-string.
+An explicit inline Awk or Sed program can still consume piped data. The
+classifier also recognizes Git's command-bearing options and `git am` hooks,
+indirect Bash expansions, and arithmetic that can evaluate variable contents.
+Literal arithmetic and simple C-style loops with a literal counter and a body
+limited to output and status builtins can pass under unrelated rules. Arithmetic
+with other variables stays opaque even after a literal assignment earlier in the
+script. Git author and committer metadata, `GIT_TERMINAL_PROMPT`, and literal
+`GIT_PAGER=cat` or an empty pager are allowed. All `PATH` assignments are opaque.
+
+These are best-effort checks on submitted Bash text. The classifier does
+not resolve renamed executables, track values through the script, or model
+every option spelling, interactive command or program-specific syntax.
+It does not inspect configuration on disk, including Git hooks, or project
+code run by commands such as `make test`, `cargo test`, `npm test` and
+`python3 script.py`. Use sandbox-enforced path and network policy when a
 restriction must hold for every descendant.
 
 The engine can enable `write`, `edit` and `apply_patch` for paths relative to
