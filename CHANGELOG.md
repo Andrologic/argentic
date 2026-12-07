@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Argentic file searches honor repository ignore rules and return partial
+  results at scan limits. Grep adds file globs, case folding, and context
+  lines. Read adds numbered line ranges. Edit reports ambiguous locations
+  and can replace a unique block with different edge whitespace.
 - An Argentic agent whose visible text makes the work stop (for example
   `OUTPUT_LIMIT` when the work journal is full) now ends its provider attempt
   at once. The tool calls of that response no longer run.

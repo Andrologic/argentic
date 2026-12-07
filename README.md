@@ -26,6 +26,12 @@ L’hôte autonome accepte les agents dont le document déclare
 configuration des fournisseurs et active le harnais pour `preflight` et
 `start`. [Recette de configuration](crates/argentic-harness/README.md#try-it)
 
+Les outils de recherche du harnais suivent les règles d’exclusion du dépôt.
+Ils indiquent quand un résultat est partiel et proposent de poursuivre par
+page ou de cibler un répertoire. `read` affiche les numéros de ligne et
+`edit` indique où le texte à remplacer apparaît plusieurs fois.
+[Guide des outils](crates/argentic-harness/README.md#direct-tools)
+
 Sous Linux, le shell filtré utilise un relais Rust embarqué dans le binaire.
 La préparation d’un arbre de 20 000 fichiers et 60 Mo passe de 543 à 250 ms
 sur ext4. Le plafond par racine est désormais de 50 000 entrées et 256 Mio.

@@ -11,11 +11,26 @@ use std::{
 use serde::Serialize;
 use tempfile::NamedTempFile;
 
-use super::mutation::FailedPublication;
+use super::{mutation::FailedPublication, Arguments};
 
 const MAX_LINES: usize = 2000;
 const MAX_BYTES: usize = 50 * 1024;
 const MAX_ARTIFACT_BYTES_PER_WORK: usize = 64 * 1024 * 1024;
+
+const CONTINUED: &str = "[Page truncated. Pass next_cursor with the same query to continue.]";
+const ARTIFACT_LIMIT: &str =
+    "[Page truncated. Artifact byte budget exceeded. Pass next_cursor to continue.]";
+const ARTIFACT_UNAVAILABLE: &str =
+    "[Page truncated. Could not retain full output. Pass next_cursor to continue.]";
+
+enum PageMode<'a> {
+    Paginated,
+    OneShot,
+    File {
+        first_line: Option<usize>,
+        notice: &'a str,
+    },
+}
 
 #[derive(Debug, thiserror::Error)]
 #[error("Artifact byte budget exceeded for this work")]
@@ -219,7 +234,7 @@ impl ToolOutput {
 
     /// Bound a tool response without a cursor that would repeat the action.
     pub fn one_shot(&self, text: &str, scope: &str) -> io::Result<Page> {
-        self.page(text, scope, None, None, true)
+        self.page(text, scope, None, None, PageMode::OneShot)
     }
 
     fn reserve(&self, bytes: usize) -> io::Result<()> {
@@ -283,7 +298,24 @@ impl ToolOutput {
         cursor: Option<&str>,
         limit: Option<usize>,
     ) -> io::Result<Page> {
-        self.page(text, scope, cursor, limit, false)
+        self.page(text, scope, cursor, limit, PageMode::Paginated)
+    }
+
+    pub(super) fn paginate_file(
+        &self,
+        text: &str,
+        scope: &str,
+        args: &Arguments,
+        first_line: Option<usize>,
+        notice: &str,
+    ) -> io::Result<Page> {
+        self.page(
+            text,
+            scope,
+            args.cursor.as_deref(),
+            args.limit,
+            PageMode::File { first_line, notice },
+        )
     }
 
     fn page(
@@ -292,7 +324,7 @@ impl ToolOutput {
         scope: &str,
         cursor: Option<&str>,
         limit: Option<usize>,
-        one_shot: bool,
+        mode: PageMode<'_>,
     ) -> io::Result<Page> {
         let screened = self
             .credential
@@ -301,7 +333,15 @@ impl ToolOutput {
             .map(|key| crate::providers::credential::redact(text, key));
         let text = screened.as_deref().unwrap_or(text);
         let hash = fingerprint(scope);
-        let prefix = format!("v1:{hash:016x}:");
+        let prefix = if let PageMode::File { notice, .. } = mode {
+            format!(
+                "v2:{hash:016x}:{:016x}:{:016x}:",
+                fingerprint(text),
+                fingerprint(notice)
+            )
+        } else {
+            format!("v1:{hash:016x}:")
+        };
         let invalid =
             || io::Error::new(io::ErrorKind::InvalidInput, "Invalid or mismatched cursor");
         let start = match cursor {
@@ -315,24 +355,125 @@ impl ToolOutput {
 
         let limit = limit.unwrap_or(MAX_LINES).clamp(1, MAX_LINES);
         let suffix = &text[start..];
-        let end = preview_end(suffix, limit, MAX_BYTES);
+        let (end, preview) = if let PageMode::File { first_line, notice } = mode {
+            let first = first_line.map(|number| {
+                number
+                    + text.as_bytes()[..start]
+                        .iter()
+                        .filter(|&&byte| byte == b'\n')
+                        .count()
+            });
+            let note_bytes = if notice.is_empty() {
+                0
+            } else {
+                notice.len() + 1
+            };
+            let note_lines = usize::from(!notice.is_empty());
+            let (mut end, mut preview) = file_preview(
+                suffix,
+                first,
+                limit.min(MAX_LINES - note_lines),
+                MAX_BYTES - note_bytes,
+            );
+            if end < suffix.len() {
+                (end, preview) = file_preview(
+                    suffix,
+                    first,
+                    limit.min(MAX_LINES - note_lines - 1),
+                    MAX_BYTES
+                        - note_bytes
+                        - ARTIFACT_LIMIT.len().max(ARTIFACT_UNAVAILABLE.len())
+                        - 1,
+                );
+                append_notice(&mut preview, CONTINUED);
+            }
+            append_notice(&mut preview, notice);
+            (end, preview)
+        } else {
+            let end = preview_end(suffix, limit, MAX_BYTES);
+            (end, suffix[..end].into())
+        };
         let next = start + end;
         let truncated = next < text.len();
         let overflow = (truncated && start == 0)
-            .then(|| self.retain(text))
+            .then(|| {
+                if let PageMode::File { notice, .. } = mode {
+                    if !notice.is_empty() {
+                        let mut full = text.to_owned();
+                        append_notice(&mut full, notice);
+                        return self.retain(&full);
+                    }
+                }
+                self.retain(text)
+            })
             .transpose();
         let mut page = Page {
-            text: suffix[..end].into(),
-            next_cursor: (truncated && !one_shot).then(|| format!("{prefix}{next}")),
+            text: preview,
+            next_cursor: (truncated && !matches!(mode, PageMode::OneShot))
+                .then(|| format!("{prefix}{next}")),
             overflow: None,
         };
         match overflow {
             Ok(overflow) => page.overflow = overflow,
-            Err(error) if one_shot => page.note_artifact_loss(&error),
+            Err(error) if matches!(mode, PageMode::OneShot) => page.note_artifact_loss(&error),
+            // File pages can still be recovered by cursor when artifacts are full.
+            Err(error) if matches!(mode, PageMode::File { .. }) => {
+                if let Some(start) = page.text.rfind(CONTINUED) {
+                    let note = if error
+                        .get_ref()
+                        .is_some_and(|source| source.is::<ArtifactBudgetExceeded>())
+                    {
+                        ARTIFACT_LIMIT
+                    } else {
+                        ARTIFACT_UNAVAILABLE
+                    };
+                    page.text
+                        .replace_range(start..start + CONTINUED.len(), note);
+                }
+            }
             Err(error) => return Err(error),
         }
+
         Ok(page)
     }
+}
+
+fn append_notice(text: &mut String, notice: &str) {
+    if !notice.is_empty() {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(notice);
+    }
+}
+
+fn file_preview(
+    suffix: &str,
+    first_line: Option<usize>,
+    lines: usize,
+    bytes: usize,
+) -> (usize, String) {
+    let Some(first_line) = first_line else {
+        let end = preview_end(suffix, lines, bytes);
+        return (end, suffix[..end].into());
+    };
+    let mut end = 0;
+    let mut preview = String::new();
+    for (index, line) in suffix.split_inclusive('\n').take(lines).enumerate() {
+        let prefix = format!("{}\t", first_line + index);
+        let capacity = bytes.saturating_sub(preview.len() + prefix.len());
+        let len = line.floor_char_boundary(line.len().min(capacity));
+        if len == 0 {
+            break;
+        }
+        preview.push_str(&prefix);
+        preview.push_str(&line[..len]);
+        end += len;
+        if len < line.len() {
+            break;
+        }
+    }
+    (end, preview)
 }
 
 fn preview_end(text: &str, lines: usize, bytes: usize) -> usize {

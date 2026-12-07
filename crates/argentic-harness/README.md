@@ -220,10 +220,38 @@ activations of one run, alongside each work's own allowance.
 ## Direct tools
 
 `read`, `list`, `glob` and `grep` take a zero-based `root` index and a
-relative `path`. Directory tools default to the root. `glob` matches against
-paths relative to the selected directory. `grep` takes a regular expression
-and returns filenames, one-based line numbers and matching lines. The 64 MiB
-scan budget counts bytes read from skipped binary and oversized files too.
+relative `path`. The directory tools default to the root.
+
+- `read` opens a UTF-8 file. Use the one-based `offset` and the line `limit`
+  to read a section. Lines have number and tab prefixes by default. Set
+  `line_numbers: false` for plain text. Image and binary files return a
+  notice. A text file over 8 MiB returns its readable prefix.
+- `list` lists the immediate entries of a directory. `glob` searches
+  recursively with a `pattern` relative to the directory, such as `**/*.rs`.
+- `grep` searches file contents with a regular expression. Use `include`
+  and `exclude` to filter by glob. Globs without a slash match basenames.
+  Globs with a slash match paths relative to `path`. Use `ignore_case: true`
+  for case-insensitive matching and `context` for up to 20 lines on each
+  side of a match. Matches use `path:line:text` and context uses
+  `path:line-text`. Results are sorted by path and line. Binary files are
+  skipped and still count toward the byte budget for the bytes read.
+
+Directory searches use nested `.ignore` and `.gitignore` rules and the
+repository's `.git/info/exclude` when it is inside the admitted root. They
+skip hidden entries and common build directories by default. Set
+`include_ignored: true` to include them. Use `path` to search an ignored
+directory directly. Git metadata stored outside an admitted root, as with
+linked worktrees, is outside the search. Read policy applies to the walk
+and to ignore files used as filter input.
+
+File output is limited to 2,000 lines and 50 KiB per page. For the next
+page, pass `next_cursor` as `cursor` with the same query. You can change
+`limit` to change the page size. Start a new query if the result changes
+between pages. Search limits bound the work as well as
+the reply. A scan that hits a limit returns the results it collected and
+explains which limit it hit. After the last page, narrow `path`, `pattern`
+or `include` to find items outside the scan.
+
 Read calls can run in parallel up to `maxParallelReads` when no reviewer is attached.
 Replies retain the provider's call order. Mutations, shell calls and submissions
 are barriers. An accepted submission ends work.
@@ -237,6 +265,11 @@ and denies an `ask` without a reviewer.
 
 The engine can enable `write`, `edit` and `apply_patch` for paths relative to
 the selected root. Edits and patch updates require read and write permission.
+For `edit`, copy the file text without line number prefixes. An ambiguous
+match reports its line numbers. When exact matching finds nothing, a
+unique block of whole lines can match despite differences in edge spaces
+and tabs. Supply the intended indentation in `new_text`. Edits keep the
+file's line endings.
 Patch moves also require permission on the destination. Writes use per-file queues
 and atomic replacement. The Host revalidates every requested file action
 against the current policy after the tool acquires its locks, including

@@ -30,6 +30,53 @@ async fn call(registry: &Arc<Registry>, name: &str, args: Value) -> Result<Strin
 }
 
 #[test]
+fn file_tool_schemas_document_only_their_own_parameters() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = registry(dir.path(), Some(Preset::Workspace), &[]);
+    let shared = ["path", "root"];
+    let paging = ["cursor", "limit"];
+    for (name, specific, paginated) in [
+        ("read", &["offset", "line_numbers"][..], true),
+        ("list", &["include_ignored"][..], true),
+        ("glob", &["pattern", "include_ignored"][..], true),
+        (
+            "grep",
+            &[
+                "pattern",
+                "include",
+                "exclude",
+                "ignore_case",
+                "context",
+                "include_ignored",
+            ][..],
+            true,
+        ),
+        ("write", &["content"][..], false),
+        ("edit", &["old_text", "new_text", "replace_all"][..], false),
+    ] {
+        let (_, tool) = registry
+            .definitions()
+            .find(|(_, tool)| tool.name == name)
+            .unwrap();
+        let expected = shared
+            .iter()
+            .chain(if paginated { &paging[..] } else { &[] })
+            .chain(specific);
+        let properties = tool.parameters["properties"].as_object().unwrap();
+        assert_eq!(properties.len(), expected.clone().count(), "{name}");
+        for field in expected {
+            let schema = &properties[*field];
+            assert!(schema["description"]
+                .as_str()
+                .is_some_and(|text| !text.is_empty()));
+            for keyword in ["maxLength", "minLength", "pattern"] {
+                assert!(schema.get(keyword).is_none(), "{name}.{field}");
+            }
+        }
+    }
+}
+
+#[test]
 fn permissions_matrix() {
     let root = std::env::current_dir().unwrap();
     let zones = [
@@ -1083,15 +1130,183 @@ async fn blanket_shell_refuses_a_host_rule_before_launching_the_command() {
 }
 
 #[tokio::test]
-async fn grep_counts_bytes_from_files_that_fail_utf8_decoding() {
+async fn grep_skips_binary_files_and_filters_sorted_context() {
+    use std::io::Write;
     let fixture = tempfile::tempdir().unwrap();
-    let binary = vec![0xff; 8 * 1024 * 1024];
+    let root = fixture.path();
     for i in 0..9 {
-        fs::write(fixture.path().join(format!("binary-{i}")), &binary).unwrap();
+        let mut file = fs::File::create(root.join(format!("binary-{i}.rs"))).unwrap();
+        file.write_all(&[0xff]).unwrap();
+        file.set_len(8 * 1024 * 1024).unwrap();
     }
-    let registry = Arc::new(registry(fixture.path(), Some(Preset::ReadOnly), &[]));
-    let error = call(&registry, "grep", json!({"pattern":"absent"}))
+    fs::create_dir(root.join("src")).unwrap();
+    for (path, content) in [
+        ("hidden.txt", "NEEDLE\n"),
+        ("src/skip.rs", "NEEDLE\n"),
+        ("src/z.rs", "z before\nNEEDLE\nz after\n"),
+        (
+            "src/a.rs",
+            "before\nNEEDLE\nshared\nneedle\nafter\nunused\n",
+        ),
+    ] {
+        fs::write(root.join(path), content).unwrap();
+    }
+    let registry = Arc::new(registry(root, Some(Preset::ReadOnly), &[]));
+    let args = json!({"pattern":"needle","include":"*.rs","exclude":"src/skip.rs","ignore_case":true,"context":1});
+    let text = call(&registry, "grep", args.clone()).await.unwrap();
+    assert_eq!(
+        text,
+        concat!(
+            "src/a.rs:1-before\nsrc/a.rs:2:NEEDLE\nsrc/a.rs:3-shared\n",
+            "src/a.rs:4:needle\nsrc/a.rs:5-after\n",
+            "src/z.rs:1-z before\nsrc/z.rs:2:NEEDLE\nsrc/z.rs:3-z after\n",
+        )
+    );
+    let mut page_args = args;
+    page_args["limit"] = json!(2);
+    let page = registry
+        .read_tool(
+            ToolCall {
+                name: "grep".into(),
+                id: "page".into(),
+                arguments: page_args.to_string(),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(page.text.contains("src/a.rs:2:NEEDLE"));
+    page_args["cursor"] = json!(page.next_cursor.unwrap());
+    page_args["context"] = json!(0);
+    assert!(call(&registry, "grep", page_args.clone()).await.is_err());
+    page_args["context"] = json!(1);
+    fs::write(root.join("src/z.rs"), "needle\n").unwrap();
+    assert!(call(&registry, "grep", page_args).await.is_err());
+}
+
+#[tokio::test]
+async fn grep_reports_partial_results_at_byte_and_result_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for i in 0..9 {
+        fs::write(
+            root.join(format!("text-{i}")),
+            format!("needle\n{}", "x".repeat(8 * 1024 * 1024 - 7)),
+        )
+        .unwrap();
+    }
+    let registry = Arc::new(registry(root, Some(Preset::ReadOnly), &[]));
+    let text = call(&registry, "grep", json!({"pattern":"^needle$"}))
+        .await
+        .unwrap();
+    assert_eq!(text.matches(":1:needle").count(), 8);
+    assert!(
+        text.contains("64 MiB scan limit") && text.contains("Narrow path"),
+        "{text}"
+    );
+
+    fs::create_dir(root.join("matches")).unwrap();
+    fs::write(root.join("matches/all"), "needle\n".repeat(22_000)).unwrap();
+    let text = call(
+        &registry,
+        "grep",
+        json!({"path":"matches","pattern":"needle","limit":2}),
+    )
+    .await
+    .unwrap();
+    assert!(text.starts_with("matches/all:1:needle\nmatches/all:2:needle\n"));
+    assert!(text.contains("search result limit"), "{text}");
+}
+
+#[tokio::test]
+async fn list_and_glob_paginate_the_bounded_results_after_the_entry_limit() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    for i in (0..20_001).rev() {
+        fs::File::create(root.join(format!("{i:05}.rs"))).unwrap();
+    }
+    let registry = Arc::new(registry(root, Some(Preset::ReadOnly), &[]));
+    for name in ["list", "glob"] {
+        let mut args = if name == "glob" {
+            json!({"limit":2,"pattern":"*.rs"})
+        } else {
+            json!({"limit":2})
+        };
+        let page = |args: &Value| {
+            registry.read_tool(
+                ToolCall {
+                    name: name.into(),
+                    id: "page".into(),
+                    arguments: args.to_string(),
+                },
+                CancellationToken::new(),
+            )
+        };
+        let first = page(&args).await.unwrap();
+        args["cursor"] = json!(first.next_cursor.unwrap());
+        let second = page(&args).await.unwrap();
+        let paths: Vec<_> = first
+            .text
+            .lines()
+            .take(2)
+            .chain(second.text.lines().take(2))
+            .collect();
+        assert_eq!(paths.len(), 4);
+        assert!(paths.windows(2).all(|pair| pair[0] < pair[1]), "{paths:?}");
+        for text in [first.text, second.text] {
+            assert!(
+                text.contains("20,000-entry scan limit") && text.contains("at least 1"),
+                "{text}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn edit_reports_ambiguity_and_preserves_line_endings() {
+    let fixture = tempfile::tempdir().unwrap();
+    let path = fixture.path().join("source");
+    let registry = Arc::new(registry(fixture.path(), Some(Preset::Workspace), &[]));
+    let ambiguous = "  old\r\nseparator\n\told\r\n";
+    fs::write(&path, ambiguous).unwrap();
+    for (old, all, kind) in [
+        ("old", false, "exact"),
+        (" old ", true, "whitespace-tolerant"),
+    ] {
+        let error = call(
+            &registry,
+            "edit",
+            json!({"path":"source","old_text":old,"new_text":"new","replace_all":all}),
+        )
         .await
         .unwrap_err();
-    assert!(error.contains("Search byte budget exceeded"), "{error}");
+        assert!(
+            error.contains(kind) && error.contains("lines 1, 3"),
+            "{error}"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), ambiguous);
+    }
+    fs::write(&path, "start\n  old  \r\n  next\r\nstop\r\n").unwrap();
+    call(
+        &registry,
+        "edit",
+        json!({"path":"source","old_text":"old\nnext","new_text":"  updated\n  next"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "start\n  updated\r\n  next\r\nstop\r\n"
+    );
+    call(
+        &registry,
+        "edit",
+        json!({"path":"source","old_text":"updated\n  next","new_text":"done\n  last"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "start\n  done\r\n  last\r\nstop\r\n"
+    );
 }

@@ -186,30 +186,244 @@ async fn output_caps_spill_and_paginate_with_utf8_progress() {
     let content = format!("{}\n{}", "€".repeat(20_000), "x\n".repeat(3000));
     std::fs::write(dir.path().join("long.txt"), &content).unwrap();
     let registry = registry(dir.path(), &[]);
-    let mut page = tool(&registry, "read", json!({"path":"long.txt"}))
-        .await
-        .unwrap();
+    let mut page = tool(
+        &registry,
+        "read",
+        json!({"path":"long.txt","line_numbers":false}),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         std::fs::read_to_string(page.overflow.take().unwrap().path()).unwrap(),
         content
     );
-    assert!(page.text.len() <= 50 * 1024);
-    let mut reassembled = page.text;
-    while let Some(cursor) = page.next_cursor {
+    let mut reassembled = String::new();
+    loop {
+        assert!(page.text.len() <= 50 * 1024);
+        assert!(page.text.lines().count() <= 2000);
+        let Some(cursor) = page.next_cursor else {
+            reassembled.push_str(&page.text);
+            break;
+        };
+        let (body, notice) = page.text.rsplit_once('\n').unwrap();
+        assert!(notice.starts_with("[Page truncated."));
+        reassembled.push_str(body);
+        // File pages add a newline before the notice only when the page ends mid-line.
+        if content[reassembled.len()..].starts_with('\n') {
+            reassembled.push('\n');
+        }
         assert!(tool(&registry, "list", json!({"cursor":cursor}))
             .await
             .is_err());
         page = tool(
             &registry,
             "read",
-            json!({"path":"long.txt","cursor":cursor}),
+            json!({"path":"long.txt","line_numbers":false,"cursor":cursor}),
         )
         .await
         .unwrap();
-        assert!(page.text.lines().count() <= 2000);
-        reassembled.push_str(&page.text);
     }
     assert_eq!(reassembled, content);
+}
+
+#[tokio::test]
+async fn read_returns_line_ranges_and_binary_notices() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("text"), "first\r\n\r\nthird\r\nfourth").unwrap();
+    std::fs::write(dir.path().join("pixel"), b"\x89PNG\r\n\x1a\n").unwrap();
+    std::fs::write(dir.path().join("binary"), b"binary\0").unwrap();
+    let registry = registry(dir.path(), &[]);
+    let page = tool(
+        &registry,
+        "read",
+        json!({"path":"text", "offset":2, "limit":2}),
+    )
+    .await
+    .unwrap();
+    assert!(page.text.starts_with("2\t\n3\tthird\n[Page truncated."));
+    let cursor = page.next_cursor.unwrap();
+    assert!(tool(
+        &registry,
+        "read",
+        json!({"path":"text","offset":1,"cursor":cursor})
+    )
+    .await
+    .is_err());
+    let last = tool(
+        &registry,
+        "read",
+        json!({"path":"text","offset":2,"cursor":cursor}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(last.text, "4\tfourth");
+    assert!(last.next_cursor.is_none());
+    assert_eq!(
+        tool(
+            &registry,
+            "read",
+            json!({"path":"text","offset":3,"line_numbers":false})
+        )
+        .await
+        .unwrap()
+        .text,
+        "third\nfourth"
+    );
+    assert!(tool(&registry, "read", json!({"path":"text","offset":9}))
+        .await
+        .unwrap()
+        .text
+        .contains("past the end"));
+    assert!(tool(&registry, "read", json!({"path":"pixel"}))
+        .await
+        .unwrap()
+        .text
+        .contains("Image file"));
+    assert!(tool(&registry, "read", json!({"path":"binary"}))
+        .await
+        .unwrap()
+        .text
+        .contains("Binary or non-UTF-8"));
+
+    let mut large = std::fs::File::create(dir.path().join("large")).unwrap();
+    use std::io::Write;
+    let chunk = "large text sample\n".repeat(4096);
+    for _ in 0..120 {
+        large.write_all(chunk.as_bytes()).unwrap();
+    }
+    let page = tool(&registry, "read", json!({"path":"large","limit":1}))
+        .await
+        .unwrap();
+    assert!(page.text.starts_with("1\tlarge text sample"));
+    assert!(page.text.contains("8 MiB file limit"));
+    assert!(page.next_cursor.is_some());
+}
+
+#[tokio::test]
+async fn search_ignore_precedence_and_policy_match_on_all_directory_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for folder in [".git/info", ".next", "src", "target"] {
+        std::fs::create_dir_all(root.join(folder)).unwrap();
+    }
+    for path in [
+        "top.rs",
+        ".dot.rs",
+        ".next/hidden.rs",
+        "target/build.rs",
+        "ignored.rs",
+        "excluded.rs",
+        "subtree-only.rs",
+        "src/local.rs",
+        "src/keep.rs",
+        "src/default.rs",
+        "src/overridden.rs",
+        "src/drop.tmp.rs",
+        "src/denied.rs",
+        "src/subtree-only.rs",
+        ".git/info/secret.rs",
+    ] {
+        std::fs::write(root.join(path), "needle\n").unwrap();
+    }
+    for (name, rules) in [
+        (".gitignore", "/ignored.rs\n*.rs.tmp\n"),
+        (".ignore", "overridden.rs\n!.dot.rs\n"),
+        (".git/info/exclude", "excluded.rs\nlocal.rs\n"),
+        (
+            "src/.gitignore",
+            "/subtree-only.rs\n!overridden.rs\n!local.rs\n",
+        ),
+        ("src/.ignore", "*.tmp.rs\n"),
+    ] {
+        std::fs::write(root.join(name), rules).unwrap();
+    }
+    let deny = ReadRule {
+        pattern: Some("src/denied.rs".into()),
+        effect: Effect::Deny,
+    };
+    let registry = registry(root, std::slice::from_ref(&deny));
+    let list = tool(&registry, "list", json!({})).await.unwrap();
+    assert_eq!(list.text, ".dot.rs\nsrc\nsubtree-only.rs\ntop.rs\n");
+    let expected = [
+        ".dot.rs",
+        "src/default.rs",
+        "src/keep.rs",
+        "src/local.rs",
+        "subtree-only.rs",
+        "top.rs",
+    ];
+    let glob = tool(&registry, "glob", json!({"pattern":"**/*.rs"}))
+        .await
+        .unwrap();
+    assert_eq!(glob.text.lines().collect::<Vec<_>>(), expected);
+    let grep = tool(&registry, "grep", json!({"pattern":"needle"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        grep.text
+            .lines()
+            .map(|line| line.split_once(':').unwrap().0)
+            .collect::<Vec<_>>(),
+        expected
+    );
+    let nested = tool(&registry, "glob", json!({"path":"src","pattern":"*.rs"}))
+        .await
+        .unwrap();
+    assert_eq!(nested.text.lines().collect::<Vec<_>>(), &expected[1..4]);
+
+    for (name, pattern) in [("list", ""), ("glob", "**"), ("grep", "needle")] {
+        let args = if name == "list" {
+            json!({"include_ignored":true})
+        } else {
+            json!({"include_ignored":true,"pattern":pattern})
+        };
+        let text = tool(&registry, name, args).await.unwrap().text;
+        assert!(text.contains("ignored.rs"), "{text}");
+        assert!(text.contains("excluded.rs"), "{text}");
+        assert!(text.contains("target"), "{text}");
+        assert!(!text.contains("denied.rs"));
+        assert!(!text.contains(".git/info"));
+    }
+    assert!(tool(&registry, "read", json!({"path":".git/info/exclude"}))
+        .await
+        .is_err());
+    let restricted = self::registry(
+        root,
+        &[
+            deny,
+            ReadRule {
+                pattern: Some(".git/info/exclude".into()),
+                effect: Effect::Deny,
+            },
+        ],
+    );
+    assert!(tool(&restricted, "list", json!({}))
+        .await
+        .unwrap()
+        .text
+        .contains("excluded.rs"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ignore_file_links_cannot_change_search_results() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir_all(workspace.join(".git/info")).unwrap();
+    let rules = dir.path().join("rules");
+    std::fs::write(&rules, "*.rs\n").unwrap();
+    symlink(&rules, workspace.join(".ignore")).unwrap();
+    std::fs::hard_link(&rules, workspace.join(".git/info/exclude")).unwrap();
+    std::fs::write(workspace.join("code.rs"), "needle").unwrap();
+    let registry = registry(&workspace, &[]);
+    assert_eq!(
+        tool(&registry, "glob", json!({"pattern":"*.rs"}))
+            .await
+            .unwrap()
+            .text,
+        "code.rs\n"
+    );
 }
 
 #[test]

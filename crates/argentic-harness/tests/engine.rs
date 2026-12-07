@@ -504,7 +504,7 @@ async fn compaction_reserves_tokens_for_the_next_agent_request() {
     work.messages
         .extend(recorded_tool_turn("old", "x".repeat(3000)));
     work.messages
-        .extend(recorded_tool_turn("recent", "x".repeat(12_000)));
+        .extend(recorded_tool_turn("recent", "x".repeat(9000)));
     let (_, steer) = mpsc::channel(1);
     let report = harness
         .with_context_window(Some(6000))
@@ -545,7 +545,7 @@ async fn compaction_rechecks_the_input_budget_after_summarizing_each_old_range()
         *text = "old ".repeat(3000);
     }
     work.messages.extend(old);
-    let mission = Message::User("mission ".repeat(1500));
+    let mission = Message::User("mission ".repeat(1050));
     work.messages.push(mission.clone());
     let (_, steer) = mpsc::channel(1);
     let report = harness
