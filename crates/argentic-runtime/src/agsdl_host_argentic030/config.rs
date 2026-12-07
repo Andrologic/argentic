@@ -4,14 +4,14 @@ use argentic_harness::{
     config::Settings,
     providers::{
         reasoning_capability, AnthropicMessages, ChatCompletions, HttpClient, ModelName,
-        OpenAiResponses, Provider, ReasoningCapability,
+        OpenAiResponses, Provider, ReasoningCapability, ReasoningReplay,
     },
     tools::ShellNetwork,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, num::NonZeroU32, path::PathBuf, sync::Arc};
+use std::{collections::BTreeMap, num::NonZeroU32, path::PathBuf, sync::Arc, time::Duration};
 use url::Url;
 
 #[derive(Deserialize)]
@@ -40,12 +40,20 @@ struct ProviderConfig {
     api_key_env: Option<String>,
     reasoning_catalog: Option<String>,
     models: Vec<String>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    prompt_caching: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_caching: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     context_window_tokens: Option<u32>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     model_context_window_tokens: BTreeMap<String, u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream_idle_timeout_ms: Option<NonZeroU32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_replay: Option<ReasoningReplay>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    model_reasoning_replay: BTreeMap<String, ReasoningReplay>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_cache_key: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -84,6 +92,14 @@ pub(super) fn invalid_model(pointer: &str) -> crate::persistence::dto::EngineFai
 }
 
 impl ProviderConfig {
+    fn reasoning_replay(&self, model: &ModelName) -> ReasoningReplay {
+        self.model_reasoning_replay
+            .get(configured_model_name(model).as_ref())
+            .copied()
+            .or(self.reasoning_replay)
+            .unwrap_or_default()
+    }
+
     fn catalog<'a>(&'a self, provider_id: &'a str) -> &'a str {
         self.reasoning_catalog
             .as_deref()
@@ -158,9 +174,26 @@ impl ArgenticConfig030 {
         }
         for (id, provider) in &self.providers {
             provider.endpoint()?;
-            if provider.prompt_caching && !matches!(provider.protocol, Protocol::AnthropicMessages)
+            if provider.prompt_caching == Some(true)
+                && !matches!(provider.protocol, Protocol::AnthropicMessages)
             {
                 return Err(config_error("promptCaching requires anthropic-messages"));
+            }
+            if !matches!(provider.protocol, Protocol::ChatCompletions)
+                && (provider.reasoning_replay.is_some()
+                    || !provider.model_reasoning_replay.is_empty())
+            {
+                return Err(config_error(
+                    "Reasoning replay settings require chat-completions",
+                ));
+            }
+            if let Some(key) = &provider.prompt_cache_key {
+                if !matches!(provider.protocol, Protocol::OpenAiResponses) {
+                    return Err(config_error("promptCacheKey requires openai-responses"));
+                }
+                if key.trim().is_empty() || key.len() > 64 {
+                    return Err(config_error("promptCacheKey must contain 1 to 64 bytes"));
+                }
             }
             if provider.context_window_tokens == Some(0) {
                 return Err(config_error(
@@ -195,6 +228,15 @@ impl ArgenticConfig030 {
             {
                 return Err(config_error(
                     "Each modelContextWindowTokens entry must name a configured model and have a positive window",
+                ));
+            }
+            if provider
+                .model_reasoning_replay
+                .keys()
+                .any(|model| !seen.contains(model))
+            {
+                return Err(config_error(
+                    "Each modelReasoningReplay entry must name a configured model",
                 ));
             }
         }
@@ -336,39 +378,62 @@ impl ArgenticConfig030 {
         let id = model.provider();
         let credential = key.as_deref();
         let map_error = |_| config_error("Cannot initialize the configured provider or credential");
+        let idle_timeout = provider
+            .stream_idle_timeout_ms
+            .map(|ms| Duration::from_millis(u64::from(ms.get())));
         let client: Arc<dyn Provider> = match provider.protocol {
-            Protocol::ChatCompletions => Arc::new(
-                ChatCompletions::with_http_client(id, endpoint, credential, http)
+            Protocol::ChatCompletions => {
+                let mut client = ChatCompletions::with_http_client(id, endpoint, credential, http)
                     .map_err(map_error)?
-                    .with_attempt_effort_fallback(),
-            ),
-            Protocol::AnthropicMessages => Arc::new(
-                AnthropicMessages::with_http_client(id, endpoint, credential, http)
+                    .with_reasoning_replay(provider.reasoning_replay(model))
+                    .with_attempt_effort_fallback();
+                if let Some(timeout) = idle_timeout {
+                    client = client.with_stream_idle_timeout(timeout);
+                }
+                Arc::new(client)
+            }
+            Protocol::AnthropicMessages => {
+                let mut client =
+                    AnthropicMessages::with_http_client(id, endpoint, credential, http)
+                        .map_err(map_error)?
+                        .with_reasoning_catalog(provider.catalog(id))
+                        .with_prompt_caching(provider.prompt_caching.unwrap_or(true))
+                        .with_attempt_effort_fallback();
+                if let Some(timeout) = idle_timeout {
+                    client = client.with_stream_idle_timeout(timeout);
+                }
+                Arc::new(client)
+            }
+            Protocol::OpenAiResponses => {
+                let mut client = OpenAiResponses::with_http_client(id, endpoint, credential, http)
                     .map_err(map_error)?
-                    .with_reasoning_catalog(provider.catalog(id))
-                    .with_prompt_caching(provider.prompt_caching)
-                    .with_attempt_effort_fallback(),
-            ),
-            Protocol::OpenAiResponses => Arc::new(
-                OpenAiResponses::with_http_client(id, endpoint, credential, http)
-                    .map_err(map_error)?
-                    .with_attempt_effort_fallback(),
-            ),
+                    .with_attempt_effort_fallback();
+                if let Some(timeout) = idle_timeout {
+                    client = client.with_stream_idle_timeout(timeout);
+                }
+                if let Some(key) = &provider.prompt_cache_key {
+                    client = client.with_prompt_cache_key(key);
+                }
+                Arc::new(client)
+            }
         };
         Ok((client, key))
     }
 
     pub(super) fn context_window(&self, model: &ModelName) -> Option<u32> {
         let provider = self.providers.get(model.provider())?;
-        let name = match model.variant() {
-            Some(variant) => std::borrow::Cow::Owned(format!("{}#{variant}", model.model())),
-            None => std::borrow::Cow::Borrowed(model.model()),
-        };
         provider
             .model_context_window_tokens
-            .get(name.as_ref())
+            .get(configured_model_name(model).as_ref())
             .copied()
             .or(provider.context_window_tokens)
+    }
+}
+
+fn configured_model_name(model: &ModelName) -> std::borrow::Cow<'_, str> {
+    match model.variant() {
+        Some(variant) => std::borrow::Cow::Owned(format!("{}#{variant}", model.model())),
+        None => std::borrow::Cow::Borrowed(model.model()),
     }
 }
 
@@ -389,4 +454,47 @@ fn validate_responses_limits(settings: &Settings, pointer: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_reasoning_replay_overrides_the_provider_mode() {
+        let value = json!({"providers":{"local":{
+            "protocol":"chat-completions",
+            "baseUrl":"http://127.0.0.1:8000/v1",
+            "models":["Qwen/Qwen3-8B","Qwen/Qwen3-8B#plain"],
+            "reasoningReplay":"reasoning_content",
+            "modelReasoningReplay":{"Qwen/Qwen3-8B#plain":"off"},
+            "streamIdleTimeoutMs":2500
+        }}});
+        let config: ArgenticConfig030 = serde_json::from_value(value.clone()).unwrap();
+        config.validate().unwrap();
+        let provider = &config.providers["local"];
+        assert_eq!(provider.stream_idle_timeout_ms.unwrap().get(), 2500);
+        assert_eq!(
+            provider.reasoning_replay(&"local/Qwen/Qwen3-8B".parse().unwrap()),
+            ReasoningReplay::ReasoningContent
+        );
+        assert_eq!(
+            provider.reasoning_replay(&"local/Qwen/Qwen3-8B#plain".parse().unwrap()),
+            ReasoningReplay::Off
+        );
+
+        for (field, invalid_value) in [
+            ("modelReasoningReplay", json!({"unknown":"reasoning"})),
+            ("protocol", json!("openai-responses")),
+            ("promptCacheKey", json!("wrong-protocol")),
+        ] {
+            let mut value = value.clone();
+            value["providers"]["local"][field] = invalid_value;
+            let config: ArgenticConfig030 = serde_json::from_value(value).unwrap();
+            assert_eq!(
+                config.validate().unwrap_err().code,
+                "ARGENTIC_PROVIDER_CONFIG"
+            );
+        }
+    }
 }

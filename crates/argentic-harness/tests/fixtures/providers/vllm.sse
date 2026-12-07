@@ -1,0 +1,13 @@
+data: {"id":"chatcmpl-fixture","object":"chat.completion.chunk","created":1734567890,"model":"Qwen/Qwen3-8B","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}],"usage":{}}
+
+data: {"id":"chatcmpl-fixture","object":"chat.completion.chunk","created":1734567890,"model":"Qwen/Qwen3-8B","choices":[{"index":0,"delta":{"reasoning":"Lire le mémo.","reasoning_content":"Lire le mémo."},"finish_reason":null}],"usage":null}
+
+data: {"id":"chatcmpl-fixture","object":"chat.completion.chunk","created":1734567890,"model":"Qwen/Qwen3-8B","choices":[{"index":0,"delta":{"tool_calls":[{"function":{"arguments":"{\"path\":\"mémo.txt\"}","name":"read"},"index":0}]},"finish_reason":null}],"usage":null}
+
+data: {"id":"chatcmpl-fixture","object":"chat.completion.chunk","created":1734567890,"model":"Qwen/Qwen3-8B","choices":[{"index":0,"delta":{},"finish_reason":"function_call"}],"usage":null}
+
+data: {"id":"chatcmpl-fixture","object":"chat.completion.chunk","created":1734567890,"model":"Qwen/Qwen3-8B","choices":[],"usage":{"prompt_tokens":152,"completion_tokens":18,"total_tokens":170}}
+
+data: [DONE]
+
+: end of stream
