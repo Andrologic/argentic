@@ -142,8 +142,8 @@ impl DispatchLease030<'_> {
             return Err(refused());
         };
         let (raw, current): (String, bool) = sqlx::query_as(
-            "SELECT state_json, json_extract(plan_json,'$.versions.contract') IN ('agsdl-0.4.0', 'agsdl-0.5.0', 'agsdl-prototype-run-input') FROM engine_flow030_runs WHERE system_id=? AND invocation_id=?"
-        ).bind(&self.effect.identity.system_start_id).bind(&self.effect.identity.flow_invocation_id)
+            "SELECT state_json, json_extract(plan_json,'$.versions.contract') IN (SELECT value FROM json_each(?)) FROM engine_flow030_runs WHERE system_id=? AND invocation_id=?"
+        ).bind(super::flow040_contracts_json()?).bind(&self.effect.identity.system_start_id).bind(&self.effect.identity.flow_invocation_id)
             .fetch_one(&self.pool).await?;
         let state: FlowState030 = serde_json::from_str(&raw)?;
         if let Some((attempt, _)) = recipient {

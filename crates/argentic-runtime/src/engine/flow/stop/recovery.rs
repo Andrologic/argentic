@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 // The same lifecycle rule protects pending Stops from interruption and
 // selects the runs whose cleanup can be recovered.
-fn stop_recovery_contracts_json() -> Result<String> {
+pub(crate) fn flow040_contracts_json() -> Result<String> {
     let contracts: Vec<_> = argentic_core::SUPPORTED_CONTRACTS
         .iter()
         .copied()
@@ -84,7 +84,7 @@ pub(super) async fn mark_interrupted_tx(
              AND EXISTS(SELECT 1 FROM engine_flow030_system_stop_requests s
                  WHERE s.system_id=r.system_id AND s.invocation_id=r.invocation_id AND s.event_id IS NOT NULL))
          RETURNING system_id"
-    ).bind(generation).bind(generation).bind(system).bind(system).bind(stop_recovery_contracts_json()?).fetch_all(&mut *db).await?;
+    ).bind(generation).bind(generation).bind(system).bind(system).bind(flow040_contracts_json()?).fetch_all(&mut *db).await?;
     if !interrupted.is_empty() {
         sqlx::query(crate::sqlite::INTERRUPTION_CLOCK_SCHEMA)
             .execute(&mut *db)
@@ -158,7 +158,7 @@ pub(crate) async fn recover_pending_stops030(host: &HostState, pool: &SqlitePool
          WHERE o.status='revoked' AND json_extract(r.plan_json,'$.versions.contract') IN (SELECT value FROM json_each(?))
          AND json_extract(r.state_json,'$.stopping') AND json_extract(r.state_json,'$.verdict') IS NULL
          AND s.event_id IS NOT NULL"
-    ).bind(stop_recovery_contracts_json()?).fetch_all(pool).await?;
+    ).bind(flow040_contracts_json()?).fetch_all(pool).await?;
     for row in rows {
         let capture: StartCapture030 = serde_json::from_str(row.try_get("capture_json")?)?;
         let plan: FlowPlan030 = serde_json::from_str(&capture.compiled_plan_json)?;

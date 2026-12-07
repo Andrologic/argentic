@@ -1093,12 +1093,17 @@ pub(crate) use ownership::{check_owner, Authority};
 
 #[cfg(test)]
 use stop::inspect_system_stop_request030;
+#[cfg(test)]
+pub(crate) use stop::request_system_stop030;
 pub(crate) use stop::{
     interrupt_previous_runs030, interrupt_run030, read_retained_stop, recover_pending_stops030,
     settle_stopped_timeout_tx, NativeSystemStopReceipt030, SupersededClockTicket030,
 };
+// Only some platforms run the recovery tests that scope this task local.
+pub(crate) use stop::flow040_contracts_json;
 #[cfg(test)]
-pub(crate) use stop::{request_system_stop030, RECOVERY_TEST_HOST030};
+#[allow(unused_imports)]
+pub(crate) use stop::RECOVERY_TEST_HOST030;
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
