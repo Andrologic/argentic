@@ -234,38 +234,59 @@ impl Registry {
     }
 
     fn sandbox_path(&self, path: &Path) -> OsString {
-        if ["workspace", "directories", "mcp"]
-            .iter()
-            .any(|root| path.starts_with(Path::new("/").join(root)))
-        {
-            return path.as_os_str().to_owned();
-        }
-        self.roots
-            .iter()
-            .enumerate()
-            .filter_map(|(index, root)| {
-                path.strip_prefix(&root.path)
-                    .ok()
-                    .map(|relative| (index, relative))
-            })
-            .min_by_key(|(_, relative)| relative.components().count())
-            .map_or_else(
-                || path.as_os_str().to_owned(),
-                |(index, relative)| {
-                    let root = if index == 0 {
-                        "/workspace".into()
-                    } else {
-                        format!("/directories/{index}")
-                    };
-                    Path::new(OsStr::new(&root)).join(relative).into_os_string()
-                },
-            )
+        sandbox_path(self.roots.iter().map(|root| root.path.as_path()), path)
     }
+}
+
+/// Translates a host path under an admitted root to its sandbox mount.
+/// Host roots are matched first: a host workspace may itself live under a
+/// directory such as `/workspace`. Other paths, including the `/mcp` asset
+/// mount, pass through unchanged.
+fn sandbox_path<'a>(roots: impl Iterator<Item = &'a Path>, path: &Path) -> OsString {
+    roots
+        .enumerate()
+        .filter_map(|(index, root)| {
+            path.strip_prefix(root)
+                .ok()
+                .map(|relative| (index, relative))
+        })
+        .min_by_key(|(_, relative)| relative.components().count())
+        .map_or_else(
+            || path.as_os_str().to_owned(),
+            |(index, relative)| {
+                let root = if index == 0 {
+                    "/workspace".into()
+                } else {
+                    format!("/directories/{index}")
+                };
+                Path::new(OsStr::new(&root)).join(relative).into_os_string()
+            },
+        )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_roots_under_sandbox_prefixes_are_translated() {
+        let roots = [Path::new("/workspace/project"), Path::new("/mcp/data")];
+        let translate = |path: &str| sandbox_path(roots.iter().copied(), Path::new(path));
+        assert_eq!(
+            translate("/workspace/project/./server"),
+            "/workspace/server"
+        );
+        assert_eq!(
+            translate("/workspace/project/src/a.txt"),
+            "/workspace/src/a.txt"
+        );
+        assert_eq!(
+            translate("/mcp/data/input.json"),
+            "/directories/1/input.json"
+        );
+        assert_eq!(translate("/mcp/server.py"), "/mcp/server.py");
+        assert_eq!(translate("/usr/bin/python3"), "/usr/bin/python3");
+    }
 
     #[test]
     fn preflight_requires_the_network_relay_after_the_offline_probe() {
