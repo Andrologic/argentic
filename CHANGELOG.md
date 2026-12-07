@@ -6,6 +6,9 @@
   only objects from the current snapshot. Set `shellGit: false` to skip Git
   setup and avoid content hashing on read-only shell roots.
 
+- Shell snapshots and direct searches share confined ignore loading and
+  matching budgets. Shell staging applies local `.ignore`, `.gitignore`
+  and permitted `.git/info/exclude` rules before freezing them for publication.
 - Argentic now includes coding and workspace guidance in the native agent
   prompt. The host can replace or extend the base prompt. Root-level
   repository instructions pass through the confined read policy, with

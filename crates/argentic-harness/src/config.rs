@@ -147,21 +147,11 @@ impl Settings {
                 }
             }
             if let Some(excludes) = data["shellExcludes"].as_array() {
-                for pattern in excludes.iter().filter_map(Value::as_str) {
-                    if pattern.is_empty()
-                        || pattern.starts_with(['!', '#'])
-                        || pattern.contains(['\n', '\r'])
-                    {
-                        return Err(format!(
-                            "{layer:?}: shellExcludes requires exclusion patterns"
-                        ));
-                    }
-                    let mut matcher = ignore::gitignore::GitignoreBuilder::new("");
-                    matcher
-                        .add_line(None, pattern)
-                        .map_err(|error| format!("{layer:?}: shellExcludes: {error}"))?;
-                    settings.shell_excludes.push(pattern.to_owned());
-                }
+                settings
+                    .shell_excludes
+                    .extend(excludes.iter().filter_map(Value::as_str).map(str::to_owned));
+                crate::tools::ignore::shell_exclusions(&settings.shell_excludes)
+                    .map_err(|error| format!("{layer:?}: {error}"))?;
             }
             for &(key, default) in DEFAULTS {
                 if let Some(value) = data.get(key) {

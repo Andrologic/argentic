@@ -512,11 +512,7 @@ fn run(
                     limits,
                     cancel,
                 },
-                |path| {
-                    let absolute = root.path.join(path);
-                    registry.live_path_effect(&admission, root, Action::Read, &absolute)
-                        == Effect::Allow
-                },
+                super::ignore::IgnoreFiles::new(&registry, root, &admission, cancel),
             )
             .map_err(|error| error.to_string())?;
             #[cfg(target_os = "linux")]
@@ -901,6 +897,90 @@ mod dispatch_tests {
             .unwrap();
         assert!(output.text.starts_with("Exit status: 0"), "{}", output.text);
         assert!(output.text.contains("\"too-large\": file exceeds"));
+    }
+
+    #[tokio::test]
+    async fn shell_uses_confined_search_rules_and_preserves_its_explicit_exclusions() {
+        if let Err(error) = preflight() {
+            assert_ne!(
+                std::env::var("ARGENTIC_REQUIRE_BWRAP").as_deref(),
+                Ok("1"),
+                "{error}"
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join(".git/info")).unwrap();
+        std::fs::create_dir_all(root.join("nested/.git")).unwrap();
+        for (path, text) in [
+            (".gitignore", "*.log\n.env*\n"),
+            (".git/info/exclude", "local.txt\n"),
+            (".ignore", "!keep.log\nignore.txt\n"),
+            ("keep.log", ""),
+            ("drop.log", ""),
+            ("local.txt", ""),
+            ("ignore.txt", ""),
+            (".env", ""),
+            (".env.local", ""),
+            ("nested/keep.log", ""),
+            ("nested/local.txt", ""),
+        ] {
+            std::fs::write(root.join(path), text).unwrap();
+        }
+        let policy = Policy::compile_rules(root, None, Some(Preset::Workspace), None, &[]).unwrap();
+        let registry = Arc::new(
+            Registry::new(&[root.to_owned()], policy, serde_json::json!(true))
+                .unwrap()
+                .with_shell()
+                .with_writes(),
+        );
+        let settings = crate::config::Settings::resolve(
+            &serde_json::json!({"shellExcludes":[".env.local"]}),
+            &serde_json::json!({}),
+            &serde_json::json!({}),
+        )
+        .unwrap();
+        let output = registry
+            .execute(
+                ToolCall {
+                    id: "shell-ignore".into(),
+                    name: "shell".into(),
+                    arguments: serde_json::json!({"command": r#"
+                        test -f keep.log &&
+                        test -f .env &&
+                        test -f nested/keep.log &&
+                        test -f nested/local.txt &&
+                        test ! -e drop.log &&
+                        test ! -e local.txt &&
+                        test ! -e ignore.txt &&
+                        test ! -e .env.local &&
+                        echo edited > .ignore &&
+                        echo generated > ignore.txt
+                    "#})
+                    .to_string(),
+                },
+                CancellationToken::new(),
+                &TaskTracker::new(),
+                &super::super::ToolOutput::default(),
+                &settings,
+            )
+            .await
+            .unwrap();
+        assert!(output.text.starts_with("Exit status: 0"), "{}", output.text);
+        assert!(
+            output.text.contains("excluded from publication"),
+            "{}",
+            output.text
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("ignore.txt")).unwrap(),
+            ""
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join(".ignore")).unwrap(),
+            "edited\n"
+        );
     }
 
     #[tokio::test]

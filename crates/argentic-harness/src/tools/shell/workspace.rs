@@ -2,6 +2,7 @@
 //! mutate or disclose files outside the authorized workspace.
 use super::super::{
     check_cancel, confined, denied,
+    ignore::{IgnoreFiles, MatchBudget},
     mutation::{Change, Directories, Target},
     private_project_path, relative_path, Root, MAX_DEPTH,
 };
@@ -45,6 +46,7 @@ pub(super) struct StagedFile {
 #[derive(Default)]
 pub(super) struct Notices {
     items: Vec<String>,
+    ignore: Option<String>,
     unlisted: usize,
     discarded: usize,
     removed_directories: usize,
@@ -91,6 +93,9 @@ impl Notices {
                 self.removed_directories
             );
         }
+        if let Some(ignore) = &self.ignore {
+            let _ = writeln!(text, "Shell workspace root {root}, {ignore}");
+        }
         for item in &self.items {
             let _ = writeln!(text, "Shell workspace root {root}, skipped {item}");
         }
@@ -125,7 +130,7 @@ impl Snapshot {
     pub(super) fn new(
         root: &Root,
         admission: Admission<'_>,
-        mut readable: impl FnMut(&Path) -> bool,
+        mut ignore_files: IgnoreFiles<'_>,
     ) -> io::Result<Self> {
         let Admission {
             staging_parent,
@@ -205,7 +210,7 @@ impl Snapshot {
                 root,
                 cancel,
                 limits,
-                readable: Some(&mut readable),
+                ignore_files: Some(&mut ignore_files),
             }
             .run(&mut excludes, |path, entry| match entry {
                 Entry::Directory(parent, opened) => {
@@ -246,6 +251,13 @@ impl Snapshot {
             scanned?;
             Ok::<_, io::Error>(original)
         })?;
+        if ignore_files.skipped.count != 0 {
+            notices.ignore = Some(format!(
+                "ignore rules not applied for {} ({} files skipped)",
+                ignore_files.skipped.examples(),
+                ignore_files.skipped.count,
+            ));
+        }
         Ok(Self {
             staging,
             original,
@@ -290,7 +302,7 @@ impl Snapshot {
             root: &staging,
             cancel,
             limits,
-            readable: None,
+            ignore_files: None,
         }
         .run(&mut self.excludes, |path, entry| {
             if path
@@ -660,6 +672,12 @@ impl Usage {
     }
 }
 
+#[derive(Default)]
+struct BudgetUsage {
+    paths: [Usage; 3],
+    matches: MatchBudget,
+}
+
 /// Sample linked entries through directory handles without following symlinks.
 /// Generated exclusions have their own budget, independent of publishable data.
 pub(super) struct Budget<'a> {
@@ -699,10 +717,10 @@ impl<'a> Budget<'a> {
         cancel: &CancellationToken,
         deadline: &impl Fn() -> Instant,
     ) -> io::Result<()> {
-        let mut usage = std::array::from_fn(|_| Usage::default());
+        let mut usage = BudgetUsage::default();
         if let Some((entries, bytes)) = self.seed_objects {
-            usage[0].entries = entries;
-            usage[0].bytes(bytes, self.workspace_bytes, " in the synthetic Git seed")?;
+            usage.paths[0].entries = entries;
+            usage.paths[0].bytes(bytes, self.workspace_bytes, " in the synthetic Git seed")?;
         }
         self.scan(
             &self.root,
@@ -719,7 +737,7 @@ impl<'a> Budget<'a> {
         dir: &Dir,
         path: &mut PathBuf,
         location: (usize, usize),
-        usage: &mut [Usage; 3],
+        usage: &mut BudgetUsage,
         cancel: &CancellationToken,
         deadline: &impl Fn() -> Instant,
     ) -> io::Result<()> {
@@ -742,7 +760,7 @@ impl<'a> Budget<'a> {
                 if cfg!(target_os = "linux") && path.starts_with(".git") {
                     2
                 } else {
-                    usize::from(rules.matches(path, meta.is_dir()))
+                    usize::from(rules.matches(&mut usage.matches, path, meta.is_dir())?)
                 }
             } else {
                 0
@@ -761,10 +779,10 @@ impl<'a> Budget<'a> {
             } else {
                 self.entries
             };
-            usage[index].entry(entries, depth, context)?;
+            usage.paths[index].entry(entries, depth, context)?;
             let allocated = cap_std::fs::MetadataExt::blocks(&meta).saturating_mul(512);
             let logical = if meta.is_file() { meta.len() } else { 0 };
-            usage[index].bytes(allocated.max(logical), limit, context)?;
+            usage.paths[index].bytes(allocated.max(logical), limit, context)?;
             if meta.is_dir() && !(self.seed_objects.is_some() && path == Path::new("objects")) {
                 match dir.open_dir_nofollow(&name) {
                     Ok(child) => {
@@ -788,14 +806,14 @@ enum Entry<'a> {
     Hidden,
 }
 
-struct Walk<'a> {
+struct Walk<'a, 'rules> {
     root: &'a Root,
     cancel: &'a CancellationToken,
     limits: &'a ShellSettings,
-    readable: Option<&'a mut dyn FnMut(&Path) -> bool>,
+    ignore_files: Option<&'a mut IgnoreFiles<'rules>>,
 }
 
-impl Walk<'_> {
+impl Walk<'_, '_> {
     fn run(
         mut self,
         excludes: &mut Excludes,
@@ -805,7 +823,10 @@ impl Walk<'_> {
         let mut usage = Usage::default();
         let directory = root.directory.try_clone()?;
         let metadata = directory.dir_metadata()?;
-        self.load_rules(excludes, &directory, Path::new(""), &mut visit)?;
+        let mut match_budget = MatchBudget::default();
+        if let Some(source) = &mut self.ignore_files {
+            excludes.load(source, Path::new(""))?;
+        }
         let mut stack = vec![(PathBuf::new(), directory.entries()?, directory, metadata)];
         while !stack.is_empty() {
             let depth = stack.len() - 1;
@@ -822,7 +843,7 @@ impl Walk<'_> {
             let name = entry.file_name();
             let Some(name) = name.to_str().and_then(|name| relative_path(name).ok()) else {
                 let path = parent.join(name);
-                if self.readable.is_some() {
+                if self.ignore_files.is_some() {
                     visit(&path, Entry::Hidden)?;
                 } else {
                     visit(&path, Entry::Skipped("unsupported filename"))?;
@@ -833,14 +854,14 @@ impl Walk<'_> {
             if path.starts_with(".git") {
                 continue;
             }
-            if self.readable.as_mut().is_some_and(|readable| {
-                private_project_path(&root.path, &root.path.join(&path)) || !readable(&path)
+            if self.ignore_files.as_ref().is_some_and(|source| {
+                private_project_path(&root.path, &root.path.join(&path)) || !source.can_read(&path)
             }) {
                 visit(&path, Entry::Hidden)?;
                 continue;
             }
             let kind = entry.file_type()?;
-            if excludes.matches(&path, kind.is_dir()) {
+            if excludes.matches(&mut match_budget, &path, kind.is_dir())? {
                 visit(&path, Entry::Excluded)?;
                 continue;
             }
@@ -850,7 +871,9 @@ impl Walk<'_> {
                 root.verify_location(&path, confined::location(&child)?)?;
                 let metadata = child.dir_metadata()?;
                 visit(&path, Entry::Directory(parent_metadata, metadata.clone()))?;
-                self.load_rules(excludes, &child, &path, &mut visit)?;
+                if let Some(source) = &mut self.ignore_files {
+                    excludes.load(source, &path)?;
+                }
                 stack.push((path, child.entries()?, child, metadata));
             } else if kind.is_file() {
                 let meta = directory.symlink_metadata(&name)?;
@@ -891,26 +914,6 @@ impl Walk<'_> {
                 visit(&path, Entry::File(file, opened, parent_metadata))?;
             } else {
                 visit(&path, Entry::Skipped("symlink or special file"))?;
-            }
-        }
-        Ok(())
-    }
-
-    fn load_rules(
-        &mut self,
-        excludes: &mut Excludes,
-        directory: &Dir,
-        parent: &Path,
-        visit: &mut impl FnMut(&Path, Entry<'_>) -> io::Result<()>,
-    ) -> io::Result<()> {
-        if let Some(readable) = &mut self.readable {
-            let path = parent.join(".gitignore");
-            if readable(&path) {
-                if let Some(reason) =
-                    excludes.load(self.root, directory, parent, self.limits.stage_file_bytes)?
-                {
-                    visit(&path, Entry::Skipped(reason))?;
-                }
             }
         }
         Ok(())
@@ -973,7 +976,7 @@ mod tests {
             root: &root,
             cancel: &CancellationToken::new(),
             limits: &limits,
-            readable: None,
+            ignore_files: None,
         }
         .run(&mut Excludes::new(&[]).unwrap(), |_, _| {
             visited += 1;
@@ -1029,7 +1032,7 @@ mod tests {
                 limits: &limits,
                 cancel: &cancel,
             },
-            |_| true,
+            IgnoreFiles::test_fixture(&root, &cancel),
         )
         .unwrap();
         fs::write(snapshot.path().join("file"), "new").unwrap();
@@ -1083,7 +1086,7 @@ mod tests {
                     limits: &limits,
                     cancel: &cancel,
                 },
-                |_| true,
+                IgnoreFiles::test_fixture(&root, &cancel),
             )
             .unwrap()
         };
@@ -1179,7 +1182,7 @@ mod tests {
                         limits: &limits,
                         cancel: &cancel,
                     },
-                    |_| true,
+                    IgnoreFiles::test_fixture(&root, &cancel),
                 )
                 .unwrap();
                 let staged = start.elapsed();
@@ -1248,7 +1251,7 @@ mod tests {
                         limits: &limits,
                         cancel: &cancel,
                     },
-                    |_| true,
+                    IgnoreFiles::test_fixture(&root, &cancel),
                 )
                 .unwrap();
                 let staged = start.elapsed();

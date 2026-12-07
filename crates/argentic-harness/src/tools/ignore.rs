@@ -1,3 +1,4 @@
+use cap_fs_ext::MetadataExt;
 use std::{
     io::{self, Read},
     path::Path,
@@ -37,6 +38,15 @@ pub(super) enum MatchLimit {
     Time,
 }
 
+impl MatchLimit {
+    pub fn reason(&self) -> &'static str {
+        match self {
+            Self::Work => "ignore rule matching work budget",
+            Self::Time => "5-second ignore rule matching backstop",
+        }
+    }
+}
+
 pub(super) struct DirectoryRules {
     ignore: Option<Gitignore>,
     git: Option<Gitignore>,
@@ -46,16 +56,26 @@ pub(super) struct DirectoryRules {
     active_ignore_rules: u64,
 }
 
+impl DirectoryRules {
+    #[cfg(any(
+        all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ),
+        all(target_os = "macos", target_arch = "aarch64")
+    ))]
+    pub fn affects_descendants(&self) -> bool {
+        self.repository || self.ignore.is_some() || self.git.is_some()
+    }
+}
+
 pub(super) struct IgnoreFiles<'a> {
-    registry: &'a Registry,
+    access: Option<(&'a Registry, &'a DispatchPolicy)>,
     root: &'a Root,
-    policy: &'a DispatchPolicy,
     cancel: &'a CancellationToken,
     bytes: usize,
     files: usize,
     compiled: u64,
-    match_work: u64,
-    match_time: Duration,
     pub skipped: SkippedPaths,
 }
 
@@ -66,16 +86,35 @@ impl<'a> IgnoreFiles<'a> {
         policy: &'a DispatchPolicy,
         cancel: &'a CancellationToken,
     ) -> Self {
+        Self::with_access(root, cancel, Some((registry, policy)))
+    }
+
+    #[cfg(all(
+        test,
+        any(
+            all(
+                target_os = "linux",
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            ),
+            all(target_os = "macos", target_arch = "aarch64")
+        )
+    ))]
+    pub fn test_fixture(root: &'a Root, cancel: &'a CancellationToken) -> Self {
+        Self::with_access(root, cancel, None)
+    }
+
+    fn with_access(
+        root: &'a Root,
+        cancel: &'a CancellationToken,
+        access: Option<(&'a Registry, &'a DispatchPolicy)>,
+    ) -> Self {
         Self {
-            registry,
+            access,
             root,
-            policy,
             cancel,
             bytes: 0,
             files: 0,
             compiled: 0,
-            match_work: MAX_MATCH_WORK,
-            match_time: Duration::ZERO,
             skipped: SkippedPaths::default(),
         }
     }
@@ -143,13 +182,11 @@ impl<'a> IgnoreFiles<'a> {
             })
     }
 
-    fn can_read(&self, path: &Path) -> bool {
-        self.registry.live_path_effect(
-            self.policy,
-            self.root,
-            Action::Read,
-            &self.root.path.join(path),
-        ) == Effect::Allow
+    pub fn can_read(&self, path: &Path) -> bool {
+        self.access.is_none_or(|(registry, policy)| {
+            registry.live_path_effect(policy, self.root, Action::Read, &self.root.path.join(path))
+                == Effect::Allow
+        })
     }
 
     fn local(
@@ -167,11 +204,13 @@ impl<'a> IgnoreFiles<'a> {
 
     fn metadata_allowed(&self, file: &Path) -> bool {
         let absolute = self.root.path.join(file);
-        self.registry.captured_path_effect(Action::Read, &absolute) == Effect::Allow
-            && self.policy.policy.as_ref().is_none_or(|policy| {
-                policy.path_effect(Action::Read, &absolute, self.registry.base_zone(&absolute))
-                    == Effect::Allow
-            })
+        self.access.is_none_or(|(registry, policy)| {
+            registry.captured_path_effect(Action::Read, &absolute) == Effect::Allow
+                && policy.policy.as_ref().is_none_or(|policy| {
+                    policy.path_effect(Action::Read, &absolute, registry.base_zone(&absolute))
+                        == Effect::Allow
+                })
+        })
     }
 
     fn matcher(
@@ -196,6 +235,7 @@ impl<'a> IgnoreFiles<'a> {
         }
         self.files += 1;
         let limit = MAX_RULE_FILE_BYTES.min(MAX_RULE_BYTES - self.bytes);
+        let before = handle.metadata()?;
         let mut bytes = Vec::new();
         // Charge every byte read, including malformed rule files.
         let mut input =
@@ -204,8 +244,22 @@ impl<'a> IgnoreFiles<'a> {
         if confined::location(input.get_ref())? != expected {
             return Err(super::denied());
         }
+        let after = input.get_ref().metadata()?;
+        if after.nlink() != 1
+            || after.len() != before.len()
+            || after.modified()? != before.modified()?
+        {
+            return Err(io::Error::other("Ignore file changed while reading"));
+        }
+        #[cfg(unix)]
+        {
+            use cap_fs_ext::OsMetadataExt;
+            if after.ctime() != before.ctime() || after.ctime_nsec() != before.ctime_nsec() {
+                return Err(io::Error::other("Ignore file changed while reading"));
+            }
+        }
         self.bytes += bytes.len();
-        if bytes.len() > limit || input.get_ref().metadata()?.len() > bytes.len() as u64 {
+        if bytes.len() > limit || after.len() > bytes.len() as u64 {
             self.skipped.record(file);
             return Ok(None);
         }
@@ -224,7 +278,7 @@ impl<'a> IgnoreFiles<'a> {
             self.skipped.record(file);
             return Ok(None);
         }
-        let mut builder = GitignoreBuilder::new(self.root.path.join(directory));
+        let mut builder = GitignoreBuilder::new(directory);
         for line in lines() {
             check_cancel(self.cancel)?;
             // Like ripgrep, keep the valid rules in a partially malformed file.
@@ -243,14 +297,30 @@ impl<'a> IgnoreFiles<'a> {
             }
         }
     }
+}
 
-    fn matched<'m>(
+pub(super) struct MatchBudget {
+    match_work: u64,
+    match_time: Duration,
+}
+
+impl Default for MatchBudget {
+    fn default() -> Self {
+        Self {
+            match_work: MAX_MATCH_WORK,
+            match_time: Duration::ZERO,
+        }
+    }
+}
+
+impl MatchBudget {
+    pub fn matched<'m>(
         &mut self,
         rule: Option<&'m Gitignore>,
         path: &Path,
         is_dir: bool,
     ) -> Result<Match<&'m Glob>, MatchLimit> {
-        let Some(rule) = rule else {
+        let Some(rule) = rule.filter(|rule| !rule.is_empty()) else {
             return Ok(Match::None);
         };
         self.match_work = self
@@ -270,21 +340,21 @@ impl<'a> IgnoreFiles<'a> {
         Ok(result)
     }
 
-    pub fn ignored(
+    pub fn ignored<'r>(
         &mut self,
-        rules: &[DirectoryRules],
+        closest_first: impl Iterator<Item = &'r DirectoryRules> + Clone,
         path: &Path,
         is_dir: bool,
         hidden: bool,
     ) -> Result<bool, MatchLimit> {
         // Closest rules win within each source. .ignore precedes Git rules.
-        for rule in rules.iter().rev() {
+        for rule in closest_first.clone() {
             let result = self.matched(rule.ignore.as_ref(), path, is_dir)?;
             if !result.is_none() {
                 return Ok(result.is_ignore());
             }
         }
-        for rule in rules.iter().rev() {
+        for rule in closest_first {
             let result = self.matched(rule.git.as_ref(), path, is_dir)?;
             if !result.is_none() {
                 return Ok(result.is_ignore());
@@ -299,6 +369,34 @@ impl<'a> IgnoreFiles<'a> {
         }
         Ok(hidden)
     }
+}
+
+/// Shell exclusions are explicit and additive. Reject over-limit settings
+/// rather than silently dropping a configured exclusion.
+pub(crate) fn shell_exclusions(patterns: &[String]) -> Result<Gitignore, String> {
+    if patterns.len() as u64 > MAX_ACTIVE_RULES {
+        return Err(format!(
+            "shellExcludes supports up to {MAX_ACTIVE_RULES} patterns including defaults"
+        ));
+    }
+    let mut builder = GitignoreBuilder::new("");
+    for pattern in patterns {
+        if pattern.trim_end().is_empty()
+            || pattern.len() > MAX_RULE_LENGTH
+            || pattern.starts_with(['!', '#'])
+            || pattern.contains(['\n', '\r'])
+        {
+            return Err(format!(
+                "shellExcludes requires exclusion patterns up to {MAX_RULE_LENGTH} bytes"
+            ));
+        }
+        builder
+            .add_line(None, pattern)
+            .map_err(|error| format!("shellExcludes: {error}"))?;
+    }
+    builder
+        .build()
+        .map_err(|error| format!("shellExcludes: {error}"))
 }
 
 #[cfg(test)]
