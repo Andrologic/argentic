@@ -16,6 +16,19 @@
   numbered line ranges and reports offsets beyond its 8 MiB prefix. Edit
   reports ambiguous locations and can replace a unique block with different
   edge whitespace.
+- Argentic providers apply the configurable idle timeout to response headers
+  and stream reads. They retry transient failures before the first chunk with
+  jittered backoff and return the HTTP error if `Retry-After` exceeds 60
+  seconds or the remaining turn time. A final SSE event can end at EOF.
+  Mid-stream disconnects and transient errors can report a typed interruption
+  to the loop. More compatible endpoints now report oversized prompts as
+  context overflow.
+- Chat Completions joins tool names split across frames and accepts repeated
+  or cumulative names, missing call IDs or indexes, and unfamiliar finish
+  reasons. Configurable reasoning replay supports models that expect their
+  reasoning back in tool workflows. Anthropic prompt caching is enabled by
+  default with rolling conversation breakpoints, and Responses accepts an
+  optional prompt cache key for stateless requests.
 - An Argentic agent whose visible text makes the work stop (for example
   `OUTPUT_LIMIT` when the work journal is full) now ends its provider attempt
   at once. The tool calls of that response no longer run.

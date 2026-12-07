@@ -194,11 +194,8 @@ impl NativeProvider {
         };
         doc["agents"]["worker"]["model"]["name"] = json!(format!("local/{model}#fixture"));
         doc["agents"]["worker"]["harnessSettings"]["maxOutputTokens"] = json!(4096);
-        let mut config = json!({"providers":{"local":{"protocol":protocol,"baseUrl":base_url,
+        let config = json!({"providers":{"local":{"protocol":protocol,"baseUrl":base_url,
             "models":[format!("{model}#fixture")]}}});
-        if matches!(self, Self::Messages) {
-            config["providers"]["local"]["promptCaching"] = json!(true);
-        }
         (server, config, model)
     }
 
@@ -211,7 +208,11 @@ impl NativeProvider {
     }
 
     fn tool_stream(self, tool: &str, arguments: Value, complete: bool) -> String {
-        let reasoning = self.reasoning();
+        let mut reasoning = self.reasoning();
+        if matches!(self, Self::Messages) && !complete {
+            // Exercise a failed tool batch before the provider emits a chunk.
+            reasoning["thinking"] = json!("");
+        }
         let events = match self {
             Self::Messages => vec![
                 json!({"type":"message_start","message":{"content":[],"usage":{"input_tokens":8,"output_tokens":1}}}),
@@ -299,6 +300,10 @@ async fn native_provider_reads_and_submits(provider: NativeProvider) {
             assert_eq!(
                 history.last().unwrap()["content"][0]["tool_use_id"],
                 "toolu_fixture"
+            );
+            assert_eq!(
+                history.last().unwrap()["content"][0]["cache_control"]["type"],
+                "ephemeral"
             );
         }
         NativeProvider::Responses => {
@@ -3000,13 +3005,23 @@ async fn check_provider_faults(provider: Option<NativeProvider>, protocol: &str)
                     .chain(futures::stream::pending());
                 next.send(StatusCode::OK, Body::from_stream(body), "text/event-stream");
             }
-            "eof" => next.send(StatusCode::OK, event, "text/event-stream"),
-            "reset" => {
-                let body = futures::stream::iter([Ok(event)]).chain(futures::stream::once(async {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                    Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset))
-                }));
-                next.send(StatusCode::OK, Body::from_stream(body), "text/event-stream");
+            "eof" | "reset" => {
+                let expected = next.body.clone();
+                let body = if fault == "reset" {
+                    Body::from_stream(futures::stream::iter([Ok(event)]).chain(
+                        futures::stream::once(async {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset))
+                        }),
+                    ))
+                } else {
+                    Body::from(event)
+                };
+                next.send(StatusCode::OK, body, "text/event-stream");
+                let retry = server.next().await;
+                assert_eq!(retry.body, expected, "the retry must keep the same context");
+                bytes.push(serde_json::to_vec(&retry.body).unwrap().len());
+                retry.send(StatusCode::UNAUTHORIZED, "refused", "text/plain");
             }
             _ => unreachable!(),
         }

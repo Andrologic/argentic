@@ -1,0 +1,11 @@
+data: {"id":"chatcmpl-fixture","object":"chat.completion.chunk","created":1734567890,"model":"qwen3:8b","choices":[{"index":0,"delta":{"role":"assistant","content":"","reasoning":"Chercher."},"finish_reason":null}],"usage":null,"system_fingerprint":"fp_ollama"}
+
+data: {"id":"chatcmpl-fixture","object":"chat.completion.chunk","created":1734567890,"model":"qwen3:8b","choices":[{"index":0,"delta":{"tool_calls":[{"function":{"arguments":"{\"path\":\"mémo.txt\"}","name":"read"},"index":0,"id":"call_ollama","type":"function"}]},"finish_reason":null}],"usage":null,"system_fingerprint":"fp_ollama"}
+
+data: {"id":"chatcmpl-fixture","object":"chat.completion.chunk","created":1734567890,"model":"qwen3:8b","choices":[{"index":0,"delta":{"content":""},"finish_reason":"tool_calls"}],"usage":null,"system_fingerprint":"fp_ollama"}
+
+data: {"id":"chatcmpl-fixture","object":"chat.completion.chunk","created":1734567890,"model":"qwen3:8b","choices":[],"usage":{"prompt_tokens":77,"completion_tokens":26,"total_tokens":103},"system_fingerprint":"fp_ollama"}
+
+data: [DONE]
+
+: end of stream
