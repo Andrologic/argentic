@@ -1,6 +1,6 @@
 use super::fixture::*;
 use super::*;
-use crate::engine::runtime::clock::{HostClockCompletion030, HostClockJob030};
+use crate::engine::runtime::clock::{HostClockCompletion030, HostClockJob030, HostClockOutput030};
 #[cfg(feature = "editor-parity")]
 use tokio::io::AsyncWriteExt;
 
@@ -1212,7 +1212,7 @@ async fn generation_revocation_while_resident_is_computing_rejects_its_completio
     let cancelled = CancellationToken::new();
     let (result, ()) = tokio::join!(f.broker.pump(&f.host, &cancelled), async {
         let job = f.broker.jobs.next().await.unwrap();
-        crate::engine::flow::revoke_generation(&f.broker.pool, f.attempt.generation())
+        crate::engine::flow::stop::revoke_generation(&f.broker.pool, f.attempt.generation())
             .await
             .unwrap();
         let output = evaluate(&job).await;
@@ -1770,7 +1770,7 @@ async fn pending_human_generation_loss_is_interrupted_and_never_replayed() {
         .fetch_one(&f.broker.pool)
         .await
         .unwrap();
-    crate::engine::flow::revoke_generation(&f.broker.pool, f.attempt.generation())
+    crate::engine::flow::stop::revoke_generation(&f.broker.pool, f.attempt.generation())
         .await
         .unwrap();
     let interrupted: i64 =

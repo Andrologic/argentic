@@ -1498,9 +1498,13 @@ async fn replay_after_restart(
                 } else {
                     assert!(page.stopping && page.verdict.is_none() && page.termination_uncertain);
                     stop = Some(
-                        flow::inspect_system_stop_request030(f.host.flow030(), &f.pool, &request)
-                            .await?
-                            .expect("durable Stop"),
+                        flow::stop::inspect_system_stop_request030(
+                            f.host.flow030(),
+                            &f.pool,
+                            &request,
+                        )
+                        .await?
+                        .expect("durable Stop"),
                     );
                     view = stop.as_ref().unwrap().control().read(&f.pool).await?;
                 }

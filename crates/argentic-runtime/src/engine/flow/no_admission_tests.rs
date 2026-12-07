@@ -1,7 +1,10 @@
 //! Reducer/SQLite fixture for the opaque native control. This is not a real
 //! Start, provider invocation, or proof of operating-system process termination.
+use super::stop::{receipt::stop_marker, revoke_generation};
 use super::*;
-use crate::persistence::flow030::{reduce, FlowPlan030, WorkRef030};
+use crate::persistence::flow030::{
+    reduce, Failure030, FlowPlan030, PhysicalEvidence030, WorkRef030,
+};
 
 #[tokio::test]
 async fn unclaimed_start_is_settled_atomically_without_a_handoff() {

@@ -1,7 +1,7 @@
 //! Native stop supervision. A joined task is not, by itself, proof that its
 //! physical descendants ended; the reducer keeps such work pending until the
 //! owning executor supplies its physical receipt.
-use crate::engine::flow::{self as flow, FlowControl030, FlowHost030};
+use super::{FlowControl030, FlowHost030};
 use crate::persistence::{
     dto::EngineStopRequest,
     failure,
@@ -21,7 +21,7 @@ pub(crate) async fn request(
     tasks: &StreamTasks,
     request: &EngineStopRequest,
 ) -> Result<PublicStopState> {
-    let admitted = flow::request_system_stop030(runtime, pool, request).await?;
+    let admitted = receipt::request_system_stop030(runtime, pool, request).await?;
     runtime.supervisors.wake(&request.system_start_id);
     let _physical_pending = reconcile(runtime, pool, tasks, admitted.control()).await?;
     Ok(PublicStopState::Requested {
@@ -57,11 +57,13 @@ pub(crate) async fn ensure(
     }
     let unavailable = || failure("UNCERTAIN", "stop", "Stop receipt is unavailable");
     if !runtime.supervisors.has_task(system_start_id)? {
-        if let Some(receipt) = flow::read_retained_stop(pool, &request, current_generation).await? {
+        if let Some(receipt) =
+            receipt::read_retained_stop(pool, &request, current_generation).await?
+        {
             return Ok(receipt);
         }
     }
-    let admitted = flow::inspect_system_stop_request030(runtime, pool, &request)
+    let admitted = receipt::inspect_system_stop_request030(runtime, pool, &request)
         .await?
         .ok_or_else(unavailable)?;
     let _physical_pending = reconcile(runtime, pool, tasks, admitted.control()).await?;
@@ -139,3 +141,18 @@ pub(crate) async fn reconcile(
     runtime.operator_test_yield("stop.reconciled").await;
     Ok(state.activations.iter().any(|work| work.physical))
 }
+
+pub(super) mod receipt;
+mod recovery;
+
+#[cfg(test)]
+pub(crate) use receipt::{inspect_system_stop_request030, request_system_stop030};
+pub(crate) use receipt::{
+    read_retained_stop, request_shutdown_stop030, settle_stopped_timeout_tx,
+    NativeSystemStopReceipt030, SupersededClockTicket030,
+};
+#[cfg(test)]
+pub(crate) use recovery::RECOVERY_TEST_HOST030;
+pub(crate) use recovery::{
+    interrupt_previous_runs030, interrupt_run030, recover_pending_stops030, revoke_generation,
+};

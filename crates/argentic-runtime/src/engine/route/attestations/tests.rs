@@ -1679,7 +1679,7 @@ async fn source_readback_is_fenced_after_generation_retirement_for_all_kinds() {
         let marker = source.commit_marker().unwrap();
         tx.commit().await.unwrap();
         drop(gate);
-        crate::engine::flow::revoke_generation(&pool, &generation)
+        crate::engine::flow::stop::revoke_generation(&pool, &generation)
             .await
             .unwrap();
         let mut tx = pool.begin().await.unwrap();

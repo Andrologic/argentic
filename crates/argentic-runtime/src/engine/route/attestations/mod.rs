@@ -5,7 +5,10 @@
 use crate::content::{
     resolve_content, ContentContext, ContentContextBinding, ContentUse, ResolvedContentReceipt,
 };
-use crate::engine::flow::{FlowHost030, NativeRouteMaterial030, RouteMaterialVerifier030};
+use crate::engine::flow::{
+    route_preparation::{NativeRouteMaterial030, RouteMaterialVerifier030},
+    FlowHost030,
+};
 use crate::engine::host::{HostStartLease, HostState};
 use crate::engine::route::verifier::{
     same_flow_plan030, unique_agent_work_event_tx, verify_join_error_source_tx,

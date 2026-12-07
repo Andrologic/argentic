@@ -776,7 +776,7 @@ pub(crate) async fn fence_generation(
     generation: &str,
 ) -> Result<()> {
     let _ = owners;
-    crate::engine::flow::revoke_generation(pool, generation).await
+    crate::engine::flow::stop::revoke_generation(pool, generation).await
 }
 
 /// Stop through the pre-commit native controls, after releasing admission.
@@ -824,7 +824,7 @@ async fn stop_retired_flows(
                     }
                 }
             }
-            crate::engine::flow::request_shutdown_stop030(runtime, pool, identity).await?;
+            crate::engine::flow::stop::request_shutdown_stop030(runtime, pool, identity).await?;
         }
         pending |= crate::engine::flow::stop::reconcile(runtime, pool, tasks, &control).await?;
     }

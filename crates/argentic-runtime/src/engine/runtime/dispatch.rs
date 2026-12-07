@@ -155,7 +155,7 @@ pub(crate) async fn dispatch_source_route030(
     drop(db);
     drop(gate);
     drop(lease);
-    flow::prepare_route(
+    flow::route_preparation::prepare_route(
         host.flow030(),
         host,
         pool,

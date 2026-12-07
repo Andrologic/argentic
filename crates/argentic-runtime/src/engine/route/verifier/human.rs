@@ -36,7 +36,7 @@ pub(crate) async fn received_prompt_tx(
         return Ok(json!({"kind":"none"}));
     }
     if let Some(occurrence) = &activation.occurrence {
-        let raw = crate::engine::flow::check_persisted_occurrence(
+        let raw = crate::engine::flow::route_preparation::check_persisted_occurrence(
             db,
             id,
             occurrence,

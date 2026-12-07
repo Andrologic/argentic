@@ -1,4 +1,7 @@
 //! Synthetic reducer/SQL evidence, not provider or process qualification.
+use super::super::{
+    failure::MAX_FAILURE_PROOF_DEPTH030, path_failure::verify_preparation_origin_tx,
+};
 use super::*;
 use crate::persistence::flow030::*;
 
