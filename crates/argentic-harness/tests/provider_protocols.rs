@@ -682,10 +682,24 @@ async fn compatible_context_errors_keep_their_typed_classification() {
             Ok(stream) => stream.try_collect::<Vec<_>>().await.unwrap_err(),
             Err(error) => error,
         };
-        if i <= responses.len() {
-            assert_eq!(error, ProviderError::ContextWindowExceeded, "fixture {i}");
-        } else {
-            assert!(matches!(error, ProviderError::Http { status: 413, .. }));
+        match i {
+            0 | 1 | 3 | 4 => assert_eq!(
+                error,
+                ProviderError::ContextBudgetExceeded {
+                    window: 4096,
+                    input: match i {
+                        0 => Some(5000),
+                        1 => Some(6000),
+                        _ => None,
+                    },
+                    requested: 100,
+                },
+                "fixture {i}"
+            ),
+            i if i <= responses.len() => {
+                assert_eq!(error, ProviderError::ContextWindowExceeded, "fixture {i}");
+            }
+            _ => assert!(matches!(error, ProviderError::Http { status: 413, .. })),
         }
     }
     assert_eq!(mock.requests.lock().unwrap().len(), responses.len() + 2);
@@ -787,15 +801,32 @@ async fn context_rejection_retries_once_with_smaller_history_and_preserves_steer
     for (protocol, error) in [
         (
             Protocol::Messages,
-            r#"{"error":{"type":"invalid_request_error","message":"prompt is too long: 12000 tokens"}}"#,
+            Some(
+                r#"{"error":{"type":"invalid_request_error","message":"prompt is too long: 12000 tokens"}}"#,
+            ),
         ),
         (
             Protocol::Responses,
-            r#"{"error":{"code":"context_length_exceeded","message":"private response"}}"#,
+            Some(r#"{"error":{"code":"context_length_exceeded","message":"private response"}}"#),
         ),
+        (
+            Protocol::Messages,
+            Some(
+                r#"{"error":{"type":"invalid_request_error","message":"input length and `max_tokens` exceed context limit: 8192 + 4096 > 8192, decrease input length or `max_tokens` and try again"}}"#,
+            ),
+        ),
+        (Protocol::Messages, None),
     ] {
         for succeeds in [true, false] {
-            let rejection = || http_error(400, None, error);
+            let rejection = || {
+                if let Some(error) = error {
+                    return http_error(400, None, error);
+                }
+                sse(protocol.events(protocol.text().into_iter().chain([
+                    json!({"type":"message_delta","delta":{"stop_reason":"model_context_window_exceeded"},"usage":{"output_tokens":7}}),
+                    json!({"type":"message_stop"}),
+                ])))
+            };
             let last = if succeeds {
                 protocol.success()
             } else {
@@ -810,7 +841,7 @@ async fn context_rejection_retries_once_with_smaller_history_and_preserves_steer
             let settings = Settings::resolve(
                 &json!({}),
                 &json!({}),
-                &json!({"maxTurns":2,"compaction":{"keepRecentTurns":1}}),
+                &json!({"maxTurns":2,"maxOutputTokens":4096,"compaction":{"keepRecentTurns":1}}),
             )
             .unwrap();
             let harness = Harness::new(mock.provider.clone(), Arc::new(registry), settings);
@@ -860,10 +891,13 @@ async fn context_rejection_retries_once_with_smaller_history_and_preserves_steer
             } else {
                 assert!(matches!(
                     report.outcome,
-                    Err(Failure::Provider(ProviderError::ContextWindowExceeded))
+                    Err(Failure::Provider(
+                        ProviderError::ContextWindowExceeded
+                            | ProviderError::ContextBudgetExceeded { .. }
+                    ))
                 ));
             }
-            assert_eq!(receipt.await.is_ok(), succeeds);
+            assert_eq!(receipt.await.is_ok(), succeeds || error.is_none());
             let requests = mock.requests.lock().unwrap();
             assert_eq!(requests.len(), 3);
             let rejected = requests[1].1.to_string();
@@ -876,6 +910,157 @@ async fn context_rejection_retries_once_with_smaller_history_and_preserves_steer
             assert!(rejected.contains("Retain the steer"));
             assert!(retried.contains("Retain the steer"));
         }
+    }
+}
+
+#[tokio::test]
+async fn output_limit_rejection_retries_once_with_a_lower_ceiling() {
+    let protocol = Protocol::Messages;
+    for (message, expected, succeeds) in [
+        (
+            r#"{"error":{"message":"max_tokens must be less than 8,193"}}"#,
+            8192,
+            true,
+        ),
+        (
+            r#"{"error":{"message":"max_tokens is too large for this model"}}"#,
+            4096,
+            true,
+        ),
+        (
+            r#"{"error":{"message":"'max_tokens' or 'max_completion_tokens' is too large: 16384. This model's maximum context length is 4096 tokens."}}"#,
+            4096,
+            true,
+        ),
+        (
+            r#"{"error":{"type":"invalid_request_error","message":"input length and `max_tokens` exceed context limit: 196000 + 16384 > 204798, decrease input length or `max_tokens` and try again"}}"#,
+            8782,
+            true,
+        ),
+        (
+            r#"{"error":{"message":"max_tokens exceeds the maximum allowed value: 2048"}}"#,
+            2048,
+            false,
+        ),
+    ] {
+        let rejection = || http_error(400, None, message);
+        let mock = Mock::start(
+            protocol,
+            vec![
+                rejection(),
+                if succeeds {
+                    protocol.tool_turn()
+                } else {
+                    rejection()
+                },
+                protocol.success(),
+            ],
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let policy = ReadPolicy::compile(&root, None, Some(Preset::ReadOnly), None, &[]).unwrap();
+        let registry = Registry::new(&[root], policy, json!(true)).unwrap();
+        let harness = Harness::new(
+            mock.provider.clone(),
+            Arc::new(registry),
+            Settings::default(),
+        );
+        let (_, steer) = tokio::sync::mpsc::channel(1);
+        let report = harness
+            .run(
+                Work {
+                    model: protocol.model().parse().unwrap(),
+                    reasoning_effort: None,
+                    messages: vec![Message::User("Keep the mission.".into())],
+                    submission_required: false,
+                    max_corrections: 0,
+                },
+                &(),
+                steer,
+                CancellationToken::new(),
+            )
+            .await;
+        if succeeds {
+            assert!(report.outcome.is_ok(), "{:?}", report.outcome);
+        } else {
+            assert!(matches!(
+                report.outcome,
+                Err(Failure::Provider(ProviderError::OutputLimitExceeded { .. }))
+            ));
+        }
+        let requests = mock.requests.lock().unwrap();
+        assert_eq!(requests.len(), if succeeds { 3 } else { 2 });
+        assert_eq!(requests[0].1["max_tokens"], 16_384);
+        assert_eq!(requests[1].1["max_tokens"], expected);
+        if succeeds {
+            // A model cap holds for the session. A cap derived from the
+            // context the provider reported only applies to that retry.
+            let window_limited = message.contains("exceed context limit");
+            let next = if window_limited { 16_384 } else { expected };
+            assert_eq!(requests[2].1["max_tokens"], next, "{message}");
+        }
+        assert_eq!(requests[0].1["messages"], requests[1].1["messages"]);
+    }
+}
+
+#[tokio::test]
+async fn local_context_rejections_retry_the_same_prompt_with_less_output() {
+    const STOP: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+    for (message, ceiling) in [
+        (
+            r#"{"object":"error","type":"BadRequestError","message":"'max_tokens' or 'max_completion_tokens' is too large: 16384. This model's maximum context length is 8192 tokens and your request has 500 input tokens (16384 > 8192 - 500).","code":400}"#,
+            7676,
+        ),
+        (
+            r#"{"object":"error","type":"BadRequestError","message":"This model's maximum context length is 16384 tokens. However, you requested 17384 tokens (1000 in the messages, 16384 in the completion). Please reduce the length of the messages or completion.","code":400}"#,
+            15368,
+        ),
+        (
+            r#"{"error":{"message":"Requested token count exceeds the model's maximum context length of 8192 tokens. You requested a total of 16884 tokens: 500 tokens from the input messages and 16384 tokens for the completion. Please reduce the number of tokens in the input messages or the completion to fit within the limit.","type":"invalid_request_error","code":400}}"#,
+            7676,
+        ),
+        (
+            r#"{"error":{"message":"This endpoint's maximum context length is 8192 tokens. However, you requested about 16884 tokens (500 of text input, 16384 in the output).","code":400}}"#,
+            7676,
+        ),
+    ] {
+        let mock = Mock::start_at(
+            "/v1/chat/completions",
+            vec![http_error(400, None, message), sse(STOP.into())],
+            |url| Arc::new(ChatCompletions::new("fixture", url, None).unwrap()),
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let policy = ReadPolicy::compile(&root, None, Some(Preset::ReadOnly), None, &[]).unwrap();
+        let registry = Registry::new(&[root], policy, json!(true)).unwrap();
+        let harness = Harness::new(
+            mock.provider.clone(),
+            Arc::new(registry),
+            Settings::default(),
+        );
+        let (_, steer) = tokio::sync::mpsc::channel(1);
+        let report = harness
+            .run(
+                Work {
+                    model: "fixture/local".parse().unwrap(),
+                    reasoning_effort: None,
+                    messages: vec![Message::User("Keep the mission.".into())],
+                    submission_required: false,
+                    max_corrections: 0,
+                },
+                &(),
+                steer,
+                CancellationToken::new(),
+            )
+            .await;
+        assert_eq!(report.outcome.unwrap().text, "ok");
+        let requests = mock.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].1["max_completion_tokens"], 16_384);
+        assert_eq!(requests[1].1["max_completion_tokens"], ceiling);
+        assert_eq!(requests[0].1["messages"], requests[1].1["messages"]);
     }
 }
 
@@ -1340,7 +1525,7 @@ async fn responses_stops_locally_when_remaining_budget_is_below_provider_minimum
                 64 + tool.name.len() + tool.description.len() + tool.parameters.to_string().len()
             })
             .sum();
-        let total = (32 + prompt.len() + tool_bytes).div_ceil(4) + output_room;
+        let total = (32 + prompt.len() + tool_bytes).div_ceil(3) + output_room;
         let settings = Settings::resolve(
             &json!({}),
             &json!({}),

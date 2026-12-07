@@ -314,8 +314,23 @@ impl HttpStream {
                         .await
                         .map_err(|error| DecodeError::from(error).public(status.as_u16(), false))?
                 };
+                if let Some((window, input)) = reported_context(&message) {
+                    return Err(ProviderError::ContextBudgetExceeded {
+                        window,
+                        input,
+                        requested: request.max_output_tokens,
+                    });
+                }
                 if rejects_context_window(&message) {
                     return Err(ProviderError::ContextWindowExceeded);
+                }
+                if status.as_u16() == 400 {
+                    if let Some(limit) = rejected_output_limit(&message) {
+                        return Err(ProviderError::OutputLimitExceeded {
+                            requested: request.max_output_tokens,
+                            limit,
+                        });
+                    }
                 }
                 if matches!(status.as_u16(), 400 | 422) {
                     if rejects_tool_choice(&message) {
@@ -599,6 +614,134 @@ fn is_context_message(message: &str) -> bool {
         || (message.contains("prompt")
             && message.contains('>')
             && message.contains("maximum context length"))
+}
+
+// Keep the remote error text at the HTTP boundary. The loop only needs the
+// window and the prompt size to tell output pressure from input overflow.
+fn reported_context(body: &str) -> Option<(u32, Option<u32>)> {
+    use std::sync::LazyLock;
+
+    static PATTERNS: LazyLock<Vec<regex::Regex>> = LazyLock::new(|| {
+        [
+            // vLLM (new and old), plus the SGLang total-token diagnostic.
+            r"(?i)maximum context length is [0-9]+ tokens and your request has [0-9]+ input tokens \([0-9]+ > (?P<window>[0-9]+) - (?P<input>[0-9]+)\)",
+            r"(?i)maximum context length (?:is|of) (?P<window>[0-9]+) tokens[^\r\n]*?(?:\(|tokens: )(?P<input>[0-9]+)(?: in the messages| tokens from the input messages| of text input)\b",
+            // Anthropic's combined limit and its prompt-only rejection.
+            r"(?i)input length and `?max_tokens`? exceed context limit: (?P<input>[0-9]+) \+ [0-9]+ > (?P<window>[0-9]+)",
+            r"(?i)prompt is too long: (?P<input>[0-9]+) tokens > (?P<window>[0-9]+) maximum",
+            // llama.cpp can also report its limit in an unstructured error.
+            r"(?i)cannot truncate prompt with n_keep \((?P<input>[0-9]+)\) >= n_ctx \((?P<window>[0-9]+)\)",
+            r"(?i)maximum context length is (?P<window>[0-9]+) tokens\. However, you requested",
+        ]
+        .into_iter()
+        .filter_map(|pattern| regex::Regex::new(pattern).ok())
+        .collect()
+    });
+
+    let json = serde_json::from_str::<Value>(body).ok();
+    let error = json
+        .as_ref()
+        .map(|value| value.get("error").unwrap_or(value));
+    if let Some(error) = error.filter(|error| error["type"] == "exceed_context_size_error") {
+        let number = |name: &str| u32::try_from(error[name].as_u64()?).ok();
+        if let Some(window) = number("n_ctx").filter(|&window| window > 0) {
+            return Some((window, number("n_prompt_tokens")));
+        }
+    }
+    let message = error
+        .and_then(|error| {
+            error["message"]
+                .as_str()
+                .or_else(|| error["detail"].as_str())
+                .or_else(|| error.as_str())
+        })
+        .unwrap_or(body);
+    let parse = |message: &str| {
+        PATTERNS.iter().find_map(|pattern| {
+            let fields = pattern.captures(message)?;
+            let window = fields["window"].parse::<u32>().ok().filter(|&n| n > 0)?;
+            let input = match fields.name("input") {
+                Some(field) => Some(field.as_str().parse::<u32>().ok()?),
+                None => None,
+            };
+            Some((window, input))
+        })
+    };
+    parse(message).or_else(|| {
+        error
+            .and_then(|error| error["metadata"]["raw"].as_str())
+            .and_then(parse)
+    })
+}
+
+// Only a numeric ceiling crosses into the loop for output-only refusals.
+fn rejected_output_limit(body: &str) -> Option<Option<u32>> {
+    use std::sync::LazyLock;
+
+    static PARAMETER: LazyLock<Option<regex::Regex>> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)\b(?:max_(?:completion_|output_)?tokens|max(?:imum)? (?:completion |output )?tokens)\b",
+        )
+        .ok()
+    });
+    static LIMIT: LazyLock<Option<regex::Regex>> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?ix)
+            (?:must\s+be\s+(?:at\s+most|less\s+than\s+or\s+equal\s+to|<=)|at\s+most|up\s+to|
+               (?:maximum|max)\s+(?:allowed\s+)?(?:value|limit)(?:\s+for\s+`?[a-z_]+`?)?(?:\s+is)?\s*[:=]?|
+               between\s+\d+\s+and|range\s+of\s+max_tokens\s+is\s+\[\d+,|
+               :\s*\d+\s*>)\s*(\d+(?:,\d{3})*)
+            |(?:must\s+be\s+)?less\s+than\s+(\d+(?:,\d{3})*)",
+        )
+        .ok()
+    });
+
+    let json = serde_json::from_str::<Value>(body).ok();
+    let message = json
+        .as_ref()
+        .and_then(|json| {
+            let error = json.get("error").unwrap_or(json);
+            error["message"].as_str().or_else(|| error.as_str())
+        })
+        .unwrap_or(body)
+        .to_ascii_lowercase();
+    let names_parameter = PARAMETER.as_ref()?.is_match(&message);
+    let names_completion = message.contains("tokens in the completion");
+    if !names_parameter && !names_completion {
+        return None;
+    }
+    let mentions_context = message.contains("context length") || message.contains("context window");
+    if mentions_context
+        && (["prompt", "messages", "input tokens"]
+            .iter()
+            .any(|field| message.contains(field))
+            || !(names_completion || message.contains("is too large:")))
+    {
+        return None;
+    }
+    let number = |value: &str| value.replace(',', "").parse::<u32>().ok();
+    if let Some(captures) = LIMIT
+        .as_ref()
+        .and_then(|pattern| pattern.captures(&message))
+    {
+        let limit = if let Some(inclusive) = captures.get(1) {
+            number(inclusive.as_str())
+        } else {
+            number(&captures[2]).and_then(|limit| limit.checked_sub(1))
+        };
+        return Some(limit);
+    }
+    (names_completion
+        || [
+            "too large",
+            "too high",
+            "exceeds",
+            "must be less than",
+            "upper bound",
+        ]
+        .iter()
+        .any(|reason| message.contains(reason)))
+    .then_some(None)
 }
 
 // Matches Macro's parameter/value fallback, scoped to this request.

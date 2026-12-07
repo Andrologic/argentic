@@ -36,8 +36,8 @@ impl Default for Compaction {
 }
 
 const DEFAULTS: &[(&str, u32)] = &[
-    ("maxTurns", 32),
-    ("maxOutputTokens", 4096),
+    ("maxTurns", 96),
+    ("maxOutputTokens", 16_384),
     ("maxTotalTokens", u32::MAX),
     ("maxProviderRequests", u32::MAX),
     ("cancelGraceMs", 250),

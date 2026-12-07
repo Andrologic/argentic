@@ -232,18 +232,50 @@ discovery and close any opened resources during the grace period. Yield while
 waiting for I/O and make the future safe to drop at any await point. Any cleanup
 that must continue after a drop belongs to the host, which must own and join it.
 
-`maxTurns` caps provider turns and `maxOutputTokens` caps requested output
-per turn. When supplied, `maxTotalTokens` also gates tool execution and
-subsequent turns using reported prompt and completion usage. Missing usage
-fails that work. A provider can exceed the total by charging a request's
-prompt before reporting its size.
+`maxTurns` defaults to 96. A coding task can spend dozens of turns reading,
+editing, testing and correcting a result. `maxOutputTokens` defaults to 16,384
+per response. A configured context window and the remaining work budget
+can lower this allowance. The model catalog caps DeepSeek Chat and Claude
+3.5 Haiku at 8,192 output tokens, and GPT-4 Turbo and GPT-3.5 Turbo at 4,096.
+If the provider identifies an excessive output limit, Argentic retries once
+in the same turn. When the error includes the context window and prompt size,
+Argentic subtracts the prompt size and reserves a small margin. For an
+output-only error without a usable ceiling, Argentic uses 4,096 tokens or
+half the rejected allowance, whichever is lower. Later turns in the work
+keep the lower ceiling.
 
-When set, `maxProviderRequests` limits native HTTP attempts per work.
-Retries, summaries, model reviews and delegated agents share that limit.
-Each attempt is charged before the HTTP client executes the request.
-The native Argentic host also accepts `maxRunProviderRequests` in its
-adapter configuration. It shares that allowance across all Argentic
-activations of one run, alongside each work's own allowance.
+At 32,000 input tokens and 16,384 output tokens per turn, 96 turns can use
+about 4.6 million tokens before summaries and retries. Larger prompts can
+cost more. Set `maxTotalTokens` to limit the work's token budget.
+
+A response that ends at its output limit is dropped, including its tool
+calls. Argentic gives the model up to two consecutive follow-up turns with
+instructions to continue from the last completed step and split large edits.
+An interrupted stream that the provider marks retryable can replay the same
+turn up to twice, with 100 ms and 200 ms delays inside the turn deadline.
+Each replay starts before any tool from that turn has run. Steer awaiting
+provider acceptance stays pending and is readmitted for the replay. Accepted
+steer stays in history and is acknowledged once. Streaming event consumers may
+already have received text from an abandoned attempt.
+
+`maxTotalTokens` uses reported prompt and completion usage to gate tools and
+later turns. For an interrupted request without usage that may have reached
+the provider, Argentic charges the estimated prompt plus an output estimate
+of 1,024 tokens and one token per three received response bytes, bounded by
+the requested output allowance. A response that reaches its output limit
+without usage incurs the estimated prompt and full requested output allowance.
+Missing usage on a completed response still fails a token-limited work. A
+provider can charge more than the estimate for a request it has already taken.
+
+`maxProviderRequests` limits native HTTP attempts per work. Retries,
+summaries, model reviews and delegated agents share that limit. The native
+Argentic host also accepts `maxRunProviderRequests` in its adapter
+configuration, shared by all Argentic activations of one run.
+
+Three consecutive tool turns with identical calls and results, or identical
+error batches, prompt the model to change its approach. Five identical
+call-and-result batches end the work with a tool-loop error. Submission
+corrections have their own budget.
 
 ## Direct tools
 
@@ -689,22 +721,38 @@ work behind a preview. Shell output also has a capture cap.
 
 The standalone host registers the adapter when configured and requires explicit
 opt-in. Shared and named instances keep their conversation in memory for the run.
-Compaction runs when the selected model has a configured context window.
-Set `contextWindowTokens` on a provider for its default, and use
+The native host builds a compact coding prompt with the current OS, UTC
+date, admitted roots, tool and shell guidance, authored agent instructions
+and the AgSDL submission contract. Argentic uses the confined file tool to
+load up to 8 KiB from workspace root 0. It loads `AGENTS.md` first and
+falls back to `CLAUDE.md` if `AGENTS.md` is absent, blank, unreadable without
+approval or excluded by credential screening. The
+`argentic.projectInstructionsLoaded` event names the loaded file. The model
+reads nested instructions if present in directories it edits.
+
+Set top-level `systemPrompt` in `--argentic-config` to replace the built-in
+coding method, or `appendSystemPrompt` to add instructions to that method.
+The host still includes the runtime context and AgSDL contract. These fields
+belong to the host configuration.
+
+Proactive compaction requires a configured context window. Set
+`contextWindowTokens` on a provider for its default, and use
 `modelContextWindowTokens` to override it for individual entries in `models`.
 For example, `"modelContextWindowTokens": {"gpt-5.4#short": 4096}` sets the
-window for that exact model variant.
-Before sending a request, Argentic estimates the assembled prompt, including
-tool definitions, plan context, and admitted steer messages. It reduces the
-requested output if needed to fit the configured window and stops locally
-if the estimate leaves less than the protocol's minimum output allowance.
-An explicit `maxTotalTokens` also reserves the estimated input out of the
-remaining work budget before each provider request. Provider-reported usage
-still determines the actual charge when the response arrives.
-If the provider explicitly rejects the context before accepting the request,
-Argentic tries a more aggressive compaction and resends at most once, only if
-the retained history shrinks. It keeps the mission, recent exchanges and any
-pending steer. Disabling compaction also disables this recovery.
+window for that exact model variant. For Ollama, match the effective
+`num_ctx` on the server. A smaller server setting can silently clip history.
+
+Argentic estimates the assembled prompt, including tool definitions, plan
+context and admitted steer, at one token per three UTF-8 bytes. A configured
+window lets Argentic reduce the requested output to fit. With an unknown
+window, a provider rejection without token counts can prompt one retry
+at 4,096 output tokens if the requested allowance was higher. When the prompt
+still does not fit, Argentic compacts and retries once if the retained history
+shrinks. It keeps the mission and the latest tool exchange paired and can
+shorten large tool results. Recovery summaries use the reported context
+window when available. With a 32,768-token estimate and a smaller actual
+window, a summary can itself exceed the provider's limit. Set the context
+window for such endpoints. Disabling compaction disables the history retry.
 Credential screening covers provider keys of at least 16 bytes. Short local
 placeholders such as `lm-studio` can still authenticate a request. The
 harness masks literal echoes in assistant text and reasoning across stream

@@ -85,6 +85,79 @@ async fn decisions(host: &Host) -> Vec<String> {
         .fetch_all(&host.pool).await.unwrap()
 }
 
+#[tokio::test]
+async fn coding_prompt_prefers_agents_over_claude_at_workspace_root() {
+    const CHILD: &str = "ARGENTIC_TEST_PROJECT_INSTRUCTIONS_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = tokio::time::timeout(
+            WAIT_FOR * 2,
+            tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "standalone::tests::argentic_tests::coding_prompt_prefers_agents_over_claude_at_workspace_root",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "{stderr}\n{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(
+            stderr
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .any(
+                    |event| event["kind"] == "argentic.projectInstructionsLoaded"
+                        && event["file"] == "AGENTS.md"
+                        && event["root"] == 0
+                ),
+            "{stderr}"
+        );
+        return;
+    }
+
+    let mut server = Server::start().await;
+    let mut doc = document();
+    doc["agents"]["worker"]["permissions"] = json!({"preset":"read-only"});
+    let fixture = Fixture::new(&doc.to_string());
+    std::fs::write(
+        fixture.workspace.join("AGENTS.md"),
+        "Use this workspace check.",
+    )
+    .unwrap();
+    std::fs::write(
+        fixture.workspace.join("CLAUDE.md"),
+        "Secondary workspace note.",
+    )
+    .unwrap();
+    let mut cfg = config(&server.base_url, None);
+    cfg["appendSystemPrompt"] = json!("Host prompt marker.");
+    let host = open(&fixture, true)
+        .await
+        .with_argentic(serde_json::from_value(cfg).unwrap())
+        .unwrap();
+    let run = start(&host).await;
+    let request = server.next().await;
+    let system = request.body["messages"][0]["content"].as_str().unwrap();
+    assert!(system.contains("Host prompt marker."));
+    assert!(system.contains("(read Allow, write Deny)"));
+    assert!(system.contains("Use this workspace check."));
+    assert!(!system.contains("Secondary workspace note."));
+    assert!(system.contains("agsdl_submit_result"));
+    submit_done(request);
+    completed(&finish(&host, &run).await);
+    close(&host).await;
+    crate::agsdl_host_diagnostics030::flush().await;
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn missing_skill_in_later_agent_blocks_preflight_and_start() {
@@ -707,13 +780,15 @@ async fn active_work_budget_steers_running_work_before_a_deferred_start() {
         signal: &str,
         foreign_work: &str,
     ) -> Request {
-        for _ in 0..10 {
+        for limit in 1..=10 {
             let messages = request.body["messages"].to_string();
             assert!(!messages.contains(foreign_work));
             if messages.contains(signal) {
                 return request;
             }
-            request.tool("list", json!({}));
+            // Advance a turn without tripping the identical-exchange limit
+            // while the delivery task hands off the signal.
+            request.tool("list", json!({"limit": limit}));
             request = server.next().await;
         }
         panic!("signal {signal} did not reach its work");
@@ -1844,11 +1919,9 @@ async fn remaining_stop_retires_the_loser_deadline_and_replays() {
             .await
             .with_argentic(server.config(None))
             .unwrap();
-        let gap = crash.then(|| {
-            host.engine
-                .flow030()
-                .install_operator_test_hook("supervisor.stop_retirement")
-        });
+        let flow = host.engine.flow030();
+        let clock = flow.human_runtime().virtual_clock().await.unwrap();
+        let gap = flow.install_operator_test_hook("supervisor.stop_retirement");
         let run = start(&host).await;
         let id = run.receipt.identity.clone();
         let result = json!({"results":{"report":{"body":"done"}}});
@@ -1887,10 +1960,10 @@ async fn remaining_stop_retires_the_loser_deadline_and_replays() {
             .unwrap();
             pending
         };
-        if let Some(gap) = gap {
+        tokio::time::timeout(WAIT_FOR, gap.reached()).await.unwrap();
+        assert_eq!(retire_pending().await.as_deref(), Some(slow_id.as_str()));
+        if crash {
             // Crash after the StopWork commit, before the clock applies it.
-            tokio::time::timeout(WAIT_FOR, gap.reached()).await.unwrap();
-            assert_eq!(retire_pending().await.as_deref(), Some(slow_id.as_str()));
             host.engine
                 .flow030()
                 .supervisors
@@ -1911,21 +1984,32 @@ async fn remaining_stop_retires_the_loser_deadline_and_replays() {
             assert!(replay.ok, "{:?}", replay.divergence);
             continue;
         }
+        gap.release();
         let resumed = server.next().await;
         assert!(resumed.body["messages"]
             .to_string()
             .contains("Resumed mission"));
-        // Let the loser's deadline pass while the run is still live.
-        tokio::time::sleep(Duration::from_millis(3000)).await;
-        let retired: i64 = sqlx::query_scalar(
-            "SELECT retired FROM engine_flow030_clock_works WHERE system_id=? AND activation_id=?",
-        )
-        .bind(&id.system_start_id)
-        .bind(&slow_id)
-        .fetch_one(&host.pool)
-        .await
-        .unwrap();
-        assert_eq!(retired, 1);
+        {
+            let broker = flow.human_runtime().existing_broker(&id).await.unwrap();
+            // The supervisor releases this lock after applying retirement.
+            let _operation = broker.operation.lock().await;
+            let retired: i64 = sqlx::query_scalar(
+                "SELECT retired FROM engine_flow030_clock_works WHERE system_id=? AND activation_id=?",
+            )
+            .bind(&id.system_start_id)
+            .bind(&slow_id)
+            .fetch_one(&host.pool)
+            .await
+            .unwrap();
+            assert_eq!(retired, 1);
+            // Apply an observation past the loser's deadline while the run is live.
+            clock.advance_to(2501).unwrap();
+            broker.tick(&host.engine).await.unwrap();
+            broker
+                .pump(&host.engine, &tokio_util::sync::CancellationToken::new())
+                .await
+                .unwrap();
+        }
         resumed.tool("agsdl_submit_result", result);
         let state = finish(&host, &run).await;
         assert_eq!(state["verdict"], "succeeded", "{state}");
@@ -2385,6 +2469,7 @@ async fn long_session_retains_only_its_latest_checkpoint_payload() {
     const WORKS: usize = 16;
     let mut server = Server::start().await;
     let mut doc = document();
+    doc["agents"]["worker"]["harnessSettings"]["compaction"] = json!({"enabled":false});
     let steps: serde_json::Map<String, Value> = (0..WORKS)
         .map(|index| {
             let next = if index + 1 == WORKS {
@@ -2779,7 +2864,7 @@ async fn resumed_work_keeps_its_current_reference_during_compaction() {
     close(&host).await;
     drop(host);
 
-    let fresh_reference = format!("current exact memo {}", "r".repeat(6000));
+    let fresh_reference = format!("current exact memo {}", "r".repeat(4500));
     let reopened = open(&fixture, false)
         .await
         .with_argentic(serde_json::from_value(config).unwrap())
@@ -2798,7 +2883,27 @@ async fn resumed_work_keeps_its_current_reference_during_compaction() {
         .await
         .unwrap();
 
-    let first = server.next().await;
+    let mut summarized_reference = false;
+    let mut summaries = 0;
+    let mut next_agent_request = async || loop {
+        let request = server.next().await;
+        if request.body["tools"].is_array() {
+            break request;
+        }
+        summaries += 1;
+        assert!(summaries <= 4);
+        summarized_reference |= request.body["messages"]
+            .to_string()
+            .contains("current exact memo");
+        let frame = json!({"choices":[{"index":0,"delta":{"content":"Prior turn summary."},"finish_reason":"stop"}]});
+        request.send(
+            StatusCode::OK,
+            format!("data: {frame}\n\ndata: [DONE]\n\n"),
+            "text/event-stream",
+        );
+    };
+
+    let first = next_agent_request().await;
     let initial_bytes = serde_json::to_vec(&first.body).unwrap().len();
     let messages = first.body["messages"].as_array().unwrap();
     let reference = messages[messages.len() - 2].clone();
@@ -2817,30 +2922,11 @@ async fn resumed_work_keeps_its_current_reference_during_compaction() {
             "text/event-stream",
         );
     };
-    send_turn(first, "old turn to summarize", 7000);
-    let second = server.next().await;
-    assert!(second.body["tools"].is_array());
-    send_turn(second, "recent turn to keep", 14_000);
+    send_turn(first, "old turn to summarize", 5000);
+    let second = next_agent_request().await;
+    send_turn(second, "recent turn to keep", 10_000);
 
-    let mut summarized_reference = false;
-    let mut summaries = 0;
-    let request = loop {
-        let request = server.next().await;
-        if request.body["tools"].is_array() {
-            break request;
-        }
-        summaries += 1;
-        assert!(summaries <= 4);
-        summarized_reference |= request.body["messages"]
-            .to_string()
-            .contains("current exact memo");
-        let frame = json!({"choices":[{"index":0,"delta":{"content":"Prior turn summary."},"finish_reason":"stop"}]});
-        request.send(
-            StatusCode::OK,
-            format!("data: {frame}\n\ndata: [DONE]\n\n"),
-            "text/event-stream",
-        );
-    };
+    let request = next_agent_request().await;
     let messages = request.body["messages"].as_array().unwrap();
     let preserved = messages.iter().any(|message| message == &reference);
     let final_bytes = serde_json::to_vec(&request.body).unwrap().len();
@@ -6129,7 +6215,7 @@ fn estimated_chat_input(body: &Value) -> u64 {
                 + function["parameters"].to_string().len()
         })
         .sum();
-    (messages + tools).div_ceil(4) as u64
+    (messages + tools).div_ceil(3) as u64
 }
 
 #[tokio::test]
@@ -6167,7 +6253,7 @@ async fn argentic_review_reserves_and_charges_shared_tokens() {
             let reply = json!({"choices":[{"index":0,"delta":{"content":"{\"verdict\":\"DENY\"}"},"finish_reason":"stop"}]});
             send_with_usage(review, format!("data: {reply}\n\ndata: [DONE]\n\n"), 200);
             let read = Request::tool_response("list", json!({}));
-            let remaining = 1650;
+            let remaining = 2480;
             send_with_usage(server.next().await, read, 8192 - 20 - 200 - remaining);
             let next = server.next().await;
             assert_eq!(next.body["model"], "gpt-5.5");
@@ -6233,8 +6319,11 @@ async fn argentic_review_caps_requests_per_turn_and_work() {
     let mut next = server.next().await;
     for turn in 0..9 {
         assert_eq!(next.body["model"], "gpt-5.5");
-        let calls: Vec<_> = (0..5).map(|index| json!({"index":index,"id":format!("write-{turn}-{index}"),
-            "function":{"name":"write","arguments":"{\"path\":\"memo.txt\",\"content\":\"review me\"}"}})).collect();
+        let mut calls: Vec<_> = (0..5).map(|index| json!({"index":index,"id":format!("write-{turn}-{index}"),
+            "function":{"name":"write","arguments":json!({"path":"memo.txt","content":format!("review iteration {turn}")}).to_string()}})).collect();
+        // Keep this test focused on review allowances across distinct turns.
+        calls.push(json!({"index":5,"id":format!("read-{turn}"),
+            "function":{"name":"list","arguments":"{}"}}));
         let chunk = json!({"choices":[{"index":0,"delta":{"tool_calls":calls},"finish_reason":"tool_calls"}]});
         next.send(
             StatusCode::OK,

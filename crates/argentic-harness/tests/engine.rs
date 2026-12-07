@@ -106,6 +106,7 @@ impl WorkPort for Trace {
             Event::Reasoning { .. } => "reasoning".into(),
             Event::ToolResult { call, content, .. } => format!("{} {content}", call.id),
             Event::SteerConsumed { id } => format!("consumed {id}"),
+            Event::ProjectInstructionsLoaded { file } => format!("loaded {file}"),
             Event::Compaction {
                 summarized_messages,
                 truncated_tool_results,
@@ -438,7 +439,7 @@ async fn steer_arriving_during_summary_reaches_the_next_agent_request() {
     }
     work.messages.extend(older);
     let report = harness
-        .with_context_window(Some(8192))
+        .with_context_window(Some(9000))
         .run(work, &(), steer, CancellationToken::new())
         .await;
     assert!(report.outcome.is_ok(), "{:?}", report.outcome);
@@ -502,9 +503,9 @@ async fn compaction_reserves_tokens_for_the_next_agent_request() {
     );
     let mut work = work(true);
     work.messages
-        .extend(recorded_tool_turn("old", "x".repeat(3000)));
+        .extend(recorded_tool_turn("old", "x".repeat(2250)));
     work.messages
-        .extend(recorded_tool_turn("recent", "x".repeat(12_000)));
+        .extend(recorded_tool_turn("recent", "x".repeat(8100)));
     let (_, steer) = mpsc::channel(1);
     let report = harness
         .with_context_window(Some(6000))
@@ -521,12 +522,12 @@ async fn compaction_rechecks_the_input_budget_after_summarizing_each_old_range()
         requests: requests.clone(),
         provider: scripted(vec![
             vec![
-                Chunk::Text("first ".repeat(670)),
+                Chunk::Text("first ".repeat(500)),
                 call("first", "list", json!({})),
                 end(Finish::ToolCalls),
             ],
             vec![
-                Chunk::Text("recent ".repeat(2450)),
+                Chunk::Text("recent ".repeat(1835)),
                 call("recent", "list", json!({})),
                 end(Finish::ToolCalls),
             ],
@@ -542,14 +543,14 @@ async fn compaction_rechecks_the_input_budget_after_summarizing_each_old_range()
     let mut work = work(true);
     let mut old = recorded_tool_turn("old", "Old tool result".into());
     if let Message::Assistant { text, .. } = &mut old[0] {
-        *text = "old ".repeat(3000);
+        *text = "old ".repeat(2250);
     }
     work.messages.extend(old);
-    let mission = Message::User("mission ".repeat(1500));
+    let mission = Message::User("mission ".repeat(1125));
     work.messages.push(mission.clone());
     let (_, steer) = mpsc::channel(1);
     let report = harness
-        .with_context_window(Some(8192))
+        .with_context_window(Some(9000))
         .run(work, &(), steer, CancellationToken::new())
         .await;
     assert!(report.outcome.is_ok(), "{:?}", report.outcome);
@@ -579,7 +580,7 @@ async fn compaction_leaves_history_intact_when_the_summary_finishes_at_its_limit
     work.messages
         .extend(recorded_tool_turn("old", "earlier evidence".into()));
     work.messages
-        .extend(recorded_tool_turn("recent", "x".repeat(26_000)));
+        .extend(recorded_tool_turn("recent", "x".repeat(19_500)));
     let initial = work.messages.clone();
     let (_, steer) = mpsc::channel(1);
     let report = harness
@@ -1682,7 +1683,7 @@ async fn child_local_turn_limit_is_a_recoverable_tool_error() {
     ]];
     for turn in 1..=8 {
         turns.push(vec![
-            call(&format!("read-{turn}"), "list", json!({})),
+            call(&format!("read-{turn}"), "list", json!({"limit":turn})),
             end(Finish::ToolCalls),
         ]);
     }
@@ -1916,7 +1917,7 @@ async fn steer_admitted_after_missing_submission_can_request_a_tool() {
         recording: RecordingProvider {
             requests: Arc::new(Requests::default()),
             provider: scripted(vec![
-                vec![Chunk::Text("recent ".repeat(1800)), end(Finish::Stop)],
+                vec![Chunk::Text("recent ".repeat(1350)), end(Finish::Stop)],
                 vec![Chunk::Text("Earlier evidence".into()), end(Finish::Stop)],
                 vec![
                     call("read-notes", "read", json!({"path":"notes.txt"})),
@@ -1941,7 +1942,7 @@ async fn steer_admitted_after_missing_submission_can_request_a_tool() {
     let mut work = work(true);
     let mut older = recorded_tool_turn("old", "earlier evidence".into());
     if let Message::Assistant { text, .. } = &mut older[0] {
-        *text = "old ".repeat(3000);
+        *text = "old ".repeat(2250);
     }
     work.messages.extend(older);
     let report = harness

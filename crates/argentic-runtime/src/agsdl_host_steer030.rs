@@ -247,6 +247,16 @@ impl SteerDelivery030 {
     /// Serialize the actual provider send with Stop and recipient completion.
     /// The adapter releases the guard before awaiting a provider response.
     pub async fn wire_admission(&self) -> Result<Option<OwnedMutexGuard<()>>> {
+        self.admit_wire(false).await
+    }
+
+    /// Recheck live eligibility for another provider attempt in the same turn.
+    /// Keep the first checkpoint as evidence that the offer could have arrived.
+    pub(crate) async fn wire_admission_with_replay(&self) -> Result<Option<OwnedMutexGuard<()>>> {
+        self.admit_wire(true).await
+    }
+
+    async fn admit_wire(&self, replay: bool) -> Result<Option<OwnedMutexGuard<()>>> {
         let Some((guard, state)) = self.current_state().await? else {
             return Ok(None);
         };
@@ -265,6 +275,9 @@ impl SteerDelivery030 {
             ));
         }
         let gate = self.gate.as_ref().unwrap();
+        if replay && gate.wire_checkpoint().is_some() {
+            return Ok(Some(guard));
+        }
         let checkpoint: String = sqlx::query_scalar(crate::persistence::flow_store030::RUN_HEAD030)
             .bind(&self.effect.identity.system_start_id)
             .bind(&self.effect.identity.flow_invocation_id)

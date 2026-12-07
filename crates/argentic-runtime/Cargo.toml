@@ -36,6 +36,7 @@ unicode-normalization = "0.1"
 tracing = "0.1"
 portable-pty = "0.8"
 cap-std = "=4.0.3"
+time = "0.3"
 tokio-util = { version = "0.7", features = ["rt"] }
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"

@@ -86,7 +86,7 @@ fn settings_reject_unknown_fields_and_project_expansion() {
     assert_eq!(settings.get("maxParallelReads"), Some((2, Layer::User)));
     assert_eq!(
         settings.get("maxOutputTokens"),
-        Some((4096, Layer::Default))
+        Some((16_384, Layer::Default))
     );
     assert!(Settings::resolve(&host, &user, &json!({"maxTurns":11})).is_err());
     assert!(Settings::resolve(&host, &user, &json!({"maxTurnz":3})).is_err());

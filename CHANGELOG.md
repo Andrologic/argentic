@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- Argentic now includes coding and workspace guidance in the native agent
+  prompt. The host can replace or extend the base prompt. Root-level
+  repository instructions pass through the confined read policy, with
+  `AGENTS.md` taking precedence and a diagnostic naming the loaded file.
+- Argentic recovers from truncated responses and retryable interruptions
+  before executing their tools. Steering survives a retry within the same
+  turn. Configured context windows enable proactive compaction and unknown
+  windows compact on provider rejection. Output limits respect known model
+  caps and can recover once from an HTTP 400 rejecting the limit. Tool loops
+  stop when calls and results repeat. The default limits rise to 96 turns
+  and up to 16,384 output tokens per response.
+- Agent recovery uses the token limits reported by vLLM, SGLang, llama.cpp
+  and Anthropic to lower output or compact history. Recovery summaries use
+  the reported window, and Anthropic context stops retain reported usage.
 - Update `serde_json` to 1.0.157 in the three audited lockfiles for
   RUSTSEC-2026-0649 and RUSTSEC-2026-0650. `durable_json::at_path`
   returns a borrowed `JsonFragment`. Its `get()` method preserves

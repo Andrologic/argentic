@@ -550,6 +550,7 @@ async fn quorum_stop_waits_for_steer_settlement_without_failing_the_branch() {
                 let offer = inbox.receive().await.unwrap();
                 if wired {
                     drop(offer.wire_admission().await.unwrap().unwrap());
+                    drop(offer.wire_admission_with_replay().await.unwrap().unwrap());
                 }
                 acknowledged.send(()).unwrap();
                 hold_offer.await.unwrap();

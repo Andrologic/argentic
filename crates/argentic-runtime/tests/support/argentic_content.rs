@@ -189,7 +189,7 @@ async fn skill_activates_on_demand_and_survives_compaction() {
     doc["agents"]["worker"]["harnessSettings"]["compaction"] =
         json!({"threshold":0.80,"keepRecentTurns":1});
     let mut provider = config(&server.base_url, None);
-    provider["providers"]["local"]["contextWindowTokens"] = json!(8192);
+    provider["providers"]["local"]["contextWindowTokens"] = json!(11264);
     let f = Fixture::new(&doc.to_string());
     let folder = f.workspace.join("review");
     std::fs::create_dir(&folder).unwrap();
