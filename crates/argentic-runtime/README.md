@@ -1,8 +1,9 @@
 # Argentic runtime
 
-The runtime embeds SQLx 0.9 SQLite. File and shared-memory pools execute the same
-queries and transactions. `sqlite::memory()` retains an idle connection for the
-pool lifetime and gives each pool its own memory database.
+The runtime embeds SQLx 0.9 SQLite. File and in-memory pools execute the same
+queries and transactions. `sqlite::memory()` gives each pool its own SQLite
+`memdb` database with database-level locking. The pool keeps a connection open
+for its lifetime, and the bundled VFS defaults to a 1 GiB limit per database.
 
 ## Schema ownership
 

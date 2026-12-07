@@ -12,6 +12,8 @@
 - Human submissions accept a run-scoped `answerId` and replay the same
   receipt after reconnecting. Rust struct literals for `HumanSubmission`
   supply `answer_id: None` to keep the previous behavior.
+- In-memory SQLite pools use database-level locking to keep human request
+  reads consistent while another connection writes.
 - Run the core fuzz targets weekly and on demand. The runtime denies
   undocumented unsafe blocks in Clippy.
 - Organize the Codex executor under `engine/executors/codex`, with separate

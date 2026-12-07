@@ -1357,7 +1357,8 @@ committed Stop keeps its existing recovery rules.
 `standalone::Host::open` owns an exclusive OS file lock for its lifetime. It
 opens a new engine-only database or validates and upgrades an existing
 standalone database before fencing earlier owners. `sqlite::memory()` uses
-the same migration sequence in an independent shared-memory pool.
+the same migration sequence in an independent in-memory pool with
+database-level locks.
 Application-owned pools and Macro keep their own schema lifecycle.
 
 After a crash, an ordinary unfinished 0.4.0 run reports

@@ -246,16 +246,17 @@ async fn initialize(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     tx.commit().await
 }
 
-/// New, isolated shared-memory SQLite database. Every connection in the pool
-/// sees this database; another pool gets a different name and different data.
+/// New, isolated in-memory SQLite database shared by this pool's connections.
+/// The bundled SQLite `memdb` VFS defaults to a 1 GiB limit per database.
 pub async fn memory() -> Result<SqlitePool, sqlx::Error> {
-    // SQLx gives sqlite::memory: a unique URI name shared by this pool's connections.
-    let parsed: SqliteConnectOptions = "sqlite::memory:".parse()?;
+    // The memdb VFS shares the database without sharing SQLite's page cache.
+    // Its database-level locks let the busy handler arbitrate concurrent
+    // transactions without shared-cache table lock cycles.
     let pool = connect(
-        parsed
-            .foreign_keys(true)
-            .synchronous(SqliteSynchronous::Full)
-            .busy_timeout(Duration::from_secs(30))
+        options()
+            .filename(format!("/argentic-{}", uuid::Uuid::new_v4()))
+            .vfs("memdb")
+            .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Memory),
     )
     .await?;
