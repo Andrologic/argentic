@@ -14,6 +14,8 @@
   supply `answer_id: None` to keep the previous behavior.
 - Run the core fuzz targets weekly and on demand. The runtime denies
   undocumented unsafe blocks in Clippy.
+- Organize the Codex executor under `engine/executors/codex`, with separate
+  modules for session setup, turn handling, steer receipts and work context.
 
 - Rust integration API migration. `Engine::compile_document` and its
   harness-aware counterpart take a `CompileRegistry`. Use the corresponding
@@ -72,6 +74,8 @@
 - The runtime groups its AgSDL host code by responsibility. Stop recovery uses
   the core's edition rules. The standalone host checks Codex-specific
   permissions during preparation when the run uses the Codex executor.
+- Add a local coding benchmark for Argentic and Codex with self-tested
+  checkers and JSONL traces for each attempt.
 - Argentic now includes coding and workspace guidance in the native agent
   prompt. The host can replace or extend the base prompt. Root-level
   repository instructions pass through the confined read policy, with
@@ -153,6 +157,9 @@
   private build output and package caches within the same policy and network
   mode. Linux Git commands use a separately budgeted baseline built from the
   admitted snapshot, with no access to the host repository's objects or history.
+- Remember provider tool-choice fallbacks for a harness session and refund
+  recognized tool-choice rejections to the work's request allowance. Retry
+  a turn once when LM Studio reports a wrapped transient engine error.
 - Argentic providers apply the configurable idle timeout to response headers
   and stream reads. They retry transient failures before the first chunk with
   jittered backoff and return the HTTP error if `Retry-After` exceeds 60

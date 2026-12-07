@@ -66,8 +66,10 @@ engine incarnation, `flow` owns native transitions, outbox handoff and durable
 Stop recovery, and `runtime` supervises executor tasks. `route` handles route
 attestations and source verification. `human` owns answers and deadlines, while
 `calls` and `work` own native calls and agent work admission. Projections and
-diagnostics read those results. The Argentic and Codex executor adapters live
-beside this tree, with their registrations exposed through `harness`. The
+diagnostics read those results. `executors/codex` owns the Codex adapter's
+admission, session, turn handling and steer receipts. It uses the Codex
+app-server client and profile code in `src/agsdl_host_codex`. The Argentic
+adapter lives beside the engine tree. Both register through `harness`. The
 `030` suffix on existing Rust types and persisted identifiers is shared by
 several AgSDL editions.
 

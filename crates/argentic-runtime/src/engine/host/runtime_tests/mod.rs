@@ -16,7 +16,7 @@ use tokio::sync::{watch, Notify};
 use tokio_util::sync::CancellationToken;
 
 #[cfg(unix)]
-#[path = "../../../agsdl_host_codex030/continuity_tests.rs"]
+#[path = "../../executors/codex/continuity_tests/mod.rs"]
 mod codex_continuity;
 
 mod parallel;

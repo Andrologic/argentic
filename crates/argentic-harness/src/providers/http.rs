@@ -19,6 +19,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     Chunk, DeliveryStatus, Message, ModelName, ProviderError, ProviderStream, Request, TurnLimits,
+    LM_STUDIO_ENGINE_INTERRUPTION,
 };
 
 pub(super) const MAX_EVENT_BYTES: usize = 1024 * 1024;
@@ -179,7 +180,7 @@ impl HttpStream {
         }
         let mut retries = 0;
         let mut full_tools = None;
-        // An earlier request of this attempt saw the named choice refused.
+        // An earlier request in this session saw the named choice refused.
         if request
             .tool_choice_rejected
             .is_some_and(|level| level.load(Ordering::Relaxed) == 1)
@@ -271,7 +272,9 @@ impl HttpStream {
                     {
                         continue;
                     }
-                    if let Some(delay) = retry_backoff().filter(|_| error.retryable()) {
+                    if let Some(delay) =
+                        retry_backoff().filter(|_| error.retry_before_first_chunk())
+                    {
                         drop(output);
                         budget.retry_wait(&cancel, delay).await?;
                         retries += 1;
@@ -338,6 +341,7 @@ impl HttpStream {
                             if let Some(shared) = request.tool_choice_rejected {
                                 shared.fetch_max(level, Ordering::Relaxed);
                             }
+                            delivery.refund_work_attempt();
                             continue;
                         }
                     }
@@ -934,6 +938,7 @@ pub(super) enum DecodeError {
     Remote {
         rejects_effort: bool,
         retryable: bool,
+        lm_studio_engine: bool,
     },
 }
 
@@ -954,6 +959,16 @@ impl DecodeError {
         if is_context_error(error) {
             return ProviderError::ContextWindowExceeded.into();
         }
+        // LM Studio can wrap an engine error in a message, leaving the
+        // typed status inside an embedded JSON object.
+        let engine_error = error
+            .as_str()
+            .or_else(|| error["message"].as_str())
+            .and_then(|message| {
+                message.strip_prefix("Engine protocol predict stream returned an error: ")
+            })
+            .and_then(|body| serde_json::from_str::<Value>(body).ok());
+        let error = engine_error.as_ref().unwrap_or(error);
         let retryable = ["type", "code"].iter().any(|field| {
             matches!(
                 error[field].as_str(),
@@ -973,14 +988,18 @@ impl DecodeError {
         Self::Remote {
             rejects_effort: rejects_effort(&error.to_string()),
             retryable,
+            lm_studio_engine: engine_error.is_some(),
         }
     }
 
-    fn retryable(&self) -> bool {
+    fn retry_before_first_chunk(&self) -> bool {
+        // A wrapped LM Studio failure uses the harness replay even if it is
+        // the first frame, so the two retry policies cannot stack.
         matches!(
             self,
             Self::Remote {
                 retryable: true,
+                lm_studio_engine: false,
                 ..
             } | Self::Public(ProviderError::Interrupted {
                 retryable: true,
@@ -996,6 +1015,11 @@ impl DecodeError {
             }
             Self::Public(error) => error,
             Self::InvalidSseJson { .. } => ProviderError::Invalid("Invalid SSE JSON".into()),
+            Self::Remote {
+                retryable: true,
+                lm_studio_engine: true,
+                ..
+            } => ProviderError::interrupted(LM_STUDIO_ENGINE_INTERRUPTION),
             Self::Remote {
                 retryable: true, ..
             } if started => ProviderError::interrupted("Provider reported a transient error"),
