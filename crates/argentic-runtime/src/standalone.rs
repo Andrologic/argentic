@@ -744,12 +744,38 @@ impl Host {
             ));
         }
         let registered = self.context.harnesses();
-        let qualification = api::qualify_product_with_harnesses(
-            &doc,
-            None,
-            Some(&inputs.policy.permissions),
-            registered,
-        )
+        let qualification = if cfg!(target_os = "linux")
+            && doc["mcpServers"]
+                .as_object()
+                .is_some_and(|servers| servers.values().any(|server| server.get("url").is_none()))
+        {
+            let document = doc.clone();
+            let permissions = inputs.policy.permissions.clone();
+            let registered = registered.clone();
+            tokio::task::spawn_blocking(move || {
+                api::qualify_product_with_harnesses(
+                    &document,
+                    None,
+                    Some(&permissions),
+                    &registered,
+                )
+            })
+            .await
+            .map_err(|_| {
+                failure(
+                    "MCP_SANDBOX_UNAVAILABLE",
+                    "/mcpServers",
+                    "Cannot qualify the local MCP sandbox",
+                )
+            })?
+        } else {
+            api::qualify_product_with_harnesses(
+                &doc,
+                None,
+                Some(&inputs.policy.permissions),
+                registered,
+            )
+        }
         .map_err(|error| inputs.opened.locate_error(error))?;
         if let Some(d) = qualification.blocking_diagnostic() {
             return Err(inputs

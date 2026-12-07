@@ -10,7 +10,6 @@ use crate::{
 };
 use argentic_harness::{
     config::Settings,
-    providers::ToolCall,
     tools::{linux_mcp, Registry},
 };
 use serde_json::{json, Value};
@@ -82,6 +81,7 @@ impl Launcher {
         policy_digest: String,
         guards: PolicyGuards,
         cancel: CancellationToken,
+        admission: crate::agsdl_host_flow030::operator030::AgentOperator030,
     ) -> Result<raw_mcp::Session, CallError> {
         let raw_mcp::ServerTransport::Stdio(config) = &mut captured.transport else {
             return Err(CallError::transport("Expected a captured stdio MCP server"));
@@ -141,11 +141,7 @@ impl Launcher {
                 })
             }
         });
-        let call = ToolCall {
-            id: format!("mcp-{}", uuid::Uuid::new_v4()),
-            name: format!("mcp/{name}"),
-            arguments: "{}".into(),
-        };
+        let runtime = tokio::runtime::Handle::current();
         let process = self
             .registry
             .start_linux_mcp(
@@ -155,11 +151,21 @@ impl Launcher {
                     environment: std::mem::take(&mut config.grant.environment),
                     assets,
                 },
-                call,
                 self.settings.clone(),
                 live,
                 refresh,
                 cancel,
+                move || {
+                    runtime.block_on(async move {
+                        admission
+                            .admit_turn()
+                            .await
+                            .map_err(|error| std::io::Error::other(error.code))?
+                            .ok_or_else(|| {
+                                std::io::Error::other("Agent work cannot admit an MCP server")
+                            })
+                    })
+                },
             )
             .await
             .map_err(|message| CallError::new("MCP_SANDBOX_UNAVAILABLE", message))?;

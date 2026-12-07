@@ -1532,7 +1532,7 @@ async fn shell_stops_on_staging_budget_during_execution() {
     let output = call(
         &registry,
         "shell",
-        json!({"command": "test \"$(ulimit -n)\" -le 256 && test \"$(ulimit -u)\" -le 1024"}),
+        json!({"command": "test \"$(ulimit -n)\" -le 256 && test \"$(ulimit -u)\" -le 4096"}),
     )
     .await
     .unwrap();

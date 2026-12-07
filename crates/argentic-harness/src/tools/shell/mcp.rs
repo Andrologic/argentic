@@ -18,6 +18,8 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
+pub use super::proxy::ToolNetwork;
+
 pub type LivePolicy =
     Arc<dyn Fn() -> BoxFuture<'static, Result<PolicyLease, String>> + Send + Sync>;
 
@@ -27,7 +29,12 @@ pub struct PolicyLease {
 }
 
 pub fn preflight() -> Result<(), String> {
-    linux::preflight_mode(false, true)
+    probe_modes(|network| linux::preflight_mode(network, true))
+}
+
+fn probe_modes(probe: impl Fn(bool) -> Result<(), String>) -> Result<(), String> {
+    probe(false)?;
+    probe(true)
 }
 
 pub struct Command {
@@ -46,6 +53,10 @@ pub struct Process {
 }
 
 impl Process {
+    pub fn begin_tool(&self, call: &ToolCall) -> Option<ToolNetwork> {
+        self.proxy.as_ref()?.begin_tool(call)
+    }
+
     pub fn take_pipes(&mut self) -> io::Result<(ChildStdin, ChildStdout, ChildStderr)> {
         let child = &mut self.sandbox.supervisor;
         let missing = || io::Error::other("Missing MCP stdio pipe");
@@ -58,11 +69,9 @@ impl Process {
 
     pub async fn close(mut self) -> io::Result<()> {
         tokio::task::spawn_blocking(move || {
-            self.sandbox.close()?;
-            if let Some(mut proxy) = self.proxy.take() {
-                proxy.join()?;
-            }
-            Ok(())
+            let sandbox = self.sandbox.close();
+            let proxy = self.proxy.take().map_or(Ok(()), |mut proxy| proxy.join());
+            sandbox.and(proxy)
         })
         .await?
     }
@@ -91,14 +100,14 @@ impl Registry {
     }
 
     /// Start under the embedding's live policy and work-admission leases.
-    pub async fn start_linux_mcp(
+    pub async fn start_linux_mcp<Guard>(
         self: &Arc<Self>,
         command: Command,
-        call: ToolCall,
         settings: Settings,
         live: PolicyLease,
         refresh: LivePolicy,
         cancel: CancellationToken,
+        before_start: impl FnOnce() -> io::Result<Guard> + Send + 'static,
     ) -> Result<Process, String> {
         let policies = self.policy.iter().chain(&live.policies);
         let mode = self.shell_network;
@@ -120,26 +129,35 @@ impl Registry {
         }
         let registry = self.clone();
         let proxy = network
-            .then(|| Proxy::mcp(registry.clone(), refresh, call, &cancel))
+            .then(|| Proxy::mcp(registry.clone(), refresh, &cancel))
             .transpose()
             .map_err(|error| error.to_string())?;
         tokio::task::spawn_blocking(move || {
             let _guard = live.guard;
-            registry.launch_mcp(command, settings.shell(), &live.policies, proxy, &cancel)
+            registry.launch_mcp(
+                command,
+                settings.shell(),
+                &live.policies,
+                proxy,
+                &cancel,
+                before_start,
+            )
         })
         .await
         .map_err(|error| error.to_string())?
         .map_err(|error| error.to_string())
     }
 
-    fn launch_mcp(
+    fn launch_mcp<Guard>(
         &self,
         command: Command,
         mut limits: ShellSettings,
         live: &[Policy],
         proxy: Option<Proxy>,
         cancel: &CancellationToken,
+        before_start: impl FnOnce() -> io::Result<Guard>,
     ) -> io::Result<Process> {
+        super::super::check_cancel(cancel)?;
         let parent = self
             .shell_staging_directory
             .clone()
@@ -205,7 +223,7 @@ impl Registry {
             },
             Instant::now() + linux::SETUP_LIMIT,
             cancel,
-            || Ok(()),
+            before_start,
         )?;
         Ok(Process {
             sandbox,
@@ -242,5 +260,25 @@ impl Registry {
                     Path::new(OsStr::new(&root)).join(relative).into_os_string()
                 },
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preflight_requires_the_network_relay_after_the_offline_probe() {
+        let isolated = std::cell::Cell::new(false);
+        let result = probe_modes(|network| {
+            if network {
+                assert!(isolated.get());
+                Err("network relay failed".into())
+            } else {
+                isolated.set(true);
+                Ok(())
+            }
+        });
+        assert_eq!(result, Err("network relay failed".into()));
     }
 }

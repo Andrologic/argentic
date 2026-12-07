@@ -639,7 +639,7 @@ allowlist. Linux also supplies a synthetic `argentic` account.
 | `shellStageFileMiB` | 32 MiB | Individual source and publishable files |
 | `shellScratchMiB` | 2 GiB | Reusable build directory and each root's generated exclusions, separately |
 | `shellFileMiB` | 512 MiB | Process file-size limit, including build outputs |
-| `shellTmpMiB` | 64 MiB | Linux `/tmp` tmpfs or sampled macOS temporary directory |
+| `shellTmpMiB` | 64 MiB | Each Linux tmpfs at `/tmp` and `/dev/shm`, or the sampled macOS temporary directory |
 
 The MiB settings take positive integers. Host settings can set new limits,
 and user and project settings can only lower inherited limits. Every layer
@@ -648,7 +648,7 @@ call-local Git metadata separately, at up to 512 MiB each per root. Each is
 also capped by `shellStageMiB`. At the defaults, a writable Git-enabled root
 can use up to 3.5 GiB across these four budgets. Rebuilding can briefly keep
 the previous baseline on disk. A call can use another 2 GiB in shared build
-scratch and 64 MiB in temporary storage. When the staging volume reports
+scratch and 64 MiB in each temporary mount. When the staging volume reports
 `tmpfs` or `ramfs`, Argentic warns in the tool result, caps individual
 staging, exclusion and Git trees at 128 MiB, and disables reusable build
 scratch. For large output, use disk-backed staging and scratch.
@@ -657,7 +657,9 @@ The launcher samples writable trees about every 50 ms and after all sandbox
 processes exit. It counts the greater of logical size and allocated blocks
 for regular files, and allocated blocks for other entries. Breaching a budget
 aborts the call without publication. Kernel ceilings also cap open files at
-256 and processes at 1,024, subject to Linux real-UID accounting. Lower
+256 and processes at 4,096 on Linux or 1,024 on macOS. Linux counts processes
+and threads for the real UID across the host and leaves headroom for
+concurrent work. Lower
 inherited process limits still apply. Sampling can miss transient growth and
 storage held by open, unlinked files. For a hard disk ceiling, set the host's
 top-level `shellStagingDirectory` to an existing absolute directory outside

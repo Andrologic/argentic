@@ -448,8 +448,9 @@ Linux fournit aussi des fichiers `/etc/passwd` et `/etc/group` synthétiques.
 Chaque racine accepte par défaut 50 000 entrées et 512 Mio, avec 32 Mio par
 fichier source ou publié. Les sorties exclues et le répertoire de compilation
 ont chacun un plafond de 4 Gio. La taille maximale d’un fichier produit par
-un processus est de 2 Gio, et le stockage temporaire privé a un plafond de
-2 Gio. L’hôte peut régler ces limites avec `shellStageEntries`, `shellStageMiB`,
+un processus est de 2 Gio. Sur Linux, chacun des montages privés `/tmp` et
+`/dev/shm` est limité à 64 Mio par défaut. L’hôte peut régler ces limites
+avec `shellStageEntries`, `shellStageMiB`,
 `shellStageFileMiB`, `shellScratchMiB`, `shellFileMiB` et `shellTmpMiB`. Les
 couches utilisateur et projet peuvent les abaisser.
 

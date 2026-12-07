@@ -1,4 +1,4 @@
-//! One HTTP/1 egress proxy per shell invocation. The sandbox never receives
+//! One HTTP/1 egress proxy per shell invocation or MCP session. The sandbox never receives
 //! a socket connected to an upstream server or access to the host resolver.
 mod clock;
 mod tls;
@@ -35,7 +35,7 @@ use std::{
     pin::Pin,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc,
+        Arc, Mutex as StdMutex,
     },
     task::{Context, Poll},
     time::Duration,
@@ -81,16 +81,41 @@ pub(super) struct Proxy {
     pub(super) ca_bundle: Option<PathBuf>,
     pub(super) clock: Arc<Clock>,
     join_on_drop: bool,
+    #[cfg(target_os = "linux")]
+    context: Arc<Egress>,
     _directory: tempfile::TempDir,
 }
 
+#[derive(Clone)]
 enum Admission {
     Shell {
         command: String,
         approved_by: Option<ApprovalSource>,
     },
     #[cfg(target_os = "linux")]
-    Mcp(super::mcp::LivePolicy),
+    Mcp {
+        policy: super::mcp::LivePolicy,
+        active: Arc<StdMutex<std::sync::Weak<Egress>>>,
+    },
+}
+
+#[cfg(target_os = "linux")]
+pub struct ToolNetwork {
+    context: Arc<Egress>,
+}
+
+#[cfg(target_os = "linux")]
+impl ToolNetwork {
+    pub fn exhausted(&self) -> CancellationToken {
+        self.context.exhausted.clone().unwrap_or_default()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ToolNetwork {
+    fn drop(&mut self) {
+        self.context.cancel.cancel();
+    }
 }
 
 struct NetworkLease {
@@ -112,7 +137,7 @@ impl Proxy {
                 command,
                 approved_by,
             },
-            call,
+            Some(call),
             cancel,
         )
     }
@@ -121,16 +146,28 @@ impl Proxy {
     pub(super) fn mcp(
         registry: Arc<Registry>,
         policy: super::mcp::LivePolicy,
-        call: ToolCall,
         cancel: &CancellationToken,
     ) -> io::Result<Self> {
-        Self::open(registry, Admission::Mcp(policy), call, cancel)
+        Self::open(
+            registry,
+            Admission::Mcp {
+                policy,
+                active: Default::default(),
+            },
+            None,
+            cancel,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn begin_tool(&self, call: &ToolCall) -> Option<ToolNetwork> {
+        self.context.begin_tool(call)
     }
 
     fn open(
         registry: Arc<Registry>,
         admission: Admission,
-        call: ToolCall,
+        call: Option<ToolCall>,
         cancel: &CancellationToken,
     ) -> io::Result<Self> {
         // The random credential binds connections (including local TCP on
@@ -148,7 +185,11 @@ impl Proxy {
                     .map(|path| path.join("ca.pem"))
             })
             .transpose()?;
-        let tls = ca_bundle.as_deref().map(Intercept::new).transpose()?;
+        let tls = ca_bundle
+            .as_deref()
+            .map(Intercept::new)
+            .transpose()?
+            .map(Arc::new);
         #[cfg(target_os = "linux")]
         let (listener, socket, port) = {
             let socket = directory.path().join("proxy.sock");
@@ -178,14 +219,16 @@ impl Proxy {
             cancel: cancel.clone(),
             auth,
             host_tcp_port: cfg!(target_os = "macos").then_some(port),
-            bytes: Arc::new(AtomicUsize::new(MAX_BYTES)),
+            connections: Arc::new(AtomicUsize::new(MAX_CONNECTIONS)),
+            bytes: Arc::new(StdMutex::new(MAX_BYTES)),
+            exhausted: None,
             approvals: Arc::new(Mutex::new(NetworkApprovals::default())),
             clock: clock.clone(),
             tls,
             tunnel_policy: watch::Sender::new(Ok(Vec::new())),
             tasks: TaskTracker::new(),
         });
-        let task = tokio::spawn(accept(listener, context));
+        let task = tokio::spawn(accept(listener, context.clone()));
         Ok(Self {
             cancel,
             task: Some(task),
@@ -197,6 +240,8 @@ impl Proxy {
             ca_bundle,
             clock,
             join_on_drop,
+            #[cfg(target_os = "linux")]
+            context,
             _directory: directory,
         })
     }
@@ -247,17 +292,20 @@ impl Drop for Proxy {
     }
 }
 
+#[derive(Clone)]
 struct Egress {
     registry: Arc<Registry>,
     admission: Admission,
-    call: ToolCall,
+    call: Option<ToolCall>,
     cancel: CancellationToken,
     auth: String,
     host_tcp_port: Option<u16>,
-    bytes: Arc<AtomicUsize>,
+    connections: Arc<AtomicUsize>,
+    bytes: Arc<StdMutex<usize>>,
+    exhausted: Option<CancellationToken>,
     approvals: Arc<Mutex<NetworkApprovals>>,
     clock: Arc<Clock>,
-    tls: Option<Intercept>,
+    tls: Option<Arc<Intercept>>,
     tunnel_policy: watch::Sender<Result<Vec<Policy>, Failure>>,
     tasks: TaskTracker,
 }
@@ -274,17 +322,16 @@ async fn accept(listener: Listener, context: Arc<Egress>) {
     {
         let refresh = context.refresh_tunnel_policy();
         tokio::pin!(refresh);
-        let mut remaining = MAX_CONNECTIONS;
-        while remaining > 0 || !jobs.is_empty() {
+        while !context.shell_connection_budget_spent() || !jobs.is_empty() {
             tokio::select! {
                 biased;
                 _ = context.cancel.cancelled() => break,
                 _ = &mut refresh, if context.tls.is_none() => break,
                 _ = jobs.join_next(), if !jobs.is_empty() => {},
-                accepted = listener.accept(), if remaining > 0 && jobs.len() < MAX_CONCURRENT => {
+                accepted = listener.accept(), if !context.shell_connection_budget_spent()
+                    && jobs.len() < MAX_CONCURRENT => {
                     let Ok((client, _)) = accepted else { break };
-                    remaining -= 1;
-                    let context = context.clone();
+                    let Some(context) = context.admit_connection() else { continue };
                     jobs.spawn(async move {
                         let Ok(fd) = client.as_fd().try_clone_to_owned() else {
                             return;
@@ -295,6 +342,8 @@ async fn accept(listener: Listener, context: Arc<Egress>) {
                         };
                         let base = context.clock.base_after(MAX_CONNECTION_TIME);
                         tokio::select! {
+                            biased;
+                            _ = context.cancel.cancelled() => {},
                             _ = context.clock.expire(base) => {},
                             _ = serve(client, context.clone(), disconnected(fd)) => {},
                         }
@@ -335,7 +384,7 @@ async fn serve(
     let (tunnel, mut tunnel_rx) = mpsc::channel(1);
     let client = Metered {
         io: client,
-        bytes: context.bytes.clone(),
+        context: context.clone(),
     };
     let service = service_fn(|request| {
         let (context, tunnel, lifetime) = (context.clone(), tunnel.clone(), lifetime.clone());
@@ -489,6 +538,60 @@ impl Target {
 }
 
 impl Egress {
+    #[cfg(target_os = "linux")]
+    fn begin_tool(self: &Arc<Self>, call: &ToolCall) -> Option<ToolNetwork> {
+        let Admission::Mcp { active, .. } = &self.admission else {
+            return None;
+        };
+        let exhausted = CancellationToken::new();
+        // Connections retain this call's context. Dropping its guard cancels
+        // the connection even when a subsequent call is already active.
+        let context = Arc::new(Self {
+            call: Some(call.clone()),
+            cancel: self.cancel.child_token(),
+            connections: Arc::new(AtomicUsize::new(MAX_CONNECTIONS)),
+            bytes: Arc::new(StdMutex::new(MAX_BYTES)),
+            exhausted: Some(exhausted),
+            approvals: Arc::new(Mutex::new(NetworkApprovals::default())),
+            clock: Arc::new(Clock::new()),
+            ..(**self).clone()
+        });
+        *active.lock().ok()? = Arc::downgrade(&context);
+        Some(ToolNetwork { context })
+    }
+
+    fn shell_connection_budget_spent(&self) -> bool {
+        matches!(self.admission, Admission::Shell { .. })
+            && self.connections.load(Ordering::Relaxed) == 0
+    }
+
+    fn admit_connection(self: &Arc<Self>) -> Option<Arc<Self>> {
+        let context = match &self.admission {
+            Admission::Shell { .. } => self.clone(),
+            #[cfg(target_os = "linux")]
+            Admission::Mcp { active, .. } => active.lock().ok()?.upgrade()?,
+        };
+        if context.cancel.is_cancelled() {
+            return None;
+        }
+        if context
+            .connections
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+            .is_err()
+        {
+            context.exhaust_budget();
+            return None;
+        }
+        Some(context)
+    }
+
+    fn exhaust_budget(&self) {
+        if let Some(exhausted) = &self.exhausted {
+            exhausted.cancel();
+            self.cancel.cancel();
+        }
+    }
+
     async fn forward(
         &self,
         mut request: Request<Incoming>,
@@ -652,7 +755,7 @@ impl Egress {
                 let mut lease = self
                     .registry
                     .lock_dispatch(
-                        &self.call,
+                        self.call.as_ref().ok_or(DENIED)?,
                         &[DispatchAction {
                             action: Approval::Shell(command),
                             approved_by: *approved_by,
@@ -668,7 +771,7 @@ impl Egress {
                 }
             }
             #[cfg(target_os = "linux")]
-            Admission::Mcp(policy) => {
+            Admission::Mcp { policy, .. } => {
                 let lease = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return Err(DENIED),
@@ -846,6 +949,7 @@ impl Egress {
             return allowed.then_some(()).ok_or(DENIED);
         }
         if approvals.requests >= MAX_CONNECTIONS {
+            self.exhaust_budget();
             return Err(DENIED);
         }
         approvals.requests += 1;
@@ -856,7 +960,7 @@ impl Egress {
         }
         let (registry, call, host, cancel) = (
             self.registry.clone(),
-            self.call.clone(),
+            self.call.clone().ok_or(DENIED)?,
             host.to_owned(),
             cancel.clone(),
         );
@@ -946,18 +1050,20 @@ fn strip_hop_headers(headers: &mut HeaderMap) {
 /// One shared wire-byte budget across all accepted connections and tunnels.
 struct Metered<T> {
     io: T,
-    bytes: Arc<AtomicUsize>,
+    context: Arc<Egress>,
 }
 
-impl<T> Metered<T> {
-    fn reserve(&self, count: usize) -> io::Result<usize> {
-        let previous = self
+impl Egress {
+    fn byte_budget(&self) -> io::Result<std::sync::MutexGuard<'_, usize>> {
+        let bytes = self
             .bytes
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                (n != 0).then(|| n.saturating_sub(count))
-            })
-            .map_err(|_| io::Error::other("Argentic proxy byte budget exceeded"))?;
-        Ok(previous.min(count))
+            .lock()
+            .map_err(|_| io::Error::other("Argentic proxy byte budget unavailable"))?;
+        if *bytes == 0 {
+            self.exhaust_budget();
+            return Err(io::Error::other("Argentic proxy byte budget exceeded"));
+        }
+        Ok(bytes)
     }
 }
 
@@ -970,11 +1076,12 @@ impl<T: AsyncRead + Unpin> AsyncRead for Metered<T> {
         if buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
-        let reserved = self.reserve(buf.remaining())?;
-        let mut portion = ReadBuf::new(buf.initialize_unfilled_to(reserved));
-        let result = Pin::new(&mut self.io).poll_read(cx, &mut portion);
+        let this = &mut *self;
+        let mut bytes = this.context.byte_budget()?;
+        let mut portion = ReadBuf::new(buf.initialize_unfilled_to((*bytes).min(buf.remaining())));
+        let result = Pin::new(&mut this.io).poll_read(cx, &mut portion);
         let read = portion.filled().len();
-        self.bytes.fetch_add(reserved - read, Ordering::Relaxed);
+        *bytes -= read;
         buf.advance(read);
         result
     }
@@ -989,13 +1096,12 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Metered<T> {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let reserved = self.reserve(buf.len())?;
-        let result = Pin::new(&mut self.io).poll_write(cx, &buf[..reserved]);
-        let written = match result {
-            Poll::Ready(Ok(n)) => n,
-            _ => 0,
-        };
-        self.bytes.fetch_add(reserved - written, Ordering::Relaxed);
+        let this = &mut *self;
+        let mut bytes = this.context.byte_budget()?;
+        let result = Pin::new(&mut this.io).poll_write(cx, &buf[..(*bytes).min(buf.len())]);
+        if let Poll::Ready(Ok(n)) = result {
+            *bytes -= n;
+        }
         result
     }
 
@@ -1029,18 +1135,20 @@ mod tests {
         asks: AtomicUsize,
         checks: AtomicUsize,
         checking: Notify,
+        calls: StdMutex<Vec<String>>,
     }
 
     #[async_trait::async_trait]
     impl Authorizer for LiveNetwork {
         async fn approve(
             &self,
-            _: &ToolCall,
+            call: &ToolCall,
             action: Approval<'_>,
             _: &CancellationToken,
         ) -> Result<bool, String> {
             assert!(matches!(action, Approval::Network("127.0.0.1")));
             self.asks.fetch_add(1, Ordering::Relaxed);
+            self.calls.lock().unwrap().push(call.id.clone());
             Ok(true)
         }
 
@@ -1086,6 +1194,7 @@ mod tests {
             asks: AtomicUsize::new(0),
             checks: AtomicUsize::new(0),
             checking: Notify::new(),
+            calls: Default::default(),
         });
         let registry = Registry::new(&[root.to_owned()], policy, serde_json::json!(true))
             .unwrap()
@@ -1099,15 +1208,17 @@ mod tests {
                 command: "curl".into(),
                 approved_by: None,
             },
-            call: ToolCall {
+            call: Some(ToolCall {
                 id: "test".into(),
                 name: "shell".into(),
                 arguments: "{}".into(),
-            },
+            }),
             cancel: CancellationToken::new(),
             auth: "Basic fixture".into(),
             host_tcp_port: None,
-            bytes: Arc::new(AtomicUsize::new(MAX_BYTES)),
+            connections: Arc::new(AtomicUsize::new(MAX_CONNECTIONS)),
+            bytes: Arc::new(StdMutex::new(MAX_BYTES)),
+            exhausted: None,
             approvals: Arc::new(Mutex::new(NetworkApprovals::default())),
             clock: Arc::new(Clock::new()),
             tls: None,
@@ -1153,32 +1264,92 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn mcp_network_approval_applies_to_one_connection() {
-        let root = tempfile::tempdir().unwrap();
-        let (mut context, live) = fixture(root.path(), Effect::Ask);
-        Arc::get_mut(&mut context).unwrap().admission = Admission::Mcp(Arc::new({
-            let policy = live.policy.clone();
-            move || {
-                let policy = policy.clone();
-                Box::pin(async move {
-                    let lease = policy.read_owned().await;
-                    Ok(super::super::mcp::PolicyLease {
-                        policies: vec![lease.clone()],
-                        guard: Box::new(lease),
+    fn mcp_fixture(root: &std::path::Path) -> (Arc<Egress>, Arc<LiveNetwork>) {
+        let (mut context, live) = fixture(root, Effect::Ask);
+        Arc::get_mut(&mut context).unwrap().admission = Admission::Mcp {
+            active: Default::default(),
+            policy: Arc::new({
+                let policy = live.policy.clone();
+                move || {
+                    let policy = policy.clone();
+                    Box::pin(async move {
+                        let lease = policy.read_owned().await;
+                        Ok(super::super::mcp::PolicyLease {
+                            policies: vec![lease.clone()],
+                            guard: Box::new(lease),
+                        })
                     })
-                })
-            }
-        }));
+                }
+            }),
+        };
+        (context, live)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn mcp_network_approval_applies_to_one_connection_and_uses_the_active_call() {
+        let root = tempfile::tempdir().unwrap();
+        let (context, live) = mcp_fixture(root.path());
+        assert!(context.admit_connection().is_none());
+        let call = ToolCall {
+            id: "provider-call".into(),
+            name: "mcp__test__tool".into(),
+            arguments: r#"{"example":true}"#.into(),
+        };
+        let tool = context.begin_tool(&call).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         for _ in 0..2 {
-            let (client, header) = connect(context.clone(), address).await;
+            let scoped = context.admit_connection().unwrap();
+            assert_eq!(scoped.call.as_ref().unwrap().id, call.id);
+            let (client, header) = connect(scoped, address).await;
             assert!(header.starts_with("HTTP/1.1 200"), "{header}");
             drop(client);
             listener.accept().await.unwrap();
         }
         assert_eq!(live.asks.load(Ordering::Relaxed), 2);
+        assert_eq!(*live.calls.lock().unwrap(), [call.id.clone(), call.id]);
+        drop(tool);
+        assert!(context.admit_connection().is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn mcp_byte_and_approval_budgets_are_scoped_to_the_active_call() {
+        let root = tempfile::tempdir().unwrap();
+        let (context, _) = mcp_fixture(root.path());
+        let call = context.call.as_ref().unwrap();
+        let tool = context.begin_tool(call).unwrap();
+        let mut metered = Metered {
+            io: tokio::io::sink(),
+            context: tool.context.clone(),
+        };
+        *tool.context.bytes.lock().unwrap() = 1;
+        assert_eq!(metered.write(b"ab").await.unwrap(), 1);
+        assert!(!tool.exhausted().is_cancelled());
+        assert!(metered.write(b"b").await.is_err());
+        assert!(tool.exhausted().is_cancelled());
+        drop(tool);
+
+        let tool = context.begin_tool(call).unwrap();
+        assert_eq!(*tool.context.byte_budget().unwrap(), MAX_BYTES);
+        assert_eq!(tool.context.approvals.lock().await.requests, 0);
+        tool.context.approvals.lock().await.requests = MAX_CONNECTIONS;
+        assert!(tool
+            .context
+            .approve_once("127.0.0.1", &tool.context.cancel)
+            .await
+            .is_err());
+        assert!(tool.exhausted().is_cancelled());
+        drop(tool);
+
+        let tool = context.begin_tool(call).unwrap();
+        assert!(tool
+            .context
+            .approve_once("127.0.0.1", &tool.context.cancel)
+            .await
+            .is_ok());
+        assert!(!tool.exhausted().is_cancelled());
     }
 
     #[tokio::test]

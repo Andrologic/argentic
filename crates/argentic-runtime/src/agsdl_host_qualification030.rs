@@ -206,7 +206,11 @@ pub(crate) fn qualify_product030(
             linux_stdio
                 .get_or_insert_with(|| {
                     argentic_harness::tools::linux_mcp::preflight().map_err(|detail| {
-                        crate::agsdl_host_calls::CallError::new("MCP_SANDBOX_UNAVAILABLE", detail)
+                        tracing::debug!(detail, "Local MCP sandbox qualification failed");
+                        crate::agsdl_host_calls::CallError::new(
+                            "MCP_SANDBOX_UNAVAILABLE",
+                            "Cannot start the local MCP sandbox",
+                        )
                     })
                 })
                 .clone()

@@ -283,5 +283,25 @@ mod tests {
         );
         let output = run("kill -TERM $$");
         assert!(output.starts_with("Exit status: 143\n"), "{output}");
+        let output = run(r#"for path in /tmp /dev/shm; do
+                read -r size blocks <<< "$(stat -f -c '%S %b' "$path")"
+                echo "$((size * blocks))"
+            done
+            ulimit -Hu"#);
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NPROC, &mut limit) },
+            0
+        );
+        assert!(
+            output.contains(&format!(
+                "\nstdout:\n67108864\n67108864\n{}\n",
+                limit.rlim_max.min(4096),
+            )),
+            "{output}"
+        );
     }
 }

@@ -83,6 +83,14 @@ fn kill_namespace(process: &File) -> io::Result<()> {
     Ok(())
 }
 
+fn close_namespace(process: &File) -> io::Result<()> {
+    kill_namespace(process)?;
+    while !poll_dead(process)? {
+        thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
+}
+
 pub(in crate::tools::shell) struct Sandbox {
     pub(in crate::tools::shell) supervisor: Child,
     namespace: Option<File>,
@@ -94,21 +102,34 @@ impl Sandbox {
     }
 
     pub(in crate::tools::shell) fn close(&mut self) -> io::Result<()> {
+        let mut errors = Vec::new();
         if let Some(namespace) = &self.namespace {
-            kill_namespace(namespace)?;
-            while !poll_dead(namespace)? {
-                thread::sleep(Duration::from_millis(5));
+            errors.extend(close_namespace(namespace).err());
+        }
+        let status = self.supervisor.try_wait();
+        if !matches!(status, Ok(Some(_))) {
+            errors.extend(status.err());
+            // The unreaped supervisor still owns this process group ID.
+            if unsafe { libc::kill(-(self.supervisor.id() as i32), libc::SIGKILL) } == -1 {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::ESRCH) {
+                    errors.push(error);
+                }
+                errors.extend(self.supervisor.kill().err());
             }
         }
-        if self.supervisor.try_wait()?.is_none() {
-            if self.namespace.is_none() {
-                // Before the gate opens, kill the setup group as well.
-                unsafe { libc::kill(-(self.supervisor.id() as i32), libc::SIGKILL) };
-            }
-            self.supervisor.kill()?;
+        errors.extend(self.supervisor.wait().err());
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(io::Error::other(
+                errors
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            ))
         }
-        self.supervisor.wait()?;
-        Ok(())
     }
 }
 
@@ -147,7 +168,7 @@ fn environment_file(values: &BTreeMap<String, String>) -> io::Result<File> {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(in crate::tools::shell) fn launch(
+pub(in crate::tools::shell) fn launch<Guard>(
     program: &Path,
     filesystem: &Filesystem<'_>,
     socket: Option<&Path>,
@@ -155,7 +176,7 @@ pub(in crate::tools::shell) fn launch(
     options: Options<'_>,
     deadline: Instant,
     cancel: &CancellationToken,
-    before_start: impl FnOnce() -> io::Result<()>,
+    before_start: impl FnOnce() -> io::Result<Guard>,
 ) -> io::Result<Sandbox> {
     super::super::super::check_cancel(cancel)?;
     let require_landlock = options.environment.is_some()
@@ -232,10 +253,11 @@ pub(in crate::tools::shell) fn launch(
         "--cap-drop",
         "ALL",
     ]);
-    child
-        .args(["--dev", "/dev", "--proc", "/proc", "--size"])
-        .arg(filesystem.limits.tmp_bytes.to_string())
-        .args(["--tmpfs", "/tmp"]);
+    child.args(["--dev", "/dev", "--proc", "/proc"]);
+    let tmp_limit = filesystem.limits.tmp_bytes.to_string();
+    for path in ["/tmp", "/dev/shm"] {
+        child.args(["--size", &tmp_limit, "--tmpfs", path]);
+    }
     for ((path, _), fd) in identity.iter().zip(identity_fds) {
         child
             .args(["--perms", "0444", "--file"])
@@ -405,7 +427,9 @@ pub(in crate::tools::shell) fn launch(
             }
             for (resource, ceiling) in [
                 (libc::RLIMIT_FSIZE, file_limit as libc::rlim_t),
-                (libc::RLIMIT_NPROC, 1024),
+                // Linux counts real-UID threads across the host. Leave
+                // headroom for concurrent work while retaining a hard ceiling.
+                (libc::RLIMIT_NPROC, 4096),
                 (libc::RLIMIT_NOFILE, 256),
             ] {
                 let mut limit = libc::rlimit {
@@ -473,7 +497,34 @@ pub(in crate::tools::shell) fn launch(
         thread::sleep(Duration::from_millis(5));
     }
     super::super::super::check_cancel(cancel)?;
-    before_start()?;
+    let _admission = before_start()?;
+    super::super::super::check_cancel(cancel)?;
     gate.write_all(b"1")?;
     Ok(sandbox)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn close_reaps_supervisor_even_when_namespace_signal_fails() {
+        let mut sandbox = Sandbox {
+            supervisor: Command::new("/bin/sleep")
+                .arg("120")
+                .process_group(0)
+                .spawn()
+                .unwrap(),
+            namespace: Some(File::open("/dev/null").unwrap()),
+        };
+        let close = sandbox.close();
+        let reaped = sandbox.supervisor.try_wait().unwrap().is_some();
+        if !reaped {
+            sandbox.supervisor.kill().unwrap();
+            sandbox.supervisor.wait().unwrap();
+        }
+        assert!(close.is_err());
+        assert!(reaped);
+    }
 }

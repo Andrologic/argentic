@@ -4,7 +4,10 @@
 
 - Argentic agents on Linux can use local stdio MCP servers with the shell's
   Bubblewrap, seccomp, Landlock and network relay. Servers read filtered
-  workspace snapshots, and Stop joins their PID namespaces before the work ends.
+  workspace snapshots, and Stop cancels staging and joins their PID namespaces
+  before the work ends. The launcher caps shared memory as well as temporary
+  files. Network approvals and budgets apply per tool call. Live permission
+  revocation can discard an in-flight reply.
 - Argentic now includes coding and workspace guidance in the native agent
   prompt. The host can replace or extend the base prompt. Root-level
   repository instructions pass through the confined read policy, with

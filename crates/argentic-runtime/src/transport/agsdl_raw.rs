@@ -739,6 +739,23 @@ impl Session {
         target_os = "linux",
         any(target_arch = "aarch64", target_arch = "x86_64")
     ))]
+    pub(crate) fn begin_linux_tool(
+        &self,
+        call: &argentic_harness::providers::ToolCall,
+    ) -> Option<argentic_harness::tools::linux_mcp::ToolNetwork> {
+        match &self.wire {
+            Wire::Stdio {
+                process: StdioProcess::Linux(process),
+                ..
+            } => process.begin_tool(call),
+            _ => None,
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
     pub(crate) fn linux_read_scope(&self) -> Option<&serde_json::Value> {
         self.linux_read_scope.as_ref()
     }

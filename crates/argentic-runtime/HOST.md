@@ -392,8 +392,10 @@ paths and the secret names. For an approved MCP call step, report the native
 `call.mcp` capability in the registry. Direct calls require the existing
 workspace host and project permissions. macOS ARM64 uses Seatbelt for local
 stdio. On Linux ARM64 and x86-64, local stdio is available to Argentic agents
-and requires Bubblewrap, seccomp, pidfds and Landlock. Qualification reports
-`MCP_SANDBOX_UNAVAILABLE` when the Linux sandbox fails its startup probe.
+and requires Bubblewrap, seccomp, pidfds and Landlock. Qualification probes
+both the isolated sandbox and the network relay and reports
+`MCP_SANDBOX_UNAVAILABLE` if either mode fails. Startup diagnostics stay in
+the host's debug logs.
 Direct call steps and the Codex adapter still require macOS ARM64 for local
 stdio. Windows reports `MCP_STDIO_UNAVAILABLE`.
 
@@ -416,18 +418,28 @@ file types. Each server's verified `mcpFiles` appear under `/mcp`, and
 standalone absolute arguments within admitted roots are mapped to their
 sandbox paths. The system runtime mounts match the shell's mounts. An
 explicit read restriction that overlaps a required runtime mount refuses
-startup. The server can write to private temporary storage. It never
-publishes filesystem changes to the host. On macOS, the working directory
-is the captured workspace path.
+startup. The server can write to private `/tmp` and `/dev/shm` mounts, each
+limited by the shell's `shellTmpMiB` setting. It never publishes filesystem
+changes to the host. Linux uses the lower of the inherited process limit
+and 4,096 real-UID processes and threads. This leaves room for concurrent
+host work while retaining a ceiling. CPU and total memory use remain
+subject to the host's limits. On macOS, the working directory is the
+captured workspace path.
 
 The Linux namespace uses the shell's relay and `shellNetwork` host setting.
-Use `intercept` for host-specific rules. The proxy checks the current
-network policy and requires a person for `ask`. The process starts with
+Use `intercept` for host-specific rules. The proxy checks current network
+policy throughout the session. Egress is available only during an active
+tool call, and any `ask` prompt identifies that call. Each call gets up to
+128 proxy connections, 64 MiB of traffic in both directions combined,
+and 128 approval prompts. Connections close when the call ends.
+Exceeding a limit returns a network-budget error and retires the server
+for the rest of the attempt. The process starts with
 sandbox defaults, proxy settings where applicable, and only the server's
 declared secrets from the host callback. Argentic opens one session per
 equipped server for the agent work attempt. It checks MCP permissions on
-each tool call. A change to the live read policy invalidates further use
-of the snapshot. Linux limits stdio frames to 16 MiB and tool replies to
+each tool call and again before returning the reply. A change to the live
+read policy invalidates the snapshot and discards any reply in flight.
+Linux limits stdio frames to 16 MiB and tool replies to
 30 seconds. On Stop, the host waits for PID namespace termination and
 joins the stdio session before recording physical end.
 

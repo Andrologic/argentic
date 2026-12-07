@@ -20,6 +20,7 @@ use crate::{
     },
     persistence::{failure, Result},
 };
+use argentic_harness::providers::ToolCall;
 use axum::{
     body::to_bytes,
     extract::{Path, Request, State},
@@ -48,6 +49,8 @@ use tokio_util::sync::CancellationToken;
 
 pub(crate) const TOKEN_ENV: &str = "ARGENTIC_MCP_BRIDGE_TOKEN";
 const LINUX_STDIO_TOOL_TIMEOUT: Duration = Duration::from_secs(30);
+const MCP_UNAVAILABLE: &str = "MCP server is unavailable";
+const NETWORK_BUDGET_EXHAUSTED: &str = "Local MCP tool exceeded its network budget";
 const MAX_CATALOGUE_TOOLS: usize = 256;
 const MAX_CATALOGUE_BYTES: usize = 1_000_000;
 
@@ -168,9 +171,14 @@ enum Dispatch {
         pending: raw_mcp::PendingToolCall,
         deadline: Option<Instant>,
         intent: Option<String>,
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ))]
+        network: Option<argentic_harness::tools::linux_mcp::ToolNetwork>,
     },
     BudgetExpired(Value),
-    StdioRetired,
+    StdioRetired(&'static str),
 }
 
 struct UpstreamSession {
@@ -315,7 +323,6 @@ impl Equipment {
                             error = control.cancelled() => return Err(transport_error(error)),
                             guards = context.lock_ceiling_and_project(&state.project_id) => guards?,
                         };
-                        let _admission = state.admit(&control).await?;
                         #[cfg(test)]
                         state.admission.test_yield("mcp.discovery.spawn").await;
                         launcher
@@ -327,9 +334,12 @@ impl Equipment {
                                 work.policy.fingerprint(),
                                 guards,
                                 state.stop.clone(),
+                                state.admission.clone(),
                             )
                             .await
-                            .map_err(transport_error)?
+                            .map_err(|error| {
+                                transport_error(control.check().err().unwrap_or(error))
+                            })?
                     } else {
                         state.start_native_stdio(server, &control).await?
                     }
@@ -470,6 +480,7 @@ impl Equipment {
         tool: &str,
         arguments: Value,
         selected: Option<(&Value, &AtomicBool)>,
+        model_call: &ToolCall,
     ) -> Option<Value> {
         let upstream = self.state.upstreams.get(server)?;
         self.state
@@ -478,6 +489,7 @@ impl Equipment {
                 server,
                 &json!({"name":tool,"arguments":arguments}),
                 selected,
+                Some(model_call),
             )
             .await
     }
@@ -715,6 +727,7 @@ impl Bridge {
         tool: &str,
         args: &str,
         control: &Control,
+        _model_call: Option<&ToolCall>,
     ) -> Result<Dispatch> {
         let wire = session.wire.as_mut().expect("active MCP session");
         let deadline = self
@@ -739,6 +752,11 @@ impl Bridge {
                 Ok(())
             }),
         });
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ))]
+        let network = _model_call.and_then(|call| wire.begin_linux_tool(call));
         let sent = wire
             .dispatch_tool(tool, args, control, deadline, preparation)
             .await;
@@ -753,8 +771,21 @@ impl Bridge {
                 return Ok(Dispatch::BudgetExpired(self.budget_expired(wire)));
             }
             Err(error) if wire.is_linux_stdio() || stdio_delivery_timed_out(wire, &error) => {
+                let message = MCP_UNAVAILABLE;
+                #[cfg(all(
+                    target_os = "linux",
+                    any(target_arch = "aarch64", target_arch = "x86_64")
+                ))]
+                let message = if network
+                    .as_ref()
+                    .is_some_and(|network| network.exhausted().is_cancelled())
+                {
+                    NETWORK_BUDGET_EXHAUSTED
+                } else {
+                    message
+                };
                 session.retire_wire();
-                return Ok(Dispatch::StdioRetired);
+                return Ok(Dispatch::StdioRetired(message));
             }
             Err(error) => {
                 self.stop_if_remote_uncertain(wire);
@@ -770,6 +801,11 @@ impl Bridge {
             pending,
             deadline,
             intent,
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            ))]
+            network,
         })
     }
 
@@ -882,6 +918,7 @@ impl Bridge {
         server: &str,
         params: &Value,
         selected: Option<(&Value, &AtomicBool)>,
+        model_call: Option<&ToolCall>,
     ) -> Option<Value> {
         let control = self.control();
         control.check().ok()?;
@@ -912,7 +949,7 @@ impl Bridge {
             lock = upstream.session.lock() => lock,
         };
         let Some(wire) = session.wire.as_mut() else {
-            return Some(mcp_tool_error("MCP server is unavailable"));
+            return Some(mcp_tool_error(MCP_UNAVAILABLE));
         };
         if wire.tool_in_flight() || wire.guard_secrets(&arguments_json).is_err() {
             return None;
@@ -956,6 +993,7 @@ impl Bridge {
         if effect == Effect::Deny || !session.check_read_scope(&policy, &self.paths) {
             return None;
         }
+        let admitted = (server, tool, effect);
         if effect == Effect::Ask {
             // The broker reacquires current policy before delivery. Drop these
             // guards before invoking it or waiting on a person.
@@ -1019,7 +1057,9 @@ impl Bridge {
                     if yes {
                         let prepared = slot.lock().unwrap().take();
                         if let Some((mut session, true)) = prepared {
-                            let dispatch = self.dispatch(&mut session, tool, args, control).await?;
+                            let dispatch = self
+                                .dispatch(&mut session, tool, args, control, model_call)
+                                .await?;
                             let _ = handed_off.send((session, dispatch));
                         }
                     }
@@ -1040,7 +1080,9 @@ impl Bridge {
             };
             let reply = async {
                 let (mut session, dispatch) = dispatched.await.ok()?;
-                let reply = self.finish(&mut session, upstream, dispatch, control).await;
+                let reply = self
+                    .finish(&mut session, upstream, dispatch, control, admitted)
+                    .await;
                 Some((session, reply))
             };
             // Enforce the tool deadline even while the broker records its
@@ -1058,11 +1100,11 @@ impl Bridge {
         #[cfg(test)]
         let admission = self.admission.track_mcp_gate(admission);
         let sent = self
-            .dispatch(&mut session, tool, &arguments_json, &control)
+            .dispatch(&mut session, tool, &arguments_json, &control, model_call)
             .await;
         drop(admission);
         drop(policy);
-        self.finish(&mut session, upstream, sent.ok()?, &control)
+        self.finish(&mut session, upstream, sent.ok()?, &control, admitted)
             .await
     }
 
@@ -1072,16 +1114,38 @@ impl Bridge {
         upstream: &Upstream,
         dispatch: Dispatch,
         control: &Control,
+        admitted: (&str, &str, Effect),
     ) -> Option<Value> {
-        let (pending, deadline, intent) = match dispatch {
-            Dispatch::HandedOff {
-                pending,
-                deadline,
-                intent,
-            } => (pending, deadline, intent),
-            Dispatch::BudgetExpired(error) => return Some(error),
-            Dispatch::StdioRetired => return Some(self.retirement_result(session).await),
+        let Dispatch::HandedOff {
+            pending,
+            deadline,
+            intent,
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            ))]
+            network,
+        } = dispatch
+        else {
+            return Some(match dispatch {
+                Dispatch::BudgetExpired(error) => error,
+                Dispatch::StdioRetired(message) => self.retirement_result(session, message).await,
+                Dispatch::HandedOff { .. } => unreachable!(),
+            });
         };
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ))]
+        let exhausted = network
+            .as_ref()
+            .map(|network| network.exhausted())
+            .unwrap_or_default();
+        #[cfg(not(all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        )))]
+        let exhausted = CancellationToken::new();
         let wire = session.wire.as_mut().expect("dispatched MCP session");
         #[cfg(test)]
         self.admission.test_yield("mcp.dispatch.wait").await;
@@ -1096,17 +1160,31 @@ impl Bridge {
                 _ => return Some(self.budget_expired(wire)),
             }
         } else if linux {
-            tokio::time::timeout(LINUX_STDIO_TOOL_TIMEOUT, result)
-                .await
-                .unwrap_or_else(|_| {
-                    Err(crate::agsdl_host_calls::CallError::new(
-                        "TIMEOUT",
-                        "Local MCP tool timed out",
-                    ))
-                })
+            tokio::select! {
+                biased;
+                _ = exhausted.cancelled() => Err(crate::agsdl_host_calls::CallError::new(
+                    "MCP_NETWORK_BUDGET", NETWORK_BUDGET_EXHAUSTED,
+                )),
+                result = tokio::time::timeout(LINUX_STDIO_TOOL_TIMEOUT, result) => result
+                    .unwrap_or_else(|_| Err(crate::agsdl_host_calls::CallError::new(
+                        "TIMEOUT", "Local MCP tool timed out",
+                    ))),
+            }
         } else {
             result.await
         };
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ))]
+        drop(network);
+        if exhausted.is_cancelled() {
+            session.retire_wire();
+            return Some(
+                self.retirement_result(session, NETWORK_BUDGET_EXHAUSTED)
+                    .await,
+            );
+        }
         if let Some(intent) = &intent {
             if !wire.tool_in_flight() {
                 self.clear_http_intent(intent, Instant::now() + raw_mcp::TOOL_HANDOFF_TIMEOUT)
@@ -1114,10 +1192,30 @@ impl Bridge {
             }
         }
         match receipt {
-            Ok(receipt) => argentic_core::durable_json::value(&receipt.raw_result_json).ok(),
+            Ok(receipt) => {
+                let (server, tool, effect) = admitted;
+                let current = tokio::select! {
+                    biased;
+                    _ = control.cancelled() => return None,
+                    current = lock_tool_policy(&self.host, &self.project_id, &self.paths, server, tool, effect) => current,
+                };
+                if let Ok((current, guards)) = current {
+                    if session.check_read_scope(&guards, &self.paths) && current <= effect {
+                        return argentic_core::durable_json::value(&receipt.raw_result_json).ok();
+                    }
+                }
+                Some(mcp_tool_error(
+                    "MCP reply discarded because permissions changed",
+                ))
+            }
             Err(error) if wire.is_linux_stdio() || stdio_delivery_timed_out(wire, &error) => {
+                let message = if linux && error.code == "TIMEOUT" {
+                    "Local MCP tool timed out"
+                } else {
+                    MCP_UNAVAILABLE
+                };
                 session.retire_wire();
-                Some(self.retirement_result(session).await)
+                Some(self.retirement_result(session, message).await)
             }
             Err(_) => {
                 self.stop_if_remote_uncertain(wire);
@@ -1126,14 +1224,15 @@ impl Bridge {
         }
     }
 
-    async fn retirement_result(&self, session: &mut UpstreamSession) -> Value {
-        let message = if session.shutdown().await {
+    async fn retirement_result(&self, session: &mut UpstreamSession, message: &str) -> Value {
+        if session.shutdown().await {
             self.termination_uncertain.store(true, Ordering::Relaxed);
-            "MCP_TERMINATION_UNCERTAIN: MCP server is unavailable and local cleanup could not be confirmed"
+            mcp_tool_error(&format!(
+                "MCP_TERMINATION_UNCERTAIN: {message}. Local cleanup could not be confirmed"
+            ))
         } else {
-            "MCP server is unavailable"
-        };
-        mcp_tool_error(message)
+            mcp_tool_error(message)
+        }
     }
 }
 
@@ -1236,7 +1335,7 @@ async fn handle(
         "resources/list" => Some(json!({"resources":[]})),
         "resources/templates/list" => Some(json!({"resourceTemplates":[]})),
         "prompts/list" => Some(json!({"prompts":[]})),
-        "tools/call" => Some(state.call(upstream, &server, &message["params"], None).await
+        "tools/call" => Some(state.call(upstream, &server, &message["params"], None, None).await
             .unwrap_or_else(|| json!({"isError":true,"content":[{"type":"text","text":"MCP call refused or unavailable"}]}))),
         _ => None,
     };
@@ -1255,7 +1354,8 @@ fn transport_error(
     // Only the transport's fixed deadline messages are safe to publish.
     let detail = error.detail.as_str();
     if error.code == "MCP_SANDBOX_UNAVAILABLE" {
-        return mcp_error(&error.code, detail);
+        tracing::debug!(detail, "Local MCP sandbox startup failed");
+        return mcp_error(&error.code, "Cannot start the local MCP sandbox");
     }
     let message = if error.code == "TIMEOUT"
         && matches!(
@@ -1321,6 +1421,7 @@ pub(crate) async fn call_test_session(
             "issues",
             &json!({"name":"check","arguments":arguments}),
             None,
+            None,
         )
         .await;
     let retired = {
@@ -1338,6 +1439,16 @@ mod tests {
         permissions::RequestedPermissions,
     };
     use tokio::sync::RwLock;
+
+    #[test]
+    fn sandbox_failure_excludes_host_diagnostics() {
+        let error = transport_error(crate::agsdl_host_calls::CallError::new(
+            "MCP_SANDBOX_UNAVAILABLE",
+            "Bubblewrap could not open /host/private/workspace",
+        ));
+        assert_eq!(error.code, "MCP_SANDBOX_UNAVAILABLE");
+        assert_eq!(error.message, "Cannot start the local MCP sandbox");
+    }
 
     struct CurrentPolicy {
         ceiling: Arc<RwLock<RequestedPermissions>>,
