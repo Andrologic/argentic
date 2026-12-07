@@ -17,6 +17,8 @@
   tokens. Explicit output-limit rejections still cap later requests.
 - Document when deeply nested ignore rules exhaust the search work budget.
   The bounded-scan regression test now requires the deterministic limit.
+- Runtime provider-fault tests advance the turn deadline after streaming
+  begins. The one-shot write approval test synchronizes with the committed ask.
 - Argentic now includes coding and workspace guidance in the native agent
   prompt. The host can replace or extend the base prompt. Root-level
   repository instructions pass through the confined read policy, with

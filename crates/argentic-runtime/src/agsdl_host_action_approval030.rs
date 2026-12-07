@@ -295,6 +295,10 @@ impl AgentActionHumans030 {
             host.flow030()
                 .supervisor_registry()
                 .wake(&attempt.identity().system_start_id);
+            #[cfg(test)]
+            host.flow030()
+                .operator_test_yield("argentic.approval.open")
+                .await;
             while !diagnostics::at(
                 attempt,
                 Stage::BrokerWait,
