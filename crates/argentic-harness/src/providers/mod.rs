@@ -414,6 +414,11 @@ pub enum ProviderError {
     Http { status: u16, message: String },
     #[error("Provider stream HTTP {status}: {message}")]
     Stream { status: u16, message: &'static str },
+    #[error("Provider stream interrupted: {message}")]
+    Interrupted {
+        retryable: bool,
+        message: &'static str,
+    },
     #[error("Provider turn deadline exceeded")]
     TurnTimeout,
     #[error("Provider request budget exhausted")]
@@ -461,6 +466,7 @@ impl Provider for ScriptedProvider {
         if cancel.is_cancelled() {
             return Err(ProviderError::Cancelled);
         }
+        request.delivery.charge_attempt()?;
         let turn = self
             .0
             .lock()

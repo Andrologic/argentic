@@ -998,7 +998,7 @@ async fn responses_stops_locally_when_remaining_budget_is_below_provider_minimum
                 64 + tool.name.len() + tool.description.len() + tool.parameters.to_string().len()
             })
             .sum();
-        let total = (32 + prompt.len() + tool_bytes).div_ceil(4) + output_room;
+        let total = (32 + prompt.len() + tool_bytes).div_ceil(3) + output_room;
         let settings = Settings::resolve(
             &json!({}),
             &json!({}),

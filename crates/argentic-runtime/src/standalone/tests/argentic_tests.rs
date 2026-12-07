@@ -85,6 +85,43 @@ async fn decisions(host: &Host) -> Vec<String> {
         .fetch_all(&host.pool).await.unwrap()
 }
 
+#[tokio::test]
+async fn coding_prompt_loads_only_allowed_workspace_instructions() {
+    let mut server = Server::start().await;
+    let mut doc = document();
+    doc["agents"]["worker"]["permissions"] = json!({
+        "preset":"read-only", "rules":[{"action":"read","match":"CLAUDE.md","effect":"deny"}]
+    });
+    let fixture = Fixture::new(&doc.to_string());
+    std::fs::write(
+        fixture.workspace.join("AGENTS.md"),
+        "Use this workspace check.",
+    )
+    .unwrap();
+    std::fs::write(
+        fixture.workspace.join("CLAUDE.md"),
+        "Restricted workspace note.",
+    )
+    .unwrap();
+    let mut cfg = config(&server.base_url, None);
+    cfg["appendSystemPrompt"] = json!("Host prompt marker.");
+    let host = open(&fixture, true)
+        .await
+        .with_argentic(serde_json::from_value(cfg).unwrap())
+        .unwrap();
+    let run = start(&host).await;
+    let request = server.next().await;
+    let system = request.body["messages"][0]["content"].as_str().unwrap();
+    assert!(system.contains("Host prompt marker."));
+    assert!(system.contains("(read Allow, write Deny)"));
+    assert!(system.contains("Use this workspace check."));
+    assert!(!system.contains("Restricted workspace note."));
+    assert!(system.contains("agsdl_submit_result"));
+    submit_done(request);
+    completed(&finish(&host, &run).await);
+    close(&host).await;
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn missing_skill_in_later_agent_blocks_preflight_and_start() {
@@ -2380,6 +2417,7 @@ async fn long_session_retains_only_its_latest_checkpoint_payload() {
     const WORKS: usize = 16;
     let mut server = Server::start().await;
     let mut doc = document();
+    doc["agents"]["worker"]["harnessSettings"]["compaction"] = json!({"enabled":false});
     let steps: serde_json::Map<String, Value> = (0..WORKS)
         .map(|index| {
             let next = if index + 1 == WORKS {
@@ -2774,7 +2812,7 @@ async fn resumed_work_keeps_its_current_reference_during_compaction() {
     close(&host).await;
     drop(host);
 
-    let fresh_reference = format!("current exact memo {}", "r".repeat(6000));
+    let fresh_reference = format!("current exact memo {}", "r".repeat(4500));
     let reopened = open(&fixture, false)
         .await
         .with_argentic(serde_json::from_value(config).unwrap())
@@ -2793,7 +2831,27 @@ async fn resumed_work_keeps_its_current_reference_during_compaction() {
         .await
         .unwrap();
 
-    let first = server.next().await;
+    let mut summarized_reference = false;
+    let mut summaries = 0;
+    let mut next_agent_request = async || loop {
+        let request = server.next().await;
+        if request.body["tools"].is_array() {
+            break request;
+        }
+        summaries += 1;
+        assert!(summaries <= 4);
+        summarized_reference |= request.body["messages"]
+            .to_string()
+            .contains("current exact memo");
+        let frame = json!({"choices":[{"index":0,"delta":{"content":"Prior turn summary."},"finish_reason":"stop"}]});
+        request.send(
+            StatusCode::OK,
+            format!("data: {frame}\n\ndata: [DONE]\n\n"),
+            "text/event-stream",
+        );
+    };
+
+    let first = next_agent_request().await;
     let initial_bytes = serde_json::to_vec(&first.body).unwrap().len();
     let messages = first.body["messages"].as_array().unwrap();
     let reference = messages[messages.len() - 2].clone();
@@ -2812,30 +2870,11 @@ async fn resumed_work_keeps_its_current_reference_during_compaction() {
             "text/event-stream",
         );
     };
-    send_turn(first, "old turn to summarize", 7000);
-    let second = server.next().await;
-    assert!(second.body["tools"].is_array());
-    send_turn(second, "recent turn to keep", 14_000);
+    send_turn(first, "old turn to summarize", 5000);
+    let second = next_agent_request().await;
+    send_turn(second, "recent turn to keep", 10_000);
 
-    let mut summarized_reference = false;
-    let mut summaries = 0;
-    let request = loop {
-        let request = server.next().await;
-        if request.body["tools"].is_array() {
-            break request;
-        }
-        summaries += 1;
-        assert!(summaries <= 4);
-        summarized_reference |= request.body["messages"]
-            .to_string()
-            .contains("current exact memo");
-        let frame = json!({"choices":[{"index":0,"delta":{"content":"Prior turn summary."},"finish_reason":"stop"}]});
-        request.send(
-            StatusCode::OK,
-            format!("data: {frame}\n\ndata: [DONE]\n\n"),
-            "text/event-stream",
-        );
-    };
+    let request = next_agent_request().await;
     let messages = request.body["messages"].as_array().unwrap();
     let preserved = messages.iter().any(|message| message == &reference);
     let final_bytes = serde_json::to_vec(&request.body).unwrap().len();
@@ -6103,7 +6142,7 @@ fn estimated_chat_input(body: &Value) -> u64 {
                 + function["parameters"].to_string().len()
         })
         .sum();
-    (messages + tools).div_ceil(4) as u64
+    (messages + tools).div_ceil(3) as u64
 }
 
 #[tokio::test]
@@ -6141,12 +6180,12 @@ async fn argentic_review_reserves_and_charges_shared_tokens() {
             let reply = json!({"choices":[{"index":0,"delta":{"content":"{\"verdict\":\"DENY\"}"},"finish_reason":"stop"}]});
             send_with_usage(review, format!("data: {reply}\n\ndata: [DONE]\n\n"), 200);
             let read = Request::tool_response("list", json!({}));
-            send_with_usage(server.next().await, read, 8192 - 20 - 200 - 1300);
+            send_with_usage(server.next().await, read, 8192 - 20 - 200 - 2000);
             let next = server.next().await;
             assert_eq!(next.body["model"], "gpt-5.5");
             assert_eq!(
                 next.body["max_completion_tokens"],
-                1300 - estimated_chat_input(&next.body)
+                2000 - estimated_chat_input(&next.body)
             );
             send_with_usage(
                 next,
@@ -6206,8 +6245,11 @@ async fn argentic_review_caps_requests_per_turn_and_work() {
     let mut next = server.next().await;
     for turn in 0..9 {
         assert_eq!(next.body["model"], "gpt-5.5");
-        let calls: Vec<_> = (0..5).map(|index| json!({"index":index,"id":format!("write-{turn}-{index}"),
-            "function":{"name":"write","arguments":"{\"path\":\"memo.txt\",\"content\":\"review me\"}"}})).collect();
+        let mut calls: Vec<_> = (0..5).map(|index| json!({"index":index,"id":format!("write-{turn}-{index}"),
+            "function":{"name":"write","arguments":json!({"path":"memo.txt","content":format!("review iteration {turn}")}).to_string()}})).collect();
+        // Keep this test focused on review allowances across distinct turns.
+        calls.push(json!({"index":5,"id":format!("read-{turn}"),
+            "function":{"name":"list","arguments":"{}"}}));
         let chunk = json!({"choices":[{"index":0,"delta":{"tool_calls":calls},"finish_reason":"tool_calls"}]});
         next.send(
             StatusCode::OK,

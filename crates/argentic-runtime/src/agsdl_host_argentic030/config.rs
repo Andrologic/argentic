@@ -19,6 +19,8 @@ use url::Url;
 pub struct ArgenticConfig030 {
     providers: BTreeMap<String, ProviderConfig>,
     pub(super) default_model: Option<String>,
+    pub(super) system_prompt: Option<String>,
+    pub(super) append_system_prompt: Option<String>,
     pub(super) reviewer_model: Option<String>,
     #[serde(default = "person_available")]
     pub(super) person_review_available: bool,
@@ -278,6 +280,16 @@ impl ArgenticConfig030 {
         };
         let bytes = if let Some(limit) = self.max_run_provider_requests {
             serde_json::to_vec(&(bytes, "maxRunProviderRequests", limit))?
+        } else {
+            bytes
+        };
+        let bytes = if self.system_prompt.is_some() || self.append_system_prompt.is_some() {
+            serde_json::to_vec(&(
+                bytes,
+                "systemPrompt",
+                &self.system_prompt,
+                &self.append_system_prompt,
+            ))?
         } else {
             bytes
         };

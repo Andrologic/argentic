@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Argentic now includes coding and workspace guidance in the native agent
+  prompt. The host can replace or extend the base prompt. Root-level
+  repository instructions pass through the confined read policy.
+- Argentic recovers from truncated responses and retryable mid-stream
+  interruptions before executing their tools. Context compaction works
+  without provider configuration, repeated tool loops stop with an error,
+  and the default limits rise to 96 turns and 16,384 output tokens.
+
 - An Argentic agent whose visible text makes the work stop (for example
   `OUTPUT_LIMIT` when the work journal is full) now ends its provider attempt
   at once. The tool calls of that response no longer run.

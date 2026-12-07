@@ -106,20 +106,47 @@ crates/argentic-core/assets/harnesses/argentic/module.json
                module 1.0.0, à proposer ensuite dans AgSDL
 ```
 
-Les `harnessSettings` exposent les réglages que la spec laisse au harnais :
-limites de tours et de tokens, compaction, exposition des outils, surcouches du
-prompt système, hooks et plafonds de ressources. La configuration est en
-couches avec provenance. Une couche de projet ne peut qu’abaisser les plafonds.
+Les `harnessSettings` règlent les plafonds de tours et de jetons, la
+compaction et les ressources du harnais. La configuration garde la provenance
+de chaque valeur. Une couche de projet ne peut qu’abaisser les plafonds.
 
-La compaction d’Argentic utilise le champ optionnel `contextWindowTokens`
-du fournisseur dans la configuration du Host. `modelContextWindowTokens`
-permet de définir une fenêtre propre à un modèle ou à une variante déclarée.
-Le réglage `harnessSettings.compaction` accepte
-`enabled`, `threshold` et `keepRecentTurns`. Le seuil par défaut est de 80 %
-de la fenêtre estimée, sous réserve de la place nécessaire à la réponse.
-Argentic garde les quatre derniers tours par défaut.
+La configuration hôte `--argentic-config` accepte `systemPrompt` pour
+remplacer la méthode de travail par défaut et `appendSystemPrompt` pour la
+compléter. Le harnais ajoute le contexte d’exécution, les instructions de
+l’agent et le contrat de soumission AgSDL. Il charge `CLAUDE.md` et
+`AGENTS.md` à la racine quand la politique permet leur lecture sans
+approbation, dans la limite de 8 Kio par fichier. À portée égale,
+`AGENTS.md` a priorité. L’agent peut lire les consignes des sous-répertoires
+avec l’outil `read`.
+
+`maxTurns` vaut 96 par défaut pour laisser de la place aux cycles de
+lecture, modification et vérification. La limite de sortie par réponse,
+`maxOutputTokens`, vaut 16 384 jetons. L’espace disponible dans le contexte
+et le budget du travail peuvent la réduire. Une réponse tronquée déclenche
+jusqu’à deux tours de reprise sans exécuter ses appels d’outil. Une coupure
+de flux signalée comme réessayable déclenche jusqu’à deux rejouements du
+même tour avant tout appel d’outil, dans le délai du tour. Les relances
+comptent dans le budget de requêtes. En l’absence de consommation déclarée
+pour le flux interrompu ou tronqué, le coût imputé correspond à l’estimation
+de l’entrée et au plafond de sortie demandé. Un message de pilotage déjà
+accepté reste dans l’historique.
+
+Après trois tours consécutifs avec les mêmes appels ou les mêmes erreurs,
+Argentic demande au modèle de changer d’approche. La cinquième répétition
+met fin au travail.
+
+La compaction utilise une fenêtre par défaut de 32 768 jetons.
+`contextWindowTokens` la configure pour un fournisseur et
+`modelContextWindowTokens` pour un modèle ou une variante déclarée.
+L’estimation utilise un jeton pour trois octets UTF-8 et inclut les
+définitions d’outils, le plan et les messages de pilotage admis. Le réglage
+`harnessSettings.compaction` accepte `enabled`, `threshold` et
+`keepRecentTurns`. Le seuil par défaut est de 80 %, avec une réserve pour la
+réponse. Argentic garde les quatre derniers tours par défaut. En cas de
+dépassement du contexte, il essaie une compaction plus poussée et ne rejoue
+la requête que si l’historique est plus court.
 L’historique retenu a un plafond de 32 Mio, même si la compaction est désactivée.
-L’événement `argentic.contextCompaction` contient les compteurs de réduction.
+L’événement `argentic.contextCompaction` indique la réduction obtenue.
 
 Lorsqu’un tour se termine sans la soumission requise, Argentic demande au modèle
 d’appeler `agsdl_submit_result` et impose cet outil sur la requête de correction.

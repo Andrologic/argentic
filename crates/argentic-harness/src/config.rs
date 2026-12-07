@@ -34,9 +34,11 @@ impl Default for Compaction {
     }
 }
 
+pub(crate) const DEFAULT_CONTEXT_WINDOW: u32 = 32_768;
+
 const DEFAULTS: [(&str, u32); 8] = [
-    ("maxTurns", 32),
-    ("maxOutputTokens", 4096),
+    ("maxTurns", 96),
+    ("maxOutputTokens", 16_384),
     ("maxTotalTokens", u32::MAX),
     ("maxProviderRequests", u32::MAX),
     ("cancelGraceMs", 250),

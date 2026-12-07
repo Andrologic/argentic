@@ -4,6 +4,11 @@ mod compaction;
 pub use compaction::history_bytes;
 mod delegate;
 mod plan;
+mod repetition;
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests;
+mod turn;
 pub use plan::{PlanDecision, PlanMode, PlanStatus, PlanStep};
 
 use std::{
@@ -57,6 +62,8 @@ pub enum Failure {
     PlanRejected,
     #[error("Work cancelled")]
     Cancelled,
+    #[error("The model kept repeating tool calls without making progress")]
+    ToolLoop,
     #[error("Turn limit reached")]
     TurnLimit,
     #[error("Token limit reached")]
@@ -369,6 +376,11 @@ impl Harness {
         self
     }
 
+    fn context_window(&self) -> u32 {
+        self.context_window
+            .unwrap_or(crate::config::DEFAULT_CONTEXT_WINDOW)
+    }
+
     /// Protect this many trailing user messages as the current mission and
     /// its reference data during initial pruning and context compaction.
     pub fn with_mission_message_count(mut self, count: usize) -> Self {
@@ -466,6 +478,7 @@ impl Harness {
                 text: String::new(),
                 artifacts: Vec::new(),
                 corrections: 0,
+                repetition: Default::default(),
                 force_submission: false,
                 tool_choice_rejected: &tool_choice_rejected,
                 history_end: work.messages.len(),
@@ -719,6 +732,7 @@ struct Instance<'a> {
     text: String,
     artifacts: Vec<Artifact>,
     corrections: u32,
+    repetition: repetition::Repetition,
     force_submission: bool,
     tool_choice_rejected: &'a AtomicU8,
     history_end: usize,
@@ -738,275 +752,6 @@ struct Instance<'a> {
 }
 
 impl Instance<'_> {
-    async fn execute(&mut self, work: &mut Work) -> Result<Outcome, Failure> {
-        let delivery = self.budget()?.delivery();
-        self.delivery = delivery;
-        let settings = &self.harness.settings;
-        let turn_limit = self.turn_limit;
-        let min_output = self.harness.provider.min_output_tokens();
-        let mut definitions = Cow::Borrowed(self.harness.registry.tool_definitions());
-        if self.harness.plan != PlanMode::Off {
-            definitions.to_mut().push(plan::definition());
-        }
-        if self.harness.delegation && self.harness.registry.may_delegate() {
-            definitions.to_mut().push(delegate::definition());
-        }
-        let dynamic_extensions = self
-            .harness
-            .registry
-            .extension_definitions_change_between_turns();
-        let mut extensions_ready = false;
-        for turn in 1..=turn_limit {
-            self.active()?;
-            let remaining = {
-                let mut budget = self.budget()?;
-                budget.turns = budget.turns.checked_sub(1).ok_or(Failure::TurnLimit)?;
-                budget.tokens
-            };
-            let max_output = u64::from(settings.limit("maxOutputTokens"))
-                .min(remaining.unwrap_or(u64::MAX)) as u32;
-            if max_output < min_output {
-                return Err(Failure::TokenLimit);
-            }
-            if turn == 1 {
-                self.prune_start_history(work).await?;
-            }
-            if !self.plan_locked && !extensions_ready {
-                self.harness
-                    .registry
-                    .prepare_extensions(self.cancel)
-                    .await
-                    .map_err(Failure::Port)?;
-                if !dynamic_extensions {
-                    let extensions = self.harness.registry.extension_definitions();
-                    if !extensions.is_empty() {
-                        definitions.to_mut().extend(extensions);
-                    }
-                }
-                extensions_ready = true;
-            }
-            let mut active_definitions = Cow::Borrowed(definitions.as_ref());
-            if extensions_ready && dynamic_extensions {
-                let extensions = self.harness.registry.extension_definitions();
-                if !extensions.is_empty() {
-                    active_definitions.to_mut().extend(extensions);
-                }
-            }
-            let definitions = active_definitions;
-            let tool_bytes = compaction::tool_bytes(&definitions);
-            let compaction_bytes =
-                tool_bytes.saturating_add(self.plan_context.as_ref().map_or(0, String::len));
-            let charged = self
-                .compact(turn, work, compaction_bytes, remaining, max_output, false)
-                .await;
-            let mut remaining = self.account(charged)?;
-            if turn > 1 && compaction::history_bytes(&work.messages) > compaction::MAX_HISTORY_BYTES
-            {
-                return Err(Failure::HistoryLimit);
-            }
-            self.response_text_start = Some(self.text.len());
-            let request_deadline = tokio::time::Instant::now()
-                + Duration::from_millis(u64::from(settings.limit("maxTurnMs")));
-            let mut response = self
-                .request(turn, work, &definitions, tool_bytes, remaining)
-                .await;
-            if matches!(
-                response,
-                Err(Failure::Provider(ProviderError::ContextWindowExceeded))
-            ) && self.delivery.status() == DeliveryStatus::NotDelivered
-            {
-                response = tokio::time::timeout_at(request_deadline, async {
-                    if tokio::time::Instant::now() >= request_deadline {
-                        return Err(ProviderError::TurnTimeout.into());
-                    }
-                    let before = compaction::history_bytes(&work.messages);
-                    let charged = self
-                        .compact(turn, work, compaction_bytes, remaining, max_output, true)
-                        .await;
-                    remaining = self.account(charged)?;
-                    if compaction::history_bytes(&work.messages) < before {
-                        if tokio::time::Instant::now() >= request_deadline {
-                            return Err(ProviderError::TurnTimeout.into());
-                        }
-                        self.request(turn, work, &definitions, tool_bytes, remaining)
-                            .await
-                    } else {
-                        response
-                    }
-                })
-                .await
-                .unwrap_or(Err(ProviderError::TurnTimeout.into()));
-            }
-            self.persist_steer(&mut work.messages);
-            let response = match response {
-                Ok(response) => response,
-                Err(error) => {
-                    self.budget()?.exhaust();
-                    return Err(error);
-                }
-            };
-            self.account(compaction::token_charge(
-                response.usage,
-                remaining,
-                response.max_output_tokens,
-            ))?;
-            let finish = response.finish;
-            let calls = response.calls;
-            if !calls.is_empty() {
-                let budget = ReviewBudget {
-                    shared: self.budget.clone(),
-                    turn,
-                };
-                for hook in &self.harness.hooks {
-                    hook.begin_tool_batch(&budget);
-                }
-            }
-            self.response_text_start = None;
-            self.correction_start = None;
-            self.force_submission = false;
-            work.messages.push(Message::Assistant {
-                text: response.text,
-                reasoning: response.reasoning,
-                replay: response.replay,
-                calls: calls.clone(),
-            });
-
-            let response_index = work.messages.len() - 1;
-            let mut pending = calls.as_slice();
-            let mut accepted = None;
-            while !pending.is_empty() {
-                let read_count = pending
-                    .iter()
-                    .take_while(|call| call.name != SUBMIT_RESULT)
-                    .count();
-                let (reads, tail) = pending.split_at(read_count);
-                if let Some(skipped) = self
-                    .tool_batch(turn, reads, &response.refused, work)
-                    .await?
-                {
-                    for call in skipped.iter().chain(tail) {
-                        self.publish_tool(
-                            turn,
-                            call,
-                            "Call not executed because the plan must be revised.",
-                            &mut work.messages,
-                        )
-                        .await?;
-                    }
-                    break;
-                }
-                let Some((call, tail)) = tail.split_first() else {
-                    break;
-                };
-                self.before(turn, call).await?;
-                if self.plan_locked {
-                    self.publish_tool(turn, call, PLAN_REQUIRED, &mut work.messages)
-                        .await?;
-                    pending = tail;
-                    continue;
-                }
-                let validation = if response.refused.contains(&call.id) {
-                    Err(CREDENTIAL_ARGUMENTS.into())
-                } else if self.port.validates_submission() {
-                    serde_json::from_str(&call.arguments).map_err(|e| e.to_string())
-                } else {
-                    self.harness.registry.validate_submission(&call.arguments)
-                };
-                let decision = self
-                    .decide(
-                        Proposal::Submit { turn, call },
-                        validation.as_ref().err().map(String::as_str),
-                    )
-                    .await?;
-                self.check_review_budget()?;
-                let invalid = matches!(decision, Decision::CorrectSubmission(_));
-                match self.apply(decision, work.max_corrections)? {
-                    None => {
-                        accepted = Some(validation.map_err(Failure::OutputInvalid)?);
-                        self.publish_tool(turn, call, "Result accepted.", &mut work.messages)
-                            .await?;
-                        let Message::Assistant {
-                            calls: reported, ..
-                        } = &mut work.messages[response_index]
-                        else {
-                            unreachable!("response message is an assistant message");
-                        };
-                        reported.truncate(calls.len() - tail.len());
-                        break;
-                    }
-                    Some(error) => {
-                        self.correction_start = Some(response_index);
-                        let error = if invalid {
-                            format!("Correct the result arguments and call {SUBMIT_RESULT} again.\n\n{error}")
-                        } else {
-                            error
-                        };
-                        self.publish_tool(turn, call, &error, &mut work.messages)
-                            .await?;
-                    }
-                }
-                pending = tail;
-            }
-            self.history_end = work.messages.len();
-            // With no outstanding tool messages, the next provider request
-            // can include steering without breaking tool-call pairing.
-            for hook in &self.harness.hooks {
-                hook.finish_turn(turn, self.cancel).await?;
-            }
-            self.active()?;
-            if let Some(submission) = accepted {
-                return Ok(Outcome {
-                    text: std::mem::take(&mut self.text),
-                    submission: Some(submission),
-                });
-            }
-            let can_continue = turn < turn_limit && self.budget()?.has_turn();
-            if can_continue && self.collect_steer().await? {
-                continue;
-            }
-            if calls.is_empty() && finish == Finish::Stop {
-                if self.plan_locked {
-                    work.messages.push(Message::User(PLAN_REQUIRED.into()));
-                    self.history_end = work.messages.len();
-                    continue;
-                }
-                // An ending work leaves any later arrivals unacknowledged.
-                let validation = work
-                    .submission_required
-                    .then_some("Submit the required result before completing this work.");
-                let decision = self.decide(Proposal::EndTurn { turn }, validation).await?;
-                let missing_submission = matches!(decision, Decision::RequireSubmission(_))
-                    || (work.submission_required
-                        && matches!(decision, Decision::CorrectSubmission(_)));
-                match self.apply(decision, work.max_corrections)? {
-                    None if validation.is_none() => {
-                        return Ok(Outcome {
-                            text: std::mem::take(&mut self.text),
-                            submission: None,
-                        });
-                    }
-                    None => {
-                        return Err(Failure::OutputInvalid(
-                            "Required submission is missing".into(),
-                        ))
-                    }
-                    Some(error) => {
-                        self.correction_start = Some(response_index);
-                        let error = if missing_submission {
-                            self.force_submission = settings.force_submission_on_correction;
-                            missing_submission_prompt(&definitions, &error)
-                        } else {
-                            error
-                        };
-                        work.messages.push(Message::User(error));
-                        self.history_end = work.messages.len();
-                    }
-                }
-            }
-        }
-        Err(Failure::TurnLimit)
-    }
-
     fn budget(&self) -> Result<MutexGuard<'_, Budget>, Failure> {
         self.budget
             .lock()
@@ -1082,19 +827,16 @@ impl Instance<'_> {
             return Err(Failure::HistoryLimit);
         }
         let min_output_tokens = u64::from(self.harness.provider.min_output_tokens());
+        let input = compaction::estimated_input_tokens(message_bytes, tool_bytes) as u64;
+        let room = u64::from(self.harness.context_window()).saturating_sub(input);
         let mut output_room = u64::from(self.harness.settings.limit("maxOutputTokens"));
-        let input = if self.harness.context_window.is_some() || remaining.is_some() {
-            compaction::estimated_input_tokens(message_bytes, tool_bytes) as u64
-        } else {
-            0
-        };
-        if let Some(window) = self.harness.context_window {
-            let room = u64::from(window).saturating_sub(input);
-            if room < min_output_tokens {
-                return Err(Failure::ContextWindowLimit);
-            }
+        if room >= min_output_tokens {
             output_room = output_room.min(room);
+        } else if self.harness.context_window.is_some() {
+            return Err(Failure::ContextWindowLimit);
         }
+        // An unknown window is an estimate, not a provider limit. Large tool
+        // catalogues can exceed it by themselves, so let the provider decide.
         if let Some(remaining) = remaining {
             output_room = output_room.min(remaining.saturating_sub(input));
         }
@@ -1159,7 +901,13 @@ impl Instance<'_> {
             return Err(ProviderError::ContextWindowExceeded.into());
         }
         self.settle_steer().await?;
-        let mut stream = opened?;
+        let mut stream = match opened {
+            Err(error @ ProviderError::Interrupted { .. }) => {
+                self.account(Ok(input.saturating_add(u64::from(max_output_tokens))))?;
+                return Err(error.into());
+            }
+            other => other?,
+        };
         let mut text = String::new();
         let mut reasoning = String::new();
         let credential = self.harness.provider_credential.as_deref();
@@ -1172,7 +920,16 @@ impl Instance<'_> {
         let mut bytes = 0usize;
         while let Some(chunk) = stream.next().await {
             self.active()?;
-            match chunk? {
+            let chunk = match chunk {
+                Err(error @ ProviderError::Interrupted { .. }) => {
+                    // There is no terminal usage. Charge the admitted request ceiling
+                    // before retrying so a partial response cannot bypass a total limit.
+                    self.account(Ok(input.saturating_add(u64::from(max_output_tokens))))?;
+                    return Err(error.into());
+                }
+                other => other?,
+            };
+            match chunk {
                 Chunk::Text(part) => {
                     let part = text_screen.push(part);
                     account_bytes(&mut bytes, part.len())?;
@@ -1229,11 +986,12 @@ impl Instance<'_> {
                     account_bytes(&mut bytes, tail.len())?;
                     self.reasoning_text(turn, &tail).await?;
                     reasoning.push_str(&tail);
-                    self.port
-                        .assistant_message(turn, &text, self.cancel)
-                        .await?;
+                    if finish != Finish::Length {
+                        self.port
+                            .assistant_message(turn, &text, self.cancel)
+                            .await?;
+                    }
                     match finish {
-                        Finish::Length => return Err(Failure::TokenLimit),
                         Finish::Filtered => return Err(Failure::Filtered),
                         Finish::ToolCalls if calls.is_empty() => {
                             return Err(ProviderError::Invalid(
@@ -1250,6 +1008,7 @@ impl Instance<'_> {
                                 refused,
                                 finish,
                                 usage,
+                                input_tokens: input,
                                 max_output_tokens,
                             })
                         }
@@ -1539,6 +1298,7 @@ impl Instance<'_> {
         if !self.accepted_steer.is_empty() {
             messages.truncate(self.history_end);
             messages.append(&mut self.accepted_steer);
+            self.repetition = Default::default();
             self.history_end = messages.len();
         }
     }
@@ -1604,6 +1364,7 @@ struct Response {
     refused: HashSet<String>,
     finish: Finish,
     usage: Option<crate::providers::Usage>,
+    input_tokens: u64,
     max_output_tokens: u32,
 }
 

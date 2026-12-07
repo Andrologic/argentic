@@ -1,0 +1,434 @@
+use std::{borrow::Cow, time::Duration};
+
+use serde_json::Value;
+use tokio::time::{self, Instant};
+
+use super::{
+    compaction, delegate, missing_submission_prompt, plan, Decision, Failure, Finish, Harness,
+    Instance, Message, Outcome, PlanMode, Proposal, ProviderError, Response, ReviewBudget, Work,
+    CREDENTIAL_ARGUMENTS, PLAN_REQUIRED, SUBMIT_RESULT,
+};
+use crate::providers::ToolDefinition;
+
+const MAX_INTERRUPTION_RETRIES: u32 = 2;
+const MAX_LENGTH_RETRIES: u32 = 2;
+const LENGTH_PROMPT: &str = "The previous response was cut off and none of its tool calls ran. Continue the mission from the last completed step. Keep text short and split large writes or edits into smaller tool calls.";
+
+struct TurnTools<'a> {
+    base: Cow<'a, [ToolDefinition]>,
+    dynamic: bool,
+    ready: bool,
+}
+
+impl<'a> TurnTools<'a> {
+    fn new(harness: &'a Harness) -> Self {
+        let mut base = Cow::Borrowed(harness.registry.tool_definitions());
+        if harness.plan != PlanMode::Off {
+            base.to_mut().push(plan::definition());
+        }
+        if harness.delegation && harness.registry.may_delegate() {
+            base.to_mut().push(delegate::definition());
+        }
+        Self {
+            base,
+            dynamic: harness
+                .registry
+                .extension_definitions_change_between_turns(),
+            ready: false,
+        }
+    }
+
+    async fn prepare(
+        &mut self,
+        instance: &Instance<'_>,
+    ) -> Result<Cow<'_, [ToolDefinition]>, Failure> {
+        let registry = &instance.harness.registry;
+        if !instance.plan_locked && !self.ready {
+            registry
+                .prepare_extensions(instance.cancel)
+                .await
+                .map_err(Failure::Port)?;
+            if !self.dynamic {
+                let extensions = registry.extension_definitions();
+                if !extensions.is_empty() {
+                    self.base.to_mut().extend(extensions);
+                }
+            }
+            self.ready = true;
+        }
+        let mut active = Cow::Borrowed(self.base.as_ref());
+        if self.ready && self.dynamic {
+            let extensions = registry.extension_definitions();
+            if !extensions.is_empty() {
+                active.to_mut().extend(extensions);
+            }
+        }
+        Ok(active)
+    }
+}
+
+struct Dispatched {
+    accepted: Option<Value>,
+    response_index: usize,
+    had_calls: bool,
+}
+
+impl Instance<'_> {
+    pub(super) async fn execute(&mut self, work: &mut Work) -> Result<Outcome, Failure> {
+        let delivery = self.budget()?.delivery();
+        self.delivery = delivery;
+        let mut tools = TurnTools::new(self.harness);
+        let mut truncated = 0;
+        for turn in 1..=self.turn_limit {
+            let (remaining, max_output) = self.start_turn()?;
+            if turn == 1 {
+                self.prune_start_history(work).await?;
+            }
+            let definitions = tools.prepare(self).await?;
+            let response = self
+                .request_turn(turn, work, &definitions, remaining, max_output)
+                .await?;
+            let finish = response.finish;
+            if finish == Finish::Length {
+                if truncated == MAX_LENGTH_RETRIES || !self.can_continue(turn)? {
+                    return Err(Failure::TokenLimit);
+                }
+                truncated += 1;
+                self.remind(work, LENGTH_PROMPT);
+                self.collect_steer().await?;
+                continue;
+            }
+            truncated = 0;
+            let dispatched = self.dispatch(turn, work, response).await?;
+            for hook in &self.harness.hooks {
+                hook.finish_turn(turn, self.cancel).await?;
+            }
+            self.active()?;
+            if let Some(submission) = dispatched.accepted {
+                return Ok(Outcome {
+                    text: std::mem::take(&mut self.text),
+                    submission: Some(submission),
+                });
+            }
+            if self.can_continue(turn)? && self.collect_steer().await? {
+                self.repetition = Default::default();
+                continue;
+            }
+            if dispatched.had_calls {
+                let (response, results) = work.messages[dispatched.response_index..]
+                    .split_first()
+                    .ok_or_else(|| Failure::Port("Missing recorded tool exchange".into()))?;
+                if self.repetition.observe(response, results)? {
+                    self.remind(work, super::repetition::PROMPT);
+                }
+            } else {
+                self.repetition = Default::default();
+                if finish == Finish::Stop {
+                    if let Some(outcome) = self
+                        .complete(turn, work, &definitions, dispatched.response_index)
+                        .await?
+                    {
+                        return Ok(outcome);
+                    }
+                }
+            }
+        }
+        Err(Failure::TurnLimit)
+    }
+
+    fn start_turn(&self) -> Result<(Option<u64>, u32), Failure> {
+        self.active()?;
+        let mut budget = self.budget()?;
+        budget.turns = budget.turns.checked_sub(1).ok_or(Failure::TurnLimit)?;
+        let max_output = self.output_limit(budget.tokens);
+        if max_output < self.harness.provider.min_output_tokens() {
+            return Err(Failure::TokenLimit);
+        }
+        Ok((budget.tokens, max_output))
+    }
+
+    fn output_limit(&self, remaining: Option<u64>) -> u32 {
+        u64::from(self.harness.settings.limit("maxOutputTokens")).min(remaining.unwrap_or(u64::MAX))
+            as u32
+    }
+
+    fn can_continue(&self, turn: u32) -> Result<bool, Failure> {
+        Ok(turn < self.turn_limit && self.budget()?.has_turn())
+    }
+
+    fn remind(&mut self, work: &mut Work, text: &str) {
+        work.messages.push(Message::User(text.into()));
+        self.history_end = work.messages.len();
+    }
+
+    fn discard_response_text(&mut self) {
+        if let Some(start) = self.response_text_start.take() {
+            self.text.truncate(start);
+        }
+    }
+
+    async fn request_turn(
+        &mut self,
+        turn: u32,
+        work: &mut Work,
+        definitions: &[ToolDefinition],
+        remaining: Option<u64>,
+        max_output: u32,
+    ) -> Result<Response, Failure> {
+        let tool_bytes = compaction::tool_bytes(definitions);
+        let compaction_bytes =
+            tool_bytes.saturating_add(self.plan_context.as_ref().map_or(0, String::len));
+        let charged = self
+            .compact(turn, work, compaction_bytes, remaining, max_output, false)
+            .await;
+        let mut remaining = self.account(charged)?;
+        if turn > 1 && compaction::history_bytes(&work.messages) > compaction::MAX_HISTORY_BYTES {
+            return Err(Failure::HistoryLimit);
+        }
+        let deadline = Instant::now()
+            + Duration::from_millis(u64::from(self.harness.settings.limit("maxTurnMs")));
+        let recovery = async {
+            let mut interruptions = 0;
+            let mut compacted = false;
+            loop {
+                self.active()?;
+                if Instant::now() >= deadline {
+                    return Err(ProviderError::TurnTimeout.into());
+                }
+                self.response_text_start = Some(self.text.len());
+                let response = self
+                    .request(turn, work, definitions, tool_bytes, remaining)
+                    .await;
+                self.persist_steer(&mut work.messages);
+                match response {
+                    Err(Failure::Provider(ProviderError::Interrupted { retryable, .. })) => {
+                        self.discard_response_text();
+                        if !retryable || interruptions == MAX_INTERRUPTION_RETRIES {
+                            return response;
+                        }
+                        // The failed stream was charged in request(), where its exact
+                        // input estimate and admitted output ceiling are available.
+                        remaining = self.budget()?.tokens;
+                        if remaining == Some(0) {
+                            return Err(Failure::TokenLimit);
+                        }
+                        self.delivery = self.delivery.fresh();
+                        let delay = Duration::from_millis(100 << interruptions);
+                        interruptions += 1;
+                        tokio::select! {
+                            biased;
+                            _ = self.cancel.cancelled() => return Err(Failure::Cancelled),
+                            _ = time::sleep(delay) => {}
+                        }
+                    }
+                    Err(
+                        Failure::Provider(ProviderError::ContextWindowExceeded)
+                        | Failure::ContextWindowLimit,
+                    ) if !compacted => {
+                        self.discard_response_text();
+                        let before = compaction::history_bytes(&work.messages);
+                        let charged = self
+                            .compact(
+                                turn,
+                                work,
+                                compaction_bytes,
+                                remaining,
+                                self.output_limit(remaining),
+                                true,
+                            )
+                            .await;
+                        remaining = self.account(charged)?;
+                        if compaction::history_bytes(&work.messages) >= before {
+                            return response;
+                        }
+                        self.delivery = self.delivery.fresh();
+                        compacted = true;
+                    }
+                    _ => return response,
+                }
+            }
+        };
+        let response = time::timeout_at(deadline, recovery)
+            .await
+            .unwrap_or(Err(ProviderError::TurnTimeout.into()));
+        self.persist_steer(&mut work.messages);
+        let response = match response {
+            Ok(response) => response,
+            Err(error) => {
+                self.budget()?.exhaust();
+                return Err(error);
+            }
+        };
+        if response.finish == Finish::Length {
+            self.discard_response_text();
+        }
+        let charge = if response.finish == Finish::Length && response.usage.is_none() {
+            Ok(response
+                .input_tokens
+                .saturating_add(u64::from(response.max_output_tokens)))
+        } else {
+            compaction::token_charge(response.usage, remaining, response.max_output_tokens)
+        };
+        self.account(charge)?;
+        Ok(response)
+    }
+
+    async fn dispatch(
+        &mut self,
+        turn: u32,
+        work: &mut Work,
+        response: Response,
+    ) -> Result<Dispatched, Failure> {
+        let Response {
+            calls,
+            text,
+            reasoning,
+            replay,
+            refused,
+            ..
+        } = response;
+        if !calls.is_empty() {
+            let budget = ReviewBudget {
+                shared: self.budget.clone(),
+                turn,
+            };
+            for hook in &self.harness.hooks {
+                hook.begin_tool_batch(&budget);
+            }
+        }
+        self.response_text_start = None;
+        self.correction_start = None;
+        self.force_submission = false;
+        work.messages.push(Message::Assistant {
+            text,
+            reasoning,
+            replay,
+            calls: calls.clone(),
+        });
+
+        let response_index = work.messages.len() - 1;
+        let mut pending = calls.as_slice();
+        let mut accepted = None;
+        while !pending.is_empty() {
+            let read_count = pending
+                .iter()
+                .take_while(|call| call.name != SUBMIT_RESULT)
+                .count();
+            let (reads, tail) = pending.split_at(read_count);
+            if let Some(skipped) = self.tool_batch(turn, reads, &refused, work).await? {
+                for call in skipped.iter().chain(tail) {
+                    self.publish_tool(
+                        turn,
+                        call,
+                        "Call not executed because the plan must be revised.",
+                        &mut work.messages,
+                    )
+                    .await?;
+                }
+                break;
+            }
+            let Some((call, tail)) = tail.split_first() else {
+                break;
+            };
+            self.before(turn, call).await?;
+            if self.plan_locked {
+                self.publish_tool(turn, call, PLAN_REQUIRED, &mut work.messages)
+                    .await?;
+                pending = tail;
+                continue;
+            }
+            let validation = if refused.contains(&call.id) {
+                Err(CREDENTIAL_ARGUMENTS.into())
+            } else if self.port.validates_submission() {
+                serde_json::from_str(&call.arguments).map_err(|e| e.to_string())
+            } else {
+                self.harness.registry.validate_submission(&call.arguments)
+            };
+            let decision = self
+                .decide(
+                    Proposal::Submit { turn, call },
+                    validation.as_ref().err().map(String::as_str),
+                )
+                .await?;
+            self.check_review_budget()?;
+            let invalid = matches!(decision, Decision::CorrectSubmission(_));
+            match self.apply(decision, work.max_corrections)? {
+                None => {
+                    accepted = Some(validation.map_err(Failure::OutputInvalid)?);
+                    self.publish_tool(turn, call, "Result accepted.", &mut work.messages)
+                        .await?;
+                    let Message::Assistant {
+                        calls: reported, ..
+                    } = &mut work.messages[response_index]
+                    else {
+                        unreachable!("response message is an assistant message");
+                    };
+                    reported.truncate(calls.len() - tail.len());
+                    break;
+                }
+                Some(error) => {
+                    self.correction_start = Some(response_index);
+                    let error = if invalid {
+                        format!("Correct the result arguments and call {SUBMIT_RESULT} again.\n\n{error}")
+                    } else {
+                        error
+                    };
+                    self.publish_tool(turn, call, &error, &mut work.messages)
+                        .await?;
+                }
+            }
+            pending = tail;
+        }
+        self.history_end = work.messages.len();
+        Ok(Dispatched {
+            accepted,
+            response_index,
+            had_calls: !calls.is_empty(),
+        })
+    }
+
+    async fn complete(
+        &mut self,
+        turn: u32,
+        work: &mut Work,
+        definitions: &[ToolDefinition],
+        response_index: usize,
+    ) -> Result<Option<Outcome>, Failure> {
+        if self.plan_locked {
+            self.remind(work, PLAN_REQUIRED);
+            return Ok(None);
+        }
+        // An ending work leaves any later arrivals unacknowledged.
+        let validation = work
+            .submission_required
+            .then_some("Submit the required result before completing this work.");
+        let decision = self.decide(Proposal::EndTurn { turn }, validation).await?;
+        let missing_submission = matches!(decision, Decision::RequireSubmission(_))
+            || (work.submission_required && matches!(decision, Decision::CorrectSubmission(_)));
+        match self.apply(decision, work.max_corrections)? {
+            None if validation.is_none() => {
+                return Ok(Some(Outcome {
+                    text: std::mem::take(&mut self.text),
+                    submission: None,
+                }));
+            }
+            None => {
+                return Err(Failure::OutputInvalid(
+                    "Required submission is missing".into(),
+                ))
+            }
+            Some(error) => {
+                self.correction_start = Some(response_index);
+                let error = if missing_submission {
+                    self.force_submission = self.harness.settings.force_submission_on_correction;
+                    missing_submission_prompt(definitions, &error)
+                } else {
+                    error
+                };
+                work.messages.push(Message::User(error));
+                self.history_end = work.messages.len();
+            }
+        }
+        Ok(None)
+    }
+}
