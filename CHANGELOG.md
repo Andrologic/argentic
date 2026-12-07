@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- The runtime groups its AgSDL host code by responsibility. Stop recovery uses
+  the core's edition rules. The standalone host checks Codex-specific
+  permissions during preparation when the run uses the Codex executor.
 - Add a local coding benchmark for Argentic and Codex with self-tested
   checkers and JSONL traces for each attempt.
 - Argentic now includes coding and workspace guidance in the native agent

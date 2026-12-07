@@ -40,8 +40,7 @@ pub mod permissions;
 pub mod persistence;
 pub mod sqlite;
 
-#[path = "agsdl_host_registry030.rs"]
-pub mod harness;
+pub use engine::harness;
 
 pub mod host;
 
@@ -68,61 +67,54 @@ pub mod content;
 #[doc(hidden)]
 pub mod tool_policy;
 
-mod agsdl_host;
-mod agsdl_host_agent_mcp030;
+mod engine;
+
+// Import paths used by persistence, integration APIs, and the executor adapters.
+use engine::agent_mcp as agsdl_host_agent_mcp030;
+use engine::calls as agsdl_host_calls030;
+use engine::calls::executor as agsdl_host_call_executor030;
+use engine::calls::native as agsdl_host_calls;
+use engine::content as agsdl_host_content030;
+use engine::diagnostics as agsdl_host_diagnostics030;
+use engine::flow as agsdl_host_flow030;
+use engine::flow::stop as agsdl_host_stop030;
+use engine::harness_config as agsdl_host_harness030;
+use engine::host as agsdl_host;
+use engine::human as agsdl_host_human030;
+use engine::human::action_approval as agsdl_host_action_approval030;
+use engine::human::executor as agsdl_host_human_executor030;
+use engine::human::projection as agsdl_host_human_projection030;
+use engine::projection as agsdl_host_projection030;
+use engine::qualification as agsdl_host_qualification030;
+#[cfg(all(test, unix))]
+use engine::route as agsdl_host_route030;
+use engine::route::verifier as agsdl_host_route_verifier030;
+use engine::runtime as agsdl_host_runtime030;
+use engine::runtime::clock as agsdl_host_clock030;
+use engine::runtime::dispatch as agsdl_host_dispatch030;
+use engine::steer as agsdl_host_steer030;
+use engine::work as agsdl_host_work;
+use engine::work::admission as agsdl_host_work_admission030;
+use engine::work::completion as agsdl_host_completion030;
+
 mod agsdl_host_argentic030;
-mod agsdl_host_call_authority030;
-mod agsdl_host_call_executor030;
-mod agsdl_host_calls;
-mod agsdl_host_calls030;
-mod agsdl_host_clock030;
 mod agsdl_host_codex;
 mod agsdl_host_codex030;
-mod agsdl_host_compiler;
-mod agsdl_host_completion030;
 mod agsdl_host_confinement;
-mod agsdl_host_content030;
-mod agsdl_host_diagnostics030;
-mod agsdl_host_dispatch030;
-mod agsdl_host_evaluation030;
-mod agsdl_host_flow030;
-mod agsdl_host_harness030;
-mod agsdl_host_human030;
-mod agsdl_host_human_executor030;
-mod agsdl_host_human_projection030;
-mod agsdl_host_mcp_http;
-mod agsdl_host_projection030;
-mod agsdl_host_qualification030;
-mod agsdl_host_route030;
-mod agsdl_host_route_attestations030;
-mod agsdl_host_route_verifier030;
-mod agsdl_host_runtime030;
-mod agsdl_host_steer030;
-mod agsdl_host_stop030;
-mod agsdl_host_work;
-mod agsdl_host_work_admission030;
 mod tasks;
 
 /// One independently owned execution incarnation; clones share it.
-pub use agsdl_host::HostState as Engine;
+pub use engine::host::HostState as Engine;
 
 pub mod api;
-
-mod agsdl_host_action_approval030;
 
 /// Runs the bounded synthetic native approval regressions. No caller-supplied
 /// authority, native request, decision or physical reply can cross this entry.
 #[cfg(feature = "dev-support")]
 #[doc(hidden)]
 pub async fn check_approval_boundary() {
-    agsdl_host_human030::HumanRuntime030::check_approval_boundary().await;
+    engine::human::HumanRuntime030::check_approval_boundary().await;
 }
-
-#[cfg(test)]
-mod agsdl_host_scenario030;
-
-#[cfg(test)]
-mod agsdl_host_example030;
 
 #[cfg(test)]
 mod test_context;
