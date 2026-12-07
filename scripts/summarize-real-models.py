@@ -53,20 +53,27 @@ def main():
     parser.add_argument("jsonl", nargs="+", type=Path)
     args = parser.parse_args()
     models = defaultdict(lambda: defaultdict(dict))
+    skipped = Counter()
     for path in args.jsonl:
         with path.open(encoding="utf-8") as file:
             for line in file:
                 row = json.loads(line)
                 if "case" not in row:
                     continue
+                if row.get("skipped"):
+                    skipped[row["reason"]] += 1
+                    continue
                 attempts = models[row["model"]][row["runner"]]
                 key = (row["case"], row["repetition"])
                 if key in attempts:
                     parser.error(f"duplicate result: {row['model']} {row['runner']} {key}")
                 attempts[key] = row
-    if not models:
+    for reason, count in sorted(skipped.items()):
+        print(f"Essais ignorés ({reason}) : {count}")
+    if models:
+        display(models)
+    elif not skipped:
         parser.error("no attempts found")
-    display(models)
 
 
 if __name__ == "__main__":

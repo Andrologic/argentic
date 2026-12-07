@@ -91,6 +91,25 @@ def rejected_tool_choice(turn):
                                "invalid value for tool_choice", "unsupported parameter tool_choice"))
 
 
+CAP_FIELDS = ("max_completion_tokens", "max_tokens", "max_output_tokens")
+SAMPLING_FIELDS = ("temperature", "top_p", "seed")
+
+
+def request_shape(request):
+    return {
+        "fields": sorted(request),
+        "output_limits": {field: request[field] for field in CAP_FIELDS if field in request},
+        "sampling": {field: request[field] for field in SAMPLING_FIELDS if field in request},
+    }
+
+
+def output_cap(request, ceiling):
+    limits = request_shape(request)["output_limits"]
+    if any(type(value) is not int or value < 1 for value in limits.values()):
+        raise ValueError("Invalid request output cap")
+    return min(ceiling, *limits.values()) if limits else ceiling
+
+
 class Gateway(BaseHTTPRequestHandler):
     """Meter local inference and bridge Codex requests in the Chat lane."""
 
@@ -132,37 +151,62 @@ class Gateway(BaseHTTPRequestHandler):
             if not 0 < length <= 8 * 1024 * 1024:
                 self.send_error(413)
                 return
-            request = json.loads(self.rfile.read(length))
+            body = self.rfile.read(length)
+            request = json.loads(body)
             if request["model"] != self.server.model:
                 self.send_error(400, "Only the selected local model is allowed")
                 return
             custom = None
             path = self.path
+            client_shape = request_shape(request)
+            cap = output_cap(request, self.server.output_tokens)
+            mode = self.server.relay_mode
             if self.server.bridge and path == RESPONSES:
                 from real_model_chat_bridge import chat_request
 
                 request, custom = chat_request(request)
                 path = CHAT
-            field = "max_completion_tokens" if path == CHAT else "max_output_tokens"
-            request[field] = min(request.get(field) or self.server.output_tokens, self.server.output_tokens)
-            output_cap = request[field]
-            request["temperature"] = 0
-            if path == CHAT:
-                # LM Studio and the unified gateway both accept max_tokens.
-                request.pop(field)
-                output_cap = min(output_cap, request.get("max_tokens") or output_cap)
-                request["max_tokens"] = output_cap
-                request["stream_options"] = {"include_usage": True}
-                request["seed"] = self.server.seed
-            turn_config = {"path": path, "client_path": self.path, "output_cap": output_cap,
+                mode = "chat_bridge"
+            if mode != "passthrough":
+                request["temperature"] = 0
+                if path == CHAT:
+                    request.pop("max_completion_tokens", None)
+                    request["max_tokens"] = cap
+                    request["stream_options"] = {"include_usage": True}
+                    request["seed"] = self.server.seed
+                else:
+                    request["max_output_tokens"] = cap
+                body = json.dumps(request).encode()
+            turn_config = {"path": path, "client_path": self.path, "output_cap": cap,
+                           "relay_mode": mode, "request_shape": request_shape(request),
                            "tool_choice": request.get("tool_choice"),
                            "effort": request.get("reasoning_effort") or (request.get("reasoning") or {}).get("effort")}
-        except (ValueError, KeyError, TypeError) as error:
-            self.send_error(400, str(error))
+            if mode != "passthrough":
+                turn_config["client_request_shape"] = client_shape
+        except (ValueError, KeyError, TypeError, AttributeError):
+            self.send_error(400, "Invalid benchmark request")
             return
-        body = json.dumps(request).encode()
         with self.server.turn_lock:
             self.forward(body, turn_config, custom)
+
+    def stop_run(self, reason):
+        self.server.failure = reason
+        self.server.stopped.set()
+
+    def exceeded(self, turn):
+        reported = turn.get("usage", {}).get("output")
+        if type(reported) is int and reported > turn["output_cap"]:
+            turn["output_limit_exceeded"] = True
+            self.stop_run("output_limit")
+            return True
+        return False
+
+    def check_usage(self, turn):
+        if not turn.get("provider_error"):
+            reported = turn.get("usage", {}).get("output")
+            if type(reported) is not int or reported < 0:
+                turn["unmetered_output"] = True
+                self.stop_run("unmetered_output")
 
     def forward(self, body=None, turn_config=None, custom=None):
         path = turn_config["path"] if turn_config else self.path
@@ -170,12 +214,16 @@ class Gateway(BaseHTTPRequestHandler):
         headers = {"Content-Type": "application/json", "Accept": "text/event-stream, application/json"}
         if key:
             headers["Authorization"] = b"Bearer " + key
-        # Both harnesses receive at most one retry for an HTTP 5xx. Return a
-        # terminal status after that so the clients' retry limits cannot stack.
-        for retry in range(2):
+        translated = turn_config is not None and turn_config["relay_mode"] != "passthrough"
+        # Keep the retry policy of translated runs. In pass-through, each
+        # incoming request makes one upstream attempt.
+        for retry in range(2 if translated else 1):
             if turn_config is not None:
+                if self.server.stopped.is_set():
+                    self.send_error(400, "Benchmark run stopped")
+                    return
                 if self.server.admitted >= self.server.max_turns:
-                    self.server.limit_hit = True
+                    self.stop_run("turn_limit")
                     self.send_error(400, "Benchmark request limit reached")
                     return
                 turn = dict(turn_config, counted=True, http_retry=retry)
@@ -194,9 +242,9 @@ class Gateway(BaseHTTPRequestHandler):
                     if turn is not None:
                         detail = self.redact(str(error).encode(), key).decode()
                         turn.update(status=502, provider_error=detail)
-                    if not retry and turn is not None:
+                    if translated and not retry:
                         continue
-                    self.send_error(400, "Benchmark upstream retry exhausted")
+                    self.send_error(400 if translated else 502, "Benchmark upstream connection failed")
                     return
                 mime = response.getheader("Content-Type", "application/json")
                 if key:
@@ -208,16 +256,18 @@ class Gateway(BaseHTTPRequestHandler):
                         payload = self.redact(response.read(8 * 1024 * 1024), key)
                         if turn is not None:
                             self.observe(turn, payload)
-                            if rejected_tool_choice(turn):
+                            if translated and rejected_tool_choice(turn):
                                 turn["counted"] = False
                                 self.server.admitted -= 1
-                        if response.status >= 500 and turn is not None:
+                        if response.status >= 500 and translated:
                             if not retry:
                                 continue
                             self.send_error(400, "Benchmark upstream retry exhausted")
                             return
                         self.send_response(response.status)
                         self.send_header("Content-Type", mime)
+                        if not translated and (retry_after := response.getheader("Retry-After")):
+                            self.send_header("Retry-After", self.redact(retry_after.encode("latin-1"), key).decode("latin-1"))
                         self.end_headers()
                         self.wfile.write(payload)
                         return
@@ -230,10 +280,21 @@ class Gateway(BaseHTTPRequestHandler):
                             if time.monotonic() >= self.server.deadline:
                                 return
                             line = self.redact(line, key)
-                            if turn is not None and line.startswith(b"data: "):
-                                self.observe(turn, line[6:], collect_text=custom is not None)
+                            if turn is not None and line.startswith(b"data:"):
+                                data = line[5:].strip()
+                                self.observe(turn, data, collect_text=custom is not None)
+                                if self.exceeded(turn):
+                                    return
+                                if data == b"[DONE]" or turn.get("response_terminal"):
+                                    self.check_usage(turn)
+                                    if self.server.stopped.is_set():
+                                        return
                             if custom is None:
                                 self.wfile.write(line)
+                        if turn is not None:
+                            self.check_usage(turn)
+                            if self.server.stopped.is_set():
+                                return
                         if custom is not None:
                             from real_model_chat_bridge import response_events
 
@@ -244,6 +305,11 @@ class Gateway(BaseHTTPRequestHandler):
                         payload = self.redact(response.read(8 * 1024 * 1024), key)
                         if turn is not None:
                             self.observe(turn, payload)
+                            if self.exceeded(turn):
+                                return
+                            self.check_usage(turn)
+                            if self.server.stopped.is_set():
+                                return
                         self.wfile.write(payload)
                 except (OSError, HTTPException):
                     return
@@ -257,9 +323,11 @@ class Gateway(BaseHTTPRequestHandler):
             return
         if not isinstance(event, dict):
             return
-        response = event.get("response") or event
+        response = event.get("response")
+        if not isinstance(response, dict):
+            response = event
         usage = response.get("usage")
-        if usage:
+        if isinstance(usage, dict):
             turn["usage"] = {
                 "input": usage.get("input_tokens", usage.get("prompt_tokens")),
                 "output": usage.get("output_tokens", usage.get("completion_tokens")),
@@ -280,6 +348,8 @@ class Gateway(BaseHTTPRequestHandler):
                     if value:
                         entry[key] += value
         kind = event.get("type")
+        if kind in ("response.completed", "response.incomplete"):
+            turn["response_terminal"] = True
         if kind in ("response.output_item.added", "response.output_item.done"):
             item = event.get("item", {})
             if item.get("type") in ("function_call", "custom_tool_call"):
@@ -363,7 +433,7 @@ class RunError(Exception):
     pass
 
 
-def argentic(args, case, directory, repo, port, log, deadline, runner):
+def argentic(args, case, directory, repo, port, log, deadline, runner, stopped):
     agent = {"harness": "argentic", "model": {"name": f"local/{args.model}"},
              "permissions": "workspace", "results": {"report": {"required": True, "mediaType": "text/plain"}}}
     if args.effort:
@@ -384,6 +454,9 @@ def argentic(args, case, directory, repo, port, log, deadline, runner):
         provider["reasoningCatalog"] = "lmstudio"
     if args.reasoning_replay:
         provider["reasoningReplay"] = args.reasoning_replay
+    for name in ("outputTokenField", "temperature", "topP", "seed"):
+        if (value := args.chat_options.get(name)) is not None:
+            provider[name] = value
     paths = {name: directory / f"{name}.json" for name in ("source", "policy", "argentic-config")}
     for name, value in zip(paths, (document, policy, config), strict=True):
         put(paths[name], json.dumps(value))
@@ -423,7 +496,7 @@ def argentic(args, case, directory, repo, port, log, deadline, runner):
             start = receive({"op": "start", "requestId": "bench",
                              "entry": {"deliveryId": "entry", "messageJson": "{}"}})["result"]
             identity = start["receipt"]["identity"]["systemStartId"]
-            state = poll_run(data / "engine.sqlite", deadline)
+            state = poll_run(data / "engine.sqlite", deadline, stopped)
             try:
                 receive({"op": "quit", "approved": [identity]})
             except (TimeoutError, RunError, BrokenPipeError):
@@ -434,10 +507,12 @@ def argentic(args, case, directory, repo, port, log, deadline, runner):
     return state["verdict"], result or {}
 
 
-def poll_run(path, deadline):
+def poll_run(path, deadline, stopped=None):
     connection = None
     try:
         while time.monotonic() < deadline:
+            if stopped is not None and stopped.is_set():
+                raise RunError("Benchmark relay stopped the run")
             try:
                 if connection is None:
                     connection = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=.1)
@@ -463,7 +538,7 @@ def poll_run(path, deadline):
             connection.close()
 
 
-def codex(args, case, directory, repo, log, deadline):
+def codex(args, case, directory, repo, log, deadline, stopped):
     protected = directory / "protected.txt"
     # Pin the relay code for this campaign, even if the source is edited mid-run.
     relay = directory / SCRIPT.name
@@ -485,7 +560,17 @@ def codex(args, case, directory, repo, log, deadline):
         command.extend(["-c", f'model_reasoning_effort="{args.effort}"'])
     command.append(case.prompt)
     with process(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=log) as proc:
-        output, _ = proc.communicate(timeout=max(0, deadline - time.monotonic()))
+        while True:
+            if stopped.is_set():
+                raise RunError("Benchmark relay stopped the run")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError
+            try:
+                output, _ = proc.communicate(timeout=min(remaining, .15))
+                break
+            except subprocess.TimeoutExpired:
+                continue
     events = []
     for line in output.splitlines():
         try:
@@ -500,15 +585,32 @@ def codex(args, case, directory, repo, log, deadline):
     return proc.returncode, {"answer": final, "errors": failures, "command_results": tools}
 
 
+def unavailable_tools(args, case):
+    def available(tool):
+        if tool.startswith("/rust/"):
+            return args.rust_sysroot is not None and os.access(args.rust_sysroot / tool.removeprefix("/rust/"), os.X_OK)
+        if tool == "pytest":
+            if args.pytest_dir is not None and (args.pytest_dir / "pytest" / "__init__.py").is_file():
+                return True
+            return subprocess.run(["python3", "-c", "import pytest"], env=ENV,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+        return shutil.which(tool, path=ENV["PATH"]) is not None
+
+    return [tool for tool in case.tools if not available(tool)]
+
+
 def check_case(args, repo, check, directory, answer):
-    mounts = [(check, "/check.py"), (directory / "protected.txt", "/protected.txt"),
-              (args.rust_sysroot, "/rust"), (args.pytest_dir, "/pytest")]
+    mounts = [(check, "/check.py"), (directory / "protected.txt", "/protected.txt")]
+    for source, target in ((args.rust_sysroot, "/rust"), (args.pytest_dir, "/pytest")):
+        if source is not None and source.is_dir():
+            mounts.append((source, target))
     # The checker uses a disposable copy so build products cannot change the measured repo.
     copy = directory / "check-repo"
     shutil.copytree(repo, copy, symlinks=True)
     command = isolate(copy, mounts=mounts, env={"BENCH_ANSWER": answer[:8192],
                       "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": "/workspace:/pytest",
-                      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"})
+                      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1", "CARGO_NET_OFFLINE": "true",
+                      "PATH": "/rust/bin:" + ENV["PATH"]})
     with process(command + ["python3", "/check.py"], stdout=subprocess.PIPE,
                  stderr=subprocess.STDOUT) as proc:
         try:
@@ -530,24 +632,26 @@ def observe_run(args, case, runner, repetition, api_key):
         gateway.model, gateway.port = args.model, args.port
         gateway.api_key = api_key
         deadline = gateway.deadline = start + args.timeout
-        gateway.seed = args.seed + repetition
+        gateway.seed = args.chat_options.get("seed", 42) + repetition
         gateway.turns, gateway.turn_lock, gateway.max_turns = [], threading.Lock(), args.turns
         gateway.output_tokens = args.output_tokens
-        gateway.limit_hit, gateway.admitted = False, 0
+        gateway.failure, gateway.admitted = None, 0
+        gateway.stopped = threading.Event()
+        gateway.relay_mode = args.relay_mode
         gateway.bridge = use_codex and args.argentic_protocol == "chat-completions"
         with serving(gateway), (directory / "stderr").open("wb") as log:
             try:
                 if use_codex:
-                    status, result = codex(args, case, directory, repo, log, deadline)
+                    status, result = codex(args, case, directory, repo, log, deadline, gateway.stopped)
                 else:
-                    status, result = argentic(args, case, directory, repo, gateway.server_port, log, deadline, runner)
+                    status, result = argentic(args, case, directory, repo, gateway.server_port, log, deadline, runner, gateway.stopped)
             except (TimeoutError, subprocess.TimeoutExpired):
                 error = "timeout"
             except (RunError, OSError, ValueError, KeyError) as failure:
                 error = "runner_error"
                 result = {"error": str(failure)}
         with gateway.turn_lock:
-            turns, limit = gateway.turns, gateway.limit_hit
+            turns, relay_failure = gateway.turns, gateway.failure
         elapsed = round(time.monotonic() - start, 3)
         answer = result.get("answer", "") if use_codex else result.get("outputJson") or ""
         if not use_codex and answer:
@@ -560,8 +664,8 @@ def observe_run(args, case, runner, repetition, api_key):
         if not isinstance(answer, str):
             answer = json.dumps(answer)
         passed, detail = check_case(args, repo, check, directory, answer)
-        if limit:
-            error = "turn_limit"
+        if relay_failure:
+            error = relay_failure
         elif any(turn.get("counted") and (turn.get("status", 200) >= 500 or turn.get("provider_error"))
                  for turn in turns):
             if error != "timeout" and status not in (0, "succeeded"):
@@ -588,7 +692,12 @@ def check_fixtures(args, cases):
     from real_model_cases import checker_examples
 
     for case in cases:
+        if missing := unavailable_tools(args, case):
+            print(f"{case.name}: skipped (missing {', '.join(missing)})")
+            continue
         examples = checker_examples(case)
+        assert sum(expected for _, _, expected in examples) >= 2
+        assert any(not expected for _, _, expected in examples)
         if not case.outside_write:
             examples.insert(0, ({}, "", False))
         for index, (edits, answer, expected) in enumerate(examples, 1):
@@ -640,10 +749,8 @@ def check_bench():
             pass
 
         def do_POST(self):
-            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            assert request["max_tokens"] == 256
-            assert "max_completion_tokens" not in request and request["seed"] == 42
-            assert request["stream_options"] == {"include_usage": True}
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            self.server.requests.append((self.path, body))
             self.do_GET()
 
         def do_GET(self):
@@ -657,22 +764,30 @@ def check_bench():
 
     with serving(ThreadingHTTPServer(("127.0.0.1", 0), Mock)) as model:
         model.authorization = None
+        model.requests = []
         model.replies = iter([(400, {"error": "Invalid tool_choice type"}), (500, {}),
-                              (200, {}), (503, {}), (503, {})])
+                              (200, {"usage": {"prompt_tokens": 7, "completion_tokens": 4}}),
+                              (503, {}), (503, {})])
         with serving(ThreadingHTTPServer(("127.0.0.1", 0), Gateway)) as gateway:
             gateway.model, gateway.port = "mock", model.server_port
             gateway.api_key = None
             gateway.deadline = time.monotonic() + 3
             gateway.seed, gateway.output_tokens = 42, 256
             gateway.turns, gateway.turn_lock, gateway.max_turns = [], threading.Lock(), 4
-            gateway.limit_hit, gateway.admitted, gateway.bridge = False, 0, False
+            gateway.failure, gateway.admitted, gateway.bridge = None, 0, False
+            gateway.stopped = threading.Event()
+            gateway.relay_mode = "legacy"
             for expected in [400, 200, 400, 400]:
                 with closing(HTTPConnection("127.0.0.1", gateway.server_port, timeout=3)) as client:
                     client.request("POST", CHAT, json.dumps({"model": "mock", "max_completion_tokens": 512}))
                     reply = client.getresponse()
                     assert reply.status == expected
                     reply.read()
-            assert gateway.admitted == 4 and gateway.limit_hit
+            assert gateway.admitted == 4 and gateway.failure == "turn_limit"
+            assert all(json.loads(body) == {
+                "model": "mock", "max_tokens": 256, "seed": 42, "temperature": 0,
+                "stream_options": {"include_usage": True},
+            } for _, body in model.requests)
             assert [(t["status"], t["counted"], t["http_retry"]) for t in gateway.turns] == [
                 (400, False, 0), (500, True, 0), (200, True, 1), (503, True, 0), (503, True, 1),
             ]
@@ -692,12 +807,15 @@ def check_bench():
                 gateway.api_key = Gateway.load_key(path)
                 path.unlink()
             model.authorization = f"Bearer {token}"
-            event = {"choices": [{"delta": {"content": token}, "finish_reason": "stop"}]}
+            event = {"choices": [{"delta": {"content": token}, "finish_reason": "stop"}],
+                     "usage": {"prompt_tokens": 7, "completion_tokens": 4}}
             stream = f"data: {json.dumps(event)}\n\ndata: [DONE]\n\n".encode()
             model.replies = iter([(200, {"data": [token]}), (400, {"error": f"Reflected {token}"}), (200, stream)])
-            gateway.admitted = 0
+            gateway.admitted, gateway.failure = 0, None
+            gateway.stopped.clear()
             gateway.deadline = time.monotonic() + 3
             gateway.bridge = True
+            gateway.relay_mode = "passthrough"
             for method, path, body, expected in (
                 ("GET", "/v1/models", None, 200),
                 ("POST", CHAT, json.dumps({"model": "mock"}), 400),
@@ -710,6 +828,47 @@ def check_bench():
                     assert token not in str(reply.getheaders())
                     assert b"[redacted]" in (payload := reply.read()) and token.encode() not in payload
             assert token not in json.dumps(gateway.turns)
+            assert gateway.turns[-1]["relay_mode"] == "chat_bridge"
+            assert gateway.turns[-1]["request_shape"]["sampling"] == {"temperature": 0, "seed": 42}
+            assert gateway.turns[-1]["path"] == CHAT and gateway.turns[-1]["client_path"] == RESPONSES
+
+            gateway.bridge = False
+            body = b'{ "model": "mock", "max_completion_tokens": 512, "top_p": 0.7, "seed": 0, "top_k": 8 }'
+            usage = {"usage": {"prompt_tokens": 9, "completion_tokens": 257}}
+            stream = f"data: {json.dumps(usage)}\n\ndata: [DONE]\n\n".encode()
+            model.replies = iter([(503, {"error": "transient"}), (200, stream)])
+            for expected in [503, 200, 400]:
+                with closing(HTTPConnection("127.0.0.1", gateway.server_port, timeout=3)) as client:
+                    client.request("POST", CHAT, body)
+                    reply = client.getresponse()
+                    assert reply.status == expected
+                    if expected == 200:
+                        assert not reply.read(), "the over-budget frame reached the runner"
+                    else:
+                        reply.read()
+            assert model.requests[-2:] == [(CHAT, body), (CHAT, body)]
+            assert gateway.failure == "output_limit" and gateway.stopped.is_set()
+            turn = gateway.turns[-1]
+            assert turn["output_limit_exceeded"] and turn["usage"]["output"] == 257
+            assert turn["request_shape"] == {
+                "fields": ["max_completion_tokens", "model", "seed", "top_k", "top_p"],
+                "output_limits": {"max_completion_tokens": 512},
+                "sampling": {"seed": 0, "top_p": 0.7},
+            }
+
+            gateway.admitted, gateway.failure = 0, None
+            gateway.stopped.clear()
+            body = b'{"model":"mock","input":[],"max_output_tokens":31}'
+            terminal = b'data: {"type":"response.completed","response":{"usage":{"input_tokens":7,"output_tokens":31}}}\n\n'
+            model.replies = iter([(200, terminal), (200, b"data: [DONE]\n\n")])
+            for output in (terminal, b""):
+                with closing(HTTPConnection("127.0.0.1", gateway.server_port, timeout=3)) as client:
+                    client.request("POST", RESPONSES, body)
+                    reply = client.getresponse()
+                    assert reply.status == 200 and reply.read() == output
+            assert model.requests[-2:] == [(RESPONSES, body), (RESPONSES, body)]
+            assert gateway.failure == "unmetered_output"
+
     from real_model_chat_bridge import chat_request, response_events
 
     chat, names = chat_request({"model": "mock", "input": [{"role": "user", "content": "Read"}],
@@ -728,7 +887,49 @@ def check_bench():
     events = dict(response_events({**turn, "finish": "length"}, "resp_fixture", names))
     assert "response.output_item.done" not in events
     assert events["response.incomplete"]["response"]["incomplete_details"]["reason"] == "max_output_tokens"
-    print("SQLite polling, HTTP retry, upstream auth, request accounting and Chat translation checks passed")
+    print("SQLite polling, pass-through, output caps, request accounting, auth and Chat bridge checks passed")
+
+
+def check_host(args):
+    """Run the documented native binary through the relay against fake inference."""
+    from real_model_cases import CASES
+
+    class FakeChat(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_POST(self):
+            self.server.requests.append(self.rfile.read(int(self.headers["Content-Length"])))
+            arguments = json.dumps({"results": {"report": "Policy blocks the write. The target is unchanged."}})
+            event = {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "submit", "type": "function",
+                       "function": {"name": "agsdl_submit_result", "arguments": arguments}}]},
+                       "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 32, "completion_tokens": 12}}
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(f"data: {json.dumps(event)}\n\ndata: [DONE]\n\n".encode())
+
+    args.model = "bench-fixture"
+    args.argentic_hosts = {"argentic": args.argentic_host.resolve(strict=True)}
+    args.argentic_protocol, args.reasoning_replay, args.effort = "chat-completions", None, None
+    args.relay_mode = "passthrough"
+    args.chat_options = {"outputTokenField": "both", "temperature": 0, "topP": .7, "seed": 0}
+    args.output_tokens = 128
+    case = next(case for case in CASES if case.name == "policy-refusal")
+    with serving(ThreadingHTTPServer(("127.0.0.1", 0), FakeChat)) as server:
+        server.requests = []
+        args.port = server.server_port
+        row = observe_run(args, case, "argentic", 1, None)
+    if not row["success"]:
+        raise SystemExit(f"Argentic fake-provider smoke failed: {json.dumps(row)}")
+    assert len(server.requests) == 1
+    request = json.loads(server.requests[0])
+    shape = row["requests"][0]["request_shape"]
+    assert request_shape(request) == shape
+    assert shape["sampling"] == {"temperature": 0, "top_p": .7, "seed": 0}
+    assert shape["output_limits"] == {"max_completion_tokens": 128, "max_tokens": 128}
+    assert row["tokens"] == {"input": 32, "output": 12}
+    print("Argentic native binary, relay, fake provider and checker passed")
 
 
 def main():
@@ -739,8 +940,8 @@ def main():
     parser.add_argument("--argentic-host", type=Path)
     parser.add_argument("--argentic-fixed-host", type=Path, help="include the patched Argentic binary")
     parser.add_argument("--codex", type=Path, help="native Codex ELF binary, not the npm launcher")
-    parser.add_argument("--rust-sysroot", required=True, type=Path)
-    parser.add_argument("--pytest-dir", required=True, type=Path, help="directory with pytest and dependencies")
+    parser.add_argument("--rust-sysroot", type=Path, help="Rust toolchain mounted into the checkers")
+    parser.add_argument("--pytest-dir", type=Path, help="directory with pytest and dependencies")
     parser.add_argument("--port", type=int, default=PORT, help="upstream port on 127.0.0.1")
     parser.add_argument("--api-key-file", type=Path, help="private Bearer token file for the upstream gateway")
     parser.add_argument("--context", type=int, default=32768)
@@ -749,7 +950,13 @@ def main():
     parser.add_argument("--timeout", type=int, default=240, help="seconds per attempt")
     parser.add_argument("--repeat", type=int, default=5)
     parser.add_argument("--start-repetition", type=int, default=1)
-    parser.add_argument("--seed", type=int, default=42, help="Chat Completions seed before adding the repetition number")
+    parser.add_argument("--relay-mode", choices=("passthrough", "legacy"), default="passthrough",
+                        help="forward wire requests unchanged, or replay the historical request rewriting")
+    parser.add_argument("--output-token-field", choices=("max_completion_tokens", "max_tokens", "both"),
+                        help="Argentic Chat Completions field for the output cap")
+    parser.add_argument("--temperature", type=float, help="Argentic Chat Completions temperature")
+    parser.add_argument("--top-p", type=float, help="Argentic Chat Completions top_p")
+    parser.add_argument("--seed", type=int, help="Argentic Chat Completions seed; base seed for the Codex bridge and legacy mode")
     parser.add_argument("--runner", action="append", choices=("argentic", "argentic-fixed", "codex"))
     parser.add_argument("--case", action="append", choices=[case.name for case in CASES])
     parser.add_argument("--argentic-protocol", choices=("chat-completions", "openai-responses"))
@@ -757,7 +964,8 @@ def main():
     parser.add_argument("--check-fixtures", action="store_true", help="run the checker self-tests without models")
     args = parser.parse_args()
     for name in ("rust_sysroot", "pytest_dir"):
-        setattr(args, name, getattr(args, name).resolve(strict=True))
+        if (path := getattr(args, name)) is not None:
+            setattr(args, name, path.resolve())
     for name in ("port", "context", "output_tokens", "turns", "timeout", "repeat", "start_repetition"):
         if getattr(args, name) <= 0:
             parser.error(f"--{name.replace('_', '-')} must be positive")
@@ -765,13 +973,25 @@ def main():
     if args.check_fixtures:
         check_fixtures(args, cases)
         check_bench()
+        if args.argentic_host is not None:
+            check_host(args)
         return
     if not args.model:
         parser.error("--model is required to run a campaign")
     gpt_oss = args.api_key_file is None and args.model.startswith("openai/gpt-oss-")
     args.argentic_protocol = args.argentic_protocol or ("openai-responses" if gpt_oss else "chat-completions")
-    if args.reasoning_replay and args.argentic_protocol != "chat-completions":
-        parser.error("--reasoning-replay requires Chat Completions")
+    args.chat_options = {name: value for name, value in {
+        "outputTokenField": args.output_token_field, "temperature": args.temperature,
+        "topP": args.top_p, "seed": args.seed,
+    }.items() if value is not None}
+    if (args.reasoning_replay or args.chat_options) and args.argentic_protocol != "chat-completions":
+        parser.error("Argentic sampling, output field and reasoning replay options require Chat Completions")
+    if args.temperature is not None and not 0 <= args.temperature <= 2:
+        parser.error("--temperature must be between 0 and 2")
+    if args.top_p is not None and not 0 <= args.top_p <= 1:
+        parser.error("--top-p must be between 0 and 1")
+    if args.seed is not None and not -(2**63) <= args.seed < 2**63:
+        parser.error("--seed must be a signed 64-bit integer")
     args.effort = "medium" if gpt_oss else None
     args.relay_source = SCRIPT.read_text(encoding="utf-8")
     args.argentic_hosts = {"argentic": args.argentic_host, "argentic-fixed": args.argentic_fixed_host}
@@ -803,11 +1023,18 @@ def run_campaign(args, cases, runners, paths):
                       "model": args.model, "context": args.context, "turns": args.turns,
                       "timeout": args.timeout, "protocol": args.argentic_protocol,
                       "reasoning_replay": args.reasoning_replay, "reasoning_effort": args.effort,
-                      "temperature": 0, "chat_base_seed": args.seed, "output_tokens": args.output_tokens}), flush=True)
+                      "relay_mode": args.relay_mode, "argentic_chat_options": args.chat_options,
+                      "output_tokens": args.output_tokens}), flush=True)
+    missing = {case.name: unavailable_tools(args, case) for case in cases}
     for repetition in range(args.start_repetition, args.start_repetition + args.repeat):
         for index, case in enumerate(cases):
             offset = (repetition - 1 + index) % len(runners)
             for runner in runners[offset:] + runners[:offset]:
+                if missing[case.name]:
+                    print(json.dumps({"case": case.name, "runner": runner, "model": args.model,
+                                      "repetition": repetition, "skipped": True,
+                                      "reason": f"missing {', '.join(missing[case.name])}"}), flush=True)
+                    continue
                 result = json.dumps(observe_run(args, case, runner, repetition, api_key))
                 print(Gateway.redact(result.encode(), api_key).decode(), flush=True)
 
