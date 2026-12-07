@@ -87,6 +87,43 @@ async fn decisions(host: &Host) -> Vec<String> {
 
 #[tokio::test]
 async fn coding_prompt_prefers_agents_over_claude_at_workspace_root() {
+    const CHILD: &str = "ARGENTIC_TEST_PROJECT_INSTRUCTIONS_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = tokio::time::timeout(
+            WAIT_FOR * 2,
+            tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "standalone::tests::argentic_tests::coding_prompt_prefers_agents_over_claude_at_workspace_root",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "{stderr}\n{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(
+            stderr
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .any(
+                    |event| event["kind"] == "argentic.projectInstructionsLoaded"
+                        && event["file"] == "AGENTS.md"
+                        && event["root"] == 0
+                ),
+            "{stderr}"
+        );
+        return;
+    }
+
     let mut server = Server::start().await;
     let mut doc = document();
     doc["agents"]["worker"]["permissions"] = json!({"preset":"read-only"});
@@ -118,6 +155,7 @@ async fn coding_prompt_prefers_agents_over_claude_at_workspace_root() {
     submit_done(request);
     completed(&finish(&host, &run).await);
     close(&host).await;
+    crate::agsdl_host_diagnostics030::flush().await;
 }
 
 #[cfg(target_os = "linux")]
@@ -742,13 +780,15 @@ async fn active_work_budget_steers_running_work_before_a_deferred_start() {
         signal: &str,
         foreign_work: &str,
     ) -> Request {
-        for _ in 0..10 {
+        for limit in 1..=10 {
             let messages = request.body["messages"].to_string();
             assert!(!messages.contains(foreign_work));
             if messages.contains(signal) {
                 return request;
             }
-            request.tool("list", json!({}));
+            // Advance a turn without tripping the identical-exchange limit
+            // while the delivery task hands off the signal.
+            request.tool("list", json!({"limit": limit}));
             request = server.next().await;
         }
         panic!("signal {signal} did not reach its work");
@@ -1879,11 +1919,9 @@ async fn remaining_stop_retires_the_loser_deadline_and_replays() {
             .await
             .with_argentic(server.config(None))
             .unwrap();
-        let gap = crash.then(|| {
-            host.engine
-                .flow030()
-                .install_operator_test_hook("supervisor.stop_retirement")
-        });
+        let flow = host.engine.flow030();
+        let clock = flow.human_runtime().virtual_clock().await.unwrap();
+        let gap = flow.install_operator_test_hook("supervisor.stop_retirement");
         let run = start(&host).await;
         let id = run.receipt.identity.clone();
         let result = json!({"results":{"report":{"body":"done"}}});
@@ -1922,10 +1960,10 @@ async fn remaining_stop_retires_the_loser_deadline_and_replays() {
             .unwrap();
             pending
         };
-        if let Some(gap) = gap {
+        tokio::time::timeout(WAIT_FOR, gap.reached()).await.unwrap();
+        assert_eq!(retire_pending().await.as_deref(), Some(slow_id.as_str()));
+        if crash {
             // Crash after the StopWork commit, before the clock applies it.
-            tokio::time::timeout(WAIT_FOR, gap.reached()).await.unwrap();
-            assert_eq!(retire_pending().await.as_deref(), Some(slow_id.as_str()));
             host.engine
                 .flow030()
                 .supervisors
@@ -1946,21 +1984,32 @@ async fn remaining_stop_retires_the_loser_deadline_and_replays() {
             assert!(replay.ok, "{:?}", replay.divergence);
             continue;
         }
+        gap.release();
         let resumed = server.next().await;
         assert!(resumed.body["messages"]
             .to_string()
             .contains("Resumed mission"));
-        // Let the loser's deadline pass while the run is still live.
-        tokio::time::sleep(Duration::from_millis(3000)).await;
-        let retired: i64 = sqlx::query_scalar(
-            "SELECT retired FROM engine_flow030_clock_works WHERE system_id=? AND activation_id=?",
-        )
-        .bind(&id.system_start_id)
-        .bind(&slow_id)
-        .fetch_one(&host.pool)
-        .await
-        .unwrap();
-        assert_eq!(retired, 1);
+        {
+            let broker = flow.human_runtime().existing_broker(&id).await.unwrap();
+            // The supervisor releases this lock after applying retirement.
+            let _operation = broker.operation.lock().await;
+            let retired: i64 = sqlx::query_scalar(
+                "SELECT retired FROM engine_flow030_clock_works WHERE system_id=? AND activation_id=?",
+            )
+            .bind(&id.system_start_id)
+            .bind(&slow_id)
+            .fetch_one(&host.pool)
+            .await
+            .unwrap();
+            assert_eq!(retired, 1);
+            // Apply an observation past the loser's deadline while the run is live.
+            clock.advance_to(2501).unwrap();
+            broker.tick(&host.engine).await.unwrap();
+            broker
+                .pump(&host.engine, &tokio_util::sync::CancellationToken::new())
+                .await
+                .unwrap();
+        }
         resumed.tool("agsdl_submit_result", result);
         let state = finish(&host, &run).await;
         assert_eq!(state["verdict"], "succeeded", "{state}");

@@ -349,12 +349,13 @@ impl Events for MessagesEvents {
                         "end_turn" | "stop_sequence" => Finish::Stop,
                         "tool_use" => Finish::ToolCalls,
                         "max_tokens" => Finish::Length,
-                        "model_context_window_exceeded" => {
-                            return Err(ProviderError::ContextWindowExceeded.into())
-                        }
+                        "model_context_window_exceeded" => Finish::ContextWindowExceeded,
                         "refusal" => Finish::Filtered,
                         _ => return Err(invalid("Unsupported Messages stop reason").into()),
                     });
+                    if self.finish == Some(Finish::ContextWindowExceeded) {
+                        return Ok(true);
+                    }
                 }
             }
             "message_stop" => return Ok(true),
@@ -393,6 +394,10 @@ impl Events for MessagesEvents {
                 cache_read_tokens,
                 cache_creation_tokens,
             });
+        if finish == Finish::ContextWindowExceeded {
+            output.push_back(Chunk::End { finish, usage });
+            return Ok(());
+        }
         let mut calls = Vec::new();
         let mut items = Vec::new();
         if !matches!(finish, Finish::Length | Finish::Filtered) {
@@ -466,6 +471,29 @@ mod tests {
                     cache_creation_tokens: 1024,
                 })
             }
+        );
+    }
+
+    #[test]
+    fn context_stop_keeps_message_delta_usage() {
+        let chunks = check_decoding_across_partitions::<MessagesEvents>(
+            br#"data: {"type":"message_start","message":{"id":"msg","usage":{"input_tokens":11,"output_tokens":1,"cache_read_input_tokens":3}}}
+
+data: {"type":"message_delta","delta":{"stop_reason":"model_context_window_exceeded"},"usage":{"output_tokens":7}}
+
+"#,
+        );
+        assert_eq!(
+            chunks,
+            [Chunk::End {
+                finish: Finish::ContextWindowExceeded,
+                usage: Some(Usage {
+                    prompt_tokens: 14,
+                    completion_tokens: 7,
+                    cache_read_tokens: 3,
+                    cache_creation_tokens: 0,
+                }),
+            }]
         );
     }
 }

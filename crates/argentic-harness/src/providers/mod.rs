@@ -387,6 +387,7 @@ pub enum Finish {
     Stop,
     ToolCalls,
     Length,
+    ContextWindowExceeded,
     Filtered,
 }
 
@@ -406,6 +407,12 @@ pub enum Chunk {
 pub enum ProviderError {
     #[error("Provider refused the request because the context window was exceeded")]
     ContextWindowExceeded,
+    #[error("Provider refused the request because the {window}-token context window was exceeded")]
+    ContextBudgetExceeded {
+        window: u32,
+        input: Option<u32>,
+        requested: u32,
+    },
     #[error("Provider refused the requested output token limit")]
     OutputLimitExceeded { requested: u32, limit: Option<u32> },
     #[error("Invalid provider request or response: {0}")]

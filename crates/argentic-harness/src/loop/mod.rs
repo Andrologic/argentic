@@ -489,8 +489,9 @@ impl Harness {
                 host_steer_pending: false,
                 accepted_steer: Vec::new(),
                 delivery: DeliveryProgress::default(),
-                steer_uncertain: false,
+                uncertain_steers: 0,
                 output_ceiling: turn::settings_output_ceiling(self, &work.model),
+                reported_window: None,
                 plan_locked: self.plan.locked(),
                 plan_context: None,
                 budget,
@@ -745,8 +746,9 @@ struct Instance<'a> {
     host_steer_pending: bool,
     accepted_steer: Vec<Message>,
     delivery: DeliveryProgress,
-    steer_uncertain: bool,
+    uncertain_steers: usize,
     output_ceiling: u32,
+    reported_window: Option<u32>,
     plan_locked: bool,
     plan_context: Option<String>,
     budget: Arc<Mutex<Budget>>,
@@ -789,6 +791,7 @@ impl Instance<'_> {
         definitions: &[ToolDefinition],
         tool_bytes: usize,
         remaining: Option<u64>,
+        requested_output: &mut u32,
     ) -> Result<Response, Failure> {
         let mut messages = Cow::Borrowed(work.messages.as_slice());
         for hook in &self.harness.hooks {
@@ -819,9 +822,10 @@ impl Instance<'_> {
                 }
                 SteerAdmission::Defer => {
                     self.port
-                        .settle_steer(&steer.id, self.steer_delivery_status())
+                        .settle_steer(&steer.id, self.steer_delivery_status(index))
                         .await?;
                     self.pending_steer.remove(index);
+                    self.uncertain_steers -= usize::from(index < self.uncertain_steers);
                 }
             }
         }
@@ -846,6 +850,7 @@ impl Instance<'_> {
         if max_output_tokens < min_output_tokens {
             return Err(Failure::TokenLimit);
         }
+        *requested_output = max_output_tokens;
         // An admitted steer may request other tools. Otherwise, force the
         // result tool by name when armed. The HTTP layer applies the fallback
         // reached in this attempt and keeps the full tool list to restore.
@@ -981,6 +986,18 @@ impl Instance<'_> {
                     replay = Some(state);
                 }
                 Chunk::End { finish, usage } => {
+                    if finish == Finish::ContextWindowExceeded {
+                        if usage.is_some() {
+                            self.account(compaction::token_charge(
+                                usage,
+                                remaining,
+                                max_output_tokens,
+                            ))?;
+                        } else {
+                            self.account_interrupted(input, max_output_tokens, bytes)?;
+                        }
+                        return Err(ProviderError::ContextWindowExceeded.into());
+                    }
                     let tail = text_screen.finish();
                     account_bytes(&mut bytes, tail.len())?;
                     self.visible_text(turn, &tail).await?;
@@ -1283,10 +1300,11 @@ impl Instance<'_> {
     }
 
     async fn settle_steer(&mut self) -> Result<(), Failure> {
-        let status = self.steer_delivery_status();
         while let Some(steer) = self.pending_steer.front() {
+            let status = self.steer_delivery_status(0);
             self.port.settle_steer(&steer.id, status).await?;
             if let Some(steer) = self.pending_steer.pop_front() {
+                self.uncertain_steers = self.uncertain_steers.saturating_sub(1);
                 if status == DeliveryStatus::Accepted {
                     self.record_delivered_steer(&steer.id, steer.reference, steer.message);
                     let _ = steer.consumed.send(());
@@ -1297,20 +1315,22 @@ impl Instance<'_> {
             }
         }
         self.host_steer_pending = false;
-        self.steer_uncertain = false;
         Ok(())
     }
 
-    fn steer_delivery_status(&self) -> DeliveryStatus {
+    fn steer_delivery_status(&self, index: usize) -> DeliveryStatus {
         match self.delivery.status() {
-            DeliveryStatus::NotDelivered if self.steer_uncertain => DeliveryStatus::Uncertain,
+            DeliveryStatus::NotDelivered if index < self.uncertain_steers => {
+                DeliveryStatus::Uncertain
+            }
             status => status,
         }
     }
 
     fn reset_request_delivery(&mut self) {
-        self.steer_uncertain = !self.pending_steer.is_empty()
-            && self.steer_delivery_status() == DeliveryStatus::Uncertain;
+        if self.delivery.status() == DeliveryStatus::Uncertain {
+            self.uncertain_steers = self.pending_steer.len();
+        }
         self.delivery = self.delivery.fresh();
     }
 

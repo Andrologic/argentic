@@ -314,6 +314,13 @@ impl HttpStream {
                         .await
                         .map_err(|error| DecodeError::from(error).public(status.as_u16(), false))?
                 };
+                if let Some((window, input)) = reported_context(&message) {
+                    return Err(ProviderError::ContextBudgetExceeded {
+                        window,
+                        input,
+                        requested: request.max_output_tokens,
+                    });
+                }
                 if rejects_context_window(&message) {
                     return Err(ProviderError::ContextWindowExceeded);
                 }
@@ -609,8 +616,65 @@ fn is_context_message(message: &str) -> bool {
             && message.contains("maximum context length"))
 }
 
-// Keep the remote error text at the HTTP boundary. Only a numeric ceiling
-// crosses into the loop, where a new request can be encoded with that limit.
+// Keep the remote error text at the HTTP boundary. The loop only needs the
+// window and the prompt size to tell output pressure from input overflow.
+fn reported_context(body: &str) -> Option<(u32, Option<u32>)> {
+    use std::sync::LazyLock;
+
+    static PATTERNS: LazyLock<Vec<regex::Regex>> = LazyLock::new(|| {
+        [
+            // vLLM (new and old), plus the SGLang total-token diagnostic.
+            r"(?i)maximum context length is [0-9]+ tokens and your request has [0-9]+ input tokens \([0-9]+ > (?P<window>[0-9]+) - (?P<input>[0-9]+)\)",
+            r"(?i)maximum context length (?:is|of) (?P<window>[0-9]+) tokens[^\r\n]*?(?:\(|tokens: )(?P<input>[0-9]+)(?: in the messages| tokens from the input messages| of text input)\b",
+            // Anthropic's combined limit and its prompt-only rejection.
+            r"(?i)input length and `?max_tokens`? exceed context limit: (?P<input>[0-9]+) \+ [0-9]+ > (?P<window>[0-9]+)",
+            r"(?i)prompt is too long: (?P<input>[0-9]+) tokens > (?P<window>[0-9]+) maximum",
+            // llama.cpp can also report its limit in an unstructured error.
+            r"(?i)cannot truncate prompt with n_keep \((?P<input>[0-9]+)\) >= n_ctx \((?P<window>[0-9]+)\)",
+            r"(?i)maximum context length is (?P<window>[0-9]+) tokens\. However, you requested",
+        ]
+        .into_iter()
+        .filter_map(|pattern| regex::Regex::new(pattern).ok())
+        .collect()
+    });
+
+    let json = serde_json::from_str::<Value>(body).ok();
+    let error = json
+        .as_ref()
+        .map(|value| value.get("error").unwrap_or(value));
+    if let Some(error) = error.filter(|error| error["type"] == "exceed_context_size_error") {
+        let number = |name: &str| u32::try_from(error[name].as_u64()?).ok();
+        if let Some(window) = number("n_ctx").filter(|&window| window > 0) {
+            return Some((window, number("n_prompt_tokens")));
+        }
+    }
+    let message = error
+        .and_then(|error| {
+            error["message"]
+                .as_str()
+                .or_else(|| error["detail"].as_str())
+                .or_else(|| error.as_str())
+        })
+        .unwrap_or(body);
+    let parse = |message: &str| {
+        PATTERNS.iter().find_map(|pattern| {
+            let fields = pattern.captures(message)?;
+            let window = fields["window"].parse::<u32>().ok().filter(|&n| n > 0)?;
+            let input = match fields.name("input") {
+                Some(field) => Some(field.as_str().parse::<u32>().ok()?),
+                None => None,
+            };
+            Some((window, input))
+        })
+    };
+    parse(message).or_else(|| {
+        error
+            .and_then(|error| error["metadata"]["raw"].as_str())
+            .and_then(parse)
+    })
+}
+
+// Only a numeric ceiling crosses into the loop for output-only refusals.
 fn rejected_output_limit(body: &str) -> Option<Option<u32>> {
     use std::sync::LazyLock;
 

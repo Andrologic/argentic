@@ -927,6 +927,7 @@ fn provider_failure(
         ProviderError::Transport(_) => "transport failed".into(),
         ProviderError::Invalid(_) => "returned an invalid request or response".into(),
         ProviderError::ContextWindowExceeded
+        | ProviderError::ContextBudgetExceeded { .. }
         | ProviderError::OutputLimitExceeded { .. }
         | ProviderError::Stream { .. }
         | ProviderError::Interrupted { .. }

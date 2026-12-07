@@ -252,6 +252,87 @@ async fn opening_interruption_replays_pending_steer_and_settles_once() {
 }
 
 #[tokio::test]
+async fn steering_collected_during_recovery_has_its_own_delivery_status() {
+    struct Port {
+        steering: mpsc::Sender<Steer>,
+        settled: Mutex<Vec<(String, DeliveryStatus)>>,
+        new_receipt: Mutex<Option<oneshot::Receiver<()>>>,
+    }
+
+    fn steer(id: &str) -> (Steer, oneshot::Receiver<()>) {
+        let (consumed, receipt) = oneshot::channel();
+        (
+            Steer {
+                id: id.into(),
+                message: id.into(),
+                reference: None,
+                consumed,
+            },
+            receipt,
+        )
+    }
+
+    #[async_trait]
+    impl WorkPort for Port {
+        async fn event(&self, event: Event<'_>, _: &CancellationToken) -> Result<(), Failure> {
+            if matches!(event, Event::Compaction { .. }) {
+                let (steer, receipt) = steer("new");
+                self.steering.try_send(steer).unwrap();
+                *self.new_receipt.lock().unwrap() = Some(receipt);
+            }
+            Ok(())
+        }
+
+        async fn settle_steer(&self, id: &str, status: DeliveryStatus) -> Result<(), Failure> {
+            self.settled.lock().unwrap().push((id.into(), status));
+            Ok(())
+        }
+    }
+
+    let (_, script, harness) = fixture(
+        [vec![call("read", "list", "{}"), finish(Finish::ToolCalls)]],
+        json!({"maxOutputTokens":4096}),
+    );
+    script.open_errors.lock().unwrap().extend([
+        (
+            2,
+            (
+                DeliveryStatus::Uncertain,
+                ProviderError::ContextWindowExceeded,
+            ),
+        ),
+        (
+            3,
+            (DeliveryStatus::NotDelivered, ProviderError::RequestLimit),
+        ),
+    ]);
+    let (steering, inbox) = mpsc::channel(2);
+    let (offer, _receipt) = steer("old");
+    steering.try_send(offer).unwrap();
+    let port = Port {
+        steering,
+        settled: Mutex::default(),
+        new_receipt: Mutex::default(),
+    };
+    let mut work = work(false);
+    add_tool_result(&mut work, "prior", "x".repeat(18_000));
+    let report = harness
+        .run(work, &port, inbox, CancellationToken::new())
+        .await;
+    assert!(matches!(
+        report.outcome,
+        Err(Failure::Provider(ProviderError::RequestLimit))
+    ));
+    assert_eq!(
+        *port.settled.lock().unwrap(),
+        [
+            ("old".into(), DeliveryStatus::Uncertain),
+            ("new".into(), DeliveryStatus::NotDelivered),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn midstream_replay_preserves_accepted_steering_and_budgets() {
     let (dir, script, harness) = fixture(
         [
@@ -407,7 +488,7 @@ fn repeated_calls_with_changing_results_can_keep_polling() {
             call_id: id,
             content: format!("Progress {step}"),
         };
-        assert!(!repetition.observe(&exchange, &[result]).unwrap());
+        assert_eq!(repetition.observe(&exchange, &[result]).unwrap(), step == 2);
     }
 }
 
@@ -416,13 +497,15 @@ async fn unknown_window_preserves_output_and_compacts_only_on_rejection() {
     for rejected in [false, true] {
         let (_, script, harness) = fixture([vec![finish(Finish::Stop)]], json!({}));
         if rejected {
-            script.open_errors.lock().unwrap().insert(
-                1,
-                (
-                    DeliveryStatus::NotDelivered,
-                    ProviderError::ContextWindowExceeded,
-                ),
-            );
+            for attempt in 1..=2 {
+                script.open_errors.lock().unwrap().insert(
+                    attempt,
+                    (
+                        DeliveryStatus::NotDelivered,
+                        ProviderError::ContextWindowExceeded,
+                    ),
+                );
+            }
         }
         let mut work = work(false);
         for id in 0..5 {
@@ -440,14 +523,97 @@ async fn unknown_window_preserves_output_and_compacts_only_on_rejection() {
             .await;
         assert!(report.outcome.is_ok(), "{:?}", report.outcome);
         let requests = script.requests.lock().unwrap();
-        assert_eq!(requests.len(), if rejected { 2 } else { 1 });
+        assert_eq!(requests.len(), if rejected { 3 } else { 1 });
         assert_eq!(requests[0].messages, original);
         assert_eq!(requests[0].max_output, 16_384);
         if rejected {
-            assert!(matches!(&requests[1].messages[3],
+            assert_eq!(requests[1].max_output, 4096);
+            assert_eq!(requests[1].messages, original);
+            assert!(matches!(&requests[2].messages[3],
                 Message::Tool { content, .. } if content.ends_with("[truncated]")));
         }
     }
+}
+
+#[tokio::test]
+async fn context_recovery_fits_summary_to_the_reported_window() {
+    let (_, script, harness) = fixture(
+        [
+            vec![
+                Ok(Chunk::Text("Earlier findings".into())),
+                finish(Finish::Stop),
+            ],
+            vec![finish(Finish::Stop)],
+        ],
+        json!({}),
+    );
+    script.open_errors.lock().unwrap().insert(
+        1,
+        (
+            DeliveryStatus::NotDelivered,
+            ProviderError::ContextBudgetExceeded {
+                window: 8192,
+                input: Some(44_000),
+                requested: 16_384,
+            },
+        ),
+    );
+    let mut work = work(false);
+    for id in 0..8 {
+        add_tool_result(&mut work, &id.to_string(), "x".repeat(16_384));
+    }
+    let (_, inbox) = mpsc::channel(1);
+    let report = harness
+        .run(work, &(), inbox, CancellationToken::new())
+        .await;
+    assert!(report.outcome.is_ok(), "{:?}", report.outcome);
+    let requests = script.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    let summary = &requests[1];
+    let [Message::System(prompt), Message::User(transcript)] = summary.messages.as_slice() else {
+        panic!("missing summary request");
+    };
+    assert!(
+        (prompt.len() + transcript.len() + 64).div_ceil(3) + summary.max_output as usize <= 8192
+    );
+    assert!(requests[2].messages.iter().any(
+        |message| matches!(message, Message::User(text) if text.ends_with("Earlier findings"))
+    ));
+}
+
+#[tokio::test]
+async fn midstream_context_recovery_charges_reported_usage() {
+    let (_, _, harness) = fixture(
+        [
+            vec![finish(Finish::ContextWindowExceeded)],
+            vec![finish(Finish::Stop)],
+        ],
+        json!({"maxOutputTokens":4096}),
+    );
+    let budget = Arc::new(Mutex::new(Budget {
+        tokens: Some(20_000),
+        turns: 1,
+        ..Budget::default()
+    }));
+    let mut work = work(false);
+    add_tool_result(&mut work, "prior", "x".repeat(18_000));
+    let (_, inbox) = mpsc::channel(1);
+    let report = harness
+        .run_with_budget(
+            work,
+            &(),
+            inbox,
+            CancellationToken::new(),
+            RunResources {
+                budget: budget.clone(),
+                output: ToolOutput::for_work(None),
+                parent_tracker: None,
+            },
+            1,
+        )
+        .await;
+    assert!(report.outcome.is_ok(), "{:?}", report.outcome);
+    assert_eq!(budget.lock().unwrap().tokens, Some(20_000 - 2 * 110));
 }
 
 #[tokio::test]

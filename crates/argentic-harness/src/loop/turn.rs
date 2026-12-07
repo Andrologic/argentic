@@ -13,6 +13,7 @@ use crate::providers::{ModelName, ToolDefinition};
 const MAX_INTERRUPTION_RETRIES: u32 = 2;
 const MAX_LENGTH_RETRIES: u32 = 2;
 const FALLBACK_OUTPUT_TOKENS: u32 = 4_096;
+pub(super) const CONTEXT_MARGIN_TOKENS: u32 = 16;
 const LENGTH_PROMPT: &str = "The previous response was cut off and none of its tool calls ran. Continue the mission from the last completed step. Keep text short and split large writes or edits into smaller tool calls.";
 
 pub(super) fn settings_output_ceiling(harness: &Harness, model: &ModelName) -> u32 {
@@ -209,16 +210,70 @@ impl Instance<'_> {
             let mut interruptions = 0;
             let mut compacted = false;
             let mut reduced_output = false;
+            let min_output = self.harness.provider.min_output_tokens().max(1);
             loop {
                 self.active()?;
                 if Instant::now() >= deadline {
                     return Err(ProviderError::TurnTimeout.into());
                 }
                 self.response_text_start = Some(self.text.len());
+                let mut requested_output = 0;
                 let response = self
-                    .request(turn, work, definitions, tool_bytes, remaining)
+                    .request(
+                        turn,
+                        work,
+                        definitions,
+                        tool_bytes,
+                        remaining,
+                        &mut requested_output,
+                    )
                     .await;
                 self.persist_steer(&mut work.messages);
+                let lower = match &response {
+                    Err(Failure::Provider(ProviderError::OutputLimitExceeded {
+                        requested,
+                        limit,
+                    })) => Some(
+                        limit
+                            .filter(|&limit| limit < *requested)
+                            .unwrap_or_else(|| FALLBACK_OUTPUT_TOKENS.min(requested / 2)),
+                    ),
+                    Err(Failure::Provider(ProviderError::ContextBudgetExceeded {
+                        window,
+                        input,
+                        requested,
+                    })) => {
+                        self.reported_window =
+                            Some(self.reported_window.unwrap_or(*window).min(*window));
+                        match input {
+                            Some(input) => {
+                                let room = window.saturating_sub(*input);
+                                let lower =
+                                    room.saturating_sub(CONTEXT_MARGIN_TOKENS).max(min_output);
+                                (room >= min_output && lower < *requested).then_some(lower)
+                            }
+                            None => (self.harness.context_window.is_none()
+                                && *requested > FALLBACK_OUTPUT_TOKENS)
+                                .then_some(FALLBACK_OUTPUT_TOKENS),
+                        }
+                    }
+                    Err(Failure::Provider(ProviderError::ContextWindowExceeded))
+                        if self.harness.context_window.is_none()
+                            && self.reported_window.is_none()
+                            && requested_output > FALLBACK_OUTPUT_TOKENS =>
+                    {
+                        Some(FALLBACK_OUTPUT_TOKENS)
+                    }
+                    _ => None,
+                };
+                if let Some(lower) = lower.filter(|&lower| !reduced_output && lower >= min_output) {
+                    self.discard_response_text();
+                    self.output_ceiling = self.output_ceiling.min(lower);
+                    remaining = self.budget()?.tokens;
+                    self.reset_request_delivery();
+                    reduced_output = true;
+                    continue;
+                }
                 match response {
                     Err(Failure::Provider(ProviderError::Interrupted { retryable, .. })) => {
                         self.discard_response_text();
@@ -238,27 +293,17 @@ impl Instance<'_> {
                             _ = time::sleep(delay) => {}
                         }
                     }
-                    Err(Failure::Provider(ProviderError::OutputLimitExceeded {
-                        requested,
-                        limit,
-                    })) if !reduced_output => {
-                        let lower = limit
-                            .filter(|&limit| limit < requested)
-                            .unwrap_or_else(|| FALLBACK_OUTPUT_TOKENS.min(requested / 2));
-                        if lower < self.harness.provider.min_output_tokens() {
-                            return response;
-                        }
-                        self.output_ceiling = self.output_ceiling.min(lower);
-                        self.reset_request_delivery();
-                        reduced_output = true;
-                    }
                     Err(
-                        Failure::Provider(ProviderError::ContextWindowExceeded)
+                        Failure::Provider(
+                            ProviderError::ContextWindowExceeded
+                            | ProviderError::ContextBudgetExceeded { .. },
+                        )
                         | Failure::ContextWindowLimit,
                     ) if !compacted => {
                         self.discard_response_text();
                         let before = compaction::history_bytes(&work.messages);
                         remaining = self.budget()?.tokens;
+                        self.reset_request_delivery();
                         let charged = self
                             .compact(
                                 turn,
@@ -273,7 +318,6 @@ impl Instance<'_> {
                         if compaction::history_bytes(&work.messages) >= before {
                             return response;
                         }
-                        self.reset_request_delivery();
                         compacted = true;
                     }
                     _ => return response,

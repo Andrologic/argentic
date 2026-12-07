@@ -6,10 +6,11 @@ use super::{Failure, Message, SUBMIT_RESULT};
 
 const WARN_AT: u32 = 3;
 const STOP_AT: u32 = 5;
-pub(super) const PROMPT: &str = "The last few tool turns repeated the same calls or errors without progress. Inspect the results, change the arguments or use a different tool. If the task is blocked, report the blocker instead of repeating the same calls.";
+pub(super) const PROMPT: &str = "The last few tool turns repeated the same calls or errors. Review the latest results before repeating a call. If there is no progress, change the arguments, use a different tool, or report what is blocking the task.";
 
 #[derive(Default)]
 pub(super) struct Repetition {
+    calls: Streak,
     exchanges: Streak,
     errors: Streak,
 }
@@ -59,6 +60,7 @@ impl Repetition {
                 Err(_) => call.arguments.hash(&mut batch),
             }
         }
+        let call_streak = self.calls.record(Some(batch.finish()));
         for result in results {
             if let Message::Tool { content, .. } = result {
                 content.hash(&mut batch);
@@ -98,7 +100,7 @@ impl Repetition {
         if exchange_streak >= STOP_AT {
             Err(Failure::ToolLoop)
         } else {
-            Ok(exchange_streak == WARN_AT || errors == WARN_AT)
+            Ok(call_streak == WARN_AT || exchange_streak == WARN_AT || errors == WARN_AT)
         }
     }
 }

@@ -237,10 +237,12 @@ editing, testing and correcting a result. `maxOutputTokens` defaults to 16,384
 per response. A configured context window and the remaining work budget
 can lower this allowance. The model catalog caps DeepSeek Chat and Claude
 3.5 Haiku at 8,192 output tokens, and GPT-4 Turbo and GPT-3.5 Turbo at 4,096.
-If an HTTP 400 identifies an excessive output limit, Argentic retries once
-in the same turn with the reported ceiling. If the reply gives no usable
-ceiling, Argentic uses 4,096 tokens or half the rejected allowance, whichever
-is lower. Later turns in the work keep the lower ceiling.
+If the provider identifies an excessive output limit, Argentic retries once
+in the same turn. When the error includes the context window and prompt size,
+Argentic subtracts the prompt size and reserves a small margin. For an
+output-only error without a usable ceiling, Argentic uses 4,096 tokens or
+half the rejected allowance, whichever is lower. Later turns in the work
+keep the lower ceiling.
 
 At 32,000 input tokens and 16,384 output tokens per turn, 96 turns can use
 about 4.6 million tokens before summaries and retries. Larger prompts can
@@ -556,13 +558,14 @@ window for that exact model variant. For Ollama, match the effective
 Argentic estimates the assembled prompt, including tool definitions, plan
 context and admitted steer, at one token per three UTF-8 bytes. A configured
 window lets Argentic reduce the requested output to fit. With an unknown
-window, the provider determines if the context fits. If the provider
-rejects the context or a configured window leaves less than the protocol's
-minimum output,
-Argentic tries a more aggressive compaction and resends at most once if
-the retained history shrinks. It keeps the mission and the latest tool
-exchange paired and can shorten large tool results. Disabling compaction
-also disables this recovery.
+window, a provider rejection without token counts can prompt one retry
+at 4,096 output tokens if the requested allowance was higher. When the prompt
+still does not fit, Argentic compacts and retries once if the retained history
+shrinks. It keeps the mission and the latest tool exchange paired and can
+shorten large tool results. Recovery summaries use the reported context
+window when available. With a 32,768-token estimate and a smaller actual
+window, a summary can itself exceed the provider's limit. Set the context
+window for such endpoints. Disabling compaction disables the history retry.
 Credential screening covers provider keys of at least 16 bytes. Short local
 placeholders such as `lm-studio` can still authenticate a request. The
 harness masks literal echoes in assistant text and reasoning across stream

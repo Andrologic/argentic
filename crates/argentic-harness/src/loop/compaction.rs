@@ -70,10 +70,14 @@ impl Instance<'_> {
         recovering: bool,
     ) -> Result<u64, Failure> {
         let settings = &self.harness.settings;
-        let window = self.harness.context_window;
-        if !settings.compaction.enabled || (window.is_none() && !recovering) {
+        let configured_window = self.harness.context_window;
+        if !settings.compaction.enabled || (configured_window.is_none() && !recovering) {
             return Ok(0);
         }
+        let window = configured_window
+            .into_iter()
+            .chain(self.reported_window)
+            .min();
         let steer_bytes: usize = self
             .pending_steer
             .iter()
@@ -136,7 +140,9 @@ impl Instance<'_> {
             candidates.sort_by_key(|(bytes, _)| Reverse(*bytes));
             let window = window.unwrap_or(UNKNOWN_WINDOW_SUMMARY_TOKENS);
             let summary_output = max_output.min(1024).min(window / 4);
-            let input_bytes = (window.saturating_sub(summary_output) as usize)
+            let input_bytes = (window
+                .saturating_sub(summary_output + super::turn::CONTEXT_MARGIN_TOKENS)
+                as usize)
                 .saturating_mul(BYTES_PER_TOKEN)
                 .min(MAX_HISTORY_BYTES);
             let mut attempts = 0;

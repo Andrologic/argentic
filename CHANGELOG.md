@@ -13,6 +13,9 @@
   caps and can recover once from an HTTP 400 rejecting the limit. Tool loops
   stop when calls and results repeat. The default limits rise to 96 turns
   and up to 16,384 output tokens per response.
+- Agent recovery uses the token limits reported by vLLM, SGLang, llama.cpp
+  and Anthropic to lower output or compact history. Recovery summaries use
+  the reported window, and Anthropic context stops retain reported usage.
 
 - Argentic providers apply the configurable idle timeout to response headers
   and stream reads. They retry transient failures before the first chunk with
