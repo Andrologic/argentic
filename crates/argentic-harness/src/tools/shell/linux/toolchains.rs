@@ -95,10 +95,10 @@ impl Toolchains {
     ) -> io::Result<()> {
         for mount in &self.mounts {
             canonical_path(mount)?;
-            if workspaces.clone().any(|root| overlaps(mount, root)) || staging.starts_with(mount) {
+            if workspaces.clone().any(|root| overlaps(mount, root)) || overlaps(mount, staging) {
                 return Err(invalid(
                     mount,
-                    "overlaps a workspace or contains the staging directory",
+                    "overlaps a workspace or the staging directory",
                 ));
             }
             // A restriction anywhere in a bound directory makes the entire
@@ -168,11 +168,25 @@ fn secret_path(path: &Path) -> bool {
                 | b".keyrings"
                 | b".npmrc"
                 | b".pypirc"
+                | b".kube"
+                | b".azure"
+                | b".pgpass"
+                | b".vault-token"
+                | b".password-store"
+                | b".terraform.d"
+                | b".claude"
+                | b".codex"
+                | b".mozilla"
         ) || name.starts_with(b".env.")
-            || matches!(name, b"gcloud" | b"gh")
-                && path
-                    .parent()
-                    .is_some_and(|parent| parent.ends_with(".config"))
+            || [&b"id_rsa"[..], b"id_dsa", b"id_ecdsa", b"id_ed25519"]
+                .iter()
+                .any(|key| name.starts_with(key))
+            || matches!(
+                name,
+                b"gcloud" | b"gh" | b"hub" | b"op" | b"google-chrome" | b"chromium"
+            ) && path
+                .parent()
+                .is_some_and(|parent| parent.ends_with(".config"))
             || matches!(name, b"credentials" | b"credentials.toml")
                 && path
                     .parent()
@@ -206,4 +220,55 @@ fn check_tree(root: &Path, cancel: &CancellationToken) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{overlaps, secret_path};
+    use std::path::Path;
+
+    #[test]
+    fn well_known_credential_locations_are_refused() {
+        for path in [
+            "/home/u/.ssh",
+            "/home/u/.kube/config",
+            "/home/u/keys/id_ed25519",
+            "/home/u/keys/id_rsa.pub",
+            "/home/u/.claude/.credentials.json",
+            "/home/u/.codex/auth.json",
+            "/home/u/.azure",
+            "/home/u/.pgpass",
+            "/home/u/.vault-token",
+            "/home/u/.terraform.d/credentials.tfrc.json",
+            "/home/u/.config/hub",
+            "/home/u/.config/op",
+            "/home/u/.password-store",
+            "/home/u/.config/google-chrome/Default",
+            "/home/u/.cargo/credentials.toml",
+            "/srv/app/.env.local",
+        ] {
+            assert!(secret_path(Path::new(path)), "{path}");
+        }
+        for path in [
+            "/home/u/.cargo/bin/cargo",
+            "/home/u/.rustup/toolchains/stable",
+            "/home/u/.nvm/versions/node/v24/bin/node",
+            "/home/u/.local/share/uv/python",
+            "/opt/hub/bin",
+            "/usr/lib/python3/dist-packages/certifi/cacert.pem",
+        ] {
+            assert!(!secret_path(Path::new(path)), "{path}");
+        }
+    }
+
+    #[test]
+    fn mounts_inside_or_around_staging_overlap() {
+        let staging = Path::new("/var/tmp/argentic-staging");
+        assert!(overlaps(
+            Path::new("/var/tmp/argentic-staging/scratch"),
+            staging
+        ));
+        assert!(overlaps(Path::new("/var/tmp"), staging));
+        assert!(!overlaps(Path::new("/opt/toolchain"), staging));
+    }
 }

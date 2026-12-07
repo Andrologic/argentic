@@ -539,9 +539,12 @@ replace a sandbox runtime path. An entry on `shellToolchainPath` must fall
 within a system or configured directory mount, or be the parent of a
 configured file mount.
 
-Argentic refuses a mount that contains credential locations such as `.ssh`,
-`.gnupg`, `.aws`, `.config/gcloud`, `.docker`, `.netrc`, `.git-credentials`,
-`keyrings`, `.env` or `.env.*`. It also refuses symlinks out of the selected
+Argentic refuses a mount that contains well-known credential locations such
+as `.ssh`, `.gnupg`, `.aws`, `.azure`, `.kube`, `.config/gcloud`, `.docker`,
+`.netrc`, `.pgpass`, `.vault-token`, `.git-credentials`, `keyrings`, SSH keys
+(`id_rsa*`, `id_ed25519*`), agent credential directories (`.claude`, `.codex`),
+browser profiles, `.env` or `.env.*`. This name-based check is best effort, not
+a secret scanner: only mount dedicated toolchain directories. It also refuses symlinks out of the selected
 tree, special files and multiply linked files. Keep the installation and its
 parent directories under operator control, and keep private files and service
 sockets elsewhere. The checks run at launch. Update toolchains between runs.
