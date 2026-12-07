@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Serialize, Deserialize)]
 #[serde(
     tag = "kind",
     rename_all = "camelCase",
@@ -18,6 +18,7 @@ pub enum HumanAnswer030 {
     /// The Call adapter must validate the exact answer against its attested
     /// protocol schema before delivering; a JSON object is not that proof.
     Question {
+        #[serde(rename = "answerJson")]
         answer_json: String,
     },
 }

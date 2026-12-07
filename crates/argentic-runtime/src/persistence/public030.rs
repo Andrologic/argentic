@@ -1,7 +1,7 @@
 //! Public 0.3 human operations. Unattested records are never projected or resolved.
 use super::*;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HumanScope030 {
     pub system_start_id: String,
@@ -9,7 +9,7 @@ pub struct HumanScope030 {
 }
 
 /// A continuation must be bound to both the scope and a native snapshot token.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HumanContinuation030 {
     pub scope: HumanScope030,
@@ -17,7 +17,7 @@ pub struct HumanContinuation030 {
     pub offset: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HumanPage030 {
     pub scope: HumanScope030,
@@ -28,7 +28,7 @@ pub struct HumanPage030 {
 }
 
 /// Only these explicitly public fields may be exposed after native attestation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PublicHumanRequest030 {
     pub id: String,
@@ -41,7 +41,7 @@ pub struct PublicHumanRequest030 {
     pub flow_json: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
     tag = "kind",
     rename_all = "camelCase",
@@ -60,6 +60,7 @@ pub enum HumanContent030 {
     },
     Question {
         question: String,
+        #[serde(rename = "expectedResponse")]
         expected_response: String,
     },
 }

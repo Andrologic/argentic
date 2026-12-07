@@ -23,7 +23,7 @@ impl PolicySource for Policy {
         Box::pin(async move {
             let guard = self.project.clone().read_owned().await;
             Ok(ProjectPolicyLease::new(
-                json!({"riskLevel":"balanced"}),
+                Default::default(),
                 guard.clone(),
                 guard,
             ))

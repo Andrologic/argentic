@@ -561,14 +561,14 @@ fn measure_public_pipeline(engine: &Engine, runtime: &tokio::runtime::Runtime) {
                     .unwrap();
                     let authored = opened.authored_json();
                     runtime
-                        .block_on(engine.compile_document(
+                        .block_on(engine.compile_document_json(
                             source_revision(authored),
                             authored.to_owned(),
                             registry.clone(),
                         ))
                         .unwrap()
                 });
-                let result: Value = serde_json::from_str(&result.result_json).unwrap();
+                let result: Value = serde_json::to_value(&result.report).unwrap();
                 assert_eq!(
                     result["runtime"]["supported"], true,
                     "{kind}: {}",
@@ -795,9 +795,12 @@ fn source_operations_keep_allocation_and_work_proportional() {
     let mut invalid: Value = serde_json::from_str(&registry).unwrap();
     invalid["x".repeat(4097)] = true.into();
     let failure = runtime
-        .block_on(engine.compile_document(source_revision(&doc), doc.clone(), invalid.to_string()))
-        .err()
-        .expect("registry key limit");
+        .block_on(engine.compile_document_json(
+            source_revision(&doc),
+            doc.clone(),
+            invalid.to_string(),
+        ))
+        .expect_err("registry key limit");
     assert_eq!(
         (failure.code.as_str(), failure.pointer.as_str()),
         (GRAPH_LIMIT_CODE, "/registry")
@@ -812,9 +815,12 @@ fn source_operations_keep_allocation_and_work_proportional() {
     let mut deep: Value = serde_json::from_str(&registry).unwrap();
     deep["extra"] = nested;
     let failure = runtime
-        .block_on(engine.compile_document(source_revision(&doc), doc.clone(), deep.to_string()))
-        .err()
-        .expect("native decoding work limit");
+        .block_on(engine.compile_document_json(
+            source_revision(&doc),
+            doc.clone(),
+            deep.to_string(),
+        ))
+        .expect_err("native decoding work limit");
     assert_eq!(
         (failure.code.as_str(), failure.pointer.as_str()),
         (GRAPH_LIMIT_CODE, "/registry")
@@ -824,13 +830,13 @@ fn source_operations_keep_allocation_and_work_proportional() {
     registry_with_decimal["harnesses"][0]["observationExtension"] =
         serde_json::from_str("1.0").unwrap();
     let public = runtime
-        .block_on(engine.compile_document(
+        .block_on(engine.compile_document_json(
             source_revision(&doc),
             doc.clone(),
             registry_with_decimal.to_string(),
         ))
         .unwrap();
-    let public: Value = serde_json::from_str(&public.result_json).unwrap();
+    let public: Value = serde_json::to_value(&public.report).unwrap();
     assert_eq!(
         public["runtime"]["supported"], true,
         "{}",
@@ -857,9 +863,8 @@ fn source_operations_keep_allocation_and_work_proportional() {
     let doc = opened.authored_json().to_owned();
     assert!(doc.len() > 4_000_000);
     let failure = runtime
-        .block_on(engine.compile_document(source_revision(&doc), doc, registry))
-        .err()
-        .expect("compile transport limit");
+        .block_on(engine.compile_document_json(source_revision(&doc), doc, registry))
+        .expect_err("compile transport limit");
     assert_eq!(
         (failure.code.as_str(), failure.pointer.as_str()),
         ("INPUT_LIMIT", "/source")

@@ -4,7 +4,8 @@ use std::collections::BTreeMap;
 
 pub type Address030 = Vec<String>;
 macro_rules! record {
-    ($name:ident { $($(#[$attr:meta])* $field:ident : $ty:ty),* $(,)? }) => {
+    ($(#[$type_attr:meta])* $name:ident { $($(#[$attr:meta])* $field:ident : $ty:ty),* $(,)? }) => {
+        $(#[$type_attr])*
         #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
         #[serde(rename_all="camelCase", deny_unknown_fields)]
         pub struct $name { $($(#[$attr])* pub $field: $ty),* }
@@ -41,7 +42,9 @@ record!(Versions030 {
     registry: String,
     profile: String
 });
-record!(Scope030 {address:Address030,parent:Option<Address030>,composition:Option<String>,entry:Address030,outputs:Vec<String>,agents:BTreeMap<String,String>});
+record!(#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+Scope030 {address:Address030,parent:Option<Address030>,composition:Option<String>,entry:Address030,outputs:Vec<String>,agents:BTreeMap<String,String>});
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub enum Instance030 {
@@ -49,7 +52,9 @@ pub enum Instance030 {
     Named { name: String },
     New,
 }
-record!(Step030 {address:Address030,scope:Address030,r#type:String,declaration_json:String,agent:Option<String>,instance:Option<Instance030>,delivery:Option<String>,max_visits_json:Option<String>,timeout_ms_json:Option<String>,submission_contract_json:Option<String>});
+record!(#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+Step030 {address:Address030,scope:Address030,r#type:String,declaration_json:String,agent:Option<String>,instance:Option<Instance030>,delivery:Option<String>,max_visits_json:Option<String>,timeout_ms_json:Option<String>,submission_contract_json:Option<String>});
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
     tag = "kind",
@@ -60,9 +65,13 @@ record!(Step030 {address:Address030,scope:Address030,r#type:String,declaration_j
 pub enum Target030 {
     Step {
         address: Address030,
+        #[serde(rename = "messageJson")]
         message_json: Option<String>,
+        #[serde(rename = "eachPathJson")]
         each_path_json: Option<String>,
+        #[serde(rename = "concurrencyJson")]
         concurrency_json: Option<String>,
+        #[serde(rename = "maxJson")]
         max_json: Option<String>,
     },
     Output {
@@ -70,21 +79,31 @@ pub enum Target030 {
         name: String,
     },
 }
-record!(Route030 {source:Address030,kind:String,key:Option<String>,declaration_json:String,targets:Vec<Target030>,inherited:bool});
-record!(Join030 {address:Address030,scope:Address030,origin:Address030,branches:Vec<Branch030>,mode:String,failures:String,max_failures_json:Option<String>,quorum_count_json:Option<String>,accept:Vec<String>,remaining:String});
-record!(Branch030 {name:String,target:Address030,members:Vec<Address030>,fanout:bool});
-record!(Handler030 {address:Address030,scope:Address030,local:bool,flow:bool,joins:Vec<HandlerJoin030>});
-record!(HandlerJoin030 {
-    join: Address030,
-    branch: String
-});
+record!(#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+Route030 {source:Address030,kind:String,key:Option<String>,declaration_json:String,targets:Vec<Target030>,inherited:bool});
+record!(#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+Join030 {address:Address030,scope:Address030,origin:Address030,branches:Vec<Branch030>,mode:String,failures:String,max_failures_json:Option<String>,quorum_count_json:Option<String>,accept:Vec<String>,remaining:String});
+record!(#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+Branch030 {name:String,target:Address030,members:Vec<Address030>,fanout:bool});
+record!(#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+Handler030 {address:Address030,scope:Address030,local:bool,flow:bool,joins:Vec<HandlerJoin030>});
+record!(
+    #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+    HandlerJoin030 {
+        join: Address030,
+        branch: String
+    }
+);
 
-record!(FlowIdentity030 {
-    system_start_id: String,
-    flow_invocation_id: String,
-    snapshot_id: String,
-    epoch: String
-});
+record!(
+    #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+    FlowIdentity030 {
+        system_start_id: String,
+        flow_invocation_id: String,
+        snapshot_id: String,
+        epoch: String
+    }
+);
 record!(WorkRef030 {activation_id:String,start_effect_id:String,agent_instance_id:Option<String>});
 record!(RouteRef030 {source:Address030,kind:String,key:Option<String>});
 record!(Producer030 {activation_id:String,step:Option<Address030>,kind:String,input_json:String,message_json:Option<String>,item_json:Option<String>,output_json:String});
@@ -249,7 +268,8 @@ pub struct FlowEvent030 {
     pub expected_revision: String,
     pub kind: FlowEventKind030,
 }
-record!(FlowReceipt030 {event_id:String,revision:String,effect_ids:Vec<String>});
+record!(#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+FlowReceipt030 {event_id:String,revision:String,effect_ids:Vec<String>});
 record!(EventRecord030 {
     event_json: String,
     receipt: FlowReceipt030

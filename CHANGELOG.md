@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+- Rust integration API migration. `Engine::compile_document` and its
+  harness-aware counterpart take a `CompileRegistry`. Use the corresponding
+  `compile_document_json*` method to pass existing encoded registry input.
+  Read `Compilation::report` instead of decoding `result_json`.
+  `Host::preflight*` returns a `PreflightReport`, and `PreflightError`
+  exposes both the original failure and any compiler report. Use fields on
+  `RunRecord` and `RunInventoryEntry` for `Host::runs` and `runs_page`.
+  `Engine::submit_person` and `Host::submit_person` return
+  `HumanSubmissionReceipt`. Read `.receipt` for the previous string.
+  Construct a `ProjectPolicyLease` with `ProjectToolPolicy`. Convert an
+  existing tool projection with `ProjectToolPolicy::from(&value)`, which
+  retains the runtime's `readOnly` check. Harness observations now expose
+  typed catalogue entries. For the original Codex module string, call
+  `codex_module().into_string()`.
+- `argentic-host` continues to use its existing JSON-lines protocol.
+  Generate its schema with `argentic-host --schema`. The two integration
+  quick-starts and error codes are in [HOST.md](crates/argentic-runtime/HOST.md).
+- Stdio regression tests compare host output with transcripts captured on main
+  for AgSDL 0.3.0, 0.4.0 and 0.5.0. The schema now checks distinct result shapes
+  and rejects extra reply fields. Rust human answer facts keep their retained
+  JSON bytes, preflight errors identify unsupported editions, and inspect
+  diagnostics name malformed retained events.
 - Shell staging updates the synthetic Git index and objects in place, keeping
   only objects from the current snapshot. Set `shellGit: false` to skip Git
   setup and avoid content hashing on read-only shell roots.

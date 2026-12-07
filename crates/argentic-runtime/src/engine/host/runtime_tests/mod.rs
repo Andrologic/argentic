@@ -195,7 +195,7 @@ impl Fixture {
         };
         let digest = source["sourceSha256"].as_str().unwrap();
         let (harness, agents) = if opened.is_some() {
-            crate::capture::codex_registry(&document, digest, &scope, &observed.into())
+            crate::capture::codex_registry(&document, digest, &scope, &observed.try_into().unwrap())
         } else {
             crate::test_context::codex_registry030(&document, digest, &scope, &observed)
         }

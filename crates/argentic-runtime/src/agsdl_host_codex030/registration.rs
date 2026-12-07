@@ -67,7 +67,12 @@ impl HarnessAdapter030 for CodexAdapter030 {
         scope: &Value,
         observed: &HarnessObservation030,
     ) -> Result<()> {
-        validate_captured_observation(document, scope, &observed.version, &observed.models)
+        validate_captured_observation(
+            document,
+            scope,
+            &observed.version,
+            !observed.models.is_empty(),
+        )
     }
 
     fn executor(&self, context: AgentExecutorContext030<'_>) -> Result<Arc<dyn AgentExecutor030>> {
@@ -104,17 +109,22 @@ pub(crate) fn validate_observation(
         document,
         document_location.as_ref(),
     )?;
-    validate_captured_observation(document, scope, &observed.version, &observed.models)
+    validate_captured_observation(
+        document,
+        scope,
+        &observed.version,
+        !observed.models.is_empty(),
+    )
 }
 
 fn validate_captured_observation(
     document: &Value,
     scope: &Value,
     version: &str,
-    models: &[Value],
+    has_models: bool,
 ) -> Result<()> {
     crate::agsdl_host_content030::qualify_harness_skill_folders(document, scope, "codex")?;
-    if !crate::api::qualified_codex_version(version) || models.is_empty() {
+    if !crate::api::qualified_codex_version(version) || !has_models {
         return Err(failure(
             "CODEX_VERSION_UNQUALIFIED",
             "/agents",
@@ -137,13 +147,13 @@ pub(crate) fn observation(observed: &CodexObservation) -> HarnessObservation030 
     let default = observed
         .models
         .iter()
-        .find(|model| model["isDefault"] == true)
-        .and_then(|model| model["name"].as_str());
-    let models = observed.models.iter().map(|model| json!({"name":model["name"],"efforts":model["efforts"],"defaultEffort":model["defaultEffort"]})).collect::<Vec<_>>();
+        .find(|model| model.is_default == Some(true))
+        .map(|model| model.name.clone());
+    let models = observed.models.iter().map(|model| json!({"name":model.name,"efforts":model.efforts,"defaultEffort":model.default_effort})).collect::<Vec<_>>();
     HarnessObservation030 {
         version: observed.version.clone(),
         models,
-        default_model: default.map(str::to_owned),
+        default_model: default,
         capabilities,
         evidence,
         version_receipt: observed.profile.digest.clone(),
