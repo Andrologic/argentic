@@ -1239,6 +1239,87 @@ async fn responses_forces_submission_and_falls_back() {
 }
 
 #[tokio::test]
+async fn tool_choice_rejection_is_refunded_and_shared_by_model_in_this_session() {
+    for responses in [false, true] {
+        let stop = || {
+            if responses {
+                Protocol::Responses.success()
+            } else {
+                sse(concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"text\"},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                ).into())
+            }
+        };
+        let reject = || {
+            http_error(
+                400,
+                None,
+                r#"{"error":"Invalid tool_choice type: 'object'"}"#,
+            )
+        };
+        let replies = vec![
+            stop(),
+            reject(),
+            stop(), // first work learns to use required
+            stop(),
+            stop(), // same wire model with a different variant
+            stop(),
+            reject(),
+            stop(), // a distinct model starts with named choice
+        ];
+        let mock = if responses {
+            Mock::start(Protocol::Responses, replies).await
+        } else {
+            Mock::start_at("/v1/chat/completions", replies, |url| {
+                Arc::new(ChatCompletions::new("fixture", url, None).unwrap())
+            })
+            .await
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let policy = ReadPolicy::compile(&root, None, Some(Preset::ReadOnly), None, &[]).unwrap();
+        let registry = Arc::new(Registry::new(&[root], policy, json!({"type":"object"})).unwrap());
+        let settings =
+            Settings::resolve(&json!({}), &json!({}), &json!({"maxProviderRequests": 2})).unwrap();
+        let cache = argentic_harness::r#loop::ToolChoiceCache::default();
+        for model in ["fixture/model", "fixture/model#variant", "fixture/other"] {
+            let harness = Harness::new(mock.provider.clone(), registry.clone(), settings.clone())
+                .with_tool_choice_cache(cache.clone());
+            let (_, steer) = tokio::sync::mpsc::channel(1);
+            let report = harness
+                .run(
+                    Work {
+                        model: model.parse().unwrap(),
+                        reasoning_effort: None,
+                        messages: vec![Message::User("Submit a result".into())],
+                        submission_required: true,
+                        max_corrections: 1,
+                    },
+                    &(),
+                    steer,
+                    CancellationToken::new(),
+                )
+                .await;
+            assert!(
+                matches!(report.outcome, Err(Failure::OutputInvalid(_))),
+                "{:?}",
+                report.outcome
+            );
+        }
+        let requests = mock.requests.lock().unwrap();
+        assert_eq!(requests.len(), 8);
+        for index in [1, 6] {
+            assert_eq!(requests[index].1["tool_choice"]["type"], "function");
+        }
+        for index in [2, 4, 7] {
+            assert_eq!(requests[index].1["tool_choice"], "required");
+            assert_eq!(tool_names(&requests[index].1), ["agsdl_submit_result"]);
+        }
+    }
+}
+
+#[tokio::test]
 async fn messages_forces_submission_and_falls_back() {
     let protocol = Protocol::Messages;
     let mut replies = correction_replies(
