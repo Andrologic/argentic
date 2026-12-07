@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, VecDeque},
     time::Duration,
 };
 
@@ -153,35 +153,132 @@ struct Item {
     value: Value,
     arguments: String,
     done: bool,
+    arguments_done: bool,
+}
+
+#[derive(Default)]
+struct TextPart {
+    text: String,
+    refusal: bool,
+    done: bool,
 }
 
 #[derive(Default)]
 struct ResponsesEvents {
     items: BTreeMap<u64, Item>,
-    refusals: BTreeSet<(u64, u64)>,
+    text: BTreeMap<(u64, u64), TextPart>,
+    last_text: Option<(u64, u64)>,
     usage: Option<Usage>,
     finish: Option<Finish>,
 }
 
 impl ResponsesEvents {
-    fn finish_refusal(&mut self, index: (u64, u64), text: &Value, output: &mut VecDeque<Chunk>) {
-        if self.refusals.insert(index) {
-            if let Some(text) = text.as_str().filter(|text| !text.is_empty()) {
-                output.push_back(Chunk::Text(text.to_owned()));
-            }
+    fn text(
+        &mut self,
+        index: (u64, u64),
+        refusal: bool,
+        value: &str,
+        done: bool,
+        output: &mut VecDeque<Chunk>,
+    ) -> Result<(), ProviderError> {
+        let part = self.text.entry(index).or_insert_with(|| TextPart {
+            refusal,
+            ..TextPart::default()
+        });
+        if part.refusal != refusal || (part.done && (!done || part.text != value)) {
+            return Err(invalid("Responses text part changed after completion"));
         }
+        let suffix = if done {
+            value
+                .strip_prefix(&part.text)
+                .ok_or_else(|| invalid("Responses text snapshot disagrees with streamed text"))?
+        } else {
+            value
+        };
+        if !suffix.is_empty() {
+            if self.last_text.is_some_and(|last| last > index) {
+                return Err(invalid("Responses text arrived out of order"));
+            }
+            self.last_text = Some(index);
+            part.text.push_str(suffix);
+            output.push_back(Chunk::Text(suffix.to_owned()));
+        }
+        part.done = done;
+        Ok(())
     }
 
-    fn finish_message(&mut self, index: u64, item: &Value, output: &mut VecDeque<Chunk>) {
-        if item["type"] == "message" {
-            if let Some(content) = item["content"].as_array() {
-                for (part_index, part) in content.iter().enumerate() {
-                    if part["type"] == "refusal" {
-                        self.finish_refusal((index, part_index as u64), &part["refusal"], output);
-                    }
-                }
+    fn finish_item(
+        &mut self,
+        index: u64,
+        mut value: Value,
+        snapshot: bool,
+        output: &mut VecDeque<Chunk>,
+    ) -> Result<(), ProviderError> {
+        let item = self.items.entry(index).or_default();
+        if item.done && !snapshot {
+            return Err(invalid("Duplicate Responses output item completion"));
+        }
+        let kind = wire_str(&value, "type")?;
+        if !item.value.is_null()
+            && ["type", "id", "call_id", "name"]
+                .iter()
+                .any(|&field| !item.value[field].is_null() && item.value[field] != value[field])
+        {
+            return Err(invalid("Responses output item metadata changed"));
+        }
+        if kind == "function_call" {
+            if value["arguments"].is_null() && !snapshot {
+                value["arguments"] = Value::String(item.arguments.clone());
+            }
+            let arguments = wire_str(&value, "arguments")?;
+            if !arguments.starts_with(&item.arguments)
+                || (item.arguments_done && arguments != item.arguments)
+                || (item.done && item.value["arguments"] != arguments)
+            {
+                return Err(invalid(
+                    "Responses tool snapshot disagrees with streamed arguments",
+                ));
             }
         }
+        item.value = value;
+        item.done = true;
+        self.finish_item_text(index, output)
+    }
+
+    fn finish_item_text(
+        &mut self,
+        index: u64,
+        output: &mut VecDeque<Chunk>,
+    ) -> Result<(), ProviderError> {
+        let item = &self.items[&index].value;
+        let mut parts = BTreeMap::new();
+        if item["type"] == "message" {
+            let content = item["content"]
+                .as_array()
+                .ok_or_else(|| invalid("Missing Responses message content"))?;
+            for (part_index, part) in content.iter().enumerate() {
+                let (refusal, field) = match wire_str(part, "type")? {
+                    "refusal" => (true, "refusal"),
+                    "output_text" => (false, "text"),
+                    _ => continue,
+                };
+                parts.insert(
+                    part_index as u64,
+                    (refusal, wire_str(part, field)?.to_owned()),
+                );
+            }
+        }
+        if self
+            .text
+            .range((index, 0)..=(index, u64::MAX))
+            .any(|((_, part), _)| !parts.contains_key(part))
+        {
+            return Err(invalid("Responses snapshot omitted a streamed text part"));
+        }
+        for (part, (refusal, value)) in parts {
+            self.text((index, part), refusal, &value, true, output)?;
+        }
+        Ok(())
     }
 }
 
@@ -201,7 +298,7 @@ impl Events for ResponsesEvents {
                     Item {
                         value,
                         arguments,
-                        done: false,
+                        ..Item::default()
                     },
                 );
             }
@@ -212,50 +309,43 @@ impl Events for ResponsesEvents {
                     .filter(|item| !item.done && item.value["type"] == "function_call")
                     .ok_or_else(|| invalid("Responses function call item is not open"))?;
                 if event["type"] == "response.function_call_arguments.delta" {
+                    if item.arguments_done {
+                        return Err(invalid("Responses arguments arrived after completion").into());
+                    }
                     item.arguments.push_str(wire_str(&event, "delta")?);
                 } else {
-                    item.arguments = wire_str(&event, "arguments")?.to_owned();
+                    let arguments = wire_str(&event, "arguments")?;
+                    if !arguments.starts_with(&item.arguments)
+                        || (item.arguments_done && arguments != item.arguments)
+                    {
+                        return Err(invalid("Responses function arguments changed").into());
+                    }
+                    item.arguments = arguments.to_owned();
+                    item.arguments_done = true;
                 }
             }
             "response.output_item.done" => {
                 let index = wire_index(&event, "output_index")?;
-                self.finish_message(index, &event["item"], output);
-                let item = self.items.entry(index).or_default();
-                if item.done {
-                    return Err(invalid("Duplicate Responses output item completion").into());
-                }
-                let mut value = event["item"].take();
-                if !item.value.is_null()
-                    && (item.value["type"] == "function_call" || value["type"] == "function_call")
-                    && ["type", "id", "call_id", "name"]
-                        .iter()
-                        .any(|&field| item.value[field] != value[field])
-                {
-                    return Err(invalid("Responses function call metadata changed").into());
-                }
-                if value["type"] == "function_call" && value["arguments"].is_null() {
-                    value["arguments"] = Value::String(std::mem::take(&mut item.arguments));
-                }
-                item.value = value;
-                item.done = true;
+                self.finish_item(index, event["item"].take(), false, output)?;
             }
-            "response.output_text.delta" => {
-                output.push_back(Chunk::Text(wire_str(&event, "delta")?.to_owned()));
-            }
-            "response.refusal.delta" | "response.refusal.done" => {
+            kind @ ("response.output_text.delta"
+            | "response.output_text.done"
+            | "response.refusal.delta"
+            | "response.refusal.done") => {
                 let index = (
                     wire_index(&event, "output_index")?,
                     wire_index(&event, "content_index")?,
                 );
-                if event["type"] == "response.refusal.delta" {
-                    let delta = wire_str(&event, "delta")?;
-                    if !delta.is_empty() {
-                        self.refusals.insert(index);
-                        output.push_back(Chunk::Text(delta.to_owned()));
-                    }
+                let refusal = kind.starts_with("response.refusal");
+                let done = kind.ends_with(".done");
+                let field = if !done {
+                    "delta"
+                } else if refusal {
+                    "refusal"
                 } else {
-                    self.finish_refusal(index, &event["refusal"], output);
-                }
+                    "text"
+                };
+                self.text(index, refusal, wire_str(&event, field)?, done, output)?;
             }
             "response.reasoning_summary_text.delta" => {
                 output.push_back(Chunk::Reasoning(wire_str(&event, "delta")?.to_owned()));
@@ -266,16 +356,27 @@ impl Events for ResponsesEvents {
                     return Err(invalid("Missing terminal Responses object").into());
                 }
                 self.usage = parse_usage(&response["usage"]);
-                self.finish = Some(if event["type"] == "response.completed" {
-                    if let Some(items) = response["output"].as_array() {
-                        for (index, item) in items.iter().enumerate() {
-                            self.finish_message(index as u64, item, output);
-                        }
+                if let Some(snapshot) = response.get("output") {
+                    let items = snapshot
+                        .as_array()
+                        .ok_or_else(|| invalid("Invalid terminal Responses output"))?;
+                    let count = items.len() as u64;
+                    if self.items.keys().any(|&index| index >= count)
+                        || self.text.keys().any(|&(index, _)| index >= count)
+                    {
+                        return Err(
+                            invalid("Responses terminal output omitted a streamed item").into()
+                        );
                     }
-                    if self.refusals.is_empty() {
-                        Finish::Stop
-                    } else {
+                    for (index, item) in items.iter().enumerate() {
+                        self.finish_item(index as u64, item.clone(), true, output)?;
+                    }
+                }
+                self.finish = Some(if event["type"] == "response.completed" {
+                    if self.text.values().any(|part| part.refusal) {
                         Finish::Filtered
+                    } else {
+                        Finish::Stop
                     }
                 } else {
                     match response["incomplete_details"]["reason"].as_str() {
@@ -395,6 +496,76 @@ mod tests {
                 })
             }
         );
+    }
+
+    #[test]
+    fn terminal_snapshot_recovers_text_and_calls_once() {
+        let added = json!({
+            "type":"response.output_item.added", "output_index":0,
+            "item":{"type":"message","id":"msg","content":[]}
+        });
+        let delta = json!({
+            "type":"response.output_text.delta", "output_index":0, "content_index":0,
+            "delta":"Hel"
+        });
+        let done = json!({
+            "type":"response.output_text.done", "output_index":0, "content_index":0,
+            "text":"Hello"
+        });
+        let terminal = json!({
+            "type":"response.completed", "response":{"output":[
+                {"type":"message","id":"msg","content":[{"type":"output_text","text":"Hello"}]},
+                {"type":"function_call","id":"fc","call_id":"call_1","name":"read","arguments":"{}"}
+            ]}
+        });
+        for (events, text) in [
+            (vec![&terminal], vec!["Hello"]),
+            (vec![&added, &delta, &terminal], vec!["Hel", "lo"]),
+            (vec![&added, &delta, &done, &terminal], vec!["Hel", "lo"]),
+        ] {
+            let stream: String = events
+                .iter()
+                .map(|event| format!("data: {event}\n\n"))
+                .collect();
+            let chunks = check_decoding_across_partitions::<ResponsesEvents>(stream.as_bytes());
+            assert_eq!(
+                chunks[..text.len()],
+                text.into_iter()
+                    .map(|part| Chunk::Text(part.into()))
+                    .collect::<Vec<_>>()
+            );
+            assert!(
+                matches!(&chunks[chunks.len()-3], Chunk::ToolCall(call) if call.id == "call_1")
+            );
+            assert!(matches!(&chunks[chunks.len() - 2], Chunk::Replay(_)));
+            assert!(matches!(
+                &chunks[chunks.len() - 1],
+                Chunk::End {
+                    finish: Finish::ToolCalls,
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[test]
+    fn terminal_snapshot_rejects_omitted_and_changed_text() {
+        let delta = json!({
+            "type":"response.output_text.delta", "output_index":0, "content_index":0, "delta":"Hello"
+        });
+        for parts in [json!([]), json!([{"type":"output_text","text":"Goodbye"}])] {
+            let terminal = json!({
+                "type":"response.completed",
+                "response":{"output":[{"type":"message","content":parts}]}
+            });
+            let mut events = ResponsesEvents::default();
+            let mut chunks = VecDeque::new();
+            assert!(events.frame(&delta.to_string(), &mut chunks).is_ok());
+            assert!(matches!(
+                events.frame(&terminal.to_string(), &mut chunks),
+                Err(DecodeError::Public(ProviderError::Invalid(_)))
+            ));
+        }
     }
 
     #[test]
