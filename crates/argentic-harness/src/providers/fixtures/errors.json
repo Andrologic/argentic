@@ -1,0 +1,57 @@
+[
+  {
+    "name": "OpenAI context code alongside an unrelated diagnostic",
+    "class": "context",
+    "body": {"error": {"message": "Request cannot be served for [model].", "type": "invalid_request_error", "param": "messages", "code": "context_length_exceeded"}}
+  },
+  {
+    "name": "OpenAI rejected effort even when the value names another field",
+    "class": "effort",
+    "body": {"error": {"message": "Invalid value: 'tool_choice'.", "type": "invalid_request_error", "param": "reasoning_effort", "code": "unsupported_value"}}
+  },
+  {
+    "name": "OpenAI unrelated invalid parameter",
+    "class": "other",
+    "body": {"error": {"message": "Unsupported tool_choice example: [value]", "type": "invalid_request_error", "param": "response_format", "code": "invalid_value"}}
+  },
+  {
+    "name": "vLLM named output parameter with context arithmetic",
+    "class": "context",
+    "window": 8192,
+    "input": 500,
+    "body": {"object": "error", "type": "BadRequestError", "param": "max_completion_tokens", "message": "'max_completion_tokens' is too large: 16384. This model's maximum context length is 8192 tokens and your request has 500 input tokens (16384 > 8192 - 500).", "code": 400}
+  },
+  {
+    "name": "Compatible endpoint with a structured output ceiling",
+    "class": "output",
+    "limit": 2048,
+    "body": {"error": {"type": "invalid_request_error", "code": "output_token_limit_exceeded", "param": "max_tokens", "limit": 2048, "message": "See provider limits for [model]."}}
+  },
+  {
+    "name": "llama.cpp structured input and context counts",
+    "class": "context",
+    "window": 4096,
+    "input": 5050,
+    "body": {"error": {"code": 400, "type": "exceed_context_size_error", "message": "[prompt] exceeds the available context size", "n_prompt_tokens": 5050, "n_ctx": 4096}}
+  },
+  {
+    "name": "LM Studio embedded engine status",
+    "class": "transient_engine",
+    "body": {"error": {"message": "Engine protocol predict stream returned an error: {\"code\":503,\"message\":\"[redacted]\"}"}}
+  },
+  {
+    "name": "Ollama flat context message",
+    "class": "context",
+    "body": {"error": "input after truncation exceeds maximum context length"}
+  },
+  {
+    "name": "Ollama OpenAI-compatible bad request with unrelated wording",
+    "class": "other",
+    "body": {"error": {"message": "model '[model]' not found", "type": "invalid_request_error", "param": null, "code": null}}
+  },
+  {
+    "name": "Compatible endpoint rejects a named tool selection",
+    "class": "tool_choice",
+    "body": {"error": {"message": "[redacted]", "param": "tool_choice", "code": "unsupported_value"}}
+  }
+]
