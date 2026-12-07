@@ -861,6 +861,7 @@ exec /bin/sleep 60
         .stdout(Stdio::piped());
     let mut process = ContainedBackgroundProcess::spawn(command).unwrap();
     let stdin = process.take_stdin().unwrap();
+    // SAFETY: stdin owns an open pipe fd, and F_SETPIPE_SZ takes the new integer capacity.
     let capacity = unsafe { libc::fcntl(stdin.as_raw_fd(), libc::F_SETPIPE_SZ, 4096) };
     assert!(capacity > 0 && capacity < 256 * 1024);
     let mut client = Client::new(stdin, process.take_stdout().unwrap());

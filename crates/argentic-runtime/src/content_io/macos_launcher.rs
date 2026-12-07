@@ -42,6 +42,7 @@ unsafe extern "C" {
 }
 
 pub fn available() -> bool {
+    // SAFETY: The Swift availability probe takes no arguments and returns an integer flag.
     unsafe { agsdl_content_macos_available() == 1 }
 }
 
@@ -50,9 +51,12 @@ const SA_NOCLDWAIT: libc::c_int = 0x0020;
 
 pub(super) fn require_child_exit_status() -> io::Result<()> {
     let mut action = std::mem::MaybeUninit::<libc::sigaction>::uninit();
+    // SAFETY: A null input leaves the disposition unchanged. action is writable storage for the
+    // current one.
     if unsafe { libc::sigaction(libc::SIGCHLD, std::ptr::null(), action.as_mut_ptr()) } != 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: sigaction succeeded and initialized action.
     let action = unsafe { action.assume_init() };
     if action.sa_sigaction == libc::SIG_IGN || action.sa_flags & SA_NOCLDWAIT != 0 {
         return Err(io::Error::new(
@@ -69,6 +73,8 @@ fn macos_initialize_rejects_auto_reaping_sigchld() {
     const CHILD_CASE: &str = "ARGENTIC_TEST_SIGCHLD_DISPOSITION";
     if let Ok(case) = std::env::var(CHILD_CASE) {
         // Mutate the process-wide disposition only in the isolated subprocess.
+        // SAFETY: The Darwin sigaction structure can start zeroed. The handler and mask are set
+        // before use.
         let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
         action.sa_sigaction = if case == "ignore" {
             libc::SIG_IGN
@@ -78,6 +84,7 @@ fn macos_initialize_rejects_auto_reaping_sigchld() {
         if case == "no-child-wait" {
             action.sa_flags = SA_NOCLDWAIT;
         }
+        // SAFETY: action is live and its mask and handler are initialized before installing it.
         unsafe {
             assert_eq!(libc::sigemptyset(&mut action.sa_mask), 0);
             assert_eq!(
@@ -124,6 +131,7 @@ pub fn arm_image_swap(target: &Path, replacement: &Path) -> io::Result<()> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Invalid QA target"))?;
     let replacement = CString::new(replacement.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Invalid QA replacement"))?;
+    // SAFETY: Both arguments are live NUL-terminated C paths used during the QA call.
     if unsafe { agsdl_content_macos_qa_arm_swap(target.as_ptr(), replacement.as_ptr()) } != 0 {
         return Err(io::Error::other("Cannot arm QA image substitution"));
     }
@@ -157,6 +165,8 @@ impl Launch {
         let mut pid = -1;
         let mut output = -1;
         let mut control = -1;
+        // SAFETY: The C strings stay live for the launch. The writable outputs each point to a
+        // correctly sized integer.
         let code = unsafe {
             agsdl_content_macos_launch(
                 executable.as_ptr(),
@@ -174,7 +184,11 @@ impl Launch {
         }
         // Own whatever was returned first so an invalid answer cannot leak a
         // valid descriptor or child.
+        // SAFETY: The shim transfers ownership of each nonnegative output fd and returns -1
+        // otherwise.
         let output = (output >= 0).then(|| unsafe { OwnedFd::from_raw_fd(output) });
+        // SAFETY: The shim transfers ownership of the nonnegative control fd separately from
+        // output.
         let control = (control >= 0).then(|| unsafe { OwnedFd::from_raw_fd(control) });
         match (pid > 0, output) {
             (true, Some(output)) if control.is_some() => Ok(Self {
@@ -203,6 +217,7 @@ impl Launch {
         self.control.take();
         #[cfg(all(feature = "agsdl-content-qa", debug_assertions))]
         if let Some(fd) = control_fd {
+            // SAFETY: The control OwnedFd remains alive while F_GETFD checks its flags.
             let after = unsafe { libc::fcntl(fd, libc::F_GETFD) };
             crate::agsdl_host_diagnostics030::report(format_args!(
                 "content QA: closed control fd {fd}; fcntl after={after}"
@@ -218,6 +233,8 @@ impl Launch {
         let started = Instant::now();
         loop {
             let mut status = 0;
+            // SAFETY: The shim returned the child PID and status is writable storage for one wait
+            // result.
             match unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) } {
                 -1 => {
                     let error = io::Error::last_os_error();
@@ -268,8 +285,10 @@ impl Drop for Launch {
 
 /// Kill an owned, unreaped child and wait for it.
 fn reap(pid: libc::pid_t) {
+    // SAFETY: pid names an unreaped child owned by the launcher.
     unsafe { libc::kill(pid, libc::SIGKILL) };
     let mut status = 0;
+    // SAFETY: The child PID remains reserved until waitpid reaps it. status is writable.
     while unsafe { libc::waitpid(pid, &mut status, 0) } == -1
         && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
     {}
@@ -305,7 +324,9 @@ pub fn read_supervised(
     let mut eof = false;
     let deadline = Instant::now() + Duration::from_secs(30);
     let fd = launch.output.as_raw_fd();
+    // SAFETY: The output OwnedFd stays open and F_GETFL takes no additional argument.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    // SAFETY: F_SETFL takes integer flags and the output OwnedFd stays open.
     if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
         failure = Some(io::Error::last_os_error());
     }
@@ -337,6 +358,8 @@ pub fn read_supervised(
         }
         if failure.is_none() && !eof {
             let mut buffer = [0u8; 8192];
+            // SAFETY: buffer is writable for its whole length and the output fd is kept alive by
+            // the launcher.
             let count = unsafe { libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len()) };
             if count > 0 {
                 made_progress = true;

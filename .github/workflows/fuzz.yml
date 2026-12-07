@@ -2,6 +2,8 @@ name: Argentic core fuzz
 
 on:
   workflow_dispatch:
+  schedule:
+    - cron: "23 3 * * 1"
 
 permissions:
   contents: read
@@ -34,8 +36,10 @@ jobs:
         run: cargo install cargo-fuzz --version 0.13.2 --locked
       - name: Run bounded fuzz targets
         run: |
+          status=0
           for target in json_codec document_validation graph_compile; do
             mkdir -p "fuzz/corpus/$target"
             cargo fuzz run --codegen-units 8 "$target" "fuzz/corpus/$target" "fuzz/seeds/$target" -- \
-              -max_total_time=60 -max_len=8192
+              -max_total_time=60 -max_len=8192 || status=1
           done
+          exit "$status"

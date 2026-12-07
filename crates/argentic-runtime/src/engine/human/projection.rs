@@ -104,6 +104,8 @@ pub(crate) async fn read(
         BTreeSet::new()
     };
     let (total, version) = inventory_version(&mut tx, system, invocation).await?;
+    #[cfg(test)]
+    host.flow030().operator_test_yield("humans.inventory").await;
     let facts = serde_json::to_vec(&(
         snapshot,
         clock_revision,

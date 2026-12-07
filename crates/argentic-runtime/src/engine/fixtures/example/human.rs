@@ -52,6 +52,7 @@ pub(super) async fn submit_scripted_human030(
         .submit(
             host,
             crate::engine::human::HumanSubmission030 {
+                key: None,
                 scope: crate::persistence::public030::HumanScope030 {
                     source: capture.source,
                     system_start_id: capture.identity.system_start_id,

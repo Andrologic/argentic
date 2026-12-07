@@ -234,6 +234,7 @@ async fn submit_yes(f: &Fixture) {
         .submit_person(
             &f.pool,
             crate::api::HumanSubmission {
+                answer_id: None,
                 scope: crate::persistence::public030::HumanScope030 {
                     system_start_id: f.identity.system_start_id.clone(),
                     source,

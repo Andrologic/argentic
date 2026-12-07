@@ -63,6 +63,10 @@ tokio = { version = "1", features = ["test-util"] }
 [build-dependencies]
 serde_json = "1"
 
+[[bin]]
+name = "argentic-host"
+path = "src/bin/argentic-host.rs"
+
 [[test]]
 name = "approval_boundary"
 required-features = ["dev-support"]

@@ -11,7 +11,20 @@
   limit. Repeated tool exchanges prompt the agent sooner, and recognizable
   textual tool calls get one retry.
   The native prompt includes a bounded listing of visible workspace entries.
-
+- Standalone storage upgrades to `standalone-011` through a transactional
+  migration ledger with SHA-256 checksums. Existing `post-042` engine data
+  stays in place. A retained Stop that fails correlation is quarantined and
+  reported without blocking other runs.
+- Install the standalone JSON-lines host with `cargo install --path
+  crates/argentic-runtime`. Disconnect drainage attempts are bounded.
+  A final `DRAIN_FAILED` error exits with a nonzero status.
+- Human submissions accept a run-scoped `answerId` and replay the same
+  receipt after reconnecting. Rust struct literals for `HumanSubmission`
+  supply `answer_id: None` to keep the previous behavior.
+- In-memory SQLite pools use database-level locking to keep human request
+  reads consistent while another connection writes.
+- Run the core fuzz targets weekly and on demand. The runtime denies
+  undocumented unsafe blocks in Clippy.
 - Organize the Codex executor under `engine/executors/codex`, with separate
   modules for session setup, turn handling, steer receipts and work context.
 
