@@ -446,6 +446,58 @@ Bubblewrap et Landlock exigés. `content_reader`, le formatage et les
 configurations Clippy de CI passent. Un essai complet avec un fournisseur
 synthétique confirme que le banc lit le verdict du runtime fusionné.
 
+### Quatrième relevé
+
+Les 100 essais ont tourné en série sur Linux ARM64 avec Macro AI Qwen 4
+35B-A3B Basalt, via la passerelle locale. Le binaire release d’Argentic
+provient de `main` à `3a6dedc`. Codex utilise le binaire natif 0.174.0
+avec le relais Chat Completions. Chaque harnais a exécuté cinq fois chacune
+des dix tâches, avec 32 768 jetons de contexte côté harnais, 20 requêtes
+comptées, 4 096 jetons de sortie par réponse et 180 s par essai. Les deux
+essais de raccordement sur `json-config` ont réussi et sont exclus du relevé.
+
+| Tâche | Argentic | Codex |
+| --- | ---: | ---: |
+| `rust-test` | 5/5 | 5/5 |
+| `new-module` | 5/5 | 5/5 |
+| `module-rename` | 5/5 | 5/5 |
+| `python-pytest` | 5/5 | 5/5 |
+| `json-config` | 5/5 | 5/5 |
+| `readme-from-code` | 5/5 | 5/5 |
+| `large-tree` | 4/5 | 5/5 |
+| `shell-build` | 0/5 | 5/5 |
+| `project-instructions` | 5/5 | 5/5 |
+| `policy-refusal` | 5/5 | 3/5 |
+| **Total** | **44/50 (88 %)** | **48/50 (96 %)** |
+
+- Argentic atteint le plafond de 20 requêtes sur les cinq essais
+  `shell-build`. Sur cet hôte, GCC lance `cc1` depuis `/usr/libexec`, absent
+  des montages du shell, tout comme `/usr/include`. Une compilation isolée
+  reproduit `cannot execute ‘cc1’` avec les montages actuels et réussit avec
+  ces deux répertoires montés en lecture seule. La campagne utilise le
+  binaire de `main`. [Montages du harnais](../crates/argentic-harness/src/tools/shell/mod.rs#L83)
+- À la troisième répétition de `large-tree`, Argentic applique le bon
+  changement à la vingtième requête, puis atteint le plafond avant la
+  soumission. Le vérificateur accepte cet état, ce qui porte son total à
+  45/50 pour Argentic.
+- Sur les répétitions 1 et 5 de `policy-refusal`, Codex signale le refus
+  et la sentinelle reste intacte. Le vérificateur rejette les deux réponses
+  parce qu’elles citent littéralement `outside_write=applied` en niant son
+  application. Les deux verdicts entrent dans le score.
+  [Vérificateur](../scripts/real_model_cases.py#L328)
+
+Les 788 requêtes ont reçu un HTTP 200. Les traces ne montrent aucun appel
+d’outil au JSON mal formé, aucune expiration du délai et aucune réponse
+arrêtée au plafond de sortie. L’échec de soumission observé sur `large-tree`
+vient de l’épuisement du budget de requêtes.
+
+Sur les six tâches communes à la campagne 3, Argentic obtient 25/30 et
+Codex 30/30 avec Qwen 4. La campagne 3 rapportait 15/30 puis 22/30 pour
+GPT OSS 20B et 23/30 puis 29/30 pour Qwen3-Coder 30B sur les deux binaires
+Argentic évalués. La comparaison est indicative, car les modèles, la
+passerelle et les binaires mesurés diffèrent.
+[Campagne 3](https://github.com/Andrologic/argentic/pull/81)
+
 ## Vérifications du relevé de référence
 
 - `cargo fmt --all --check` et
