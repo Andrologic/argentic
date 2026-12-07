@@ -1202,11 +1202,41 @@ independently retained digest and receipt. The reducer still reads and writes
 the current operational state, whose size depends on the activations, paths,
 and other facts the flow retains.
 
-Earlier hosts reject the added schema objects. Back up the private data
-directory before upgrading if you need to run an earlier host. Restore that
-backup to roll back after a flow has moved its inline events or a new clock
-has used the checkpoint format. Dropping the new tables after writes in the
-new formats would discard the evidence required for replay.
+Earlier hosts reject the added schema objects, and opening a directory with
+this host adds them even when nothing is written in the new formats. Back up
+the private data directory before upgrading if you need to run an earlier
+host. Restore that backup to roll back after a flow has moved its inline
+events or a new clock has used the checkpoint format: dropping the new tables
+after such writes would discard the evidence required for replay.
+
+### Roll back journal tables
+
+If no write used the new formats, stop the host and check that both counts
+are zero:
+
+```sql
+SELECT (SELECT COUNT(*) FROM engine_flow030_event_records_v1),
+       (SELECT COUNT(*) FROM engine_flow030_clock_deltas_v1);
+```
+
+Then remove the added objects in one transaction. Any other result means
+the directory must be restored from its backup instead.
+
+```sql
+BEGIN IMMEDIATE;
+DROP TRIGGER IF EXISTS engine_flow030_event_record_v1_immutable;
+DROP TRIGGER IF EXISTS engine_flow030_event_record_v1_retained;
+DROP TRIGGER IF EXISTS engine_flow030_clock_delta_v1_immutable;
+DROP TRIGGER IF EXISTS engine_flow030_clock_delta_v1_retained;
+DROP INDEX IF EXISTS engine_flow030_diagnostics_v1;
+DROP INDEX IF EXISTS engine_flow030_live_clock_works_v1;
+DROP INDEX IF EXISTS engine_flow030_live_clock_requests_v1;
+DROP INDEX IF EXISTS engine_flow030_clock_answers_v1;
+DROP TABLE IF EXISTS engine_flow030_event_records_v1;
+DROP TABLE IF EXISTS engine_flow030_clock_checkpoints_v1;
+DROP TABLE IF EXISTS engine_flow030_clock_deltas_v1;
+COMMIT;
+```
 
 ## Observation benchmark
 

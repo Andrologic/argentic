@@ -414,6 +414,17 @@ async fn validate_existing(connection: &mut SqliteConnection) -> Result<(), sqlx
 }
 
 #[cfg(test)]
+pub(crate) fn journal_rollback_sql() -> &'static str {
+    let (_, section) = include_str!("../HOST.md")
+        .split_once("### Roll back journal tables")
+        .unwrap();
+    // The section has the check query first, then the rollback script.
+    let sql = section.split("```sql").nth(2).unwrap();
+    let sql = sql.trim_start_matches(['\r', '\n']);
+    sql.split_once("```").unwrap().0
+}
+
+#[cfg(test)]
 pub(crate) fn human_observation_rollback_sql() -> &'static str {
     let (_, section) = include_str!("../HOST.md")
         .split_once("### Roll back human observation indexes")
@@ -427,6 +438,56 @@ pub(crate) fn human_observation_rollback_sql() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn journal_rollback_script_removes_only_the_added_objects() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("engine.sqlite");
+        let pool = create_file(&path).await.unwrap();
+        let schema_names = "SELECT name FROM sqlite_schema ORDER BY name";
+        let added = [
+            "engine_flow030_event_records_v1",
+            "engine_flow030_clock_checkpoints_v1",
+            "engine_flow030_clock_deltas_v1",
+        ];
+        let before: Vec<String> = sqlx::query_scalar(schema_names)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert!(added
+            .iter()
+            .all(|name| before.iter().any(|seen| seen == name)));
+        let unused: (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM engine_flow030_event_records_v1),
+                    (SELECT COUNT(*) FROM engine_flow030_clock_deltas_v1)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(unused, (0, 0));
+        sqlx::raw_sql(journal_rollback_sql())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let after: Vec<String> = sqlx::query_scalar(schema_names)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        let removed: Vec<&String> = before.iter().filter(|name| !after.contains(name)).collect();
+        assert!(
+            removed.iter().all(|name| name.contains("_v1")),
+            "{removed:?}"
+        );
+        assert!(after.iter().all(|name| !name.ends_with("_v1")), "{after:?}");
+        pool.close().await;
+        // This host recreates the objects when it opens the directory again.
+        let pool = open_file(&path).await.unwrap();
+        let reopened: Vec<String> = sqlx::query_scalar(schema_names)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(reopened, before);
+    }
 
     #[tokio::test]
     async fn human_observation_upgrade_counts_existing_requests_and_reopens() {
