@@ -509,19 +509,38 @@ async fn search_bounds_large_ignore_sets_and_matching_work() {
     for i in 0..1000 {
         std::fs::write(folder.join(format!("a{i}abcdefgh-candidate.rs")), "").unwrap();
     }
+    // Exhaust the work budget on a fast matcher as well.
+    for i in 0..8000 {
+        std::fs::write(folder.join(format!("visible-{i}.txt")), "").unwrap();
+    }
     let registry = registry(root, &[]);
     let start = std::time::Instant::now();
     let page = tool(&registry, "glob", json!({"pattern":"**/*.rs"}))
         .await
         .unwrap();
     assert!(
-        page.text.contains("2 ignore rule file(s) skipped"),
+        page.text
+            .contains("Ignore rules not applied for \".ignore\"")
+            && page
+                .text
+                .contains(&format!("\"{}/.ignore\"", ["subdirectory"; 5].join("/")))
+            && page
+                .text
+                .contains("(2 files skipped). Results may include ignored files."),
         "{}",
         page.text
     );
-    // On a faster build the scan can finish within the matching budget.
-    assert!(!page.text.contains("candidate.rs"), "{}", page.text);
+    assert!(
+        page.text
+            .contains("ignore rule matching work budget reached")
+            || page
+                .text
+                .contains("5-second ignore rule matching backstop reached"),
+        "{}",
+        page.text
+    );
     let elapsed = start.elapsed();
+    eprintln!("Bounded ignore scan: {elapsed:?}");
     assert!(elapsed < std::time::Duration::from_secs(8), "{elapsed:?}");
 }
 
@@ -593,6 +612,14 @@ async fn glob_and_grep_accept_literal_bracket_paths_and_escapes() {
         );
         assert!(page.text.contains("on Windows"));
     }
+    for (name, args) in [
+        ("glob", json!({"pattern":"src/{foo.ts"})),
+        ("grep", json!({"pattern":"text","include":"src/{foo.ts"})),
+    ] {
+        let error = tool(&registry, name, args).await.unwrap_err();
+        assert!(error.contains("unclosed `{` in pattern"), "{error}");
+        assert!(error.contains("on Windows"), "{error}");
+    }
 }
 
 #[tokio::test]
@@ -619,6 +646,9 @@ async fn search_filters_a_package_admitted_without_its_repository() {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
     }
+    for path in ["z-cache/__pycache__", "zz-cache/__pycache__"] {
+        std::fs::create_dir_all(root.join(path)).unwrap();
+    }
     let registry = registry(&root, &[]);
     for (name, pattern, expected) in [
         ("glob", "**/*.ts", "dist/index.ts\nsrc/index.ts\n"),
@@ -634,7 +664,17 @@ async fn search_filters_a_package_admitted_without_its_repository() {
         assert!(page.text.starts_with(expected), "{}", page.text);
         assert!(page
             .text
-            .contains("Skipped 4 dependency or cache directories"));
+            .contains("Skipped 6 dependency or cache directories"));
+        for path in [
+            ".venv",
+            "node_modules",
+            "src/__pycache__",
+            "target",
+            "z-cache/__pycache__",
+        ] {
+            assert!(page.text.contains(&format!("\"{path}\"")), "{}", page.text);
+        }
+        assert!(!page.text.contains("zz-cache/__pycache__"), "{}", page.text);
         assert!(page.text.contains("include_ignored"));
         let all = tool(
             &registry,
@@ -671,7 +711,7 @@ async fn search_filters_a_package_admitted_without_its_repository() {
 }
 
 #[tokio::test]
-async fn glob_keeps_all_results_with_a_typical_ignore_file() {
+async fn glob_pages_through_a_monorepo_with_sibling_ignore_files() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     std::fs::create_dir(root.join(".git")).unwrap();
@@ -689,45 +729,52 @@ async fn glob_keeps_all_results_with_a_typical_ignore_file() {
         parts/ sdist/ var/ wheels/ share/python-wheels/ *.egg-info/ .installed.cfg *.egg \
         MANIFEST .pytest_cache/ .mypy_cache/ .ruff_cache/ .ipynb_checkpoints/ .venv/ venv/ \
         /target/ **/*.rs.bk *.pdb .idea/ .vscode/ *.swp *.swo .DS_Store Thumbs.db Desktop.ini";
-    std::fs::write(
-        root.join(".gitignore"),
-        rules.split_whitespace().collect::<Vec<_>>().join("\n"),
-    )
-    .unwrap();
-    for package in 0..25 {
+    let rules = rules.split_whitespace().collect::<Vec<_>>().join("\n");
+    std::fs::write(root.join(".gitignore"), &rules).unwrap();
+    for package in 0..16 {
+        let package = root.join(format!("packages/package-{package:02}"));
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(
+            package.join(".gitignore"),
+            format!("{rules}\nignored.tsx\n"),
+        )
+        .unwrap();
+        std::fs::write(package.join("ignored.tsx"), "").unwrap();
         for feature in 0..10 {
-            let folder = root.join(format!(
-                "packages/package-{package}/src/components/feature-{feature}"
-            ));
+            let folder = package.join(format!("src/components/feature-{feature}"));
             std::fs::create_dir_all(&folder).unwrap();
-            for component in 0..20 {
-                std::fs::write(folder.join(format!("Component{component}.test.tsx")), "").unwrap();
+            for component in 0..110 {
+                std::fs::write(folder.join(format!("Component{component:03}.test.tsx")), "")
+                    .unwrap();
             }
         }
     }
     let registry = registry(root, &[]);
-    let mut found = 0;
-    let mut cursor = None;
-    loop {
-        let page = tool(
-            &registry,
-            "glob",
-            json!({"pattern":"**/*.tsx","cursor":cursor}),
-        )
+    let start = std::time::Instant::now();
+    let first = tool(&registry, "glob", json!({"pattern":"**/*.tsx","limit":1}))
         .await
         .unwrap();
-        assert!(!page.text.contains("Search truncated"), "{}", page.text);
-        found += page
-            .text
-            .lines()
-            .filter(|line| line.ends_with(".tsx"))
-            .count();
-        cursor = page.next_cursor;
-        if cursor.is_none() {
-            break;
-        }
-    }
-    assert_eq!(found, 5000);
+    let first_elapsed = start.elapsed();
+    let start = std::time::Instant::now();
+    let second = tool(
+        &registry,
+        "glob",
+        json!({"pattern":"**/*.tsx","limit":1,"cursor":first.next_cursor.unwrap()}),
+    )
+    .await
+    .unwrap();
+    eprintln!(
+        "Monorepo scan and next page: {first_elapsed:?}, {:?}",
+        start.elapsed()
+    );
+    assert!(first.text.contains("feature-0/Component000.test.tsx\n"));
+    assert!(second.text.contains("feature-0/Component001.test.tsx\n"));
+    assert!(!second.text.contains("Search truncated"));
+    let all = std::fs::read_to_string(first.overflow.unwrap().path()).unwrap();
+    assert!(!all.contains("ignored.tsx"));
+    assert!(!all.contains("Ignore rules not applied"));
+    assert!(!all.contains("Search truncated"));
+    assert_eq!(all.lines().count(), 17_600);
 }
 
 #[cfg(unix)]

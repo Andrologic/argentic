@@ -251,18 +251,24 @@ is available in the tree, searches also use `.git/info/exclude`. A nested
 repository starts a new scope for Git rules. Git metadata outside the
 admitted root stays outside the search.
 
-`glob` and `grep` skip hidden entries by default. They report when they skip
+`glob` and `grep` skip hidden entries by default. They report the count and up
+to five paths when they skip
 `node_modules`, `__pycache__`, directories with a readable `CACHEDIR.TAG`,
 or `.venv` directories with a readable `pyvenv.cfg`. `list` shows these
 directories and readable dotfiles unless an ignore rule hides them. Set
 `include_ignored: true` to bypass these filters. Set `path` to start the
 search inside a directory and use only the ignore rules at and below it.
 
-Searches skip an ignore file if it exceeds 64 KiB, 256 rules, or 1 KiB per
-rule, or would put the scan over 1 MiB or 1,024 rules. They report skipped
-rule files. A scan can return partial results after spending 500 ms in
-compiled ignore matchers. Directory traversal and file reads have separate
-limits.
+Searches cap each ignore file at 64 KiB, 256 rules, and 1 KiB per rule. Up to
+1,024 rules can be active on a directory's ancestor chain. Across the scan,
+searches read at most 4,096 rule files and 16 MiB of rule input. The notice for
+skipped rule files names up to five paths and explains that results may include
+ignored files.
+
+Each ignore matcher call costs one unit plus one per compiled rule. A search
+reports partial results if it runs out of its 8 million units or hits the
+5-second wall-clock backstop in matcher calls. Directory traversal and file
+reads have separate limits.
 
 File output is limited to 2,000 lines and 50 KiB per page. For the next
 page, pass `next_cursor` as `cursor` with the same query. You can change

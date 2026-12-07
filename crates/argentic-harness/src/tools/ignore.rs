@@ -11,20 +11,36 @@ use ::ignore::{
 
 use super::{
     check_cancel, confined, Action, CancellationToken, DispatchPolicy, Effect, Registry, Root,
+    SkippedPaths,
 };
 
 const MAX_RULE_FILE_BYTES: usize = 64 * 1024;
-const MAX_RULE_BYTES: usize = 1024 * 1024;
+const MAX_RULE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_RULE_FILES: usize = 4_096;
 const MAX_RULE_LENGTH: usize = 1024;
 const MAX_RULES_PER_FILE: usize = 256;
-const MAX_RULES_PER_SCAN: usize = 1024;
-const MAX_MATCH_TIME: Duration = Duration::from_millis(500);
+const MAX_ACTIVE_RULES: u64 = 1024;
+// At 20,000 entries this allows 400 units per entry, over twice the
+// cost of checking a 90-rule root matcher and a 90-rule package matcher.
+const MAX_MATCH_WORK: u64 = 8_000_000;
+const MAX_MATCH_TIME: Duration = Duration::from_secs(5);
+
+fn rule_count(matcher: &Gitignore) -> u64 {
+    matcher.num_ignores() + matcher.num_whitelists()
+}
+
+pub(super) enum MatchLimit {
+    Work,
+    Time,
+}
 
 pub(super) struct DirectoryRules {
     ignore: Option<Gitignore>,
     git: Option<Gitignore>,
     exclude: Option<Gitignore>,
     repository: bool,
+    active_rules: u64,
+    active_ignore_rules: u64,
 }
 
 pub(super) struct IgnoreFiles<'a> {
@@ -33,9 +49,10 @@ pub(super) struct IgnoreFiles<'a> {
     policy: &'a DispatchPolicy,
     cancel: &'a CancellationToken,
     bytes: usize,
-    rules: usize,
+    files: usize,
+    match_work: u64,
     match_time: Duration,
-    pub skipped: usize,
+    pub skipped: SkippedPaths,
 }
 
 impl<'a> IgnoreFiles<'a> {
@@ -51,9 +68,10 @@ impl<'a> IgnoreFiles<'a> {
             policy,
             cancel,
             bytes: 0,
-            rules: 0,
+            files: 0,
+            match_work: MAX_MATCH_WORK,
             match_time: Duration::ZERO,
-            skipped: 0,
+            skipped: SkippedPaths::default(),
         }
     }
 
@@ -67,8 +85,19 @@ impl<'a> IgnoreFiles<'a> {
                 .is_ok_and(|meta| meta.is_dir() || meta.is_file())
     }
 
-    pub fn load(&mut self, directory: &Path) -> io::Result<DirectoryRules> {
+    pub fn load(
+        &mut self,
+        directory: &Path,
+        parent: Option<&DirectoryRules>,
+    ) -> io::Result<DirectoryRules> {
         let repository = self.is_repository(directory);
+        let mut active_ignore_rules = parent.map_or(0, |rules| rules.active_ignore_rules);
+        let mut active_rules = if repository {
+            // A nested repository still inherits .ignore, but not Git rules.
+            active_ignore_rules
+        } else {
+            parent.map_or(0, |rules| rules.active_rules)
+        };
         let git_dir = directory.join(".git");
         let exclude = if repository
             && self.metadata_allowed(&git_dir.join("info"))
@@ -76,15 +105,20 @@ impl<'a> IgnoreFiles<'a> {
         {
             // This fixed Git control file is only used as filter input. The
             // walk and the direct file tools continue to deny all .git paths.
-            self.matcher(directory, &git_dir.join("info/exclude"))?
+            self.matcher(directory, &git_dir.join("info/exclude"), &mut active_rules)?
         } else {
             None
         };
+        let ignore = self.local(directory, ".ignore", &mut active_rules)?;
+        active_ignore_rules += ignore.as_ref().map_or(0, rule_count);
+        let git = self.local(directory, ".gitignore", &mut active_rules)?;
         Ok(DirectoryRules {
-            ignore: self.local(directory, ".ignore")?,
-            git: self.local(directory, ".gitignore")?,
+            ignore,
+            git,
             exclude,
             repository,
+            active_rules,
+            active_ignore_rules,
         })
     }
 
@@ -113,12 +147,17 @@ impl<'a> IgnoreFiles<'a> {
         ) == Effect::Allow
     }
 
-    fn local(&mut self, directory: &Path, name: &str) -> io::Result<Option<Gitignore>> {
+    fn local(
+        &mut self,
+        directory: &Path,
+        name: &str,
+        active_rules: &mut u64,
+    ) -> io::Result<Option<Gitignore>> {
         let file = directory.join(name);
         if !self.can_read(&file) {
             return Ok(None);
         }
-        self.matcher(directory, &file)
+        self.matcher(directory, &file, active_rules)
     }
 
     fn metadata_allowed(&self, file: &Path) -> bool {
@@ -130,7 +169,12 @@ impl<'a> IgnoreFiles<'a> {
             })
     }
 
-    fn matcher(&mut self, directory: &Path, file: &Path) -> io::Result<Option<Gitignore>> {
+    fn matcher(
+        &mut self,
+        directory: &Path,
+        file: &Path,
+        active_rules: &mut u64,
+    ) -> io::Result<Option<Gitignore>> {
         check_cancel(self.cancel)?;
         let Ok(handle) = confined::file(&self.root.directory, file) else {
             return Ok(None);
@@ -139,6 +183,13 @@ impl<'a> IgnoreFiles<'a> {
         if confined::location(&handle)? != expected {
             return Err(super::denied());
         }
+        // Bound scan-wide compilation by both the number of files and the
+        // bytes of input. The rule count below only limits the active chain.
+        if self.files == MAX_RULE_FILES {
+            self.skipped.record(file);
+            return Ok(None);
+        }
+        self.files += 1;
         let limit = MAX_RULE_FILE_BYTES.min(MAX_RULE_BYTES - self.bytes);
         let mut bytes = Vec::new();
         // Charge every byte read, including malformed rule files.
@@ -150,7 +201,7 @@ impl<'a> IgnoreFiles<'a> {
         }
         self.bytes += bytes.len();
         if bytes.len() > limit || input.get_ref().metadata()?.len() > bytes.len() as u64 {
-            self.skipped += 1;
+            self.skipped.record(file);
             return Ok(None);
         }
         let text = String::from_utf8_lossy(&bytes);
@@ -161,13 +212,12 @@ impl<'a> IgnoreFiles<'a> {
         };
         let count = lines().count();
         if count > MAX_RULES_PER_FILE
-            || count > MAX_RULES_PER_SCAN - self.rules
+            || count as u64 > MAX_ACTIVE_RULES - *active_rules
             || lines().any(|line| line.len() > MAX_RULE_LENGTH)
         {
-            self.skipped += 1;
+            self.skipped.record(file);
             return Ok(None);
         }
-        self.rules += count;
         let mut builder = GitignoreBuilder::new(self.root.path.join(directory));
         for line in lines() {
             check_cancel(self.cancel)?;
@@ -176,9 +226,12 @@ impl<'a> IgnoreFiles<'a> {
         }
         match builder.build() {
             Ok(matcher) if matcher.is_empty() => Ok(None),
-            Ok(matcher) => Ok(Some(matcher)),
+            Ok(matcher) => {
+                *active_rules += rule_count(&matcher);
+                Ok(Some(matcher))
+            }
             Err(_) => {
-                self.skipped += 1;
+                self.skipped.record(file);
                 Ok(None)
             }
         }
@@ -189,48 +242,59 @@ impl<'a> IgnoreFiles<'a> {
         rule: Option<&'m Gitignore>,
         path: &Path,
         is_dir: bool,
-    ) -> Option<Match<&'m Glob>> {
+    ) -> Result<Match<&'m Glob>, MatchLimit> {
         let Some(rule) = rule else {
-            return Some(Match::None);
+            return Ok(Match::None);
         };
+        self.match_work = self
+            .match_work
+            .checked_sub(rule_count(rule) + 1)
+            .ok_or(MatchLimit::Work)?;
         if self.match_time >= MAX_MATCH_TIME {
-            return None;
+            return Err(MatchLimit::Time);
         }
-        // Charge time in the compiled matcher, excluding directory and file I/O.
+        // Keep a backstop for expensive patterns. Time only the matcher call.
         let start = Instant::now();
         let result = rule.matched(path, is_dir);
-        self.match_time += start.elapsed();
-        Some(result)
+        let elapsed = start.elapsed();
+        #[cfg(test)]
+        let elapsed = TEST_MATCH_TIME.get().unwrap_or(elapsed);
+        self.match_time += elapsed;
+        Ok(result)
     }
 
-    /// None means the scan cannot evaluate another rule within its work budget.
     pub fn ignored(
         &mut self,
         rules: &[DirectoryRules],
         path: &Path,
         is_dir: bool,
         hidden: bool,
-    ) -> Option<bool> {
+    ) -> Result<bool, MatchLimit> {
         // Closest rules win within each source. .ignore precedes Git rules.
         for rule in rules.iter().rev() {
             let result = self.matched(rule.ignore.as_ref(), path, is_dir)?;
             if !result.is_none() {
-                return Some(result.is_ignore());
+                return Ok(result.is_ignore());
             }
         }
         for rule in rules.iter().rev() {
             let result = self.matched(rule.git.as_ref(), path, is_dir)?;
             if !result.is_none() {
-                return Some(result.is_ignore());
+                return Ok(result.is_ignore());
             }
             if rule.repository {
                 let result = self.matched(rule.exclude.as_ref(), path, is_dir)?;
                 if !result.is_none() {
-                    return Some(result.is_ignore());
+                    return Ok(result.is_ignore());
                 }
                 break;
             }
         }
-        Some(hidden)
+        Ok(hidden)
     }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    pub(super) static TEST_MATCH_TIME: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
 }

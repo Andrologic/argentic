@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- File search budgets count ignore matching work and cap active rules per
+  directory chain. Search notices name skipped rule files and dependency or
+  cache directories. Stale pagination cursors explain how to restart the query.
 - Argentic file searches honor local `.ignore` and `.gitignore` files, even
   when the admitted root has no Git metadata. Ignore files have byte and
   rule-count caps, and searches return partial results at scan limits. An

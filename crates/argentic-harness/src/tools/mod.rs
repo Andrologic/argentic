@@ -945,7 +945,7 @@ impl Registry {
         let mut rules = Vec::new();
         if !include_ignored {
             // Explicit search roots start their own ignore scope.
-            rules.push(ignore_files.load(path)?);
+            rules.push(ignore_files.load(path, None)?);
         }
         let recursive = !matches!(search, Search::List);
         let mut results = ScanResults::default();
@@ -953,7 +953,7 @@ impl Registry {
         let mut bytes_read = 0;
         let mut oversized = 0;
         let mut deep = 0;
-        let mut generated = 0;
+        let mut generated = SkippedPaths::default();
         let mut stopped = None;
         while let Some((parent, iter, directory)) = stack.last_mut() {
             check_cancel(cancel)?;
@@ -989,15 +989,19 @@ impl Registry {
             }
             if !include_ignored {
                 if recursive && kind.is_dir() && ignore_files.generated_directory(&child, name) {
-                    generated += 1;
+                    generated.record(&child);
                     continue;
                 }
                 let hidden = recursive && name.starts_with('.');
                 match ignore_files.ignored(&rules, &absolute, kind.is_dir(), hidden) {
-                    Some(true) => continue,
-                    Some(false) => {}
-                    None => {
-                        stopped = Some(("ignore rule matching limit", "entry"));
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(limit) => {
+                        let reason = match limit {
+                            ignore::MatchLimit::Work => "ignore rule matching work budget",
+                            ignore::MatchLimit::Time => "5-second ignore rule matching backstop",
+                        };
+                        stopped = Some((reason, "entry"));
                         break;
                     }
                 }
@@ -1055,7 +1059,7 @@ impl Registry {
                 } else if let Ok(dir) = confined::directory(&root.directory, &child) {
                     root.verify_location(&child, confined::location(&dir)?)?;
                     if !include_ignored {
-                        rules.push(ignore_files.load(&child)?);
+                        rules.push(ignore_files.load(&child, rules.last())?);
                     }
                     stack.push((child, dir.entries()?, dir));
                 }
@@ -1075,12 +1079,6 @@ impl Registry {
                 "{deep} subtree(s) beyond depth {MAX_DEPTH} skipped"
             ));
         }
-        if ignore_files.skipped > 0 {
-            reasons.push(format!(
-                "{} ignore rule file(s) skipped (size, rule count, or complexity limit)",
-                ignore_files.skipped
-            ));
-        }
         let mut notices = Vec::new();
         if !reasons.is_empty() {
             let narrow = match search {
@@ -1093,14 +1091,22 @@ impl Registry {
                 reasons.join("; ")
             ));
         }
-        if generated > 0 {
-            let noun = if generated == 1 {
+        let skipped = ignore_files.skipped;
+        if skipped.count > 0 {
+            notices.push(format!(
+                "[Ignore rules not applied for {} ({} files skipped). Results may include ignored files.]",
+                skipped.examples(), skipped.count
+            ));
+        }
+        if generated.count > 0 {
+            let noun = if generated.count == 1 {
                 "directory"
             } else {
                 "directories"
             };
             notices.push(format!(
-                "[Skipped {generated} dependency or cache {noun}. Set include_ignored to true to search them.]"
+                "[Skipped {} dependency or cache {noun} including {}. Set include_ignored to true to search them.]",
+                generated.count, generated.examples()
             ));
         }
         if results.records.is_empty() && matches!(search, Search::Glob(glob) if glob.hint_on_empty)
@@ -1111,6 +1117,39 @@ impl Registry {
             text: results.render(cancel)?,
             notice: notices.join("\n"),
         })
+    }
+}
+
+#[derive(Default)]
+struct SkippedPaths {
+    count: usize,
+    paths: Vec<String>,
+}
+
+impl SkippedPaths {
+    fn record(&mut self, path: &Path) {
+        self.count += 1;
+        let Some(path) = slash_path(path) else {
+            return;
+        };
+        // Keep the samples stable across pages regardless of directory iteration order.
+        let index = self.paths.partition_point(|entry| entry < &path);
+        if index < 5 {
+            self.paths.insert(index, path);
+            self.paths.truncate(5);
+        }
+    }
+
+    fn examples(&self) -> String {
+        self.paths
+            .iter()
+            .map(|path| {
+                let end = path.floor_char_boundary(256);
+                let suffix = if end < path.len() { "…" } else { "" };
+                format!("{:?}{suffix}", &path[..end])
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 }
 
@@ -1271,6 +1310,9 @@ impl SearchGlob {
             };
             expression.push_str(&regex::escape(&literal.to_string()));
             component_start = literal == '/';
+        }
+        if !alternate_starts.is_empty() {
+            return Err(format!("Glob has an unclosed `{{` in pattern. {GLOB_HINT}"));
         }
         expression.push_str(r"\z");
         let matcher =
@@ -1613,6 +1655,45 @@ fn image_signature(bytes: &[u8]) -> bool {
 mod tests {
     use super::*;
     use crate::policy::Preset;
+
+    #[test]
+    fn scan_keeps_results_on_a_slow_matcher_clock_and_reports_the_backstop() {
+        use std::time::Duration;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let workspace_path = workspace.path().canonicalize().unwrap();
+        std::fs::write(workspace_path.join(".gitignore"), "*.tmp\n").unwrap();
+        for index in 0..64 {
+            std::fs::write(workspace_path.join(format!("{index}.rs")), "").unwrap();
+        }
+        let policy =
+            ReadPolicy::compile(&workspace_path, None, Some(Preset::ReadOnly), None, &[]).unwrap();
+        let registry = Registry::new(&[workspace_path], policy, json!({})).unwrap();
+        let search = Search::Glob(SearchGlob::compile("*.rs").unwrap());
+        let scan = |millis| {
+            let previous = ignore::TEST_MATCH_TIME.replace(Some(Duration::from_millis(millis)));
+            let result = registry.scan(
+                &registry.roots[0],
+                Path::new(""),
+                &search,
+                false,
+                &CancellationToken::new(),
+                &DispatchPolicy::new(()),
+            );
+            ignore::TEST_MATCH_TIME.set(previous);
+            result.unwrap()
+        };
+
+        let complete = scan(50);
+        assert_eq!(complete.text.lines().count(), 64);
+        assert!(complete.notice.is_empty(), "{}", complete.notice);
+
+        let partial = scan(100);
+        assert!(partial.text.lines().count() < 64);
+        assert!(partial
+            .notice
+            .contains("5-second ignore rule matching backstop reached"));
+    }
 
     #[test]
     fn refuses_an_open_file_at_a_different_path() {

@@ -1196,7 +1196,15 @@ async fn grep_skips_binary_files_and_filters_sorted_context() {
     assert!(call(&registry, "grep", page_args.clone()).await.is_err());
     page_args["context"] = json!(1);
     fs::write(root.join("src/z.rs"), "needle\n").unwrap();
-    assert!(call(&registry, "grep", page_args).await.is_err());
+    let error = call(&registry, "grep", page_args).await.unwrap_err();
+    assert!(
+        error.contains("Results changed since the previous page"),
+        "{error}"
+    );
+    assert!(
+        error.contains("Restart the query without a cursor"),
+        "{error}"
+    );
 }
 
 #[tokio::test]

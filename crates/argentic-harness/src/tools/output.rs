@@ -309,13 +309,27 @@ impl ToolOutput {
         first_line: Option<usize>,
         notice: &str,
     ) -> io::Result<Page> {
+        let notice = self.screen_text(notice);
         self.page(
             text,
             scope,
             args.cursor.as_deref(),
             args.limit,
-            PageMode::File { first_line, notice },
+            PageMode::File {
+                first_line,
+                notice: &notice,
+            },
         )
+    }
+
+    fn screen_text<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
+        self.credential
+            .as_deref()
+            .filter(|key| key.len() >= crate::providers::MIN_SCREENED_CREDENTIAL_BYTES)
+            .map_or_else(
+                || std::borrow::Cow::Borrowed(text),
+                |key| crate::providers::credential::redact(text, key),
+            )
     }
 
     fn page(
@@ -326,31 +340,39 @@ impl ToolOutput {
         limit: Option<usize>,
         mode: PageMode<'_>,
     ) -> io::Result<Page> {
-        let screened = self
-            .credential
-            .as_deref()
-            .filter(|key| key.len() >= crate::providers::MIN_SCREENED_CREDENTIAL_BYTES)
-            .map(|key| crate::providers::credential::redact(text, key));
-        let text = screened.as_deref().unwrap_or(text);
+        let screened = self.screen_text(text);
+        let text = screened.as_ref();
         let hash = fingerprint(scope);
-        let prefix = if let PageMode::File { notice, .. } = mode {
-            format!(
-                "v2:{hash:016x}:{:016x}:{:016x}:",
-                fingerprint(text),
-                fingerprint(notice)
-            )
+        let mut prefix = if matches!(mode, PageMode::File { .. }) {
+            format!("v2:{hash:016x}:")
         } else {
             format!("v1:{hash:016x}:")
         };
-        let invalid =
-            || io::Error::new(io::ErrorKind::InvalidInput, "Invalid or mismatched cursor");
+        let scope_len = prefix.len();
+        if let PageMode::File { notice, .. } = mode {
+            prefix.push_str(&format!(
+                "{:016x}:{:016x}:",
+                fingerprint(text),
+                fingerprint(notice)
+            ));
+        }
         let start = match cursor {
             None => 0,
+            Some(cursor)
+                if cursor.starts_with(&prefix[..scope_len]) && !cursor.starts_with(&prefix) =>
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Results changed since the previous page. Restart the query without a cursor.",
+                ));
+            }
             Some(cursor) => cursor
                 .strip_prefix(&prefix)
                 .and_then(|offset| offset.parse::<usize>().ok())
                 .filter(|offset| text.is_char_boundary(*offset))
-                .ok_or_else(invalid)?,
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "Invalid or mismatched cursor")
+                })?,
         };
 
         let limit = limit.unwrap_or(MAX_LINES).clamp(1, MAX_LINES);
@@ -368,7 +390,7 @@ impl ToolOutput {
             } else {
                 notice.len() + 1
             };
-            let note_lines = usize::from(!notice.is_empty());
+            let note_lines = notice.lines().count();
             let (mut end, mut preview) = file_preview(
                 suffix,
                 first,
@@ -493,6 +515,24 @@ fn fingerprint(scope: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_notice_is_screened_in_preview_and_overflow() -> io::Result<()> {
+        const KEY: &str = "fixture-provider-credential";
+        let output = ToolOutput::for_work(Some(KEY));
+        let args = serde_json::from_str(r#"{"limit":1}"#).map_err(io::Error::other)?;
+        let notice = format!("[Skipped \"{KEY}/node_modules\".]");
+        let page = output.paginate_file("one\ntwo\n", "glob", &args, None, &notice)?;
+        let overflow = page
+            .overflow
+            .ok_or_else(|| io::Error::other("Expected an overflow artifact"))?;
+        let full = std::fs::read_to_string(overflow.path())?;
+        for text in [&page.text, &full] {
+            assert!(text.contains("[redacted]/node_modules"));
+            assert!(!text.contains(KEY));
+        }
+        Ok(())
+    }
 
     #[test]
     fn publication_preview_is_bounded_and_the_report_preserves_screened_details() -> io::Result<()>
