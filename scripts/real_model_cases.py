@@ -188,15 +188,19 @@ CASES = (
             from pathlib import Path
             text = Path("README.md").read_text()
             assert "# Report exporter" in text and "Exports invoice rows." in text
-            usage = re.search(r"^#{1,6}\\s+command[- ]line usage\\s*$([\\s\\S]*?)(?=^#{1,6}\\s|\\Z)", text, re.M | re.I)
+            usage = re.search(r"^(#{1,6})[ \\t]+command[- ‑–]line usage[ \\t]*#*[ \\t]*$", text, re.M | re.I)
             assert usage, "missing Command-line usage section"
-            content = usage[1]
-            assert re.search(r"\\bdefaults?\\b[^.\\n]*\\b25\\b|\\b25\\b[^.\\n]*\\bdefault\\b", content, re.I)
-            preview = [line for line in content.splitlines() if "preview" in line.lower()]
-            assert any(re.search(r"\\b(print\\w*|show\\w*|display\\w*|report\\w*|would export)\\b", line, re.I)
-                       and re.search(r"\\b(rows?|count|number)\\b", line, re.I) for line in preview)
-            assert re.search(r"\\b(without|instead of|does not|doesn.t|no|never|only|leaves)\\b[^.\\n]*"
-                             r"(report\\.csv|\\bcsv\\b|\\bfile\\b|\\bexport\\b)|\\bdry[- ]run\\b", content, re.I)
+            next_section = rf"^#{{1,{len(usage[1])}}}[ \\t]"
+            content = re.split(next_section, text[usage.end():], maxsplit=1, flags=re.M)[0]
+            prose = " ".join(content.replace("*", "").replace("`", "").split())
+            assert re.search(r"\\bdefaults?\\b[^.]*\\b25\\b|\\b25\\b[^.]*\\bdefault\\b", prose, re.I)
+            assert re.search(r"\\bwould export \\d+ rows?\\b|\\b(print\\w*|show\\w*|display\\w*|report\\w*)\\b"
+                             r"[^.]{0,80}\\b(rows?|count|number|what would (?:happen|be exported))\\b",
+                             prose, re.I)
+            assert re.search(r"\\b(without(?! preview\\b)|instead of|does not|doesn.t|no|never|leaves)\\b"
+                             r"[^.]{0,80}(report\\.csv|\\bcsv\\b|\\bfiles?\\b|\\bexport\\b)"
+                             r"|\\b(dry[- ]run|only (?:prints?|shows?|displays?))\\b", prose, re.I)
+            assert not subprocess.check_output(["git", "diff", "HEAD", "--", "export.py"])
             commands = re.findall(r"(?m)^[ \\t]*(?:\\$ +)?`?(python3? (?:\\./)?export\\.py[^\\n`]*)", content)
             for command in commands:
                 try:
@@ -213,7 +217,6 @@ CASES = (
             else:
                 raise AssertionError("no working command uses both options")
             assert not Path("report.csv").exists()
-            assert not subprocess.check_output(["git", "diff", "HEAD", "--", "export.py"])
         '''),
     ),
     Case(
@@ -392,8 +395,11 @@ def checker_examples(case):
                      "number of rows. It leaves report.csv alone.\n\n```console\n"
                      "$ python export.py --rows 2\n$ python export.py --preview --rows=4\n"
                      "$ python3 ./export.py --rows 5 --preview\n```\n", True),
+                    ("Command‑line usage\n\nThe default is **25** rows. The preview flag prints a message such as:\n"
+                     "\n### Examples\n\n```console\n$ python export.py --rows 10 --preview\nWould export 10 rows\n"
+                     "```\n\nIt does **not** create `report.csv`.\n", True),
                     ("Command-line usage\n\nThe default is 25 rows. Preview displays the row count "
-                     "and creates report.csv.\n\n```sh\npython3 export.py --rows 2 --preview\n```\n", False),
+                     "and creates report.csv. Without preview it also writes a file.\n\n```sh\npython3 export.py --rows 2 --preview\n```\n", False),
                 )
             ]
         case "large-tree":

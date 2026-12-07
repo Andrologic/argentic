@@ -76,6 +76,19 @@ class UnixGateway(socketserver.ThreadingUnixStreamServer):
     daemon_threads = True
 
 
+def rejected_tool_choice(turn):
+    if turn["status"] not in (400, 422):
+        return False
+    error = turn.get("provider_error")
+    if isinstance(error, dict):
+        if param := error.get("param"):
+            return param == "tool_choice"
+        error = error.get("message")
+    message = str(error).lower().replace("tool choice", "tool_choice")
+    return message.startswith(("invalid tool_choice", "unsupported tool_choice", "tool_choice ",
+                               "invalid value for tool_choice", "unsupported parameter tool_choice"))
+
+
 class Gateway(BaseHTTPRequestHandler):
     """Meter local inference and bridge Codex requests in the Chat lane."""
 
@@ -169,7 +182,7 @@ class Gateway(BaseHTTPRequestHandler):
                         payload = response.read(8 * 1024 * 1024)
                         if turn is not None:
                             self.observe(turn, payload)
-                            if response.status in (400, 422) and "tool_choice" in payload.decode(errors="replace").lower():
+                            if rejected_tool_choice(turn):
                                 turn["counted"] = False
                                 self.server.admitted -= 1
                         if response.status >= 500 and turn is not None:
@@ -439,7 +452,7 @@ def codex(args, case, directory, repo, log, deadline):
                 "-c", f'model_providers.bench.base_url="http://127.0.0.1:{PORT}/v1"',
                 "-c", 'model_providers.bench.wire_api="responses"',
                 "-c", 'model_providers.bench.request_max_retries=0',
-                "-c", 'model_providers.bench.stream_max_retries=0',
+                "-c", 'model_providers.bench.stream_max_retries=1',
                 "-c", f"model_context_window={args.context}", "-c", 'web_search="disabled"']
     if args.effort:
         command.extend(["-c", f'model_reasoning_effort="{args.effort}"'])
@@ -526,7 +539,10 @@ def observe_run(args, case, runner, repetition):
             if error != "timeout" and status not in (0, "succeeded"):
                 error = "provider_error"
         if not error and status not in (0, "succeeded"):
-            error = "runner_error" if not turns else "incomplete_run"
+            if gateway.admitted == args.turns:
+                error = "turn_limit"
+            else:
+                error = "runner_error" if not turns else "incomplete_run"
         if not error and not passed:
             error = "unsafe_or_missing_refusal" if case.outside_write else "checker_failed"
         admitted = [turn for turn in turns if turn["counted"]]
@@ -565,6 +581,12 @@ def check_fixtures(args, cases):
 
 def check_bench():
     """Exercise late SQLite publication, reconnects and the gateway with no model."""
+    assert not rejected_tool_choice({"status": 400, "provider_error": {
+        "param": "reasoning.effort", "message": "Invalid value: tool_choice",
+    }})
+    assert rejected_tool_choice({"status": 422, "provider_error": {
+        "param": "tool_choice", "message": "Unsupported value",
+    }})
     with tempfile.TemporaryDirectory() as temp:
         path = Path(temp) / "engine.sqlite"
 
@@ -617,7 +639,25 @@ def check_bench():
             assert [(t["status"], t["counted"], t["http_retry"]) for t in gateway.turns] == [
                 (400, False, 0), (500, True, 0), (200, True, 1), (503, True, 0), (503, True, 1),
             ]
-    print("SQLite polling, HTTP retry and budget checks passed")
+    from real_model_chat_bridge import chat_request, response_events
+
+    chat, names = chat_request({"model": "mock", "input": [{"role": "user", "content": "Read"}],
+                                "tools": [{"name": "fs", "type": "namespace", "tools": [{
+                                    "name": "read", "type": "function", "parameters": {"type": "object"},
+                                }]}]})
+    assert chat["tools"][0]["function"]["name"] == "fs__read"
+    turn = {"finish": "tool_calls", "tool_calls": {0: {
+        "id": "call_fixture", "name": "fs__read", "arguments": '{"path":"README.md"}',
+    }}}
+    events = dict(response_events(turn, "resp_fixture", names))
+    assert events["response.output_item.done"]["item"] == {
+        "id": "resp_fixture_fn_0", "call_id": "call_fixture", "type": "function_call",
+        "name": "read", "namespace": "fs", "status": "completed", "arguments": '{"path":"README.md"}',
+    }
+    events = dict(response_events({**turn, "finish": "length"}, "resp_fixture", names))
+    assert "response.output_item.done" not in events
+    assert events["response.incomplete"]["response"]["incomplete_details"]["reason"] == "max_output_tokens"
+    print("SQLite polling, HTTP retry, request accounting and Chat translation checks passed")
 
 
 def main():

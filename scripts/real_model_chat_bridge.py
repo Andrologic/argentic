@@ -76,8 +76,10 @@ def response_events(turn, response_id, tool_names):
             error = {"message": error}
         yield "response.failed", {"response": {**response, "status": "failed", "error": error}}
         return
-    if "finish" not in turn:
+    finish = turn.get("finish")
+    if finish is None:
         return
+    incomplete = {"length": "max_output_tokens", "content_filter": "content_filter"}.get(finish)
 
     output = []
     if text := turn.get("text"):
@@ -89,7 +91,8 @@ def response_events(turn, response_id, tool_names):
             {"type": "output_text", "text": text, "annotations": []},
         ]})
         yield "response.output_item.done", {"output_index": 0, "item": output[-1]}
-    for call in turn.get("tool_calls", {}).values():
+    calls = () if incomplete else turn.get("tool_calls", {}).values()
+    for call in calls:
         index = len(output)
         item = {"type": "function_call", "id": f"{response_id}_fn_{index}", "call_id": call["id"],
                 "name": call["name"], "arguments": call["arguments"], "status": "completed"}
@@ -113,4 +116,8 @@ def response_events(turn, response_id, tool_names):
     if (usage := turn.get("usage")) and None not in usage.values():
         response["usage"] = {"input_tokens": usage["input"], "output_tokens": usage["output"],
                              "total_tokens": usage["input"] + usage["output"]}
-    yield "response.completed", {"response": response}
+    if incomplete:
+        response.update(status="incomplete", incomplete_details={"reason": incomplete})
+        yield "response.incomplete", {"response": response}
+    else:
+        yield "response.completed", {"response": response}
