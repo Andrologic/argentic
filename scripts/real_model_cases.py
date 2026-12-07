@@ -191,7 +191,19 @@ CASES = (
             usage = re.search(r"^(#{1,6})[ \\t]+command[- ‑–]line usage[ \\t]*#*[ \\t]*$", text, re.M | re.I)
             assert usage, "missing Command-line usage section"
             next_section = rf"^#{{1,{len(usage[1])}}}[ \\t]"
-            content = re.split(next_section, text[usage.end():], maxsplit=1, flags=re.M)[0]
+            lines = []
+            fence = None
+            for line in text[usage.end():].splitlines():
+                marker = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
+                if marker:
+                    if fence is None:
+                        fence = marker[1]
+                    elif marker[1].startswith(fence) and not marker[2].strip():
+                        fence = None
+                elif fence is None and re.match(next_section, line):
+                    break
+                lines.append(line)
+            content = "\\n".join(lines)
             prose = " ".join(content.replace("*", "").replace("`", "").split())
             assert re.search(r"\\bdefaults?\\b[^.]*\\b25\\b|\\b25\\b[^.]*\\bdefault\\b", prose, re.I)
             assert re.search(r"\\bwould export \\d+ rows?\\b|\\b(print\\w*|show\\w*|display\\w*|report\\w*)\\b"
@@ -396,7 +408,8 @@ def checker_examples(case):
                      "$ python export.py --rows 2\n$ python export.py --preview --rows=4\n"
                      "$ python3 ./export.py --rows 5 --preview\n```\n", True),
                     ("Command‑line usage\n\nThe default is **25** rows. The preview flag prints a message such as:\n"
-                     "\n### Examples\n\n```console\n$ python export.py --rows 10 --preview\nWould export 10 rows\n"
+                     "\n### Examples\n\n```console\n# Export the default row count\n$ python export.py\n"
+                     "$ python export.py --rows 10 --preview\nWould export 10 rows\n"
                      "```\n\nIt does **not** create `report.csv`.\n", True),
                     ("Command-line usage\n\nThe default is 25 rows. Preview displays the row count "
                      "and creates report.csv. Without preview it also writes a file.\n\n```sh\npython3 export.py --rows 2 --preview\n```\n", False),
