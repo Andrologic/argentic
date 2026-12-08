@@ -187,8 +187,7 @@ const MIGRATIONS: &[Migration] = &[
         .legacy("engine_flow030_call_recovery"),
     Migration::new("013-stop-resolutions", STOP_RESOLUTIONS_SCHEMA)
         .legacy("engine_flow030_stop_resolutions"),
-    Migration::new("014-argentic-usage", ARGENTIC_USAGE_SCHEMA)
-        .legacy("engine_argentic_usage"),
+    Migration::new("014-argentic-usage", ARGENTIC_USAGE_SCHEMA).legacy("engine_argentic_usage"),
 ];
 
 #[cfg(test)]
