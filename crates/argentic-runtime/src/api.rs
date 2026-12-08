@@ -685,9 +685,9 @@ impl StartSession<'_> {
             pool: pool.clone(),
             policy: current_policy,
         });
-        let authored: Value = argentic_core::durable_json::value(&capture.authored_source)?;
         let mut agents = std::collections::BTreeMap::new();
-        for (name, agent) in authored["agents"].as_object().into_iter().flatten() {
+        for agent in &plan.agents {
+            let name = agent["agentName"].as_str().unwrap_or_default();
             let id = agent["harness"].as_str().unwrap_or_default();
             if agents.contains_key(id) {
                 continue;
