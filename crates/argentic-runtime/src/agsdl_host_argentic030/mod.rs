@@ -879,6 +879,36 @@ impl Executor {
             )
             .await
         });
+        let system = prompt::SystemPrompt {
+            config: &self.config,
+            instructions: &instructions,
+            workspace: &workspace,
+            extra_roots: &extra,
+            policies: &policies,
+            writes: writable,
+            shell,
+            shell_network: argentic_harness::tools::shell_network_allowed(
+                &policies,
+                self.config.shell_network,
+            ),
+            plan_mode,
+            submission: &guidance,
+        }
+        .render();
+        let context_window = self.config.context_window(&model);
+        let skill_definitions = tools::Tools::skills_definition(&skills);
+        // Keep three quarters of the context for the mission, history and response.
+        // Match the harness estimate of three bytes per token.
+        let budget = context_window.unwrap_or(32_768) as usize / 4 * 3;
+        let mcp_budget = budget
+            .saturating_sub(system.len())
+            .saturating_sub(Harness::base_tool_bytes(&registry, plan_mode, true))
+            .saturating_sub(
+                skill_definitions
+                    .iter()
+                    .map(|tool| tool.estimated_bytes())
+                    .sum(),
+            );
         let tools = Arc::new(tools::Tools::new(
             sources,
             skills,
@@ -886,10 +916,11 @@ impl Executor {
             work_cancel.clone(),
             credential.clone(),
             self.config.defer_mcp_tools,
+            mcp_budget,
         ));
         let registry = Arc::new(
             registry
-                .with_extensions(tools.skills_definition(), tools.clone())
+                .with_extensions(skill_definitions, tools.clone())
                 .map_err(|_| missing("toolRegistry"))?,
         );
         let workspace_names = match overview_policy {
@@ -928,34 +959,19 @@ impl Executor {
         let workspace_overview = workspace_names
             .as_deref()
             .map(|names| prompt::workspace_overview(names, &credentials));
-        let system = prompt::SystemPrompt {
-            config: &self.config,
-            instructions: &instructions,
-            workspace: &workspace,
-            workspace_overview: workspace_overview.as_deref(),
-            extra_roots: &extra,
-            policies: &policies,
-            writes: writable,
-            shell,
-            shell_network: argentic_harness::tools::shell_network_allowed(
-                &policies,
-                self.config.shell_network,
-            ),
-            plan_mode,
-            project: project.as_ref(),
-            submission: &guidance,
-        }
-        .render();
         let mission_messages = 1 + usize::from(reference.is_some());
-        let mut messages = Vec::with_capacity(history.len() + 1 + mission_messages);
+        let repository_context =
+            prompt::repository_context(project, workspace_overview).map(Message::User);
+        let initial_context = 1 + usize::from(repository_context.is_some());
+        let mut messages = Vec::with_capacity(history.len() + initial_context + mission_messages);
         messages.push(Message::System(system));
+        messages.extend(repository_context);
         messages.extend(history);
         if let Some(reference) = reference {
             messages.push(Message::User(reference));
         }
         messages.push(Message::User(mission));
         let (_send, steer) = tokio::sync::mpsc::channel(1);
-        let context_window = self.config.context_window(&model);
         let mut harness = Harness::new(provider, registry, settings)
             .with_run_request_budget(Some(self.run_requests.clone()))
             .with_inline_think_stripping(self.config.strip_inline_think(&model))
@@ -1010,7 +1026,7 @@ impl Executor {
                 result = session::stage_checkpoint(
                     &work_store,
                     port.attempt(),
-                    report.messages.get(1..).unwrap_or_default(),
+                    report.messages.get(initial_context..).unwrap_or_default(),
                     &provider_credential,
                 ) => result,
             };
@@ -1024,7 +1040,9 @@ impl Executor {
         }
         // A failed cleanup still keeps the in-process conversation.
         if continuous {
-            let idle = session::IdleHistory::sleep(report.messages.into_iter().skip(1).collect());
+            let idle = session::IdleHistory::sleep(
+                report.messages.into_iter().skip(initial_context).collect(),
+            );
             self.sessions
                 .lock()
                 .unwrap()

@@ -445,6 +445,11 @@ impl Harness {
         self
     }
 
+    /// Estimate the bytes of tool definitions available before extension discovery.
+    pub fn base_tool_bytes(registry: &Registry, plan: PlanMode, delegation: bool) -> usize {
+        compaction::tool_bytes(&turn::base_tools(registry, plan, delegation))
+    }
+
     pub fn with_hook(mut self, hook: Arc<dyn Hook>) -> Self {
         self.hooks.push(hook);
         self
@@ -1285,14 +1290,9 @@ impl Instance<'_> {
             }
             let parallel_reads = pending
                 .iter()
-                .take(if self.harness.registry.has_authorizer() {
-                    1
-                } else {
-                    parallelism
-                })
+                .take(parallelism)
                 .take_while(|call| {
-                    !refused.contains(&call.id)
-                        && matches!(call.name.as_str(), "read" | "list" | "glob" | "grep")
+                    !refused.contains(&call.id) && self.harness.registry.parallel_read(call)
                 })
                 .count();
             let (batch, remaining) = pending.split_at(parallel_reads.max(1));
@@ -1334,26 +1334,35 @@ impl Instance<'_> {
                     Err(delegate::DelegateError::Tool(error)) => Err(error),
                     Err(delegate::DelegateError::Budget(error)) => return Err(error),
                 }]
-            } else {
+            } else if batch.len() > 1 {
                 stream::iter(batch.iter().cloned())
                     .map(|call| {
                         self.harness
                             .registry
-                            .execute(
+                            .execute_read(
                                 call,
                                 self.cancel.child_token(),
                                 self.tracker,
                                 &self.output,
-                                &self.harness.settings,
+                                false,
                             )
                             .instrument(tracing::info_span!("argentic.tool", turn))
                     })
                     .buffered(batch.len())
                     .collect::<Vec<_>>()
                     .await
+            } else {
+                vec![self.execute_tool(call).await]
             };
             self.active()?;
-            for (call, output) in batch.iter().zip(outputs) {
+            for (call, mut output) in batch.iter().zip(outputs) {
+                if batch.len() > 1
+                    && output
+                        .as_ref()
+                        .is_err_and(|error| error == crate::tools::READ_APPROVAL_REQUIRED)
+                {
+                    output = self.execute_tool(call).await;
+                }
                 let content = match output.and_then(|mut page| {
                     if let Some(file) = self.output.accept(&mut page).map_err(|e| e.to_string())? {
                         self.artifacts.push(Artifact {
@@ -1375,6 +1384,19 @@ impl Instance<'_> {
             self.check_review_budget()?;
         }
         Ok(None)
+    }
+
+    async fn execute_tool(&self, call: &ToolCall) -> Result<crate::tools::Page, String> {
+        self.harness
+            .registry
+            .execute(
+                call.clone(),
+                self.cancel.child_token(),
+                self.tracker,
+                &self.output,
+                &self.harness.settings,
+            )
+            .await
     }
 
     async fn update_plan(&mut self, call: &ToolCall) -> Result<(String, bool), Failure> {

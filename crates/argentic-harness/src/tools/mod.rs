@@ -69,12 +69,16 @@ struct Root {
 }
 
 impl Root {
-    fn verify_location(&self, relative: &Path, actual: PathBuf) -> io::Result<()> {
-        let expected = if relative.as_os_str().is_empty() {
+    fn absolute(&self, relative: &Path) -> PathBuf {
+        if relative.as_os_str().is_empty() {
             self.path.clone()
         } else {
             self.path.join(relative)
-        };
+        }
+    }
+
+    fn verify_location(&self, relative: &Path, actual: PathBuf) -> io::Result<()> {
+        let expected = self.absolute(relative);
         if actual.as_os_str() != expected.as_os_str() || private_project_path(&self.path, &actual) {
             return Err(denied());
         }
@@ -308,7 +312,10 @@ pub struct DispatchPolicy {
     _guard: Box<dyn Send + Sync>,
     policy: Option<Policy>,
     read_only: bool,
+    read_approval_required: bool,
 }
+
+pub(crate) const READ_APPROVAL_REQUIRED: &str = "Read requires approval under the current policy";
 
 impl DispatchPolicy {
     pub fn new(guard: impl Send + Sync + 'static) -> Self {
@@ -316,12 +323,19 @@ impl DispatchPolicy {
             _guard: Box::new(guard),
             policy: None,
             read_only: false,
+            read_approval_required: false,
         }
     }
 
     pub fn with_policy(mut self, policy: Policy, read_only: bool) -> Self {
         self.policy = Some(policy);
         self.read_only = read_only;
+        self
+    }
+
+    /// Require approval for this read before trusting the accompanying lease.
+    pub fn require_read_approval(mut self) -> Self {
+        self.read_approval_required = true;
         self
     }
 }
@@ -397,6 +411,12 @@ pub trait Extensions: Send + Sync {
     /// Definitions can change after executing a tool during this work.
     fn definitions_change_between_turns(&self) -> bool {
         false
+    }
+
+    /// A stable revision lets the harness reuse dynamic definitions and their sizes.
+    /// Return a new revision before advertising any changed definitions.
+    fn definition_revision(&self) -> Option<u64> {
+        None
     }
 
     /// Use `output` to bound responses and charge overflow files to this work.
@@ -545,6 +565,25 @@ impl Registry {
                 .is_some_and(|authorizer| authorizer.can_prompt())
     }
 
+    pub(crate) fn parallel_read(&self, call: &ToolCall) -> bool {
+        if !matches!(call.name.as_str(), "read" | "list" | "glob" | "grep") {
+            return false;
+        }
+        self.read_arguments(call).is_ok_and(|(args, path)| {
+            let root = &self.roots[args.root];
+            self.path_effect(root, Action::Read, &root.absolute(&path)) == Effect::Allow
+        })
+    }
+
+    fn read_arguments(&self, call: &ToolCall) -> Result<(Arguments, PathBuf), String> {
+        let args: Arguments = serde_json::from_str(&call.arguments).map_err(|e| e.to_string())?;
+        if args.root >= self.roots.len() {
+            return Err("Unknown workspace root".into());
+        }
+        let path = model_path(args.path.as_deref().unwrap_or(".")).map_err(|e| e.to_string())?;
+        Ok((args, path))
+    }
+
     fn path_effect(&self, root: &Root, action: Action, path: &Path) -> Effect {
         if private_project_path(&root.path, path) {
             return Effect::Deny;
@@ -553,12 +592,16 @@ impl Registry {
     }
 
     fn captured_path_effect(&self, action: Action, path: &Path) -> Effect {
-        let zone = self.base_zone(path);
-        self.policy
-            .iter()
-            .map(|policy| policy.path_effect(action, path, zone))
-            .max()
-            .unwrap_or(Effect::Deny)
+        self.path_effect_with(&[], action, path)
+    }
+
+    fn path_effect_with(&self, live: &[Policy], action: Action, path: &Path) -> Effect {
+        Policy::file_effect(
+            self.policy.iter().chain(live),
+            action,
+            path,
+            self.base_zone(path),
+        )
     }
 
     fn live_path_effect(
@@ -568,13 +611,10 @@ impl Registry {
         action: Action,
         path: &Path,
     ) -> Effect {
-        if action == Action::Write && policy.read_only {
+        if action == Action::Write && policy.read_only || private_project_path(&root.path, path) {
             return Effect::Deny;
         }
-        let captured = self.path_effect(root, action, path);
-        policy.policy.as_ref().map_or(captured, |policy| {
-            captured.max(policy.path_effect(action, path, self.base_zone(path)))
-        })
+        self.path_effect_with(policy.policy.as_slice(), action, path)
     }
 
     fn base_zone(&self, path: &Path) -> Zone {
@@ -738,6 +778,10 @@ impl Registry {
             .is_some_and(|tools| tools.definitions_change_between_turns())
     }
 
+    pub(crate) fn extension_definition_revision(&self) -> Option<u64> {
+        self.extensions.as_ref()?.definition_revision()
+    }
+
     pub fn validate_submission(&self, arguments: &str) -> Result<Value, String> {
         submission::validate(&self.toolbox.submission, arguments)
     }
@@ -756,6 +800,24 @@ impl Registry {
                 &ToolOutput::default(),
                 &crate::config::Settings::default(),
             )
+            .await;
+        tracker.close();
+        tracker.wait().await;
+        output
+    }
+
+    /// Read startup context only when the policy permits it without a prompt.
+    pub async fn read_tool_unprompted(
+        self: &Arc<Self>,
+        call: ToolCall,
+        cancel: CancellationToken,
+    ) -> Result<Page, String> {
+        if call.name != "read" {
+            return Err("Expected a file read".into());
+        }
+        let tracker = TaskTracker::new();
+        let output = self
+            .execute_read(call, cancel, &tracker, &ToolOutput::default(), false)
             .await;
         tracker.close();
         tracker.wait().await;
@@ -825,19 +887,52 @@ impl Registry {
             }
             return Err("Unknown tool".into());
         }
-        let args: Arguments = serde_json::from_str(&call.arguments).map_err(|e| e.to_string())?;
-        let root = self.roots.get(args.root).ok_or("Unknown workspace root")?;
-        let path = model_path(args.path.as_deref().unwrap_or(".")).map_err(|e| e.to_string())?;
-        let absolute = if path.as_os_str().is_empty() {
-            root.path.clone()
-        } else {
-            root.path.join(&path)
-        };
+        self.execute_read(call, cancel, tracker, output, true).await
+    }
+
+    pub(crate) async fn execute_read(
+        self: &Arc<Self>,
+        call: ToolCall,
+        cancel: CancellationToken,
+        tracker: &TaskTracker,
+        output: &ToolOutput,
+        may_prompt: bool,
+    ) -> Result<Page, String> {
+        let (args, path) = self.read_arguments(&call)?;
+        let root = &self.roots[args.root];
+        let absolute = root.absolute(&path);
         let effect = self.path_effect(root, Action::Read, &absolute);
-        let action = self
+        if !may_prompt && effect != Effect::Allow {
+            return Err("Read permission denied".into());
+        }
+        let mut action = self
             .authorize_action(effect, &call, Approval::Read(&absolute), &cancel)
             .await?;
-        let policy = self.lock_dispatch(&call, &[action], &cancel).await?;
+        let mut policy = self.lock_dispatch(&call, &[action], &cancel).await?;
+        let current = |policy: &DispatchPolicy| {
+            let effect = self.live_path_effect(policy, root, Action::Read, &absolute);
+            if policy.read_approval_required {
+                effect.max(Effect::Ask)
+            } else {
+                effect
+            }
+        };
+        if action.approved_by.is_none() && current(&policy) == Effect::Ask {
+            if !may_prompt {
+                return Err(READ_APPROVAL_REQUIRED.into());
+            }
+            // Approval can wait for a person and acquire its own policy lease.
+            drop(policy);
+            action = self
+                .authorize_action(Effect::Ask, &call, action.action, &cancel)
+                .await?;
+            policy = self.lock_dispatch(&call, &[action], &cancel).await?;
+        }
+        match current(&policy) {
+            Effect::Allow => {}
+            Effect::Ask if action.approved_by.is_some() => {}
+            _ => return Err("Read permission denied".into()),
+        }
         let registry = self.clone();
         let output = output.clone();
         tracker
@@ -910,6 +1005,23 @@ impl Registry {
         };
         let guards = mutation::lock_paths(locks, &cancel).await?;
         let policy = self.lock_dispatch(&call, &approvals, &cancel).await?;
+        for approval in &approvals {
+            let (action, path) = match approval.action {
+                Approval::Read(path) => (Action::Read, path),
+                Approval::Write(path) => (Action::Write, path),
+                _ => unreachable!("mutation requested a non-file action"),
+            };
+            match self.live_path_effect(&policy, root, action, path) {
+                Effect::Allow => {}
+                Effect::Ask if approval.approved_by.is_some() => {}
+                Effect::Ask => {
+                    return Err(format!(
+                        "{action:?} requires approval under the current policy"
+                    ))
+                }
+                Effect::Deny => return Err(format!("{action:?} permission denied")),
+            }
+        }
         let registry = self.clone();
         let output = output.clone();
         tracker
@@ -963,9 +1075,18 @@ impl Registry {
             if offset == 0 {
                 return Err("read offset starts at 1".into());
             }
-            let file = confined::file(&root.directory, path).map_err(|error| error.to_string())?;
+            let file = confined::file(&root.directory, path);
+            let (resolved, file) = match file {
+                Ok(file) => (path.to_path_buf(), file),
+                Err(_) => {
+                    let (resolved, _) = self.resolve_read(root, path, policy)?;
+                    let file =
+                        confined::file(&root.directory, &resolved).map_err(|e| e.to_string())?;
+                    (resolved, file)
+                }
+            };
             match self
-                .read_open_file(root, path, file, cancel, &mut 0, usize::MAX)
+                .read_open_file(root, &resolved, file, cancel, &mut 0, usize::MAX)
                 .map_err(|error| error.to_string())?
             {
                 TextFile::Text(text, capped) => {
@@ -1039,6 +1160,22 @@ impl Registry {
         Ok(text)
     }
 
+    fn resolve_read(
+        &self,
+        root: &Root,
+        path: &Path,
+        policy: &DispatchPolicy,
+    ) -> Result<(PathBuf, bool), String> {
+        // Traversal grants nothing. Approval for the requested spelling does
+        // not extend to an inferred target behind a link.
+        confined::resolve_links(root, path, None, |target| {
+            target == path
+                || self.live_path_effect(policy, root, Action::Read, &root.absolute(target))
+                    == Effect::Allow
+        })
+        .map_err(|error| error.to_string())
+    }
+
     fn scan(
         &self,
         root: &Root,
@@ -1048,16 +1185,25 @@ impl Registry {
         cancel: &CancellationToken,
         policy: &DispatchPolicy,
     ) -> io::Result<ScanResult> {
-        let directory = confined::directory(&root.directory, path)?;
-        root.verify_location(path, confined::location(&directory)?)?;
-        let mut stack = vec![(path.to_path_buf(), directory.entries()?, directory)];
+        let (start, directory) = match confined::directory(&root.directory, path) {
+            Ok(directory) => (path.to_path_buf(), directory),
+            Err(_) => {
+                let (resolved, _) = self
+                    .resolve_read(root, path, policy)
+                    .map_err(io::Error::other)?;
+                let directory = confined::directory(&root.directory, &resolved)?;
+                (resolved, directory)
+            }
+        };
+        root.verify_location(&start, confined::location(&directory)?)?;
+        let mut stack = vec![(start.clone(), directory.entries()?, directory)];
         let mut ignore_files =
             ignore::IgnoreFiles::new(self, root, policy.policy.as_slice(), cancel);
         let mut rules = Vec::new();
         let mut match_budget = ignore::MatchBudget::default();
         if !include_ignored {
             // Explicit search roots start their own ignore scope.
-            rules.push(ignore_files.load(path, None)?);
+            rules.push(ignore_files.load(&start, None)?);
         }
         let recursive = !matches!(search, Search::List);
         let mut results = ScanResults::default();
@@ -1090,22 +1236,33 @@ impl Registry {
                 continue;
             };
             let child = parent.join(component);
-            let absolute = root.path.join(&child);
-            if self.live_path_effect(policy, root, Action::Read, &absolute) != Effect::Allow {
+            let relative = child.strip_prefix(&start).map_err(io::Error::other)?;
+            let requested = path.join(relative);
+            if [&child, &requested].into_iter().any(|entry| {
+                self.live_path_effect(policy, root, Action::Read, &root.absolute(entry))
+                    != Effect::Allow
+            }) {
                 continue;
             }
             let kind = entry.file_type()?;
             root.verify_location(parent, confined::location(directory)?)?;
-            if !kind.is_file() && !kind.is_dir() {
+            let (target, is_dir) = if kind.is_symlink() {
+                let Ok(resolved) = self.resolve_read(root, &child, policy) else {
+                    continue;
+                };
+                resolved
+            } else if kind.is_file() || kind.is_dir() {
+                (child.clone(), kind.is_dir())
+            } else {
                 continue;
-            }
+            };
             if !include_ignored {
-                if recursive && kind.is_dir() && ignore_files.generated_directory(&child, name) {
-                    generated.record(&child);
+                if recursive && is_dir && ignore_files.generated_directory(&child, name) {
+                    generated.record(&requested);
                     continue;
                 }
                 let hidden = recursive && name.starts_with('.');
-                match match_budget.ignored(rules.iter().rev(), &child, kind.is_dir(), hidden) {
+                match match_budget.ignored(rules.iter().rev(), &child, is_dir, hidden) {
                     Ok(true) => continue,
                     Ok(false) => {}
                     Err(limit) => {
@@ -1114,24 +1271,20 @@ impl Registry {
                     }
                 }
             }
-            let display = slash_path(&child).ok_or_else(denied)?;
-            let relative = child
-                .strip_prefix(path)
-                .ok()
-                .and_then(slash_path)
-                .ok_or_else(denied)?;
+            let display = slash_path(&requested).ok_or_else(denied)?;
+            let relative = slash_path(relative).ok_or_else(denied)?;
             let output_fits = match search {
                 Search::List => results.push(&display, 0, "", false),
                 Search::Glob(glob) if glob.matches(&relative) => {
                     results.push(&display, 0, "", false)
                 }
-                Search::Grep(grep) if kind.is_file() && grep.includes(&relative, name) => {
-                    let Ok(file) = confined::file(&root.directory, &child) else {
+                Search::Grep(grep) if !is_dir && grep.includes(&relative, name) => {
+                    let Ok(file) = confined::file(&root.directory, &target) else {
                         continue;
                     };
                     match self.read_open_file(
                         root,
-                        &child,
+                        &target,
                         file,
                         cancel,
                         &mut bytes_read,

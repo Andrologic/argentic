@@ -94,12 +94,6 @@ pub(super) struct IgnoreFiles<'a> {
     pub skipped: SkippedPaths,
 }
 
-fn live_allows_read(registry: &Registry, live: &[Policy], path: &Path) -> bool {
-    let zone = registry.base_zone(path);
-    live.iter()
-        .all(|policy| policy.path_effect(Action::Read, path, zone) == Effect::Allow)
-}
-
 impl<'a> IgnoreFiles<'a> {
     pub fn new(
         registry: &'a Registry,
@@ -219,8 +213,8 @@ impl<'a> IgnoreFiles<'a> {
     pub fn can_read(&self, path: &Path) -> bool {
         let absolute = self.root.path.join(path);
         self.access.is_none_or(|(registry, live)| {
-            registry.path_effect(self.root, Action::Read, &absolute) == Effect::Allow
-                && live_allows_read(registry, live, &absolute)
+            !super::private_project_path(&self.root.path, &absolute)
+                && registry.path_effect_with(live, Action::Read, &absolute) == Effect::Allow
         })
     }
 
@@ -240,8 +234,7 @@ impl<'a> IgnoreFiles<'a> {
     fn metadata_allowed(&self, file: &Path) -> bool {
         let absolute = self.root.path.join(file);
         self.access.is_none_or(|(registry, live)| {
-            registry.captured_path_effect(Action::Read, &absolute) == Effect::Allow
-                && live_allows_read(registry, live, &absolute)
+            registry.path_effect_with(live, Action::Read, &absolute) == Effect::Allow
         })
     }
 

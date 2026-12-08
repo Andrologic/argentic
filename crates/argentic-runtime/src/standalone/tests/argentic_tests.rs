@@ -134,7 +134,9 @@ async fn coding_prompt_prefers_agents_over_claude_at_workspace_root() {
 
     let mut server = Server::start().await;
     let mut doc = document();
-    doc["agents"]["worker"]["permissions"] = json!({"preset":"read-only"});
+    doc["agents"]["worker"]["permissions"] = json!({"preset":"read-only","rules":[
+        {"action":"read","match":"**","effect":"allow"}
+    ]});
     let fixture = Fixture::new(&doc.to_string());
     std::fs::write(
         fixture.workspace.join("AGENTS.md"),
@@ -146,6 +148,8 @@ async fn coding_prompt_prefers_agents_over_claude_at_workspace_root() {
         "Secondary workspace note.",
     )
     .unwrap();
+    std::fs::write(fixture.workspace.join(".env"), "private fixture value").unwrap();
+    std::fs::write(fixture.workspace.join(".env.sample"), "sample fixture").unwrap();
     let mut cfg = config(&server.base_url, None);
     cfg["appendSystemPrompt"] = json!("Host prompt marker.");
     let host = open(&fixture, true)
@@ -157,10 +161,28 @@ async fn coding_prompt_prefers_agents_over_claude_at_workspace_root() {
     let system = request.body["messages"][0]["content"].as_str().unwrap();
     assert!(system.contains("Host prompt marker."));
     assert!(system.contains("(read Allow, write Deny)"));
-    assert!(system.contains("Use this workspace check."));
-    assert!(!system.contains("Secondary workspace note."));
+    assert!(!system.contains("Use this workspace check."));
+    assert_eq!(request.body["messages"][1]["role"], "user");
+    let repository = request.body["messages"][1]["content"].as_str().unwrap();
+    assert!(repository.starts_with(
+        "Repository guidance from AGENTS.md at workspace root 0\n<repository-guidance>\nUse this workspace check.\n</repository-guidance>"
+    ));
+    assert!(repository.contains(r#"".env.sample""#));
+    assert!(!repository.contains(r#"".env""#));
+    assert!(!system.contains(".env.sample"));
+    assert!(!request.body["messages"]
+        .to_string()
+        .contains("Secondary workspace note."));
     assert!(system.contains("agsdl_submit_result"));
-    submit_done(request);
+    request.tool("read", json!({"path":".env"}));
+    let refused = server.next().await;
+    assert!(refused.body["messages"]
+        .to_string()
+        .contains("Read permission denied"));
+    assert!(!refused.body["messages"]
+        .to_string()
+        .contains("private fixture value"));
+    submit_done(refused);
     completed(&finish(&host, &run).await);
     close(&host).await;
     crate::agsdl_host_diagnostics030::flush().await;
@@ -2802,7 +2824,9 @@ async fn check_compaction_request_budget(limit: bool) {
     }
     let compacted = server.next().await;
     let messages = compacted.body["messages"].as_array().unwrap();
-    assert_eq!(&messages[..2], prefix.as_array().unwrap());
+    let prefix = prefix.as_array().unwrap();
+    let (active, rest) = messages.split_at(prefix.len());
+    assert_eq!(active, prefix);
     assert_eq!(compacted.body["tools"], tools);
     if limit {
         assert!(!compacted.body["messages"]
@@ -2821,19 +2845,18 @@ async fn check_compaction_request_budget(limit: bool) {
             messages[recent + 1]["tool_call_id"]
         );
     } else {
-        assert!(messages[2]["content"]
+        let [summary, assistant, result, _plan] = rest else {
+            panic!("unexpected compacted history length: {}", rest.len());
+        };
+        assert!(summary["content"]
             .as_str()
             .unwrap()
             .contains("Remember the old directory listing."));
-        assert!(messages[3]["content"]
+        assert!(assistant["content"]
             .as_str()
             .unwrap()
             .contains("Recent turn marker"));
-        assert_eq!(
-            messages[3]["tool_calls"][0]["id"],
-            messages[4]["tool_call_id"]
-        );
-        assert_eq!(messages.len(), 6);
+        assert_eq!(assistant["tool_calls"][0]["id"], result["tool_call_id"]);
     }
     assert_eq!(
         messages.last().unwrap()["content"],
@@ -5033,19 +5056,27 @@ async fn additional_directory_is_indexed_and_enforces_read_rules() {
 #[cfg(unix)]
 #[tokio::test]
 async fn agent_mcp_stops_discovery_when_the_combined_catalogue_is_too_large() {
-    agent_mcp_large_catalogue(550_000, false, false).await;
+    agent_mcp_large_catalogue(550_000, false, None, false).await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn agent_mcp_uses_a_large_admitted_catalogue_across_turns() {
-    agent_mcp_large_catalogue(300_000, true, false).await;
+    agent_mcp_large_catalogue(300_000, true, Some(false), false).await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn agent_mcp_defers_a_large_admitted_catalogue_until_search() {
-    agent_mcp_large_catalogue(300_000, true, true).await;
+    agent_mcp_large_catalogue(300_000, true, Some(true), true).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agent_mcp_automatically_defers_when_builtin_tools_and_prompt_fill_small_window() {
+    // Three 1,400-byte descriptions fit in a quarter of an 8k window
+    // on their own. The built-in tools and host prompt push it over.
+    agent_mcp_large_catalogue(1_400, true, None, true).await;
 }
 
 #[cfg(unix)]
@@ -5119,7 +5150,12 @@ async fn deferred_mcp_search_uses_tool_definitions_on_messages_and_responses() {
 }
 
 #[cfg(unix)]
-async fn agent_mcp_large_catalogue(description_bytes: usize, fits: bool, deferred: bool) {
+async fn agent_mcp_large_catalogue(
+    description_bytes: usize,
+    fits: bool,
+    defer_setting: Option<bool>,
+    deferred: bool,
+) {
     use axum::response::IntoResponse;
     use std::sync::Mutex;
 
@@ -5165,8 +5201,10 @@ async fn agent_mcp_large_catalogue(description_bytes: usize, fits: bool, deferre
     ]});
     let f = Fixture::new(&doc.to_string());
     let mut provider = config(&chat.base_url, None);
-    if deferred {
-        provider["deferMcpTools"] = json!(true);
+    if let Some(defer) = defer_setting {
+        provider["deferMcpTools"] = json!(defer);
+    } else {
+        provider["providers"]["local"]["contextWindowTokens"] = json!(8192);
     }
     let mut host = open(&f, false)
         .await
@@ -6904,6 +6942,35 @@ async fn implicitly_allowed_file_call_rechecks_live_policy_without_a_reviewer() 
         .to_string()
         .contains("permission denied"));
     assert!(!f.workspace.join("memo.txt").exists());
+    submit_done(next);
+    completed(&finish(&host, &run).await);
+    close(&host).await;
+}
+
+#[tokio::test]
+async fn live_read_ask_reaches_the_person_reviewer() {
+    let mut server = Server::start().await;
+    let mut doc = document();
+    doc["agents"]["worker"]["permissions"] = json!({
+        "preset":"read-only", "reviewer":"person"
+    });
+    let f = Fixture::new(&doc.to_string());
+    std::fs::write(f.workspace.join("notes.txt"), "reviewed note").unwrap();
+    let host = open(&f, false)
+        .await
+        .with_argentic(server.config(None))
+        .unwrap();
+    let run = start(&host).await;
+    let request = server.next().await;
+    host.policies.0.write().await.policy.permissions = serde_json::from_value(json!({
+        "preset":"read-only", "reviewer":"person",
+        "rules":[{"action":"read","match":"notes.txt","effect":"ask"}]
+    }))
+    .unwrap();
+    request.tool("read", json!({"path":"notes.txt"}));
+    answer_next_argentic_ask(&host, &run).await;
+    let next = server.next().await;
+    assert!(next.body["messages"].to_string().contains("reviewed note"));
     submit_done(next);
     completed(&finish(&host, &run).await);
     close(&host).await;

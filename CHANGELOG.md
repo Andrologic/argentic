@@ -53,6 +53,29 @@
   lower limit with `HostContext::with_mcp_sse_retry_cap_ms`.
 - Open standalone hosts with `HostOptions::new` and
   `Host::open_with_options`. The positional constructor is deprecated.
+- Argentic sends bounded `AGENTS.md` or `CLAUDE.md` guidance as a separate user
+  message labelled with its repository source and containing the workspace
+  filename preview. The mission, contract, permissions and submission
+  rules take precedence.
+- Native reads with a captured `allow` decision can run concurrently. If the
+  live policy requires approval, Argentic waits for the concurrent reads to
+  finish before asking. Argentic uses `mcp_search` when MCP definitions,
+  built-in tool schemas and the system prompt together exceed a quarter of
+  the configured context window. Set `deferMcpTools` to force either mode.
+- Reads and writes require approval by default for `.env*`, `*.pem`, `*.key`,
+  `*.p12`, `*.pfx`, `id_rsa*`, `id_ed25519*`, `id_ecdsa*`, `id_dsa*`,
+  `.npmrc`, `.pypirc`, `.netrc`, `.pgpass`, `.git-credentials`, `.vault-token`
+  and `.kube/config`. Matching ignores case at any depth. The template names
+  `.env.example` and `.env.sample` and SSH key names ending in `.pub` follow the
+  ordinary preset. A matching literal or specific pattern for the same
+  action can override the default. Rules without a pattern and patterns
+  whose last segment is only wildcards (`**`, `**/*`, `src/**`, `*.*`) leave
+  it in place. Shell publication discards
+  changes that require approval and publishes other eligible changes.
+- File tools can read through in-root symlinks after checking their targets.
+  Shell stages authorized symlinks and can publish new in-root links.
+  Escaping links and hard-linked targets remain blocked.
+
 - Argentic's Linux shell and MCP stdio expose system headers, compiler helpers
   and selected toolchain data read-only. Under `/usr/share`, the toolchain
   mounts cover only `pkgconfig`, `locale` and `zoneinfo`. Shell qualification

@@ -732,9 +732,7 @@ pub(super) fn estimated_input_tokens(message_bytes: usize, tool_bytes: usize) ->
 pub(super) fn tool_bytes(definitions: &[ToolDefinition]) -> usize {
     definitions
         .iter()
-        .map(|tool| {
-            64 + tool.name.len() + tool.description.len() + tool.parameters.to_string().len()
-        })
+        .map(ToolDefinition::estimated_bytes)
         .sum()
 }
 
