@@ -389,7 +389,7 @@ enum StdioProcess {
         target_os = "linux",
         any(target_arch = "aarch64", target_arch = "x86_64")
     ))]
-    Linux(argentic_harness::tools::linux_mcp::Process),
+    Linux(Box<argentic_harness::tools::linux_mcp::Process>),
 }
 
 enum Wire {
@@ -669,7 +669,7 @@ pub(crate) async fn start_linux_stdio(
         }
     };
     let wire = stdio_wire(
-        StdioProcess::Linux(process),
+        StdioProcess::Linux(Box::new(process)),
         pipes,
         policy_digest,
         "argentic-linux-bwrap-seccomp-landlock".into(),

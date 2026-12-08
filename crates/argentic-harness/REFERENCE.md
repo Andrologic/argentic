@@ -36,7 +36,7 @@ engine module. Missing values inherit the previous layer.
 | `shellScratchMiB` | 2 GiB | Reusable scratch and generated exclusions per root, independently |
 | `shellFileMiB` | 512 MiB | Process file-size limit, including build outputs |
 | `shellTmpMiB` | 64 MiB | Each private Linux tmpfs at `/tmp` and `/dev/shm`, or the sampled temporary directory on macOS |
-| `shellWorkMemoryMiB` | 2,048 MiB | Linux cgroup memory ceiling shared by the work's process trees. Swap is disabled. |
+| `shellWorkMemoryMiB` | 2,048 MiB | Linux cgroup memory ceiling shared by the work's process trees. Swap is disabled when the kernel supports swap accounting. |
 | `shellWorkPids` | 512 | Linux cgroup ceiling for processes and threads in one work |
 | `shellWorkCpuPercent` | 200 | Linux cgroup CPU ceiling per work. 100 means one logical CPU. |
 | `shellWorkStageMiB` | 16,384 MiB | Aggregate staging reservation ceiling per work |
@@ -809,19 +809,26 @@ Bubblewrap, shell commands, local MCP servers and their descendants, and
 synthetic Git subprocesses enter that cgroup before executing. The host,
 including native file readers, staging threads and the network relay's
 host-side I/O, remains in its own cgroup. The work cgroup sets `memory.max`,
-`memory.swap.max=0`, `pids.max` and `cpu.max`. Limits configured on its
-ancestors also apply. The model receives `WORK_MEMORY_LIMIT` for OOM kills,
-`WORK_PID_LIMIT` for denied process or thread creation, and
-`WORK_STAGING_LIMIT` when the work's staging budget is exhausted. Counters
-describe the whole work, so a concurrent process can trigger an event.
+`pids.max` and `cpu.max`. It also disables swap when the kernel exposes
+`memory.swap.max`. Limits configured on its ancestors also apply. Each
+shell call, synthetic Git process and MCP server has a separate leaf cgroup
+for event attribution. `WORK_MEMORY_LIMIT` identifies an OOM kill and
+`WORK_PID_LIMIT` identifies a locally attributable process or thread
+denial. Some kernels count PID denials only at the cgroup whose limit was
+hit. When those kernels report a denial only at the shared parent, Argentic
+cannot attribute it to a process. A successful shell call preserves its
+output and publishes eligible writes, with any local resource event added
+to its output. `WORK_STAGING_LIMIT` identifies an exhausted staging budget.
 
 Run the host inside a systemd service with `Delegate=cpu memory pids`, and
 use `DelegateSubgroup=host` on systemd 254 or later. Give the service a
 non-root `User` in a system unit, or use a user service. Enable
 `+cpu +memory +pids` in the unit cgroup's `cgroup.subtree_control` before
 launching Argentic. Point `shellCgroupRoot` at the unit cgroup, one level
-above `host`. On older systemd versions or for a user scope, create a
-`host` child and move the startup shell there before enabling the
+above `host`. Dedicate this root to one Argentic host. At startup, the host
+kills processes in leftover `argentic-*` children, waits for them to empty
+and removes their cgroups. On older systemd versions or for a user scope,
+create a `host` child and move the startup shell there before enabling the
 controllers.
 
 ```bash
@@ -839,9 +846,15 @@ concurrent work in `settings.shellStagingVolumes`. Each immediate child is a
 separate mount, owned by the service user, outside every admitted workspace.
 For example, mount size-limited tmpfs for small jobs or use dedicated
 disk-backed filesystems for build scratch. Size each filesystem at or below
-`shellWorkStageMiB` and allow space for the individual stage, scratch and
-Git reservations. Argentic leases mounts exclusively. The kernel applies the
-filesystem limit to transient and unlinked files too. If a mount contains
+`shellWorkStageMiB` and account for all simultaneous reservations. A Linux
+shell call reserves `stage + scratch + min(stage, 512 MiB)` per writable
+root and just `stage` per read-only root. Each MCP server reserves `stage`
+per root. The work also retains reusable shell scratch and, where enabled,
+the Git baseline. With the default budgets, one writable root with both
+retained allocations reserves about 5.5 GiB during a shell call. Memory
+filesystems use lower tree budgets as described above. Argentic leases
+mounts exclusively. The kernel applies the filesystem limit to transient
+and unlinked files too. If a mount contains
 files after a crash, confirm the prior work has stopped and clear the mount
 before reusing it.
 

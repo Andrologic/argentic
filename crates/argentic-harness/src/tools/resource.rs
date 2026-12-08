@@ -3,7 +3,7 @@ use crate::config::Settings;
 use serde::Serialize;
 use std::{
     fmt, io,
-    sync::{atomic::AtomicU64, OnceLock},
+    sync::{atomic::AtomicU64, Arc, OnceLock},
 };
 
 #[cfg(any(
@@ -13,7 +13,7 @@ use std::{
     ),
     all(target_os = "macos", target_arch = "aarch64")
 ))]
-use std::sync::{atomic::Ordering, Arc};
+use std::sync::atomic::Ordering;
 
 #[cfg(all(
     target_os = "linux",
@@ -144,7 +144,7 @@ pub struct WorkResources {
     limits: ResourceLimits,
     setup: OnceLock<io::Result<()>>,
     reserved: AtomicU64,
-    report: Box<Reporter>,
+    report: Arc<Reporter>,
     #[cfg(all(
         target_os = "linux",
         any(target_arch = "aarch64", target_arch = "x86_64")
@@ -158,6 +158,19 @@ pub struct WorkResources {
 }
 
 impl WorkResources {
+    /// Reap abandoned groups before starting work. The configured root must
+    /// be dedicated to this host, with no other Argentic host running there.
+    pub fn reap_leftovers(_settings: &Settings) -> io::Result<()> {
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ))]
+        if let Some(root) = _settings.cgroup_root() {
+            linux::reap_leftovers(root)?;
+        }
+        Ok(())
+    }
+
     /// Return the ceilings installed for this work and which are enforced
     /// by the kernel. Ancestor limits may further restrict execution.
     pub fn limits_in_effect(&self) -> Option<ResourceEvent> {
@@ -222,7 +235,7 @@ impl WorkResources {
             },
             setup: OnceLock::new(),
             reserved: AtomicU64::new(0),
-            report: Box::new(report),
+            report: Arc::new(report),
             #[cfg(all(
                 target_os = "linux",
                 any(target_arch = "aarch64", target_arch = "x86_64")
@@ -252,10 +265,9 @@ impl WorkResources {
                     target_os = "linux",
                     any(target_arch = "aarch64", target_arch = "x86_64")
                 ))]
-                let result =
-                    linux::Group::create(self.settings.cgroup_root(), self.limits).map(|group| {
-                        let _ = self.group.set(group);
-                    });
+                let result = linux::Group::create(self.settings.cgroup_root(), self).map(|group| {
+                    let _ = self.group.set(group);
+                });
                 #[cfg(not(all(
                     target_os = "linux",
                     any(target_arch = "aarch64", target_arch = "x86_64")

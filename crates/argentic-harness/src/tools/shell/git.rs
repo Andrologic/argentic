@@ -394,12 +394,13 @@ impl Git<'_> {
             .stdin(stdin)
             .stdout(Stdio::from(stdout.try_clone()?))
             .stderr(Stdio::null());
-        let group = self.resources.group.get();
-        let events = group.map(|group| group.events()).transpose()?;
-        let mut git = match group {
-            Some(group) => group.spawn(&mut command),
-            None => command.spawn(),
-        }?;
+        let (mut git, leaf) = match self.resources.group.get() {
+            Some(group) => {
+                let leaf = group.leaf(self.resources)?;
+                (group.spawn(&leaf, &mut command)?, Some(leaf))
+            }
+            None => (command.spawn()?, None),
+        };
         let status = loop {
             let result = check_cancel(self.cancel).and_then(|()| {
                 if Instant::now() >= self.deadline {
@@ -418,10 +419,9 @@ impl Git<'_> {
                 }
             }
         };
-        if let Some(events) = events {
-            events.check(self.resources)?;
-        }
+        let resource = leaf.map(|mut leaf| leaf.check(self.resources)).transpose();
         if !status.success() {
+            resource?;
             return Err(io::Error::other(format!(
                 "Git {} failed ({status})",
                 args[0]

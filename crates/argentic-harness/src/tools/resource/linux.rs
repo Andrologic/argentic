@@ -1,14 +1,16 @@
-use super::{ResourceError, ResourceLimits, WorkResources};
+use super::{Reporter, ResourceError, ResourceEvent, WorkResources};
 use std::{
     fs::{self, File},
-    io,
+    io::{self, Write},
     os::{
         fd::AsRawFd,
         unix::{fs::MetadataExt, process::CommandExt},
     },
     path::{Path, PathBuf},
     process::{Child, Command},
-    sync::Mutex,
+    sync::{Arc, Mutex},
+    thread,
+    time::{Duration, Instant},
 };
 
 pub(super) struct Volume {
@@ -67,31 +69,94 @@ fn storage(file: &File) -> io::Result<libc::statvfs> {
     Ok(unsafe { stat.assume_init() })
 }
 
+fn check_root(root: &Path) -> io::Result<()> {
+    let root_fd = File::open(root)?;
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    if unsafe { libc::fstatfs(root_fd.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { stat.assume_init() }.f_type as libc::c_long != libc::CGROUP2_SUPER_MAGIC {
+        return Err(io::Error::other("shellCgroupRoot is outside cgroup v2"));
+    }
+    Ok(())
+}
+
+pub(super) fn reap_leftovers(root: &Path) -> io::Result<()> {
+    // Admission handles missing or invalid delegation according to strict mode.
+    if check_root(root).is_err() {
+        return Ok(());
+    }
+    let mut outcome = Ok(());
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .as_encoded_bytes()
+            .starts_with(b"argentic-")
+            && entry.file_type()?.is_dir()
+        {
+            let path = entry.path();
+            let cleanup = kill(&path).and_then(|()| remove_tree(&path));
+            outcome = outcome.and(cleanup.map_err(|error| {
+                io::Error::other(format!("Could not reap {}: {error}", path.display()))
+            }));
+        }
+    }
+    outcome
+}
+
+fn kill(path: &Path) -> io::Result<()> {
+    fs::write(path.join("cgroup.kill"), "1")
+}
+
+fn remove_tree(path: &Path) -> io::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let events = path.join("cgroup.events");
+    while counter(&events, "populated")? != 0 {
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Cgroup is still populated",
+            ));
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    remove_empty_tree(path)
+}
+
+fn remove_empty_tree(path: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            remove_empty_tree(&entry.path())?;
+        }
+    }
+    fs::remove_dir(path)
+}
+
 pub(in crate::tools) struct Group {
     path: PathBuf,
     retired: Mutex<bool>,
 }
 
 impl Group {
-    pub(super) fn create(root: Option<&Path>, limits: ResourceLimits) -> io::Result<Self> {
+    pub(super) fn create(root: Option<&Path>, resources: &WorkResources) -> io::Result<Self> {
         let root =
             root.ok_or_else(|| io::Error::other("No delegated shellCgroupRoot configured"))?;
-        let root_fd = File::open(root)?;
-        let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
-        if unsafe { libc::fstatfs(root_fd.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if unsafe { stat.assume_init() }.f_type as libc::c_long != libc::CGROUP2_SUPER_MAGIC {
-            return Err(io::Error::other("shellCgroupRoot is outside cgroup v2"));
-        }
-        let directory = tempfile::Builder::new()
+        check_root(root)?;
+        let path = tempfile::Builder::new()
             .prefix("argentic-")
-            .tempdir_in(root)?;
+            .tempdir_in(root)?
+            .keep();
+        let group = Self {
+            path,
+            retired: Mutex::default(),
+        };
+        let limits = resources.limits;
         let result = (|| {
-            let path = directory.path();
+            let path = &group.path;
             for (file, value) in [
                 ("memory.max", limits.memory_bytes.to_string()),
-                ("memory.swap.max", "0".into()),
                 ("pids.max", limits.pids.to_string()),
                 (
                     "cpu.max",
@@ -100,15 +165,21 @@ impl Group {
             ] {
                 fs::write(path.join(file), value)?;
             }
-            fs::write(path.join("cgroup.kill"), "1")?;
-            let group = Self {
-                path: path.into(),
-                retired: Mutex::default(),
-            };
-            // Validates migration permission in the common ancestor before
+            match File::options()
+                .write(true)
+                .open(path.join("memory.swap.max"))
+            {
+                Ok(mut swap) => swap.write_all(b"0")?,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+            kill(path)?;
+            fs::write(path.join("cgroup.subtree_control"), "+cpu +memory +pids")?;
+            // Validate migration permission in the common ancestor before
             // any Bubblewrap setup or model-controlled code can start.
+            let leaf = group.leaf(resources)?;
             if !group
-                .spawn(&mut Command::new("/bin/true"))?
+                .spawn(&leaf, &mut Command::new("/bin/true"))?
                 .wait()?
                 .success()
             {
@@ -116,16 +187,36 @@ impl Group {
                     "Cgroup placement probe did not exit successfully",
                 ));
             }
-            Ok(group)
+            Ok(())
         })();
-        let path = directory.keep();
-        if result.is_err() {
-            let _ = fs::remove_dir(path);
+        if result.is_err() && group.remove().is_err() {
+            // Kernels without cgroup.kill still allow an empty group to be removed.
+            let _ = fs::remove_dir(&group.path);
         }
-        result
+        result.map(|()| group)
     }
 
-    pub(in crate::tools) fn spawn(&self, command: &mut Command) -> io::Result<Child> {
+    pub(in crate::tools) fn leaf(&self, resources: &WorkResources) -> io::Result<Leaf> {
+        let path = tempfile::Builder::new()
+            .prefix("process-")
+            .tempdir_in(&self.path)?
+            .keep();
+        let leaf = Leaf {
+            path,
+            report: resources.report.clone(),
+            events: Events::default(),
+        };
+        // Kernels that count only the cgroup whose limit was hit can record
+        // exhaustion here when this leaf alone reaches the work ceiling.
+        // The parent still enforces the same ceiling across all leaves.
+        fs::write(
+            leaf.path.join("pids.max"),
+            resources.limits.pids.to_string(),
+        )?;
+        Ok(leaf)
+    }
+
+    pub(in crate::tools) fn spawn(&self, leaf: &Leaf, command: &mut Command) -> io::Result<Child> {
         let retired = self
             .retired
             .lock()
@@ -135,7 +226,7 @@ impl Group {
         }
         let placement = File::options()
             .write(true)
-            .open(self.path.join("cgroup.procs"))?;
+            .open(leaf.path.join("cgroup.procs"))?;
         // A pre-opened, close-on-exec fd and a single async-signal-safe write.
         // Moving before exec charges descendants from their first fork.
         unsafe {
@@ -155,51 +246,61 @@ impl Group {
             .lock()
             .map_err(|_| io::Error::other("Cgroup ownership lock is unavailable"))?;
         *retired = true;
-        fs::write(self.path.join("cgroup.kill"), "1")
+        kill(&self.path)
     }
 
     pub(super) fn remove(&self) -> io::Result<()> {
         self.kill()?;
-        fs::remove_dir(&self.path)
-    }
-
-    pub(in crate::tools) fn events(&self) -> io::Result<Events> {
-        Ok(Events {
-            oom: counter(&self.path.join("memory.events"), "oom_kill")?,
-            pids: counter(&self.path.join("pids.events"), "max")?,
-        })
+        remove_tree(&self.path)
     }
 }
 
 fn counter(path: &Path, key: &str) -> io::Result<u64> {
-    fs::read_to_string(path)?
-        .lines()
-        .filter_map(|line| line.split_once(' '))
-        .find_map(|(name, count)| (name == key).then(|| count.parse().ok()).flatten())
+    parse_counter(&fs::read_to_string(path)?, key)
         .ok_or_else(|| io::Error::other("Missing cgroup event counter"))
 }
 
-#[derive(Clone, Copy)]
-pub(in crate::tools) struct Events {
+fn parse_counter(contents: &str, key: &str) -> Option<u64> {
+    contents.lines().find_map(|line| {
+        let (name, count) = line.split_once(' ')?;
+        (name == key).then(|| count.parse().ok()).flatten()
+    })
+}
+
+#[derive(Default)]
+struct Events {
     oom: u64,
     pids: u64,
 }
 
-impl Events {
-    pub(in crate::tools) fn check(self, resources: &WorkResources) -> io::Result<()> {
-        let Some(group) = resources.group.get() else {
-            return Ok(());
+pub(in crate::tools) struct Leaf {
+    path: PathBuf,
+    report: Arc<Reporter>,
+    events: Events,
+}
+
+impl Leaf {
+    pub(in crate::tools) fn check(&mut self, resources: &WorkResources) -> io::Result<()> {
+        let pids = fs::read_to_string(self.path.join("pids.events"))?;
+        let latest = Events {
+            oom: counter(&self.path.join("memory.events.local"), "oom_kill")?,
+            // Older kernels count local fork denials in max. On kernels
+            // where max tracks the limiting cgroup, prefer forkfail if
+            // exposed. Never use a parent delta to blame this leaf.
+            pids: parse_counter(&pids, "forkfail")
+                .or_else(|| parse_counter(&pids, "max"))
+                .ok_or_else(|| io::Error::other("Missing cgroup PID event counter"))?,
         };
-        let latest = group.events()?;
+        let previous = std::mem::replace(&mut self.events, latest);
         let mut error = None;
         for (limit, count) in [
             (
                 ResourceError::WorkPidLimit,
-                latest.pids.saturating_sub(self.pids),
+                self.events.pids.saturating_sub(previous.pids),
             ),
             (
                 ResourceError::WorkMemoryLimit,
-                latest.oom.saturating_sub(self.oom),
+                self.events.oom.saturating_sub(previous.oom),
             ),
         ] {
             if count > 0 {
@@ -210,13 +311,22 @@ impl Events {
     }
 }
 
+impl Drop for Leaf {
+    fn drop(&mut self) {
+        if let Err(error) = kill(&self.path).and_then(|()| remove_tree(&self.path)) {
+            (self.report)(ResourceEvent::CleanupFailed {
+                reason: error.to_string(),
+            });
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 pub(in crate::tools) mod tests {
     use super::*;
-    use crate::{config::Settings, tools::ResourceEvent};
+    use crate::config::Settings;
     use serde_json::json;
-    use std::{sync::Arc, time::Duration};
 
     pub(in crate::tools) fn fixture(
         report: impl Fn(ResourceEvent) + Send + Sync + 'static,
@@ -239,10 +349,17 @@ pub(in crate::tools) mod tests {
 
     pub(in crate::tools) fn processes(resources: &WorkResources) -> usize {
         let group = resources.group.get().unwrap();
-        fs::read_to_string(group.path.join("cgroup.procs"))
+        fs::read_dir(&group.path)
             .unwrap()
-            .lines()
-            .count()
+            .map(|entry| entry.unwrap())
+            .filter(|entry| entry.file_type().unwrap().is_dir())
+            .map(|entry| {
+                fs::read_to_string(entry.path().join("cgroup.procs"))
+                    .unwrap()
+                    .lines()
+                    .count()
+            })
+            .sum()
     }
 
     #[test]
@@ -251,11 +368,13 @@ pub(in crate::tools) mod tests {
             return;
         };
         let group = resources.group.get().unwrap();
-        let before = group.events().unwrap();
+        let mut leaf = group.leaf(&resources).unwrap();
         let status = group
-            .spawn(Command::new("/usr/bin/python3").args([
-                "-c",
-                r#"
+            .spawn(
+                &leaf,
+                Command::new("/usr/bin/python3").args([
+                    "-c",
+                    r#"
 import errno, os
 children = []
 read, write = os.pipe()
@@ -277,13 +396,14 @@ finally:
     for pid in children:
         os.waitpid(pid, 0)
 "#,
-            ]))
+                ]),
+            )
             .unwrap()
             .wait()
             .unwrap();
         assert!(status.success(), "{status}");
         assert_eq!(
-            before.check(&resources).unwrap_err().to_string(),
+            leaf.check(&resources).unwrap_err().to_string(),
             ResourceError::WorkPidLimit.to_string()
         );
     }
@@ -297,9 +417,9 @@ finally:
             return;
         };
         let group = resources.group.get().unwrap();
-        let before = group.events().unwrap();
+        let mut leaf = group.leaf(&resources).unwrap();
         let status = group
-            .spawn(Command::new("/usr/bin/python3").args([
+            .spawn(&leaf, Command::new("/usr/bin/python3").args([
                 "-c",
                 "pages = bytearray(96 * 1024 * 1024); pages[::4096] = b'x' * (len(pages) // 4096)",
             ]))
@@ -309,7 +429,7 @@ finally:
         use std::os::unix::process::ExitStatusExt as _;
         assert_eq!(status.signal(), Some(libc::SIGKILL), "{status}");
         assert_eq!(
-            before.check(&resources).unwrap_err().to_string(),
+            leaf.check(&resources).unwrap_err().to_string(),
             ResourceError::WorkMemoryLimit.to_string()
         );
         assert!(receive.try_iter().any(|event| matches!(
@@ -327,13 +447,49 @@ finally:
             return;
         };
         let group = resources.group.get().unwrap();
+        let leaf = group.leaf(&resources).unwrap();
         let stat = group.path.join("cpu.stat");
         let before = counter(&stat, "nr_throttled").unwrap();
-        let status = group.spawn(Command::new("/usr/bin/python3").args(["-c",
+        let status = group.spawn(&leaf, Command::new("/usr/bin/python3").args(["-c",
             "import time\ndeadline = time.monotonic() + 0.6\nwhile time.monotonic() < deadline: pass"
         ])).unwrap().wait().unwrap();
         assert!(status.success(), "{status}");
         assert!(counter(&stat, "nr_throttled").unwrap() > before);
+    }
+
+    #[test]
+    fn work_cgroup_startup_reaps_leftover_descendants() {
+        let Some(resources) = fixture(|_| {}) else {
+            return;
+        };
+        let isolated_root = &resources.group.get().unwrap().path;
+        let settings = Settings::resolve(
+            &json!({"shellCgroupRoot": isolated_root}),
+            &json!({}),
+            &json!({}),
+        )
+        .unwrap();
+        let leftover = WorkResources::with_reporter(&settings, |_| {});
+        let group = Group::create(Some(isolated_root), &leftover).unwrap();
+        let leaf = group.leaf(&leftover).unwrap();
+        let mut child = group
+            .spawn(&leaf, Command::new("/bin/sleep").arg("120"))
+            .unwrap();
+        let path = group.path.clone();
+        let survivor = isolated_root.join("unrelated");
+        fs::create_dir(&survivor).unwrap();
+        // Reap while the cgroups and their processes are still live.
+        assert!(child.try_wait().unwrap().is_none());
+        let cleanup = WorkResources::reap_leftovers(&settings);
+        if cleanup.is_err() {
+            let _ = child.kill();
+        }
+        let status = child.wait().unwrap();
+        cleanup.unwrap();
+        use std::os::unix::process::ExitStatusExt as _;
+        assert_eq!(status.signal(), Some(libc::SIGKILL), "{status}");
+        assert!(!path.exists());
+        assert!(survivor.is_dir());
     }
 
     #[test]

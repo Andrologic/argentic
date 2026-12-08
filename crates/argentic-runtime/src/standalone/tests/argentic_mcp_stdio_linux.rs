@@ -137,7 +137,10 @@ async fn unstarted_fixture_with_settings(
     tag: &str,
     settings: Value,
 ) -> (Fixture, Host) {
-    let doc = local_document(tag);
+    fixture_with_document(server, local_document(tag), settings).await
+}
+
+async fn fixture_with_document(server: &Server, doc: Value, settings: Value) -> (Fixture, Host) {
     let mut f = Fixture::new(&doc.to_string());
     for (name, contents) in [
         ("peer.py", PEER),
@@ -205,6 +208,74 @@ async fn work_cgroup_mcp_reports_oom_to_the_model() {
         result["workResources"]["limits"]["memoryBytes"],
         48 * 1024 * 1024
     );
+    submit_done(reply);
+    completed(&finish(&host, &run).await);
+    close(&host).await;
+}
+
+#[tokio::test]
+async fn work_cgroup_mcp_survives_shell_pid_denial_between_calls() {
+    let Ok(root) = std::env::var("ARGENTIC_TEST_CGROUP_ROOT") else {
+        assert_ne!(std::env::var("ARGENTIC_REQUIRE_CGROUP").as_deref(), Ok("1"));
+        return;
+    };
+    if !require_sandbox() {
+        return;
+    }
+    let mut server = Server::start().await;
+    let tag = uuid::Uuid::new_v4().to_string();
+    let mut doc = local_document(&tag);
+    doc["agents"]["worker"]["permissions"]["preset"] = json!("workspace");
+    let (_fixture, host) = fixture_with_document(
+        &server,
+        doc,
+        json!({"shellCgroupRoot": root, "shellWorkPids": 24}),
+    )
+    .await;
+    let run = start(&host).await;
+    server.next().await.tool("mcp__local__snapshot", json!({}));
+    let reply = server.next().await;
+    assert_eq!(
+        tool_result(&reply)["structuredContent"]["read"],
+        "workspace-read"
+    );
+    let pid = fixture_pids(&tag).next().expect("MCP process is running");
+    reply.tool(
+        "shell",
+        json!({"command": r#"python3 -c '
+import errno, os
+read_end, write_end = os.pipe()
+for _ in range(48):
+    try:
+        pid = os.fork()
+    except OSError as error:
+        assert error.errno == errno.EAGAIN
+        print("shell reached PID ceiling")
+        break
+    if pid == 0:
+        os.close(write_end)
+        os.read(read_end, 1)
+        os._exit(0)
+else:
+    raise AssertionError("PID ceiling was not enforced")
+' "#}),
+    );
+    let reply = server.next().await;
+    assert!(
+        reply.body["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .contains("shell reached PID ceiling"),
+        "{}",
+        reply.body
+    );
+    reply.tool("mcp__local__snapshot", json!({}));
+    let reply = server.next().await;
+    assert_eq!(
+        tool_result(&reply)["structuredContent"]["read"],
+        "workspace-read"
+    );
+    assert_eq!(fixture_pids(&tag).collect::<Vec<_>>(), [pid]);
     submit_done(reply);
     completed(&finish(&host, &run).await);
     close(&host).await;

@@ -53,6 +53,7 @@ fn run_with(root: &Path, settings: &Settings, command: &str) -> String {
             }],
             scratch: None,
             limits: &limits,
+            resources: None,
         },
         None,
         15_000,

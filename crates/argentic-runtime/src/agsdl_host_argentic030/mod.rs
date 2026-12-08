@@ -185,7 +185,14 @@ mod tests {
 
 impl ArgenticAdapter030 {
     pub fn new(config: ArgenticConfig030) -> Result<Self> {
-        config.validate()?;
+        let settings = config.validate()?;
+        WorkResources::reap_leftovers(&settings).map_err(|error| {
+            failure(
+                "WORK_RESOURCE_UNAVAILABLE",
+                "/settings/shellCgroupRoot",
+                &error.to_string(),
+            )
+        })?;
         Ok(Self(Arc::new(config)))
     }
 }
@@ -985,9 +992,9 @@ impl Executor {
                 biased;
                 _ = cancel.cancelled() => {
                     let deadline = tokio::time::Instant::now() + stop_cleanup;
-                    (run.await, deadline)
+                    (run.await, Some(deadline))
                 }
-                report = &mut run => (report, tokio::time::Instant::now() + stop_cleanup),
+                report = &mut run => (report, None),
             }
         };
         let attempt = port.attempt().clone();
@@ -1024,8 +1031,29 @@ impl Executor {
             }
             (report, outcome)
         });
-        let (report, cleanup) = match tokio::time::timeout_at(deadline, &mut cleanup).await {
-            Ok(result) => result.map_err(|_| stop_uncertain())?,
+        // A normally completed run can take as long as it needs to reap.
+        // Keep listening for Stop during that wait.
+        let (joined, stopping) = if let Some(deadline) = deadline {
+            (tokio::time::timeout_at(deadline, &mut cleanup).await, true)
+        } else {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => (tokio::time::timeout(stop_cleanup, &mut cleanup).await, true),
+                result = &mut cleanup => (Ok(result), false),
+            }
+        };
+        let (report, cleanup) = match joined {
+            Ok(result) => result.map_err(|error| {
+                if stopping {
+                    stop_uncertain()
+                } else {
+                    failure(
+                        "ARGENTIC_WORK_FAILED",
+                        "work",
+                        &format!("Argentic cleanup failed: {error}"),
+                    )
+                }
+            })?,
             Err(_) => {
                 overdue.store(true, std::sync::atomic::Ordering::Release);
                 reapers.spawn_blocking(move || {

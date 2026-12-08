@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::super::process::nonblocking;
 use super::{seccomp, Filesystem, Proxy, RELAY, RELAY_PORT};
-use crate::tools::{resource::linux::Events, WorkResources};
+use crate::tools::{resource::linux::Leaf, WorkResources};
 
 fn inheritable(fd: RawFd) -> io::Result<()> {
     if unsafe { libc::fcntl(fd, libc::F_SETFD, 0) } == -1 {
@@ -95,16 +95,16 @@ fn close_namespace(process: &File) -> io::Result<()> {
 pub(in crate::tools::shell) struct Sandbox {
     pub(in crate::tools::shell) supervisor: Child,
     namespace: Option<File>,
-    pub(in crate::tools::shell) events: Option<Events>,
+    leaf: Option<Leaf>,
 }
 
 impl Sandbox {
     pub(in crate::tools::shell) fn check_resources(
-        &self,
+        &mut self,
         resources: Option<&WorkResources>,
     ) -> io::Result<()> {
-        match (self.events, resources) {
-            (Some(events), Some(resources)) => events.check(resources),
+        match (&mut self.leaf, resources) {
+            (Some(leaf), Some(resources)) => leaf.check(resources),
             _ => Ok(()),
         }
     }
@@ -245,11 +245,12 @@ pub(in crate::tools::shell) fn launch<Guard>(
     ];
     let identity_fds = identity.each_ref().map(|(_, file)| file.as_raw_fd());
     let file_limit = filesystem.limits.file_bytes;
-    let group = filesystem
+    let isolation = filesystem
         .resources
-        .and_then(|resources| resources.group.get());
-    let events = group.map(|group| group.events()).transpose()?;
-    let isolated = group.is_some();
+        .and_then(|resources| resources.group.get().map(|group| (resources, group)))
+        .map(|(resources, group)| group.leaf(resources).map(|leaf| (group, leaf)))
+        .transpose()?;
+    let isolated = isolation.is_some();
     let mut child = Command::new(program);
     child
         .env_clear()
@@ -477,14 +478,14 @@ pub(in crate::tools::shell) fn launch<Guard>(
             Ok(())
         });
     }
-    let supervisor = match group {
-        Some(group) => group.spawn(&mut child),
-        None => child.spawn(),
-    }?;
+    let (supervisor, leaf) = match isolation {
+        Some((group, leaf)) => (group.spawn(&leaf, &mut child)?, Some(leaf)),
+        None => (child.spawn()?, None),
+    };
     let mut sandbox = Sandbox {
         supervisor,
         namespace: None,
-        events,
+        leaf,
     };
     drop(relay);
     drop(environment);
@@ -552,7 +553,7 @@ mod tests {
                 .spawn()
                 .unwrap(),
             namespace: Some(File::open("/dev/null").unwrap()),
-            events: None,
+            leaf: None,
         };
         let close = sandbox.close();
         let reaped = sandbox.supervisor.try_wait().unwrap().is_some();

@@ -175,7 +175,7 @@ impl ArgenticConfig030 {
         }
     }
 
-    pub(super) fn validate(&self) -> Result<()> {
+    pub(super) fn validate(&self) -> Result<Settings> {
         if self.providers.is_empty() {
             return Err(config_error("Configure at least one Argentic provider"));
         }
@@ -280,7 +280,7 @@ impl ArgenticConfig030 {
         {
             validate_responses_limits(&settings, "/settings")?;
         }
-        Ok(())
+        Ok(settings)
     }
 
     pub(super) fn catalogue(&self) -> Result<Vec<Value>> {

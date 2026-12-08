@@ -70,20 +70,15 @@ impl Process {
         self.launched.as_ref()?.0.resources.limits_in_effect()
     }
 
-    /// Read the work counters after a stdio request, including requests that
-    /// failed because their process was killed.
+    /// Read this server's process counters, including when a request failed
+    /// because its process was killed.
     pub fn resource_error(&mut self) -> Option<ResourceError> {
         let (sandbox, _) = self.launched.as_mut()?;
-        let process = &mut sandbox.process;
-        let result = process
+        // Staging is shared. Report exhaustion as a work diagnostic.
+        let _ = sandbox.resources.check_staging();
+        sandbox
+            .process
             .check_resources(Some(&sandbox.resources))
-            .and_then(|()| sandbox.resources.check_staging());
-        if let Some(group) = sandbox.resources.group.get() {
-            if let Ok(events) = group.events() {
-                process.events = Some(events);
-            }
-        }
-        result
             .err()
             .and_then(|error| error.get_ref()?.downcast_ref::<ResourceError>().copied())
     }

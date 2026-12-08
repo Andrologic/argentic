@@ -209,7 +209,7 @@ jobs:
               echo "+cpu +memory +pids" > "$ARGENTIC_TEST_CGROUP_ROOT/cgroup.subtree_control"
               cargo test --locked --lib work_cgroup -- --test-threads=1
               cd ../argentic-runtime
-              cargo test --locked --lib work_cgroup_mcp_reports_oom
+              cargo test --locked --lib work_cgroup_mcp -- --test-threads=1
             '
 
       # Timing thresholds are meaningful on controlled runners only; hosted
