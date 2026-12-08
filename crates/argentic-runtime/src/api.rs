@@ -30,6 +30,7 @@ pub use crate::agsdl_host_projection030::{
     OperatorWorkState, RuntimeProjectionContinuation030, RuntimeProjectionItem030,
     RuntimeProjectionPage030, RuntimeProjectionQuery030, RuntimeProjectionScope030,
 };
+pub use crate::agsdl_host_stop030::resolution::StopResolution;
 pub use crate::tasks::StreamTasks;
 
 /// JSON carried as text by the native capture or stdio protocol.
@@ -176,17 +177,34 @@ impl HostState {
         tasks: &StreamTasks,
         request: &EngineStopRequest,
     ) -> Result<persistence::public::PublicStopState> {
-        self.flow030()
+        let stops = self.flow030();
+        stops
             .supervisors
             .check_argentic_stop(&request.system_start_id)?;
-        if !self
-            .flow030()
-            .supervisors
-            .is_registered(&request.system_start_id)?
-        {
-            if let Some(receipt) =
-                flow::read_retained_stop(pool, request, &self.native_generation()?).await?
-            {
+        if !stops.supervisors.is_registered(&request.system_start_id)? {
+            crate::agsdl_host_stop030::require_unquarantined(pool, &request.system_start_id)
+                .await?;
+            let generation = self.native_generation()?;
+            if let Some(receipt) = flow::read_retained_stop(pool, request, &generation).await? {
+                if matches!(
+                    receipt,
+                    persistence::public::PublicStopState::Uncertain { .. }
+                ) {
+                    crate::agsdl_host_stop030::recover_stop030(
+                        self,
+                        pool,
+                        &request.system_start_id,
+                    )
+                    .await?;
+                    crate::agsdl_host_stop030::require_unquarantined(
+                        pool,
+                        &request.system_start_id,
+                    )
+                    .await?;
+                    return flow::read_retained_stop(pool, request, &generation)
+                        .await
+                        .map(|latest| latest.unwrap_or(receipt));
+                }
                 return Ok(receipt);
             }
         }
@@ -213,6 +231,26 @@ impl HostState {
         }
         Ok(result)
     }
+    /// Reconcile Stops after fencing a previous process under exclusive ownership.
+    pub async fn recover_pending_stops(&self, pool: &SqlitePool) -> Result<()> {
+        flow::recover_pending_stops030(self, pool).await
+    }
+
+    /// Record a trusted operator's disposition of a previous host's unresolved Stop.
+    pub async fn resolve_stop(
+        &self,
+        pool: &SqlitePool,
+        resolution: StopResolution,
+    ) -> Result<StopResolution> {
+        crate::agsdl_host_stop030::resolution::resolve(
+            self,
+            pool,
+            &self.native_generation()?,
+            resolution,
+        )
+        .await
+    }
+
     /// Wake and join the supervisor for a previously requested Stop.
     pub async fn ensure_stop(
         &self,
@@ -225,6 +263,20 @@ impl HostState {
         let result =
             crate::agsdl_host_stop030::ensure(self.flow030(), pool, tasks, system, &generation)
                 .await?;
+        if matches!(
+            result,
+            persistence::public::PublicStopState::Uncertain { .. }
+        ) {
+            crate::agsdl_host_stop030::recover_stop030(self, pool, system).await?;
+            return crate::agsdl_host_stop030::ensure(
+                self.flow030(),
+                pool,
+                tasks,
+                system,
+                &generation,
+            )
+            .await;
+        }
         if self.flow030().supervisors.has_task(system)?
             && matches!(
                 result,

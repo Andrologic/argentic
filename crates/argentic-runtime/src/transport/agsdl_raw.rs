@@ -8,6 +8,7 @@ pub(crate) const INITIALIZATION_TIMEOUT_MESSAGE: &str = "MCP initialization time
 pub(crate) const DISCOVERY_TIMEOUT_MESSAGE: &str = "MCP tool discovery timed out";
 pub(crate) const DELIVERY_TIMEOUT_MESSAGE: &str = "MCP request delivery timed out";
 pub(crate) const TOOL_HANDOFF_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const MAX_SSE_RETRY_MS: u64 = 30_000;
 const MAX_SSE_RESUMES_WITHOUT_PROGRESS: usize = 3;
 pub(crate) const TOOL_BUDGET_EXPIRED: &str = "MCP_TOOL_BUDGET_EXPIRED";
 const HTTP_SESSION_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -364,9 +365,20 @@ fn parameter_headers(schema: &str, arguments: &str) -> Result<reqwest::header::H
     Ok(headers)
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HttpToolIdentity {
+    pub(crate) server: String,
+    pub(crate) request_id: String,
+    pub(crate) session_id: Option<String>,
+    pub(crate) protocol_version: Option<&'static str>,
+}
+
 /// Acquires the native admission guard retained until the HTTP body is handed off.
 pub(crate) type ToolAdmission = std::sync::Arc<
-    dyn Fn() -> futures::future::BoxFuture<'static, Result<Box<dyn Send>>> + Send + Sync,
+    dyn Fn(Option<HttpToolIdentity>) -> futures::future::BoxFuture<'static, Result<Box<dyn Send>>>
+        + Send
+        + Sync,
 >;
 
 pub(crate) struct Session {
@@ -375,6 +387,7 @@ pub(crate) struct Session {
     next_id: u64,
     tool_in_flight: bool,
     tool_admission: Option<ToolAdmission>,
+    tool_request_scope: Option<String>,
     secret_values: Vec<String>,
     #[cfg(all(
         target_os = "linux",
@@ -415,6 +428,7 @@ struct HttpWire {
     listener_failure: Option<ListenerFailure>,
     listener: Option<tokio::task::JoinHandle<()>>,
     listener_stop: Option<CancellationToken>,
+    sse_retry_cap_ms: u64,
 }
 type PostResponse = futures::future::BoxFuture<'static, reqwest::Result<reqwest::Response>>;
 type ListenerFailure = watch::Receiver<Option<CallError>>;
@@ -448,10 +462,17 @@ pub(crate) fn require_stdio() -> Result<()> {
 }
 
 pub(crate) fn start(server: CapturedServer) -> Result<Session> {
+    start_attributed(server, None)
+}
+
+pub(crate) fn start_attributed(
+    server: CapturedServer,
+    containment_id: Option<&str>,
+) -> Result<Session> {
     if matches!(&server.transport, ServerTransport::Stdio(_)) {
         require_stdio()?;
     }
-    start_with_stdio(server, |config| {
+    start_with_stdio(server, containment_id, |config| {
         config.grant.sandbox.command(
             &config.program,
             &config.arguments,
@@ -468,7 +489,7 @@ pub(crate) fn start_test_stdio(server: CapturedServer) -> Result<Session> {
     if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         return start(server);
     }
-    start_with_stdio(server, |config| {
+    start_with_stdio(server, None, |config| {
         let mut command = crate::process::background_tokio_command("/bin/sh");
         command
             .args([
@@ -489,6 +510,7 @@ pub(crate) fn start_test_stdio(server: CapturedServer) -> Result<Session> {
 
 fn start_with_stdio(
     server: CapturedServer,
+    containment_id: Option<&str>,
     stdio: impl FnOnce(&StdioServer) -> std::result::Result<tokio::process::Command, String>,
 ) -> Result<Session> {
     if server.document_name.is_empty() || server.capture_digest.is_empty() {
@@ -504,8 +526,11 @@ fn start_with_stdio(
             secret_values = config.secret_values;
             let policy = &config.grant.sandbox;
             command.stdin(Stdio::piped());
-            let mut process = ContainedBackgroundProcess::spawn(command)
-                .map_err(|e| CallError::transport(e.to_string()))?;
+            let process = match containment_id {
+                Some(id) => ContainedBackgroundProcess::spawn_attributed(command, id),
+                None => ContainedBackgroundProcess::spawn(command),
+            };
+            let mut process = process.map_err(|e| CallError::transport(e.to_string()))?;
             let stdin = process.take_stdin().expect("piped MCP stdin");
             let stdout = process.take_stdout().expect("piped MCP stdout");
             let stderr = process.take_stderr().expect("piped MCP stderr");
@@ -598,6 +623,7 @@ fn start_with_stdio(
                 listener_failure: None,
                 listener: None,
                 listener_stop: None,
+                sse_retry_cap_ms: MAX_SSE_RETRY_MS,
             })
         }
     };
@@ -737,6 +763,7 @@ impl Session {
             next_id: 1,
             tool_in_flight: false,
             tool_admission: None,
+            tool_request_scope: None,
             secret_values,
             #[cfg(all(
                 target_os = "linux",
@@ -744,6 +771,16 @@ impl Session {
             ))]
             linux_read_scope: None,
             wire,
+        }
+    }
+
+    pub(crate) fn local_recovery_identity(&self) -> Option<serde_json::Value> {
+        match &self.wire {
+            Wire::Stdio {
+                process: StdioProcess::Native(process),
+                ..
+            } => Some(process.recovery_identity()),
+            _ => None,
         }
     }
 
@@ -1020,8 +1057,17 @@ impl Session {
             .await
     }
 
+    pub(crate) fn set_sse_retry_cap_ms(&mut self, cap_ms: std::num::NonZeroU64) {
+        if let Wire::Http(http) = &mut self.wire {
+            http.sse_retry_cap_ms = cap_ms.get().min(MAX_SSE_RETRY_MS);
+        }
+    }
+
     pub(crate) fn set_tool_admission(&mut self, admission: ToolAdmission) {
         self.tool_admission = Some(admission);
+    }
+    pub(crate) fn set_tool_request_scope(&mut self, call_id: &str) {
+        self.tool_request_scope = Some(call_id.to_owned());
     }
 
     /// Delivers the stdio frame or hands the HTTP body to the connection.
@@ -1080,6 +1126,21 @@ impl Session {
                     listener_failure: http.listener_failure.as_ref(),
                     budget_deadline,
                 };
+                let identity = self.tool_admission.as_ref().map(|_| HttpToolIdentity {
+                    server: self.server.clone(),
+                    request_id: id.clone(),
+                    session_id: http
+                        .session
+                        .as_ref()
+                        .filter(|session| {
+                            !self
+                                .secret_values
+                                .iter()
+                                .any(|secret| session.contains(secret))
+                        })
+                        .cloned(),
+                    protocol_version: http.version,
+                });
                 Some(
                     delivery
                         .handoff(
@@ -1087,6 +1148,7 @@ impl Session {
                             message,
                             Some(&mut self.tool_in_flight),
                             before_send,
+                            identity,
                         )
                         .await?,
                 )
@@ -1216,6 +1278,7 @@ impl Session {
                 message,
                 Some(&mut self.tool_in_flight),
                 None,
+                None,
             )
             .await?;
         http.receive_post(response, control).await
@@ -1270,7 +1333,10 @@ impl Session {
     }
 
     fn rpc_request(&mut self, method: &str, params: &str) -> Result<(String, String)> {
-        let id = self.next_id.to_string();
+        let id = match (&self.tool_request_scope, method) {
+            (Some(call_id), "tools/call") => format!("{call_id}:{}", self.next_id),
+            _ => self.next_id.to_string(),
+        };
         self.next_id = self
             .next_id
             .checked_add(1)
@@ -1730,6 +1796,7 @@ impl HttpWire {
         let url = self.url.clone();
         let headers = self.headers.clone();
         let session = self.session.clone();
+        let retry_cap_ms = self.sse_retry_cap_ms;
         let version = self
             .version
             .expect("initialized legacy session negotiated a version");
@@ -1833,7 +1900,7 @@ impl HttpWire {
                     // live POST retains its own resumption limit and result.
                     Ok(None) | Err(_) => break,
                 };
-                delay = body.retry_ms;
+                delay = body.retry_ms.min(retry_cap_ms);
                 resume_attempts = body.resume_attempts;
                 tokio::select! {
                     biased;
@@ -1903,7 +1970,7 @@ async fn process_listener_message(
             request = request.header("mcp-session-id", session);
         }
         let response = if has_human_answer {
-            delivery.handoff(request, body, None, None).await?
+            delivery.handoff(request, body, None, None, None).await?
         } else {
             Box::pin(request.body(body).send())
         };
@@ -1972,6 +2039,7 @@ impl HttpDelivery<'_> {
         message: String,
         in_flight: Option<&mut bool>,
         before_send: Option<PrepareHttpHandoff<'_>>,
+        identity: Option<HttpToolIdentity>,
     ) -> Result<PostResponse> {
         let _lease = tokio::select! {
             biased;
@@ -1985,23 +2053,30 @@ impl HttpDelivery<'_> {
             } => return Err(tool_budget_expired()),
             lease = async {
                 match self.admission {
-                    Some(admit) => admit().await.map(Some),
+                    Some(admit) => admit(identity).await.map(Some),
                     None => Ok(None),
                 }
             } => lease?,
         };
         self.control.check()?;
-        let mut deadline = handoff_deadline(self.budget_deadline)?;
         if let Some(preparation) = before_send {
-            deadline = deadline.min(preparation.deadline);
+            let deadline = self.budget_deadline.map_or(preparation.deadline, |budget| {
+                budget.min(preparation.deadline)
+            });
             tokio::select! {
                 biased;
                 error = self.control.cancelled() => return Err(error),
                 error = listener_error(self.listener_failure) => return Err(error),
-                _ = tokio::time::sleep_until(deadline) => return Err(handoff_timeout(self.budget_deadline)),
+                _ = tokio::time::sleep_until(deadline) => {
+                    if self.budget_deadline.is_some_and(|budget| budget <= Instant::now()) {
+                        return Err(tool_budget_expired());
+                    }
+                    return Err(CallError::new("MCP_INTENT_UNAVAILABLE", "Timed out recording the MCP HTTP tool dispatch"));
+                }
                 recorded = preparation.record => recorded?,
             }
         }
+        let deadline = handoff_deadline(self.budget_deadline)?;
         let (handoff, mut accepted) = oneshot::channel();
         let control = self.control.clone();
         let length = message.len();
@@ -2136,7 +2211,10 @@ impl Wire {
                 if body.sse && can_resume {
                     if let Some(id) = body.next_resume()? {
                         // Resume only the response stream. The original POST is never replayed.
-                        tokio::time::sleep(Duration::from_millis(body.retry_ms)).await;
+                        tokio::time::sleep(Duration::from_millis(
+                            body.retry_ms.min(http.sse_retry_cap_ms),
+                        ))
+                        .await;
                         let response = http
                             .request(reqwest::Method::GET)
                             .header("accept", "text/event-stream")
@@ -2245,9 +2323,10 @@ impl Body {
                         } else if let Some(value) = line.strip_prefix("retry:") {
                             let value = value.strip_prefix(' ').unwrap_or(value);
                             if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
-                                if let Ok(ms) = value.parse::<u64>() {
-                                    self.retry_ms = ms;
-                                }
+                                self.retry_ms = value
+                                    .parse::<u64>()
+                                    .unwrap_or(u64::MAX)
+                                    .min(MAX_SSE_RETRY_MS);
                             }
                         }
                     }

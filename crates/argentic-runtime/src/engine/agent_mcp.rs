@@ -751,9 +751,9 @@ impl Bridge {
         #[cfg(test)]
         self.admission.test_yield("mcp.dispatch.before").await;
         let intent = wire.is_remote().then(|| uuid::Uuid::new_v4().to_string());
-        let handoff_deadline = Instant::now() + raw_mcp::TOOL_HANDOFF_TIMEOUT;
+        let journal_deadline = Instant::now() + crate::sqlite::BUSY_TIMEOUT;
         let preparation = intent.as_deref().map(|intent| raw_mcp::PrepareHttpHandoff {
-            deadline: handoff_deadline,
+            deadline: journal_deadline,
             record: Box::pin(async move {
                 self.record_http_intent(intent).await.map_err(|_| {
                     crate::engine::calls::native::CallError::new(
@@ -780,7 +780,13 @@ impl Bridge {
         }
         if sent.is_err() && !wire.tool_in_flight() {
             if let Some(intent) = &intent {
-                self.clear_http_intent(intent, handoff_deadline).await;
+                let cleanup_deadline =
+                    deadline.map_or(journal_deadline, |budget| budget.min(journal_deadline));
+                tokio::select! {
+                    biased;
+                    _ = control.cancelled() => (),
+                    _ = self.clear_http_intent(intent, cleanup_deadline) => (),
+                }
             }
         }
         let pending = match sent {
@@ -1217,7 +1223,7 @@ impl Bridge {
         }
         if let Some(intent) = &intent {
             if !wire.tool_in_flight() {
-                self.clear_http_intent(intent, Instant::now() + raw_mcp::TOOL_HANDOFF_TIMEOUT)
+                self.clear_http_intent(intent, Instant::now() + crate::sqlite::BUSY_TIMEOUT)
                     .await;
             }
         }

@@ -446,6 +446,9 @@ pub(crate) async fn launch_native030<A: CallAuthority030, T>(
     let _gate = authority.admission_lock().lock_owned().await;
     authority.call_commits().require_clear(attempt.identity())?;
     let mut db = pool.acquire().await?;
+    sqlx::query("PRAGMA synchronous=FULL")
+        .execute(&mut *db)
+        .await?;
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
     // Consume the owned launch even when the work clock has already expired.
     // In that case the join settles the clock failure without starting IO.
@@ -457,6 +460,14 @@ pub(crate) async fn launch_native030<A: CallAuthority030, T>(
     let expired = protocol::settlement_cause_tx(&mut tx, authority, attempt)
         .await?
         .is_some();
+    if !expired {
+        executor::record_executor_tx(
+            &mut tx,
+            attempt,
+            serde_json::json!({"kind":"callLaunch","containmentId":attempt.call_id()}),
+        )
+        .await?;
+    }
     commit_call_tx(tx, authority, attempt).await?;
     Ok((!expired).then(start))
 }

@@ -728,8 +728,10 @@ impl Executor {
         }));
         registry = registry.with_work_resources(resources.clone());
         if writable {
-            registry =
-                registry.with_publication_journal(Arc::new(publication::Journal::new(&work)));
+            registry = registry.with_publication_journal(Arc::new(publication::Journal::new(
+                &work,
+                cancel.clone(),
+            )));
         }
         let local_mcp = definition["mcpServers"].as_array().is_some_and(|servers| {
             servers

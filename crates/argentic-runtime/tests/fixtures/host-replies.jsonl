@@ -18,3 +18,5 @@
 {"error":{"code":"CONFLICT","message":"Projection changed since the previous page","pointer":"continuation","work":null},"shutdownStarted":false}
 {"error":{"code":"SHUTDOWN_PENDING","message":"Retirement is incomplete","pointer":"host","work":null},"retryingDrain":true,"shutdownStarted":true}
 {"drained":true}
+{"result":{"attestation":"The executor administrator confirmed that the request ended.","operator":"ops@example.test","stopRequestId":"stop-1","systemStartId":"sys"}}
+{"result":{"kind":"operatorAttested","requestId":"stop-1"}}

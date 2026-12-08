@@ -248,6 +248,57 @@ pub fn apply_background_containment(command: &mut tokio::process::Command) {
     command.process_group(0);
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ReapWitness {
+    path_bytes: Vec<u8>,
+    device: u64,
+    inode: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl ReapWitness {
+    fn path(&self) -> &Path {
+        use std::os::unix::ffi::OsStrExt;
+        Path::new(OsStr::from_bytes(&self.path_bytes))
+    }
+
+    fn matches_file(&self, metadata: &std::fs::Metadata) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        metadata.is_file()
+            && metadata.dev() == self.device
+            && metadata.ino() == self.inode
+            && metadata.mode() & 0o7777 == 0o600
+    }
+
+    pub(crate) fn confirms_end(&self) -> bool {
+        use std::{io::Read, os::unix::fs::OpenOptionsExt};
+        let check = || -> io::Result<bool> {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(self.path())?;
+            if !self.matches_file(&file.metadata()?) {
+                return Ok(false);
+            }
+            let mut proof = Vec::new();
+            file.take(2).read_to_end(&mut proof)?;
+            Ok(proof == [1])
+        };
+        check().unwrap_or(false)
+    }
+
+    pub(crate) fn remove(&self) {
+        let path = self.path();
+        if path
+            .symlink_metadata()
+            .is_ok_and(|metadata| self.matches_file(&metadata))
+        {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct ContainedBackgroundProcess {
     #[cfg(target_os = "linux")]
@@ -258,6 +309,8 @@ pub struct ContainedBackgroundProcess {
     command_status: tokio::net::unix::pipe::Receiver,
     #[cfg(target_os = "linux")]
     command_exit: Option<ExitStatus>,
+    #[cfg(target_os = "linux")]
+    reap_witness: Option<(tempfile::NamedTempFile, ReapWitness)>,
     #[cfg(unix)]
     process_group_id: Option<u32>,
     #[cfg(unix)]
@@ -269,12 +322,83 @@ pub struct ContainedBackgroundProcess {
 }
 
 impl ContainedBackgroundProcess {
-    pub fn spawn(mut command: tokio::process::Command) -> io::Result<Self> {
+    pub fn spawn(command: tokio::process::Command) -> io::Result<Self> {
+        Self::spawn_inner(
+            command,
+            None,
+            #[cfg(target_os = "linux")]
+            None,
+        )
+    }
+
+    pub(crate) fn spawn_attributed(
+        command: tokio::process::Command,
+        containment_id: &str,
+    ) -> io::Result<Self> {
+        Self::spawn_inner(
+            command,
+            Some(containment_id),
+            #[cfg(target_os = "linux")]
+            None,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn spawn_with_reap_witness(
+        command: tokio::process::Command,
+        private_data_root: &Path,
+        sandbox: &crate::agsdl_host_confinement::SandboxPolicy,
+        containment_id: &str,
+    ) -> io::Result<Self> {
+        use std::os::unix::{
+            ffi::OsStrExt,
+            fs::{DirBuilderExt, MetadataExt},
+        };
+        let require_private = |path: &Path| -> io::Result<()> {
+            let metadata = path.symlink_metadata()?;
+            if !metadata.is_dir() {
+                return Err(io::Error::other("Call reap storage must be a directory"));
+            }
+            crate::sqlite::require_private(path, &metadata, 0o700)
+                .map_err(|error| io::Error::other(error.message))
+        };
+        let root = private_data_root.canonicalize()?;
+        require_private(&root)?;
+        let directory = root.join("call-reap");
+        if sandbox.overlaps_write_scope(&directory) {
+            return Err(io::Error::other(
+                "Call reap directory overlaps the granted write scope",
+            ));
+        }
+        match std::fs::DirBuilder::new().mode(0o700).create(&directory) {
+            Ok(()) => std::fs::File::open(&root)?.sync_all()?,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(error) => return Err(error),
+        }
+        require_private(&directory)?;
+        let file = tempfile::Builder::new()
+            .prefix("process-reap-")
+            .tempfile_in(&directory)?;
+        std::fs::File::open(&directory)?.sync_all()?;
+        let metadata = file.as_file().metadata()?;
+        let witness = ReapWitness {
+            path_bytes: file.path().as_os_str().as_bytes().to_vec(),
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        };
+        Self::spawn_inner(command, Some(containment_id), Some((file, witness)))
+    }
+
+    fn spawn_inner(
+        mut command: tokio::process::Command,
+        _containment_id: Option<&str>,
+        #[cfg(target_os = "linux")] reap_witness: Option<(tempfile::NamedTempFile, ReapWitness)>,
+    ) -> io::Result<Self> {
         #[cfg(target_os = "linux")]
         LinuxPidFd::require_support()?;
         apply_background_containment(&mut command);
         #[cfg(unix)]
-        let containment_id = next_containment_id();
+        let containment_id = _containment_id.map_or_else(next_containment_id, str::to_owned);
         #[cfg(unix)]
         command.env(CONTAINMENT_ID_ENV, &containment_id);
         #[cfg(target_os = "macos")]
@@ -306,6 +430,9 @@ impl ContainedBackgroundProcess {
             let descriptor = writer.as_raw_fd();
             let (startup_reader, startup_writer) = UnixStream::pair()?;
             let startup_descriptor = startup_writer.as_raw_fd();
+            let witness = reap_witness
+                .as_ref()
+                .map(|(file, _)| file.as_file().as_raw_fd());
             #[cfg(test)]
             let fail_after_sweep = FAIL_LINUX_SETUP_AFTER_SWEEP.take();
             // Drop signals the workload. The reaper must survive long enough
@@ -318,6 +445,7 @@ impl ContainedBackgroundProcess {
                     install_linux_process_supervisor(
                         descriptor,
                         startup_descriptor,
+                        witness,
                         #[cfg(test)]
                         fail_after_sweep,
                     )
@@ -369,6 +497,8 @@ impl ContainedBackgroundProcess {
             command_status,
             #[cfg(target_os = "linux")]
             command_exit: None,
+            #[cfg(target_os = "linux")]
+            reap_witness,
             #[cfg(unix)]
             process_group_id,
             #[cfg(unix)]
@@ -386,6 +516,32 @@ impl ContainedBackgroundProcess {
 
     pub fn id(&self) -> Option<u32> {
         self.child.id()
+    }
+
+    pub(crate) fn recovery_identity(&self) -> serde_json::Value {
+        #[allow(unused_mut)]
+        let mut identity = serde_json::json!({"pid": self.id()});
+        #[cfg(unix)]
+        {
+            identity["processGroup"] = serde_json::json!(self.process_group_id);
+            identity["containmentId"] = serde_json::json!(self.containment_id);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            identity["containmentMarker"] = serde_json::json!(self.containment_marker.path);
+        }
+        #[cfg(target_os = "linux")]
+        if let Some((_, witness)) = &self.reap_witness {
+            identity["privateReapWitness"] = serde_json::json!(witness);
+        }
+        identity
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn retain_reap_witness(&mut self) {
+        if let Some((file, _)) = &mut self.reap_witness {
+            file.disable_cleanup(true);
+        }
     }
 
     pub fn take_stdin(&mut self) -> Option<tokio::process::ChildStdin> {
@@ -808,11 +964,13 @@ thread_local! {
 fn install_linux_process_supervisor(
     status_descriptor: i32,
     startup_descriptor: i32,
+    witness: Option<i32>,
     #[cfg(test)] fail_after_sweep: bool,
 ) -> io::Result<()> {
     match setup_linux_supervisor(
         status_descriptor,
         startup_descriptor,
+        witness,
         #[cfg(test)]
         fail_after_sweep,
     ) {
@@ -822,7 +980,7 @@ fn install_linux_process_supervisor(
             // SAFETY: Only the supervisor owns and closes its inherited copy of the startup writer
             // here.
             unsafe { libc::close(startup_descriptor) };
-            supervise_linux_command(command_process_id, status_descriptor)
+            supervise_linux_command(command_process_id, status_descriptor, witness)
         }
         Err(error) => {
             write_linux_status(
@@ -840,6 +998,7 @@ fn install_linux_process_supervisor(
 fn setup_linux_supervisor(
     status_descriptor: i32,
     startup_descriptor: i32,
+    witness: Option<i32>,
     #[cfg(test)] fail_after_sweep: bool,
 ) -> io::Result<Option<libc::pid_t>> {
     // SAFETY: PR_SET_CHILD_SUBREAPER expects the integer value 1 and no pointer arguments.
@@ -861,6 +1020,7 @@ fn setup_linux_supervisor(
         supervisor_group,
         status_descriptor,
         startup_descriptor,
+        witness,
         #[cfg(test)]
         fail_after_sweep,
     );
@@ -875,6 +1035,7 @@ fn start_linux_workload(
     supervisor_group: libc::pid_t,
     status_descriptor: i32,
     startup_descriptor: i32,
+    witness: Option<i32>,
     #[cfg(test)] fail_after_sweep: bool,
 ) -> io::Result<Option<libc::pid_t>> {
     use std::{
@@ -901,6 +1062,9 @@ fn start_linux_workload(
         unsafe {
             libc::close(status_descriptor);
             libc::close(startup_descriptor);
+            if let Some(witness) = witness {
+                libc::close(witness);
+            }
         };
         // Do not exec until the supervisor is in its own group and has
         // closed its unrelated descriptors.
@@ -917,11 +1081,21 @@ fn start_linux_workload(
         if unsafe { libc::setpgid(0, supervisor_group) } == -1 {
             return Err(io::Error::last_os_error());
         }
-        close_linux_file_descriptors_except([
+        let preserved = [
             status_descriptor,
             startup_descriptor,
             ready_writer.as_raw_fd(),
-        ])?;
+        ];
+        if let Some(witness) = witness {
+            close_linux_file_descriptors_except([
+                preserved[0],
+                preserved[1],
+                preserved[2],
+                witness,
+            ])?;
+        } else {
+            close_linux_file_descriptors_except(preserved)?;
+        }
         #[cfg(test)]
         if fail_after_sweep {
             return Err(io::Error::from_raw_os_error(libc::EIO));
@@ -945,7 +1119,11 @@ fn reap_linux_setup_child(pid: libc::pid_t) {
 }
 
 #[cfg(target_os = "linux")]
-fn supervise_linux_command(command_process_id: libc::pid_t, status_descriptor: i32) -> ! {
+fn supervise_linux_command(
+    command_process_id: libc::pid_t,
+    status_descriptor: i32,
+    witness: Option<i32>,
+) -> ! {
     // SAFETY: SIG_IGN is the valid disposition sentinel. This supervisor has no other threads.
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
@@ -972,8 +1150,20 @@ fn supervise_linux_command(command_process_id: libc::pid_t, status_descriptor: i
         let error = io::Error::last_os_error();
         match error.raw_os_error() {
             Some(libc::EINTR) => continue,
-            // SAFETY: This dedicated supervisor can exit without invoking inherited cleanup.
-            Some(libc::ECHILD) if command_status_reported => unsafe { libc::_exit(0) },
+            Some(libc::ECHILD) if command_status_reported => {
+                if let Some(witness) = witness {
+                    // SAFETY: this supervisor owns an open descriptor for the
+                    // private witness, and the one-byte buffer lives until write returns.
+                    unsafe {
+                        if libc::write(witness, [1_u8].as_ptr().cast(), 1) == 1 {
+                            libc::fdatasync(witness);
+                        }
+                    }
+                }
+                // SAFETY: this is the forked supervisor. All workload children
+                // have been reaped. Exit without running inherited destructors.
+                unsafe { libc::_exit(0) }
+            }
             // SAFETY: An unrecoverable wait error ends this supervisor without invoking inherited
             // cleanup.
             _ => unsafe { libc::_exit(1) },
@@ -2400,6 +2590,46 @@ mod tests {
     };
     #[cfg(unix)]
     use std::fs;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn rejects_reap_storage_overlapping_a_granted_write_scope() {
+        use crate::agsdl_host_confinement::{FileAccess, OsCeiling, PathScope, SandboxPolicy};
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let data = root.path().canonicalize().unwrap();
+        let nested = data.join("call-reap");
+        fs::create_dir(&nested).unwrap();
+        fs::set_permissions(&nested, fs::Permissions::from_mode(0o700)).unwrap();
+        let inside = nested.join("writable");
+        fs::create_dir(&inside).unwrap();
+        for writable in [data.clone(), inside] {
+            let policy = SandboxPolicy::from_authorized_ceilings(
+                "fixture".into(),
+                &[OsCeiling {
+                    write: FileAccess {
+                        allow: vec![PathScope::Subtree(writable)],
+                        block: vec![],
+                    },
+                    ..Default::default()
+                }],
+            )
+            .unwrap();
+            let command = tokio::process::Command::new("/bin/true");
+            let error = super::ContainedBackgroundProcess::spawn_with_reap_witness(
+                command, &data, &policy, "fixture",
+            )
+            .unwrap_err();
+            assert!(error
+                .to_string()
+                .contains("overlaps the granted write scope"));
+            assert_eq!(fs::read_dir(&nested).unwrap().count(), 1);
+        }
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

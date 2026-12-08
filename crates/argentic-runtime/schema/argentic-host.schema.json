@@ -323,6 +323,31 @@
           "additionalProperties": false
         },
         {
+          "description": "Record an operator attestation for a previous host's unresolved Stop.",
+          "type": "object",
+          "required": [
+            "input",
+            "op"
+          ],
+          "properties": {
+            "input": {
+              "description": "Run, original Stop request, and the operator's attestation.",
+              "allOf": [
+                {
+                  "$ref": "#/definitions/StopResolution"
+                }
+              ]
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "resolveStop"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
           "description": "Retire the approved runs and leave inspection available.",
           "type": "object",
           "required": [
@@ -451,6 +476,14 @@
           "allOf": [
             {
               "$ref": "#/definitions/PublicStopState"
+            }
+          ]
+        },
+        {
+          "description": "Durable operator attestation.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/StopResolution"
             }
           ]
         },
@@ -1564,7 +1597,8 @@
               "enum": [
                 "answer",
                 "controlRun",
-                "stop"
+                "stop",
+                "resolveStop"
               ]
             },
             "requestId": {
@@ -1838,6 +1872,13 @@
           "type": "string",
           "enum": [
             "stop"
+          ]
+        },
+        {
+          "description": "Resolve a previous host's unresolved Stop by operator attestation.",
+          "type": "string",
+          "enum": [
+            "resolveStop"
           ]
         },
         {
@@ -2260,6 +2301,25 @@
               "type": "string",
               "enum": [
                 "confirmed"
+              ]
+            },
+            "requestId": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "requestId"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "operatorAttested"
               ]
             },
             "requestId": {
@@ -3185,6 +3245,17 @@
           "description": "The standalone host fenced this run after its Stop failed recovery checks.",
           "type": "boolean"
         },
+        "stopResolution": {
+          "description": "Operator disposition of an unresolved Stop from a previous host.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/StopResolution"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "stopping": {
           "type": "boolean"
         },
@@ -3460,6 +3531,35 @@
           ]
         },
         "type": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "StopResolution": {
+      "description": "An operator's disposition of a Stop that has no physical-end proof.",
+      "type": "object",
+      "required": [
+        "attestation",
+        "operator",
+        "stopRequestId",
+        "systemStartId"
+      ],
+      "properties": {
+        "attestation": {
+          "description": "What the operator verified outside the runtime.",
+          "type": "string"
+        },
+        "operator": {
+          "description": "Operator identifier, supplied by the trusted host integration.",
+          "type": "string"
+        },
+        "stopRequestId": {
+          "description": "ID of the original whole-run Stop.",
+          "type": "string"
+        },
+        "systemStartId": {
+          "description": "Run whose retained Stop is being resolved.",
           "type": "string"
         }
       },

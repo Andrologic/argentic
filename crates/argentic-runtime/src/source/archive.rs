@@ -911,7 +911,14 @@ pub(super) mod tests {
             entries.insert("archive.json".into(), serde_json::to_vec(&index).unwrap());
             std::fs::write(&source, stored_zip(&entries)).unwrap();
             let Err(error) =
-                crate::standalone::Host::open(&data, &workspace, &source, &policy, &digest).await
+                crate::standalone::Host::open_with_options(crate::standalone::HostOptions {
+                    data: &data,
+                    workspace: &workspace,
+                    source: &source,
+                    policy: &policy,
+                    approved_sha256: &digest,
+                })
+                .await
             else {
                 panic!("accepted {variant} archive")
             };
@@ -963,13 +970,13 @@ pub(super) mod tests {
             .enumerate()
         {
             let data = temp.path().join(format!("data-{i}"));
-            let host = crate::standalone::Host::open(
-                &data,
-                &workspace,
+            let host = crate::standalone::Host::open_with_options(crate::standalone::HostOptions {
+                data: &data,
+                workspace: &workspace,
                 source,
-                &policy,
-                &sha256(approval),
-            )
+                policy: &policy,
+                approved_sha256: &sha256(approval),
+            })
             .await
             .unwrap();
             if source == &archive {
