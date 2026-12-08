@@ -6,6 +6,8 @@ use sqlx::{
 };
 use std::{path::Path, time::Duration};
 
+pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Initial engine-only schema equivalent to Macro after its migration 042.
 /// Macro keeps its migration ledger and must not replay this initializer.
 pub const INITIAL_SCHEMA: &str = include_str!("../assets/schema/post042.sql");
@@ -242,7 +244,7 @@ fn options() -> SqliteConnectOptions {
     SqliteConnectOptions::new()
         .foreign_keys(true)
         .synchronous(SqliteSynchronous::Full)
-        .busy_timeout(Duration::from_secs(30))
+        .busy_timeout(BUSY_TIMEOUT)
 }
 async fn connect(options: SqliteConnectOptions) -> Result<SqlitePool, sqlx::Error> {
     // Keep a connection alive for the entire pool lifetime, including idle runs.

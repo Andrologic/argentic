@@ -706,8 +706,10 @@ impl Executor {
         let mut registry = Registry::with_toolbox(roots, policies.clone(), toolbox)
             .map_err(|_| missing("toolRegistry"))?;
         if writable {
-            registry =
-                registry.with_publication_journal(Arc::new(publication::Journal::new(&work)));
+            registry = registry.with_publication_journal(Arc::new(publication::Journal::new(
+                &work,
+                cancel.clone(),
+            )));
         }
         #[cfg(all(
             target_os = "linux",

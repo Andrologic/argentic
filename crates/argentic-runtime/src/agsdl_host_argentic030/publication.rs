@@ -1,49 +1,61 @@
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 use argentic_harness::tools::{PublicationJournal, PublicationSummary};
 use serde_json::json;
-use sqlx::{pool::PoolConnection, Connection, Sqlite, SqliteConnection, SqlitePool};
-use tokio::sync::Mutex;
+use sqlx::{SqlStr, Sqlite, SqliteConnection, SqlitePool, Transaction};
+use tokio::sync::{Mutex, OwnedMutexGuard};
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     harness::{AgentWork030, FlowWorkAttempt030},
     persistence::{flow030::FlowIdentity030, Result},
+    sqlite::BUSY_TIMEOUT,
 };
-
-const JOURNAL_WAIT: Duration = Duration::from_secs(1);
 
 pub(super) struct Journal {
     pool: SqlitePool,
     admission: Arc<Mutex<()>>,
+    cancel: CancellationToken,
     attempt: FlowWorkAttempt030,
     #[cfg(test)]
     operator: crate::agsdl_host_flow030::operator030::AgentOperator030,
 }
 
 impl Journal {
-    pub(super) fn new(work: &AgentWork030) -> Self {
+    pub(super) fn new(work: &AgentWork030, cancel: CancellationToken) -> Self {
         Self {
             pool: work.operator.work_store(),
             admission: work.operator.admission_lock(),
+            cancel,
             attempt: work.attempt.clone(),
             #[cfg(test)]
             operator: work.operator.clone(),
         }
     }
 
-    async fn writable_connection(&self) -> Result<PoolConnection<Sqlite>> {
-        let mut connection = self.pool.acquire().await?;
-        sqlx::query("PRAGMA synchronous=FULL")
-            .execute(&mut *connection)
-            .await?;
-        Ok(connection)
+    async fn acquire(&self) -> Result<(OwnedMutexGuard<()>, Transaction<'static, Sqlite>)> {
+        loop {
+            drop(self.admission.lock().await);
+            let mut connection = self.pool.acquire().await?;
+            sqlx::query("PRAGMA synchronous=FULL")
+                .execute(&mut *connection)
+                .await?;
+            let tx = Transaction::begin(connection, Some(SqlStr::from_static("BEGIN IMMEDIATE")))
+                .await?;
+            // Stop and other engine writers acquire admission before SQLite.
+            // Give up the writer before waiting for a holder of that gate.
+            if let Ok(admission) = self.admission.clone().try_lock_owned() {
+                return Ok((admission, tx));
+            }
+            tx.rollback().await?;
+        }
     }
 
-    async fn record_intent(&self, planned_changes: i64) -> Result<bool> {
-        // Order the intent with this operator's admitted writes and read snapshots.
-        let _admission = self.admission.lock().await;
-        let mut connection = self.writable_connection().await?;
-        let mut tx = connection.begin_with("BEGIN IMMEDIATE").await?;
+    async fn record_intent(
+        &self,
+        mut tx: Transaction<'static, Sqlite>,
+        planned_changes: i64,
+    ) -> Result<bool> {
         let identity = self.attempt.identity();
         let work = self.attempt.work();
         // The instance key fences subsequent work even if its activation changed.
@@ -70,10 +82,11 @@ impl Journal {
         Ok(inserted.rows_affected() == 1)
     }
 
-    async fn record_outcome(&self, failure: Option<PublicationSummary>) -> Result<bool> {
-        let _admission = self.admission.lock().await;
-        let mut connection = self.writable_connection().await?;
-        let mut tx = connection.begin_with("BEGIN IMMEDIATE").await?;
+    async fn record_outcome(
+        &self,
+        mut tx: Transaction<'static, Sqlite>,
+        failure: Option<PublicationSummary>,
+    ) -> Result<bool> {
         let identity = self.attempt.identity();
         let activation_id = &self.attempt.work().activation_id;
         let removed = sqlx::query(
@@ -134,29 +147,66 @@ impl PublicationJournal for Journal {
             .await;
         let planned_changes = i64::try_from(planned_changes)
             .map_err(|_| "Workspace publication exceeds the change limit")?;
-        match tokio::time::timeout(JOURNAL_WAIT, self.record_intent(planned_changes)).await {
-            Ok(Ok(true)) => {
+        let acquire = self.acquire();
+        #[cfg(test)]
+        let acquire = async {
+            let mut acquire = std::pin::pin!(acquire);
+            if let std::task::Poll::Ready(result) = futures::poll!(&mut acquire) {
+                return result;
+            }
+            self.operator
+                .test_yield("argentic.publication.waiting")
+                .await;
+            acquire.await
+        };
+        let acquired = tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => {
+                #[cfg(test)]
+                self.operator.test_yield("argentic.publication.cancelled").await;
+                return Err("Workspace publication cancelled before any files changed.".into());
+            }
+            acquired = tokio::time::timeout(BUSY_TIMEOUT, acquire) => acquired,
+        };
+        let Ok(Ok((admission, tx))) = acquired else {
+            self.report_unconfirmed("argentic.publicationIntentUnconfirmed", None);
+            return Err(
+                "Could not acquire the workspace publication journal. No files changed. Retry the tool call."
+                    .into(),
+            );
+        };
+        // Once the write starts, wait for the commit result so cancellation
+        // cannot leave an intent whose publication never gets to settle it.
+        let recorded = self.record_intent(tx, planned_changes).await;
+        drop(admission);
+        match recorded {
+            Ok(true) => {
                 #[cfg(test)]
                 self.operator
                     .test_yield("argentic.publication.intent")
                     .await;
                 Ok(())
             }
-            Ok(Ok(false)) => {
+            Ok(false) => {
                 Err("Workspace publication has an unfinished intent or this run is stopping".into())
             }
-            _ => {
+            Err(_) => {
                 self.report_unconfirmed("argentic.publicationIntentUnconfirmed", None);
-                Err("Workspace publication could not be durably admitted".into())
+                Err("Could not record the workspace publication intent. No files changed. Retry the tool call.".into())
             }
         }
     }
 
     async fn settle(&self, failure: Option<PublicationSummary>) -> std::result::Result<(), String> {
-        if !matches!(
-            tokio::time::timeout(JOURNAL_WAIT, self.record_outcome(failure)).await,
-            Ok(Ok(true))
-        ) {
+        // The filesystem may already have changed, so settle even after Stop.
+        let recorded = if let Ok(Ok((_admission, tx))) =
+            tokio::time::timeout(BUSY_TIMEOUT, self.acquire()).await
+        {
+            self.record_outcome(tx, failure).await
+        } else {
+            Ok(false)
+        };
+        if !matches!(recorded, Ok(true)) {
             self.report_unconfirmed("argentic.publicationOutcomeUnconfirmed", failure);
             return Err(
                 "Workspace publication outcome could not be recorded. Files may have changed"
