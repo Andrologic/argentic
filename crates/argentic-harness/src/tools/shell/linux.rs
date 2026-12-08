@@ -9,7 +9,10 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 pub(super) mod launcher;
+#[cfg(test)]
+mod sandbox_compatibility;
 mod seccomp;
+pub(in crate::tools::shell) mod toolchains;
 use super::{
     process::{nonblocking, Capture},
     proxy::Proxy,
@@ -65,6 +68,7 @@ pub(super) fn preflight_mode(network: bool, mcp: bool) -> Result<(), String> {
         5_000,
         &CancellationToken::new(),
         mcp,
+        || (),
     )
     .map_err(|error| error.to_string())
     .and_then(|output| {
@@ -83,12 +87,13 @@ pub(super) fn preflight_mode(network: bool, mcp: bool) -> Result<(), String> {
     })
 }
 
-pub(super) fn run(
+pub(super) fn run<Guard>(
     command: &str,
     filesystem: &Filesystem<'_>,
     proxy: Option<&Proxy>,
     timeout_ms: u64,
     cancel: &CancellationToken,
+    admission: impl FnOnce() -> Guard,
 ) -> Result<String, String> {
     let program = binary()?;
     run_inner(
@@ -100,12 +105,13 @@ pub(super) fn run(
         timeout_ms,
         cancel,
         false,
+        admission,
     )
     .map_err(|e| e.to_string())
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_inner(
+fn run_inner<Guard>(
     program: &Path,
     command: &str,
     filesystem: &Filesystem<'_>,
@@ -114,6 +120,7 @@ fn run_inner(
     timeout_ms: u64,
     cancel: &CancellationToken,
     mcp: bool,
+    admission: impl FnOnce() -> Guard,
 ) -> io::Result<String> {
     let budgets = filesystem.budgets()?;
     let start = Instant::now();
@@ -145,7 +152,7 @@ fn run_inner(
             for budget in &budgets {
                 budget.check(cancel, &deadline)?;
             }
-            Ok(())
+            Ok(admission())
         },
     )?;
     let mut stdout = sandbox
@@ -349,6 +356,7 @@ mod tests {
                 5_000,
                 &CancellationToken::new(),
                 false,
+                || (),
             )
             .unwrap()
         };

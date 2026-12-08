@@ -115,6 +115,8 @@ impl Sandbox {
 
     pub(in crate::tools::shell) fn close(&mut self) -> io::Result<()> {
         let mut errors = Vec::new();
+        // The kernel kills every descendant as PID 1 exits. Only the
+        // supervisor cleanup below relies on the host process group.
         if let Some(namespace) = &self.namespace {
             errors.extend(close_namespace(namespace).err());
         }
@@ -265,6 +267,7 @@ pub(in crate::tools::shell) fn launch<Guard>(
         "--unshare-user",
         "--disable-userns",
         "--as-pid-1",
+        // No host controlling terminal or terminal descriptor is passed on.
         "--new-session",
         "--die-with-parent",
         "--cap-drop",
@@ -293,6 +296,10 @@ pub(in crate::tools::shell) fn launch<Guard>(
     {
         child.args(["--ro-bind-try", system, system]);
         read_only.push(system.into());
+    }
+    for path in &filesystem.limits.toolchains.mounts {
+        child.arg("--ro-bind").arg(path).arg(path);
+        read_only.push(path.to_string_lossy().into_owned());
     }
     if let Some(relay_fd) = relay_fd {
         child
@@ -367,7 +374,9 @@ pub(in crate::tools::shell) fn launch<Guard>(
         "--clearenv",
         "--setenv",
         "PATH",
-        "/usr/bin:/bin",
+    ]);
+    child.arg(filesystem.limits.toolchains.path());
+    child.args([
         "--setenv",
         "HOME",
         "/tmp",

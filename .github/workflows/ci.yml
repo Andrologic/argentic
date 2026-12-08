@@ -176,7 +176,12 @@ jobs:
       - name: Test argentic-harness
         if: matrix.lane == 'support'
         working-directory: crates/argentic-harness
-        run: cargo test --locked --all-targets
+        run: cargo test --locked --all-targets -- --skip sandbox_compatibility
+
+      - name: Probe Linux sandbox compatibility
+        if: runner.os == 'Linux' && matrix.lane == 'support'
+        working-directory: crates/argentic-harness
+        run: cargo test --locked --lib sandbox_compatibility -- --nocapture
 
       - name: Test delegated per-work resource limits
         if: runner.os == 'Linux' && matrix.lane == 'support'
