@@ -33,8 +33,9 @@ Match `contextWindowTokens` to the server's loaded context, including
 Ollama's effective `num_ctx`. Some endpoints silently truncate history.
 Argentic uses the configured value to compact early and leave space for
 output. For a small context, lower `maxOutputTokens` as well. If the
-prompt itself fills the window, load a larger context or enable
-`deferMcpTools` when the work uses a large MCP catalogue.
+prompt itself fills the window, load a larger context. Argentic uses
+`mcp_search` when MCP definitions would occupy more than a quarter of the
+context window. Set `deferMcpTools: true` to always use search.
 
 ### Run a read-only work
 

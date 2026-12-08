@@ -253,17 +253,30 @@ impl Policy {
         } else {
             subject
         };
+        self.rule_effect(action, subject)
+            .unwrap_or_else(|| self.default_effect(action, zone))
+    }
+
+    fn rule_effect(&self, action: Action, subject: &str) -> Option<Effect> {
+        self.matching_rules(action, subject)
+            .map(|(_, effect)| effect)
+            .max()
+    }
+
+    fn matching_rules<'a>(
+        &'a self,
+        action: Action,
+        subject: &'a str,
+    ) -> impl Iterator<Item = (Option<&'a Matcher>, Effect)> {
         self.rules
             .iter()
-            .filter(|(kind, pattern, _)| {
+            .filter(move |(kind, pattern, _)| {
                 *kind == action
                     && pattern
                         .as_ref()
                         .is_none_or(|pattern| pattern.matches(subject))
             })
-            .map(|(_, _, effect)| *effect)
-            .max()
-            .unwrap_or_else(|| self.default_effect(action, zone))
+            .map(|(_, matcher, effect)| (matcher.as_ref(), *effect))
     }
 
     pub(crate) fn path_zone(&self, path: &Path, zone: Zone) -> Zone {
@@ -286,9 +299,42 @@ impl Policy {
     }
 
     pub fn path_effect(&self, action: Action, path: &Path, zone: Zone) -> Effect {
-        slash_path(path).map_or(Effect::Deny, |subject| {
-            self.decide(action, &subject, self.path_zone(path, zone))
-        })
+        Self::file_effect(std::iter::once(self), action, path, zone)
+    }
+
+    /// Intersect the authored policies before applying the sensitive-file default.
+    pub fn file_effect<'a>(
+        policies: impl IntoIterator<Item = &'a Self>,
+        action: Action,
+        path: &Path,
+        zone: Zone,
+    ) -> Effect {
+        let Some(subject) = slash_path(path) else {
+            return Effect::Deny;
+        };
+        let mut effect = None;
+        let mut specific = false;
+        for policy in policies {
+            let mut rule = None;
+            for (matcher, decision) in policy.matching_rules(action, &subject) {
+                rule = rule.max(Some(decision));
+                specific |= matches!(matcher, Some(Matcher::Path(glob))
+                    if names_specific_files(&glob.pattern));
+            }
+            let decision =
+                rule.unwrap_or_else(|| policy.default_effect(action, policy.path_zone(path, zone)));
+            effect = effect.max(Some(decision));
+        }
+        let effect = effect.unwrap_or(Effect::Deny);
+        if effect == Effect::Allow
+            && !specific
+            && matches!(action, Action::Read | Action::Write)
+            && sensitive_file(&subject)
+        {
+            Effect::Ask
+        } else {
+            effect
+        }
     }
 
     pub fn shell_effect(&self, source: &str) -> Effect {
@@ -478,6 +524,27 @@ impl Policy {
     }
 }
 
+fn sensitive_file(path: &str) -> bool {
+    let mut parts = path.rsplit('/');
+    let name = parts.next().unwrap_or_default().to_ascii_lowercase();
+    (name.starts_with(".env") && !matches!(name.as_str(), ".env.example" | ".env.sample"))
+        || [".pem", ".key", ".p12", ".pfx"]
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
+        || (!name.ends_with(".pub")
+            && ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"]
+                .iter()
+                .any(|prefix| name.starts_with(prefix)))
+        || matches!(
+            name.as_str(),
+            ".npmrc" | ".pypirc" | ".netrc" | ".pgpass" | ".git-credentials" | ".vault-token"
+        )
+        || (name == "config"
+            && parts
+                .next()
+                .is_some_and(|part| part.eq_ignore_ascii_case(".kube")))
+}
+
 fn text_glob(action: Action, pattern: &str) -> Result<Regex, regex::Error> {
     let mut expression = String::from(if action == Action::Network {
         "(?si)\\A"
@@ -566,4 +633,12 @@ pub(crate) fn slash_path(path: &Path) -> Option<String> {
             path.to_owned()
         }
     })
+}
+
+/// A wildcard pattern names specific files when its last segment says more
+/// than "any name": `.env`, `.env*` or `*.pem` do, `**`, `**/*`, `*.*` and
+/// `.*` do not. An empty pattern is an exact path.
+fn names_specific_files(pattern: &str) -> bool {
+    let last = pattern.rsplit('/').next().unwrap_or_default();
+    pattern.is_empty() || !last.bytes().all(|byte| matches!(byte, b'*' | b'?' | b'.'))
 }

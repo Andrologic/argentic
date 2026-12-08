@@ -8,7 +8,10 @@ use super::{
     Instance, Message, Outcome, PlanMode, Proposal, ProviderError, Response, ReviewBudget, Work,
     CREDENTIAL_ARGUMENTS, PLAN_REQUIRED, SUBMIT_RESULT,
 };
-use crate::providers::{ModelName, ToolDefinition, LM_STUDIO_ENGINE_INTERRUPTION};
+use crate::{
+    providers::{ModelName, ToolDefinition, LM_STUDIO_ENGINE_INTERRUPTION},
+    tools::Registry,
+};
 
 const MAX_INTERRUPTION_RETRIES: u32 = 2;
 const MAX_LENGTH_RETRIES: u32 = 2;
@@ -81,19 +84,37 @@ struct TurnTools<'a> {
     base: Cow<'a, [ToolDefinition]>,
     dynamic: bool,
     ready: bool,
+    base_bytes: usize,
+    revision: Option<u64>,
+    active: Vec<ToolDefinition>,
+    active_bytes: usize,
+}
+
+pub(super) fn base_tools(
+    registry: &Registry,
+    mode: PlanMode,
+    delegation: bool,
+) -> Cow<'_, [ToolDefinition]> {
+    let mut base = Cow::Borrowed(registry.tool_definitions());
+    if mode != PlanMode::Off {
+        base.to_mut().push(plan::definition());
+    }
+    if delegation && registry.may_delegate() {
+        base.to_mut().push(delegate::definition());
+    }
+    base
 }
 
 impl<'a> TurnTools<'a> {
     fn new(harness: &'a Harness) -> Self {
-        let mut base = Cow::Borrowed(harness.registry.tool_definitions());
-        if harness.plan != PlanMode::Off {
-            base.to_mut().push(plan::definition());
-        }
-        if harness.delegation && harness.registry.may_delegate() {
-            base.to_mut().push(delegate::definition());
-        }
+        let base = base_tools(&harness.registry, harness.plan, harness.delegation);
+        let base_bytes = compaction::tool_bytes(&base);
         Self {
             base,
+            base_bytes,
+            revision: None,
+            active: Vec::new(),
+            active_bytes: 0,
             dynamic: harness
                 .registry
                 .extension_definitions_change_between_turns(),
@@ -104,7 +125,7 @@ impl<'a> TurnTools<'a> {
     async fn prepare(
         &mut self,
         instance: &Instance<'_>,
-    ) -> Result<Cow<'_, [ToolDefinition]>, Failure> {
+    ) -> Result<(&[ToolDefinition], usize), Failure> {
         let registry = &instance.harness.registry;
         if !instance.plan_locked && !self.ready {
             registry
@@ -114,19 +135,29 @@ impl<'a> TurnTools<'a> {
             if !self.dynamic {
                 let extensions = registry.extension_definitions();
                 if !extensions.is_empty() {
+                    self.base_bytes += compaction::tool_bytes(&extensions);
                     self.base.to_mut().extend(extensions);
                 }
             }
             self.ready = true;
         }
-        let mut active = Cow::Borrowed(self.base.as_ref());
         if self.ready && self.dynamic {
-            let extensions = registry.extension_definitions();
-            if !extensions.is_empty() {
-                active.to_mut().extend(extensions);
+            let revision = registry.extension_definition_revision();
+            if revision.is_none() || revision != self.revision {
+                let extensions = registry.extension_definitions();
+                self.active_bytes = self.base_bytes + compaction::tool_bytes(&extensions);
+                self.active.clear();
+                if !extensions.is_empty() {
+                    self.active.extend_from_slice(&self.base);
+                    self.active.extend(extensions);
+                }
+                self.revision = revision;
+            }
+            if !self.active.is_empty() {
+                return Ok((&self.active, self.active_bytes));
             }
         }
-        Ok(active)
+        Ok((&self.base, self.base_bytes))
     }
 }
 
@@ -149,7 +180,7 @@ impl Instance<'_> {
             if turn == 1 {
                 self.prune_start_history(work).await?;
             }
-            let definitions = tools.prepare(self).await?;
+            let (definitions, tool_bytes) = tools.prepare(self).await?;
             if !budget_reminded
                 && turn > 1
                 && work.submission_required
@@ -162,7 +193,7 @@ impl Instance<'_> {
                 self.remind(work, SUBMISSION_BUDGET_PROMPT);
             }
             let response = self
-                .request_turn(turn, work, &definitions, remaining, max_output)
+                .request_turn(turn, work, (definitions, tool_bytes), remaining, max_output)
                 .await?;
             let finish = response.finish;
             if finish == Finish::Length {
@@ -178,7 +209,7 @@ impl Instance<'_> {
             let retry_textual_call = !textual_call_reminded
                 && matches!(finish, Finish::Stop | Finish::ToolCalls)
                 && response.calls.is_empty()
-                && textual_tool_call(&response.text, &definitions)
+                && textual_tool_call(&response.text, definitions)
                 && self.can_continue(turn)?
                 && self.delivery.remaining_attempts() > 0;
             let forced = self.force_submission;
@@ -217,7 +248,7 @@ impl Instance<'_> {
                 }
                 if finish == Finish::Stop {
                     if let Some(outcome) = self
-                        .complete(turn, work, &definitions, dispatched.response_index)
+                        .complete(turn, work, definitions, dispatched.response_index)
                         .await?
                     {
                         return Ok(outcome);
@@ -262,11 +293,11 @@ impl Instance<'_> {
         &mut self,
         turn: u32,
         work: &mut Work,
-        definitions: &[ToolDefinition],
+        tools: (&[ToolDefinition], usize),
         remaining: Option<u64>,
         max_output: u32,
     ) -> Result<Response, Failure> {
-        let tool_bytes = compaction::tool_bytes(definitions);
+        let (definitions, tool_bytes) = tools;
         let compaction_bytes =
             tool_bytes.saturating_add(self.plan_context.as_ref().map_or(0, String::len));
         let charged = self

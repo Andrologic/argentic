@@ -2,7 +2,7 @@ use crate::{
     agsdl_host_action_approval030::permits_model_review,
     harness::{CommandApprovals030, FlowWorkAttempt030},
     host::ActionPolicyLease,
-    permissions::{native_request_path, ActionRequest},
+    permissions::{evaluate_requested, native_request_path, ActionRequest, Effect},
     persistence::{failure, start030::StartCapture030, Result as EngineResult},
 };
 use argentic_harness::{
@@ -208,15 +208,40 @@ impl Authorizer for ToolApprovals {
             }
             proofs.extend(std::iter::repeat_n(approved_by, actions.len() - start));
         }
+        let unapproved_read = match (actions.as_slice(), proofs.as_slice()) {
+            ([action @ ActionRequest::Read { .. }], [None]) => Some(action.clone()),
+            _ => None,
+        };
         let mut payload = self.payload(call, "Revalidate tool access".into(), actions);
         payload["approvalProofs"] = json!(proofs);
         let lease = self
             .live_policy
             .lock_argentic_dispatch(&self.attempt, &payload)
             .await
-            .map_err(|error| error.code)?
-            .ok_or("Tool permission denied by current policy")?;
-        dispatch_policy(lease).map_err(|error| error.code)
+            .map_err(|error| error.code)?;
+        if let Some(lease) = lease {
+            return dispatch_policy(lease).map_err(|error| error.code);
+        }
+        if let Some(read) = unapproved_read {
+            // Let the harness see a live Ask and arrange approval outside the
+            // parallel batch. This lease cannot authorize any file I/O.
+            payload.as_object_mut().unwrap().remove("approvalProofs");
+            let lease = self
+                .live_policy
+                .lock_argentic_dispatch(&self.attempt, &payload)
+                .await
+                .map_err(|error| error.code)?;
+            if let Some(lease) = lease.filter(|lease| {
+                lease.argentic.as_ref().is_some_and(|(policy, _)| {
+                    evaluate_requested(policy, &read).is_ok_and(|effect| effect == Effect::Ask)
+                })
+            }) {
+                return dispatch_policy(lease)
+                    .map(DispatchPolicy::require_read_approval)
+                    .map_err(|error| error.code);
+            }
+        }
+        Err("Tool permission denied by current policy".into())
     }
 }
 

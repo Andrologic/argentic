@@ -29,7 +29,7 @@ pub struct ArgenticConfig030 {
     #[serde(default)]
     pub(super) shell_network: ShellNetwork,
     #[serde(default)]
-    pub(super) defer_mcp_tools: bool,
+    pub(super) defer_mcp_tools: Option<bool>,
     pub(super) max_run_provider_requests: Option<NonZeroU32>,
     #[serde(default = "empty_settings")]
     settings: Value,
@@ -377,10 +377,10 @@ impl ArgenticConfig030 {
         } else {
             bytes
         };
-        let bytes = if self.defer_mcp_tools {
-            serde_json::to_vec(&(bytes, "deferMcpTools"))?
-        } else {
-            bytes
+        let bytes = match self.defer_mcp_tools {
+            Some(true) => serde_json::to_vec(&(bytes, "deferMcpTools"))?,
+            Some(false) => serde_json::to_vec(&(bytes, "directMcpTools"))?,
+            None => bytes,
         };
         let bytes = if let Some(limit) = self.max_run_provider_requests {
             serde_json::to_vec(&(bytes, "maxRunProviderRequests", limit))?

@@ -668,13 +668,17 @@ fn run(
                 }
                 let snapshot = &mut staged.snapshot;
                 if staged.write {
+                    #[cfg(target_os = "linux")]
+                    let absolute_alias = Some(if index == 0 {
+                        std::path::PathBuf::from(super::SHELL_WORKSPACE)
+                    } else {
+                        std::path::PathBuf::from(format!("/directories/{index}"))
+                    });
+                    #[cfg(target_os = "macos")]
+                    let absolute_alias: Option<std::path::PathBuf> = None;
                     let changes = snapshot
-                        .changes(root, limits, cancel, |path| {
-                            let absolute = root.path.join(path);
-                            [Action::Read, Action::Write].into_iter().all(|action| {
-                                registry.live_path_effect(&publication, root, action, &absolute)
-                                    == Effect::Allow
-                            })
+                        .changes(root, limits, cancel, absolute_alias.as_deref(), |path, action| {
+                            registry.live_path_effect(&publication, root, action, &root.absolute(path))
                         })
                         .map_err(|error| {
                             format!("Shell workspace publication: root {index}, {error}. No changes published.")
@@ -1000,7 +1004,13 @@ mod dispatch_tests {
         ] {
             std::fs::write(root.join(path), text).unwrap();
         }
-        let policy = Policy::compile_rules(root, None, Some(Preset::Workspace), None, &[]).unwrap();
+        let rules = [crate::policy::Rule {
+            action: Action::Read,
+            pattern: Some(".env*".into()),
+            effect: Effect::Allow,
+        }];
+        let policy =
+            Policy::compile_rules(root, None, Some(Preset::Workspace), None, &rules).unwrap();
         let registry = Arc::new(
             Registry::new(&[root.to_owned()], policy, serde_json::json!(true))
                 .unwrap()

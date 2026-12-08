@@ -31,7 +31,7 @@ pub(super) struct Tools {
     loaded: Mutex<BTreeMap<String, LoadedSkill>>,
     setup: Mutex<Option<Setup>>,
     mcp: OnceCell<McpTools>,
-    deferred: Option<std::sync::Mutex<DeferredCatalogue>>,
+    dynamic_definitions: bool,
     failure: std::sync::Mutex<Option<crate::persistence::dto::EngineFailure>>,
     cancel: CancellationToken,
     credential: Option<String>,
@@ -45,6 +45,7 @@ struct Setup {
 struct McpTools {
     equipment: Equipment,
     catalogue: BTreeMap<String, McpTool>,
+    deferred: Option<std::sync::Mutex<DeferredCatalogue>>,
 }
 
 struct McpTool {
@@ -57,6 +58,23 @@ struct McpTool {
 struct DeferredCatalogue {
     pending: Option<Vec<Arc<SelectedTool>>>,
     shown: Vec<Arc<SelectedTool>>,
+    revision: u64,
+}
+
+impl DeferredCatalogue {
+    fn refresh(&mut self) {
+        let pending = self.pending.take();
+        let changed = pending.is_some();
+        if let Some(next) = pending {
+            self.shown = next;
+        }
+        let count = self.shown.len();
+        self.shown
+            .retain(|selected| !selected.stale.load(Ordering::Relaxed));
+        if changed || self.shown.len() != count {
+            self.revision += 1;
+        }
+    }
 }
 
 struct SelectedTool {
@@ -254,20 +272,16 @@ impl Tools {
         setup: futures::future::BoxFuture<'static, HostResult<Equipment>>,
         cancel: CancellationToken,
         credential: Option<String>,
-        defer_mcp_tools: bool,
+        defer_mcp_tools: Option<bool>,
+        mcp_budget: usize,
     ) -> Self {
         let discovery = async move {
             let equipment = setup.await?;
-            if defer_mcp_tools {
-                return Ok(McpTools {
-                    equipment,
-                    catalogue: BTreeMap::new(),
-                });
-            }
-            match Self::catalogue_mcp(&equipment) {
+            match Self::catalogue_mcp(&equipment, defer_mcp_tools, mcp_budget) {
                 Ok(catalogue) => Ok(McpTools {
                     equipment,
-                    catalogue,
+                    deferred: catalogue.is_none().then(std::sync::Mutex::default),
+                    catalogue: catalogue.unwrap_or_default(),
                 }),
                 Err(error) => {
                     equipment.close().await?;
@@ -298,7 +312,7 @@ impl Tools {
                 future,
             })),
             mcp: OnceCell::new(),
-            deferred: defer_mcp_tools.then(std::sync::Mutex::default),
+            dynamic_definitions: defer_mcp_tools != Some(false),
             failure: std::sync::Mutex::new(None),
             cancel,
             credential,
@@ -318,7 +332,15 @@ impl Tools {
         }
     }
 
-    fn catalogue_mcp(equipment: &Equipment) -> HostResult<BTreeMap<String, McpTool>> {
+    fn catalogue_mcp(
+        equipment: &Equipment,
+        defer: Option<bool>,
+        budget: usize,
+    ) -> HostResult<Option<BTreeMap<String, McpTool>>> {
+        if defer == Some(true) {
+            return Ok(None);
+        }
+        let mut bytes = 0usize;
         let mut mcp = BTreeMap::new();
         for (server, name, tool) in equipment.tools() {
             let alias = mcp_alias(server, name);
@@ -330,24 +352,31 @@ impl Tools {
                 ));
             }
             let description = tool["description"].as_str().unwrap_or_default();
+            let definition = ToolDefinition {
+                name: alias.clone(),
+                description: format!("MCP {server}/{name}. {description}"),
+                parameters: tool["inputSchema"].clone(),
+            };
+            if defer.is_none() {
+                bytes += definition.estimated_bytes();
+                if bytes > budget {
+                    return Ok(None);
+                }
+            }
             mcp.insert(
-                alias.clone(),
+                alias,
                 McpTool {
                     server: server.to_owned(),
                     name: name.to_owned(),
-                    definition: ToolDefinition {
-                        name: alias,
-                        description: format!("MCP {server}/{name}. {description}"),
-                        parameters: tool["inputSchema"].clone(),
-                    },
+                    definition,
                 },
             );
         }
-        Ok(mcp)
+        Ok(Some(mcp))
     }
 
     async fn search_mcp(&self, mcp: &McpTools, arguments: &str) -> Result<Page, String> {
-        let deferred = self.deferred.as_ref().ok_or("MCP search is unavailable")?;
+        let deferred = mcp.deferred.as_ref().ok_or("MCP search is unavailable")?;
         let args: SearchArguments =
             serde_json::from_str(arguments).map_err(|_| "Invalid MCP search arguments")?;
         let query = args.query.trim().to_ascii_lowercase();
@@ -411,22 +440,22 @@ impl Tools {
         })
     }
 
-    fn catalogue(&self) -> Vec<Value> {
-        self.skills
+    fn catalogue(skills: &[SkillDescriptor]) -> Vec<Value> {
+        skills
             .iter()
             .map(|skill| json!({"key":skill.key,"name":skill.name,"description":skill.description}))
             .collect()
     }
 
-    pub fn skills_definition(&self) -> Vec<ToolDefinition> {
-        if self.skills.is_empty() {
+    pub fn skills_definition(skills: &[SkillDescriptor]) -> Vec<ToolDefinition> {
+        if skills.is_empty() {
             return Vec::new();
         }
         vec![ToolDefinition {
             name: SKILL.into(),
             description: format!(
                 "List the selected AgSDL skills, activate one by its key, or read a relative file from an activated skill by providing its key and path (a literal relative file name such as notes#2.md, not URI-encoded). The catalogue and companion files must fit within {SKILL_OUTPUT_MAX_BYTES} UTF-8 bytes. Companion files must also fit within {SKILL_RESOURCE_MAX_LINES} lines. Skills grant no permissions. Selected skills: {}",
-                json!(self.catalogue())
+                json!(Self::catalogue(skills))
             ),
             parameters: json!({
                 "type":"object","properties":{"name":{"type":"string"},"path":{"type":"string"}},
@@ -462,21 +491,15 @@ impl Extensions for Tools {
     }
 
     fn definitions(&self) -> Vec<ToolDefinition> {
-        if let Some(deferred) = &self.deferred {
-            if !self
-                .mcp
-                .get()
-                .is_some_and(|mcp| mcp.equipment.has_servers())
-            {
+        let Some(mcp) = self.mcp.get() else {
+            return Vec::new();
+        };
+        if let Some(deferred) = &mcp.deferred {
+            if !mcp.equipment.has_servers() {
                 return Vec::new();
             }
             let mut catalogue = deferred.lock().unwrap();
-            if let Some(next) = catalogue.pending.take() {
-                catalogue.shown = next;
-            }
-            catalogue
-                .shown
-                .retain(|selected| !selected.stale.load(Ordering::Relaxed));
+            catalogue.refresh();
             return std::iter::once(search_definition())
                 .chain(
                     catalogue
@@ -486,16 +509,24 @@ impl Extensions for Tools {
                 )
                 .collect();
         }
-        self.mcp
-            .get()
-            .into_iter()
-            .flat_map(|mcp| mcp.catalogue.values())
+        mcp.catalogue
+            .values()
             .map(|tool| tool.definition.clone())
             .collect()
     }
 
     fn definitions_change_between_turns(&self) -> bool {
-        self.deferred.is_some()
+        self.dynamic_definitions
+    }
+
+    fn definition_revision(&self) -> Option<u64> {
+        let mcp = self.mcp.get()?;
+        let Some(deferred) = &mcp.deferred else {
+            return Some(0);
+        };
+        let mut catalogue = deferred.lock().unwrap();
+        catalogue.refresh();
+        Some(catalogue.revision)
     }
 
     async fn execute(
@@ -516,7 +547,7 @@ impl Extensions for Tools {
             if call.name == MCP_SEARCH {
                 return self.search_mcp(mcp, &call.arguments).await;
             }
-            let selection = self.deferred.as_ref().and_then(|deferred| {
+            let selection = mcp.deferred.as_ref().and_then(|deferred| {
                 deferred
                     .lock()
                     .unwrap()
@@ -528,7 +559,7 @@ impl Extensions for Tools {
                     })
                     .cloned()
             });
-            let tool = if self.deferred.is_some() {
+            let tool = if mcp.deferred.is_some() {
                 &selection
                     .as_ref()
                     .ok_or("Search for this MCP tool before calling it")?
@@ -565,7 +596,7 @@ impl Extensions for Tools {
             if args.path.is_some() {
                 return Err("A skill key is required to read a skill resource".into());
             }
-            let mut catalogue = json!(self.catalogue());
+            let mut catalogue = json!(Self::catalogue(&self.skills));
             if let Some(key) = &self.credential {
                 redact_credential_values(&mut catalogue, key);
             }
@@ -674,7 +705,8 @@ mod tests {
             setup,
             cancel,
             None,
-            false,
+            Some(false),
+            0,
         )
     }
 

@@ -91,6 +91,13 @@ pub struct ToolDefinition {
     pub parameters: Value,
 }
 
+impl ToolDefinition {
+    /// Estimate the bytes contributed by this definition to a provider request.
+    pub fn estimated_bytes(&self) -> usize {
+        64 + self.name.len() + self.description.len() + self.parameters.to_string().len()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub enum Message {
     System(String),

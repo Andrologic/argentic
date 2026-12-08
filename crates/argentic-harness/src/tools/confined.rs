@@ -1,8 +1,10 @@
-use super::{denied, Dir, File, OpenOptions};
+use super::{denied, relative_path, Dir, File, OpenOptions, Root, MAX_DEPTH};
 use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
 use std::{
+    collections::VecDeque,
+    ffi::OsString,
     io,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 pub(super) fn directory(root: &Dir, path: &Path) -> io::Result<Dir> {
@@ -37,6 +39,109 @@ pub(super) fn file(root: &Dir, path: &Path) -> io::Result<File> {
         options.custom_flags(libc::O_NONBLOCK);
     }
     check_regular(dir.open_with(name, &options)?)
+}
+
+/// Resolve names without opening any target for reading. Callers must still
+/// open the returned path without following links and verify the resulting handle.
+pub(super) fn resolve_links(
+    root: &Root,
+    path: &Path,
+    absolute_alias: Option<&Path>,
+    mut allowed: impl FnMut(&Path) -> bool,
+) -> io::Result<(PathBuf, bool)> {
+    fn parts(path: &Path) -> io::Result<VecDeque<OsString>> {
+        path.components()
+            .filter_map(|part| match part {
+                Component::CurDir => None,
+                Component::Normal(name) => Some(Ok(name.to_owned())),
+                Component::ParentDir => Some(Ok("..".into())),
+                _ => Some(Err(denied())),
+            })
+            .collect()
+    }
+
+    let mut pending = parts(path)?;
+    let mut resolved = PathBuf::new();
+    let mut links = 0;
+    while let Some(name) = pending.pop_front() {
+        if name == ".." {
+            if !resolved.pop() {
+                return Err(denied());
+            }
+            continue;
+        }
+        let name = relative_path(name.to_str().ok_or_else(denied)?)?;
+        if resolved.components().count() > MAX_DEPTH {
+            return Err(denied());
+        }
+        let parent = directory(&root.directory, &resolved)?;
+        root.verify_location(&resolved, location(&parent)?)?;
+        check_spelling(&parent, &name)?;
+        let metadata = parent.symlink_metadata(&name)?;
+        if metadata.is_symlink() {
+            links += 1;
+            if links > 40 || !allowed(&resolved.join(&name)) {
+                return Err(denied());
+            }
+            let target = parent.read_link_contents(&name)?;
+            root.verify_location(&resolved, location(&parent)?)?;
+            let mut target_parts = if target.is_absolute() {
+                resolved.clear();
+                let target = target
+                    .strip_prefix(&root.path)
+                    .ok()
+                    .or_else(|| absolute_alias.and_then(|alias| target.strip_prefix(alias).ok()))
+                    .ok_or_else(denied)?;
+                parts(target)?
+            } else {
+                parts(&target)?
+            };
+            target_parts.append(&mut pending);
+            pending = target_parts;
+        } else {
+            if !metadata.is_dir()
+                && (!pending.is_empty() || !metadata.is_file() || metadata.nlink() != 1)
+            {
+                return Err(denied());
+            }
+            resolved.push(name);
+        }
+    }
+    if !allowed(&resolved) {
+        return Err(denied());
+    }
+    if resolved.as_os_str().is_empty() {
+        return Ok((resolved, true));
+    }
+    let metadata = root.directory.symlink_metadata(&resolved)?;
+    if !metadata.is_dir() && (!metadata.is_file() || metadata.nlink() != 1) {
+        return Err(denied());
+    }
+    Ok((resolved, metadata.is_dir()))
+}
+
+/// Spell a resolved root-relative target from the link's parent directory.
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+pub(super) fn relative_link(path: &Path, target: &Path) -> PathBuf {
+    let parent = path.parent().unwrap_or(Path::new(""));
+    let common = parent
+        .components()
+        .zip(target.components())
+        .take_while(|(left, right)| left == right)
+        .count();
+    let mut relative = PathBuf::new();
+    relative.extend(parent.components().skip(common).map(|_| ".."));
+    relative.extend(target.components().skip(common));
+    if relative.as_os_str().is_empty() {
+        relative.push(".");
+    }
+    relative
 }
 
 fn check_regular(file: File) -> io::Result<File> {
