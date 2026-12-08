@@ -23,11 +23,13 @@ mod confined;
 mod edit;
 pub(crate) mod ignore;
 mod output;
+mod resource;
 mod submission;
 pub(crate) use output::PublicationReportStore;
 pub use output::{
     OverflowFile, Page, PublicationFailure, PublicationFailures, PublicationSummary, ToolOutput,
 };
+pub use resource::{ResourceError, ResourceEvent, ResourceLimits, WorkResources};
 
 use std::{
     fmt::Write as _,
@@ -95,19 +97,8 @@ pub struct Registry {
     extensions: Option<Arc<dyn Extensions>>,
     publication_journal: Option<Arc<dyn PublicationJournal>>,
     shell_staging_directory: Option<PathBuf>,
-    #[cfg(any(
-        all(
-            target_os = "linux",
-            any(target_arch = "aarch64", target_arch = "x86_64")
-        ),
-        all(target_os = "macos", target_arch = "aarch64")
-    ))]
-    shell_scratch: std::sync::Mutex<Option<shell::Scratch>>,
-    #[cfg(all(
-        target_os = "linux",
-        any(target_arch = "aarch64", target_arch = "x86_64")
-    ))]
-    shell_git_baselines: std::sync::Mutex<shell::git::Baselines>,
+    work_resources: Option<Arc<WorkResources>>,
+    direct_resources: Arc<std::sync::OnceLock<Arc<WorkResources>>>,
     shell_network: ShellNetwork,
     root_gates: Vec<Arc<tokio::sync::RwLock<()>>>,
 }
@@ -488,19 +479,8 @@ impl Registry {
             extensions: None,
             publication_journal: None,
             shell_staging_directory: None,
-            #[cfg(any(
-                all(
-                    target_os = "linux",
-                    any(target_arch = "aarch64", target_arch = "x86_64")
-                ),
-                all(target_os = "macos", target_arch = "aarch64")
-            ))]
-            shell_scratch: std::sync::Mutex::default(),
-            #[cfg(all(
-                target_os = "linux",
-                any(target_arch = "aarch64", target_arch = "x86_64")
-            ))]
-            shell_git_baselines: std::sync::Mutex::default(),
+            work_resources: None,
+            direct_resources: Arc::default(),
             shell_network: ShellNetwork::default(),
             root_gates,
         })
@@ -550,6 +530,25 @@ impl Registry {
     pub fn with_shell_staging_directory(mut self, directory: PathBuf) -> Self {
         self.shell_staging_directory = Some(directory);
         self
+    }
+
+    /// Share accounting with local MCP for this work. Use a fresh value for
+    /// each work that owns both the registry and its MCP sessions.
+    pub fn with_work_resources(mut self, resources: Arc<WorkResources>) -> Self {
+        self.work_resources = Some(resources);
+        self
+    }
+
+    pub(crate) fn work_resources(&self) -> Option<Arc<WorkResources>> {
+        self.work_resources.clone()
+    }
+
+    fn direct_resources(&self, settings: &crate::config::Settings) -> Arc<WorkResources> {
+        self.work_resources().unwrap_or_else(|| {
+            self.direct_resources
+                .get_or_init(|| Arc::new(WorkResources::new(settings)))
+                .clone()
+        })
     }
 
     pub fn with_authorizer(mut self, authorizer: Arc<dyn Authorizer>) -> Self {
@@ -873,9 +872,7 @@ impl Registry {
         settings: &crate::config::Settings,
     ) -> Result<Page, String> {
         if call.name == "shell" {
-            return self
-                .shell(call, cancel, tracker, output, settings.shell())
-                .await;
+            return self.shell(call, cancel, tracker, output, settings).await;
         }
         if matches!(call.name.as_str(), "write" | "edit" | "apply_patch") {
             return self.mutate(call, cancel, tracker, output).await;

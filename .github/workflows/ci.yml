@@ -183,6 +183,35 @@ jobs:
         working-directory: crates/argentic-harness
         run: cargo test --locked --lib sandbox_compatibility -- --nocapture
 
+      - name: Test delegated per-work resource limits
+        if: runner.os == 'Linux' && matrix.lane == 'support'
+        working-directory: crates/argentic-harness
+        run: |
+          test "$(stat -fc %T /sys/fs/cgroup)" = cgroup2fs
+          staging_pool="$(mktemp -d "$RUNNER_TEMP/argentic-staging.XXXXXX")"
+          mkdir "$staging_pool/slot"
+          sudo mount -t tmpfs \
+            -o "size=32m,mode=0700,uid=$(id -u),gid=$(id -g),nodev,nosuid" \
+            tmpfs "$staging_pool/slot"
+          trap 'sudo umount "$staging_pool/slot"' EXIT
+          # The test service runs as the non-root runner user. The system
+          # manager delegates a subtree without requiring a user session bus.
+          sudo systemd-run --wait --collect --pipe --expand-environment=no --uid="$(id -un)" \
+            --working-directory="$PWD" --property='Delegate=cpu memory pids' \
+            --property=DelegateSubgroup=host --setenv=PATH="$PATH" \
+            --setenv=RUSTUP_TOOLCHAIN="$RUSTUP_TOOLCHAIN" \
+            --setenv=CARGO_TARGET_DIR="$CARGO_TARGET_DIR" \
+            --setenv=ARGENTIC_TEST_STAGING_VOLUMES="$staging_pool" \
+            --setenv=ARGENTIC_REQUIRE_CGROUP=1 /bin/bash -ec '
+              leaf="$(cut -d: -f3 /proc/self/cgroup)"
+              test "${leaf##*/}" = host
+              export ARGENTIC_TEST_CGROUP_ROOT="/sys/fs/cgroup${leaf%/host}"
+              echo "+cpu +memory +pids" > "$ARGENTIC_TEST_CGROUP_ROOT/cgroup.subtree_control"
+              cargo test --locked --lib work_cgroup -- --test-threads=1
+              cd ../argentic-runtime
+              cargo test --locked --lib work_cgroup_mcp -- --test-threads=1
+            '
+
       # Timing thresholds are meaningful on controlled runners only; hosted
       # runners report the numbers but still fail on functional errors.
       - name: Measure Argentic staging

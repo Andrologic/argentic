@@ -456,7 +456,11 @@ impl Harness {
             run_requests: self.run_requests.clone(),
             ..Budget::default()
         }));
-        let output = ToolOutput::for_work(self.provider_credential.as_deref());
+        let output = ToolOutput::for_work(self.provider_credential.as_deref()).with_work_resources(
+            self.registry
+                .work_resources()
+                .unwrap_or_else(|| Arc::new(crate::tools::WorkResources::new(settings))),
+        );
         self.run_with_budget(
             work,
             port,
@@ -1239,7 +1243,15 @@ impl Instance<'_> {
                     Ok(page) => {
                         serde_json::to_string(&page).map_err(|e| Failure::Port(e.to_string()))?
                     }
-                    Err(error) => json!({"error":error}).to_string(),
+                    Err(error) => match crate::tools::ResourceError::from_message(&error) {
+                        Some(limit) => json!({
+                            "error":error,
+                            "code":limit.code(),
+                            "workResources":self.output.work_resource_limits()
+                        })
+                        .to_string(),
+                        None => json!({"error":error}).to_string(),
+                    },
                 };
                 self.publish_tool(turn, call, &content, &mut work.messages)
                     .await?;

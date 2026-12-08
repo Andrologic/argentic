@@ -625,11 +625,32 @@ impl HostState {
             let system = &control.identity().system_start_id;
             if self.flow030().supervisors.has_task(system)? {
                 self.flow030().supervisors.wake(system);
-                self.flow030().supervisors.wait(system).await?;
+                if let Err(error) = self.flow030().supervisors.wait(system).await {
+                    if error.code != crate::engine::runtime::ARGENTIC_STOP_CLEANUP_UNCERTAIN {
+                        return Err(error);
+                    }
+                }
             }
         }
         stop_retired_flows(self.flow030(), pool, tasks, &host.generation, Some(self)).await?;
-        self.revoke_native(pool, tasks).await
+        self.revoke_native(pool, tasks).await?;
+        let reapers = &self.flow030().argentic_reapers;
+        reapers.close();
+        if tokio::time::timeout(std::time::Duration::from_secs(5), reapers.wait())
+            .await
+            .is_err()
+        {
+            crate::agsdl_host_diagnostics030::report(serde_json::json!({
+                "kind": "argentic.stopReaperPending",
+                "count": reapers.len(),
+            }));
+            return Err(failure(
+                "SHUTDOWN_PENDING",
+                "work",
+                "Argentic cleanup reapers are still active",
+            ));
+        }
+        Ok(())
     }
 
     /// Explicit retirement belongs to the native process incarnation.
@@ -896,6 +917,29 @@ async fn stop_retired_flows(
     let mut pending = false;
     for control in runtime.retiring_controls(generation)? {
         let identity = control.identity();
+        if runtime
+            .supervisors
+            .check_argentic_stop(&identity.system_start_id)
+            .is_err()
+        {
+            // The reaper remains owned by the host. A quarantined run cannot
+            // supply physical Stop receipts during native retirement.
+            let quarantined: bool = query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM engine_stop_quarantine WHERE system_id=? AND invocation_id=?)",
+            )
+            .bind(&identity.system_start_id)
+            .bind(&identity.flow_invocation_id)
+            .fetch_one(pool)
+            .await?;
+            if quarantined {
+                continue;
+            }
+            return Err(failure(
+                "STORAGE",
+                "stop",
+                "Could not confirm the Stop quarantine",
+            ));
+        }
         let exists: bool = query_scalar(
             "SELECT EXISTS(SELECT 1 FROM engine_flow030_owners WHERE system_id=? AND invocation_id=?)",
         )

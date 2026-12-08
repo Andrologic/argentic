@@ -27,6 +27,8 @@ use std::{
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
+pub(crate) const ARGENTIC_STOP_CLEANUP_UNCERTAIN: &str = "ARGENTIC_STOP_CLEANUP_UNCERTAIN";
+
 /// Hooks for script mailboxes and optional host executors. The production
 /// dispatcher retains ordering, route dispatch and final notifications.
 pub(crate) trait EffectDriver030: Send {
@@ -499,6 +501,10 @@ impl EffectDriver030 for NativeDriver030<'_> {
             let tasks = self.tasks;
             self.joining.push(Box::pin(async move {
                 let returned = started.returned().await;
+                if matches!(&returned, Err(error) if error.code == ARGENTIC_STOP_CLEANUP_UNCERTAIN)
+                {
+                    return (key, Err(returned.unwrap_err()));
+                }
                 let joined = dispatch::join_owned_agent030(tasks, &started.attempt).await;
                 (key, joined.map(|joined| AgentJoin030 { joined, returned }))
             }));
@@ -1126,13 +1132,20 @@ pub(crate) async fn supervise_with_steer_port030(
     }
     while let Some((_, result)) = driver.joining.next().await {
         if let Err(error) = result.and_then(|join| join.returned) {
-            cleanup_error.get_or_insert(error);
+            if error.code == ARGENTIC_STOP_CLEANUP_UNCERTAIN {
+                cleanup_error = Some(error);
+            } else {
+                cleanup_error.get_or_insert(error);
+            }
         }
     }
     while let Some((_, result)) = driver.steering.next().await {
         if let Err(error) = result {
             cleanup_error.get_or_insert(error);
         }
+    }
+    if matches!(&outcome, Err(error) if error.code == ARGENTIC_STOP_CLEANUP_UNCERTAIN) {
+        return outcome;
     }
     if let Some(error) = cleanup_error {
         return Err(error);

@@ -18,6 +18,16 @@ fenêtre est inconnue, il prend 32 768 jetons comme référence. Le réglage
 suivante. Le harnais vérifie leurs schémas et leurs permissions avant
 l’appel. Si un outil devient indisponible, il faut le rechercher à nouveau.
 
+Sous Linux, chaque exécution peut disposer de ses propres limites de mémoire,
+de processeur, de processus et de stockage de préparation. Sur un hôte partagé,
+activez `settings.shellRequireCgroup` pour refuser les commandes et les
+serveurs MCP locaux si l’isolation ne peut pas être établie.
+[Configuration des cgroups et des volumes](../crates/argentic-harness/REFERENCE.md#per-work-resource-isolation-on-linux)
+
+`stopCleanupMs` fixe le délai de nettoyage après un arrêt. Sa valeur par
+défaut est de 5 000 ms. Si le nettoyage dépasse ce délai, l’hôte place
+l’exécution en quarantaine et signale `ARGENTIC_STOP_CLEANUP_UNCERTAIN`.
+
 ## Origine
 
 Macro avait un harnais propre, l’« agent résident », décrit par

@@ -36,6 +36,13 @@ engine module. Missing values inherit the previous layer.
 | `shellScratchMiB` | 2 GiB | Reusable scratch and generated exclusions per root, independently |
 | `shellFileMiB` | 512 MiB | Process file-size limit, including build outputs |
 | `shellTmpMiB` | 64 MiB | Each private Linux tmpfs at `/tmp` and `/dev/shm`, or the sampled temporary directory on macOS |
+| `shellWorkMemoryMiB` | 2,048 MiB | Linux cgroup memory ceiling shared by the work's process trees. Swap is disabled when the kernel supports swap accounting. |
+| `shellWorkPids` | 512 | Linux cgroup ceiling for processes and threads in one work |
+| `shellWorkCpuPercent` | 200 | Linux cgroup CPU ceiling per work. 100 means one logical CPU. |
+| `shellWorkStageMiB` | 16,384 MiB | Aggregate staging reservation ceiling per work |
+| `shellCgroupRoot` | unset | Host-only path to a delegated Linux cgroup v2 parent |
+| `shellStagingVolumes` | unset | Host-only directory containing dedicated staging mounts |
+| `shellRequireCgroup` | false | Require Linux cgroup controllers and a dedicated staging mount before local execution |
 | `shellExcludes` | [built-in patterns](#staging-and-publication) | Additional additive staging exclusions |
 | `shellToolchainMounts` | `[]` | Host-only Linux toolchain files or directories to mount read-only |
 | `shellToolchainPath` | `[]` | Host-only Linux directories to prepend to the sandbox `PATH` |
@@ -210,6 +217,17 @@ deadline. Hosts that require a confirmed join can check
 `RunReport::physical_end.workers_joined()` or await `wait_for_workers()`. Local
 HTTP cancellation closes the request. The remote provider's process state
 remains unverified.
+
+The native runtime's top-level `stopCleanupMs` option defaults to 5,000.
+When the engine cancels a running harness, the deadline covers the harness
+grace period and the remaining physical cleanup. The runtime caps
+`cancelGraceMs` at half that budget. It also bounds cleanup when a harness
+returns on its own. If the deadline expires, the engine revokes the run's
+admission, quarantines it in the journal and reports
+`ARGENTIC_STOP_CLEANUP_UNCERTAIN`. A tracked reaper keeps joining workers and
+MCP sessions. Host shutdown gives reapers five seconds to drain and reports
+`SHUTDOWN_PENDING` if any are still running. A thread blocked in a native
+filesystem syscall can outlast Stop and shutdown.
 
 `Extensions::prepare` receives the work's cancellation token. Use it to stop
 discovery and close any opened resources during the grace period. Yield while
@@ -802,14 +820,12 @@ reusable build scratch. For large output, use disk-backed staging and scratch.
 The launcher samples writable trees about every 50 ms and after all sandbox
 processes exit. It counts the greater of logical size and allocated blocks
 for regular files, and allocated blocks for other entries. Breaching a budget
-aborts the call without publication. Kernel ceilings also cap open files at
-256 and processes at 4,096 on Linux or 1,024 on macOS. Linux counts processes
-and threads for the real UID across the host. The ceiling leaves room for
-concurrent work. Lower inherited process limits still apply.
-Sampling can miss transient growth and storage held by open, unlinked files.
-For a hard disk ceiling, set the host's top-level `shellStagingDirectory`
-to an existing absolute directory outside every workspace root, on a volume
-with byte and inode quotas. The default is the host's temporary directory.
+aborts the call without publication. Kernel ceilings cap open files at 256.
+In degraded Linux mode, the launcher also uses a real-UID process limit of
+4,096. macOS uses 1,024. Lower inherited limits still apply.
+The top-level `shellStagingDirectory` selects the fallback staging parent,
+which defaults to the host's temporary directory. Sampling can miss transient
+growth and storage held by open, unlinked files.
 
 After a writable run, the host compares file bytes and modes with the
 originals. It checks read and write permission for each proposed change
@@ -829,6 +845,71 @@ pidfd and joins it and the Bubblewrap supervisor. The kernel terminates
 the remaining namespace processes. On macOS the launcher kills the process
 group and checks the private session for remaining jobs, including processes
 in other job-control groups. It waits for the session to end before publishing.
+
+#### Per-work resource isolation on Linux
+
+Argentic creates one child cgroup per work under `settings.shellCgroupRoot`.
+Bubblewrap, shell commands, local MCP servers and their descendants, and
+synthetic Git subprocesses enter that cgroup before executing. The host,
+including native file readers, staging threads and the network relay's
+host-side I/O, remains in its own cgroup. The work cgroup sets `memory.max`,
+`pids.max` and `cpu.max`. It also disables swap when the kernel exposes
+`memory.swap.max`. Limits configured on its ancestors also apply. Each
+shell call, synthetic Git process and MCP server has a separate leaf cgroup
+for event attribution. `WORK_MEMORY_LIMIT` identifies an OOM kill and
+`WORK_PID_LIMIT` identifies a locally attributable process or thread
+denial. Some kernels count PID denials only at the cgroup whose limit was
+hit. When those kernels report a denial only at the shared parent, Argentic
+cannot attribute it to a process. A successful shell call preserves its
+output and publishes eligible writes, with any local resource event added
+to its output. `WORK_STAGING_LIMIT` identifies an exhausted staging budget.
+
+Run the host inside a systemd service with `Delegate=cpu memory pids`, and
+use `DelegateSubgroup=host` on systemd 254 or later. Give the service a
+non-root `User` in a system unit, or use a user service. Enable
+`+cpu +memory +pids` in the unit cgroup's `cgroup.subtree_control` before
+launching Argentic. Point `shellCgroupRoot` at the unit cgroup, one level
+above `host`. Dedicate this root to one Argentic host. At startup, the host
+kills processes in leftover `argentic-*` children, waits for them to empty
+and removes their cgroups. On older systemd versions or for a user scope,
+create a `host` child and move the startup shell there before enabling the
+controllers.
+
+```bash
+systemd-run --user --scope -p 'Delegate=cpu memory pids' bash
+# Inside the new scope, start the host from this shell after setup.
+group="/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)"
+mkdir "$group/host"
+echo 0 > "$group/host/cgroup.procs"
+echo '+cpu +memory +pids' > "$group/cgroup.subtree_control"
+printf 'Set shellCgroupRoot to %s\n' "$group"
+```
+
+For a hard staging ceiling, mount one empty, capacity-limited filesystem per
+concurrent work in `settings.shellStagingVolumes`. Each immediate child is a
+separate mount, owned by the service user, outside every admitted workspace.
+For example, mount size-limited tmpfs for small jobs or use dedicated
+disk-backed filesystems for build scratch. Size each filesystem at or below
+`shellWorkStageMiB` and account for all simultaneous reservations. A Linux
+shell call reserves `stage + scratch + min(stage, 512 MiB)` per writable
+root and just `stage` per read-only root. Each MCP server reserves `stage`
+per root. The work also retains reusable shell scratch and, where enabled,
+the Git baseline. With the default budgets, one writable root with both
+retained allocations reserves about 5.5 GiB during a shell call. Memory
+filesystems use lower tree budgets as described above. Argentic leases
+mounts exclusively. The kernel applies the filesystem limit to transient
+and unlinked files too. If a mount contains
+files after a crash, confirm the prior work has stopped and clear the mount
+before reusing it.
+
+Set `settings.shellRequireCgroup` to `true` for shared hosts. Failure to
+establish cgroup or staging isolation then refuses sandbox execution with
+`WORK_RESOURCE_UNAVAILABLE`. With strict mode off, absent controllers or
+staging mounts produce an `argentic.workResources` degradation event. A
+configured staging pool that has no suitable free mount refuses execution.
+Dedicated mounts take precedence over `shellStagingDirectory`. Embedders
+using the harness directly can share a fresh `WorkResources` between the
+registry and its local MCP sessions and supply a diagnostic callback.
 
 The staging mount contains separate inodes from the host workspace. Workspace
 roots are host capabilities and should be managed by the host. Mutations

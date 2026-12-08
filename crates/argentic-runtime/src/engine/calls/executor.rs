@@ -851,13 +851,25 @@ pub(crate) fn stage_linux_mcp_assets(
     config: &HostContext,
     capture: &StartCapture030,
     server: &str,
+    parent: Option<&Path>,
 ) -> transport::Result<Option<(tempfile::TempDir, PathBuf)>> {
     use std::os::unix::fs::PermissionsExt;
     let Some(project) = retained_mcp(config, capture, server)? else {
         return Ok(None);
     };
-    let failed = |_| transport::CallError::transport("Cannot stage retained MCP assets");
-    let directory = tempfile::tempdir().map_err(failed)?;
+    let failed = |error: std::io::Error| {
+        if matches!(error.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)) {
+            let limit = argentic_harness::tools::ResourceError::WorkStagingLimit;
+            transport::CallError::new(limit.code(), limit.to_string())
+        } else {
+            transport::CallError::transport("Cannot stage retained MCP assets")
+        }
+    };
+    let directory = match parent {
+        Some(parent) => tempfile::tempdir_in(parent),
+        None => tempfile::tempdir(),
+    }
+    .map_err(failed)?;
     for (name, path) in &project.files {
         project
             .snapshot

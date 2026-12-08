@@ -61,6 +61,7 @@ pub(super) fn preflight_mode(network: bool, mcp: bool) -> Result<(), String> {
             }],
             scratch: None,
             limits: &crate::config::Settings::default().shell(),
+            resources: None,
         },
         network.then_some(socket.as_path()),
         None,
@@ -179,6 +180,7 @@ fn run_inner<Guard>(
         }
         super::super::check_cancel(cancel)?;
         if Instant::now() >= deadline() {
+            sandbox.check_resources(filesystem.resources)?;
             return Err(io::Error::other("Shell command timed out"));
         }
         if !budgets.is_empty() && Instant::now() >= next_budget_check {
@@ -190,6 +192,21 @@ fn run_inner<Guard>(
         }
         thread::sleep(Duration::from_millis(5));
     };
+    let resource_note = match sandbox.check_resources(filesystem.resources) {
+        Ok(()) => String::new(),
+        Err(error)
+            if status.success()
+                && error
+                    .get_ref()
+                    .is_some_and(|source| source.is::<crate::tools::ResourceError>()) =>
+        {
+            format!("Resource note: {error}\n")
+        }
+        Err(error) => return Err(error),
+    };
+    if let Some(resources) = filesystem.resources {
+        resources.check_staging()?;
+    }
     for budget in &budgets {
         budget.check(cancel, &deadline)?;
     }
@@ -208,7 +225,7 @@ fn run_inner<Guard>(
         ("Landlock: helper unavailable", stdout.as_str())
     };
     Ok(format!(
-        "Exit status: {status}\n{landlock}\nstdout:\n{stdout}\nstderr:\n{}",
+        "Exit status: {status}\n{resource_note}{landlock}\nstdout:\n{stdout}\nstderr:\n{}",
         err.into_text()
     ))
 }
@@ -217,6 +234,167 @@ fn run_inner<Guard>(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn work_cgroup_strict_shell_refuses_before_launch() {
+        use crate::{
+            config::Settings,
+            policy::{Policy, Preset},
+            providers::ToolCall,
+            tools::{Registry, ResourceError, WorkResources},
+        };
+        use serde_json::json;
+        use std::sync::Arc;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let settings =
+            Settings::resolve(&json!({"shellRequireCgroup": true}), &json!({}), &json!({}))
+                .unwrap();
+        let policy =
+            Policy::compile_rules(workspace.path(), None, Some(Preset::Workspace), None, &[])
+                .unwrap();
+        let registry = Arc::new(
+            Registry::new(&[workspace.path().to_owned()], policy, json!(true))
+                .unwrap()
+                .with_shell()
+                .with_writes()
+                .with_work_resources(Arc::new(WorkResources::with_reporter(&settings, |_| {}))),
+        );
+        let error = registry
+            .read_tool(
+                ToolCall {
+                    id: "probe".into(),
+                    name: "shell".into(),
+                    arguments: json!({"command": "touch marker"}).to_string(),
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            ResourceError::from_message(&error),
+            Some(ResourceError::WorkResourceUnavailable)
+        );
+        assert!(!workspace.path().join("marker").exists());
+    }
+
+    #[tokio::test]
+    async fn work_cgroup_shell_keeps_successful_output_and_writes_after_pid_denial() {
+        use crate::{
+            policy::{Policy, Preset},
+            providers::ToolCall,
+            tools::Registry,
+        };
+        use serde_json::json;
+        use std::sync::Arc;
+
+        let Some(resources) = crate::tools::resource::linux::tests::fixture(|_| {}) else {
+            return;
+        };
+        if let Err(error) = preflight(false) {
+            assert_ne!(
+                std::env::var("ARGENTIC_REQUIRE_CGROUP").as_deref(),
+                Ok("1"),
+                "{error}"
+            );
+            return;
+        }
+        let workspace = tempfile::tempdir().unwrap();
+        let policy =
+            Policy::compile_rules(workspace.path(), None, Some(Preset::Workspace), None, &[])
+                .unwrap();
+        let registry = Arc::new(
+            Registry::new(&[workspace.path().to_owned()], policy, json!(true))
+                .unwrap()
+                .with_shell()
+                .with_writes()
+                .with_work_resources(resources),
+        );
+        let command = r#"python3 -c '
+import errno, os
+read_end, write_end = os.pipe()
+children = []
+try:
+    for _ in range(48):
+        try:
+            pid = os.fork()
+        except OSError as error:
+            assert error.errno == errno.EAGAIN
+            break
+        if pid == 0:
+            os.close(write_end)
+            os.read(read_end, 1)
+            os._exit(0)
+        children.append(pid)
+    else:
+        raise AssertionError("PID ceiling was not enforced")
+finally:
+    os.close(write_end)
+    for pid in children:
+        os.waitpid(pid, 0)
+print("handled denial")
+with open("marker", "w") as marker:
+    marker.write("kept")
+'"#;
+        let output = registry
+            .read_tool(
+                ToolCall {
+                    id: "pid-denial".into(),
+                    name: "shell".into(),
+                    arguments: json!({"command": command}).to_string(),
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let output = output.text;
+        assert!(output.starts_with("Exit status: 0\n"), "{output}");
+        assert!(output.contains("WORK_PID_LIMIT"), "{output}");
+        assert!(output.contains("handled denial"), "{output}");
+        assert_eq!(
+            std::fs::read_to_string(workspace.path().join("marker")).unwrap(),
+            "kept"
+        );
+    }
+
+    #[test]
+    fn work_cgroup_shell_reports_oom_as_a_tool_error() {
+        let Some(resources) = crate::tools::resource::linux::tests::fixture(|_| {}) else {
+            return;
+        };
+        if let Err(error) = preflight(false) {
+            assert_ne!(
+                std::env::var("ARGENTIC_REQUIRE_CGROUP").as_deref(),
+                Ok("1"),
+                "{error}"
+            );
+            return;
+        }
+        let workspace = tempfile::tempdir().unwrap();
+        let error = run(
+            "python3 -c 'pages = bytearray(96 * 1024 * 1024); print(len(pages))'",
+            &Filesystem {
+                mounts: &[super::super::Mount {
+                    path: workspace.path(),
+                    write: false,
+                    excludes: None,
+                    git_objects: None,
+                }],
+                scratch: None,
+                limits: &crate::config::Settings::default().shell(),
+                resources: Some(&resources),
+            },
+            None,
+            5_000,
+            &CancellationToken::new(),
+            || (),
+        )
+        .unwrap_err();
+        assert_eq!(
+            crate::tools::ResourceError::from_message(&error),
+            Some(crate::tools::ResourceError::WorkMemoryLimit)
+        );
+    }
 
     #[cfg(not(argentic_shell_relay))]
     #[test]
@@ -262,6 +440,7 @@ mod tests {
                     }],
                     scratch: None,
                     limits: &crate::config::Settings::default().shell(),
+                    resources: None,
                 },
                 Some(&socket),
                 None,

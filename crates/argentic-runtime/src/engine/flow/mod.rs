@@ -36,6 +36,7 @@ pub(crate) struct FlowHost030 {
     pub(crate) start_admission: tokio::sync::RwLock<()>,
     delivery_backlog_limits: OnceLock<delivery::BacklogLimits>,
     pub(crate) supervisors: crate::engine::runtime::RuntimeRegistry030,
+    pub(crate) argentic_reapers: tokio_util::task::TaskTracker,
     pub(crate) humans: crate::engine::human::HumanRuntime030,
     committing: Mutex<BTreeMap<String, StartCommit030>>,
     pub(crate) call_commits: crate::engine::calls::CallCommitFence030,
@@ -166,6 +167,13 @@ impl FlowHost030 {
         *hook.payload.lock().unwrap() = payload;
         hook.reached.add_permits(1);
         hook.proceed.acquire().await.unwrap().forget();
+        #[cfg(unix)]
+        {
+            let after_release = hook.after_release.lock().unwrap().take();
+            if let Some(after_release) = after_release {
+                after_release();
+            }
+        }
         true
     }
 
@@ -272,6 +280,8 @@ pub(crate) struct CommitTestHook030 {
     reached: tokio::sync::Semaphore,
     proceed: tokio::sync::Semaphore,
     payload: std::sync::Mutex<Option<serde_json::Value>>,
+    #[cfg(unix)]
+    after_release: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 #[cfg(test)]
 impl CommitTestHook030 {
@@ -280,6 +290,8 @@ impl CommitTestHook030 {
             reached: tokio::sync::Semaphore::new(0),
             proceed: tokio::sync::Semaphore::new(0),
             payload: std::sync::Mutex::new(None),
+            #[cfg(unix)]
+            after_release: std::sync::Mutex::new(None),
         }
     }
 
@@ -295,6 +307,12 @@ impl CommitTestHook030 {
             .expect("test hook closed")
             .forget();
     }
+    #[cfg(unix)]
+    pub(crate) fn release_with(&self, after_release: impl FnOnce() + Send + 'static) {
+        *self.after_release.lock().unwrap() = Some(Box::new(after_release));
+        self.release();
+    }
+
     pub(crate) fn release(&self) {
         self.proceed.add_permits(1);
     }

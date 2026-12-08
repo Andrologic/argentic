@@ -7,7 +7,7 @@ use std::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const PEER: &str = r#"
-import hashlib, json, os, pathlib, sys, time, urllib.error, urllib.request
+import hashlib, json, os, pathlib, signal, sys, time, urllib.error, urllib.request
 
 def blocked(operation):
     try:
@@ -63,12 +63,16 @@ for line in sys.stdin:
     elif method == "tools/list":
         result = {"tools": [{"name": name, "inputSchema": {"type": "object"}}
                             for name in ("probe", "snapshot", "denied", "block", "crash", "network",
-                                         "secret-check", "secret-echo")]}
+                                         "secret-check", "secret-echo", "memory")]}
     elif method == "tools/call":
         name = request["params"]["name"]
         if name == "crash":
             os._exit(23)
+        if name == "memory":
+            pages = bytearray(96 * 1024 * 1024)
+            print(len(pages), file=sys.stderr)
         if name == "block":
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
             os.fork()
             time.sleep(120)
         if name == "denied":
@@ -127,7 +131,18 @@ fn local_document(tag: &str) -> Value {
 }
 
 async fn unstarted_fixture(server: &Server, tag: &str) -> (Fixture, Host) {
-    let doc = local_document(tag);
+    unstarted_fixture_with_settings(server, tag, json!({})).await
+}
+
+async fn unstarted_fixture_with_settings(
+    server: &Server,
+    tag: &str,
+    settings: Value,
+) -> (Fixture, Host) {
+    fixture_with_document(server, local_document(tag), settings).await
+}
+
+async fn fixture_with_document(server: &Server, doc: Value, settings: Value) -> (Fixture, Host) {
     let mut f = Fixture::new(&doc.to_string());
     for (name, contents) in [
         ("peer.py", PEER),
@@ -147,17 +162,18 @@ async fn unstarted_fixture(server: &Server, tag: &str) -> (Fixture, Host) {
         std::fs::write(f.workspace.join(name).join("hidden"), "private").unwrap();
     }
     std::fs::write(f.workspace.join("auth.json"), "{}").unwrap();
-    let host = open_fixture(server, &mut f).await;
+    let host = open_fixture(server, &mut f, settings).await;
     (f, host)
 }
 
-async fn open_fixture(server: &Server, f: &mut Fixture) -> Host {
+async fn open_fixture(server: &Server, f: &mut Fixture, settings: Value) -> Host {
     let mut policy: Value = serde_json::from_slice(&std::fs::read(&f.policy).unwrap()).unwrap();
     policy["permissions"] = json!("full");
     let bytes = serde_json::to_vec(&policy).unwrap();
     std::fs::write(&f.policy, &bytes).unwrap();
     f.digest = digest(bytes);
     let mut cfg = config(&server.base_url, None);
+    cfg["settings"] = settings;
     cfg["shellNetwork"] = json!("intercept");
     let staging = f.workspace.with_file_name("staging");
     std::fs::create_dir(&staging).unwrap();
@@ -166,6 +182,107 @@ async fn open_fixture(server: &Server, f: &mut Fixture) -> Host {
         .await
         .with_argentic(serde_json::from_value(cfg).unwrap())
         .unwrap()
+}
+
+#[tokio::test]
+async fn work_cgroup_mcp_reports_oom_to_the_model() {
+    let root = std::env::var("ARGENTIC_TEST_CGROUP_ROOT");
+    let Ok(root) = root else {
+        assert_ne!(std::env::var("ARGENTIC_REQUIRE_CGROUP").as_deref(), Ok("1"));
+        return;
+    };
+    if !require_sandbox() {
+        return;
+    }
+    let mut server = Server::start().await;
+    let tag = uuid::Uuid::new_v4().to_string();
+    let (_fixture, host) = unstarted_fixture_with_settings(
+        &server,
+        &tag,
+        json!({"shellCgroupRoot": root, "shellWorkMemoryMiB": 48}),
+    )
+    .await;
+    let run = start(&host).await;
+    server.next().await.tool("mcp__local__memory", json!({}));
+    let reply = server.next().await;
+    let result = tool_result(&reply);
+    assert_eq!(result["isError"], true, "{result}");
+    assert_eq!(result["code"], "WORK_MEMORY_LIMIT", "{result}");
+    assert_eq!(
+        result["workResources"]["limits"]["memoryBytes"],
+        48 * 1024 * 1024
+    );
+    submit_done(reply);
+    completed(&finish(&host, &run).await);
+    close(&host).await;
+}
+
+#[tokio::test]
+async fn work_cgroup_mcp_survives_shell_pid_denial_between_calls() {
+    let Ok(root) = std::env::var("ARGENTIC_TEST_CGROUP_ROOT") else {
+        assert_ne!(std::env::var("ARGENTIC_REQUIRE_CGROUP").as_deref(), Ok("1"));
+        return;
+    };
+    if !require_sandbox() {
+        return;
+    }
+    let mut server = Server::start().await;
+    let tag = uuid::Uuid::new_v4().to_string();
+    let mut doc = local_document(&tag);
+    doc["agents"]["worker"]["permissions"]["preset"] = json!("workspace");
+    let (_fixture, host) = fixture_with_document(
+        &server,
+        doc,
+        json!({"shellCgroupRoot": root, "shellWorkPids": 24}),
+    )
+    .await;
+    let run = start(&host).await;
+    server.next().await.tool("mcp__local__snapshot", json!({}));
+    let reply = server.next().await;
+    assert_eq!(
+        tool_result(&reply)["structuredContent"]["read"],
+        "workspace-read"
+    );
+    let pid = fixture_pids(&tag).next().expect("MCP process is running");
+    reply.tool(
+        "shell",
+        json!({"command": r#"python3 -c '
+import errno, os
+read_end, write_end = os.pipe()
+for _ in range(48):
+    try:
+        pid = os.fork()
+    except OSError as error:
+        assert error.errno == errno.EAGAIN
+        print("shell reached PID ceiling")
+        break
+    if pid == 0:
+        os.close(write_end)
+        os.read(read_end, 1)
+        os._exit(0)
+else:
+    raise AssertionError("PID ceiling was not enforced")
+' "#}),
+    );
+    let reply = server.next().await;
+    assert!(
+        reply.body["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .contains("shell reached PID ceiling"),
+        "{}",
+        reply.body
+    );
+    reply.tool("mcp__local__snapshot", json!({}));
+    let reply = server.next().await;
+    assert_eq!(
+        tool_result(&reply)["structuredContent"]["read"],
+        "workspace-read"
+    );
+    assert_eq!(fixture_pids(&tag).collect::<Vec<_>>(), [pid]);
+    submit_done(reply);
+    completed(&finish(&host, &run).await);
+    close(&host).await;
 }
 
 async fn fixture(server: &Server, tag: &str) -> (Fixture, Host, RetainedStart030) {
@@ -285,14 +402,22 @@ async fn linux_mcp_stdio_confines_the_server_and_joins_its_descendants_on_stop()
 
     third.tool("mcp__local__block", json!({}));
     until(async || fixture_processes(&tag) == 2).await;
-    host.stop(EngineStopRequest {
-        request_id: "stop-linux-stdio".into(),
-        system_start_id: run.receipt.identity.system_start_id.clone(),
-        activation_id: None,
-    })
-    .await
-    .unwrap();
-    assert_eq!(finish(&host, &run).await["verdict"], "cancelled");
+    let stop = async {
+        host.stop(EngineStopRequest {
+            request_id: "stop-linux-stdio".into(),
+            system_start_id: run.receipt.identity.system_start_id.clone(),
+            activation_id: None,
+        })
+        .await
+        .unwrap();
+        finish(&host, &run).await
+    };
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(8), stop)
+            .await
+            .unwrap()["verdict"],
+        "cancelled"
+    );
     assert_eq!(fixture_processes(&tag), 0);
     close(&host).await;
 }
@@ -538,7 +663,7 @@ async fn linux_mcp_stdio_supplies_declared_secrets_without_publishing_them() {
     let script = f.source.join("peer.py");
     std::fs::write(&script, format!("#!/usr/bin/python3\n{PEER}")).unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let mut host = open_fixture(&server, &mut f).await;
+    let mut host = open_fixture(&server, &mut f, json!({})).await;
     host.context = host.context.with_mcp_secrets(Arc::new(|_, server, names| {
         assert_eq!(server, "local");
         assert_eq!(names, ["MCP_FIXTURE_SECRET"]);

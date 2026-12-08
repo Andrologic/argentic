@@ -31,6 +31,7 @@ pub struct ArgenticConfig030 {
     #[serde(default)]
     pub(super) defer_mcp_tools: Option<bool>,
     pub(super) max_run_provider_requests: Option<NonZeroU32>,
+    pub(super) stop_cleanup_ms: Option<NonZeroU32>,
     #[serde(default = "empty_settings")]
     settings: Value,
 }
@@ -189,6 +190,10 @@ impl ProviderConfig {
 }
 
 impl ArgenticConfig030 {
+    pub(super) fn stop_cleanup_ms(&self) -> u32 {
+        self.stop_cleanup_ms.map_or(5_000, NonZeroU32::get)
+    }
+
     pub(super) fn protocol_label(&self, model: &ModelName) -> &'static str {
         match self
             .providers
@@ -202,7 +207,7 @@ impl ArgenticConfig030 {
         }
     }
 
-    pub(super) fn validate(&self) -> Result<()> {
+    pub(super) fn validate(&self) -> Result<Settings> {
         if self.providers.is_empty() {
             return Err(config_error("Configure at least one Argentic provider"));
         }
@@ -335,7 +340,7 @@ impl ArgenticConfig030 {
         {
             validate_responses_limits(&settings, "/settings")?;
         }
-        Ok(())
+        Ok(settings)
     }
 
     pub(super) fn catalogue(&self) -> Result<Vec<Value>> {
@@ -384,6 +389,11 @@ impl ArgenticConfig030 {
         };
         let bytes = if let Some(limit) = self.max_run_provider_requests {
             serde_json::to_vec(&(bytes, "maxRunProviderRequests", limit))?
+        } else {
+            bytes
+        };
+        let bytes = if let Some(limit) = self.stop_cleanup_ms {
+            serde_json::to_vec(&(bytes, "stopCleanupMs", limit))?
         } else {
             bytes
         };

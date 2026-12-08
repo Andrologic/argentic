@@ -48,7 +48,9 @@ mod proxy;
 ))]
 mod workspace;
 
-use super::{Approval, ApprovalSource, DispatchAction, DispatchPolicy, Page, Registry};
+use super::{
+    Approval, ApprovalSource, DispatchAction, DispatchPolicy, Page, Registry, WorkResources,
+};
 #[cfg(any(
     all(
         target_os = "linux",
@@ -226,7 +228,7 @@ impl Registry {
         cancel: CancellationToken,
         tracker: &TaskTracker,
         output: &super::ToolOutput,
-        limits: ShellSettings,
+        settings: &crate::config::Settings,
     ) -> Result<Page, String> {
         if !self.toolbox.shell {
             return Err("Shell tool is disabled".into());
@@ -274,6 +276,11 @@ impl Registry {
             .await?;
         let registry = self.clone();
         let output = output.clone();
+        let limits = settings.shell();
+        let resources = output
+            .work_resources
+            .clone()
+            .unwrap_or_else(|| registry.direct_resources(settings));
         tracker
             .spawn_blocking(move || {
                 let _guards = guards;
@@ -285,6 +292,7 @@ impl Registry {
                     &cancel,
                     &output,
                     &limits,
+                    &resources,
                 )?;
                 // Shell output starts with its status and is retained once. Replaying
                 // a shell call to retrieve a cursor would repeat its effects.
@@ -417,6 +425,8 @@ struct Filesystem<'a> {
     mounts: &'a [Mount<'a>],
     scratch: Option<&'a std::path::Path>,
     limits: &'a ShellSettings,
+    #[cfg(target_os = "linux")]
+    resources: Option<&'a WorkResources>,
 }
 
 #[cfg(any(
@@ -453,6 +463,7 @@ impl Filesystem<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run(
     registry: Arc<Registry>,
     args: &Arguments,
@@ -461,6 +472,7 @@ fn run(
     cancel: &CancellationToken,
     output: &super::ToolOutput,
     limits: &ShellSettings,
+    resources: &Arc<WorkResources>,
 ) -> Result<String, String> {
     #[cfg(any(
         all(
@@ -472,12 +484,19 @@ fn run(
     {
         recheck_shell(&admission, &args.command, approved_by)?;
         let network = registry.shell_network_for(admission.policy.as_ref())?;
+        resources.admit().map_err(|error| error.to_string())?;
         let parent = registry
             .shell_staging_directory
             .clone()
-            .unwrap_or_else(std::env::temp_dir)
+            .unwrap_or_else(std::env::temp_dir);
+        #[cfg(target_os = "linux")]
+        let parent = resources
+            .staging_path()
+            .map_err(|error| error.to_string())?
+            .unwrap_or(&parent);
+        let parent = parent
             .canonicalize()
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| resources.staging_error(error).to_string())?;
         #[cfg(target_os = "linux")]
         limits
             .toolchains
@@ -500,6 +519,7 @@ fn run(
         let limits = &limits;
         struct StagedRoot {
             snapshot: workspace::Snapshot,
+            _storage: super::resource::Staging,
             write: bool,
             #[cfg(target_os = "linux")]
             git_objects: Result<Option<std::path::PathBuf>, String>,
@@ -507,7 +527,7 @@ fn run(
         let mut snapshots = Vec::with_capacity(registry.roots.len());
         let mut all_readable = true;
         #[cfg(target_os = "linux")]
-        let mut git_baselines = registry
+        let mut git_baselines = resources
             .shell_git_baselines
             .lock()
             .map_err(|_| "Shell Git baseline lock is unavailable")?;
@@ -527,6 +547,16 @@ fn run(
                 && !admission.read_only
                 && read
                 && permits_mount(Action::Write, &root.path);
+            // Reserve before creating the copy. A writable root has separate
+            // limits for publishable and excluded files.
+            let disk = limits.stage_bytes
+                + if write { limits.scratch_bytes } else { 0 }
+                + if write && cfg!(target_os = "linux") {
+                    limits.stage_bytes.min(512 * 1024 * 1024)
+                } else {
+                    0
+                };
+            let storage = resources.reserve(disk).map_err(|error| error.to_string())?;
             #[cfg(target_os = "linux")]
             let hash_for_git = limits.git
                 && permits_mount(Action::Read, &root.path.join(".git"))
@@ -549,13 +579,19 @@ fn run(
                     cancel,
                 ),
             )
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| resources.staging_error(error).to_string())?;
             #[cfg(target_os = "linux")]
             let git_objects = {
                 let index = snapshots.len();
                 if hash_for_git {
+                    resources
+                        .retain_shell_storage(
+                            false,
+                            limits.stage_bytes.min(git::MAX_BYTES) * registry.roots.len() as u64,
+                        )
+                        .map_err(|error| error.to_string())?;
                     git_baselines
-                        .prepare(index, &snapshot, limits, cancel)
+                        .prepare(index, &snapshot, limits, cancel, resources)
                         .map_err(|error| {
                             format!("Shell workspace root {index}, Git unavailable ({error})")
                         })
@@ -567,6 +603,7 @@ fn run(
             };
             snapshots.push(StagedRoot {
                 snapshot,
+                _storage: storage,
                 write,
                 #[cfg(target_os = "linux")]
                 git_objects,
@@ -576,12 +613,15 @@ fn run(
         drop(git_baselines);
         // Keep only the cache for the current access mode. Build products can
         // contain copies of project files and executable code.
-        let previous_scratch = registry
+        let previous_scratch = resources
             .shell_scratch
             .lock()
             .map_err(|_| "Shell scratch lock is unavailable")?
             .take();
         let mut scratch = if all_readable && snapshots[0].write && !in_memory {
+            resources
+                .retain_shell_storage(true, limits.scratch_bytes)
+                .map_err(|error| error.to_string())?;
             let key = ring::digest::digest(
                 &ring::digest::SHA256,
                 format!(
@@ -611,6 +651,8 @@ fn run(
             mounts: &mounts,
             scratch: scratch.as_ref().and_then(Scratch::path),
             limits,
+            #[cfg(target_os = "linux")]
+            resources: Some(resources),
         };
         #[cfg(target_os = "macos")]
         drop(admission);
@@ -740,7 +782,7 @@ fn run(
             },
         )?;
         if let Some(scratch) = scratch {
-            let mut slot = registry
+            let mut slot = resources
                 .shell_scratch
                 .lock()
                 .map_err(|_| "Shell scratch lock is unavailable")?;
@@ -765,6 +807,7 @@ fn run(
             cancel,
             output,
             limits,
+            resources,
         );
         preflight()?;
         unreachable!()

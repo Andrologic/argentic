@@ -329,7 +329,7 @@ pub(crate) async fn start_agent_work030(
                 effect,
                 policy: effective,
                 plan_lock,
-                tasks: tasks_owned,
+                tasks: tasks_owned.clone(),
                 steer: inbox,
             };
             async move {
@@ -349,11 +349,27 @@ pub(crate) async fn start_agent_work030(
                         let stopping = events.emit(serde_json::json!({"kind":"stop","reason":"TIMEOUT"}), &CancellationToken::new()).await;
                         work_cancel.cancel();
                         let result = running.await;
-                        stopping.and(result)
+                        if matches!(&result, Err(error) if error.code == super::ARGENTIC_STOP_CLEANUP_UNCERTAIN) {
+                            result
+                        } else {
+                            stopping.and(result)
+                        }
                     }
                     result = &mut running => result,
                 };
                 if let Err(error) = &result {
+                    if error.code == super::ARGENTIC_STOP_CLEANUP_UNCERTAIN {
+                        let request_id = format!("flow030:{}:{}", events.attempt.identity().system_start_id, events.attempt.start_effect_id());
+                        // The executor returned, but its physical workers are
+                        // still owned by the host reaper. Deny join witnesses
+                        // through every registry entry point.
+                        let _ = tasks_owned.attach_cleanup030(
+                            &request_id,
+                            tokio::spawn(async { Err(super::ARGENTIC_STOP_CLEANUP_UNCERTAIN.into()) }),
+                        );
+                        returned.send_replace(Some(Err(error.clone())));
+                        return;
+                    }
                     if error.code == "MCP_TERMINATION_UNCERTAIN" {
                         returned.send_replace(Some(Err(error.clone())));
                         return;
