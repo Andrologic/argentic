@@ -3,25 +3,39 @@
 ## Unreleased
 
 - Argentic now defaults to finite work and run budgets. The `local` profile
-  allows 96 turns, 16,384 output tokens per response, 2,000,000 total tokens
-  and 128 provider attempts per work. The `hosted` profile sets 32 turns,
-  4,096 output tokens per response, 256,000 total tokens and 48 provider
-  attempts. Set `settings.budgetProfile` and individual limits in the host
-  configuration. `maxRunProviderRequests` defaults to 512 across activations.
+  allows up to 96 turns, 16,384 output tokens per response, 8,000,000 total
+  tokens and 128 provider attempts per work. The `hosted` profile allows up to
+  32 turns, 4,096 output tokens per response, 4,000,000 total tokens and 48
+  provider attempts. Those turn counts fit at about 80,000 charged tokens per
+  turn for local and 120,000 for hosted, with some room for optional requests.
+  Cached input counts in full and is reported separately. Set
+  `settings.budgetProfile` and individual limits in the host configuration.
+  `maxRunProviderRequests` defaults to 512 across activations.
   Deployments that previously relied on unrestricted token or request use
   should set explicit ceilings before upgrading. When providers omit usage,
   default token limits charge an estimate and explicit token limits still
   require usage for completed turns.
 - Optional summaries reserve a main request and fall back to the original
-  conversation or a bounded trim. Provider and work usage are recorded in
-  `engine_argentic_usage`, added by the `standalone-012` SQLite migration.
-  The journal records request caps, latency, retries and fallbacks without
-  storing conversation content. Rust `Usage` literals now include
-  `reasoning_tokens`, and `ReviewBudget::reserve` returns a `Result`.
-- Textual tool calls after prose receive up to three reminders per work. Hosts
-  can opt into schema-validated dispatch with `recoverTextualToolCalls`.
-  `stripInlineThink` and `modelStripInlineThink` remove inline thinking from
-  generated text and replay for the selected provider or models.
+  conversation or trim whole exchanges to fit the context window. A trim marks
+  the omitted messages. A budget shortfall on its own ends the work with
+  `TokenLimit`. Summary timeouts scale with input size and allow at least
+  60 seconds on the local profile when the turn and recovery deadlines allow.
+  The `standalone-012` SQLite migration adds `engine_argentic_usage` for
+  versioned provider and work usage, including latency, retries and fallbacks.
+- Textual tool calls receive up to three reminders per work. When reminders
+  are exhausted or another request is unavailable, the reply is handled as
+  text and the usual submission rules apply. Host and user settings can opt
+  into schema-validated recovery with `recoverTextualToolCalls`. Recovery
+  refuses calls quoted from retained tool results or prompt text.
+  `stripInlineThink` and `modelStripInlineThink` opt into lossy removal of
+  inline thinking from generated text and replay.
+- Rust API changes. Match the new `Event::ProviderUsage` and
+  `Event::TextualToolCallUnexecuted` variants and account for
+  `Event::Compaction.dropped_messages` in exhaustive patterns. `RunReport.usage`
+  contains work totals. `Usage` literals now include `reasoning_tokens`, and
+  `ReviewBudget::reserve` returns a `Result`. Each `Harness::run` gets a
+  fresh default `RunRequestBudget`. Pass a budget to `with_run_request_budget`
+  to share it across runs. Exhausting it returns `ProviderError::RunRequestLimit`.
 
 - Argentic's Linux shell and MCP stdio expose system headers, compiler helpers
   and selected toolchain data read-only. Under `/usr/share`, the toolchain
@@ -35,10 +49,10 @@
   from the immutable capture. Delivery validates messages against that plan.
   Standalone WAL storage isolates run admission by shard and retains FULL sync.
   See the plan migration and rollback checks in [HOST.md](crates/argentic-runtime/HOST.md).
-- Standalone storage uses a transactional migration ledger with SHA-256
-  checksums. Existing `post-042` engine data
-  stays in place. A retained Stop that fails correlation is quarantined and
-  reported without blocking other runs.
+- The `standalone-011` storage revision introduced a transactional migration
+  ledger with SHA-256 checksums. Existing `post-042` engine data stays in place.
+  A retained Stop that fails correlation is quarantined and reported without
+  blocking other runs.
 - Install the standalone JSON-lines host with `cargo install --path
   crates/argentic-runtime`. Disconnect drainage attempts are bounded.
   A final `DRAIN_FAILED` error exits with a nonzero status.

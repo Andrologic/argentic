@@ -135,10 +135,11 @@ impl Instance<'_> {
                 _ => 0,
             })
             .sum::<usize>();
-        let preview_fits = estimated_input_tokens(
-            history_bytes(&work.messages).saturating_sub(saved_by_preview),
-            fixed_bytes,
-        ) <= threshold;
+        let preview_fits = before > threshold
+            && estimated_input_tokens(
+                history_bytes(&work.messages).saturating_sub(saved_by_preview),
+                fixed_bytes,
+            ) <= threshold;
         let mut truncated = if preview_fits {
             truncate_tool_results(&mut work.messages, &ranges)
         } else {
@@ -219,15 +220,17 @@ impl Instance<'_> {
             }
             next_input = estimate(&work.messages);
         }
-        let fit = remaining
-            .unwrap_or(u64::MAX)
-            .saturating_sub(charged)
-            .min(window.map_or(u64::MAX, u64::from))
+        let spend_fit = token_fit.saturating_sub(charged);
+        let context_fit = window
+            .map_or(u64::MAX, u64::from)
             .saturating_sub(min_output);
+        // Discard raw history only to fit the context window or recover
+        // from the provider's context rejection. A tighter spend ceiling
+        // must not buy another request by losing more mission context.
         let target = if recovering {
-            fit.min(threshold as u64)
+            context_fit.min(threshold as u64)
         } else {
-            fit
+            context_fit
         };
         if next_input as u64 > target {
             let eligible = older_ranges(
@@ -239,13 +242,14 @@ impl Instance<'_> {
             );
             truncated += truncate_tool_results(&mut work.messages, &eligible);
             let mut bytes = history_bytes(&work.messages);
+            let mut shifted = 0;
             for range in eligible {
                 if estimated_input_tokens(bytes, fixed_bytes) as u64 <= target {
                     break;
                 }
                 // Count whole exchanges, including the user messages that
                 // precede the assistant and any tool replies that follow it.
-                let range = range.start - dropped..range.end - dropped;
+                let range = range.start - shifted..range.end - shifted;
                 let mut cut = range.end;
                 for index in range.clone() {
                     let message = &work.messages[index];
@@ -253,14 +257,22 @@ impl Instance<'_> {
                     let boundary = index + 1 == range.end
                         || (matches!(message, Message::Assistant { .. } | Message::Tool { .. })
                             && !matches!(work.messages[index + 1], Message::Tool { .. }));
-                    if boundary && estimated_input_tokens(bytes, fixed_bytes) as u64 <= target {
-                        cut = index + 1;
-                        break;
+                    if boundary {
+                        let marker_bytes = message_bytes(&omission_marker(index + 1 - range.start));
+                        if estimated_input_tokens(bytes + marker_bytes, fixed_bytes) as u64
+                            <= target
+                        {
+                            cut = index + 1;
+                            break;
+                        }
                     }
                 }
                 let removed = cut - range.start;
-                work.messages.drain(range.start..cut);
-                self.adjust_history_ranges(cut, removed);
+                let marker = omission_marker(removed);
+                bytes += message_bytes(&marker);
+                work.messages.splice(range.start..cut, [marker]);
+                self.adjust_history_ranges(cut, removed - 1);
+                shifted += removed - 1;
                 dropped += removed;
             }
         }
@@ -279,6 +291,9 @@ impl Instance<'_> {
                     self.cancel,
                 )
                 .await?;
+        }
+        if estimate(&work.messages) as u64 > spend_fit {
+            return Err(Failure::TokenLimit);
         }
         // The summary request cannot deliver steering. Collect arrivals from
         // compaction for admission with the next agent request.
@@ -313,10 +328,7 @@ impl Instance<'_> {
         }: SummaryBudget,
         delivery: &crate::providers::DeliveryProgress,
     ) -> Result<Option<(String, u64)>, Failure> {
-        let summary_timeout = deadline.map_or(Duration::from_secs(15), |deadline| {
-            Duration::from_secs(15).min(deadline.saturating_duration_since(Instant::now()))
-        });
-        if summary_timeout.is_zero() {
+        if deadline.is_some_and(|deadline| deadline <= Instant::now()) {
             return Ok(None);
         }
         let bytes_per_message = input_bytes.saturating_sub(SUMMARY_PROMPT.len() + 64) / range.len();
@@ -350,6 +362,15 @@ impl Instance<'_> {
             Message::User(transcript),
         ];
         let limits: crate::providers::TurnLimits = (&self.harness.settings).into();
+        let summary_timeout = summary_timeout(
+            self.harness.settings.hosted_profile,
+            limits.timeout,
+            prompt_tokens,
+            deadline.map(|deadline| deadline.saturating_duration_since(Instant::now())),
+        );
+        if summary_timeout.is_zero() {
+            return Ok(None);
+        }
         let mut measurement = RequestMeasurement::new(turn, RequestKind::Summary, output_tokens);
         let summarize = async {
             let mut stream = self
@@ -372,13 +393,18 @@ impl Instance<'_> {
                 .await?;
             delivery.report(DeliveryStatus::Accepted);
             let mut text = String::new();
+            let mut bytes = 0usize;
             let mut valid = true;
             let mut think = super::output::InlineThink::new(self.harness.strip_inline_think);
             while let Some(chunk) = stream.next().await {
                 match chunk? {
                     Chunk::Text(part) if valid => {
-                        text.push_str(&think.push(&part));
-                        valid = text.len() <= 64 * 1024;
+                        bytes = bytes.saturating_add(part.len());
+                        valid = bytes <= limits.response_bytes;
+                        if valid {
+                            text.push_str(&think.push(&part));
+                            valid = text.len() <= 64 * 1024;
+                        }
                     }
                     Chunk::Text(_) => {}
                     Chunk::ToolCall(_) => valid = false,
@@ -387,6 +413,7 @@ impl Instance<'_> {
                         measurement.terminal(finish, usage);
                         text.push_str(&think.finish());
                         if valid
+                            && text.len() <= 64 * 1024
                             && finish == Finish::Stop
                             && !self
                                 .harness
@@ -415,7 +442,7 @@ impl Instance<'_> {
         let mut result = tokio::select! {
             biased;
             _ = self.cancel.cancelled() => Err(Failure::Cancelled),
-            result = tokio::time::timeout(limits.timeout.min(summary_timeout), summarize) =>
+            result = tokio::time::timeout(summary_timeout, summarize) =>
                 result.unwrap_or(Err(ProviderError::TurnTimeout.into())),
         };
         let charged = match measurement.usage() {
@@ -425,7 +452,7 @@ impl Instance<'_> {
             }
             None => 0,
         };
-        self.charge_tokens(charged)?;
+        self.charge_tokens(charged, measurement.usage())?;
         if charged > tokens
             || measurement
                 .usage()
@@ -445,6 +472,48 @@ impl Instance<'_> {
             charged,
         )))
     }
+}
+
+fn summary_timeout(
+    hosted: bool,
+    turn_timeout: Duration,
+    input_tokens: u64,
+    recovery_remaining: Option<Duration>,
+) -> Duration {
+    let floor = if hosted { 15 } else { 60 };
+    // Allow one second per Ki-token of prefill, within the turn ceiling.
+    let timeout = Duration::from_secs(input_tokens.div_ceil(1024).max(floor)).min(turn_timeout);
+    recovery_remaining.map_or(timeout, |remaining| timeout.min(remaining))
+}
+
+fn omission_marker(count: usize) -> Message {
+    Message::User(format!("{count} earlier messages omitted"))
+}
+
+#[cfg(test)]
+#[test]
+fn h14_summary_timeout_allows_local_prefill_within_turn_and_recovery_deadlines() {
+    let seconds = Duration::from_secs;
+    assert_eq!(
+        summary_timeout(false, seconds(600), 32_768, None),
+        seconds(60)
+    );
+    assert_eq!(
+        summary_timeout(false, seconds(600), 96_000, None),
+        seconds(94)
+    );
+    assert_eq!(
+        summary_timeout(true, seconds(600), 32_768, None),
+        seconds(32)
+    );
+    assert_eq!(
+        summary_timeout(false, seconds(30), 32_768, None),
+        seconds(30)
+    );
+    assert_eq!(
+        summary_timeout(false, seconds(600), 32_768, Some(seconds(12))),
+        seconds(12)
+    );
 }
 
 pub(super) fn prefix_len(messages: &[Message]) -> usize {

@@ -26,8 +26,8 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::{oneshot, Mutex};
-use tokio_util::sync::CancellationToken;
+use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
 #[derive(Clone)]
 pub(super) struct Port(Arc<PortState>);
@@ -98,34 +98,101 @@ impl Port {
 }
 
 pub(super) struct UsageJournal {
-    pool: SqlitePool,
-    attempt: FlowWorkAttempt030,
-    sequence: AtomicU64,
+    entries: std::sync::Mutex<Option<mpsc::Sender<PendingUsage>>>,
+    attempt: Arc<FlowWorkAttempt030>,
 }
 
 impl UsageJournal {
-    pub(super) fn new(work: &AgentWork030) -> Self {
-        Self {
-            pool: work.operator.work_store(),
-            attempt: work.attempt.clone(),
-            sequence: AtomicU64::new(0),
+    pub(super) fn new(work: &AgentWork030) -> (Self, AbortOnDropHandle<()>) {
+        let (send, receive) = mpsc::channel(64);
+        let pool = work.operator.work_store();
+        (
+            Self {
+                entries: std::sync::Mutex::new(Some(send)),
+                attempt: Arc::new(work.attempt.clone()),
+            },
+            AbortOnDropHandle::new(tokio::spawn(write_usage(pool, receive))),
+        )
+    }
+
+    pub(super) fn provider(&self, usage: ProviderUsage) {
+        self.record(json!({"v": 1, "kind": "argentic.providerUsage", "usage": usage}));
+    }
+
+    pub(super) fn work(&self, usage: WorkUsage) {
+        self.record(json!({"v": 1, "kind": "argentic.workUsage", "usage": usage}));
+    }
+
+    fn record(&self, entry: Value) {
+        let mut entry = PendingUsage {
+            entry,
+            attempt: self.attempt.clone(),
+            failure: Some("writerStopped"),
+        };
+        let entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(send) = entries.as_ref() {
+            match send.try_send(entry) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(mut entry)) => {
+                    entry.failure = Some("queueFull");
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {}
+            }
+        } else {
+            entry.failure = Some("queueClosed");
         }
     }
 
-    pub(super) async fn provider(&self, usage: ProviderUsage) {
-        self.record(json!({"kind": "argentic.providerUsage", "usage": usage}))
-            .await;
+    pub(super) async fn finish(
+        &self,
+        mut writer: AbortOnDropHandle<()>,
+        cancel: &CancellationToken,
+    ) {
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        tokio::select! {
+            biased;
+            _ = &mut writer => return,
+            _ = cancel.cancelled() => {}
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+        }
+        writer.abort();
+        let _ = writer.await;
     }
+}
 
-    pub(super) async fn work(&self, usage: WorkUsage) {
-        self.record(json!({"kind": "argentic.workUsage", "usage": usage}))
-            .await;
+struct PendingUsage {
+    entry: Value,
+    attempt: Arc<FlowWorkAttempt030>,
+    failure: Option<&'static str>,
+}
+
+// Runs for a rejected enqueue, a failed write, or any queued or in-flight
+// entry lost when Stop aborts the writer.
+impl Drop for PendingUsage {
+    fn drop(&mut self) {
+        if let Some(reason) = self.failure {
+            crate::agsdl_host_diagnostics030::report(json!({
+                "kind": "argentic.usageJournalUnavailable",
+                "identity": self.attempt.identity(),
+                "activationId": self.attempt.work().activation_id,
+                "attemptId": self.attempt.provider_attempt_id(),
+                "reason": reason,
+                "entry": self.entry,
+            }));
+        }
     }
+}
 
-    async fn record(&self, entry: Value) {
-        let identity = self.attempt.identity();
-        let activation = &self.attempt.work().activation_id;
-        let sequence = self.sequence.fetch_add(1, Ordering::Relaxed) as i64;
+async fn write_usage(pool: SqlitePool, mut entries: mpsc::Receiver<PendingUsage>) {
+    let mut sequence = 0i64;
+    while let Some(mut pending) = entries.recv().await {
+        let identity = pending.attempt.identity();
         let write = sqlx::query(
             "INSERT INTO engine_argentic_usage
              (system_id,invocation_id,activation_id,attempt_id,sequence,entry_json)
@@ -133,22 +200,17 @@ impl UsageJournal {
         )
         .bind(&identity.system_start_id)
         .bind(&identity.flow_invocation_id)
-        .bind(activation)
-        .bind(self.attempt.provider_attempt_id())
+        .bind(&pending.attempt.work().activation_id)
+        .bind(pending.attempt.provider_attempt_id())
         .bind(sequence)
-        .bind(entry.to_string())
-        .execute(&self.pool);
-        if !matches!(
-            tokio::time::timeout(Duration::from_secs(1), write).await,
-            Ok(Ok(_))
-        ) {
-            crate::agsdl_host_diagnostics030::report(json!({
-                "kind": "argentic.usageJournalUnavailable",
-                "identity": identity,
-                "activationId": activation,
-                "entry": entry,
-            }));
-        }
+        .bind(pending.entry.to_string())
+        .execute(&pool);
+        pending.failure = match tokio::time::timeout(Duration::from_secs(1), write).await {
+            Ok(Ok(_)) => None,
+            Ok(Err(_)) => Some("writeFailed"),
+            Err(_) => Some("writeTimeout"),
+        };
+        sequence += 1;
     }
 }
 
@@ -202,9 +264,13 @@ impl WorkPort for Port {
     ) -> std::result::Result<(), Failure> {
         let mut entry = match event {
             Event::ProviderUsage(usage) => {
-                self.0.usage.provider(usage).await;
+                self.0.usage.provider(usage);
                 return Ok(());
             }
+            Event::TextualToolCallUnexecuted { turn } => json!({
+                "kind": "argentic.textualToolCallUnexecuted",
+                "turn": turn,
+            }),
             Event::ProjectInstructionsLoaded { file } => json!({
                 "kind": "argentic.projectInstructionsLoaded",
                 "root": 0,

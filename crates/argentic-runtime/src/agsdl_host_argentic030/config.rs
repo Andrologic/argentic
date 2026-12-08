@@ -352,6 +352,13 @@ impl ArgenticConfig030 {
     }
 
     fn settings(&self, settings: &Value, pointer: &str) -> Result<Settings> {
+        if settings.get("recoverTextualToolCalls").is_some() {
+            return Err(failure(
+                "HARNESS_SETTINGS",
+                &format!("{pointer}/recoverTextualToolCalls"),
+                "recoverTextualToolCalls must be set by the host or user",
+            ));
+        }
         Settings::resolve(&self.settings, &empty_settings(), settings).map_err(|_| {
             failure(
                 "HARNESS_SETTINGS",

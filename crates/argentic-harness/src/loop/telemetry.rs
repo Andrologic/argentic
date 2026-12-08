@@ -104,6 +104,8 @@ impl RequestMeasurement {
 #[serde(rename_all = "camelCase")]
 pub struct WorkUsage {
     pub charged_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_creation_tokens: u64,
     pub remaining_tokens: u64,
     pub wire_attempts: u32,
     pub remaining_requests: u32,
@@ -125,6 +127,8 @@ impl WorkUsage {
             .map(|(run, remaining)| run.limit() - remaining);
         Self {
             charged_tokens: budget.charged_tokens,
+            cache_read_tokens: budget.cache_read_tokens,
+            cache_creation_tokens: budget.cache_creation_tokens,
             remaining_tokens: budget.tokens.unwrap_or_default(),
             wire_attempts: budget
                 .wire_attempts
@@ -141,7 +145,8 @@ impl WorkUsage {
 
 fn failure_kind(error: &Failure) -> &'static str {
     match error {
-        Failure::Provider(ProviderError::RequestLimit) => "requestLimit",
+        Failure::Provider(ProviderError::RequestLimit) => "workRequestLimit",
+        Failure::Provider(ProviderError::RunRequestLimit) => "runRequestLimit",
         Failure::Provider(ProviderError::TurnTimeout) => "timeout",
         Failure::Provider(ProviderError::Interrupted { .. }) => "interrupted",
         Failure::Provider(

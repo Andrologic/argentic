@@ -5,8 +5,8 @@ use tokio::time::{self, Instant};
 use tracing::Instrument;
 
 use super::{
-    compaction, delegate, missing_submission_prompt, plan, Decision, Failure, Finish, Harness,
-    Instance, Message, Outcome, PlanMode, Proposal, ProviderError, Response, ReviewBudget,
+    compaction, delegate, missing_submission_prompt, plan, Decision, Event, Failure, Finish,
+    Harness, Instance, Message, Outcome, PlanMode, Proposal, ProviderError, Response, ReviewBudget,
     TurnAttempt, Work, CREDENTIAL_ARGUMENTS, PLAN_REQUIRED, SUBMIT_RESULT,
 };
 use crate::providers::{ModelName, ToolDefinition, LM_STUDIO_ENGINE_INTERRUPTION};
@@ -131,7 +131,7 @@ impl Instance<'_> {
             let mut response = self
                 .request_turn(turn, work, &definitions, remaining, max_output)
                 .await?;
-            let finish = response.finish;
+            let mut finish = response.finish;
             if finish == Finish::Length {
                 if truncated == MAX_LENGTH_RETRIES || !self.can_continue(turn)? {
                     return Err(Failure::TokenLimit);
@@ -151,7 +151,14 @@ impl Instance<'_> {
                         .harness
                         .settings
                         .recover_textual_tool_calls
-                        .then(|| parsed.recover(turn, self.harness.provider_credential.as_deref()))
+                        .then(|| {
+                            parsed.recover(
+                                self.textual_call_nonce,
+                                turn,
+                                self.harness.provider_credential.as_deref(),
+                                &work.messages,
+                            )
+                        })
                         .flatten()
                     {
                         self.discard_response_text();
@@ -166,10 +173,10 @@ impl Instance<'_> {
                         retry_textual_call = true;
                         self.discard_response_text();
                     } else {
-                        return Err(ProviderError::Invalid(
-                            "Textual tool call was not executed".into(),
-                        )
-                        .into());
+                        self.port
+                            .event(Event::TextualToolCallUnexecuted { turn }, self.cancel)
+                            .await?;
+                        finish = Finish::Stop;
                     }
                 } else if finish == Finish::ToolCalls {
                     return Err(ProviderError::Invalid(

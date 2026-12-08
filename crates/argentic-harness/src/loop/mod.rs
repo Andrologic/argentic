@@ -170,6 +170,9 @@ pub struct Steer {
 #[derive(Debug)]
 pub enum Event<'a> {
     ProviderUsage(ProviderUsage),
+    TextualToolCallUnexecuted {
+        turn: u32,
+    },
     VisibleText {
         turn: u32,
         text: &'a str,
@@ -374,7 +377,7 @@ pub struct Harness {
     delegation: bool,
     hooks: Vec<Arc<dyn Hook>>,
     tool_choices: ToolChoiceCache,
-    run_requests: Option<RunRequestBudget>,
+    run_requests: Option<Option<RunRequestBudget>>,
 }
 
 impl Harness {
@@ -391,12 +394,14 @@ impl Harness {
             delegation: false,
             hooks: Vec::new(),
             tool_choices: ToolChoiceCache::default(),
-            run_requests: Some(RunRequestBudget::default()),
+            run_requests: None,
         }
     }
 
+    /// Share a request ceiling with other runs. Passing None disables that
+    /// ceiling. Without an override, each run gets a fresh default ceiling.
     pub fn with_run_request_budget(mut self, budget: Option<RunRequestBudget>) -> Self {
-        self.run_requests = budget;
+        self.run_requests = Some(budget);
         self
     }
 
@@ -461,7 +466,10 @@ impl Harness {
             requests: Some(Arc::new(AtomicU32::new(
                 settings.limit("maxProviderRequests"),
             ))),
-            run_requests: self.run_requests.clone(),
+            run_requests: self
+                .run_requests
+                .clone()
+                .unwrap_or_else(|| Some(RunRequestBudget::default())),
             summary_allowance: Arc::new(AtomicU32::new(compaction::MAX_SUMMARY_REQUESTS_PER_WORK)),
             ..Budget::default()
         }));
@@ -515,6 +523,7 @@ impl Harness {
                 cancel: &cancel,
                 tracker,
                 text: String::new(),
+                textual_call_nonce: NEXT_TEXTUAL_CALL_NONCE.fetch_add(1, Ordering::Relaxed),
                 artifacts: Vec::new(),
                 corrections: 0,
                 repetition: Default::default(),
@@ -652,6 +661,7 @@ impl Harness {
 }
 
 const PLAN_REQUIRED: &str = r#"{"error":"Present a plan using the plan tool before proceeding."}"#;
+static NEXT_TEXTUAL_CALL_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 struct RunResources<'a> {
     budget: Arc<Mutex<Budget>>,
@@ -668,6 +678,8 @@ struct Budget {
     wire_attempts: Arc<AtomicU32>,
     summary_allowance: Arc<AtomicU32>,
     charged_tokens: u64,
+    cache_read_tokens: u64,
+    cache_creation_tokens: u64,
     run_requests: Option<RunRequestBudget>,
     reviews: u32,
     review_turn: u32,
@@ -696,6 +708,17 @@ impl Budget {
         self.tokens = self
             .tokens
             .map(|remaining| remaining.saturating_sub(tokens));
+    }
+
+    fn record_cache_usage(&mut self, usage: Option<Usage>) {
+        if let Some(usage) = usage {
+            self.cache_read_tokens = self
+                .cache_read_tokens
+                .saturating_add(usage.cache_read_tokens);
+            self.cache_creation_tokens = self
+                .cache_creation_tokens
+                .saturating_add(usage.cache_creation_tokens);
+        }
     }
 
     fn refund(&mut self, tokens: u64) {
@@ -789,6 +812,7 @@ impl ReviewReservation {
         let Ok(mut budget) = self.shared.lock() else {
             return false;
         };
+        budget.record_cache_usage(usage);
         let Some(remaining) = budget.tokens else {
             return true;
         };
@@ -834,6 +858,7 @@ struct Instance<'a> {
     cancel: &'a CancellationToken,
     tracker: &'a TaskTracker,
     text: String,
+    textual_call_nonce: u64,
     artifacts: Vec<Artifact>,
     corrections: u32,
     repetition: repetition::Repetition,
@@ -883,8 +908,10 @@ impl Instance<'_> {
         Ok(())
     }
 
-    fn charge_tokens(&self, tokens: u64) -> Result<(), Failure> {
-        self.budget()?.charge(tokens);
+    fn charge_tokens(&self, tokens: u64, usage: Option<Usage>) -> Result<(), Failure> {
+        let mut budget = self.budget()?;
+        budget.charge(tokens);
+        budget.record_cache_usage(usage);
         Ok(())
     }
 
@@ -1003,6 +1030,7 @@ impl Instance<'_> {
         let mut measurement = RequestMeasurement::new(turn, self.request_kind, max_output_tokens);
         measurement.turn_recovery(attempt.retries, attempt.reduced_output);
         let mut bytes = 0usize;
+        let mut observed_bytes = 0usize;
         let cancel = self.cancel.clone();
         let stream = time::timeout_at(
             attempt.deadline,
@@ -1066,18 +1094,24 @@ impl Instance<'_> {
                     let chunk = chunk?;
                     match chunk {
                         Chunk::Text(part) => {
+                            observed_bytes = observed_bytes.saturating_add(part.len());
                             let part = text_screen.push(think.push(&part));
                             account_bytes(&mut bytes, part.len())?;
                             self.visible_text(turn, &part).await?;
                             text.push_str(&part);
                         }
                         Chunk::Reasoning(part) => {
+                            observed_bytes = observed_bytes.saturating_add(part.len());
                             let part = reasoning_screen.push(part);
                             account_bytes(&mut bytes, part.len())?;
                             self.reasoning_text(turn, &part).await?;
                             reasoning.push_str(&part);
                         }
                         Chunk::ToolCall(mut call) => {
+                            let metadata_bytes = call.id.len().saturating_add(call.name.len());
+                            observed_bytes = observed_bytes
+                                .saturating_add(metadata_bytes)
+                                .saturating_add(call.arguments.len());
                             if credential.is_some_and(|key| {
                                 key.len() >= MIN_SCREENED_CREDENTIAL_BYTES
                                     && (call.id.contains(key) || call.name.contains(key))
@@ -1094,10 +1128,7 @@ impl Instance<'_> {
                             }
                             account_bytes(
                                 &mut bytes,
-                                call.arguments
-                                    .len()
-                                    .saturating_add(call.id.len())
-                                    .saturating_add(call.name.len()),
+                                metadata_bytes.saturating_add(call.arguments.len()),
                             )?;
                             if calls.len() >= 128
                                 || call.id.is_empty()
@@ -1170,7 +1201,7 @@ impl Instance<'_> {
                     ProviderError::Interrupted { .. } | ProviderError::ContextWindowExceeded
                 ))
             ) {
-            (1_024 + bytes as u64 / 3).min(u64::from(max_output_tokens))
+            (1_024 + observed_bytes as u64 / 3).min(u64::from(max_output_tokens))
         } else {
             u64::from(max_output_tokens)
         };
@@ -1181,7 +1212,7 @@ impl Instance<'_> {
             }
             None => 0,
         };
-        self.charge_tokens(charged)?;
+        self.charge_tokens(charged, usage)?;
         let token_error = match usage {
             Some(usage)
                 if remaining.is_some_and(|limit| charged > limit)

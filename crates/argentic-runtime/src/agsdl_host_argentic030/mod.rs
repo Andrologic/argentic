@@ -133,6 +133,22 @@ mod tests {
     }
 
     #[test]
+    fn h14_project_cannot_enable_textual_tool_recovery() {
+        let mut config = responses_config();
+        config["settings"]["recoverTextualToolCalls"] = json!(true);
+        let adapter = ArgenticAdapter030::new(serde_json::from_value(config).unwrap()).unwrap();
+        let agent =
+            json!({"permissions":"read-only","harnessSettings":{"recoverTextualToolCalls":true}});
+        let error = adapter.qualify_agent(&agent, "/agents/worker").unwrap_err();
+        assert_eq!(error.code, "HARNESS_SETTINGS");
+        assert_eq!(
+            error.pointer,
+            "/agents/worker/harnessSettings/recoverTextualToolCalls"
+        );
+        assert!(error.message.contains("host or user"));
+    }
+
+    #[test]
     fn responses_rejects_host_token_limits_below_the_protocol_minimum() {
         for limit in ["maxOutputTokens", "maxTotalTokens"] {
             let mut config = responses_config();
@@ -655,7 +671,8 @@ impl Executor {
             &admission::agent_pointer(agent),
             self.config.shell_network,
         )?;
-        let usage = Arc::new(port::UsageJournal::new(&work));
+        let (usage, usage_writer) = port::UsageJournal::new(&work);
+        let usage = Arc::new(usage);
         let model_reviewer = if reviewer == Some(Reviewer::Model) {
             let name = self
                 .config
@@ -967,9 +984,11 @@ impl Executor {
         // The engine joins this owner before routing. Confirm any blocking
         // tool workers have stopped even if they outlasted the harness's grace.
         report.physical_end.wait_for_workers().await;
+        let journal = port.usage_journal();
         if let Some(usage) = report.usage {
-            port.usage_journal().work(usage).await;
+            journal.work(usage);
         }
+        journal.finish(usage_writer, &cancel).await;
         self.host
             .report_argentic_publication(port.attempt(), &report);
         let publication = report.publication_summary();
@@ -1040,6 +1059,7 @@ fn provider_failure(
         | ProviderError::Interrupted { .. }
         | ProviderError::TurnTimeout
         | ProviderError::RequestLimit
+        | ProviderError::RunRequestLimit
         | ProviderError::ResponseTooLarge => error.to_string(),
         ProviderError::Cancelled => "was cancelled".into(),
     };

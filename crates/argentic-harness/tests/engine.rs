@@ -64,6 +64,14 @@ fn fixture_with_provider(
     provider: Arc<dyn Provider>,
     project: Value,
 ) -> (tempfile::TempDir, Harness) {
+    let settings = Settings::resolve(&json!({}), &json!({}), &project).unwrap();
+    fixture_with_settings(provider, settings)
+}
+
+fn fixture_with_settings(
+    provider: Arc<dyn Provider>,
+    settings: Settings,
+) -> (tempfile::TempDir, Harness) {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("notes.txt"), "result is 42\n").unwrap();
     let root = dir.path().canonicalize().unwrap();
@@ -82,7 +90,6 @@ fn fixture_with_provider(
         }),
     )
     .unwrap();
-    let settings = Settings::resolve(&json!({}), &json!({}), &project).unwrap();
     (dir, Harness::new(provider, Arc::new(registry), settings))
 }
 
@@ -103,7 +110,7 @@ struct Trace(Mutex<Vec<String>>);
 impl WorkPort for Trace {
     async fn event(&self, event: Event<'_>, _: &CancellationToken) -> Result<(), Failure> {
         let entry = match event {
-            Event::ProviderUsage(_) => return Ok(()),
+            Event::ProviderUsage(_) | Event::TextualToolCallUnexecuted { .. } => return Ok(()),
             Event::VisibleText { text, .. } => text.into(),
             Event::Reasoning { .. } => "reasoning".into(),
             Event::ToolResult { call, content, .. } => format!("{} {content}", call.id),
@@ -674,15 +681,23 @@ async fn history_limit_includes_admitted_steering_before_delivery() {
         requests: requests.clone(),
         provider: scripted(vec![vec![end(Finish::Stop)], vec![end(Finish::Stop)]]),
     });
-    let (_dir, harness) = fixture_with_provider(provider, json!({}));
+    // The test targets the byte ceiling, which a 32 MiB transcript reaches
+    // after the default token ceiling is already exhausted.
+    let settings = Settings::resolve(
+        &json!({"maxTotalTokens":12_000_000}),
+        &json!({}),
+        &json!({}),
+    )
+    .unwrap();
+    let (_dir, harness) = fixture_with_settings(provider, settings);
     let mut work = work(false);
     work.messages
-        .push(Message::User("x".repeat(5 * 1024 * 1024)));
+        .push(Message::User("x".repeat(32 * 1024 * 1024 - 4096)));
     let (send, steer) = mpsc::channel(1);
     let (consumed, receipt) = oneshot::channel();
     send.try_send(Steer {
         id: "large-steer".into(),
-        reference: Some("r".repeat(27 * 1024 * 1024)),
+        reference: Some("r".repeat(4096)),
         message: "s".repeat(4096),
         consumed,
     })

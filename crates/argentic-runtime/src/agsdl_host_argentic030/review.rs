@@ -307,8 +307,7 @@ impl ModelReviewer {
             Err(error) => (prompt_tokens + u64::from(REVIEW_OUTPUT_TOKENS), Err(error)),
         };
         self.usage
-            .provider(measurement.complete(&delivery, charged, verdict.as_ref().err()))
-            .await;
+            .provider(measurement.complete(&delivery, charged, verdict.as_ref().err()));
         verdict.map_err(|error| match error {
             Failure::Provider(error) => super::provider_failure("Reviewer provider", error).message,
             Failure::Port(message) => message,

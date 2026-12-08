@@ -227,7 +227,7 @@ impl Replay {
         true
     }
 
-    pub(crate) fn visible_text_parts_mut(&mut self) -> impl Iterator<Item = &mut Value> {
+    pub(crate) fn visible_text_parts_mut(&mut self) -> impl Iterator<Item = &mut String> {
         let format = self.format;
         self.items.iter_mut().flat_map(move |item| {
             match (format, item["type"].as_str()) {
@@ -243,6 +243,10 @@ impl Replay {
             .filter_map(|part| match part["type"].as_str() {
                 Some("text" | "output_text") => part.get_mut("text"),
                 Some("refusal") => part.get_mut("refusal"),
+                _ => None,
+            })
+            .filter_map(|part| match part {
+                Value::String(text) => Some(text),
                 _ => None,
             })
         })
@@ -499,6 +503,7 @@ impl DeliveryProgress {
     }
 
     pub(super) fn charge_attempt(&self) -> Result<(), ProviderError> {
+        let optional = self.summary_allowance.is_some();
         let main = self.main_attempt.as_deref();
         let mut run = main
             .map(|main| {
@@ -506,23 +511,22 @@ impl DeliveryProgress {
                     .0
                     .attempts
                     .lock()
-                    .map_err(|_| ProviderError::RequestLimit)
+                    .map_err(|_| ProviderError::RunRequestLimit)
             })
             .transpose()?;
+        if optional && self.wire_attempts() != 0 {
+            return Err(ProviderError::RequestLimit);
+        }
         let reserved = main.is_some_and(|main| main.reserved.load(Ordering::Relaxed));
-        let optional = self.summary_allowance.is_some();
         let needed = u32::from(optional) + u32::from(!reserved);
         if run
             .as_deref()
             .is_some_and(|attempts| attempts.available < needed)
         {
-            return Err(ProviderError::RequestLimit);
+            return Err(ProviderError::RunRequestLimit);
         }
         let floor = u32::from(optional);
         if let Some(allowance) = &self.summary_allowance {
-            if self.wire_attempts() != 0 {
-                return Err(ProviderError::RequestLimit);
-            }
             allowance
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
                     value.checked_sub(1)
@@ -681,6 +685,8 @@ pub enum ProviderError {
     TurnTimeout,
     #[error("Provider request budget exhausted")]
     RequestLimit,
+    #[error("Run provider request budget exhausted")]
+    RunRequestLimit,
     #[error("Provider turn response byte budget exceeded")]
     ResponseTooLarge,
     #[error("Provider request cancelled")]
@@ -811,7 +817,7 @@ mod request_budget_tests {
         assert_eq!(concurrent.charge_attempt(), Ok(()));
         assert_eq!(
             concurrent.charge_attempt(),
-            Err(ProviderError::RequestLimit)
+            Err(ProviderError::RunRequestLimit)
         );
         assert_eq!(run.remaining(), 1);
         assert_eq!(delivery.fresh().charge_attempt(), Ok(()));
@@ -827,7 +833,7 @@ mod request_budget_tests {
         let concurrent = DeliveryProgress::with_attempts(None, Some(run.clone()), Arc::default());
         assert_eq!(
             concurrent.charge_attempt(),
-            Err(ProviderError::RequestLimit)
+            Err(ProviderError::RunRequestLimit)
         );
         drop(summary);
         drop(delivery);
@@ -866,7 +872,7 @@ mod request_budget_tests {
                             assert_eq!(work.load(Ordering::Relaxed), 0);
                         }
                         Err(error) => {
-                            assert_eq!(error, ProviderError::RequestLimit);
+                            assert_eq!(error, ProviderError::RunRequestLimit);
                             assert_eq!(work.load(Ordering::Relaxed), 1);
                         }
                     }

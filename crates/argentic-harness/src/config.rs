@@ -13,6 +13,7 @@ pub enum Layer {
 #[derive(Clone, Debug)]
 pub struct Settings {
     limits: BTreeMap<&'static str, (u32, Layer)>,
+    pub(crate) hosted_profile: bool,
     pub(crate) compaction: Compaction,
     pub(crate) force_submission_on_correction: bool,
     pub(crate) recover_textual_tool_calls: bool,
@@ -41,14 +42,14 @@ pub const DEFAULT_RUN_PROVIDER_REQUESTS: u32 = 512;
 const HOSTED_LIMITS: &[(&str, u32)] = &[
     ("maxTurns", 32),
     ("maxOutputTokens", 4_096),
-    ("maxTotalTokens", 256_000),
+    ("maxTotalTokens", 4_000_000),
     ("maxProviderRequests", 48),
 ];
 
 const DEFAULTS: &[(&str, u32)] = &[
     ("maxTurns", 96),
     ("maxOutputTokens", 16_384),
-    ("maxTotalTokens", 2_000_000),
+    ("maxTotalTokens", 8_000_000),
     ("maxProviderRequests", 128),
     ("cancelGraceMs", 250),
     ("maxParallelReads", 4),
@@ -109,6 +110,7 @@ impl Default for Settings {
                 .iter()
                 .map(|&(key, value)| (key, (value, Layer::Default)))
                 .collect(),
+            hosted_profile: false,
             compaction: Compaction::default(),
             force_submission_on_correction: true,
             recover_textual_tool_calls: false,
@@ -131,6 +133,7 @@ impl Settings {
             .and_then(Value::as_str)
             == Some("hosted")
         {
+            settings.hosted_profile = true;
             for &(key, limit) in HOSTED_LIMITS {
                 settings.limits.insert(key, (limit, Layer::Default));
             }
@@ -140,13 +143,17 @@ impl Settings {
             (Layer::User, user),
             (Layer::Project, project),
         ] {
+            if layer == Layer::Project {
+                for key in ["budgetProfile", "recoverTextualToolCalls"] {
+                    if data.get(key).is_some() {
+                        return Err(format!("Project: {key} must be set by the host or user"));
+                    }
+                }
+            }
             let schema = SCHEMA.as_ref().map_err(Clone::clone)?;
             schema
                 .validate(data)
                 .map_err(|e| format!("{layer:?}: {e}"))?;
-            if layer == Layer::Project && data.get("budgetProfile").is_some() {
-                return Err("Project: budgetProfile must be selected by the host or user".into());
-            }
             if let Some(enabled) = data["recoverTextualToolCalls"].as_bool() {
                 settings.recover_textual_tool_calls = enabled;
             }

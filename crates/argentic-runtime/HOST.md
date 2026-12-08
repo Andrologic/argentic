@@ -1418,6 +1418,35 @@ identity are rechecked with retained input guards. Changes are refused until a
 new process explicitly approves its inputs. `close` succeeds only after a
 successful native shutdown; dropping the host is not a Stop receipt.
 
+### Argentic provider usage journal
+
+The `engine_argentic_usage` table in the standalone SQLite store records
+usage for native Argentic activations. Its key is
+`(system_id, invocation_id, activation_id, attempt_id, sequence)`. For one
+attempt, read `entry_json` in ascending `sequence` order.
+
+Each entry has `v: 1`, a `kind`, and a `usage` object.
+
+- `argentic.providerUsage` describes a turn, summary, review or delegate
+  request. It includes the provider's reported prompt, completion, cache
+  and reasoning token counts when available. `chargedTokens` is the
+  amount charged against the work ceiling, including cached input or the
+  estimate used when the provider did not report usage. The entry also
+  records the output cap, latency, wire attempts, retries, fallbacks,
+  delivery, finish reason and failure.
+- `argentic.workUsage` contains the final work totals for charged tokens,
+  cache reads and creation, and wire attempts. It includes remaining work
+  budgets and cumulative run totals. A `failure` of `workRequestLimit`
+  identifies the per-work ceiling. `runRequestLimit` identifies the shared
+  run ceiling.
+
+The journal stores counts and status fields. The host retains its rows with
+the work admissions in the database, with no automatic expiry. It queues
+entries in order and flushes for up to one second at work end. A full queue,
+storage error, or writer stopped with entries pending can leave gaps and
+emits `argentic.usageJournalUnavailable` on stderr. In-memory budgets are
+enforced independently of the journal.
+
 ### Upgrade standalone storage
 
 Drain and close the current host and back up the entire private data directory

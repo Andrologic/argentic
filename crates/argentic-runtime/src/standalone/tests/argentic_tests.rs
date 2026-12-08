@@ -2920,6 +2920,7 @@ async fn h14_argentic_journals_retry_fallback_usage_and_finish() {
     assert_eq!(finish(&host, &run).await["verdict"], "succeeded");
     let rows = usage_journal(&host, &run).await;
     assert_eq!(rows.len(), 4);
+    assert!(rows.iter().all(|row| row["v"] == 1));
     let first = &rows[0]["usage"];
     assert_eq!(first["failure"], "outputLimit");
     assert_eq!(first["wireAttempts"], 2);
@@ -2939,6 +2940,8 @@ async fn h14_argentic_journals_retry_fallback_usage_and_finish() {
     assert_eq!(third["wireAttempts"], 2);
     assert_eq!(third["finishReason"], "toolCalls");
     assert_eq!(rows[3]["usage"]["chargedTokens"], 787);
+    assert_eq!(rows[3]["usage"]["cacheReadTokens"], 256);
+    assert_eq!(rows[3]["usage"]["cacheCreationTokens"], 0);
     assert_eq!(rows[3]["usage"]["runChargedTokens"], 787);
     close(&host).await;
 }
@@ -3164,7 +3167,7 @@ async fn h14_argentic_run_request_limit_spans_activations_and_isolates_runs() {
             assert_eq!(
                 final_row["usage"]["failure"],
                 if limit == 1 {
-                    json!("requestLimit")
+                    json!("runRequestLimit")
                 } else {
                     Value::Null
                 }

@@ -1,19 +1,25 @@
+use std::collections::HashSet;
+
 use serde_json::{Map, Value};
 
-use crate::providers::{ToolCall, ToolDefinition};
+use crate::providers::{Message, ToolCall, ToolDefinition};
 
 pub(super) struct InlineThink {
     enabled: bool,
-    hidden: bool,
+    at_start: bool,
+    depth: usize,
     pending: String,
+    unclosed_inline: String,
 }
 
 impl InlineThink {
     pub(super) fn new(enabled: bool) -> Self {
         Self {
             enabled,
-            hidden: false,
+            at_start: true,
+            depth: 0,
             pending: String::new(),
+            unclosed_inline: String::new(),
         }
     }
 
@@ -25,67 +31,113 @@ impl InlineThink {
         input.push_str(part);
         let mut rest = input.as_str();
         let mut visible = String::new();
-        loop {
-            let tag = if self.hidden { "</think>" } else { "<think>" };
-            if let Some((before, after)) = rest.split_once(tag) {
-                if !self.hidden {
-                    visible.push_str(before);
+        const OPEN: &str = "<think>";
+        const CLOSE: &str = "</think>";
+        while let Some(index) = rest.find('<') {
+            let (before, tag) = rest.split_at(index);
+            self.append(before, &mut visible);
+            if matches_tag(tag, OPEN) {
+                if !self.at_start {
+                    self.unclosed_inline.push_str(&tag[..OPEN.len()]);
                 }
-                self.hidden = !self.hidden;
-                rest = after;
-                continue;
+                self.depth += 1;
+                rest = &tag[OPEN.len()..];
+            } else if self.depth > 0 && matches_tag(tag, CLOSE) {
+                self.depth -= 1;
+                if self.depth == 0 {
+                    self.unclosed_inline.clear();
+                } else if !self.at_start {
+                    self.unclosed_inline.push_str(&tag[..CLOSE.len()]);
+                }
+                rest = &tag[CLOSE.len()..];
+            } else if is_tag_prefix(tag, OPEN) || (self.depth > 0 && is_tag_prefix(tag, CLOSE)) {
+                self.pending.push_str(tag);
+                return visible;
+            } else {
+                self.append("<", &mut visible);
+                rest = &tag[1..];
             }
-            // Keep only a potential tag prefix across chunks.
-            if let Some(last) = rest
-                .rfind('<')
-                .filter(|&last| tag.starts_with(&rest[last..]))
-            {
-                self.pending.push_str(&rest[last..]);
-                rest = &rest[..last];
-            }
-            if !self.hidden {
-                visible.push_str(rest);
-            }
-            return visible;
+        }
+        self.append(rest, &mut visible);
+        visible
+    }
+
+    fn append(&mut self, text: &str, visible: &mut String) {
+        if self.depth == 0 {
+            self.at_start = self.at_start && text.trim().is_empty();
+            visible.push_str(text);
+        } else if !self.at_start {
+            self.unclosed_inline.push_str(text);
         }
     }
 
-    pub(super) fn finish(self) -> String {
-        if self.hidden {
-            String::new()
-        } else {
-            self.pending
+    pub(super) fn finish(mut self) -> String {
+        if self.depth > 0 && self.at_start {
+            return String::new();
         }
+        self.unclosed_inline.push_str(&self.pending);
+        self.unclosed_inline
     }
+}
+
+fn matches_tag(text: &str, tag: &str) -> bool {
+    text.as_bytes()
+        .get(..tag.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(tag.as_bytes()))
+}
+
+fn is_tag_prefix(text: &str, tag: &str) -> bool {
+    tag.as_bytes()
+        .get(..text.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(text.as_bytes()))
 }
 
 pub(super) fn strip_replay(replay: &mut crate::providers::Replay) {
     let mut think = InlineThink::new(true);
     let mut parts = replay.visible_text_parts_mut().peekable();
     while let Some(part) = parts.next() {
-        if let Some(text) = part.as_str() {
-            let mut visible = think.push(text);
-            if parts.peek().is_none() {
-                visible.push_str(&think.finish());
-                *part = Value::String(visible);
-                break;
-            }
-            *part = Value::String(visible);
+        let mut visible = think.push(part);
+        if parts.peek().is_none() {
+            visible.push_str(&think.finish());
+            *part = visible;
+            break;
         }
+        *part = visible;
     }
 }
 
 pub(super) struct TextualCalls<'a> {
     pub prose: &'a str,
-    calls: Vec<(&'a ToolDefinition, Value)>,
+    calls: Vec<(&'a str, &'a ToolDefinition, Value)>,
 }
 
 impl TextualCalls<'_> {
-    pub(super) fn recover(self, turn: u32, credential: Option<&str>) -> Option<Vec<ToolCall>> {
+    pub(super) fn recover(
+        self,
+        nonce: u64,
+        turn: u32,
+        credential: Option<&str>,
+        history: &[Message],
+    ) -> Option<Vec<ToolCall>> {
+        if self.quoted_in(history) {
+            return None;
+        }
+        let mut ids = HashSet::new();
+        for message in history {
+            match message {
+                Message::Assistant { calls, .. } => {
+                    ids.extend(calls.iter().map(|call| call.id.as_str()))
+                }
+                Message::Tool { call_id, .. } => {
+                    ids.insert(call_id.as_str());
+                }
+                _ => {}
+            }
+        }
         self.calls
             .into_iter()
             .enumerate()
-            .map(|(index, (tool, arguments))| {
+            .map(|(index, (_, tool, arguments))| {
                 let arguments_json = arguments.to_string();
                 if credential.is_some_and(|key| {
                     tool.name.contains(key)
@@ -96,13 +148,63 @@ impl TextualCalls<'_> {
                 {
                     return None;
                 }
+                let base = format!("agt_text_{nonce}_{turn}_{index}");
+                let mut id = base.clone();
+                let mut collision = 0;
+                while ids.contains(id.as_str()) {
+                    collision += 1;
+                    id = format!("{base}_{collision}");
+                }
                 Some(ToolCall {
-                    id: format!("agt_text_{turn}_{index}"),
+                    id,
                     name: tool.name.clone(),
                     arguments: arguments_json,
                 })
             })
             .collect()
+    }
+
+    fn quoted_in(&self, history: &[Message]) -> bool {
+        let blocks: Vec<_> = self
+            .calls
+            .iter()
+            .map(|(raw, _, _)| (*raw, without_whitespace(raw)))
+            .collect();
+        let contains = |source: &str| {
+            if blocks.iter().any(|(raw, _)| source.contains(*raw)) {
+                return true;
+            }
+            let source = without_whitespace(source);
+            blocks
+                .iter()
+                .any(|(_, normalized)| source.contains(normalized))
+        };
+        history.iter().rev().any(|message| match message {
+            Message::System(text) | Message::User(text) => contains(text),
+            Message::Tool { content, .. } => {
+                contains(content)
+                    || crate::json::value(content)
+                        .is_ok_and(|value| json_text_contains(&value, &contains))
+            }
+            Message::Assistant { .. } => false,
+        })
+    }
+}
+
+fn without_whitespace(text: &str) -> String {
+    text.chars().filter(|ch| !ch.is_whitespace()).collect()
+}
+
+fn json_text_contains(value: &Value, contains: &impl Fn(&str) -> bool) -> bool {
+    match value {
+        Value::String(text) => contains(text),
+        Value::Array(values) => values
+            .iter()
+            .any(|value| json_text_contains(value, contains)),
+        Value::Object(values) => values
+            .values()
+            .any(|value| json_text_contains(value, contains)),
+        _ => false,
     }
 }
 
@@ -124,7 +226,8 @@ pub(super) fn textual_calls<'a>(
             None
         };
         if let Some((before, call)) = block {
-            calls.push(parse_call(call, definitions)?);
+            let (tool, arguments) = parse_call(call, definitions)?;
+            calls.push((call, tool, arguments));
             if calls.len() > 128 {
                 return None;
             }
@@ -136,9 +239,10 @@ pub(super) fn textual_calls<'a>(
                 if start != 0 && !rest[..start].ends_with(char::is_whitespace) {
                     return None;
                 }
-                let call = parse_call(&rest[start..], definitions)?;
+                let call = &rest[start..];
+                let (tool, arguments) = parse_call(call, definitions)?;
                 prose = &rest[..start];
-                calls.push(call);
+                calls.push((call, tool, arguments));
             }
             break;
         }

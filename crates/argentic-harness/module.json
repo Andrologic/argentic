@@ -101,7 +101,7 @@
       },
       "recoverTextualToolCalls": {
         "type": "boolean",
-        "description": "Allow schema-valid textual tool calls to use normal tool dispatch. Defaults to false."
+        "description": "Allow eligible, schema-valid textual tool calls to use normal tool dispatch. Host or user only. Defaults to false."
       },
       "maxTurns": {
         "type": "integer"
