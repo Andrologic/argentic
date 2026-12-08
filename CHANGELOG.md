@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- The Linux shell supports `timeout` and detached subprocesses. Stop and
+  normal teardown still reap the entire PID namespace. Offline subprocesses
+  can use unnamed Unix socket pairs for local IPC. Shell and MCP stdio
+  mount `/etc/alternatives` read-only so distro compiler symlinks resolve.
+  Hosts can add read-only toolchains and `PATH` entries through
+  `shellToolchainMounts` and `shellToolchainPath`. Mounts that overlap read
+  restrictions, the staging directory or well-known credential locations are
+  refused. The credential check is name-based and best effort.
 - Recover durable Stops using retained Call executor evidence after restart.
   Operators can attest an unresolved Stop through `resolveStop` without
   setting an AgSDL verdict. The migration ledger adopts existing recovery

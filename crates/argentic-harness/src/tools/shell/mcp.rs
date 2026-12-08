@@ -191,6 +191,12 @@ impl Registry {
             .clone()
             .unwrap_or_else(std::env::temp_dir)
             .canonicalize()?;
+        limits.toolchains.check(
+            self.policy.iter().chain(live),
+            self.roots.iter().map(|root| root.path.as_path()),
+            &parent,
+            cancel,
+        )?;
         if workspace::memory_filesystem(&parent)? {
             limits.stage_bytes = limits.stage_bytes.min(128 * 1024 * 1024);
             limits.tmp_bytes = limits.tmp_bytes.min(64 * 1024 * 1024);
