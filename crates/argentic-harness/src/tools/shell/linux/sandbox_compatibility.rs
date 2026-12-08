@@ -176,12 +176,21 @@ fn program_path(program: &str, args: &[&str]) -> Option<PathBuf> {
         .ok()
 }
 
+fn node_binary() -> Option<PathBuf> {
+    program_path("node", &["-p", "process.execPath"])
+}
+
 fn node_installation() -> Option<PathBuf> {
-    let binary = program_path("node", &["-p", "process.execPath"])?;
+    let binary = node_binary()?;
     let root = binary.parent()?.parent()?;
     // Distro packages already use the system runtime mounts. A Node
     // distribution from nvm or nodejs.org keeps npm and Node in one prefix.
-    (root != Path::new("/usr") && root.join("bin/node").is_file()).then(|| root.to_owned())
+    // Shared prefixes such as /usr/local also hold unrelated software, so
+    // they are not dedicated toolchain mounts.
+    (root != Path::new("/usr")
+        && root != Path::new("/usr/local")
+        && root.join("bin/node").is_file())
+    .then(|| root.to_owned())
 }
 
 #[test]
@@ -193,6 +202,9 @@ fn node_detached_spawn() {
         settings(&[&node], &[&node.join("bin")])
     } else if Path::new("/usr/bin/node").is_file() {
         Settings::default()
+    } else if let Some(binary) = node_binary() {
+        // A single-file mount is enough for the detached spawn probe.
+        settings(&[&binary], &[binary.parent().unwrap()])
     } else {
         eprintln!("Skipping Node detached spawn probe: Node is absent");
         return;
