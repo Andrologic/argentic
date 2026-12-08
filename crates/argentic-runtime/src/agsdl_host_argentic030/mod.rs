@@ -844,7 +844,36 @@ impl Executor {
             )
             .await
         });
+        let system = prompt::SystemPrompt {
+            config: &self.config,
+            instructions: &instructions,
+            workspace: &workspace,
+            extra_roots: &extra,
+            policies: &policies,
+            writes: writable,
+            shell,
+            shell_network: argentic_harness::tools::shell_network_allowed(
+                &policies,
+                self.config.shell_network,
+            ),
+            plan_mode,
+            submission: &guidance,
+        }
+        .render();
         let context_window = self.config.context_window(&model);
+        let skill_definitions = tools::Tools::skills_definition(&skills);
+        // Keep three quarters of the context for the mission, history and response.
+        // Match the harness estimate of three bytes per token.
+        let budget = context_window.unwrap_or(32_768) as usize / 4 * 3;
+        let mcp_budget = budget
+            .saturating_sub(system.len())
+            .saturating_sub(Harness::base_tool_bytes(&registry, plan_mode, true))
+            .saturating_sub(
+                skill_definitions
+                    .iter()
+                    .map(|tool| tool.estimated_bytes())
+                    .sum(),
+            );
         let tools = Arc::new(tools::Tools::new(
             sources,
             skills,
@@ -852,11 +881,11 @@ impl Executor {
             work_cancel.clone(),
             credential.clone(),
             self.config.defer_mcp_tools,
-            context_window,
+            mcp_budget,
         ));
         let registry = Arc::new(
             registry
-                .with_extensions(tools.skills_definition(), tools.clone())
+                .with_extensions(skill_definitions, tools.clone())
                 .map_err(|_| missing("toolRegistry"))?,
         );
         let workspace_names = match overview_policy {
@@ -895,22 +924,6 @@ impl Executor {
         let workspace_overview = workspace_names
             .as_deref()
             .map(|names| prompt::workspace_overview(names, &credentials));
-        let system = prompt::SystemPrompt {
-            config: &self.config,
-            instructions: &instructions,
-            workspace: &workspace,
-            extra_roots: &extra,
-            policies: &policies,
-            writes: writable,
-            shell,
-            shell_network: argentic_harness::tools::shell_network_allowed(
-                &policies,
-                self.config.shell_network,
-            ),
-            plan_mode,
-            submission: &guidance,
-        }
-        .render();
         let mission_messages = 1 + usize::from(reference.is_some());
         let repository_context =
             prompt::repository_context(project, workspace_overview).map(Message::User);

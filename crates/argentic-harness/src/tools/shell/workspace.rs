@@ -7,7 +7,10 @@ use super::super::{
     private_project_path, relative_path, Root, MAX_DEPTH,
 };
 use super::ignore::Excludes;
-use crate::{config::ShellSettings, policy::Action};
+use crate::{
+    config::ShellSettings,
+    policy::{Action, Effect},
+};
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt, OsMetadataExt};
 use cap_std::{
     ambient_authority,
@@ -332,9 +335,10 @@ impl Snapshot {
         limits: &ShellSettings,
         cancel: &CancellationToken,
         absolute_alias: Option<&Path>,
-        allowed: impl Fn(&Path, Action) -> bool,
+        effect: impl Fn(&Path, Action) -> Effect,
     ) -> io::Result<Vec<Change>> {
-        let writable = |path: &Path| allowed(path, Action::Read) && allowed(path, Action::Write);
+        let write_effect =
+            |path: &Path| effect(path, Action::Read).max(effect(path, Action::Write));
         let path = self.staging.path().canonicalize()?;
         let staging = Root {
             directory: Dir::open_ambient_dir(&path, ambient_authority())?,
@@ -354,6 +358,9 @@ impl Snapshot {
             absolute_alias,
         }
         .run(&mut self.excludes, |path, entry| {
+            if path.to_str().is_some() && private_project_path(&root.path, &root.absolute(path)) {
+                return Err(denied());
+            }
             if path
                 .ancestors()
                 .skip(1)
@@ -377,8 +384,9 @@ impl Snapshot {
                         present_directories.insert(path.to_owned());
                         None
                     } else {
-                        if !writable(path) {
-                            return Err(denied());
+                        if !publishable(path, write_effect(path), &mut skipped, &mut self.notices)?
+                        {
+                            return Ok(());
                         }
                         if directories.destination_is_occupied(root, path)? {
                             Some("destination already exists outside the staged view")
@@ -435,8 +443,8 @@ impl Snapshot {
             }) {
                 return Ok(());
             }
-            if !writable(path) {
-                return Err(denied());
+            if !publishable(path, write_effect(path), &mut skipped, &mut self.notices)? {
+                return Ok(());
             }
             let target = match original {
                 Some(old) => {
@@ -466,8 +474,8 @@ impl Snapshot {
             if path.ancestors().any(|parent| skipped.contains(parent)) {
                 continue;
             }
-            if !writable(&path) {
-                return Err(denied());
+            if !publishable(&path, write_effect(&path), &mut skipped, &mut self.notices)? {
+                continue;
             }
             old.target.revalidate(root)?;
             changes.push(old.target.bytes(None));
@@ -479,10 +487,14 @@ impl Snapshot {
         }
         let mut links = Vec::new();
         for (path, target) in new_links {
-            if !writable(&path) || !allowed(&target, Action::Read) {
+            let access = write_effect(&path).max(effect(&target, Action::Read));
+            if access == Effect::Deny {
                 skipped.insert(path.clone());
                 self.notices
                     .discard(&path, "symlink path or target is restricted");
+                continue;
+            }
+            if !publishable(&path, access, &mut skipped, &mut self.notices)? {
                 continue;
             }
             if target.ancestors().any(|parent| skipped.contains(parent))
@@ -513,18 +525,37 @@ impl Snapshot {
                     .skip(1)
                     .any(|parent| skipped.contains(parent))
             {
+                mark_incomplete(&path, &mut self.incomplete_directories);
                 self.notices
                     .discard(&path, "directory may still contain unstaged entries");
                 continue;
             }
-            if !writable(&path) {
-                return Err(denied());
+            if !publishable(&path, write_effect(&path), &mut skipped, &mut self.notices)? {
+                mark_incomplete(&path, &mut self.incomplete_directories);
+                continue;
             }
             target.revalidate(root)?;
             changes.push(target.remove_directory());
             self.notices.removed_directories += 1;
         }
         Ok(directories.changes().chain(changes).chain(links).collect())
+    }
+}
+
+fn publishable(
+    path: &Path,
+    effect: Effect,
+    skipped: &mut BTreeSet<PathBuf>,
+    notices: &mut Notices,
+) -> io::Result<bool> {
+    match effect {
+        Effect::Allow => Ok(true),
+        Effect::Ask => {
+            skipped.insert(path.to_owned());
+            notices.discard(path, "requires approval under the file policy");
+            Ok(false)
+        }
+        Effect::Deny => Err(denied()),
     }
 }
 
@@ -1271,8 +1302,11 @@ mod tests {
             &cancel,
             Some(Path::new("/workspace")),
             |file, action| {
-                !matches!(file.to_str(), Some("denied-link" | ".env.local"))
-                    && registry.path_effect(root, action, &root.absolute(file)) == Effect::Allow
+                if matches!(file.to_str(), Some("denied-link" | ".env.local")) {
+                    Effect::Deny
+                } else {
+                    registry.path_effect(root, action, &root.absolute(file))
+                }
             },
         )?;
         publish_changes(
@@ -1369,7 +1403,7 @@ mod tests {
             fs::write(snapshot.path().join(format!("new-{i}")), "").unwrap();
         }
         let previous = TEST_MATCH_TIME.replace(Some(Duration::from_secs(2)));
-        let result = snapshot.changes(&root, &limits, &cancel, None, |_, _| true);
+        let result = snapshot.changes(&root, &limits, &cancel, None, |_, _| Effect::Allow);
         TEST_MATCH_TIME.set(previous);
         let error = result.err().unwrap().to_string();
         assert!(error.contains("5-second ignore rule matching backstop"));
@@ -1407,7 +1441,7 @@ mod tests {
         .unwrap();
         fs::write(snapshot.path().join("file"), "new").unwrap();
         let changes = snapshot
-            .changes(&root, &limits, &cancel, None, |_, _| true)
+            .changes(&root, &limits, &cancel, None, |_, _| Effect::Allow)
             .unwrap();
         assert_eq!(changes.len(), 1);
 

@@ -8,7 +8,10 @@ use super::{
     Instance, Message, Outcome, PlanMode, Proposal, ProviderError, Response, ReviewBudget, Work,
     CREDENTIAL_ARGUMENTS, PLAN_REQUIRED, SUBMIT_RESULT,
 };
-use crate::providers::{ModelName, ToolDefinition, LM_STUDIO_ENGINE_INTERRUPTION};
+use crate::{
+    providers::{ModelName, ToolDefinition, LM_STUDIO_ENGINE_INTERRUPTION},
+    tools::Registry,
+};
 
 const MAX_INTERRUPTION_RETRIES: u32 = 2;
 const MAX_LENGTH_RETRIES: u32 = 2;
@@ -87,15 +90,24 @@ struct TurnTools<'a> {
     active_bytes: usize,
 }
 
+pub(super) fn base_tools(
+    registry: &Registry,
+    mode: PlanMode,
+    delegation: bool,
+) -> Cow<'_, [ToolDefinition]> {
+    let mut base = Cow::Borrowed(registry.tool_definitions());
+    if mode != PlanMode::Off {
+        base.to_mut().push(plan::definition());
+    }
+    if delegation && registry.may_delegate() {
+        base.to_mut().push(delegate::definition());
+    }
+    base
+}
+
 impl<'a> TurnTools<'a> {
     fn new(harness: &'a Harness) -> Self {
-        let mut base = Cow::Borrowed(harness.registry.tool_definitions());
-        if harness.plan != PlanMode::Off {
-            base.to_mut().push(plan::definition());
-        }
-        if harness.delegation && harness.registry.may_delegate() {
-            base.to_mut().push(delegate::definition());
-        }
+        let base = base_tools(&harness.registry, harness.plan, harness.delegation);
         let base_bytes = compaction::tool_bytes(&base);
         Self {
             base,

@@ -134,7 +134,9 @@ async fn coding_prompt_prefers_agents_over_claude_at_workspace_root() {
 
     let mut server = Server::start().await;
     let mut doc = document();
-    doc["agents"]["worker"]["permissions"] = json!({"preset":"read-only"});
+    doc["agents"]["worker"]["permissions"] = json!({"preset":"read-only","rules":[
+        {"action":"read","match":"**","effect":"allow"}
+    ]});
     let fixture = Fixture::new(&doc.to_string());
     std::fs::write(
         fixture.workspace.join("AGENTS.md"),
@@ -163,7 +165,7 @@ async fn coding_prompt_prefers_agents_over_claude_at_workspace_root() {
     assert_eq!(request.body["messages"][1]["role"], "user");
     let repository = request.body["messages"][1]["content"].as_str().unwrap();
     assert!(repository.starts_with(
-        "Repository guidance from AGENTS.md at workspace root 0\nUse this workspace check."
+        "Repository guidance from AGENTS.md at workspace root 0\n<repository-guidance>\nUse this workspace check.\n</repository-guidance>"
     ));
     assert!(repository.contains(r#"".env.sample""#));
     assert!(!repository.contains(r#"".env""#));
@@ -4795,8 +4797,10 @@ async fn agent_mcp_defers_a_large_admitted_catalogue_until_search() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn agent_mcp_automatically_defers_large_catalogue_in_small_window() {
-    agent_mcp_large_catalogue(3_000, true, None, true).await;
+async fn agent_mcp_automatically_defers_when_builtin_tools_and_prompt_fill_small_window() {
+    // Three 1,400-byte descriptions fit in a quarter of an 8k window
+    // on their own. The built-in tools and host prompt push it over.
+    agent_mcp_large_catalogue(1_400, true, None, true).await;
 }
 
 #[cfg(unix)]
@@ -6637,6 +6641,35 @@ async fn implicitly_allowed_file_call_rechecks_live_policy_without_a_reviewer() 
         .to_string()
         .contains("permission denied"));
     assert!(!f.workspace.join("memo.txt").exists());
+    submit_done(next);
+    completed(&finish(&host, &run).await);
+    close(&host).await;
+}
+
+#[tokio::test]
+async fn live_read_ask_reaches_the_person_reviewer() {
+    let mut server = Server::start().await;
+    let mut doc = document();
+    doc["agents"]["worker"]["permissions"] = json!({
+        "preset":"read-only", "reviewer":"person"
+    });
+    let f = Fixture::new(&doc.to_string());
+    std::fs::write(f.workspace.join("notes.txt"), "reviewed note").unwrap();
+    let host = open(&f, false)
+        .await
+        .with_argentic(server.config(None))
+        .unwrap();
+    let run = start(&host).await;
+    let request = server.next().await;
+    host.policies.0.write().await.policy.permissions = serde_json::from_value(json!({
+        "preset":"read-only", "reviewer":"person",
+        "rules":[{"action":"read","match":"notes.txt","effect":"ask"}]
+    }))
+    .unwrap();
+    request.tool("read", json!({"path":"notes.txt"}));
+    answer_next_argentic_ask(&host, &run).await;
+    let next = server.next().await;
+    assert!(next.body["messages"].to_string().contains("reviewed note"));
     submit_done(next);
     completed(&finish(&host, &run).await);
     close(&host).await;

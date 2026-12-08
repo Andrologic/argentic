@@ -307,7 +307,10 @@ pub struct DispatchPolicy {
     _guard: Box<dyn Send + Sync>,
     policy: Option<Policy>,
     read_only: bool,
+    read_approval_required: bool,
 }
+
+pub(crate) const READ_APPROVAL_REQUIRED: &str = "Read requires approval under the current policy";
 
 impl DispatchPolicy {
     pub fn new(guard: impl Send + Sync + 'static) -> Self {
@@ -315,12 +318,19 @@ impl DispatchPolicy {
             _guard: Box::new(guard),
             policy: None,
             read_only: false,
+            read_approval_required: false,
         }
     }
 
     pub fn with_policy(mut self, policy: Policy, read_only: bool) -> Self {
         self.policy = Some(policy);
         self.read_only = read_only;
+        self
+    }
+
+    /// Require approval for this read before trusting the accompanying lease.
+    pub fn require_read_approval(mut self) -> Self {
+        self.read_approval_required = true;
         self
     }
 }
@@ -875,7 +885,7 @@ impl Registry {
         self.execute_read(call, cancel, tracker, output, true).await
     }
 
-    async fn execute_read(
+    pub(crate) async fn execute_read(
         self: &Arc<Self>,
         call: ToolCall,
         cancel: CancellationToken,
@@ -890,11 +900,30 @@ impl Registry {
         if !may_prompt && effect != Effect::Allow {
             return Err("Read permission denied".into());
         }
-        let action = self
+        let mut action = self
             .authorize_action(effect, &call, Approval::Read(&absolute), &cancel)
             .await?;
-        let policy = self.lock_dispatch(&call, &[action], &cancel).await?;
-        match self.live_path_effect(&policy, root, Action::Read, &absolute) {
+        let mut policy = self.lock_dispatch(&call, &[action], &cancel).await?;
+        let current = |policy: &DispatchPolicy| {
+            let effect = self.live_path_effect(policy, root, Action::Read, &absolute);
+            if policy.read_approval_required {
+                effect.max(Effect::Ask)
+            } else {
+                effect
+            }
+        };
+        if action.approved_by.is_none() && current(&policy) == Effect::Ask {
+            if !may_prompt {
+                return Err(READ_APPROVAL_REQUIRED.into());
+            }
+            // Approval can wait for a person and acquire its own policy lease.
+            drop(policy);
+            action = self
+                .authorize_action(Effect::Ask, &call, action.action, &cancel)
+                .await?;
+            policy = self.lock_dispatch(&call, &[action], &cancel).await?;
+        }
+        match current(&policy) {
             Effect::Allow => {}
             Effect::Ask if action.approved_by.is_some() => {}
             _ => return Err("Read permission denied".into()),
@@ -971,6 +1000,23 @@ impl Registry {
         };
         let guards = mutation::lock_paths(locks, &cancel).await?;
         let policy = self.lock_dispatch(&call, &approvals, &cancel).await?;
+        for approval in &approvals {
+            let (action, path) = match approval.action {
+                Approval::Read(path) => (Action::Read, path),
+                Approval::Write(path) => (Action::Write, path),
+                _ => unreachable!("mutation requested a non-file action"),
+            };
+            match self.live_path_effect(&policy, root, action, path) {
+                Effect::Allow => {}
+                Effect::Ask if approval.approved_by.is_some() => {}
+                Effect::Ask => {
+                    return Err(format!(
+                        "{action:?} requires approval under the current policy"
+                    ))
+                }
+                Effect::Deny => return Err(format!("{action:?} permission denied")),
+            }
+        }
         let registry = self.clone();
         let output = output.clone();
         tracker

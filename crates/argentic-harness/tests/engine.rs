@@ -11,7 +11,10 @@ use argentic_harness::{
         ToolCall, ToolChoice, Usage,
     },
     r#loop::{Event, Failure, Harness, Hook, ReviewBudget, Steer, Work, WorkPort},
-    tools::{Approval, Authorizer, Extensions, Page, Registry, ToolOutput},
+    tools::{
+        Approval, Authorizer, DispatchAction, DispatchPolicy, Extensions, Page, Registry,
+        ToolOutput,
+    },
 };
 use async_trait::async_trait;
 use futures::FutureExt;
@@ -260,6 +263,93 @@ async fn authorized_reads_overlap_while_asks_and_mutations_stay_ordered() {
     );
     assert!(events[0].contains("before write"));
     assert!(events[5].contains("after write"));
+}
+
+#[tokio::test]
+async fn live_ask_waits_for_parallel_reads_then_requests_approval() {
+    struct Review {
+        live: ReadPolicy,
+        parallel_read_finished: std::sync::atomic::AtomicBool,
+        prompts: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl Authorizer for Review {
+        async fn approve(
+            &self,
+            call: &ToolCall,
+            _: Approval<'_>,
+            _: &CancellationToken,
+        ) -> Result<bool, String> {
+            assert!(self
+                .parallel_read_finished
+                .load(std::sync::atomic::Ordering::SeqCst));
+            self.prompts.lock().unwrap().push(call.id.clone());
+            Ok(true)
+        }
+
+        async fn revalidate_dispatch(
+            &self,
+            call: &ToolCall,
+            actions: &[DispatchAction<'_>],
+        ) -> Result<DispatchPolicy, String> {
+            if call.id == "ordinary" {
+                tokio::task::yield_now().await;
+                self.parallel_read_finished
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            } else if actions[0].approved_by.is_some() {
+                assert_eq!(*self.prompts.lock().unwrap(), ["restricted"]);
+            }
+            Ok(DispatchPolicy::new(()).with_policy(self.live.clone(), false))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::write(root.join("ordinary"), "ordinary text").unwrap();
+    std::fs::write(root.join("restricted"), "approved text").unwrap();
+    let captured =
+        ReadPolicy::compile_rules(&root, None, Some(Preset::Workspace), None, &[]).unwrap();
+    let live = ReadPolicy::compile_rules(
+        &root,
+        None,
+        Some(Preset::Workspace),
+        None,
+        &[Rule {
+            action: Action::Read,
+            effect: Effect::Ask,
+            pattern: Some("restricted".into()),
+        }],
+    )
+    .unwrap();
+    let reviewer = Arc::new(Review {
+        live,
+        parallel_read_finished: Default::default(),
+        prompts: Mutex::default(),
+    });
+    let registry = Registry::new(&[root], captured, json!(true))
+        .unwrap()
+        .with_authorizer(reviewer.clone());
+    let provider = scripted(vec![
+        vec![
+            call("restricted", "read", json!({"path":"restricted"})),
+            call("ordinary", "read", json!({"path":"ordinary"})),
+            end(Finish::ToolCalls),
+        ],
+        vec![end(Finish::Stop)],
+    ]);
+    let harness = Harness::new(Arc::new(provider), Arc::new(registry), Settings::default());
+    let trace = Trace::default();
+    let (_, steer) = mpsc::channel(1);
+    let report = harness
+        .run(work(false), &trace, steer, CancellationToken::new())
+        .await;
+    assert!(report.outcome.is_ok(), "{:?}", report.outcome);
+    assert_eq!(*reviewer.prompts.lock().unwrap(), ["restricted"]);
+    let events = trace.0.lock().unwrap();
+    assert!(events[0].starts_with("restricted "));
+    assert!(events[0].contains("approved text"));
+    assert!(events[1].starts_with("ordinary "));
 }
 
 #[tokio::test]

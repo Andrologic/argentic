@@ -258,16 +258,25 @@ impl Policy {
     }
 
     fn rule_effect(&self, action: Action, subject: &str) -> Option<Effect> {
+        self.matching_rules(action, subject)
+            .map(|(_, effect)| effect)
+            .max()
+    }
+
+    fn matching_rules<'a>(
+        &'a self,
+        action: Action,
+        subject: &'a str,
+    ) -> impl Iterator<Item = (Option<&'a Matcher>, Effect)> {
         self.rules
             .iter()
-            .filter(|(kind, pattern, _)| {
+            .filter(move |(kind, pattern, _)| {
                 *kind == action
                     && pattern
                         .as_ref()
                         .is_none_or(|pattern| pattern.matches(subject))
             })
-            .map(|(_, _, effect)| *effect)
-            .max()
+            .map(|(_, matcher, effect)| (matcher.as_ref(), *effect))
     }
 
     pub(crate) fn path_zone(&self, path: &Path, zone: Zone) -> Zone {
@@ -293,7 +302,7 @@ impl Policy {
         Self::file_effect(std::iter::once(self), action, path, zone)
     }
 
-    /// Intersect the authored policies before applying the default read rule.
+    /// Intersect the authored policies before applying the sensitive-file default.
     pub fn file_effect<'a>(
         policies: impl IntoIterator<Item = &'a Self>,
         action: Action,
@@ -304,18 +313,22 @@ impl Policy {
             return Effect::Deny;
         };
         let mut effect = None;
-        let mut authored = false;
+        let mut specific = false;
         for policy in policies {
-            let rule = policy.rule_effect(action, &subject);
-            authored |= rule.is_some();
+            let mut rule = None;
+            for (matcher, decision) in policy.matching_rules(action, &subject) {
+                rule = rule.max(Some(decision));
+                specific |= matches!(matcher, Some(Matcher::Path(glob))
+                    if glob.pattern.is_empty() || !glob.pattern.bytes().all(|byte| byte == b'*'));
+            }
             let decision =
                 rule.unwrap_or_else(|| policy.default_effect(action, policy.path_zone(path, zone)));
             effect = effect.max(Some(decision));
         }
         let effect = effect.unwrap_or(Effect::Deny);
         if effect == Effect::Allow
-            && !authored
-            && action == Action::Read
+            && !specific
+            && matches!(action, Action::Read | Action::Write)
             && sensitive_file(&subject)
         {
             Effect::Ask
@@ -512,20 +525,24 @@ impl Policy {
 }
 
 fn sensitive_file(path: &str) -> bool {
-    let name = path.rsplit('/').next().unwrap_or_default();
-    let folded;
-    let name = if cfg!(any(windows, target_os = "macos")) {
-        folded = name.to_ascii_lowercase();
-        &folded
-    } else {
-        name
-    };
-    (name.starts_with(".env") && !matches!(name, ".env.example" | ".env.sample"))
-        || name.ends_with(".pem")
-        || name.ends_with(".key")
-        || name.starts_with("id_rsa")
-        || name.starts_with("id_ed25519")
-        || matches!(name, ".npmrc" | ".pypirc" | ".netrc")
+    let mut parts = path.rsplit('/');
+    let name = parts.next().unwrap_or_default().to_ascii_lowercase();
+    (name.starts_with(".env") && !matches!(name.as_str(), ".env.example" | ".env.sample"))
+        || [".pem", ".key", ".p12", ".pfx"]
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
+        || (!name.ends_with(".pub")
+            && ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"]
+                .iter()
+                .any(|prefix| name.starts_with(prefix)))
+        || matches!(
+            name.as_str(),
+            ".npmrc" | ".pypirc" | ".netrc" | ".pgpass" | ".git-credentials" | ".vault-token"
+        )
+        || (name == "config"
+            && parts
+                .next()
+                .is_some_and(|part| part.eq_ignore_ascii_case(".kube")))
 }
 
 fn text_glob(action: Action, pattern: &str) -> Result<Regex, regex::Error> {

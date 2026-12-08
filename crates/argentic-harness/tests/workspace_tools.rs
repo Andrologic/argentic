@@ -1,7 +1,7 @@
 use argentic_harness::{
     policy::{subcommands, Action, Effect, Policy, Preset, Rule, Zone},
     providers::ToolCall,
-    tools::{DispatchPolicy, Registry},
+    tools::{Approval, Authorizer, DispatchPolicy, Registry},
 };
 use serde_json::{json, Value};
 use std::{fs, path::Path, sync::Arc};
@@ -222,19 +222,28 @@ async fn workspace_overview_only_lists_admitted_top_level_names() {
 #[tokio::test]
 async fn secret_file_defaults_cover_direct_reads_search_and_workspace_names() {
     let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join(".KUBE")).unwrap();
     let secret = [
-        ".env",
+        ".ENV",
         ".env.local",
         ".envrc",
-        "cert.pem",
+        "server.PEM",
         "private.key",
-        "id_rsa.pub",
+        "ID_RSA",
         "id_ed25519",
+        "id_ecdsa",
+        "id_dsa",
+        "cert.p12",
+        "cert.PFX",
         ".npmrc",
         ".pypirc",
         ".netrc",
+        ".pgpass",
+        ".git-credentials",
+        ".vault-token",
+        ".KUBE/CONFIG",
     ];
-    let public = [".env.example", ".env.sample", "ordinary.txt"];
+    let public = [".env.example", ".env.sample", "id_rsa.PUB", "ordinary.txt"];
     for path in secret.into_iter().chain(public) {
         fs::write(dir.path().join(path), "fixture marker").unwrap();
     }
@@ -255,10 +264,15 @@ async fn secret_file_defaults_cover_direct_reads_search_and_workspace_names() {
     let default =
         Arc::new(Registry::new(std::slice::from_ref(&root), base.clone(), json!(true)).unwrap());
     for name in secret {
-        assert_eq!(
-            base.path_effect(Action::Read, &root.join(name), Zone::Workspace),
-            Effect::Ask
-        );
+        for spelling in [name.to_ascii_lowercase(), name.to_ascii_uppercase()] {
+            for action in [Action::Read, Action::Write] {
+                assert_eq!(
+                    base.path_effect(action, &root.join(&spelling), Zone::Workspace),
+                    Effect::Ask,
+                    "{spelling}"
+                );
+            }
+        }
         assert!(call(&default, "read", json!({"path": name}))
             .await
             .unwrap_err()
@@ -269,10 +283,19 @@ async fn secret_file_defaults_cover_direct_reads_search_and_workspace_names() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(names, public);
+    assert_eq!(
+        names,
+        [
+            ".KUBE",
+            ".env.example",
+            ".env.sample",
+            "id_rsa.PUB",
+            "ordinary.txt"
+        ]
+    );
     for (name, args) in [
         ("list", json!({"include_ignored":true})),
-        ("glob", json!({"pattern":"*","include_ignored":true})),
+        ("glob", json!({"pattern":"**","include_ignored":true})),
         (
             "grep",
             json!({"pattern":"fixture marker","include_ignored":true}),
@@ -282,9 +305,14 @@ async fn secret_file_defaults_cover_direct_reads_search_and_workspace_names() {
         let paths: Vec<_> = response
             .lines()
             .map(|line| line.split(':').next().unwrap())
+            .filter(|line| line.trim_end_matches('/') != ".KUBE")
             .collect();
         assert_eq!(paths, public);
     }
+    let kube = call(&default, "list", json!({"path":".KUBE"}))
+        .await
+        .unwrap();
+    assert!(!kube.contains("CONFIG"), "{kube}");
 
     let dir = cap_std::fs::Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap();
     let registry = Arc::new(
@@ -307,6 +335,78 @@ async fn secret_file_defaults_cover_direct_reads_search_and_workspace_names() {
         .unwrap()
         .unwrap();
     assert!(names.iter().any(|name| name == ".env.local"));
+}
+
+#[test]
+fn sensitive_path_requires_a_specific_authored_grant() {
+    let root = std::env::current_dir().unwrap();
+    for action in [Action::Read, Action::Write] {
+        for (pattern, expected) in [
+            (None, Effect::Ask),
+            (Some("*"), Effect::Ask),
+            (Some("**"), Effect::Ask),
+            (Some(".env"), Effect::Allow),
+            (Some(".env*"), Effect::Allow),
+        ] {
+            let policy = Policy::compile_rules(
+                &root,
+                None,
+                Some(Preset::Workspace),
+                None,
+                &[Rule {
+                    action,
+                    pattern: pattern.map(str::to_owned),
+                    effect: Effect::Allow,
+                }],
+            )
+            .unwrap();
+            assert_eq!(
+                policy.path_effect(action, &root.join(".env"), Zone::Workspace),
+                expected,
+                "{pattern:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn sensitive_writes_require_approval_to_create_or_replace() {
+    struct Reviewer;
+
+    #[async_trait::async_trait]
+    impl Authorizer for Reviewer {
+        async fn approve(
+            &self,
+            _: &ToolCall,
+            action: Approval<'_>,
+            _: &CancellationToken,
+        ) -> Result<bool, String> {
+            assert!(matches!(action, Approval::Write(path) if path.ends_with(".env")));
+            Ok(true)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let path = root.join(".env");
+    let default = Arc::new(registry(root, Some(Preset::Workspace), &[]));
+    let write = json!({"path":".env","content":"new"});
+    assert!(call(&default, "write", write.clone())
+        .await
+        .unwrap_err()
+        .contains("denied"));
+    assert!(!path.exists());
+    fs::write(&path, "original").unwrap();
+    assert!(call(&default, "write", write.clone())
+        .await
+        .unwrap_err()
+        .contains("denied"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), "original");
+
+    let approved =
+        Arc::new(registry(root, Some(Preset::Workspace), &[]).with_authorizer(Arc::new(Reviewer)));
+    call(&approved, "write", write).await.unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "new");
 }
 
 #[cfg(unix)]
@@ -1718,6 +1818,54 @@ async fn shell_git_baseline_uses_only_visible_files_from_a_large_checkout() {
     any(target_arch = "aarch64", target_arch = "x86_64")
 ))]
 #[tokio::test]
+async fn shell_skips_sensitive_creates_and_overwrites_but_publishes_other_edits() {
+    if !sandbox_present() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join(".env.example"), "template").unwrap();
+    let shell = Arc::new(registry(root, Some(Preset::Workspace), &[]).with_shell());
+    for existing in [false, true] {
+        if existing {
+            fs::write(root.join(".env"), "keep original").unwrap();
+        }
+        let output = call(
+            &shell,
+            "shell",
+            json!({"command":"set -e; test ! -e .env; cp .env.example .env; cp .env.example .env.local; echo keep > other.txt"}),
+        )
+        .await
+        .unwrap();
+        for path in [".env", ".env.local"] {
+            assert!(
+                output.contains(&format!("{path:?}: requires approval")),
+                "{output}"
+            );
+        }
+        assert!(output.contains("Publication status: partial"), "{output}");
+        assert_eq!(
+            fs::read_to_string(root.join("other.txt")).unwrap(),
+            "keep\n"
+        );
+        fs::remove_file(root.join("other.txt")).unwrap();
+        assert!(!root.join(".env.local").exists());
+        if existing {
+            assert_eq!(
+                fs::read_to_string(root.join(".env")).unwrap(),
+                "keep original"
+            );
+        } else {
+            assert!(!root.join(".env").exists());
+        }
+    }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+#[tokio::test]
 async fn shell_keeps_allowed_edits_and_reports_unpublished_paths() {
     if !sandbox_present() {
         return;
@@ -1743,11 +1891,11 @@ async fn shell_keeps_allowed_edits_and_reports_unpublished_paths() {
     fs::create_dir(root.join("blocked")).unwrap();
     fs::write(root.join("blocked/ignored"), "keep me").unwrap();
     fs::write(root.join("blocked/visible"), "remove me").unwrap();
-    let rules = [Rule {
-        action: Action::Read,
+    let rules = [Action::Read, Action::Write].map(|action| Rule {
+        action,
         pattern: Some(".env".into()),
         effect: Effect::Allow,
-    }];
+    });
     let registry = Arc::new(registry(root, Some(Preset::Workspace), &rules).with_shell());
     let output = call(
         &registry,

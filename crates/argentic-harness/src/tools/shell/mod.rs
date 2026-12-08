@@ -658,7 +658,6 @@ fn run(
                     let changes = snapshot
                         .changes(root, limits, cancel, absolute_alias.as_deref(), |path, action| {
                             registry.live_path_effect(&publication, root, action, &root.absolute(path))
-                                == Effect::Allow
                         })
                         .map_err(|error| {
                             format!("Shell workspace publication: root {index}, {error}. No changes published.")

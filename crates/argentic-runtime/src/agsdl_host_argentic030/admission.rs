@@ -269,7 +269,13 @@ pub(super) fn compile_layer(layer: &NormalizedPolicy) -> Result<Policy> {
                 // An alias cannot grant access to its resolved target.
                 // Restrictive rules still cover both captured names.
                 if logical == physical {
-                    vec![logical]
+                    // Retain a bare wildcard after normalization adds the
+                    // workspace prefix, so it cannot override sensitive defaults.
+                    let blanket = rule.pattern.as_deref().filter(|pattern| {
+                        let pattern = pattern.trim_start_matches("./");
+                        !pattern.is_empty() && pattern.bytes().all(|byte| byte == b'*')
+                    });
+                    vec![blanket.or(logical)]
                 } else if effect == NativeEffect::Allow {
                     vec![]
                 } else {

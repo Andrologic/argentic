@@ -60,7 +60,7 @@ The native host file also accepts these top-level fields.
 | `personReviewAvailable` | `true` | Whether the host can present person reviews |
 | `shellStagingDirectory` | System temporary directory | Existing absolute staging path outside all admitted roots |
 | `shellNetwork` | `"blanket"` | Select the proxy's blanket or intercept mode |
-| `deferMcpTools` | Auto | Use `mcp_search` above a quarter of the configured context window, or a 32,768-token window when unset. `true` forces search and `false` forces direct exposure. |
+| `deferMcpTools` | Auto | Use `mcp_search` if direct MCP definitions, built-in tool schemas, and the system prompt together exceed a quarter of the configured context window. The estimate uses three bytes per token and a 32,768-token window when unset. `true` forces search and `false` forces direct exposure. |
 | `maxRunProviderRequests` | Unset | Optional request cap shared by all Argentic activations in one run |
 
 ## Providers
@@ -280,12 +280,18 @@ relative `path`. The directory tools default to the root.
   `path:line-text`. Results are sorted by path and line. Binary files are
   skipped and still count toward the byte budget for the bytes read.
 
-A direct read defaults to `ask` for `.env*`, `*.pem`, `*.key`, `id_rsa*`,
-`id_ed25519*`, `.npmrc`, `.pypirc` and `.netrc`. The two template names
-`.env.example` and `.env.sample` follow the ordinary preset. A matching
-authored read rule can override the default. Without a reviewer, an `ask`
-read is denied. Startup context, searches and shell staging require `allow`
-for each automatically read or listed path.
+Reads and writes default to `ask` for `.env*`, `*.pem`, `*.key`, `*.p12`,
+`*.pfx`, `id_rsa*`, `id_ed25519*`, `id_ecdsa*`, `id_dsa*`, `.npmrc`,
+`.pypirc`, `.netrc`, `.pgpass`, `.git-credentials`, `.vault-token` and
+`.kube/config`. These checks ignore case on every platform and apply at any
+depth. The template names `.env.example` and `.env.sample` and the SSH key
+names ending in `.pub` follow the ordinary preset.
+
+A matching literal or specific pattern in an authored rule for the same
+action can override the sensitive-file default. Rules without a pattern and
+bare wildcards such as `*` and `**` leave the default in place. A direct tool
+needs a reviewer to act on an `ask` decision. Startup context, searches and
+shell staging require `allow` for each path they read or list automatically.
 
 Read tools accept symlinks that resolve within the selected root. Both the
 requested path and the resolved target must be authorized. To request
@@ -598,7 +604,9 @@ copy-on-write reflinks when available and falls back to bounded copies.
 Writable staging keeps SHA-256 digests for publication checks. Authored
 read or write restrictions make the root's copy read-only. The built-in
 secret defaults filter individual paths during staging and publication.
-Direct file tools apply the policy to each path.
+Shell publication reports changes requiring approval as discarded and
+publishes the other eligible changes. Use the direct file tools to request
+approval for a sensitive change.
 
 The snapshot omits paths without a read grant, private metadata, special
 files and multiply linked files. It copies in-root symlinks whose targets

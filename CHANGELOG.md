@@ -6,14 +6,20 @@
   message labelled with its repository source and containing the workspace
   filename preview. The mission, contract, permissions and submission
   rules take precedence.
-- Native reads with a captured `allow` decision can run concurrently in work
-  with a live authorizer. Reads that require approval and mutations stay
-  ordered. Argentic estimates tool schema sizes once per catalogue revision
-  and switches to `mcp_search` when MCP definitions exceed a quarter of the
-  configured context window. Set `deferMcpTools` to force either mode.
-- Common secret files require read approval by default. An authored read
-  rule can override the default. Searches, workspace context and shell
-  staging require an explicit grant before exposing these paths.
+- Native reads with a captured `allow` decision can run concurrently. If the
+  live policy requires approval, Argentic waits for the concurrent reads to
+  finish before asking. Argentic uses `mcp_search` when MCP definitions,
+  built-in tool schemas and the system prompt together exceed a quarter of
+  the configured context window. Set `deferMcpTools` to force either mode.
+- Reads and writes require approval by default for `.env*`, `*.pem`, `*.key`,
+  `*.p12`, `*.pfx`, `id_rsa*`, `id_ed25519*`, `id_ecdsa*`, `id_dsa*`,
+  `.npmrc`, `.pypirc`, `.netrc`, `.pgpass`, `.git-credentials`, `.vault-token`
+  and `.kube/config`. Matching ignores case at any depth. The template names
+  `.env.example` and `.env.sample` and SSH key names ending in `.pub` follow the
+  ordinary preset. A matching literal or specific pattern for the same
+  action can override the default. Rules without a pattern and bare
+  wildcards such as `*` and `**` leave it in place. Shell publication discards
+  changes that require approval and publishes other eligible changes.
 - File tools can read through in-root symlinks after checking their targets.
   Shell stages authorized symlinks and can publish new in-root links.
   Escaping links and hard-linked targets remain blocked.

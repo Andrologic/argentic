@@ -273,11 +273,11 @@ impl Tools {
         cancel: CancellationToken,
         credential: Option<String>,
         defer_mcp_tools: Option<bool>,
-        context_window: Option<u32>,
+        mcp_budget: usize,
     ) -> Self {
         let discovery = async move {
             let equipment = setup.await?;
-            match Self::catalogue_mcp(&equipment, defer_mcp_tools, context_window) {
+            match Self::catalogue_mcp(&equipment, defer_mcp_tools, mcp_budget) {
                 Ok(catalogue) => Ok(McpTools {
                     equipment,
                     deferred: catalogue.is_none().then(std::sync::Mutex::default),
@@ -335,14 +335,11 @@ impl Tools {
     fn catalogue_mcp(
         equipment: &Equipment,
         defer: Option<bool>,
-        context_window: Option<u32>,
+        budget: usize,
     ) -> HostResult<Option<BTreeMap<String, McpTool>>> {
         if defer == Some(true) {
             return Ok(None);
         }
-        // Keep at least three quarters of the context for the mission,
-        // conversation and response. Use the harness estimate of 3 bytes/token.
-        let budget = context_window.unwrap_or(32_768) as usize / 4 * 3;
         let mut bytes = 0usize;
         let mut mcp = BTreeMap::new();
         for (server, name, tool) in equipment.tools() {
@@ -443,22 +440,22 @@ impl Tools {
         })
     }
 
-    fn catalogue(&self) -> Vec<Value> {
-        self.skills
+    fn catalogue(skills: &[SkillDescriptor]) -> Vec<Value> {
+        skills
             .iter()
             .map(|skill| json!({"key":skill.key,"name":skill.name,"description":skill.description}))
             .collect()
     }
 
-    pub fn skills_definition(&self) -> Vec<ToolDefinition> {
-        if self.skills.is_empty() {
+    pub fn skills_definition(skills: &[SkillDescriptor]) -> Vec<ToolDefinition> {
+        if skills.is_empty() {
             return Vec::new();
         }
         vec![ToolDefinition {
             name: SKILL.into(),
             description: format!(
                 "List the selected AgSDL skills, activate one by its key, or read a relative file from an activated skill by providing its key and path (a literal relative file name such as notes#2.md, not URI-encoded). The catalogue and companion files must fit within {SKILL_OUTPUT_MAX_BYTES} UTF-8 bytes. Companion files must also fit within {SKILL_RESOURCE_MAX_LINES} lines. Skills grant no permissions. Selected skills: {}",
-                json!(self.catalogue())
+                json!(Self::catalogue(skills))
             ),
             parameters: json!({
                 "type":"object","properties":{"name":{"type":"string"},"path":{"type":"string"}},
@@ -599,7 +596,7 @@ impl Extensions for Tools {
             if args.path.is_some() {
                 return Err("A skill key is required to read a skill resource".into());
             }
-            let mut catalogue = json!(self.catalogue());
+            let mut catalogue = json!(Self::catalogue(&self.skills));
             if let Some(key) = &self.credential {
                 redact_credential_values(&mut catalogue, key);
             }
@@ -709,7 +706,7 @@ mod tests {
             cancel,
             None,
             Some(false),
-            None,
+            0,
         )
     }
 
