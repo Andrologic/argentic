@@ -9,7 +9,7 @@ use std::{path::Path, time::Duration};
 /// Initial engine-only schema equivalent to Macro after its migration 042.
 /// Macro keeps its migration ledger and must not replay this initializer.
 pub const INITIAL_SCHEMA: &str = include_str!("../assets/schema/post042.sql");
-pub const SCHEMA_REVISION: &str = "standalone-011";
+pub const SCHEMA_REVISION: &str = "standalone-013";
 const LEGACY_REVISION: &str = "post-042";
 const REVISION_SCHEMA: &str =
     "CREATE TABLE argentic_schema_revision (revision TEXT PRIMARY KEY NOT NULL)";
@@ -76,6 +76,10 @@ pub(crate) const ARGENTIC_PUBLICATION_INTENTS_SCHEMA: &str =
     FOREIGN KEY(system_id, invocation_id, activation_id)
         REFERENCES engine_flow030_work_admissions(system_id, invocation_id, activation_id)
 )";
+
+const CALL_RECOVERY_SCHEMA: &str = include_str!("../assets/schema/call_recovery.sql");
+
+const STOP_RESOLUTIONS_SCHEMA: &str = include_str!("../assets/schema/stop_resolutions.sql");
 
 const HUMAN_OBSERVATION_SCHEMA: &str = include_str!("../assets/schema/human_observation.sql");
 const FLOW_EVENT_RECORDS_SCHEMA: &str = include_str!("../assets/schema/flow_event_records_v1.sql");
@@ -167,6 +171,10 @@ const MIGRATIONS: &[Migration] = &[
         .legacy("engine_flow030_clock_checkpoints_v1"),
     Migration::new("010-human-answer-ids", HUMAN_ANSWER_IDS_SCHEMA),
     Migration::new("011-stop-quarantine", STOP_QUARANTINE_SCHEMA),
+    Migration::new("012-call-recovery", CALL_RECOVERY_SCHEMA)
+        .legacy("engine_flow030_call_recovery"),
+    Migration::new("013-stop-resolutions", STOP_RESOLUTIONS_SCHEMA)
+        .legacy("engine_flow030_stop_resolutions"),
 ];
 
 #[cfg(test)]
@@ -556,6 +564,18 @@ pub(crate) fn ledger_rollback_sql() -> &'static str {
 }
 
 #[cfg(test)]
+pub(crate) fn previous_release_rollback_sql() -> &'static str {
+    let (_, section) = include_str!("../HOST.md")
+        .split_once("### Roll back to standalone-011")
+        .unwrap();
+    let sql = section.split("```sql").nth(2).unwrap();
+    sql.trim_start_matches(['\r', '\n'])
+        .split_once("```")
+        .unwrap()
+        .0
+}
+
+#[cfg(test)]
 pub(crate) fn journal_rollback_sql() -> &'static str {
     let (_, section) = include_str!("../HOST.md")
         .split_once("### Roll back journal tables")
@@ -629,6 +649,14 @@ mod tests {
             "011-stop-quarantine",
             "9c1b8b45273fc2c3a0a3f6cd9a222b632698974ca92a579e796343e5a07fd8e4",
         ),
+        (
+            "012-call-recovery",
+            "0e33f422dd332975ea45f60d03af9a933d5378e418938ecfa535e6585a0f9572",
+        ),
+        (
+            "013-stop-resolutions",
+            "7821c049f1b0fd6cb81bfb75af3bb27380859906790d82871b4c4eccf47093ef",
+        ),
     ];
 
     #[test]
@@ -679,6 +707,49 @@ mod tests {
         pool.close().await;
         let pool = open_file(&path).await.unwrap();
         assert_current_ledger(&pool).await;
+    }
+
+    #[tokio::test]
+    async fn upgrade_adopts_lazily_created_stop_recovery_rows() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("engine.sqlite");
+        let pool = legacy_file(&path).await;
+        sqlx::raw_sql(CALL_RECOVERY_SCHEMA)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::raw_sql(STOP_RESOLUTIONS_SCHEMA)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO engine_flow030_runs VALUES('system','flow','snapshot','epoch','{}','{}','{}');
+             INSERT INTO engine_flow030_events VALUES('system','flow','event','{}','{}',NULL);
+             INSERT INTO engine_flow030_outbox VALUES('system','flow','effect','event','{}','owner','pending',NULL);
+             INSERT INTO engine_flow030_calls VALUES('system','flow','work','effect','call','{}','launched','{}',NULL,NULL);
+             INSERT INTO engine_flow030_system_stop_requests VALUES('stop','system','flow','owner','generation','{}','{}','event');
+             INSERT INTO engine_flow030_call_recovery VALUES('call',NULL,'transportJoined');
+             INSERT INTO engine_flow030_stop_resolutions VALUES('system','flow','stop','{}');",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+
+        let pool = open_file(&path).await.unwrap();
+        assert_current_ledger(&pool).await;
+        let recovery: (String, String) =
+            sqlx::query_as("SELECT call_id,physical_end FROM engine_flow030_call_recovery")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(recovery, ("call".into(), "transportJoined".into()));
+        let disposition: (String, String) =
+            sqlx::query_as("SELECT system_id,stop_request_id FROM engine_flow030_stop_resolutions")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(disposition, ("system".into(), "stop".into()));
     }
 
     #[tokio::test]
@@ -748,26 +819,47 @@ mod tests {
     #[tokio::test]
     async fn resumes_from_a_verified_ledger_prefix_without_rewriting_history() {
         let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("engine.sqlite");
-        let pool = legacy_file(&path).await;
-        sqlx::query(LEDGER_SCHEMA).execute(&pool).await.unwrap();
-        sqlx::query("UPDATE argentic_schema_revision SET revision='standalone-001'")
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::query("INSERT INTO argentic_schema_migrations VALUES('001-post-042','2026-01-01T00:00:00.000Z',?)")
-            .bind(MIGRATIONS[0].checksum()).execute(&pool).await.unwrap();
-        pool.close().await;
+        const HISTORY: &str =
+            "SELECT id, applied_at, checksum FROM argentic_schema_migrations ORDER BY id";
+        for prefix in [1, 11] {
+            let revision = format!("standalone-{prefix:03}");
+            let path = temp.path().join(format!("{revision}.sqlite"));
+            let pool = legacy_file(&path).await;
+            let mut connection = pool.acquire().await.unwrap();
+            sqlx::query(LEDGER_SCHEMA)
+                .execute(&mut *connection)
+                .await
+                .unwrap();
+            for migration in &MIGRATIONS[1..prefix] {
+                migration.apply(&mut connection).await.unwrap();
+            }
+            sqlx::query("UPDATE argentic_schema_revision SET revision=?")
+                .bind(&revision)
+                .execute(&mut *connection)
+                .await
+                .unwrap();
+            let mut original = Vec::new();
+            for &(id, checksum) in &PINNED_MIGRATION_CHECKSUMS[..prefix] {
+                let timestamp = "2026-01-01T00:00:00.000Z";
+                sqlx::query("INSERT INTO argentic_schema_migrations VALUES(?,?,?)")
+                    .bind(id)
+                    .bind(timestamp)
+                    .bind(checksum)
+                    .execute(&mut *connection)
+                    .await
+                    .unwrap();
+                original.push((id.to_owned(), timestamp.to_owned(), checksum.to_owned()));
+            }
+            drop(connection);
+            pool.close().await;
 
-        let pool = open_file(&path).await.unwrap();
-        assert_current_ledger(&pool).await;
-        let timestamp: String = sqlx::query_scalar(
-            "SELECT applied_at FROM argentic_schema_migrations WHERE id='001-post-042'",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        assert_eq!(timestamp, "2026-01-01T00:00:00.000Z");
+            let pool = open_file(&path).await.unwrap();
+            assert_current_ledger(&pool).await;
+            let upgraded: Vec<(String, String, String)> =
+                sqlx::query_as(HISTORY).fetch_all(&pool).await.unwrap();
+            assert_eq!(upgraded[..prefix], original);
+            pool.close().await;
+        }
     }
 
     #[tokio::test]
@@ -804,6 +896,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn previous_release_rollback_leaves_standalone_011_and_reupgrades() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("engine.sqlite");
+        let pool = create_file(&path).await.unwrap();
+        sqlx::raw_sql(previous_release_rollback_sql())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut connection = pool.acquire().await.unwrap();
+        let schema = validate_existing(&mut connection).await.unwrap();
+        assert!(matches!(schema, StandaloneSchema::Versioned(11)));
+        drop(connection);
+        pool.close().await;
+        let pool = open_file(&path).await.unwrap();
+        assert_current_ledger(&pool).await;
+    }
+
+    #[tokio::test]
     async fn rollback_scripts_leave_a_valid_legacy_database() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("engine.sqlite");
@@ -833,6 +943,8 @@ mod tests {
                 "009-clock-checkpoints",
                 "010-human-answer-ids",
                 "011-stop-quarantine",
+                "012-call-recovery",
+                "013-stop-resolutions",
             ]
         );
         drop(connection);

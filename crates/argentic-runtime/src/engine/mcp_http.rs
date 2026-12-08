@@ -149,7 +149,7 @@ impl RemoteMcp {
             headers.insert(header, value);
         }
         control.check()?;
-        raw_mcp::start(raw_mcp::CapturedServer {
+        let mut session = raw_mcp::start(raw_mcp::CapturedServer {
             document_name: self.server,
             capture_digest: self.source.source_sha256,
             protocol: raw_mcp::Protocol::Legacy,
@@ -163,7 +163,9 @@ impl RemoteMcp {
                     .collect(),
                 tool_schema: None,
             }),
-        })
+        })?;
+        session.set_sse_retry_cap_ms(self.config.mcp_sse_retry_cap_ms);
+        Ok(session)
     }
 }
 

@@ -926,12 +926,70 @@ async fn verify_physical_end(
             .map_err(storage)?;
             equal("reopenedApproval.revokedStopped", &true, &revoked_stopped)?;
         }
+        if event.event_id.starts_with("reopened-call-stop:")
+            || receipt["kind"] == "nativeReopenedCallStop030"
+        {
+            equal("reopenedCall.stopping", &true, &stopping)?;
+            equal("reopenedCall.startHandoff", &1, &handoff)?;
+            equal(
+                "reopenedCall.eventId",
+                &format!("reopened-call-stop:{stop}"),
+                &event.event_id,
+            )?;
+            if !matches!(
+                receipt["kind"].as_str(),
+                Some("nativeReopenedCallStop030" | "nativeOwnedHandoff030")
+            ) || !argentic_core::uses_040_flow(&plan.versions.contract)
+            {
+                return Err(mismatch(
+                    "reopenedCall.kind",
+                    "a recovered 0.4 Call stop",
+                    &receipt,
+                ));
+            }
+            let owner = sqlx::query_as::<_, (String, String)>(
+                "SELECT o.owner_epoch,o.generation FROM engine_flow030_owners o
+                 JOIN engine_flow030_system_stop_requests s USING(system_id,invocation_id)
+                 WHERE o.system_id=? AND o.invocation_id=? AND o.status='revoked'
+                 AND s.event_id IS NOT NULL",
+            )
+            .bind(&id.system_start_id)
+            .bind(&id.flow_invocation_id)
+            .fetch_optional(&mut *db)
+            .await
+            .map_err(storage)?;
+            let (owner_epoch, generation) = owner.ok_or_else(|| {
+                mismatch(
+                    "reopenedCall.owner",
+                    "revoked owner with a durable Stop",
+                    Value::Null,
+                )
+            })?;
+            let proof = crate::persistence::call_protocol030::recovered_call_end(
+                db,
+                id,
+                work,
+                &owner_epoch,
+                &generation,
+                false,
+            )
+            .await
+            .map_err(|error| {
+                mismatch("reopenedCall.proof", "retained physical end", error.message)
+            })?;
+            equal(
+                "reopenedCall.nativeReceiptId",
+                &proof.map(|call_id| format!("recovered-call:{call_id}")),
+                &Some(evidence.native_receipt_id.clone()),
+            )?;
+        }
         if matches!(
             receipt["kind"].as_str(),
             Some(
                 "nativeJoinedGroupStop030"
                     | "nativeJoinedDiagnosticStop030"
                     | "nativeReopenedApprovalStop030"
+                    | "nativeReopenedCallStop030"
             )
         ) {
             equal(
@@ -1298,6 +1356,7 @@ async fn verify_settlement(
             "nativeJoinedGroupStop030"
                 | "nativeJoinedDiagnosticStop030"
                 | "nativeReopenedApprovalStop030"
+                | "nativeReopenedCallStop030"
         )
     ) {
         // Retained R6 group stops settled directly with the joined event and
@@ -1354,8 +1413,10 @@ async fn verify_settlement(
                 )
             })?,
         )?;
-        if receipt["kind"] != "nativeReopenedApprovalStop030"
-            && !original["workAttempt"].is_object()
+        if !matches!(
+            receipt["kind"].as_str(),
+            Some("nativeReopenedApprovalStop030" | "nativeReopenedCallStop030")
+        ) && !original["workAttempt"].is_object()
         {
             return Err(mismatch(
                 "joinedStop.workAttempt",

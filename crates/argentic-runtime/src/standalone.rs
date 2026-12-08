@@ -6,16 +6,22 @@
 //! request ID if its outcome is uncertain.
 //!
 //! ```no_run
-//! # use std::path::Path;
-//! # use argentic_runtime::{api::EngineEntry, persistence::Result, standalone::Host};
+//! # use std::{collections::BTreeSet, path::Path};
+//! # use argentic_runtime::{api::EngineEntry, persistence::Result, standalone::{Host, HostOptions}};
 //! # async fn run(policy_digest: &str) -> Result<()> {
-//! let host = Host::open(
-//!     Path::new("private-data"), Path::new("workspace"),
-//!     Path::new("plan.json"), Path::new("policy.json"), policy_digest,
-//! ).await?;
+//! let options = HostOptions::new(
+//!     Path::new("private-data"),
+//!     Path::new("workspace"),
+//!     Path::new("plan.json"),
+//!     Path::new("policy.json"),
+//!     policy_digest,
+//! );
+//! let host = Host::open_with_options(options).await?;
 //! let entry = EngineEntry { delivery_id: "entry-1".into(), message_json: "{}".into() };
-//! host.preflight(Some(&entry), false).await.map_err(|error| error.into_failure())?;
-//! let run = host.start("start-1".into(), Some(entry), false).await?;
+//! let allowed_harnesses = BTreeSet::new();
+//! host.preflight_with_harnesses(Some(&entry), &allowed_harnesses)
+//!     .await.map_err(|error| error.into_failure())?;
+//! let run = host.start_with_harnesses("start-1".into(), Some(entry), &allowed_harnesses).await?;
 //! let id = run.receipt.identity.system_start_id;
 //! host.shutdown(&[id]).await?;
 //! host.close().await?;
@@ -409,6 +415,41 @@ impl Drop for DatabaseLock {
     }
 }
 
+/// Required inputs for opening an exclusively owned standalone host.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct HostOptions<'a> {
+    /// Private host storage outside the workspace.
+    pub data: &'a Path,
+    /// Trusted workspace root.
+    pub workspace: &'a Path,
+    /// AgSDL file, archive, or project directory.
+    pub source: &'a Path,
+    /// Approved host policy file.
+    pub policy: &'a Path,
+    /// Hex SHA-256 digest of the exact policy bytes.
+    pub approved_sha256: &'a str,
+}
+
+impl<'a> HostOptions<'a> {
+    /// Set the required paths and the approved SHA-256 digest of the policy.
+    pub fn new(
+        data: &'a Path,
+        workspace: &'a Path,
+        source: &'a Path,
+        policy: &'a Path,
+        approved_sha256: &'a str,
+    ) -> Self {
+        Self {
+            data,
+            workspace,
+            source,
+            policy,
+            approved_sha256,
+        }
+    }
+}
+
 /// Owns one database lock, engine incarnation and all execution resources.
 /// Keep it alive until `shutdown` succeeds, then call `close`. Dropping a value
 /// is not a physical Stop receipt.
@@ -693,9 +734,8 @@ impl Host {
             })
     }
 
-    /// Opens only this runtime's standalone schema. The data directory must be
-    /// outside the workspace. One process owns it; a second open is refused.
-    /// Fences previous runs and reconciles any persisted whole-run stop.
+    /// Opens a standalone host using positional inputs.
+    #[deprecated(note = "use Host::open_with_options and HostOptions")]
     pub async fn open(
         data: &Path,
         workspace: &Path,
@@ -703,6 +743,27 @@ impl Host {
         policy: &Path,
         approved_sha256: &str,
     ) -> Result<Self> {
+        Self::open_with_options(HostOptions {
+            data,
+            workspace,
+            source,
+            policy,
+            approved_sha256,
+        })
+        .await
+    }
+
+    /// Opens only this runtime's standalone schema. The private data directory
+    /// must be outside the workspace and can be owned by one process at a time.
+    /// Fences previous runs and reconciles persisted whole-run Stops.
+    pub async fn open_with_options(options: HostOptions<'_>) -> Result<Self> {
+        let HostOptions {
+            data,
+            workspace,
+            source,
+            policy,
+            approved_sha256,
+        } = options;
         let workspace = workspace.canonicalize().map_err(io_error)?;
         #[cfg(windows)]
         let (data, data_directory) = windows_storage::open_directory(data)?;
@@ -824,7 +885,7 @@ impl Host {
         } else {
             Engine::new()
         };
-        crate::agsdl_host_flow030::recover_pending_stops030(&engine, &pool).await?;
+        engine.recover_pending_stops(&pool).await?;
         let quarantined = sqlx::query_scalar("SELECT count(*) FROM engine_stop_quarantine")
             .fetch_one(&pool)
             .await?;
@@ -835,7 +896,9 @@ impl Host {
             }));
         }
         let policies = Policies(Arc::new(RwLock::new(inputs)));
-        let context = HostContext::new(data, Arc::new(policies.clone()));
+        let context = HostContext::new(data.clone(), Arc::new(policies.clone()));
+        #[cfg(target_os = "linux")]
+        let context = context.with_private_data_root(data);
         Ok(Self {
             engine,
             pool,
@@ -1386,15 +1449,12 @@ impl Host {
             .collect::<Result<_>>()?;
         Ok(RunInventoryPage { runs, next_page })
     }
-    /// Number of retained runs whose Stop recovery needs operator attention.
+    /// Number of retained quarantines observed when the host opened.
     pub fn quarantined_stops(&self) -> u32 {
         self.quarantined
     }
 
     async fn stop_recovery_quarantined(&self, system: &str) -> Result<bool> {
-        if self.quarantined == 0 {
-            return Ok(false);
-        }
         Ok(sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM engine_stop_quarantine WHERE system_id=?)",
         )
@@ -1450,19 +1510,18 @@ impl Host {
         &self,
         request: EngineStopRequest,
     ) -> Result<persistence::public::PublicStopState> {
-        if self
-            .stop_recovery_quarantined(&request.system_start_id)
-            .await?
-        {
-            return Err(failure(
-                "STOP_RECOVERY_QUARANTINED",
-                "systemStartId",
-                "Retained Stop failed recovery checks and needs operator attention",
-            ));
-        }
         self.engine
             .request_stop(&self.pool, &self.tasks, &request)
             .await
+    }
+    /// Record a trusted operator's disposition of a previous host's unresolved Stop.
+    pub async fn resolve_stop(
+        &self,
+        resolution: api::StopResolution,
+    ) -> Result<api::StopResolution> {
+        self.current_run_identity(&resolution.system_start_id)
+            .await?;
+        self.engine.resolve_stop(&self.pool, resolution).await
     }
     /// List native runs that still require consent to shut down.
     pub async fn active_runs(&self) -> Result<Vec<String>> {
@@ -1827,13 +1886,13 @@ mod tests {
             }
         }
         async fn open(&self) -> Result<Host> {
-            Host::open(
-                &self.data,
-                &self.workspace,
-                &self.source,
-                &self.policy,
-                &self.digest,
-            )
+            Host::open_with_options(HostOptions {
+                data: &self.data,
+                workspace: &self.workspace,
+                source: &self.source,
+                policy: &self.policy,
+                approved_sha256: &self.digest,
+            })
             .await
         }
     }
@@ -2616,11 +2675,17 @@ mod tests {
     async fn approved_inputs_lock_storage_and_refuse_mutation_before_any_provider() {
         let f = Fixture::new(WAIT);
         assert_eq!(
-            Host::open(&f.data, &f.workspace, &f.source, &f.policy, "unapproved")
-                .await
-                .err()
-                .unwrap()
-                .code,
+            Host::open_with_options(HostOptions {
+                data: &f.data,
+                workspace: &f.workspace,
+                source: &f.source,
+                policy: &f.policy,
+                approved_sha256: "unapproved",
+            })
+            .await
+            .err()
+            .unwrap()
+            .code,
             "PERMISSION"
         );
         assert!(!f.data.join("engine.sqlite").exists());
@@ -3384,13 +3449,13 @@ mod tests {
         if let Some(root) = std::env::var_os(STOPPED_APPROVAL_CHILD) {
             let root = PathBuf::from(root);
             let policy = root.join("policy.json");
-            let host = Host::open(
-                &root.join("data"),
-                &root.join("workspace"),
-                &root.join("source.json"),
-                &policy,
-                &digest(std::fs::read(&policy).unwrap()),
-            )
+            let host = Host::open_with_options(HostOptions {
+                data: &root.join("data"),
+                workspace: &root.join("workspace"),
+                source: &root.join("source.json"),
+                policy: &policy,
+                approved_sha256: &digest(std::fs::read(&policy).unwrap()),
+            })
             .await
             .unwrap();
             // Stop can commit after the approval ticket is reserved while
@@ -3540,6 +3605,59 @@ mod tests {
             assert_eq!(verdict.as_deref(), (!quarantine).then_some("cancelled"));
             pool.close().await;
         }
+    }
+
+    #[tokio::test]
+    async fn dispatch_waits_for_stop_recovery_commit_on_its_shard() {
+        let f = Fixture::new(&WAIT.replace("agsdl-0.3.0", argentic_core::AGSDL_040));
+        crash_after_approval_stop(&f).await;
+        let pool = crate::sqlite::open_file(&f.data.join("engine.sqlite"))
+            .await
+            .unwrap();
+        api::interrupt_previous_runs(&pool).await.unwrap();
+        let capture: String =
+            sqlx::query_scalar("SELECT capture_json FROM engine_start030_requests")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let identity = serde_json::from_str::<StartCapture030>(&capture)
+            .unwrap()
+            .identity;
+        let engine = Engine::new_wal();
+        let hook = engine
+            .flow030()
+            .install_operator_test_hook("stop.recovery.commit");
+        let mut recovery = Box::pin(crate::engine::flow::recover_pending_stops030(
+            &engine, &pool,
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::select! {
+                _ = hook.reached() => {}
+                outcome = &mut recovery => panic!("recovery returned before its commit: {outcome:?}"),
+            }
+        })
+        .await
+        .expect("recovery did not reach its commit");
+
+        let mut dispatch = Box::pin(crate::engine::flow::claim_next(
+            engine.flow030(),
+            &engine,
+            &pool,
+            &identity,
+        ));
+        assert!(futures::poll!(&mut dispatch).is_pending());
+        hook.release();
+        recovery.await.unwrap();
+        assert!(matches!(
+            futures::poll!(&mut dispatch),
+            std::task::Poll::Ready(Err(_))
+        ));
+        let verdict: String =
+            sqlx::query_scalar("SELECT state_json ->> '$.verdict' FROM engine_flow030_runs")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(verdict, "cancelled");
     }
 
     #[tokio::test]
@@ -3762,13 +3880,13 @@ mod tests {
         if let Some(root) = std::env::var_os(CHILD) {
             let root = PathBuf::from(root);
             let bytes = std::fs::read(root.join("policy.json")).unwrap();
-            let host = Host::open(
-                &root.join("data"),
-                &root.join("workspace"),
-                &root.join("source.json"),
-                &root.join("policy.json"),
-                &digest(bytes),
-            )
+            let host = Host::open_with_options(HostOptions {
+                data: &root.join("data"),
+                workspace: &root.join("workspace"),
+                source: &root.join("source.json"),
+                policy: &root.join("policy.json"),
+                approved_sha256: &digest(bytes),
+            })
             .await
             .unwrap();
             host.start("before-crash".into(), entry(), false)

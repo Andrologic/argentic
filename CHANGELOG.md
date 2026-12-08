@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- The Linux shell supports `timeout` and detached subprocesses. Stop and
+  normal teardown still reap the entire PID namespace. Offline subprocesses
+  can use unnamed Unix socket pairs for local IPC. Shell and MCP stdio
+  mount `/etc/alternatives` read-only so distro compiler symlinks resolve.
+  Hosts can add read-only toolchains and `PATH` entries through
+  `shellToolchainMounts` and `shellToolchainPath`. Mounts that overlap read
+  restrictions, the staging directory or well-known credential locations are
+  refused. The credential check is name-based and best effort.
+- Recover durable Stops using retained Call executor evidence after restart.
+  Operators can attest an unresolved Stop through `resolveStop` without
+  setting an AgSDL verdict. The migration ledger adopts existing recovery
+  rows and the host quarantines corrupt recovery evidence.
+- Cap remote MCP SSE reconnect delays at 30 seconds. Rust hosts can set a
+  lower limit with `HostContext::with_mcp_sse_retry_cap_ms`.
+- Open standalone hosts with `HostOptions::new` and
+  `Host::open_with_options`. The positional constructor is deprecated.
 - Argentic sends bounded `AGENTS.md` or `CLAUDE.md` guidance as a separate user
   message labelled with its repository source and containing the workspace
   filename preview. The mission, contract, permissions and submission
@@ -38,7 +54,7 @@
   from the immutable capture. Delivery validates messages against that plan.
   Standalone WAL storage isolates run admission by shard and retains FULL sync.
   See the plan migration and rollback checks in [HOST.md](crates/argentic-runtime/HOST.md).
-- Standalone storage upgrades to `standalone-011` through a transactional
+- Standalone storage upgrades to `standalone-013` through a transactional
   migration ledger with SHA-256 checksums. Existing `post-042` engine data
   stays in place. A retained Stop that fails correlation is quarantined and
   reported without blocking other runs.

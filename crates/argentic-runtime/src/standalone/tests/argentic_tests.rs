@@ -1733,13 +1733,13 @@ async fn queues_works_on_one_named_instance_and_isolates_other_names() {
     policy.read_only = true;
     let restricted = serde_json::to_vec(&policy).unwrap();
     std::fs::write(&f.policy, &restricted).unwrap();
-    let restricted_host = Host::open(
-        &f.data,
-        &f.workspace,
-        &f.source,
-        &f.policy,
-        &digest(restricted),
-    )
+    let restricted_host = Host::open_with_options(crate::standalone::HostOptions {
+        data: &f.data,
+        workspace: &f.workspace,
+        source: &f.source,
+        policy: &f.policy,
+        approved_sha256: &digest(restricted),
+    })
     .await
     .unwrap()
     .with_argentic(server.config(None))
@@ -2158,13 +2158,13 @@ async fn a_host_restart_interrupts_argentic_runs_and_new_runs_start_fresh() {
     if let Some(root) = std::env::var_os(ROOT) {
         let root = PathBuf::from(root);
         let bytes = std::fs::read(root.join("policy.json")).unwrap();
-        let host = Host::open(
-            &root.join("data"),
-            &root.join("workspace"),
-            &root.join("source.json"),
-            &root.join("policy.json"),
-            &digest(bytes),
-        )
+        let host = Host::open_with_options(crate::standalone::HostOptions {
+            data: &root.join("data"),
+            workspace: &root.join("workspace"),
+            source: &root.join("source.json"),
+            policy: &root.join("policy.json"),
+            approved_sha256: &digest(bytes),
+        })
         .await
         .unwrap()
         .with_argentic(serde_json::from_value(config(&std::env::var(URL).unwrap(), None)).unwrap())
@@ -2306,13 +2306,13 @@ async fn restart_uses_only_a_durably_accepted_argentic_checkpoint() {
     if let Some(root) = std::env::var_os(ROOT) {
         let root = PathBuf::from(root);
         let policy = root.join("policy.json");
-        let host = Host::open(
-            &root.join("data"),
-            &root.join("workspace"),
-            &root.join("source.json"),
-            &policy,
-            &digest(std::fs::read(&policy).unwrap()),
-        )
+        let host = Host::open_with_options(crate::standalone::HostOptions {
+            data: &root.join("data"),
+            workspace: &root.join("workspace"),
+            source: &root.join("source.json"),
+            policy: &policy,
+            approved_sha256: &digest(std::fs::read(&policy).unwrap()),
+        })
         .await
         .unwrap()
         .with_argentic(serde_json::from_value(config(&std::env::var(URL).unwrap(), None)).unwrap())
@@ -2598,13 +2598,13 @@ async fn restart_checks_the_provider_credential_before_sending_history() {
     if let Some(root) = std::env::var_os(ROOT) {
         let root = PathBuf::from(root);
         let policy = root.join("policy.json");
-        let host = Host::open(
-            &root.join("data"),
-            &root.join("workspace"),
-            &root.join("source.json"),
-            &policy,
-            &digest(std::fs::read(&policy).unwrap()),
-        )
+        let host = Host::open_with_options(crate::standalone::HostOptions {
+            data: &root.join("data"),
+            workspace: &root.join("workspace"),
+            source: &root.join("source.json"),
+            policy: &policy,
+            approved_sha256: &digest(std::fs::read(&policy).unwrap()),
+        })
         .await
         .unwrap()
         .with_argentic(
@@ -3771,13 +3771,13 @@ async fn restart_fences_an_unconfirmed_workspace_publication() {
     if let Some(root) = std::env::var_os(ROOT) {
         let root = PathBuf::from(root);
         let policy = root.join("policy.json");
-        let host = Host::open(
-            &root.join("data"),
-            &root.join("workspace"),
-            &root.join("source.json"),
-            &policy,
-            &digest(std::fs::read(&policy).unwrap()),
-        )
+        let host = Host::open_with_options(crate::standalone::HostOptions {
+            data: &root.join("data"),
+            workspace: &root.join("workspace"),
+            source: &root.join("source.json"),
+            policy: &policy,
+            approved_sha256: &digest(std::fs::read(&policy).unwrap()),
+        })
         .await
         .unwrap()
         .with_argentic(serde_json::from_value(config(&std::env::var(URL).unwrap(), None)).unwrap())
@@ -4420,6 +4420,13 @@ async fn shell_executes_and_stop_reaps_the_namespace_before_physical_end() {
     let mut config = config(&server.base_url, None);
     config["shellStagingDirectory"] = json!(staging);
     config["shellNetwork"] = json!("intercept");
+    let tools = tempfile::tempdir_in("/var/tmp").unwrap();
+    let probe = tools.path().join("argentic-host-toolchain-probe");
+    std::fs::write(&probe, "#!/bin/bash\necho host-toolchain\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(probe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    config["settings"]["shellToolchainMounts"] = json!([tools.path()]);
+    config["settings"]["shellToolchainPath"] = json!([tools.path()]);
     let mut policy: Value = serde_json::from_slice(&std::fs::read(&f.policy).unwrap()).unwrap();
     policy["permissions"] = json!("full");
     let bytes = serde_json::to_vec(&policy).unwrap();
@@ -4439,7 +4446,7 @@ async fn shell_executes_and_stop_reaps_the_namespace_before_physical_end() {
     server
         .next()
         .await
-        .tool("shell", json!({"command":"printf sandboxed > output; printf built > /directories/1/build; cat /directories/2/memo; test ! -e /directories/2/private || exit 1; (printf forbidden > /directories/2/write) 2>/dev/null && exit 1; pwd"}));
+        .tool("shell", json!({"command":"argentic-host-toolchain-probe || exit 1; printf sandboxed > output; printf built > /directories/1/build; cat /directories/2/memo; test ! -e /directories/2/private || exit 1; (printf forbidden > /directories/2/write) 2>/dev/null && exit 1; pwd"}));
     tokio::time::timeout(WAIT_FOR, publication.reached())
         .await
         .unwrap();
@@ -4456,6 +4463,7 @@ async fn shell_executes_and_stop_reaps_the_namespace_before_physical_end() {
     let request = server.next().await;
     let messages = request.body["messages"].to_string();
     assert!(messages.contains("Exit status: 0") && messages.contains("/workspace"));
+    assert!(messages.contains("host-toolchain"));
     assert!(
         messages.contains("Shared root is mounted") && !messages.contains("Forbidden root payload")
     );
@@ -4524,7 +4532,9 @@ async fn shell_executes_and_stop_reaps_the_namespace_before_physical_end() {
     request.tool(
         "shell",
         json!({"command":format!(
-            "curl -sS --max-time 30 http://127.0.0.1:{port}/ & wait"
+            r#"setsid bash -c 'trap "" TERM; kill -TERM "$$"; exec 9>detached.lock;
+            flock -x 9 || exit 1; curl -sS --max-time 30 http://127.0.0.1:{port}/;
+            exec sleep 120' & wait"#
         )}),
     );
     let scope = persistence::public030::HumanScope030 {
@@ -4554,6 +4564,16 @@ async fn shell_executes_and_stop_reaps_the_namespace_before_physical_end() {
         .unwrap()
         .unwrap();
     assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 3);
+    let lock = std::fs::read_dir(&staging)
+        .unwrap()
+        .map(|entry| entry.unwrap().path().join("detached.lock"))
+        .find(|path| path.is_file())
+        .expect("detached child opened its witness file before connecting");
+    let witness = std::fs::File::open(lock).unwrap();
+    assert!(matches!(
+        witness.try_lock_shared(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
     host.stop(EngineStopRequest {
         request_id: "stop-shell".into(),
         system_start_id: run.receipt.identity.system_start_id.clone(),
@@ -4563,6 +4583,9 @@ async fn shell_executes_and_stop_reaps_the_namespace_before_physical_end() {
     .unwrap();
     let state = finish(&host, &run).await;
     assert_eq!(state["verdict"], "cancelled", "{state}");
+    witness
+        .try_lock_shared()
+        .expect("detached child survived Stop");
     use tokio::io::AsyncReadExt;
     let mut request = Vec::new();
     tokio::time::timeout(WAIT_FOR, stream.read_to_end(&mut request))
@@ -5408,13 +5431,13 @@ async fn restart_fences_an_unconfirmed_remote_mcp_effect() {
     if let Some(root) = std::env::var_os(ROOT) {
         let root = PathBuf::from(root);
         let policy = root.join("policy.json");
-        let mut host = Host::open(
-            &root.join("data"),
-            &root.join("workspace"),
-            &root.join("project"),
-            &policy,
-            &digest(std::fs::read(&policy).unwrap()),
-        )
+        let mut host = Host::open_with_options(crate::standalone::HostOptions {
+            data: &root.join("data"),
+            workspace: &root.join("workspace"),
+            source: &root.join("project"),
+            policy: &policy,
+            approved_sha256: &digest(std::fs::read(&policy).unwrap()),
+        })
         .await
         .unwrap()
         .with_argentic(
