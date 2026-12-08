@@ -1953,17 +1953,24 @@ impl HttpDelivery<'_> {
             } => lease?,
         };
         self.control.check()?;
-        let mut deadline = handoff_deadline(self.budget_deadline)?;
         if let Some(preparation) = before_send {
-            deadline = deadline.min(preparation.deadline);
+            let deadline = self.budget_deadline.map_or(preparation.deadline, |budget| {
+                budget.min(preparation.deadline)
+            });
             tokio::select! {
                 biased;
                 error = self.control.cancelled() => return Err(error),
                 error = listener_error(self.listener_failure) => return Err(error),
-                _ = tokio::time::sleep_until(deadline) => return Err(handoff_timeout(self.budget_deadline)),
+                _ = tokio::time::sleep_until(deadline) => {
+                    if self.budget_deadline.is_some_and(|budget| budget <= Instant::now()) {
+                        return Err(tool_budget_expired());
+                    }
+                    return Err(CallError::new("MCP_INTENT_UNAVAILABLE", "Timed out recording the MCP HTTP tool dispatch"));
+                }
                 recorded = preparation.record => recorded?,
             }
         }
+        let deadline = handoff_deadline(self.budget_deadline)?;
         let (handoff, mut accepted) = oneshot::channel();
         let control = self.control.clone();
         let length = message.len();
