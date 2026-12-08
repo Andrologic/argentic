@@ -3368,6 +3368,47 @@ async fn qualification_accepts_project_shell_git_under_the_host_ceiling() {
 }
 
 #[tokio::test]
+async fn qualification_accepts_resource_ceilings_and_reserves_isolation_policy_for_the_host() {
+    for (settings, allowed) in [
+        (
+            json!({
+                "shellWorkMemoryMiB": 256, "shellWorkPids": 32,
+                "shellWorkCpuPercent": 50, "shellWorkStageMiB": 512,
+            }),
+            true,
+        ),
+        (json!({"shellWorkPids": 65}), false),
+        (json!({"shellWorkPids": 0}), false),
+        (json!({"shellCgroupRoot": "/sys/fs/cgroup"}), false),
+        (json!({"shellStagingVolumes": "/staging"}), false),
+        (json!({"shellRequireCgroup": false}), false),
+    ] {
+        let mut doc = document();
+        doc["agents"]["worker"]["harnessSettings"] = settings.clone();
+        let fixture = Fixture::new(&doc.to_string());
+        let mut adapter = config("http://127.0.0.1:1/v1", None);
+        adapter["settings"] = json!({"shellWorkPids": 64});
+        let host = open(&fixture, true)
+            .await
+            .with_argentic(serde_json::from_value(adapter).unwrap())
+            .unwrap();
+        let preflight = host
+            .preflight_with_harnesses(entry().as_ref(), &opt_in())
+            .await;
+        assert_eq!(
+            preflight.is_ok(),
+            allowed,
+            "{settings}: {:?}",
+            preflight.err().map(|error| {
+                let error = error.into_failure();
+                (error.code, error.pointer)
+            }),
+        );
+        close(&host).await;
+    }
+}
+
+#[tokio::test]
 async fn persists_one_assistant_message_regardless_of_sse_chunking() {
     for parts in [&["bonjour"][..], &["bon", "jour"][..]] {
         let mut server = Server::start().await;
