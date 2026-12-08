@@ -1491,6 +1491,33 @@ restore the pre-upgrade backup. The rollback steps
 below apply only when the target host supports the remaining objects and
 retained journal formats.
 
+### Roll back to standalone-011
+
+The previous release stores revision `standalone-011`. It does not know the
+`engine_flow030_call_recovery` and `engine_flow030_stop_resolutions` tables.
+Every launched native Call records a row in `engine_flow030_call_recovery`,
+and replay verification reads those rows, so they cannot be pruned. A database
+that has run any Call can return to `standalone-011` only by restoring the
+pre-upgrade backup. Otherwise, close the current host, back up the data and
+check both counts.
+
+```sql
+SELECT (SELECT COUNT(*) FROM engine_flow030_call_recovery),
+       (SELECT COUNT(*) FROM engine_flow030_stop_resolutions);
+```
+
+Continue only if both counts are zero.
+
+```sql
+BEGIN IMMEDIATE;
+DROP TABLE engine_flow030_stop_resolutions;
+DROP TABLE engine_flow030_call_recovery;
+DELETE FROM argentic_schema_migrations
+ WHERE id IN ('012-call-recovery', '013-stop-resolutions');
+UPDATE argentic_schema_revision SET revision='standalone-011';
+COMMIT;
+```
+
 ### Roll back the migration ledger
 
 Restore the pre-upgrade backup to return to the exact former database. To
@@ -1506,7 +1533,8 @@ SELECT (SELECT COUNT(*) FROM engine_human_answer_ids),
 
 Continue only if all four counts are zero. Use the backup if any count is
 nonzero so the downgrade preserves keyed receipts, quarantine, Call
-evidence and operator dispositions.
+evidence and operator dispositions. Any database that has launched a native
+Call has Call recovery rows, so in practice it needs the backup.
 
 ```sql
 BEGIN IMMEDIATE;

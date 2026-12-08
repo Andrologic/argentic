@@ -564,6 +564,18 @@ pub(crate) fn ledger_rollback_sql() -> &'static str {
 }
 
 #[cfg(test)]
+pub(crate) fn previous_release_rollback_sql() -> &'static str {
+    let (_, section) = include_str!("../HOST.md")
+        .split_once("### Roll back to standalone-011")
+        .unwrap();
+    let sql = section.split("```sql").nth(2).unwrap();
+    sql.trim_start_matches(['\r', '\n'])
+        .split_once("```")
+        .unwrap()
+        .0
+}
+
+#[cfg(test)]
 pub(crate) fn journal_rollback_sql() -> &'static str {
     let (_, section) = include_str!("../HOST.md")
         .split_once("### Roll back journal tables")
@@ -881,6 +893,24 @@ mod tests {
         let before = std::fs::read(&path).unwrap();
         assert!(open_file(&path).await.is_err());
         assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn previous_release_rollback_leaves_standalone_011_and_reupgrades() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("engine.sqlite");
+        let pool = create_file(&path).await.unwrap();
+        sqlx::raw_sql(previous_release_rollback_sql())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut connection = pool.acquire().await.unwrap();
+        let schema = validate_existing(&mut connection).await.unwrap();
+        assert!(matches!(schema, StandaloneSchema::Versioned(11)));
+        drop(connection);
+        pool.close().await;
+        let pool = open_file(&path).await.unwrap();
+        assert_current_ledger(&pool).await;
     }
 
     #[tokio::test]
