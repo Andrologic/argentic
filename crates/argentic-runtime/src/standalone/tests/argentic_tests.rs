@@ -7299,11 +7299,7 @@ async fn implicitly_allowed_file_call_rechecks_live_policy_without_a_reviewer() 
 #[tokio::test]
 async fn live_read_ask_reaches_the_person_reviewer() {
     let mut server = Server::start().await;
-    let mut doc = document();
-    doc["agents"]["worker"]["permissions"] = json!({
-        "preset":"read-only", "reviewer":"person"
-    });
-    let f = Fixture::new(&doc.to_string());
+    let f = Fixture::new(&document().to_string());
     std::fs::write(f.workspace.join("notes.txt"), "reviewed note").unwrap();
     let host = open(&f, false)
         .await

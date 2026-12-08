@@ -808,7 +808,7 @@ impl Executor {
         }
         let tool_approvals = Arc::new(approval::ToolApprovals {
             approvals: approvals.clone(),
-            person: person.clone().filter(|_| approvals.is_some()),
+            person: person.clone(),
             live_policy: self.approvals.clone(),
             attempt: work.attempt.clone(),
             sequence: std::sync::atomic::AtomicU64::new(0),
