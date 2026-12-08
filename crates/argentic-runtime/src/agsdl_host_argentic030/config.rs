@@ -325,7 +325,9 @@ impl ArgenticConfig030 {
                 "Expected an existing absolute shell staging directory",
             ));
         }
-        let settings = self.settings(&empty_settings(), "/settings")?;
+        let empty = empty_settings();
+        let settings = Settings::resolve(&self.settings, &empty, &empty)
+            .map_err(|detail| failure("HARNESS_SETTINGS", "/settings", &detail))?;
         if self
             .providers
             .values()
