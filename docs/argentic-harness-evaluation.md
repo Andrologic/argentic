@@ -106,7 +106,8 @@ python3 scripts/bench-real-models.py \
   --argentic-host crates/argentic-runtime/target/debug/argentic-host \
   --codex "$BENCH_CODEX_BINARY" \
   --rust-sysroot "$(rustc --print sysroot)" \
-  --pytest-dir .bench-deps --timeout 180 > qwen.jsonl
+  --pytest-dir .bench-deps --timeout 180 \
+  --temperature 0 --seed 42 > qwen.jsonl
 ```
 
 La commande `--check-fixtures` vérifie les cas et le relais. Avec
@@ -132,30 +133,47 @@ Le JSONL conserve les noms des champs, les valeurs des plafonds et les
 paramètres d’échantillonnage transmis. Les champs absents du corps restent
 absents de la trace de configuration.
 
-Pour demander un échantillonnage reproductible avec Argentic sur Chat
-Completions, passer par exemple `--temperature 0 --top-p 1 --seed 42`.
-Ces valeurs entrent dans la configuration du fournisseur Argentic. Le
-relais transmet les choix du harnais, y compris le champ de plafond
-configuré par `--output-token-field`.
+Argentic envoie son plafond à chaque requête. Si Codex omet
+`max_output_tokens` en mode Responses, le relais transmet la requête sans
+plafond et termine l’essai avec `output_limit` si l’usage de sortie observé
+dépasse `--output-tokens`.
+
+En mode Chat Completions, `--temperature 0 --seed 42` donne les mêmes
+paramètres d’échantillonnage aux deux harnais. Le banc ajoute le numéro
+de répétition à la graine de base dans la configuration Argentic et dans
+le pont Codex. L’option `--top-p`, si elle est renseignée, s’applique aux
+deux harnais. Si LM Studio ou un serveur compatible refuse ou ignore
+`max_completion_tokens`, passer `--output-token-field max_tokens` afin
+que le plafond Argentic soit pris en compte.
 
 Pour GPT OSS, charger `openai/gpt-oss-20b` et passer cet identifiant au
-script. Les deux harnais utilisent Responses et l’effort de raisonnement
-`medium`. Le profil Argentic fixe `reasoningCatalog` à `lmstudio`.
+script sans les options propres à Chat Completions (`--temperature`,
+`--top-p`, `--seed` et `--output-token-field`). Les deux harnais utilisent
+Responses et l’effort de raisonnement `medium`. Le profil Argentic fixe
+`reasoningCatalog` à `lmstudio`.
 
 Le pont utilisé par Codex quand le modèle attend Chat Completions traduit
 les messages, les appels d’outils et leurs résultats. Il convertit le rôle
 `developer` en `system`, aplatit les espaces de noms des outils, encapsule
 les entrées des outils personnalisés et écarte les éléments Responses de
-raisonnement. Il transforme ensuite le flux Chat en événements Responses.
-Ce chemin envoie `max_tokens`, demande l’usage, fixe la température à 0
-et ajoute le numéro de répétition à la graine de base, 42 par défaut.
-Le JSONL conserve les chemins HTTP et les formes de requête aux deux
-extrémités du pont.
+raisonnement. Il utilise `model`, `instructions`, `input`, `tools`,
+`tool_choice` et `max_output_tokens`. Il écarte les autres champs de la
+requête, dont `reasoning`, `include`, `store`, `previous_response_id`,
+`prompt_cache_key`, `parallel_tool_calls`, `text` et `truncation`. Le
+pont envoie `max_tokens` à partir du plafond du banc et de
+`max_output_tokens`, demande l’usage et transforme le flux Chat en
+événements Responses. Sans options d’échantillonnage explicites, le pont
+utilise la température 0 et la graine de base 42. En mode pass-through,
+Argentic laisse le serveur choisir ses valeurs par défaut. Le banc
+signale les options manquantes. Le JSONL conserve les chemins HTTP et les
+formes de requête aux deux extrémités du pont.
 
 `--relay-mode legacy` reprend la réécriture utilisée lors des campagnes
 historiques. Elle plafonne les valeurs envoyées, fixe la température à 0,
 envoie `max_tokens` et une graine en mode Chat, permet une relance après
 une erreur HTTP 5xx et déduit du compteur les refus du choix d’outil.
+En mode Chat, les paramètres d’échantillonnage explicites restent
+prioritaires.
 
 ### Passerelle d’inférence locale avec authentification
 

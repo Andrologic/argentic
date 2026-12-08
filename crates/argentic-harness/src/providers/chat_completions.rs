@@ -71,6 +71,9 @@ impl ChatOptions {
                         | "stream_options"
                         | "tools"
                         | "tool_choice"
+                        | "functions"
+                        | "function_call"
+                        | "parallel_tool_calls"
                         | "reasoning_effort"
                         | "max_tokens"
                         | "max_completion_tokens"
@@ -81,34 +84,45 @@ impl ChatOptions {
                         | "n"
                 )
             {
-                return Err(invalid("Chat extraBody contains a reserved field"));
+                return Err(ProviderError::Invalid(format!(
+                    "Chat extraBody contains reserved field {field:?}"
+                )));
             }
         }
-        if contains_credential_field(&Value::Object(self.extra_body.clone())) {
-            return Err(invalid("Chat extraBody contains a credential field"));
+        if let Some(field) = self.extra_body.iter().find_map(credential_field) {
+            return Err(ProviderError::Invalid(format!(
+                "Chat extraBody contains credential field {field:?}"
+            )));
         }
         Ok(())
     }
 }
 
-fn contains_credential_field(value: &Value) -> bool {
+fn credential_field<'a>((name, value): (&'a String, &'a Value)) -> Option<&'a str> {
+    let normalized = name.trim().to_ascii_lowercase().replace(['_', '-'], "");
+    if matches!(
+        normalized.as_str(),
+        "authorization"
+            | "apikey"
+            | "xapikey"
+            | "apitoken"
+            | "token"
+            | "accesstoken"
+            | "bearertoken"
+            | "clientsecret"
+            | "secretkey"
+            | "password"
+    ) {
+        return Some(name);
+    }
+    nested_credential_field(value)
+}
+
+fn nested_credential_field(value: &Value) -> Option<&str> {
     match value {
-        Value::Array(values) => values.iter().any(contains_credential_field),
-        Value::Object(fields) => fields.iter().any(|(name, value)| {
-            let name = name.trim().to_ascii_lowercase().replace(['_', '-'], "");
-            matches!(
-                name.as_str(),
-                "authorization"
-                    | "apikey"
-                    | "xapikey"
-                    | "accesstoken"
-                    | "bearertoken"
-                    | "clientsecret"
-                    | "secretkey"
-                    | "password"
-            ) || contains_credential_field(value)
-        }),
-        _ => false,
+        Value::Array(values) => values.iter().find_map(nested_credential_field),
+        Value::Object(fields) => fields.iter().find_map(credential_field),
+        _ => None,
     }
 }
 
@@ -174,13 +188,13 @@ impl ChatCompletions {
     }
 
     pub fn with_options(mut self, options: ChatOptions) -> Result<Self, ProviderError> {
-        options.validate()?;
         if self.http.bearer_token().is_some_and(|token| {
             token.len() >= MIN_SCREENED_CREDENTIAL_BYTES
                 && value_contains_credential(&Value::Object(options.extra_body.clone()), token)
         }) {
             return Err(invalid("Chat extraBody contains the configured credential"));
         }
+        options.validate()?;
         self.options = options;
         Ok(self)
     }
@@ -344,6 +358,7 @@ struct Accumulator {
 
 const SYNTHETIC_ID_PREFIX: &str = "call_argentic_";
 const MAX_TOOL_CALLS: u32 = 128;
+const OUTPUT_TOKEN_TOLERANCE: u64 = 2;
 
 impl Accumulator {
     fn unindexed_call(&mut self, position: u32, id: &str) -> u32 {
@@ -401,10 +416,16 @@ impl Events for Accumulator {
             return Err(DecodeError::remote(&error));
         }
         if let Some(usage) = frame.usage.as_ref() {
+            let reasoning = usage["completion_tokens_details"]["reasoning_tokens"]
+                .as_u64()
+                .unwrap_or_default();
             if usage["completion_tokens"]
                 .as_u64()
                 .zip(self.max_output_tokens)
-                .is_some_and(|(reported, requested)| reported > u64::from(requested))
+                .is_some_and(|(reported, requested)| {
+                    reported.saturating_sub(reasoning)
+                        > u64::from(requested) + OUTPUT_TOKEN_TOLERANCE
+                })
             {
                 return Err(DecodeError::OutputBudgetExceeded);
             }
@@ -599,7 +620,7 @@ mod tests {
                 .unwrap_or_else(|error| panic!("{error}"))
                 .push(body);
             if exceeds {
-                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: {\"usage\":{\"completion_tokens\":17}}\n\ndata: [DONE]\n\n"
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: {\"usage\":{\"completion_tokens\":19}}\n\ndata: [DONE]\n\n"
             } else {
                 "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":16}}\n\ndata: [DONE]\n\n"
             }
@@ -696,12 +717,32 @@ mod tests {
             }
             assert!(!body.to_string().contains(key));
         }
-        for options in [
-            json!({"temperature": 2.1}),
-            json!({"topP": -0.1}),
-            json!({"extraBody":{"max_tokens":5000}}),
-            json!({"extraBody":{"vendor":{"Authorization":"invalid"}}}),
-            json!({"extraBody":{"vendor":format!("Bearer {key}")}}),
+        for (options, diagnostic) in [
+            (json!({"temperature": 2.1}), "temperature"),
+            (json!({"topP": -0.1}), "topP"),
+            (json!({"extraBody":{"max_tokens":5000}}), "max_tokens"),
+            (json!({"extraBody":{"functions":[]}}), "functions"),
+            (
+                json!({"extraBody":{"function_call":"auto"}}),
+                "function_call",
+            ),
+            (
+                json!({"extraBody":{"parallel_tool_calls":true}}),
+                "parallel_tool_calls",
+            ),
+            (
+                json!({"extraBody":{"vendor":[{"Authorization":"invalid"}]}}),
+                "Authorization",
+            ),
+            (
+                json!({"extraBody":{"vendor":{"api_token":"invalid"}}}),
+                "api_token",
+            ),
+            (json!({"extraBody":{"token":"invalid"}}), "token"),
+            (
+                json!({"extraBody":{"vendor":format!("Bearer {key}")}}),
+                "configured credential",
+            ),
         ] {
             let client = ChatCompletions::new("local", endpoint.clone(), Some(key))?;
             let error = client
@@ -709,6 +750,7 @@ mod tests {
                 .err()
                 .ok_or("Accepted invalid options")?;
             assert!(!error.to_string().contains(key));
+            assert!(error.to_string().contains(diagnostic));
         }
         assert!(requests
             .lock()
@@ -716,6 +758,33 @@ mod tests {
             .is_empty());
         server.abort();
         Ok(())
+    }
+
+    #[test]
+    fn reported_reasoning_counts_toward_usage_but_not_visible_output_overrun() {
+        for (completion_tokens, reasoning_tokens, exceeded) in [
+            (56, 40, false),
+            (58, 40, false),
+            (59, 40, true),
+            (19, 0, true),
+        ] {
+            let frame = json!({"usage":{
+                "prompt_tokens": 7,
+                "completion_tokens": completion_tokens,
+                "completion_tokens_details": {"reasoning_tokens": reasoning_tokens},
+            }});
+            let mut events = Accumulator::for_turn(&[], 16);
+            let result = events.frame(&frame.to_string(), &mut VecDeque::new());
+            if exceeded {
+                assert!(matches!(result, Err(DecodeError::OutputBudgetExceeded)));
+            } else {
+                assert!(result.is_ok());
+                assert_eq!(
+                    events.usage.map(|usage| usage.completion_tokens),
+                    Some(completion_tokens)
+                );
+            }
+        }
     }
 
     #[test]

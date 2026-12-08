@@ -562,27 +562,17 @@ fn classify_rejection(body: &str, client_rejection: bool) -> Option<Rejection> {
     if has_context_code(error) || has_context_code(&parsed) {
         return Some(Rejection::Context(reported_context(body)));
     }
+    let parameter = error["param"].as_str().or_else(|| parsed["param"].as_str());
     if client_rejection {
         if has_output_code(error) {
             return Some(Rejection::Output(output_rejection(error, body).flatten()));
         }
-        let parameter = error["param"].as_str().or_else(|| parsed["param"].as_str());
-        if let Some(parameter) = parameter {
-            return match parameter {
-                "tool_choice" => Some(Rejection::ToolChoice),
-                "reasoning_effort" | "reasoning" | "reasoning.effort" | "thinking"
-                | "thinking.type" => is_effort_rejection(error).then_some(Rejection::Effort),
-                "max_tokens" | "max_completion_tokens" | "max_output_tokens" => {
-                    if let Some(budget) = reported_context(body) {
-                        Some(Rejection::Context(Some(budget)))
-                    } else if is_context_error(error) {
-                        Some(Rejection::Context(None))
-                    } else {
-                        output_rejection(error, body).map(Rejection::Output)
-                    }
-                }
-                _ => None,
-            };
+        match parameter {
+            Some("tool_choice") => return Some(Rejection::ToolChoice),
+            Some(parameter) if is_effort_parameter(parameter) => {
+                return is_effort_rejection(error).then_some(Rejection::Effort);
+            }
+            _ => {}
         }
     }
 
@@ -593,11 +583,19 @@ fn classify_rejection(body: &str, client_rejection: bool) -> Option<Rejection> {
         return Some(Rejection::Context(None));
     }
     if client_rejection {
-        if let Some(limit) = rejected_output_limit(body) {
-            return Some(Rejection::Output(limit));
-        }
-        if rejects_tool_choice(body) {
-            return Some(Rejection::ToolChoice);
+        match parameter {
+            Some("max_tokens" | "max_completion_tokens" | "max_output_tokens") => {
+                return output_rejection(error, body).map(Rejection::Output);
+            }
+            None => {
+                if let Some(limit) = rejected_output_limit(body) {
+                    return Some(Rejection::Output(limit));
+                }
+                if rejects_tool_choice(body) {
+                    return Some(Rejection::ToolChoice);
+                }
+            }
+            _ => {}
         }
         if is_effort_rejection(error) {
             return Some(Rejection::Effort);
@@ -691,6 +689,7 @@ fn is_context_message(message: &str) -> bool {
         "context window exceeded",
         "maximum context length is",
         "exceeds the model's maximum context length",
+        "exceeds this model's maximum context length",
         "too large for the model's configured input limit",
         "reduce the length of the messages",
     ]
@@ -834,15 +833,15 @@ fn rejected_output_limit(body: &str) -> Option<Option<u32>> {
     .then_some(None)
 }
 
+fn is_effort_parameter(parameter: &str) -> bool {
+    matches!(
+        parameter,
+        "reasoning_effort" | "reasoning" | "reasoning.effort" | "thinking" | "thinking.type"
+    )
+}
+
 fn is_effort_rejection(error: &Value) -> bool {
-    let relevant = match error["param"].as_str() {
-        Some(
-            "reasoning_effort" | "reasoning" | "reasoning.effort" | "thinking" | "thinking.type",
-        ) => true,
-        Some(_) => return false,
-        None => false,
-    };
-    (relevant
+    (error["param"].as_str().is_some_and(is_effort_parameter)
         && has_code(
             error,
             &[
@@ -1381,6 +1380,15 @@ pub(super) mod tests {
                 "{}",
                 case["name"]
             );
+            if expected == Some(Rejection::Effort) {
+                assert!(matches!(
+                    DecodeError::remote(&case["body"]["error"]),
+                    DecodeError::Remote {
+                        rejects_effort: true,
+                        ..
+                    }
+                ));
+            }
         }
         Ok(())
     }

@@ -5,9 +5,24 @@
     "body": {"error": {"message": "Request cannot be served for [model].", "type": "invalid_request_error", "param": "messages", "code": "context_length_exceeded"}}
   },
   {
+    "name": "Chat context message with messages parameter and no code",
+    "class": "context",
+    "body": {"error": {"message": "Your request exceeds this model's maximum context length.", "type": "invalid_request_error", "param": "messages", "code": null}}
+  },
+  {
+    "name": "Responses context message with input parameter and no code",
+    "class": "context",
+    "body": {"error": {"message": "Your request exceeds this model's maximum context length.", "type": "invalid_request_error", "param": "input", "code": null}}
+  },
+  {
     "name": "OpenAI rejected effort even when the value names another field",
     "class": "effort",
     "body": {"error": {"message": "Invalid value: 'tool_choice'.", "type": "invalid_request_error", "param": "reasoning_effort", "code": "unsupported_value"}}
+  },
+  {
+    "name": "Model parameter with explicit effort rejection",
+    "class": "effort",
+    "body": {"error": {"message": "This model does not support reasoning_effort.", "param": "model", "code": null}}
   },
   {
     "name": "OpenAI unrelated invalid parameter",

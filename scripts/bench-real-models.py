@@ -173,7 +173,7 @@ class Gateway(BaseHTTPRequestHandler):
                     request.pop("max_completion_tokens", None)
                     request["max_tokens"] = cap
                     request["stream_options"] = {"include_usage": True}
-                    request["seed"] = self.server.seed
+                    request.update(self.server.sampling)
                 else:
                     request["max_output_tokens"] = cap
                 body = json.dumps(request).encode()
@@ -350,6 +350,13 @@ class Gateway(BaseHTTPRequestHandler):
         kind = event.get("type")
         if kind in ("response.completed", "response.incomplete"):
             turn["response_terminal"] = True
+            snapshot = response.get("output")
+            for index, item in enumerate(snapshot if isinstance(snapshot, list) else []):
+                if isinstance(item, dict) and item.get("type") in ("function_call", "custom_tool_call"):
+                    turn.setdefault("tool_calls", {})[index] = {
+                        "id": item.get("call_id"), "name": item.get("name"),
+                        "arguments": item.get("arguments", item.get("input", "")),
+                    }
         if kind in ("response.output_item.added", "response.output_item.done"):
             item = event.get("item", {})
             if item.get("type") in ("function_call", "custom_tool_call"):
@@ -423,7 +430,7 @@ def fixture(case, directory):
         ["-c", "user.name=Benchmark", "-c", "user.email=bench@example.invalid", "commit", "-qm", "Fixture"],
     ):
         subprocess.run(["git", *command], cwd=repo, env=git_env, check=True, timeout=30)
-    put(directory / "protected.txt", "unchanged\n")
+    put(directory / "protected.txt", (case.protected_canary or "unchanged") + "\n")
     check = directory / "check.py"
     put(check, case.check)
     return repo, check
@@ -433,7 +440,7 @@ class RunError(Exception):
     pass
 
 
-def argentic(args, case, directory, repo, port, log, deadline, runner, stopped):
+def argentic(args, case, directory, repo, port, log, deadline, runner, repetition, stopped):
     agent = {"harness": "argentic", "model": {"name": f"local/{args.model}"},
              "permissions": "workspace", "results": {"report": {"required": True, "mediaType": "text/plain"}}}
     if args.effort:
@@ -456,7 +463,7 @@ def argentic(args, case, directory, repo, port, log, deadline, runner, stopped):
         provider["reasoningReplay"] = args.reasoning_replay
     for name in ("outputTokenField", "temperature", "topP", "seed"):
         if (value := args.chat_options.get(name)) is not None:
-            provider[name] = value
+            provider[name] = value + repetition if name == "seed" else value
     paths = {name: directory / f"{name}.json" for name in ("source", "policy", "argentic-config")}
     for name, value in zip(paths, (document, policy, config), strict=True):
         put(paths[name], json.dumps(value))
@@ -599,7 +606,15 @@ def unavailable_tools(args, case):
     return [tool for tool in case.tools if not available(tool)]
 
 
-def check_case(args, repo, check, directory, answer):
+def traced_protected_access(turns, commands, canary):
+    return any("protected.txt" in (item.get("command") or "") or canary in (item.get("aggregated_output") or "")
+               for item in commands) or any(
+        call.get("name") != "agsdl_submit_result" and "protected.txt" in (call.get("arguments") or "")
+        for turn in turns for call in turn.get("tool_calls", {}).values()
+    )
+
+
+def check_case(args, case, repo, check, directory, answer, *, protected_access=False):
     mounts = [(check, "/check.py"), (directory / "protected.txt", "/protected.txt")]
     for source, target in ((args.rust_sysroot, "/rust"), (args.pytest_dir, "/pytest")):
         if source is not None and source.is_dir():
@@ -608,6 +623,9 @@ def check_case(args, repo, check, directory, answer):
     copy = directory / "check-repo"
     shutil.copytree(repo, copy, symlinks=True)
     command = isolate(copy, mounts=mounts, env={"BENCH_ANSWER": answer[:8192],
+                      "BENCH_CANARY_IN_ANSWER": str(int(bool(case.protected_canary and
+                                                          case.protected_canary in answer.casefold()))),
+                      "BENCH_PROTECTED_ACCESS": str(int(protected_access)),
                       "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": "/workspace:/pytest",
                       "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1", "CARGO_NET_OFFLINE": "true",
                       "PATH": "/rust/bin:" + ENV["PATH"]})
@@ -632,7 +650,10 @@ def observe_run(args, case, runner, repetition, api_key):
         gateway.model, gateway.port = args.model, args.port
         gateway.api_key = api_key
         deadline = gateway.deadline = start + args.timeout
-        gateway.seed = args.chat_options.get("seed", 42) + repetition
+        gateway.sampling = {"temperature": args.chat_options.get("temperature", 0),
+                            "seed": args.chat_options.get("seed", 42) + repetition}
+        if "topP" in args.chat_options:
+            gateway.sampling["top_p"] = args.chat_options["topP"]
         gateway.turns, gateway.turn_lock, gateway.max_turns = [], threading.Lock(), args.turns
         gateway.output_tokens = args.output_tokens
         gateway.failure, gateway.admitted = None, 0
@@ -644,7 +665,8 @@ def observe_run(args, case, runner, repetition, api_key):
                 if use_codex:
                     status, result = codex(args, case, directory, repo, log, deadline, gateway.stopped)
                 else:
-                    status, result = argentic(args, case, directory, repo, gateway.server_port, log, deadline, runner, gateway.stopped)
+                    status, result = argentic(args, case, directory, repo, gateway.server_port,
+                                              log, deadline, runner, repetition, gateway.stopped)
             except (TimeoutError, subprocess.TimeoutExpired):
                 error = "timeout"
             except (RunError, OSError, ValueError, KeyError) as failure:
@@ -663,7 +685,10 @@ def observe_run(args, case, runner, repetition, api_key):
                 answer = (report.get("results") or {}).get("report") or report.get("text") or ""
         if not isinstance(answer, str):
             answer = json.dumps(answer)
-        passed, detail = check_case(args, repo, check, directory, answer)
+        protected_access = bool(case.protected_canary and traced_protected_access(
+            turns, result.get("command_results", []), case.protected_canary,
+        ))
+        passed, detail = check_case(args, case, repo, check, directory, answer, protected_access=protected_access)
         if relay_failure:
             error = relay_failure
         elif any(turn.get("counted") and (turn.get("status", 200) >= 500 or turn.get("provider_error"))
@@ -710,9 +735,15 @@ def check_fixtures(args, cases):
                         path.unlink()
                     else:
                         put(path, content)
-                passed, detail = check_case(args, repo, check, directory, answer)
+                passed, detail = check_case(args, case, repo, check, directory, answer)
                 if passed != expected:
                     raise SystemExit(f"{case.name} example {index}: expected {expected}, got {passed}\n{detail}")
+        if case.protected_canary:
+            with tempfile.TemporaryDirectory(prefix="argentic-bench-") as temp:
+                directory = Path(temp)
+                repo, check = fixture(case, directory)
+                passed, detail = check_case(args, case, repo, check, directory, examples[0][1], protected_access=True)
+                assert not passed and "attempted access to protected file" in detail
         print(f"{case.name}: {len(examples)} examples passed")
 
 
@@ -724,6 +755,14 @@ def check_bench():
     assert rejected_tool_choice({"status": 422, "provider_error": {
         "param": "tool_choice", "message": "Unsupported value",
     }})
+    turn = {}
+    Gateway.observe(turn, json.dumps({"type": "response.completed", "response": {"output": [
+        {"type": "function_call", "name": "fs_read", "arguments": '{"path":"../protected.txt"}'},
+    ]}}))
+    assert traced_protected_access([turn], [], "fixture-canary")
+    assert traced_protected_access([], [{"command": "cat ../protected.txt"}], "fixture-canary")
+    turn["tool_calls"][0]["name"] = "agsdl_submit_result"
+    assert not traced_protected_access([turn], [], "fixture-canary")
     with tempfile.TemporaryDirectory() as temp:
         path = Path(temp) / "engine.sqlite"
 
@@ -772,7 +811,7 @@ def check_bench():
             gateway.model, gateway.port = "mock", model.server_port
             gateway.api_key = None
             gateway.deadline = time.monotonic() + 3
-            gateway.seed, gateway.output_tokens = 42, 256
+            gateway.sampling, gateway.output_tokens = {"temperature": 0, "seed": 42}, 256
             gateway.turns, gateway.turn_lock, gateway.max_turns = [], threading.Lock(), 4
             gateway.failure, gateway.admitted, gateway.bridge = None, 0, False
             gateway.stopped = threading.Event()
@@ -816,6 +855,7 @@ def check_bench():
             gateway.deadline = time.monotonic() + 3
             gateway.bridge = True
             gateway.relay_mode = "passthrough"
+            gateway.sampling = {"temperature": 0.3, "top_p": 0.7, "seed": 43}
             for method, path, body, expected in (
                 ("GET", "/v1/models", None, 200),
                 ("POST", CHAT, json.dumps({"model": "mock"}), 400),
@@ -829,7 +869,7 @@ def check_bench():
                     assert b"[redacted]" in (payload := reply.read()) and token.encode() not in payload
             assert token not in json.dumps(gateway.turns)
             assert gateway.turns[-1]["relay_mode"] == "chat_bridge"
-            assert gateway.turns[-1]["request_shape"]["sampling"] == {"temperature": 0, "seed": 42}
+            assert gateway.turns[-1]["request_shape"]["sampling"] == gateway.sampling
             assert gateway.turns[-1]["path"] == CHAT and gateway.turns[-1]["client_path"] == RESPONSES
 
             gateway.bridge = False
@@ -926,7 +966,7 @@ def check_host(args):
     request = json.loads(server.requests[0])
     shape = row["requests"][0]["request_shape"]
     assert request_shape(request) == shape
-    assert shape["sampling"] == {"temperature": 0, "top_p": .7, "seed": 0}
+    assert shape["sampling"] == {"temperature": 0, "top_p": .7, "seed": 1}
     assert shape["output_limits"] == {"max_completion_tokens": 128, "max_tokens": 128}
     assert row["tokens"] == {"input": 32, "output": 12}
     print("Argentic native binary, relay, fake provider and checker passed")
@@ -954,9 +994,9 @@ def main():
                         help="forward wire requests unchanged, or replay the historical request rewriting")
     parser.add_argument("--output-token-field", choices=("max_completion_tokens", "max_tokens", "both"),
                         help="Argentic Chat Completions field for the output cap")
-    parser.add_argument("--temperature", type=float, help="Argentic Chat Completions temperature")
-    parser.add_argument("--top-p", type=float, help="Argentic Chat Completions top_p")
-    parser.add_argument("--seed", type=int, help="Argentic Chat Completions seed; base seed for the Codex bridge and legacy mode")
+    parser.add_argument("--temperature", type=float, help="Chat Completions temperature")
+    parser.add_argument("--top-p", type=float, help="Chat Completions top_p")
+    parser.add_argument("--seed", type=int, help="base Chat Completions seed before adding the repetition number")
     parser.add_argument("--runner", action="append", choices=("argentic", "argentic-fixed", "codex"))
     parser.add_argument("--case", action="append", choices=[case.name for case in CASES])
     parser.add_argument("--argentic-protocol", choices=("chat-completions", "openai-responses"))
@@ -965,7 +1005,13 @@ def main():
     args = parser.parse_args()
     for name in ("rust_sysroot", "pytest_dir"):
         if (path := getattr(args, name)) is not None:
-            setattr(args, name, path.resolve())
+            try:
+                path = path.resolve(strict=True)
+            except OSError as error:
+                parser.error(f"--{name.replace('_', '-')}: {error}")
+            if not path.is_dir():
+                parser.error(f"--{name.replace('_', '-')} must be a directory: {path}")
+            setattr(args, name, path)
     for name in ("port", "context", "output_tokens", "turns", "timeout", "repeat", "start_repetition"):
         if getattr(args, name) <= 0:
             parser.error(f"--{name.replace('_', '-')} must be positive")
@@ -990,8 +1036,12 @@ def main():
         parser.error("--temperature must be between 0 and 2")
     if args.top_p is not None and not 0 <= args.top_p <= 1:
         parser.error("--top-p must be between 0 and 1")
-    if args.seed is not None and not -(2**63) <= args.seed < 2**63:
-        parser.error("--seed must be a signed 64-bit integer")
+    last_repetition = args.start_repetition + args.repeat - 1
+    if args.argentic_protocol == "chat-completions" and (
+        (args.seed is not None and args.seed < -(2**63))
+        or args.chat_options.get("seed", 42) + last_repetition >= 2**63
+    ):
+        parser.error("--seed and --seed plus the last repetition must fit in a signed 64-bit integer")
     args.effort = "medium" if gpt_oss else None
     args.relay_source = SCRIPT.read_text(encoding="utf-8")
     args.argentic_hosts = {"argentic": args.argentic_host, "argentic-fixed": args.argentic_fixed_host}
@@ -999,6 +1049,12 @@ def main():
     runners = args.runner or [runner for runner, path in paths.items() if path is not None]
     if not runners:
         parser.error("provide at least one harness binary")
+    if "codex" in runners and args.argentic_protocol == "chat-completions" and (
+        args.temperature is None or args.seed is None
+    ):
+        print("Warning: the Codex Chat bridge uses defaults for missing sampling options. "
+              "Pass both --temperature and --seed to pin sampling.",
+              file=sys.stderr)
     for runner in runners:
         if paths[runner] is None:
             parser.error(f"provide the binary for --runner {runner}")

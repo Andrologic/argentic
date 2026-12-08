@@ -1,0 +1,13 @@
+data: {"type":"response.output_item.added","output_index":0,"item":{"id":"msg","type":"message","role":"assistant","content":[]}}
+
+data: {"type":"response.output_text.delta","output_index":0,"content_index":0,"item_id":"msg","delta":"Hel"}
+
+data: {"type":"response.reasoning_summary_text.delta","output_index":1,"delta":"Checking the answer."}
+
+data: {"type":"response.output_text.delta","output_index":0,"item_id":"msg","delta":"lo"}
+
+data: {"type":"response.output_text.done","output_index":0,"content_index":0,"item_id":"msg","text":"Hello\n"}
+
+data: {"type":"response.completed","response":{"status":"completed","output":[{"id":"msg","type":"message","role":"assistant","content":[{"type":"output_text","text":"Hello\n"}]}],"usage":{"input_tokens":11,"output_tokens":2}}}
+
+: end of stream

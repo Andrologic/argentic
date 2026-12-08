@@ -185,7 +185,24 @@ impl ResponsesEvents {
             refusal,
             ..TextPart::default()
         });
-        if part.refusal != refusal || (part.done && (!done || part.text != value)) {
+        if part.refusal != refusal || (part.done && !done) {
+            return Err(invalid("Responses text part changed after completion"));
+        }
+        if done
+            && !refusal
+            && !part.text.is_empty()
+            && part.text != value
+            && part.text.trim_end() == value.trim_end()
+        {
+            if !part.done {
+                tracing::warn!(
+                    "Responses completion differed from streamed text in trailing whitespace"
+                );
+            }
+            part.done = true;
+            return Ok(());
+        }
+        if part.done && part.text != value {
             return Err(invalid("Responses text part changed after completion"));
         }
         let suffix = if done {
@@ -280,7 +297,14 @@ impl ResponsesEvents {
             return Err(invalid("Responses snapshot omitted a streamed text part"));
         }
         for (part, (refusal, value)) in parts {
-            self.text((index, part), refusal, &value, true, output)?;
+            let part_index = (index, part);
+            self.text(part_index, refusal, &value, true, output)?;
+            let text = &self.text[&part_index].text;
+            if text != &value {
+                if let Some(item) = self.items.get_mut(&index) {
+                    item.value["content"][part as usize]["text"] = Value::String(text.clone());
+                }
+            }
         }
         Ok(())
     }
@@ -341,7 +365,11 @@ impl Events for ResponsesEvents {
             | "response.refusal.done") => {
                 let index = (
                     wire_index(&event, "output_index")?,
-                    wire_index(&event, "content_index")?,
+                    if event.get("content_index").is_some() {
+                        wire_index(&event, "content_index")?
+                    } else {
+                        0
+                    },
                 );
                 let refusal = kind.starts_with("response.refusal");
                 let done = kind.ends_with(".done");
@@ -517,6 +545,36 @@ mod tests {
     }
 
     #[test]
+    fn local_responses_text_fixtures_keep_streamed_whitespace_in_output_and_replay() {
+        for (fixture, expected_chunks, text) in [
+            (
+                include_bytes!("../../tests/fixtures/providers/lm-studio-responses-text.sse")
+                    .as_slice(),
+                vec![Chunk::Text("Hello".into()), Chunk::Text("\n".into())],
+                "Hello\n",
+            ),
+            (
+                include_bytes!("../../tests/fixtures/providers/ollama-responses-text.sse")
+                    .as_slice(),
+                vec![
+                    Chunk::Text("Hel".into()),
+                    Chunk::Reasoning("Checking the answer.".into()),
+                    Chunk::Text("lo".into()),
+                ],
+                "Hello",
+            ),
+        ] {
+            let chunks = check_decoding_across_partitions::<ResponsesEvents>(fixture);
+            assert_eq!(chunks[..expected_chunks.len()], expected_chunks);
+            assert!(matches!(
+                &chunks[expected_chunks.len()..],
+                [Chunk::Replay(replay), Chunk::End { finish: Finish::Stop, .. }]
+                if replay.items[0]["content"][0]["text"] == text
+            ));
+        }
+    }
+
+    #[test]
     fn terminal_snapshot_recovers_text_and_calls_once() {
         let added = json!({
             "type":"response.output_item.added", "output_index":0,
@@ -533,7 +591,7 @@ mod tests {
         let terminal = json!({
             "type":"response.completed", "response":{"output":[
                 {"type":"message","id":"msg","content":[{"type":"output_text","text":"Hello"}]},
-                {"type":"function_call","id":"fc","call_id":"call_1","name":"read","arguments":"{}"}
+                {"type":"function_call","id":"fc","call_id":"call_1","name":"read","arguments":"{\"path\":\"README.md\"}"}
             ]}
         });
         let arguments = json!({
@@ -559,9 +617,9 @@ mod tests {
                     .map(|part| Chunk::Text(part.into()))
                     .collect::<Vec<_>>()
             );
-            assert!(
-                matches!(&chunks[chunks.len()-3], Chunk::ToolCall(call) if call.id == "call_1")
-            );
+            assert!(matches!(&chunks[chunks.len()-3], Chunk::ToolCall(call)
+                    if call.id == "call_1" && call.name == "read"
+                    && call.arguments == r#"{"path":"README.md"}"#));
             assert!(matches!(&chunks[chunks.len() - 2], Chunk::Replay(_)));
             assert!(matches!(
                 &chunks[chunks.len() - 1],
