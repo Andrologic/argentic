@@ -131,6 +131,14 @@ impl HttpStream {
         })
     }
 
+    pub(super) fn bearer_token(&self) -> Option<&str> {
+        self.headers
+            .get(reqwest::header::AUTHORIZATION)?
+            .to_str()
+            .ok()?
+            .strip_prefix("Bearer ")
+    }
+
     pub(super) fn header(&mut self, name: &'static str, value: &'static str) {
         self.headers.insert(name, HeaderValue::from_static(value));
     }
@@ -258,7 +266,7 @@ impl HttpStream {
                     cancel.clone(),
                     budget.clone(),
                     request.model.clone(),
-                    E::for_messages(request.messages),
+                    E::for_turn(request.messages, request.max_output_tokens),
                 ));
                 let first = output.next().await;
                 if let Some(Err(error)) = &first {
@@ -317,26 +325,25 @@ impl HttpStream {
                         .await
                         .map_err(|error| DecodeError::from(error).public(status.as_u16(), false))?
                 };
-                if let Some((window, input)) = reported_context(&message) {
-                    return Err(ProviderError::ContextBudgetExceeded {
-                        window,
-                        input,
-                        requested: request.max_output_tokens,
-                    });
-                }
-                if rejects_context_window(&message) {
-                    return Err(ProviderError::ContextWindowExceeded);
-                }
-                if status.as_u16() == 400 {
-                    if let Some(limit) = rejected_output_limit(&message) {
+                let client_rejection = matches!(status.as_u16(), 400 | 422);
+                match classify_rejection(&message, client_rejection) {
+                    Some(Rejection::Context(Some((window, input)))) => {
+                        return Err(ProviderError::ContextBudgetExceeded {
+                            window,
+                            input,
+                            requested: request.max_output_tokens,
+                        });
+                    }
+                    Some(Rejection::Context(None)) => {
+                        return Err(ProviderError::ContextWindowExceeded)
+                    }
+                    Some(Rejection::Output(limit)) => {
                         return Err(ProviderError::OutputLimitExceeded {
                             requested: request.max_output_tokens,
                             limit,
                         });
                     }
-                }
-                if matches!(status.as_u16(), 400 | 422) {
-                    if rejects_tool_choice(&message) {
+                    Some(Rejection::ToolChoice) => {
                         if let Some(level) = downgrade_tool_choice(&mut body, &mut full_tools) {
                             if let Some(shared) = request.tool_choice_rejected {
                                 shared.fetch_max(level, Ordering::Relaxed);
@@ -345,9 +352,10 @@ impl HttpStream {
                             continue;
                         }
                     }
-                    if rejects_effort(&message) && self.drop_effort(&mut body, effort_field) {
-                        continue;
+                    Some(Rejection::Effort) if self.drop_effort(&mut body, effort_field) => {
+                        continue
                     }
+                    _ => {}
                 }
             }
             if let Some(delay) =
@@ -380,7 +388,7 @@ fn backoff(retries: u32, retry_after: Option<Duration>) -> Option<Duration> {
 }
 
 pub(super) trait Events: Default + Send + 'static {
-    fn for_messages(_messages: &[Message]) -> Self {
+    fn for_turn(_messages: &[Message], _max_output_tokens: u32) -> Self {
         Self::default()
     }
 
@@ -540,36 +548,112 @@ async fn error_body(
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-fn rejects_context_window(body: &str) -> bool {
+#[derive(Debug, PartialEq, Eq)]
+enum Rejection {
+    Context(Option<(u32, Option<u32>)>),
+    Output(Option<u32>),
+    ToolChoice,
+    Effort,
+}
+
+fn classify_rejection(body: &str, client_rejection: bool) -> Option<Rejection> {
     let parsed = serde_json::from_str::<Value>(body).unwrap_or_else(|_| Value::String(body.into()));
     let error = parsed.get("error").unwrap_or(&parsed);
-    is_context_error(error) || is_context_error(&parsed)
+    if has_context_code(error) || has_context_code(&parsed) {
+        return Some(Rejection::Context(reported_context(body)));
+    }
+    let parameter = error["param"].as_str().or_else(|| parsed["param"].as_str());
+    if client_rejection {
+        if has_output_code(error) {
+            return Some(Rejection::Output(output_rejection(error, body).flatten()));
+        }
+        match parameter {
+            Some("tool_choice") => return Some(Rejection::ToolChoice),
+            Some(parameter) if is_effort_parameter(parameter) => {
+                return is_effort_rejection(error).then_some(Rejection::Effort);
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(budget) = reported_context(body) {
+        return Some(Rejection::Context(Some(budget)));
+    }
+    if is_context_error(error) || is_context_error(&parsed) {
+        return Some(Rejection::Context(None));
+    }
+    if client_rejection {
+        match parameter {
+            Some("max_tokens" | "max_completion_tokens" | "max_output_tokens") => {
+                return output_rejection(error, body).map(Rejection::Output);
+            }
+            None => {
+                if let Some(limit) = rejected_output_limit(body) {
+                    return Some(Rejection::Output(limit));
+                }
+                if rejects_tool_choice(body) {
+                    return Some(Rejection::ToolChoice);
+                }
+            }
+            _ => {}
+        }
+        if is_effort_rejection(error) {
+            return Some(Rejection::Effort);
+        }
+    }
+    None
+}
+
+fn has_code(error: &Value, codes: &[&str]) -> bool {
+    ["type", "code", "error_type"]
+        .iter()
+        .filter_map(|field| error[field].as_str())
+        .any(|code| codes.contains(&code))
+}
+
+fn has_context_code(error: &Value) -> bool {
+    error["code"].as_u64() == Some(3059)
+        || has_code(
+            error,
+            &[
+                "context_length_exceeded",
+                "context_window_exceeded",
+                "model_context_window_exceeded",
+                "exceed_context_size_error",
+                "max_context_length_exceeded",
+                "invalid_request_prompt_too_long",
+            ],
+        )
+}
+
+fn has_output_code(error: &Value) -> bool {
+    has_code(
+        error,
+        &["output_token_limit_exceeded", "max_tokens_exceeded"],
+    )
+}
+
+fn output_rejection(error: &Value, body: &str) -> Option<Option<u32>> {
+    if has_output_code(error)
+        || has_code(error, &["less_than", "less_than_equal", "value_too_large"])
+    {
+        let limit = error["limit"]
+            .as_u64()
+            .or_else(|| error["ctx"]["le"].as_u64())
+            .or_else(|| error["ctx"]["lt"].as_u64()?.checked_sub(1))
+            .and_then(|limit| u32::try_from(limit).ok());
+        return Some(limit.or_else(|| rejected_output_limit(body).flatten()));
+    }
+    rejected_output_limit(body)
 }
 
 fn is_context_error(error: &Value) -> bool {
-    if error["code"].as_u64() == Some(3059)
-        || ["type", "code", "error_type"].iter().any(|field| {
-            matches!(
-                error[field].as_str(),
-                Some(
-                    "context_length_exceeded"
-                        | "context_window_exceeded"
-                        | "model_context_window_exceeded"
-                        | "exceed_context_size_error"
-                        | "max_context_length_exceeded"
-                        | "invalid_request_prompt_too_long"
-                )
-            )
-        })
-    {
-        return true;
-    }
-
-    let message = error
-        .as_str()
-        .or_else(|| error["message"].as_str())
-        .or_else(|| error["detail"].as_str());
-    message.is_some_and(is_context_message)
+    has_context_code(error)
+        || (error
+            .as_str()
+            .or_else(|| error["message"].as_str())
+            .or_else(|| error["detail"].as_str())
+            .is_some_and(is_context_message))
         || error["metadata"]["raw"]
             .as_str()
             .is_some_and(is_context_message)
@@ -605,6 +689,7 @@ fn is_context_message(message: &str) -> bool {
         "context window exceeded",
         "maximum context length is",
         "exceeds the model's maximum context length",
+        "exceeds this model's maximum context length",
         "too large for the model's configured input limit",
         "reduce the length of the messages",
     ]
@@ -646,7 +731,7 @@ fn reported_context(body: &str) -> Option<(u32, Option<u32>)> {
     let error = json
         .as_ref()
         .map(|value| value.get("error").unwrap_or(value));
-    if let Some(error) = error.filter(|error| error["type"] == "exceed_context_size_error") {
+    if let Some(error) = error.filter(|error| has_context_code(error)) {
         let number = |name: &str| u32::try_from(error[name].as_u64()?).ok();
         if let Some(window) = number("n_ctx").filter(|&window| window > 0) {
             return Some((window, number("n_prompt_tokens")));
@@ -748,8 +833,33 @@ fn rejected_output_limit(body: &str) -> Option<Option<u32>> {
     .then_some(None)
 }
 
+fn is_effort_parameter(parameter: &str) -> bool {
+    matches!(
+        parameter,
+        "reasoning_effort" | "reasoning" | "reasoning.effort" | "thinking" | "thinking.type"
+    )
+}
+
+fn is_effort_rejection(error: &Value) -> bool {
+    (error["param"].as_str().is_some_and(is_effort_parameter)
+        && has_code(
+            error,
+            &[
+                "unsupported_parameter",
+                "unsupported_value",
+                "unknown_parameter",
+                "invalid_value",
+                "invalid_enum_value",
+            ],
+        ))
+        || error
+            .as_str()
+            .or_else(|| error["message"].as_str())
+            .is_some_and(rejects_effort)
+}
+
 // Matches Macro's parameter/value fallback, scoped to this request.
-pub(super) fn rejects_effort(message: &str) -> bool {
+fn rejects_effort(message: &str) -> bool {
     let message = message.to_ascii_lowercase();
     ["reasoning", "thinking"]
         .iter()
@@ -931,6 +1041,7 @@ impl Sse {
 
 #[derive(Debug)]
 pub(super) enum DecodeError {
+    OutputBudgetExceeded,
     Public(ProviderError),
     InvalidSseJson {
         truncated: bool,
@@ -986,7 +1097,7 @@ impl DecodeError {
                 .is_some_and(|code| code == 429 || (500..600).contains(&code))
         });
         Self::Remote {
-            rejects_effort: rejects_effort(&error.to_string()),
+            rejects_effort: is_effort_rejection(error),
             retryable,
             lm_studio_engine: engine_error.is_some(),
         }
@@ -1014,6 +1125,10 @@ impl DecodeError {
                 ProviderError::Transport(message.into())
             }
             Self::Public(error) => error,
+            Self::OutputBudgetExceeded => ProviderError::Stream {
+                status,
+                message: "Reported output tokens exceed the requested cap",
+            },
             Self::InvalidSseJson { .. } => ProviderError::Invalid("Invalid SSE JSON".into()),
             Self::Remote {
                 retryable: true,
@@ -1228,6 +1343,54 @@ pub(super) mod tests {
         assert!(is_context_message(
             "This model's maximum context length is 4096 tokens. You requested 8192 tokens (5000 in the messages, 3192 in the completion)."
         ));
+    }
+
+    #[test]
+    fn compatible_error_envelopes_use_structured_fields_before_messages(
+    ) -> Result<(), serde_json::Error> {
+        let cases: Vec<Value> = serde_json::from_str(include_str!("fixtures/errors.json"))?;
+        for case in &cases {
+            let body = case["body"].to_string();
+            let expected = match case["class"].as_str().unwrap_or_default() {
+                "context" => Some(Rejection::Context(case["window"].as_u64().map(|window| {
+                    (
+                        window as u32,
+                        case["input"].as_u64().map(|input| input as u32),
+                    )
+                }))),
+                "output" => Some(Rejection::Output(
+                    case["limit"].as_u64().map(|limit| limit as u32),
+                )),
+                "effort" => Some(Rejection::Effort),
+                "tool_choice" => Some(Rejection::ToolChoice),
+                "other" => None,
+                "transient_engine" => {
+                    let error = DecodeError::remote(&case["body"]["error"]);
+                    assert_eq!(
+                        error.public(200, true),
+                        ProviderError::interrupted(LM_STUDIO_ENGINE_INTERRUPTION)
+                    );
+                    continue;
+                }
+                class => panic!("Unknown fixture classification {class}"),
+            };
+            assert_eq!(
+                classify_rejection(&body, true),
+                expected,
+                "{}",
+                case["name"]
+            );
+            if expected == Some(Rejection::Effort) {
+                assert!(matches!(
+                    DecodeError::remote(&case["body"]["error"]),
+                    DecodeError::Remote {
+                        rejects_effort: true,
+                        ..
+                    }
+                ));
+            }
+        }
+        Ok(())
     }
 
     #[test]

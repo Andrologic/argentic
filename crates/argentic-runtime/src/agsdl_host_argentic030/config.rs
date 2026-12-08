@@ -3,13 +3,14 @@ use crate::persistence::{failure, Result};
 use argentic_harness::{
     config::Settings,
     providers::{
-        reasoning_capability, AnthropicMessages, ChatCompletions, HttpClient, ModelName,
-        OpenAiResponses, Provider, ReasoningCapability, ReasoningReplay,
+        reasoning_capability, AnthropicMessages, ChatCompletions, ChatOptions,
+        ChatOutputTokenField, HttpClient, ModelName, OpenAiResponses, Provider,
+        ReasoningCapability, ReasoningReplay,
     },
     tools::ShellNetwork,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, num::NonZeroU32, path::PathBuf, sync::Arc, time::Duration};
 use url::Url;
@@ -56,6 +57,18 @@ struct ProviderConfig {
     model_reasoning_replay: BTreeMap<String, ReasoningReplay>,
     #[serde(skip_serializing_if = "Option::is_none")]
     prompt_cache_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_token_field: Option<ChatOutputTokenField>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temperature: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_p: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    seed: Option<i64>,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    extra_body: Map<String, Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    model_chat_options: BTreeMap<String, ChatOptions>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -100,6 +113,25 @@ impl ProviderConfig {
             .copied()
             .or(self.reasoning_replay)
             .unwrap_or_default()
+    }
+
+    fn chat_options(&self, model: Option<&ModelName>) -> ChatOptions {
+        let mut options = ChatOptions {
+            temperature: self.temperature,
+            top_p: self.top_p,
+            seed: self.seed,
+            extra_body: self.extra_body.clone(),
+        };
+        if let Some(overrides) = model.and_then(|model| {
+            self.model_chat_options
+                .get(configured_model_name(model).as_ref())
+        }) {
+            options.temperature = overrides.temperature.or(options.temperature);
+            options.top_p = overrides.top_p.or(options.top_p);
+            options.seed = overrides.seed.or(options.seed);
+            options.extra_body.extend(overrides.extra_body.clone());
+        }
+        options
     }
 
     fn catalog<'a>(&'a self, provider_id: &'a str) -> &'a str {
@@ -189,6 +221,25 @@ impl ArgenticConfig030 {
                     "Reasoning replay settings require chat-completions",
                 ));
             }
+            if matches!(provider.protocol, Protocol::ChatCompletions) {
+                for options in std::iter::once(&provider.chat_options(None))
+                    .chain(provider.model_chat_options.values())
+                {
+                    options
+                        .validate()
+                        .map_err(|error| config_error(&error.to_string()))?;
+                }
+            } else if provider.output_token_field.is_some()
+                || provider.temperature.is_some()
+                || provider.top_p.is_some()
+                || provider.seed.is_some()
+                || !provider.extra_body.is_empty()
+                || !provider.model_chat_options.is_empty()
+            {
+                return Err(config_error(
+                    "Chat request options require chat-completions",
+                ));
+            }
             if let Some(key) = &provider.prompt_cache_key {
                 if !matches!(provider.protocol, Protocol::OpenAiResponses) {
                     return Err(config_error("promptCacheKey requires openai-responses"));
@@ -239,6 +290,15 @@ impl ArgenticConfig030 {
             {
                 return Err(config_error(
                     "Each modelReasoningReplay entry must name a configured model",
+                ));
+            }
+            if provider
+                .model_chat_options
+                .keys()
+                .any(|model| !seen.contains(model))
+            {
+                return Err(config_error(
+                    "Each modelChatOptions entry must name a configured model",
                 ));
             }
         }
@@ -400,6 +460,9 @@ impl ArgenticConfig030 {
                 let mut client = ChatCompletions::with_http_client(id, endpoint, credential, http)
                     .map_err(map_error)?
                     .with_reasoning_replay(provider.reasoning_replay(model))
+                    .with_output_token_field(provider.output_token_field.unwrap_or_default())
+                    .with_options(provider.chat_options(Some(model)))
+                    .map_err(|error| config_error(&error.to_string()))?
                     .with_attempt_effort_fallback();
                 if let Some(timeout) = idle_timeout {
                     client = client.with_stream_idle_timeout(timeout);
@@ -487,6 +550,46 @@ fn validate_responses_limits(settings: &Settings, pointer: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_options_merge_exact_model_overrides_and_validate_configuration() {
+        let value = json!({"providers":{"local":{
+            "protocol":"chat-completions",
+            "baseUrl":"http://127.0.0.1:8000/v1",
+            "models":["model","model#fast"],
+            "outputTokenField":"max_tokens",
+            "temperature":0.2,"topP":0.7,"seed":32,
+            "extraBody":{"top_k":10,"min_p":0.1},
+            "modelChatOptions":{"model#fast":{"temperature":0,"seed":0,"extraBody":{"top_k":5}}}
+        }}});
+        let config: ArgenticConfig030 = serde_json::from_value(value.clone()).unwrap();
+        config.validate().unwrap();
+        let provider = &config.providers["local"];
+        let baseline = provider.chat_options(Some(&"local/model".parse().unwrap()));
+        assert_eq!(baseline.temperature, Some(0.2));
+        assert_eq!(baseline.seed, Some(32));
+        assert_eq!(baseline.extra_body["top_k"], 10);
+        let fast = provider.chat_options(Some(&"local/model#fast".parse().unwrap()));
+        assert_eq!(fast.temperature, Some(0.0));
+        assert_eq!(fast.seed, Some(0));
+        assert_eq!(fast.top_p, Some(0.7));
+        assert_eq!(fast.extra_body["top_k"], 5);
+        assert_eq!(fast.extra_body["min_p"], 0.1);
+        for (field, invalid_value) in [
+            ("modelChatOptions", json!({"unknown":{"temperature":0}})),
+            ("modelChatOptions", json!({"model":{"topP":3}})),
+            ("extraBody", json!({"stream":false})),
+            ("protocol", json!("openai-responses")),
+        ] {
+            let mut invalid = value.clone();
+            invalid["providers"]["local"][field] = invalid_value;
+            let config: ArgenticConfig030 = serde_json::from_value(invalid).unwrap();
+            assert_eq!(
+                config.validate().unwrap_err().code,
+                "ARGENTIC_PROVIDER_CONFIG"
+            );
+        }
+    }
 
     #[test]
     fn model_reasoning_replay_overrides_the_provider_mode() {
