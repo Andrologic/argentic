@@ -178,6 +178,9 @@ impl HostState {
         request: &EngineStopRequest,
     ) -> Result<persistence::public::PublicStopState> {
         let stops = self.flow030();
+        stops
+            .supervisors
+            .check_argentic_stop(&request.system_start_id)?;
         if !stops.supervisors.is_registered(&request.system_start_id)? {
             crate::agsdl_host_stop030::require_unquarantined(pool, &request.system_start_id)
                 .await?;
@@ -255,6 +258,7 @@ impl HostState {
         tasks: &StreamTasks,
         system: &str,
     ) -> Result<persistence::public::PublicStopState> {
+        self.flow030().supervisors.check_argentic_stop(system)?;
         let generation = self.native_generation()?;
         let result =
             crate::agsdl_host_stop030::ensure(self.flow030(), pool, tasks, system, &generation)
@@ -486,7 +490,7 @@ impl StartSession<'_> {
     }
     /// Fence a retained run that could not attach to its native owner.
     pub async fn interrupt_run(&self, pool: &SqlitePool, system: &str) -> Result<()> {
-        flow::interrupt_run030(pool, system).await
+        flow::interrupt_run030(pool, system, false).await
     }
 }
 /// Prepare the runtime publication journal and fence previous owners at startup.

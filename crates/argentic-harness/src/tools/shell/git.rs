@@ -1,6 +1,6 @@
 //! A Git baseline can only contain files admitted to this call's snapshot.
 use super::{super::check_cancel, workspace::Snapshot};
-use crate::config::ShellSettings;
+use crate::{config::ShellSettings, tools::WorkResources};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs,
@@ -58,6 +58,7 @@ impl Baselines {
         snapshot: &Snapshot,
         limits: &ShellSettings,
         cancel: &CancellationToken,
+        resources: &WorkResources,
     ) -> io::Result<PathBuf> {
         let path = snapshot.path();
         let local = path.join(".git");
@@ -99,7 +100,7 @@ impl Baselines {
                     return Err(over_budget());
                 }
                 if let Some(baseline) = self.0.get_mut(&root) {
-                    baseline.update(path, files, unique, limits, cancel, false)?;
+                    baseline.update(path, files, unique, limits, cancel, resources, false)?;
                 } else {
                     let parent = path
                         .parent()
@@ -112,7 +113,7 @@ impl Baselines {
                         head: String::new(),
                         budget,
                     };
-                    baseline.update(path, files, unique, limits, cancel, true)?;
+                    baseline.update(path, files, unique, limits, cancel, resources, true)?;
                     self.0.insert(root, baseline);
                 }
             }
@@ -133,6 +134,7 @@ impl Baselines {
 }
 
 impl Baseline {
+    #[allow(clippy::too_many_arguments)]
     fn update(
         &mut self,
         stage: &Path,
@@ -140,12 +142,14 @@ impl Baseline {
         unique: HashMap<Fingerprint, (&PathBuf, u64)>,
         limits: &ShellSettings,
         cancel: &CancellationToken,
+        resources: &WorkResources,
         initial: bool,
     ) -> io::Result<()> {
         let git = Git {
             dir: self.dir.path(),
             stage,
             cancel,
+            resources,
             deadline: Instant::now() + SETUP_TIMEOUT,
         };
         if initial {
@@ -355,6 +359,7 @@ struct Git<'a> {
     dir: &'a Path,
     stage: &'a Path,
     cancel: &'a CancellationToken,
+    resources: &'a WorkResources,
     deadline: Instant,
 }
 
@@ -369,7 +374,8 @@ impl Git<'_> {
         let mut stdout = tempfile::tempfile_in(self.dir)?;
         stdin.write_all(input)?;
         stdin.rewind()?;
-        let mut git = Command::new(GIT)
+        let mut command = Command::new(GIT);
+        command
             .current_dir(self.stage)
             .env_clear()
             .env("HOME", "/dev/null")
@@ -387,8 +393,14 @@ impl Git<'_> {
             .args(args)
             .stdin(stdin)
             .stdout(Stdio::from(stdout.try_clone()?))
-            .stderr(Stdio::null())
-            .spawn()?;
+            .stderr(Stdio::null());
+        let (mut git, leaf) = match self.resources.group.get() {
+            Some(group) => {
+                let leaf = group.leaf(self.resources)?;
+                (group.spawn(&leaf, &mut command)?, Some(leaf))
+            }
+            None => (command.spawn()?, None),
+        };
         let status = loop {
             let result = check_cancel(self.cancel).and_then(|()| {
                 if Instant::now() >= self.deadline {
@@ -407,7 +419,9 @@ impl Git<'_> {
                 }
             }
         };
+        let resource = leaf.map(|mut leaf| leaf.check(self.resources)).transpose();
         if !status.success() {
+            resource?;
             return Err(io::Error::other(format!(
                 "Git {} failed ({status})",
                 args[0]

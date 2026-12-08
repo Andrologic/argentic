@@ -11,7 +11,7 @@ use crate::{
 };
 use argentic_harness::{
     config::Settings,
-    tools::{linux_mcp, Registry},
+    tools::{linux_mcp, Registry, ResourceError, WorkResources},
 };
 use serde_json::{json, Value};
 use std::{path::Path, sync::Arc};
@@ -20,6 +20,7 @@ use tokio_util::sync::CancellationToken;
 pub(crate) struct Launcher {
     pub registry: Arc<Registry>,
     pub settings: Settings,
+    pub resources: Arc<WorkResources>,
 }
 
 pub(crate) type PolicyGuards = (HostPolicyLease, ProjectPolicyLease);
@@ -95,9 +96,18 @@ impl Launcher {
             let context = context.clone();
             let capture = capture.clone();
             let name = name.clone();
-            tokio::task::spawn_blocking(move || stage_linux_mcp_assets(&context, &capture, &name))
-                .await
-                .map_err(|_| CallError::transport("Cannot stage retained MCP assets"))??
+            let resources = self.resources.clone();
+            tokio::task::spawn_blocking(move || {
+                let parent = resources.staging_path().map_err(|error| {
+                    CallError::new(
+                        ResourceError::WorkResourceUnavailable.code(),
+                        error.to_string(),
+                    )
+                })?;
+                stage_linux_mcp_assets(&context, &capture, &name, parent)
+            })
+            .await
+            .map_err(|_| CallError::transport("Cannot stage retained MCP assets"))??
         };
         let assets = assets.map(|(directory, root)| {
             let translate = |path: &Path| {
@@ -169,7 +179,11 @@ impl Launcher {
                 },
             )
             .await
-            .map_err(|message| CallError::new("MCP_SANDBOX_UNAVAILABLE", message))?;
+            .map_err(|message| {
+                let code = ResourceError::from_message(&message)
+                    .map_or("MCP_SANDBOX_UNAVAILABLE", ResourceError::code);
+                CallError::new(code, message)
+            })?;
         raw_mcp::start_linux_stdio(
             process,
             captured.document_name,
@@ -178,5 +192,6 @@ impl Launcher {
             policy_digest,
             read_scope_at_launch,
         )
+        .await
     }
 }

@@ -35,7 +35,7 @@ use argentic_harness::{
     policy::{Action, Effect, Zone},
     providers::{HttpClient, Message, ModelName, RunRequestBudget},
     r#loop::{Event, Failure, Harness, PlanMode, ToolChoiceCache, Work, WorkPort},
-    tools::Registry,
+    tools::{Registry, WorkResources},
 };
 use futures::future::BoxFuture;
 use serde_json::{json, Value};
@@ -214,7 +214,14 @@ mod tests {
 
 impl ArgenticAdapter030 {
     pub fn new(config: ArgenticConfig030) -> Result<Self> {
-        config.validate()?;
+        let settings = config.validate()?;
+        WorkResources::reap_leftovers(&settings).map_err(|error| {
+            failure(
+                "WORK_RESOURCE_UNAVAILABLE",
+                "/settings/shellCgroupRoot",
+                &error.to_string(),
+            )
+        })?;
         Ok(Self(Arc::new(config)))
     }
 }
@@ -547,9 +554,12 @@ impl Executor {
         let credential = config::screened_credential(api_key.as_deref());
         let protocol = self.config.protocol_label(&model);
         let mut definition = document["agents"][agent].clone();
-        let settings =
+        let mut settings =
             self.config
                 .settings_for_model(&model, &settings(&definition), "harnessSettings")?;
+        let stop_cleanup_ms = self.config.stop_cleanup_ms();
+        let stop_cleanup = std::time::Duration::from_millis(u64::from(stop_cleanup_ms));
+        settings.cap_cancel_grace(stop_cleanup_ms / 2);
         let FlowEffectKind030::Start {
             work: reference,
             step,
@@ -737,27 +747,54 @@ impl Executor {
         let toolbox = self.toolbox(schema, writable, shell)?;
         let mut registry = Registry::with_toolbox(roots, policies.clone(), toolbox)
             .map_err(|_| missing("toolRegistry"))?;
+        let resources = Arc::new(WorkResources::with_reporter(&settings, {
+            let attempt = work.attempt.clone();
+            move |event| {
+                crate::agsdl_host_diagnostics030::report(json!({
+                    "kind": "argentic.workResources",
+                    "identity": attempt.identity(),
+                    "activationId": attempt.work().activation_id,
+                    "resource": event,
+                }));
+            }
+        }));
+        registry = registry.with_work_resources(resources.clone());
         if writable {
             registry = registry.with_publication_journal(Arc::new(publication::Journal::new(
                 &work,
                 cancel.clone(),
             )));
         }
-        #[cfg(all(
-            target_os = "linux",
-            any(target_arch = "aarch64", target_arch = "x86_64")
-        ))]
-        let linux_mcp = definition["mcpServers"].as_array().is_some_and(|servers| {
+        let local_mcp = definition["mcpServers"].as_array().is_some_and(|servers| {
             servers
                 .iter()
                 .filter_map(Value::as_str)
                 .any(|name| document["mcpServers"][name].get("command").is_some())
         });
-        #[cfg(not(all(
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if local_mcp
+            && definition["mcpServers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .any(|name| {
+                    document["mcpServers"][name].get("command").is_some()
+                        && crate::permissions::may_equip_mcp(&work.policy, name).unwrap_or(false)
+                })
+        {
+            resources.admit().map_err(|error| {
+                failure(
+                    argentic_harness::tools::ResourceError::WorkResourceUnavailable.code(),
+                    "/mcpServers",
+                    &error.to_string(),
+                )
+            })?;
+        }
+        let linux_mcp = cfg!(all(
             target_os = "linux",
             any(target_arch = "aarch64", target_arch = "x86_64")
-        )))]
-        let linux_mcp = false;
+        )) && local_mcp;
         if shell || linux_mcp {
             registry = registry.with_shell_network(self.config.shell_network);
             if let Some(directory) = &self.config.shell_staging_directory {
@@ -829,6 +866,9 @@ impl Executor {
             Vec::new()
         };
         let work_cancel = cancel.child_token();
+        let reapers = work.operator.argentic_reapers();
+        #[cfg(test)]
+        let cleanup_operator = work.operator.clone();
         let overview_policy =
             if prompt::path_effect(&policies, Action::Read, workspace, Zone::Workspace)
                 == Effect::Allow
@@ -855,6 +895,7 @@ impl Executor {
                     .linux_mcp_registry()
                     .map_err(|error| failure("MCP_SANDBOX_UNAVAILABLE", "/mcpServers", &error))?,
                 settings: settings.clone(),
+                resources: resources.clone(),
             })
         } else {
             None
@@ -985,8 +1026,8 @@ impl Executor {
         if let Some(reviewer) = model_reviewer {
             harness = harness.with_hook(reviewer);
         }
-        let report = harness
-            .run(
+        let (report, deadline) = {
+            let run = harness.run(
                 Work {
                     model,
                     reasoning_effort: frozen["modelEffort"].as_str().map(str::to_owned),
@@ -997,24 +1038,97 @@ impl Executor {
                 &port,
                 steer,
                 work_cancel,
-            )
-            .await;
-        // The engine joins this owner before routing. Confirm any blocking
-        // tool workers have stopped even if they outlasted the harness's grace.
-        report.physical_end.wait_for_workers().await;
+            );
+            tokio::pin!(run);
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    let deadline = tokio::time::Instant::now() + stop_cleanup;
+                    (run.await, Some(deadline))
+                }
+                report = &mut run => (report, None),
+            }
+        };
+        // Provider usage is final once the run returns; record it before reaping.
         let journal = port.usage_journal();
         if let Some(usage) = report.usage {
             journal.work(usage);
         }
         journal.finish(usage_writer, &cancel).await;
-        self.host
-            .report_argentic_publication(port.attempt(), &report);
-        let publication = report.publication_summary();
-        drop(harness);
-        let cleanup = match Arc::try_unwrap(tools) {
-            Ok(tools) => tools.close().await,
-            Err(_) => Err(missing("toolRegistry")),
+        let attempt = port.attempt().clone();
+        let context = self.host.clone();
+        let cleanup_attempt = attempt.clone();
+        let overdue = Arc::new(AtomicBool::new(false));
+        let timed_out = overdue.clone();
+        let retire_resources = Arc::downgrade(&resources);
+        let mut cleanup = reapers.spawn(async move {
+            let ((), mcp_end) = tokio::join!(
+                async {
+                    #[cfg(test)]
+                    cleanup_operator
+                        .test_yield("argentic.cleanup.workers")
+                        .await;
+                    report.physical_end.wait_for_workers().await;
+                    context.report_argentic_publication(&cleanup_attempt, &report);
+                },
+                tools.close(),
+            );
+            // Work staging and synthetic Git caches may block on deletion.
+            let registry_end =
+                tokio::task::spawn_blocking(move || drop((harness, tools, resources)))
+                    .await
+                    .map_err(|_| missing("toolRegistry"));
+            let outcome = registry_end.and(mcp_end);
+            if timed_out.load(std::sync::atomic::Ordering::Acquire) {
+                crate::agsdl_host_diagnostics030::report(json!({
+                    "kind": "argentic.stopReaperFinished",
+                    "identity": cleanup_attempt.identity(),
+                    "activationId": cleanup_attempt.work().activation_id,
+                    "joined": outcome.is_ok(),
+                }));
+            }
+            (report, outcome)
+        });
+        // A normally completed run can take as long as it needs to reap.
+        // Keep listening for Stop during that wait.
+        let (joined, stopping) = if let Some(deadline) = deadline {
+            (tokio::time::timeout_at(deadline, &mut cleanup).await, true)
+        } else {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => (tokio::time::timeout(stop_cleanup, &mut cleanup).await, true),
+                result = &mut cleanup => (Ok(result), false),
+            }
         };
+        let (report, cleanup) = match joined {
+            Ok(result) => result.map_err(|error| {
+                if stopping {
+                    stop_uncertain()
+                } else {
+                    failure(
+                        "ARGENTIC_WORK_FAILED",
+                        "work",
+                        &format!("Argentic cleanup failed: {error}"),
+                    )
+                }
+            })?,
+            Err(_) => {
+                overdue.store(true, std::sync::atomic::Ordering::Release);
+                reapers.spawn_blocking(move || {
+                    if let Some(resources) = retire_resources.upgrade() {
+                        resources.kill();
+                    }
+                });
+                crate::agsdl_host_diagnostics030::report(json!({
+                    "kind": "argentic.stopCleanupDeadline",
+                    "identity": attempt.identity(),
+                    "activationId": attempt.work().activation_id,
+                    "deadlineMs": stop_cleanup_ms,
+                }));
+                return Err(stop_uncertain());
+            }
+        };
+        let publication = report.publication_summary();
         if checkpoint_enabled
             && cleanup.is_ok()
             && report.outcome.is_ok()
@@ -1061,6 +1175,14 @@ impl Executor {
             Err(error) => Err(failure("ARGENTIC_WORK_FAILED", "work", &error.to_string())),
         }
     }
+}
+
+fn stop_uncertain() -> crate::persistence::dto::EngineFailure {
+    failure(
+        crate::engine::runtime::ARGENTIC_STOP_CLEANUP_UNCERTAIN,
+        "work",
+        "Argentic could not confirm physical cleanup within the Stop budget",
+    )
 }
 
 fn provider_failure(

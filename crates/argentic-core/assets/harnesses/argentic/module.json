@@ -122,6 +122,10 @@
         "type": "integer"
       },
       "shellGit": { "type": "boolean", "description": "Enable the synthetic Git baseline for Linux checkouts. Defaults to true. A lower layer cannot re-enable it." },
+      "shellWorkMemoryMiB": { "type": "integer", "description": "Hard Linux cgroup memory limit in MiB for one work. Minimum 1 MiB." },
+      "shellWorkPids": { "type": "integer", "description": "Hard Linux cgroup PID and thread limit for one work. Minimum 1." },
+      "shellWorkCpuPercent": { "type": "integer", "description": "Linux cgroup CPU ceiling, with 100 equal to one logical CPU. Range 1 to 10000." },
+      "shellWorkStageMiB": { "type": "integer", "description": "Total staging capacity in MiB reserved by one work. Minimum 1 MiB." },
       "forceSubmissionOnCorrection": {
         "type": "boolean",
         "description": "Force the result tool by name after a missing required submission. Defaults to true. If the provider rejects the named choice, Argentic retries with required (any for Anthropic Messages) and only the result tool. If the provider rejects that form, Argentic disables forced choice for the rest of the attempt and restores all tools. Argentic uses automatic tool selection on requests that deliver steering and on Anthropic Messages requests with manual extended thinking."

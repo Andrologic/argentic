@@ -256,6 +256,13 @@ impl RuntimeRegistry030 {
         })
     }
 
+    pub(crate) fn check_argentic_stop(&self, system: &str) -> Result<()> {
+        match self.outcome(system) {
+            Some(Err(error)) if error.code == super::ARGENTIC_STOP_CLEANUP_UNCERTAIN => Err(error),
+            _ => Ok(()),
+        }
+    }
+
     pub(crate) fn outcome(&self, system: &str) -> Option<Result<()>> {
         match self.handles.lock().ok()?.get(system)? {
             SupervisorHandle030::Active(handle) => handle.reservation_error.clone().map(Err),
@@ -334,8 +341,9 @@ pub(crate) fn spawn_supervisor030(
             &task_cancel,
         )
         .await;
-        if outcome.is_err() {
-            if let Err(error) = flow::interrupt_run030(&pool, &system).await {
+        if let Err(error) = &outcome {
+            let quarantine = error.code == super::ARGENTIC_STOP_CLEANUP_UNCERTAIN;
+            if let Err(error) = flow::interrupt_run030(&pool, &system, quarantine).await {
                 tracing::error!("Failed to mark interrupted execution: {}", error.message);
             }
         }

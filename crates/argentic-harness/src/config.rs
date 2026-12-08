@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, sync::LazyLock};
+use std::{collections::BTreeMap, path::PathBuf, sync::LazyLock};
 
 use serde_json::Value;
 
@@ -18,6 +18,9 @@ pub struct Settings {
     pub(crate) force_submission_on_correction: bool,
     pub(crate) recover_textual_tool_calls: bool,
     shell_excludes: Vec<String>,
+    cgroup_root: Option<PathBuf>,
+    staging_volumes: Option<PathBuf>,
+    require_cgroup: bool,
     #[cfg(all(
         target_os = "linux",
         any(target_arch = "aarch64", target_arch = "x86_64")
@@ -67,6 +70,10 @@ const DEFAULTS: &[(&str, u32)] = &[
     ("shellScratchMiB", 2048),
     ("shellFileMiB", 512),
     ("shellTmpMiB", 64),
+    ("shellWorkMemoryMiB", 2048),
+    ("shellWorkPids", 512),
+    ("shellWorkCpuPercent", 200),
+    ("shellWorkStageMiB", 16_384),
 ];
 
 const SHELL_EXCLUDES: &[&str] = &[
@@ -128,6 +135,9 @@ impl Default for Settings {
                 .iter()
                 .map(|pattern| (*pattern).into())
                 .collect(),
+            cgroup_root: None,
+            staging_volumes: None,
+            require_cgroup: false,
             #[cfg(all(
                 target_os = "linux",
                 any(target_arch = "aarch64", target_arch = "x86_64")
@@ -171,6 +181,30 @@ impl Settings {
                 .map_err(|e| format!("{layer:?}: {e}"))?;
             if let Some(enabled) = data["recoverTextualToolCalls"].as_bool() {
                 settings.recover_textual_tool_calls = enabled;
+            }
+            if layer != Layer::Host
+                && (data.get("shellCgroupRoot").is_some()
+                    || data.get("shellStagingVolumes").is_some()
+                    || data.get("shellRequireCgroup").is_some())
+            {
+                return Err(format!(
+                    "{layer:?}: cgroup delegation and policy are host settings"
+                ));
+            }
+            for (key, slot) in [
+                ("shellCgroupRoot", &mut settings.cgroup_root),
+                ("shellStagingVolumes", &mut settings.staging_volumes),
+            ] {
+                if let Some(path) = data[key].as_str() {
+                    let path = PathBuf::from(path);
+                    if !path.is_absolute() {
+                        return Err(format!("Host: {key} must be an absolute path"));
+                    }
+                    *slot = Some(path);
+                }
+            }
+            if let Some(required) = data["shellRequireCgroup"].as_bool() {
+                settings.require_cgroup = required;
             }
             if let Some(force) = data["forceSubmissionOnCorrection"].as_bool() {
                 settings.force_submission_on_correction = force;
@@ -241,6 +275,9 @@ impl Settings {
                     if value == 0 && !matches!(key, "cancelGraceMs" | "shellGit") {
                         return Err(format!("{layer:?}: {key} must be positive"));
                     }
+                    if key == "shellWorkCpuPercent" && value > 10_000 {
+                        return Err(format!("{layer:?}: {key} must be at most 10000"));
+                    }
                     if (layer == Layer::Project
                         || (layer == Layer::User && key.starts_with("shell")))
                         && value > inherited
@@ -252,6 +289,33 @@ impl Settings {
             }
         }
         Ok(settings)
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    pub(crate) fn cgroup_root(&self) -> Option<&std::path::Path> {
+        self.cgroup_root.as_deref()
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    pub(crate) fn staging_volumes(&self) -> Option<&std::path::Path> {
+        self.staging_volumes.as_deref()
+    }
+
+    #[cfg(any(
+        all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ),
+        all(target_os = "macos", target_arch = "aarch64")
+    ))]
+    pub(crate) fn require_cgroup(&self) -> bool {
+        self.require_cgroup
     }
 
     pub(crate) fn shell(&self) -> ShellSettings {
@@ -280,6 +344,14 @@ impl Settings {
 
     pub(crate) fn requires_reported_usage(&self) -> bool {
         self.limits["maxTotalTokens"].1 != Layer::Default
+    }
+
+    /// Keep a host-enforced cleanup deadline above the harness grace period.
+    pub fn cap_cancel_grace(&mut self, max_ms: u32) {
+        let (grace, _) = self.limits["cancelGraceMs"];
+        if grace > max_ms {
+            self.limits.insert("cancelGraceMs", (max_ms, Layer::Host));
+        }
     }
 
     pub(crate) fn limit(&self, key: &'static str) -> u32 {

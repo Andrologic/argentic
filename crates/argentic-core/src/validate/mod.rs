@@ -16,7 +16,7 @@ use super::{
     exact::{
         quote, quote_to,
         scan::array_index,
-        values::{compare_decimals, decimal_v030, is_integer_number, Num},
+        values::{compare_decimals, compare_numbers, decimal_v030, is_integer_number, Num},
         Object, Value,
     },
     graph::{
@@ -3479,8 +3479,54 @@ impl<'a, 'r> Checker<'a, 'r> {
                             &budget,
                             &mut |at, make| self.report.value_problem("HARNESS_SETTINGS", at, make),
                         )?;
+                        if harness == "argentic" {
+                            self.check_argentic_resource_limits(settings_value, &at)?;
+                        }
                     }
                 }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_argentic_resource_limits(
+        &mut self,
+        settings: &Value,
+        at: &[PointerPart],
+    ) -> Result<(), Internal> {
+        // AgSDL value schemas omit numeric range keywords. The bundled
+        // module describes these bounds, which mirror the harness schema.
+        let Some(settings) = settings.as_object() else {
+            return Ok(());
+        };
+        for (name, maximum) in [
+            ("shellWorkMemoryMiB", None),
+            ("shellWorkPids", None),
+            ("shellWorkCpuPercent", Some(10_000)),
+            ("shellWorkStageMiB", None),
+        ] {
+            let Some(number) = settings.get(name).and_then(Value::as_number) else {
+                continue;
+            };
+            let at = with(at, [key(name)]);
+            self.report
+                .budget
+                .work(number.raw().len().div_ceil(8), &path_pointer(&at))?;
+            let number = Num::Token(number);
+            if !is_integer_number(number) {
+                continue;
+            }
+            if compare_numbers(number, Num::Host(1)) == Ordering::Less {
+                self.report
+                    .error("HARNESS_SETTINGS", &at, "expected at least 1".into());
+            } else if let Some(maximum) = maximum
+                .filter(|&maximum| compare_numbers(number, Num::Host(maximum)) == Ordering::Greater)
+            {
+                self.report.error(
+                    "HARNESS_SETTINGS",
+                    &at,
+                    format!("expected at most {maximum}"),
+                );
             }
         }
         Ok(())

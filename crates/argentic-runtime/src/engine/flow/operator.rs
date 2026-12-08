@@ -272,6 +272,10 @@ pub struct AgentOperator030 {
 }
 
 impl AgentOperator030 {
+    pub(crate) fn argentic_reapers(&self) -> tokio_util::task::TaskTracker {
+        self.host.flow030().argentic_reapers.clone()
+    }
+
     pub(crate) fn work_store(&self) -> sqlx::SqlitePool {
         self.pool.clone()
     }

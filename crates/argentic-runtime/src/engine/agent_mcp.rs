@@ -179,6 +179,10 @@ enum Dispatch {
     },
     BudgetExpired(Value),
     StdioRetired(&'static str),
+    ResourceLimit(
+        argentic_harness::tools::ResourceError,
+        Option<argentic_harness::tools::ResourceEvent>,
+    ),
 }
 
 struct UpstreamSession {
@@ -441,8 +445,13 @@ impl Equipment {
                     .await
                 {
                     Ok(listed) => listed,
-                    Err(_) if linux => {
+                    Err(error) if linux => {
                         session.retire_wire();
+                        if argentic_harness::tools::ResourceError::from_message(&error.detail)
+                            .is_some()
+                        {
+                            return Err(transport_error(error));
+                        }
                         continue;
                     }
                     Err(error) => return Err(transport_error(error)),
@@ -606,12 +615,23 @@ impl Equipment {
         &self.state.stop
     }
 
-    pub(crate) async fn close(mut self) -> Result<()> {
+    pub(crate) async fn stop_sessions(&self) -> Result<()> {
         self.state.stop.cancel();
         let mut uncertain = false;
         for upstream in self.state.upstreams.values() {
             uncertain |= upstream.session.lock().await.shutdown().await;
         }
+        if uncertain || self.state.termination_uncertain.load(Ordering::Relaxed) {
+            return Err(mcp_error(
+                "MCP_TERMINATION_UNCERTAIN",
+                "Agent MCP tool termination could not be confirmed",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn close(mut self) -> Result<()> {
+        let result = self.stop_sessions().await;
         if let Some(mut server) = self.server.take() {
             if tokio::time::timeout(Duration::from_secs(5), &mut server)
                 .await
@@ -621,13 +641,7 @@ impl Equipment {
                 let _ = server.await;
             }
         }
-        if uncertain || self.state.termination_uncertain.load(Ordering::Relaxed) {
-            return Err(mcp_error(
-                "MCP_TERMINATION_UNCERTAIN",
-                "Agent MCP tool termination could not be confirmed",
-            ));
-        }
-        Ok(())
+        result
     }
 }
 
@@ -760,6 +774,10 @@ impl Bridge {
         let sent = wire
             .dispatch_tool(tool, args, control, deadline, preparation)
             .await;
+        if let Some((error, limits)) = wire.resource_error() {
+            session.retire_wire();
+            return Ok(Dispatch::ResourceLimit(error, limits));
+        }
         if sent.is_err() && !wire.tool_in_flight() {
             if let Some(intent) = &intent {
                 let cleanup_deadline =
@@ -1136,6 +1154,9 @@ impl Bridge {
             return Some(match dispatch {
                 Dispatch::BudgetExpired(error) => error,
                 Dispatch::StdioRetired(message) => self.retirement_result(session, message).await,
+                Dispatch::ResourceLimit(error, limits) => {
+                    self.resource_retirement(session, error, limits).await
+                }
                 Dispatch::HandedOff { .. } => unreachable!(),
             });
         };
@@ -1189,6 +1210,10 @@ impl Bridge {
             any(target_arch = "aarch64", target_arch = "x86_64")
         ))]
         drop(network);
+        if let Some((error, limits)) = wire.resource_error() {
+            session.retire_wire();
+            return Some(self.resource_retirement(session, error, limits).await);
+        }
         if exhausted.is_cancelled() {
             session.retire_wire();
             return Some(
@@ -1244,6 +1269,18 @@ impl Bridge {
         } else {
             mcp_tool_error(message)
         }
+    }
+
+    async fn resource_retirement(
+        &self,
+        session: &mut UpstreamSession,
+        error: argentic_harness::tools::ResourceError,
+        limits: Option<argentic_harness::tools::ResourceEvent>,
+    ) -> Value {
+        let mut reply = self.retirement_result(session, &error.to_string()).await;
+        reply["code"] = json!(error.code());
+        reply["workResources"] = json!(limits);
+        reply
     }
 }
 
@@ -1364,6 +1401,9 @@ fn transport_error(
 ) -> crate::persistence::dto::EngineFailure {
     // Only the transport's fixed deadline messages are safe to publish.
     let detail = error.detail.as_str();
+    if let Some(resource) = argentic_harness::tools::ResourceError::from_message(detail) {
+        return mcp_error(resource.code(), &resource.to_string());
+    }
     if error.code == "MCP_SANDBOX_UNAVAILABLE" {
         tracing::debug!(detail, "Local MCP sandbox startup failed");
         return mcp_error(&error.code, "Cannot start the local MCP sandbox");

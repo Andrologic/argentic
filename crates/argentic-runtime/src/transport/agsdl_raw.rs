@@ -402,7 +402,7 @@ enum StdioProcess {
         target_os = "linux",
         any(target_arch = "aarch64", target_arch = "x86_64")
     ))]
-    Linux(argentic_harness::tools::linux_mcp::Process),
+    Linux(Box<argentic_harness::tools::linux_mcp::Process>),
 }
 
 enum Wire {
@@ -665,7 +665,7 @@ fn stdio_wire(
     target_os = "linux",
     any(target_arch = "aarch64", target_arch = "x86_64")
 ))]
-pub(crate) fn start_linux_stdio(
+pub(crate) async fn start_linux_stdio(
     mut process: argentic_harness::tools::linux_mcp::Process,
     server: String,
     protocol: Protocol,
@@ -681,10 +681,21 @@ pub(crate) fn start_linux_stdio(
             ChildStdout::from_std(stdout)?,
             ChildStderr::from_std(stderr)?,
         ))
-    })()
-    .map_err(|error| CallError::transport(error.to_string()))?;
+    })();
+    let pipes = match pipes {
+        Ok(pipes) => pipes,
+        Err(error) => {
+            process.close().await.map_err(|_| {
+                CallError::new(
+                    "MCP_TERMINATION_UNCERTAIN",
+                    "Local MCP process cleanup could not be confirmed",
+                )
+            })?;
+            return Err(CallError::transport(error.to_string()));
+        }
+    };
     let wire = stdio_wire(
-        StdioProcess::Linux(process),
+        StdioProcess::Linux(Box::new(process)),
         pipes,
         policy_digest,
         "argentic-linux-bwrap-seccomp-landlock".into(),
@@ -725,6 +736,26 @@ async fn discovery<T>(
 }
 
 impl Session {
+    pub(crate) fn resource_error(
+        &mut self,
+    ) -> Option<(
+        argentic_harness::tools::ResourceError,
+        Option<argentic_harness::tools::ResourceEvent>,
+    )> {
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ))]
+        if let Wire::Stdio {
+            process: StdioProcess::Linux(process),
+            ..
+        } = &mut self.wire
+        {
+            return Some((process.resource_error()?, process.resource_limits()));
+        }
+        None
+    }
+
     fn new(server: String, protocol: Protocol, secret_values: Vec<String>, wire: Wire) -> Self {
         Self {
             server,
@@ -1290,8 +1321,15 @@ impl Session {
         control: &Control,
     ) -> Result<String> {
         let (id, message) = self.rpc_request(method, params)?;
-        self.send(&message, control).await?;
-        self.receive_rpc(&id, method, host, identity, control).await
+        let result = async {
+            self.send(&message, control).await?;
+            self.receive_rpc(&id, method, host, identity, control).await
+        }
+        .await;
+        if let Some((error, _)) = self.resource_error() {
+            return Err(CallError::new(error.code(), error.to_string()));
+        }
+        result
     }
 
     fn rpc_request(&mut self, method: &str, params: &str) -> Result<(String, String)> {
