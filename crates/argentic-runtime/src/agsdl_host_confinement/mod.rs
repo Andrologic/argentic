@@ -40,6 +40,8 @@ pub(crate) struct SandboxPolicy {
     policy_digest: String,
     profile: String,
     profile_digest: String,
+    #[cfg(target_os = "linux")]
+    write_scopes: Vec<PathScope>,
 }
 
 impl SandboxPolicy {
@@ -82,6 +84,21 @@ impl SandboxPolicy {
             policy_digest,
             profile,
             profile_digest,
+            #[cfg(target_os = "linux")]
+            write_scopes: ceilings
+                .iter()
+                .flat_map(|ceiling| ceiling.write.allow.clone())
+                .collect(),
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn overlaps_write_scope(&self, directory: &Path) -> bool {
+        self.write_scopes.iter().any(|scope| {
+            let path = match scope {
+                PathScope::Subtree(path) | PathScope::Literal(path) => path,
+            };
+            directory.starts_with(path) || path.starts_with(directory)
         })
     }
 

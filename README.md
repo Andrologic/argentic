@@ -36,7 +36,7 @@ Utilisez les identifiants renvoyés par `start` pour consulter ou traiter l’ap
 
 ## Intégrer Argentic en Rust
 
-Ajoutez le runtime comme dépendance Cargo. `standalone::Host::open` prend les chemins des données privées, de l’espace de travail, du document et de la politique, ainsi que le SHA-256 de la politique approuvée. Appelez `preflight` puis `start` avec l’entrée du workflow. Terminez par `shutdown` puis `close`. Une intégration qui gère déjà son propre stockage peut utiliser `Engine`. [Exemple Rust](crates/argentic-runtime/HOST.md#integrating-from-rust)
+Ajoutez le runtime comme dépendance Cargo. Passez à `standalone::HostOptions::new` les chemins des données privées, de l’espace de travail, du document et de la politique, ainsi que le SHA-256 de la politique approuvée. Ouvrez l’hôte avec `Host::open_with_options`, puis appelez `preflight` et `start` avec l’entrée du workflow. Terminez par `shutdown` puis `close`. Une intégration qui gère déjà son propre stockage peut utiliser `Engine`. [Exemple Rust](crates/argentic-runtime/HOST.md#integrating-from-rust)
 
 Pour lancer un agent avec un modèle local ou hébergé, suivez le guide du harness. Les choix de configuration, le confinement des outils et les mesures d’évaluation sont documentés dans le dépôt. [Démarrage du harness](crates/argentic-harness/README.md) · [Documentation](docs/)
 

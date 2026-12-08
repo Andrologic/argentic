@@ -201,8 +201,16 @@ impl Fixture {
         Self::new_with_project(raw, memory, None).await
     }
     async fn new_with_project(raw: &str, memory: bool, project: Option<&std::path::Path>) -> Self {
+        Self::new_in(raw, memory, project, tempfile::tempdir().unwrap()).await
+    }
+
+    async fn new_in(
+        raw: &str,
+        memory: bool,
+        project: Option<&std::path::Path>,
+        temp: tempfile::TempDir,
+    ) -> Self {
         let fixture = argentic_core::durable_json::value(raw).unwrap();
-        let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let workspace = root.join("workspace");
         let metadata = root.join("metadata");
@@ -454,7 +462,7 @@ impl crate::engine::calls::executor::CallTransport030 for CallTransport {
         _capture: StartCapture030,
         attempt: crate::engine::calls::CallAttempt030,
         control: crate::engine::calls::native::Control,
-        _admit_tool: crate::engine::calls::native::raw_mcp::ToolAdmission,
+        _recovery: crate::engine::calls::executor::CallRecovery,
     ) -> crate::engine::calls::native::Result<
         BoxFuture<'static, Result<crate::persistence::call_protocol030::CallEnd030>>,
     > {
@@ -1640,6 +1648,9 @@ async fn check_agsdl040_published_runs() {
                     matches!(differences.as_slice(), [message] if message.starts_with("messages:")),
                     "{differences:?}"
                 );
+                // AgSDL v0.4.0 spec/flow.md, Default messages: an agent's
+                // text travels as resources.text. Only instructions become
+                // the prompt. Adapt the three pinned fixtures accordingly.
                 let message = expected["messages"][0].as_object_mut().unwrap();
                 let text = message.remove("prompt").unwrap();
                 message.insert("resources".into(), json!({"text":text}));

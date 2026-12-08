@@ -57,6 +57,10 @@ pub enum PublicStopState {
         #[serde(rename = "requestId")]
         request_id: String,
     },
+    OperatorAttested {
+        #[serde(rename = "requestId")]
+        request_id: String,
+    },
 }
 impl From<EngineStopState> for PublicStopState {
     fn from(s: EngineStopState) -> Self {
