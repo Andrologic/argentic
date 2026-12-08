@@ -136,6 +136,8 @@
       "shellFileMiB": { "type": "integer", "minimum": 1, "description": "Maximum MiB per file created by the sandbox process." },
       "shellTmpMiB": { "type": "integer", "minimum": 1, "description": "Maximum MiB for private temporary storage." },
       "shellExcludes": { "type": "array", "items": { "type": "string" }, "description": "Additional shell staging exclusion patterns in gitignore syntax." },
+      "shellToolchainMounts": { "type": "array", "items": { "type": "string" }, "description": "Host-only absolute Linux toolchain paths to mount read-only." },
+      "shellToolchainPath": { "type": "array", "items": { "type": "string" }, "description": "Host-only absolute directories to prepend to PATH using the Linux runtime and toolchain mounts." },
       "forceSubmissionOnCorrection": {
         "type": "boolean",
         "description": "Force the result tool by name after a missing required submission. Defaults to true. If the provider rejects the named choice, Argentic retries with required (any for Anthropic Messages) and only the result tool. If the provider rejects that form, Argentic disables forced choice for the rest of the attempt and restores all tools. Argentic uses automatic tool selection on requests that deliver steering and on Anthropic Messages requests with manual extended thinking."

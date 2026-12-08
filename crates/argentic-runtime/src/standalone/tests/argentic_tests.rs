@@ -4535,6 +4535,13 @@ async fn shell_executes_and_stop_reaps_the_namespace_before_physical_end() {
     let mut config = config(&server.base_url, None);
     config["shellStagingDirectory"] = json!(staging);
     config["shellNetwork"] = json!("intercept");
+    let tools = tempfile::tempdir_in("/var/tmp").unwrap();
+    let probe = tools.path().join("argentic-host-toolchain-probe");
+    std::fs::write(&probe, "#!/bin/bash\necho host-toolchain\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(probe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    config["settings"]["shellToolchainMounts"] = json!([tools.path()]);
+    config["settings"]["shellToolchainPath"] = json!([tools.path()]);
     let mut policy: Value = serde_json::from_slice(&std::fs::read(&f.policy).unwrap()).unwrap();
     policy["permissions"] = json!("full");
     let bytes = serde_json::to_vec(&policy).unwrap();
@@ -4554,7 +4561,7 @@ async fn shell_executes_and_stop_reaps_the_namespace_before_physical_end() {
     server
         .next()
         .await
-        .tool("shell", json!({"command":"printf sandboxed > output; printf built > /directories/1/build; cat /directories/2/memo; test ! -e /directories/2/private || exit 1; (printf forbidden > /directories/2/write) 2>/dev/null && exit 1; pwd"}));
+        .tool("shell", json!({"command":"argentic-host-toolchain-probe || exit 1; printf sandboxed > output; printf built > /directories/1/build; cat /directories/2/memo; test ! -e /directories/2/private || exit 1; (printf forbidden > /directories/2/write) 2>/dev/null && exit 1; pwd"}));
     tokio::time::timeout(WAIT_FOR, publication.reached())
         .await
         .unwrap();
@@ -4571,6 +4578,7 @@ async fn shell_executes_and_stop_reaps_the_namespace_before_physical_end() {
     let request = server.next().await;
     let messages = request.body["messages"].to_string();
     assert!(messages.contains("Exit status: 0") && messages.contains("/workspace"));
+    assert!(messages.contains("host-toolchain"));
     assert!(
         messages.contains("Shared root is mounted") && !messages.contains("Forbidden root payload")
     );
@@ -4639,7 +4647,9 @@ async fn shell_executes_and_stop_reaps_the_namespace_before_physical_end() {
     request.tool(
         "shell",
         json!({"command":format!(
-            "curl -sS --max-time 30 http://127.0.0.1:{port}/ & wait"
+            r#"setsid bash -c 'trap "" TERM; kill -TERM "$$"; exec 9>detached.lock;
+            flock -x 9 || exit 1; curl -sS --max-time 30 http://127.0.0.1:{port}/;
+            exec sleep 120' & wait"#
         )}),
     );
     let scope = persistence::public030::HumanScope030 {
@@ -4669,6 +4679,16 @@ async fn shell_executes_and_stop_reaps_the_namespace_before_physical_end() {
         .unwrap()
         .unwrap();
     assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 3);
+    let lock = std::fs::read_dir(&staging)
+        .unwrap()
+        .map(|entry| entry.unwrap().path().join("detached.lock"))
+        .find(|path| path.is_file())
+        .expect("detached child opened its witness file before connecting");
+    let witness = std::fs::File::open(lock).unwrap();
+    assert!(matches!(
+        witness.try_lock_shared(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
     host.stop(EngineStopRequest {
         request_id: "stop-shell".into(),
         system_start_id: run.receipt.identity.system_start_id.clone(),
@@ -4678,6 +4698,9 @@ async fn shell_executes_and_stop_reaps_the_namespace_before_physical_end() {
     .unwrap();
     let state = finish(&host, &run).await;
     assert_eq!(state["verdict"], "cancelled", "{state}");
+    witness
+        .try_lock_shared()
+        .expect("detached child survived Stop");
     use tokio::io::AsyncReadExt;
     let mut request = Vec::new();
     tokio::time::timeout(WAIT_FOR, stream.read_to_end(&mut request))

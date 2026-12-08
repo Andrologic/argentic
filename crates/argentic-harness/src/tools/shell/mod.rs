@@ -66,6 +66,12 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+pub(crate) use linux::toolchains::Toolchains as LinuxToolchains;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Arguments {
@@ -89,6 +95,7 @@ pub(super) const RUNTIME_DIRS: &[&str] = &[
     "/usr/lib64",
     "/usr/libexec",
     "/usr/include",
+    "/etc/alternatives",
     "/usr/share/pkgconfig",
     "/usr/share/locale",
     "/usr/share/zoneinfo",
@@ -473,6 +480,16 @@ fn run(
             .unwrap_or_else(std::env::temp_dir)
             .canonicalize()
             .map_err(|error| error.to_string())?;
+        #[cfg(target_os = "linux")]
+        limits
+            .toolchains
+            .check(
+                registry.policy.iter().chain(admission.policy.iter()),
+                registry.roots.iter().map(|root| root.path.as_path()),
+                &parent,
+                cancel,
+            )
+            .map_err(|error| error.to_string())?;
         let in_memory = workspace::memory_filesystem(&parent).map_err(|error| error.to_string())?;
         let mut limits = limits.clone();
         if in_memory {
@@ -599,6 +616,7 @@ fn run(
             limits,
         };
         drop(staging);
+        #[cfg(target_os = "macos")]
         drop(admission);
         let proxy = network
             .then(|| {
@@ -623,6 +641,9 @@ fn run(
                 proxy.as_ref(),
                 args.timeout_ms,
                 cancel,
+                // Hold the policy lease through the Bubblewrap startup gate.
+                #[cfg(target_os = "linux")]
+                || admission,
             )
         });
         drop(proxy);

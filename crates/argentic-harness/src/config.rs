@@ -18,6 +18,11 @@ pub struct Settings {
     pub(crate) force_submission_on_correction: bool,
     pub(crate) recover_textual_tool_calls: bool,
     shell_excludes: Vec<String>,
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    shell_toolchains: crate::tools::LinuxToolchains,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -96,6 +101,11 @@ pub(crate) struct ShellSettings {
     pub file_bytes: u64,
     pub tmp_bytes: u64,
     pub excludes: Vec<String>,
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    pub toolchains: crate::tools::LinuxToolchains,
 }
 
 static SCHEMA: LazyLock<Result<jsonschema::Validator, String>> = LazyLock::new(|| {
@@ -118,6 +128,11 @@ impl Default for Settings {
                 .iter()
                 .map(|pattern| (*pattern).into())
                 .collect(),
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            ))]
+            shell_toolchains: Default::default(),
         }
     }
 }
@@ -187,6 +202,28 @@ impl Settings {
                 crate::tools::ignore::shell_exclusions(&settings.shell_excludes)
                     .map_err(|error| format!("{layer:?}: {error}"))?;
             }
+            if data.get("shellToolchainMounts").is_some()
+                || data.get("shellToolchainPath").is_some()
+            {
+                if layer != Layer::Host {
+                    return Err(format!(
+                        "{layer:?}: shell toolchains require host configuration"
+                    ));
+                }
+                #[cfg(all(
+                    target_os = "linux",
+                    any(target_arch = "aarch64", target_arch = "x86_64")
+                ))]
+                {
+                    settings.shell_toolchains = crate::tools::LinuxToolchains::resolve(data)
+                        .map_err(|error| format!("{layer:?}: {error}"))?;
+                }
+                #[cfg(not(all(
+                    target_os = "linux",
+                    any(target_arch = "aarch64", target_arch = "x86_64")
+                )))]
+                return Err("Shell toolchain settings require Linux x86-64 or ARM64".into());
+            }
             for &(key, default) in DEFAULTS {
                 if let Some(value) = data.get(key) {
                     let value = if key == "shellGit" {
@@ -229,6 +266,11 @@ impl Settings {
             file_bytes: mib("shellFileMiB"),
             tmp_bytes: mib("shellTmpMiB"),
             excludes: self.shell_excludes.clone(),
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            ))]
+            toolchains: self.shell_toolchains.clone(),
         }
     }
 

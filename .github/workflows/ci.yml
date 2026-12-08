@@ -176,7 +176,12 @@ jobs:
       - name: Test argentic-harness
         if: matrix.lane == 'support'
         working-directory: crates/argentic-harness
-        run: cargo test --locked --all-targets
+        run: cargo test --locked --all-targets -- --skip sandbox_compatibility
+
+      - name: Probe Linux sandbox compatibility
+        if: runner.os == 'Linux' && matrix.lane == 'support'
+        working-directory: crates/argentic-harness
+        run: cargo test --locked --lib sandbox_compatibility -- --nocapture
 
       # Timing thresholds are meaningful on controlled runners only; hosted
       # runners report the numbers but still fail on functional errors.
