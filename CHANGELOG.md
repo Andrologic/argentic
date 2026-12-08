@@ -17,8 +17,9 @@
   and `.kube/config`. Matching ignores case at any depth. The template names
   `.env.example` and `.env.sample` and SSH key names ending in `.pub` follow the
   ordinary preset. A matching literal or specific pattern for the same
-  action can override the default. Rules without a pattern and bare
-  wildcards such as `*` and `**` leave it in place. Shell publication discards
+  action can override the default. Rules without a pattern and patterns
+  whose last segment is only wildcards (`**`, `**/*`, `src/**`, `*.*`) leave
+  it in place. Shell publication discards
   changes that require approval and publishes other eligible changes.
 - File tools can read through in-root symlinks after checking their targets.
   Shell stages authorized symlinks and can publish new in-root links.

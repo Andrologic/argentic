@@ -319,7 +319,7 @@ impl Policy {
             for (matcher, decision) in policy.matching_rules(action, &subject) {
                 rule = rule.max(Some(decision));
                 specific |= matches!(matcher, Some(Matcher::Path(glob))
-                    if glob.pattern.is_empty() || !glob.pattern.bytes().all(|byte| byte == b'*'));
+                    if names_specific_files(&glob.pattern));
             }
             let decision =
                 rule.unwrap_or_else(|| policy.default_effect(action, policy.path_zone(path, zone)));
@@ -633,4 +633,12 @@ pub(crate) fn slash_path(path: &Path) -> Option<String> {
             path.to_owned()
         }
     })
+}
+
+/// A wildcard pattern names specific files when its last segment says more
+/// than "any name": `.env`, `.env*` or `*.pem` do, `**`, `**/*`, `*.*` and
+/// `.*` do not. An empty pattern is an exact path.
+fn names_specific_files(pattern: &str) -> bool {
+    let last = pattern.rsplit('/').next().unwrap_or_default();
+    pattern.is_empty() || !last.bytes().all(|byte| matches!(byte, b'*' | b'?' | b'.'))
 }

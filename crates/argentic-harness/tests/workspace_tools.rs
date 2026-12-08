@@ -340,13 +340,21 @@ async fn secret_file_defaults_cover_direct_reads_search_and_workspace_names() {
 #[test]
 fn sensitive_path_requires_a_specific_authored_grant() {
     let root = std::env::current_dir().unwrap();
+    let absolute = format!("{}/**", root.display());
     for action in [Action::Read, Action::Write] {
-        for (pattern, expected) in [
-            (None, Effect::Ask),
-            (Some("*"), Effect::Ask),
-            (Some("**"), Effect::Ask),
-            (Some(".env"), Effect::Allow),
-            (Some(".env*"), Effect::Allow),
+        for (pattern, path, expected) in [
+            (None, ".env", Effect::Ask),
+            (Some("*"), ".env", Effect::Ask),
+            (Some("**"), ".env", Effect::Ask),
+            (Some("**/*"), "src/.env", Effect::Ask),
+            (Some(absolute.as_str()), ".env", Effect::Ask),
+            (Some("src/**"), "src/.env", Effect::Ask),
+            (Some("*.*"), ".env", Effect::Ask),
+            (Some(".*"), ".env", Effect::Ask),
+            (Some(".env"), ".env", Effect::Allow),
+            (Some(".env*"), ".env", Effect::Allow),
+            (Some("**/.env"), "src/.env", Effect::Allow),
+            (Some("**/*.pem"), "src/server.pem", Effect::Allow),
         ] {
             let policy = Policy::compile_rules(
                 &root,
@@ -361,9 +369,9 @@ fn sensitive_path_requires_a_specific_authored_grant() {
             )
             .unwrap();
             assert_eq!(
-                policy.path_effect(action, &root.join(".env"), Zone::Workspace),
+                policy.path_effect(action, &root.join(path), Zone::Workspace),
                 expected,
-                "{pattern:?}"
+                "{pattern:?} {path}"
             );
         }
     }

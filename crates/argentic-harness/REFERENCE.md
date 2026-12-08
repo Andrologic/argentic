@@ -288,8 +288,11 @@ depth. The template names `.env.example` and `.env.sample` and the SSH key
 names ending in `.pub` follow the ordinary preset.
 
 A matching literal or specific pattern in an authored rule for the same
-action can override the sensitive-file default. Rules without a pattern and
-bare wildcards such as `*` and `**` leave the default in place. A direct tool
+action can override the sensitive-file default. A pattern is specific when
+its last path segment names more than "any file", such as `.env`, `.env*`,
+`**/.env` or `**/*.pem`. Rules without a pattern, and patterns whose last
+segment contains only `*`, `?` and `.` (`*`, `**`, `**/*`, `src/**`, `<root>/**`,
+`*.*`, `.*`), leave the default in place. A direct tool
 needs a reviewer to act on an `ask` decision. Startup context, searches and
 shell staging require `allow` for each path they read or list automatically.
 

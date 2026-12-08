@@ -78,9 +78,8 @@ pub(super) fn repository_context(
         overview.map(|names| format!("Workspace root 0 visible entries (filenames only): {names}"));
     match (project, overview) {
         (Some((name, text)), overview) => {
-            let text = text
-                .replace(GUIDANCE_BEGIN, "&lt;repository-guidance>")
-                .replace(GUIDANCE_END, "&lt;/repository-guidance>");
+            // Escape every tag opener so no spelling of the markers survives.
+            let text = text.replace('<', "&lt;");
             let mut context = format!(
                 "Repository guidance from {name} at workspace root 0\n{GUIDANCE_BEGIN}\n{text}\n{GUIDANCE_END}"
             );
