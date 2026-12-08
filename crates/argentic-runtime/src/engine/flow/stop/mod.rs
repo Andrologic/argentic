@@ -29,6 +29,22 @@ pub(crate) async fn request(
     })
 }
 
+pub(crate) async fn require_unquarantined(pool: &SqlitePool, system: &str) -> Result<()> {
+    let quarantined =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM engine_stop_quarantine WHERE system_id=?)")
+            .bind(system)
+            .fetch_one(pool)
+            .await?;
+    if quarantined {
+        return Err(failure(
+            "STOP_RECOVERY_QUARANTINED",
+            "systemStartId",
+            "Retained Stop failed recovery checks and needs operator attention",
+        ));
+    }
+    Ok(())
+}
+
 /// Resume observation of a durable Stop without creating a new request or
 /// treating an absent row as evidence that an uncertain commit rolled back.
 pub(crate) async fn ensure(
@@ -38,6 +54,9 @@ pub(crate) async fn ensure(
     system_start_id: &str,
     current_generation: &str,
 ) -> Result<PublicStopState> {
+    if !runtime.supervisors.has_task(system_start_id)? {
+        require_unquarantined(pool, system_start_id).await?;
+    }
     let raw: Option<String> = sqlx::query_scalar(
         "SELECT request_json FROM engine_flow030_system_stop_requests WHERE system_id=? ORDER BY rowid DESC LIMIT 1",
     )
@@ -144,6 +163,7 @@ pub(crate) async fn reconcile(
 
 pub(super) mod receipt;
 mod recovery;
+pub(crate) mod resolution;
 
 #[cfg(test)]
 pub(crate) use receipt::{inspect_system_stop_request030, request_system_stop030};
@@ -155,5 +175,5 @@ pub(crate) use receipt::{
 pub(crate) use recovery::RECOVERY_TEST_HOST030;
 pub(crate) use recovery::{
     flow040_contracts_json, interrupt_previous_runs030, interrupt_run030, recover_pending_stops030,
-    revoke_generation,
+    recover_stop030, revoke_generation,
 };

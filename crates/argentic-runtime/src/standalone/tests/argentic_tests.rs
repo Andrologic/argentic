@@ -1711,13 +1711,13 @@ async fn queues_works_on_one_named_instance_and_isolates_other_names() {
     policy.read_only = true;
     let restricted = serde_json::to_vec(&policy).unwrap();
     std::fs::write(&f.policy, &restricted).unwrap();
-    let restricted_host = Host::open(
-        &f.data,
-        &f.workspace,
-        &f.source,
-        &f.policy,
-        &digest(restricted),
-    )
+    let restricted_host = Host::open_with_options(crate::standalone::HostOptions {
+        data: &f.data,
+        workspace: &f.workspace,
+        source: &f.source,
+        policy: &f.policy,
+        approved_sha256: &digest(restricted),
+    })
     .await
     .unwrap()
     .with_argentic(server.config(None))
@@ -2136,13 +2136,13 @@ async fn a_host_restart_interrupts_argentic_runs_and_new_runs_start_fresh() {
     if let Some(root) = std::env::var_os(ROOT) {
         let root = PathBuf::from(root);
         let bytes = std::fs::read(root.join("policy.json")).unwrap();
-        let host = Host::open(
-            &root.join("data"),
-            &root.join("workspace"),
-            &root.join("source.json"),
-            &root.join("policy.json"),
-            &digest(bytes),
-        )
+        let host = Host::open_with_options(crate::standalone::HostOptions {
+            data: &root.join("data"),
+            workspace: &root.join("workspace"),
+            source: &root.join("source.json"),
+            policy: &root.join("policy.json"),
+            approved_sha256: &digest(bytes),
+        })
         .await
         .unwrap()
         .with_argentic(serde_json::from_value(config(&std::env::var(URL).unwrap(), None)).unwrap())
@@ -2284,13 +2284,13 @@ async fn restart_uses_only_a_durably_accepted_argentic_checkpoint() {
     if let Some(root) = std::env::var_os(ROOT) {
         let root = PathBuf::from(root);
         let policy = root.join("policy.json");
-        let host = Host::open(
-            &root.join("data"),
-            &root.join("workspace"),
-            &root.join("source.json"),
-            &policy,
-            &digest(std::fs::read(&policy).unwrap()),
-        )
+        let host = Host::open_with_options(crate::standalone::HostOptions {
+            data: &root.join("data"),
+            workspace: &root.join("workspace"),
+            source: &root.join("source.json"),
+            policy: &policy,
+            approved_sha256: &digest(std::fs::read(&policy).unwrap()),
+        })
         .await
         .unwrap()
         .with_argentic(serde_json::from_value(config(&std::env::var(URL).unwrap(), None)).unwrap())
@@ -2576,13 +2576,13 @@ async fn restart_checks_the_provider_credential_before_sending_history() {
     if let Some(root) = std::env::var_os(ROOT) {
         let root = PathBuf::from(root);
         let policy = root.join("policy.json");
-        let host = Host::open(
-            &root.join("data"),
-            &root.join("workspace"),
-            &root.join("source.json"),
-            &policy,
-            &digest(std::fs::read(&policy).unwrap()),
-        )
+        let host = Host::open_with_options(crate::standalone::HostOptions {
+            data: &root.join("data"),
+            workspace: &root.join("workspace"),
+            source: &root.join("source.json"),
+            policy: &policy,
+            approved_sha256: &digest(std::fs::read(&policy).unwrap()),
+        })
         .await
         .unwrap()
         .with_argentic(
@@ -3886,13 +3886,13 @@ async fn restart_fences_an_unconfirmed_workspace_publication() {
     if let Some(root) = std::env::var_os(ROOT) {
         let root = PathBuf::from(root);
         let policy = root.join("policy.json");
-        let host = Host::open(
-            &root.join("data"),
-            &root.join("workspace"),
-            &root.join("source.json"),
-            &policy,
-            &digest(std::fs::read(&policy).unwrap()),
-        )
+        let host = Host::open_with_options(crate::standalone::HostOptions {
+            data: &root.join("data"),
+            workspace: &root.join("workspace"),
+            source: &root.join("source.json"),
+            policy: &policy,
+            approved_sha256: &digest(std::fs::read(&policy).unwrap()),
+        })
         .await
         .unwrap()
         .with_argentic(serde_json::from_value(config(&std::env::var(URL).unwrap(), None)).unwrap())
@@ -5531,13 +5531,13 @@ async fn restart_fences_an_unconfirmed_remote_mcp_effect() {
     if let Some(root) = std::env::var_os(ROOT) {
         let root = PathBuf::from(root);
         let policy = root.join("policy.json");
-        let mut host = Host::open(
-            &root.join("data"),
-            &root.join("workspace"),
-            &root.join("project"),
-            &policy,
-            &digest(std::fs::read(&policy).unwrap()),
-        )
+        let mut host = Host::open_with_options(crate::standalone::HostOptions {
+            data: &root.join("data"),
+            workspace: &root.join("workspace"),
+            source: &root.join("project"),
+            policy: &policy,
+            approved_sha256: &digest(std::fs::read(&policy).unwrap()),
+        })
         .await
         .unwrap()
         .with_argentic(

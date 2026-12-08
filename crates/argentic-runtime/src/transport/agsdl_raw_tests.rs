@@ -137,7 +137,9 @@ async fn http_handler(
                 return ([("content-type", "text/event-stream")], raw).into_response();
             }
             if state.mode.starts_with("resume") {
-                let stream = if state.mode != "resume" {
+                let stream = if state.mode == "resume-large-retry" {
+                    "id: cursor-1\nretry: 3600000000\ndata:\n\n"
+                } else if state.mode != "resume" {
                     "id: cursor-1\nretry: 0\ndata:\n\nid: incomplete\ndata: {"
                 } else {
                     "id: cursor-1\nretry: 0\ndata:\n\n"
@@ -1024,7 +1026,7 @@ async fn legacy_get_request_is_answered_before_post_response_headers() {
 }
 
 fn policy_admission(policy: Arc<tokio::sync::RwLock<bool>>) -> ToolAdmission {
-    Arc::new(move || {
+    Arc::new(move |_| {
         let policy = policy.clone();
         Box::pin(async move {
             let lease = policy.read_owned().await;
@@ -1112,9 +1114,9 @@ async fn busy_policy_writer_does_not_block_stop_or_either_budget() {
         let admit = policy_admission(policy);
         session.set_tool_admission(Arc::new({
             let started = started.clone();
-            move || {
+            move |identity| {
                 started.notify_one();
-                admit()
+                admit(identity)
             }
         }));
         let budget =
@@ -1181,6 +1183,46 @@ async fn policy_lease_is_released_before_http_response_headers() {
         session.shutdown(true).await;
         task.abort();
     }
+}
+
+#[tokio::test]
+async fn sse_retry_from_the_wire_is_capped() {
+    let (server, fixture, task) = http_fixture("resume-large-retry").await;
+    let mut session = start(server).unwrap();
+    let cap = Duration::from_millis(60);
+    session.set_sse_retry_cap_ms(std::num::NonZeroU64::new(60).unwrap());
+    let host = dummy_host();
+    let control = Control {
+        stop: CancellationToken::new(),
+        machine_timeout: CancellationToken::new(),
+    };
+    session
+        .initialize(host.clone(), &identity(), &control)
+        .await
+        .unwrap();
+    let pending = session
+        .dispatch_tool("echo", r#"{"n":9007199254740993}"#, &control, None, None)
+        .await
+        .unwrap();
+    let Wire::Http(http) = &mut session.wire else {
+        unreachable!()
+    };
+    http.receive_post(pending.response.unwrap(), &control)
+        .await
+        .unwrap();
+    let body = http.responses.front_mut().unwrap();
+    assert!(body.next(true).await.unwrap().is_none());
+    assert_eq!(body.retry_ms, 30_000);
+    let before_resume = tokio::time::Instant::now();
+    let result = tokio::time::timeout(Duration::from_secs(3), session.wire.receive())
+        .await
+        .expect("resumption must use the configured cap")
+        .unwrap();
+    assert!(result.contains("resumed"));
+    assert!(before_resume.elapsed() >= cap);
+    assert_eq!(resume_count(&fixture).await, 1);
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
+    task.abort();
 }
 
 #[tokio::test]
