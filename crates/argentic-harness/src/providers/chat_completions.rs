@@ -6,19 +6,124 @@ use std::{
 use async_trait::async_trait;
 use reqwest::{header::AUTHORIZATION, Url};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use tokio_util::sync::CancellationToken;
 
 use super::{
+    credential::{value_contains_credential, MIN_SCREENED_CREDENTIAL_BYTES},
     http::{bearer, DecodeError, Events, HttpStream, MAX_EVENT_BYTES},
-    Chunk, Finish, HttpClient, Message, ModelName, Provider, ProviderError, ProviderStream,
-    Request, ToolCall, ToolChoice, Usage,
+    invalid, Chunk, Finish, HttpClient, Message, ModelName, Provider, ProviderError,
+    ProviderStream, Request, ToolCall, ToolChoice, Usage,
 };
 
 pub struct ChatCompletions {
     http: HttpStream,
     provider: String,
     reasoning_replay: ReasoningReplay,
+    output_token_field: ChatOutputTokenField,
+    options: ChatOptions,
+}
+
+/// Which Chat Completions budget field the server accepts.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatOutputTokenField {
+    #[default]
+    MaxCompletionTokens,
+    MaxTokens,
+    Both,
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ChatOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seed: Option<i64>,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub extra_body: Map<String, Value>,
+}
+
+impl ChatOptions {
+    pub fn validate(&self) -> Result<(), ProviderError> {
+        if self
+            .temperature
+            .is_some_and(|value| !(0.0..=2.0).contains(&value))
+        {
+            return Err(invalid("Chat temperature must be between 0 and 2"));
+        }
+        if self
+            .top_p
+            .is_some_and(|value| !(0.0..=1.0).contains(&value))
+        {
+            return Err(invalid("Chat topP must be between 0 and 1"));
+        }
+        for field in self.extra_body.keys() {
+            if field.trim().is_empty()
+                || matches!(
+                    field.as_str(),
+                    "model"
+                        | "messages"
+                        | "stream"
+                        | "stream_options"
+                        | "tools"
+                        | "tool_choice"
+                        | "functions"
+                        | "function_call"
+                        | "parallel_tool_calls"
+                        | "reasoning_effort"
+                        | "max_tokens"
+                        | "max_completion_tokens"
+                        | "max_output_tokens"
+                        | "temperature"
+                        | "top_p"
+                        | "seed"
+                        | "n"
+                )
+            {
+                return Err(ProviderError::Invalid(format!(
+                    "Chat extraBody contains reserved field {field:?}"
+                )));
+            }
+        }
+        if let Some(field) = self.extra_body.iter().find_map(credential_field) {
+            return Err(ProviderError::Invalid(format!(
+                "Chat extraBody contains credential field {field:?}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn credential_field<'a>((name, value): (&'a String, &'a Value)) -> Option<&'a str> {
+    let normalized = name.trim().to_ascii_lowercase().replace(['_', '-'], "");
+    if matches!(
+        normalized.as_str(),
+        "authorization"
+            | "apikey"
+            | "xapikey"
+            | "apitoken"
+            | "token"
+            | "accesstoken"
+            | "bearertoken"
+            | "clientsecret"
+            | "secretkey"
+            | "password"
+    ) {
+        return Some(name);
+    }
+    nested_credential_field(value)
+}
+
+fn nested_credential_field(value: &Value) -> Option<&str> {
+    match value {
+        Value::Array(values) => values.iter().find_map(nested_credential_field),
+        Value::Object(fields) => fields.iter().find_map(credential_field),
+        _ => None,
+    }
 }
 
 /// Which field to use when replaying an assistant's reasoning.
@@ -62,6 +167,8 @@ impl ChatCompletions {
             http: HttpStream::new(endpoint, bearer(api_key)?, AUTHORIZATION, client)?,
             provider: provider.into(),
             reasoning_replay: ReasoningReplay::Off,
+            output_token_field: ChatOutputTokenField::default(),
+            options: ChatOptions::default(),
         })
     }
 
@@ -73,6 +180,23 @@ impl ChatCompletions {
     pub fn with_reasoning_replay(mut self, replay: ReasoningReplay) -> Self {
         self.reasoning_replay = replay;
         self
+    }
+
+    pub fn with_output_token_field(mut self, field: ChatOutputTokenField) -> Self {
+        self.output_token_field = field;
+        self
+    }
+
+    pub fn with_options(mut self, options: ChatOptions) -> Result<Self, ProviderError> {
+        if self.http.bearer_token().is_some_and(|token| {
+            token.len() >= MIN_SCREENED_CREDENTIAL_BYTES
+                && value_contains_credential(&Value::Object(options.extra_body.clone()), token)
+        }) {
+            return Err(invalid("Chat extraBody contains the configured credential"));
+        }
+        options.validate()?;
+        self.options = options;
+        Ok(self)
     }
 
     /// The host creates a fresh provider for every work attempt.
@@ -94,15 +218,41 @@ impl Provider for ChatCompletions {
                 "Model belongs to a different provider".into(),
             ));
         }
-        let mut body = json!({
-            "model": request.model.model(),
-            "messages": request.messages.iter()
-                .map(|message| message_json(message, self.reasoning_replay))
-                .collect::<Vec<_>>(),
-            "max_completion_tokens": request.max_output_tokens,
-            "stream": true,
-            "stream_options": { "include_usage": true }
-        });
+        let mut fields = self.options.extra_body.clone();
+        fields.extend([
+            ("model".into(), json!(request.model.model())),
+            (
+                "messages".into(),
+                Value::Array(
+                    request
+                        .messages
+                        .iter()
+                        .map(|message| message_json(message, self.reasoning_replay))
+                        .collect(),
+                ),
+            ),
+            ("stream".into(), json!(true)),
+            ("stream_options".into(), json!({"include_usage": true})),
+        ]);
+        if self.output_token_field != ChatOutputTokenField::MaxTokens {
+            fields.insert(
+                "max_completion_tokens".into(),
+                json!(request.max_output_tokens),
+            );
+        }
+        if self.output_token_field != ChatOutputTokenField::MaxCompletionTokens {
+            fields.insert("max_tokens".into(), json!(request.max_output_tokens));
+        }
+        for (field, value) in [
+            ("temperature", json!(self.options.temperature)),
+            ("top_p", json!(self.options.top_p)),
+            ("seed", json!(self.options.seed)),
+        ] {
+            if !value.is_null() {
+                fields.insert(field.into(), value);
+            }
+        }
+        let mut body = Value::Object(fields);
         if let Some(effort) = request.reasoning_effort {
             body["reasoning_effort"] = json!(effort);
         }
@@ -199,6 +349,7 @@ struct Accumulator {
     calls: BTreeMap<u32, (String, String, String)>,
     unindexed_positions: BTreeMap<u32, u32>,
     usage: Option<Usage>,
+    max_output_tokens: Option<u32>,
     finish: Option<Finish>,
     refused: bool,
     call_bytes: usize,
@@ -207,6 +358,7 @@ struct Accumulator {
 
 const SYNTHETIC_ID_PREFIX: &str = "call_argentic_";
 const MAX_TOOL_CALLS: u32 = 128;
+const OUTPUT_TOKEN_TOLERANCE: u64 = 2;
 
 impl Accumulator {
     fn unindexed_call(&mut self, position: u32, id: &str) -> u32 {
@@ -238,8 +390,9 @@ impl Accumulator {
 }
 
 impl Events for Accumulator {
-    fn for_messages(messages: &[Message]) -> Self {
+    fn for_turn(messages: &[Message], max_output_tokens: u32) -> Self {
         Self {
+            max_output_tokens: Some(max_output_tokens),
             previous_synthetic_ids: messages
                 .iter()
                 .filter_map(|message| match message {
@@ -262,8 +415,23 @@ impl Events for Accumulator {
         if let Some(error) = frame.error {
             return Err(DecodeError::remote(&error));
         }
-        if let Some(usage) = frame.usage.as_ref().and_then(parse_usage) {
-            self.usage = Some(usage);
+        if let Some(usage) = frame.usage.as_ref() {
+            let reasoning = usage["completion_tokens_details"]["reasoning_tokens"]
+                .as_u64()
+                .unwrap_or_default();
+            if usage["completion_tokens"]
+                .as_u64()
+                .zip(self.max_output_tokens)
+                .is_some_and(|(reported, requested)| {
+                    reported.saturating_sub(reasoning)
+                        > u64::from(requested) + OUTPUT_TOKEN_TOLERANCE
+                })
+            {
+                return Err(DecodeError::OutputBudgetExceeded);
+            }
+            if let Some(usage) = parse_usage(usage) {
+                self.usage = Some(usage);
+            }
         }
         if let Some(choice) = frame
             .choices
@@ -435,6 +603,191 @@ mod tests {
     use super::*;
     use crate::providers::http::tests::check_decoding_across_partitions;
 
+    #[tokio::test]
+    async fn local_chat_requests_use_configured_fields_and_reject_reported_overruns(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use axum::{extract::State, routing::post, Json, Router};
+        use futures::TryStreamExt;
+        use std::sync::{Arc, Mutex};
+
+        type Requests = Arc<Mutex<Vec<Value>>>;
+        async fn respond(
+            State(requests): State<Requests>,
+            Json(body): Json<Value>,
+        ) -> &'static str {
+            let exceeds = body["seed"] == 9;
+            requests
+                .lock()
+                .unwrap_or_else(|error| panic!("{error}"))
+                .push(body);
+            if exceeds {
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: {\"usage\":{\"completion_tokens\":19}}\n\ndata: [DONE]\n\n"
+            } else {
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":16}}\n\ndata: [DONE]\n\n"
+            }
+        }
+
+        let requests = Requests::default();
+        let app = Router::new()
+            .route("/", post(respond))
+            .with_state(requests.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let endpoint: Url = format!("http://{}", listener.local_addr()?).parse()?;
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let model = "local/model".parse()?;
+        let key = "fixture-secret-not-in-body";
+        for (field, options, completion, legacy) in [
+            (
+                ChatOutputTokenField::default(),
+                ChatOptions::default(),
+                json!(16),
+                Value::Null,
+            ),
+            (
+                ChatOutputTokenField::MaxTokens,
+                serde_json::from_value(json!({
+                    "temperature": 0.0, "topP": 0.7, "seed": 7,
+                    "extraBody":{"chat_template_kwargs":{"enable_thinking":false}}
+                }))?,
+                Value::Null,
+                json!(16),
+            ),
+            (
+                ChatOutputTokenField::Both,
+                ChatOptions {
+                    seed: Some(9),
+                    ..ChatOptions::default()
+                },
+                json!(16),
+                json!(16),
+            ),
+        ] {
+            let client = ChatCompletions::new("local", endpoint.clone(), Some(key))?
+                .with_output_token_field(field)
+                .with_options(options.clone())?;
+            let result = client
+                .stream(
+                    Request {
+                        model: &model,
+                        reasoning_effort: None,
+                        messages: &[],
+                        tools: &[],
+                        tool_choice: ToolChoice::Auto,
+                        tool_choice_rejected: None,
+                        max_output_tokens: 16,
+                        limits: Default::default(),
+                        delivery: Default::default(),
+                    },
+                    CancellationToken::new(),
+                )
+                .await?
+                .try_collect::<Vec<_>>()
+                .await;
+            if options.seed == Some(9) {
+                assert_eq!(
+                    result,
+                    Err(ProviderError::Stream {
+                        status: 200,
+                        message: "Reported output tokens exceed the requested cap",
+                    })
+                );
+            } else {
+                assert!(matches!(
+                    result?.as_slice(),
+                    [
+                        Chunk::Text(_),
+                        Chunk::End {
+                            finish: Finish::Stop,
+                            ..
+                        }
+                    ]
+                ));
+            }
+            let body = requests
+                .lock()
+                .unwrap_or_else(|error| panic!("{error}"))
+                .pop()
+                .ok_or("Missing request")?;
+            assert_eq!(body["max_completion_tokens"], completion);
+            assert_eq!(body["max_tokens"], legacy);
+            assert_eq!(body["temperature"], json!(options.temperature));
+            assert_eq!(body["top_p"], json!(options.top_p));
+            assert_eq!(body["seed"], json!(options.seed));
+            for (field, value) in options.extra_body {
+                assert_eq!(body[field], value);
+            }
+            assert!(!body.to_string().contains(key));
+        }
+        for (options, diagnostic) in [
+            (json!({"temperature": 2.1}), "temperature"),
+            (json!({"topP": -0.1}), "topP"),
+            (json!({"extraBody":{"max_tokens":5000}}), "max_tokens"),
+            (json!({"extraBody":{"functions":[]}}), "functions"),
+            (
+                json!({"extraBody":{"function_call":"auto"}}),
+                "function_call",
+            ),
+            (
+                json!({"extraBody":{"parallel_tool_calls":true}}),
+                "parallel_tool_calls",
+            ),
+            (
+                json!({"extraBody":{"vendor":[{"Authorization":"invalid"}]}}),
+                "Authorization",
+            ),
+            (
+                json!({"extraBody":{"vendor":{"api_token":"invalid"}}}),
+                "api_token",
+            ),
+            (json!({"extraBody":{"token":"invalid"}}), "token"),
+            (
+                json!({"extraBody":{"vendor":format!("Bearer {key}")}}),
+                "configured credential",
+            ),
+        ] {
+            let client = ChatCompletions::new("local", endpoint.clone(), Some(key))?;
+            let error = client
+                .with_options(serde_json::from_value(options)?)
+                .err()
+                .ok_or("Accepted invalid options")?;
+            assert!(!error.to_string().contains(key));
+            assert!(error.to_string().contains(diagnostic));
+        }
+        assert!(requests
+            .lock()
+            .unwrap_or_else(|error| panic!("{error}"))
+            .is_empty());
+        server.abort();
+        Ok(())
+    }
+
+    #[test]
+    fn reported_reasoning_counts_toward_usage_but_not_visible_output_overrun() {
+        for (completion_tokens, reasoning_tokens, exceeded) in [
+            (56, 40, false),
+            (58, 40, false),
+            (59, 40, true),
+            (19, 0, true),
+        ] {
+            let frame = json!({"usage":{
+                "prompt_tokens": 7,
+                "completion_tokens": completion_tokens,
+                "completion_tokens_details": {"reasoning_tokens": reasoning_tokens},
+            }});
+            let mut events = Accumulator::for_turn(&[], 16);
+            let result = events.frame(&frame.to_string(), &mut VecDeque::new());
+            if exceeded {
+                assert!(matches!(result, Err(DecodeError::OutputBudgetExceeded)));
+            } else {
+                assert!(result.is_ok());
+                assert_eq!(
+                    events.usage.map(|usage| usage.completion_tokens),
+                    Some(completion_tokens)
+                );
+            }
+        }
+    }
+
     #[test]
     fn chat_fixtures_decode_across_arbitrary_partitions() {
         let fixtures = [
@@ -561,7 +914,7 @@ data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{}
             }],
             replay: None,
         }];
-        let mut events = Accumulator::for_messages(&history);
+        let mut events = Accumulator::for_turn(&history, 32);
         let mut chunks = VecDeque::new();
         assert!(events
             .frame(

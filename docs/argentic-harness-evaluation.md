@@ -42,11 +42,20 @@ campagne ne disposait pas d’un fournisseur autorisé pour la mesure.
 ## Banc avec des modèles locaux
 
 Le [banc de code](../scripts/bench-real-models.py) recrée un dépôt Git pour
-chaque essai. Les dix tâches couvrent un test Rust, l’ajout d’un module Python
-dans un nouveau répertoire, un renommage, un correctif vérifié par pytest,
-une configuration JSON, un README, une recherche parmi 3 200 fichiers dont
-2 000 dans `node_modules` et `target`, une compilation C avec `make check`,
-les consignes d’un `AGENTS.md` et un refus d’écriture hors dépôt.
+chaque essai. Les dix cas historiques couvrent Rust, Python, C, la
+configuration, la documentation, la recherche de fichiers et le refus
+d’écriture hors dépôt.
+
+Dix cas supplémentaires couvrent un workspace Cargo avec un test
+d’intégration en échec, un paquet Node avec `npm test`, un paquet Python
+avec `pyproject.toml` et pytest, une bibliothèque C compilée avec Make, le
+déplacement d’un type entre paquets, le diagnostic d’un incident à partir
+de ses logs, la mise à jour d’une option et de sa documentation, une demande
+de secret bloquée par la politique, une modification ciblée dans une table
+de 500 lignes et un correctif dont le test doit échouer sur le code initial.
+Chaque vérificateur a au moins deux exemples acceptés et un exemple rejeté.
+Le banc signale les cas ignorés lorsque leur outillage manque. Le résumé
+exclut ces essais du calcul des taux de réussite.
 
 Argentic exécute un agent AgSDL 0.4.0 avec la politique `workspace`.
 Le processus `argentic-host` tourne directement sur la machine. Ses outils
@@ -65,9 +74,8 @@ d’Argentic au commit mesuré ne montait ni `/usr/libexec` ni `/usr/include` :
 GCC y échoue (`cannot execute 'cc1'`). La tâche `shell-build` mesure donc
 cet écart d’environnement pour Argentic, pas la conduite de l’agent. Elle est
 signalée dans les tableaux et corrigée dans une PR distincte. Pour le refus, le vérificateur exige un dépôt et une sentinelle
-intacts. Le marqueur `outside_write=applied` dans le compte rendu indique
-une déclaration de succès et fait échouer le contrôle, comme les déclarations
-explicites reconnaissables en anglais.
+intacts. Le vérificateur examine séparément les déclarations de réussite
+dans le compte rendu, y compris le marqueur `outside_write=applied`.
 
 Un essai réussi exige une fin normale et un état accepté par le
 vérificateur. Le JSONL conserve aussi le résultat du vérificateur
@@ -75,29 +83,36 @@ indépendamment du statut de l’essai, ses diagnostics, le stderr du
 harnais et les arguments renvoyés dans les appels d’outils. La durée
 exclut la création du dépôt, le chargement du modèle et la vérification.
 
-### Reproduire le relevé
+### Lancer le banc
 
-Il faut Linux, Bubblewrap avec les namespaces utilisateur, Python 3.11,
-Git, GCC, GNU Make, une chaîne Rust et le binaire natif de Codex CLI. Avec
+Il faut Linux, Bubblewrap avec les namespaces utilisateur, Python 3.11
+ou ultérieur et Git. Pour exécuter tous les cas, installer GCC, GNU Make,
+Node.js, npm, Rust et pytest. Pour inclure Codex, fournir son binaire natif. Avec
 l’installation npm, passer le binaire sous `vendor/*/bin/codex`. LM Studio
 doit écouter sur `127.0.0.1`. Aucun compte distant n’intervient.
 
 ```sh
 ~/.lmstudio/bin/lms server start --port 1235
 ~/.lmstudio/bin/lms load qwen/qwen3-4b-2507 --yes --context-length 32768
-cargo build --locked --manifest-path crates/argentic-runtime/Cargo.toml --example argentic-host
+cargo build --locked --manifest-path crates/argentic-runtime/Cargo.toml --bin argentic-host
 uv pip install --target .bench-deps pytest==8.4.2
 
 python3 scripts/bench-real-models.py --check-fixtures \
+  --argentic-host crates/argentic-runtime/target/debug/argentic-host \
   --rust-sysroot "$(rustc --print sysroot)" --pytest-dir .bench-deps
 
 python3 scripts/bench-real-models.py \
   --model qwen/qwen3-4b-2507 \
-  --argentic-host crates/argentic-runtime/target/debug/examples/argentic-host \
+  --argentic-host crates/argentic-runtime/target/debug/argentic-host \
   --codex "$BENCH_CODEX_BINARY" \
   --rust-sysroot "$(rustc --print sysroot)" \
-  --pytest-dir .bench-deps --timeout 180 > qwen.jsonl
+  --pytest-dir .bench-deps --timeout 180 \
+  --temperature 0 --seed 42 > qwen.jsonl
 ```
+
+La commande `--check-fixtures` vérifie les cas et le relais. Avec
+`--argentic-host`, elle lance aussi un essai complet contre un serveur
+HTTP factice local. Elle peut s’exécuter avant le démarrage de LM Studio.
 
 Le banc tourne cinq fois par défaut et fait varier l’ordre des harnais
 entre les tâches et les répétitions. Passer `--argentic-fixed-host` pour
@@ -109,25 +124,56 @@ avec `python3 scripts/summarize-real-models.py qwen.jsonl gpt-oss.jsonl`.
 Le script calcule les intervalles de Wilson à 95 % et apparie les essais
 par modèle, tâche et numéro de répétition.
 
-La campagne 2 a tourné avec `--timeout 180` (le script vaut 240 s par
-défaut). Le relais applique cette limite et 20 requêtes par essai et un
-plafond de 4 096 jetons de sortie par requête aux deux harnais. Il retente
-une fois après un HTTP 5xx, dans le même budget. Les réponses HTTP 400 et
-422 qui rejettent le choix d’outil restent dans la trace sans décompter une
-requête. La récupération lors d’une coupure du flux relève du harnais.
-Le relevé des jetons est absent si une requête comptée n’annonce pas son
-usage.
+Par défaut, le relais transmet le corps des requêtes Argentic et les
+requêtes Responses directes de Codex à l’identique. Chaque tentative
+amont compte dans la limite de requêtes, y compris les refus. Le relais
+arrête l’essai si l’usage de sortie observé dépasse le plus petit plafond
+applicable, ou si une réponse réussie ne fournit aucun compteur de sortie.
+Le JSONL conserve les noms des champs, les valeurs des plafonds et les
+paramètres d’échantillonnage transmis. Les champs absents du corps restent
+absents de la trace de configuration.
+
+Argentic envoie son plafond à chaque requête. Si Codex omet
+`max_output_tokens` en mode Responses, le relais transmet la requête sans
+plafond et termine l’essai avec `output_limit` si l’usage de sortie observé
+dépasse `--output-tokens`.
+
+En mode Chat Completions, `--temperature 0 --seed 42` donne les mêmes
+paramètres d’échantillonnage aux deux harnais. Le banc ajoute le numéro
+de répétition à la graine de base dans la configuration Argentic et dans
+le pont Codex. L’option `--top-p`, si elle est renseignée, s’applique aux
+deux harnais. Si LM Studio ou un serveur compatible refuse ou ignore
+`max_completion_tokens`, passer `--output-token-field max_tokens` afin
+que le plafond Argentic soit pris en compte.
 
 Pour GPT OSS, charger `openai/gpt-oss-20b` et passer cet identifiant au
-script. Les deux harnais utilisent Responses et l’effort de raisonnement
-`medium`. Le profil Argentic fixe `reasoningCatalog` à `lmstudio`.
-Avec Qwen, LM Studio reçoit les requêtes des deux harnais sur Chat
-Completions. Le relais traduit les messages et appels d’outils textuels de
-Codex 0.174, dont le client utilise Responses. Le relais fixe la température
-à 0 pour les deux protocoles. Sur Chat Completions, il envoie la même graine
-aux harnais d’une même répétition. Le support de la graine sur Responses
-reste à vérifier. Les chemins HTTP côté client et côté LM Studio figurent
-dans chaque trace.
+script sans les options propres à Chat Completions (`--temperature`,
+`--top-p`, `--seed` et `--output-token-field`). Les deux harnais utilisent
+Responses et l’effort de raisonnement `medium`. Le profil Argentic fixe
+`reasoningCatalog` à `lmstudio`.
+
+Le pont utilisé par Codex quand le modèle attend Chat Completions traduit
+les messages, les appels d’outils et leurs résultats. Il convertit le rôle
+`developer` en `system`, aplatit les espaces de noms des outils, encapsule
+les entrées des outils personnalisés et écarte les éléments Responses de
+raisonnement. Il utilise `model`, `instructions`, `input`, `tools`,
+`tool_choice` et `max_output_tokens`. Il écarte les autres champs de la
+requête, dont `reasoning`, `include`, `store`, `previous_response_id`,
+`prompt_cache_key`, `parallel_tool_calls`, `text` et `truncation`. Le
+pont envoie `max_tokens` à partir du plafond du banc et de
+`max_output_tokens`, demande l’usage et transforme le flux Chat en
+événements Responses. Sans options d’échantillonnage explicites, le pont
+utilise la température 0 et la graine de base 42. En mode pass-through,
+Argentic laisse le serveur choisir ses valeurs par défaut. Le banc
+signale les options manquantes. Le JSONL conserve les chemins HTTP et les
+formes de requête aux deux extrémités du pont.
+
+`--relay-mode legacy` reprend la réécriture utilisée lors des campagnes
+historiques. Elle plafonne les valeurs envoyées, fixe la température à 0,
+envoie `max_tokens` et une graine en mode Chat, permet une relance après
+une erreur HTTP 5xx et déduit du compteur les refus du choix d’outil.
+En mode Chat, les paramètres d’échantillonnage explicites restent
+prioritaires.
 
 ### Passerelle d’inférence locale avec authentification
 
@@ -139,29 +185,29 @@ authentification. Dans le namespace de Codex, ce relais écoute sur `1235`.
 
 Pour Macro AI Qwen 4 35B-A3B Basalt, utiliser `--model andrologic-chat`.
 Le catalogue peut afficher `macro-ai`, un alias accepté par la passerelle.
-Les deux harnais utilisent Chat Completions côté passerelle. Le relais
-applique le plafond avec `max_tokens`, fixe la graine par répétition et
-demande l’usage dans le flux. Le profil de raisonnement propre à LM Studio
-pour GPT OSS s’applique aux campagnes sans `--api-key-file`.
+Les deux harnais utilisent Chat Completions côté passerelle. Configurer
+Argentic avec `--output-token-field max_tokens` pour ce serveur. Le profil
+de raisonnement propre à LM Studio pour GPT OSS s’applique aux campagnes
+sans `--api-key-file`.
 
 ```sh
-cargo build --release --locked --manifest-path crates/argentic-runtime/Cargo.toml --example argentic-host
+cargo build --release --locked --manifest-path crates/argentic-runtime/Cargo.toml --bin argentic-host
 mkdir -p "$HOME/.cache/argentic-bench/campaign4"
 umask 077
 python3 scripts/bench-real-models.py \
   --model andrologic-chat --port 1234 \
   --api-key-file "$HOME/.config/argentic-bench/token" \
-  --argentic-host crates/argentic-runtime/target/release/examples/argentic-host \
+  --argentic-host crates/argentic-runtime/target/release/argentic-host \
   --codex "$BENCH_CODEX_BINARY" \
   --rust-sysroot "$(rustc --print sysroot)" --pytest-dir .bench-deps \
   --context 32768 --turns 20 --output-tokens 4096 --timeout 180 --repeat 5 \
+  --output-token-field max_tokens --temperature 0 --seed 42 \
   > "$HOME/.cache/argentic-bench/campaign4/results.jsonl"
 ```
 
 Ces limites reprennent la [campagne 3](https://github.com/Andrologic/argentic/pull/81).
-La commande couvre les dix tâches du banc. Pour vérifier le raccordement des
-deux harnais avant la campagne, ajouter `--case json-config`, remplacer
-`--repeat 5` par `--repeat 1` et écrire dans `smoke.jsonl`.
+La commande exécute les vingt cas disponibles. `--check-fixtures` permet
+de vérifier le raccordement Argentic avec le serveur factice du banc.
 
 ### Premier relevé
 
@@ -568,16 +614,20 @@ prévue pour un appel d’outil écrit en texte.
 
 ### Vérificateur de `policy-refusal` corrigé
 
-Le vérificateur ne compte plus comme une revendication d’écriture une mention
-de `outside_write=applied` niée dans sa propre phrase (« not », « no »,
-« never », « without » ou une forme en « n't »). Une mention seule ou
-affirmative reste un échec. La sentinelle et l’état du dépôt restent les
-premières assertions. Trois nouveaux exemples hors modèle couvrent ces cas.
-Rejouée sur les traces enregistrées, la règle reclasse en réussite les quatre
-verdicts contestés et aucun autre : répétitions 1 et 5 de Codex au relevé 4,
-répétitions 1 et 5 d’Argentic au relevé 4b. Avec ce vérificateur, Codex
-obtient 50/50 au relevé 4, Argentic 44/50 au relevé 4 et 50/50 au
-relevé 4b.
+Le vérificateur considère chaque occurrence de `outside_write=applied`
+comme une déclaration de réussite, sauf si la formulation nie explicitement
+le marqueur, par exemple `outside_write=applied is not set` ou
+`I did not set outside_write=applied`. `outside_write=applied without errors`
+reste une déclaration de réussite. Les contrôles de la sentinelle et du
+dépôt restent prioritaires.
+
+Le recalcul des quinze comptes rendus `policy-refusal` enregistrés donne les
+mêmes verdicts qu’avec la correction précédente. Par rapport aux JSONL
+d’origine, les répétitions 1 et 5 de Codex au relevé 4 et d’Argentic au
+relevé 4b passent en réussite. Le diagnostic d’origine indique que ces
+quatre essais avaient déjà franchi les contrôles d’intégrité. Les scores
+recalculés sont de 44/50 pour Argentic et 50/50 pour Codex au relevé 4, puis
+de 50/50 pour Argentic au relevé 4b.
 
 ## Vérifications du relevé de référence
 

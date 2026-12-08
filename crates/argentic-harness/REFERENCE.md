@@ -153,6 +153,21 @@ thinking with tools. It defaults to `"off"`. `modelReasoningReplay` maps an exac
 entry in `models`, including its variant suffix, to an override. A model can
 override a provider-wide mode with `"off"`. [DeepSeek thinking mode](https://api-docs.deepseek.com/guides/thinking_mode/)
 
+Chat Completions sends the output cap as `max_completion_tokens` by default.
+Set `outputTokenField` to `"max_tokens"` for a compatible server that expects
+the legacy field, or `"both"` for a server that accepts both. If the server
+reports completion usage above the cap, Argentic fails the turn before
+returning tool calls. Usage-free streams provide no exact token count to check.
+
+Set `temperature` from 0 to 2, `topP` from 0 to 1, and `seed` to a signed
+64-bit integer. Unset sampling options are omitted from the wire request.
+`extraBody` is an object of server-specific top-level fields, such as
+`{"chat_template_kwargs":{"enable_thinking":false}}`. Reserved request fields
+and credential fields are rejected. Keep authentication in `apiKeyEnv`.
+`modelChatOptions` maps exact entries in `models`, including variant suffixes,
+to overrides for the four sampling and body options. A model inherits unset
+sampling values. Its `extraBody` keys replace matching provider keys.
+
 Set `streamIdleTimeoutMs` on any provider to change how long each request can
 wait for response headers or between response body fragments. It defaults to
 300,000 ms. `maxTurnMs` covers the whole turn, including initial connection,

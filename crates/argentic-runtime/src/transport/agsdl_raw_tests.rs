@@ -1150,6 +1150,53 @@ async fn busy_policy_writer_does_not_block_stop_or_either_budget() {
 }
 
 #[tokio::test]
+async fn http_intent_wait_has_its_own_deadline_and_respects_the_tool_budget() {
+    for authored_budget in [None, Some(Duration::from_secs(2))] {
+        let (server, fixture, task) = http_fixture("json").await;
+        let host = dummy_host();
+        let identity = identity();
+        let mut session = start(server).unwrap();
+        session
+            .initialize(host.clone(), &identity, &host.control)
+            .await
+            .unwrap();
+        tokio::time::pause();
+        let budget = authored_budget.map(|duration| Instant::now() + duration);
+        let intent = PrepareHttpHandoff {
+            deadline: Instant::now() + crate::sqlite::BUSY_TIMEOUT,
+            record: Box::pin(async {
+                tokio::time::sleep(TOOL_HANDOFF_TIMEOUT + Duration::from_secs(1)).await;
+                tokio::time::resume();
+                Ok(())
+            }),
+        };
+        let result = session
+            .dispatch_tool(
+                "synthetic",
+                r#"{"n":9007199254740993}"#,
+                &host.control,
+                budget,
+                Some(intent),
+            )
+            .await;
+        if budget.is_some() {
+            tokio::time::resume();
+            assert_eq!(result.err().unwrap().code, TOOL_BUDGET_EXPIRED);
+            assert!(!session.tool_in_flight());
+            assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
+        } else {
+            session
+                .finish_tool_call(result.unwrap(), host.as_ref(), &identity, &host.control)
+                .await
+                .unwrap();
+            assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
+        }
+        session.shutdown(false).await;
+        task.abort();
+    }
+}
+
+#[tokio::test]
 async fn policy_lease_is_released_before_http_response_headers() {
     for mode in ["call-stall", "answer-stall"] {
         let (server, fixture, task) = http_fixture(mode).await;

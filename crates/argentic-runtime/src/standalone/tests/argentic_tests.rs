@@ -1452,6 +1452,7 @@ async fn check_stalled_argentic_streams(run_limit: Option<u32>) {
                     }),
                 );
             } else {
+                assert_write_applied(&request);
                 submit_done(request);
             }
         }
@@ -2341,6 +2342,7 @@ async fn restart_uses_only_a_durably_accepted_argentic_checkpoint() {
         let write_bytes = serde_json::to_vec(&request.body).unwrap().len();
         request.tool("write", json!({"path": "effect.txt", "content": ORIGINAL}));
         let request = server.next().await;
+        assert_write_applied(&request);
         let submit_bytes = serde_json::to_vec(&request.body).unwrap().len();
         assert_eq!(std::fs::read_to_string(&effect).unwrap(), ORIGINAL);
         request.tool(
@@ -4009,6 +4011,115 @@ async fn restart_fences_an_unconfirmed_workspace_publication() {
 }
 
 #[tokio::test]
+async fn publication_waits_for_admission_and_sqlite_writer() {
+    for hold_admission in [true, false] {
+        let mut server = Server::start().await;
+        let mut doc = document();
+        doc["agents"]["worker"]["permissions"] =
+            json!({"preset":"workspace","rules":[forbid_shell()]});
+        let fixture = Fixture::new(&doc.to_string());
+        let host = open(&fixture, false)
+            .await
+            .with_argentic(server.config(None))
+            .unwrap();
+        let run = start(&host).await;
+        let system = &run.receipt.identity.system_start_id;
+        let runtime = host.engine.flow030();
+        let before = runtime.install_operator_test_hook("argentic.publication.before");
+        let waiting = runtime.install_operator_test_hook("argentic.publication.waiting");
+        write_memo(server.next().await);
+        tokio::time::timeout(WAIT_FOR, before.reached())
+            .await
+            .unwrap();
+        let (admission, writer) = if hold_admission {
+            let admission = host.engine.run_admission_lock(system).lock_owned().await;
+            (Some(admission), None)
+        } else {
+            let writer = host.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+            (None, Some(writer))
+        };
+        before.release();
+        let reached = tokio::time::timeout(WAIT_FOR, waiting.reached()).await;
+        waiting.release();
+        reached.unwrap();
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert!(!fixture.workspace.join("memo.txt").exists());
+        drop(admission);
+        if let Some(writer) = writer {
+            writer.rollback().await.unwrap();
+        }
+
+        let result = server.next().await;
+        assert_write_applied(&result);
+        submit_done(result);
+        assert_eq!(finish(&host, &run).await["verdict"], "succeeded");
+        assert_eq!(
+            std::fs::read_to_string(fixture.workspace.join("memo.txt")).unwrap(),
+            "approved"
+        );
+        close(&host).await;
+    }
+}
+
+#[tokio::test]
+async fn stop_cancels_publication_waiting_for_admission() {
+    let mut server = Server::start().await;
+    let mut doc = document();
+    doc["agents"]["worker"]["permissions"] = json!({"preset":"workspace","rules":[forbid_shell()]});
+    let fixture = Fixture::new(&doc.to_string());
+    let host = open(&fixture, false)
+        .await
+        .with_argentic(server.config(None))
+        .unwrap();
+    let run = start(&host).await;
+    let system = &run.receipt.identity.system_start_id;
+    let runtime = host.engine.flow030();
+    let before = runtime.install_operator_test_hook("argentic.publication.before");
+    let waiting = runtime.install_operator_test_hook("argentic.publication.waiting");
+    let cancelled = runtime.install_operator_test_hook("argentic.publication.cancelled");
+    write_memo(server.next().await);
+    tokio::time::timeout(WAIT_FOR, before.reached())
+        .await
+        .unwrap();
+    let stop_claim = runtime.install_operator_test_hook("effect.claim.ack");
+    let stop = host.stop(EngineStopRequest {
+        request_id: "stop-waiting-publication".into(),
+        system_start_id: system.clone(),
+        activation_id: None,
+    });
+    let interrupt = async {
+        // The StopWork claim holds admission and can deliver cancellation
+        // without another SQLite write once the claim is acknowledged.
+        let claimed = tokio::time::timeout(WAIT_FOR, stop_claim.reached()).await;
+        if let Err(error) = claimed {
+            before.release();
+            stop_claim.release();
+            panic!("StopWork did not reach its claim acknowledgement: {error}");
+        }
+        let writer = host.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        before.release();
+        let reached = tokio::time::timeout(WAIT_FOR, waiting.reached()).await;
+        waiting.release();
+        stop_claim.release();
+        let interrupted = tokio::time::timeout(Duration::from_secs(3), cancelled.reached()).await;
+        cancelled.release();
+        writer.rollback().await.unwrap();
+        reached.unwrap();
+        interrupted.expect("Stop did not cancel the publication while SQLite was still locked");
+    };
+    let (stopped, ()) = tokio::join!(stop, interrupt);
+    stopped.unwrap();
+    assert_eq!(finish(&host, &run).await["verdict"], "cancelled");
+    assert!(!fixture.workspace.join("memo.txt").exists());
+    assert!(host
+        .read_argentic_publication_intents(system)
+        .await
+        .unwrap()
+        .is_empty());
+    close(&host).await;
+}
+
+#[tokio::test]
 async fn publication_journal_errors_fence_workspace_writes() {
     let mut server = Server::start().await;
     let mut doc = document();
@@ -4031,9 +4142,11 @@ async fn publication_journal_errors_fence_workspace_writes() {
         .execute(&host.pool).await.unwrap();
     request.tool("write", json!({"path":"unadmitted.txt","content":"first"}));
     let request = server.next().await;
-    assert!(request.body["messages"]
-        .to_string()
-        .contains("could not be durably admitted"));
+    let result = request.body["messages"].to_string();
+    assert!(
+        result.contains("No files changed. Retry the tool call."),
+        "{result}"
+    );
     assert!(!fixture.workspace.join("unadmitted.txt").exists());
     assert!(host
         .read_argentic_publication_intents(system)
@@ -4340,7 +4453,9 @@ async fn resumed_conversation_requires_a_new_approval_for_the_same_write() {
     })
     .await
     .unwrap();
-    submit_done(server.next().await);
+    let request = server.next().await;
+    assert_write_applied(&request);
+    submit_done(request);
     let state = finish(&host, &run).await;
     assert_eq!(state["verdict"], "succeeded");
     let path = f.workspace.join("reviewed");
@@ -6190,6 +6305,27 @@ fn write_memo(request: Request) {
     request.tool("write", json!({"path":"memo.txt","content":"approved"}));
 }
 
+fn assert_write_applied(request: &Request) {
+    let messages = request.body["messages"].as_array().unwrap();
+    let (index, call) = messages
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(index, message)| Some((index, message["tool_calls"].as_array()?.last()?)))
+        .expect("missing write call");
+    assert_eq!(call["function"]["name"], "write", "{call}");
+    let result = messages[index + 1..]
+        .iter()
+        .find(|message| message["role"] == "tool" && message["tool_call_id"] == call["id"])
+        .expect("missing write result");
+    assert!(
+        result["content"]
+            .as_str()
+            .is_some_and(|content| content.contains("Applied 1 file change")),
+        "write failed: {result}"
+    );
+}
+
 fn send_plan(request: Request, step: &str) {
     request.tool("plan", json!({"steps":[{"step":step,"status":"pending"}]}));
 }
@@ -6212,7 +6348,9 @@ async fn plan_first_auto_blocks_writes_until_a_plan() {
         assert!(!f.workspace.join("memo.txt").exists());
         send_plan(blocked, "Write the memo");
         write_memo(server.receive().await);
-        submit_done(server.receive().await);
+        let result = server.receive().await;
+        assert_write_applied(&result);
+        submit_done(result);
     };
     // Advance on requests or a terminal run, with one outer deadlock guard
     // instead of a wall-clock deadline on each loopback exchange.
@@ -6355,7 +6493,9 @@ async fn plan_first_ask_stays_locked_until_human_accepts_a_revision() {
             let ask = pending_ask(&host, &scope).await;
             answer_person(&host, &scope, ask, "yes", "").await;
             write_memo(server.next().await);
-            submit_done(server.next().await);
+            let result = server.next().await;
+            assert_write_applied(&result);
+            submit_done(result);
             completed(&finish(&host, &run).await);
             assert_eq!(
                 std::fs::read_to_string(f.workspace.join("memo.txt")).unwrap(),
@@ -6830,6 +6970,7 @@ async fn escalated_person_approval_satisfies_live_person_requirement() {
     send_text(review, r#"{"verdict":"ESCALATE"}"#);
     answer_next_argentic_ask(&host, &run).await;
     let next = server.next().await;
+    assert_write_applied(&next);
     assert!(f.workspace.join("memo.txt").is_file(), "{}", next.body);
     submit_done(next);
     completed(&finish(&host, &run).await);
