@@ -13,8 +13,10 @@ pub enum Layer {
 #[derive(Clone, Debug)]
 pub struct Settings {
     limits: BTreeMap<&'static str, (u32, Layer)>,
+    pub(crate) hosted_profile: bool,
     pub(crate) compaction: Compaction,
     pub(crate) force_submission_on_correction: bool,
+    pub(crate) recover_textual_tool_calls: bool,
     shell_excludes: Vec<String>,
     cgroup_root: Option<PathBuf>,
     staging_volumes: Option<PathBuf>,
@@ -43,11 +45,20 @@ impl Default for Compaction {
     }
 }
 
+pub const DEFAULT_RUN_PROVIDER_REQUESTS: u32 = 512;
+
+const HOSTED_LIMITS: &[(&str, u32)] = &[
+    ("maxTurns", 32),
+    ("maxOutputTokens", 4_096),
+    ("maxTotalTokens", 4_000_000),
+    ("maxProviderRequests", 48),
+];
+
 const DEFAULTS: &[(&str, u32)] = &[
     ("maxTurns", 96),
     ("maxOutputTokens", 16_384),
-    ("maxTotalTokens", u32::MAX),
-    ("maxProviderRequests", u32::MAX),
+    ("maxTotalTokens", 8_000_000),
+    ("maxProviderRequests", 128),
     ("cancelGraceMs", 250),
     ("maxParallelReads", 4),
     ("maxTurnMs", 600_000),
@@ -116,8 +127,10 @@ impl Default for Settings {
                 .iter()
                 .map(|&(key, value)| (key, (value, Layer::Default)))
                 .collect(),
+            hosted_profile: false,
             compaction: Compaction::default(),
             force_submission_on_correction: true,
+            recover_textual_tool_calls: false,
             shell_excludes: SHELL_EXCLUDES
                 .iter()
                 .map(|pattern| (*pattern).into())
@@ -139,15 +152,36 @@ impl Settings {
     /// only lower the inherited limits. Absent fields retain their source.
     pub fn resolve(host: &Value, user: &Value, project: &Value) -> Result<Self, String> {
         let mut settings = Self::default();
+        if user
+            .get("budgetProfile")
+            .or_else(|| host.get("budgetProfile"))
+            .and_then(Value::as_str)
+            == Some("hosted")
+        {
+            settings.hosted_profile = true;
+            for &(key, limit) in HOSTED_LIMITS {
+                settings.limits.insert(key, (limit, Layer::Default));
+            }
+        }
         for (layer, data) in [
             (Layer::Host, host),
             (Layer::User, user),
             (Layer::Project, project),
         ] {
+            if layer == Layer::Project {
+                for key in ["budgetProfile", "recoverTextualToolCalls"] {
+                    if data.get(key).is_some() {
+                        return Err(format!("Project: {key} must be set by the host or user"));
+                    }
+                }
+            }
             let schema = SCHEMA.as_ref().map_err(Clone::clone)?;
             schema
                 .validate(data)
                 .map_err(|e| format!("{layer:?}: {e}"))?;
+            if let Some(enabled) = data["recoverTextualToolCalls"].as_bool() {
+                settings.recover_textual_tool_calls = enabled;
+            }
             if layer != Layer::Host
                 && (data.get("shellCgroupRoot").is_some()
                     || data.get("shellStagingVolumes").is_some()
@@ -306,6 +340,10 @@ impl Settings {
 
     pub fn get(&self, key: &str) -> Option<(u32, Layer)> {
         self.limits.get(key).copied()
+    }
+
+    pub(crate) fn requires_reported_usage(&self) -> bool {
+        self.limits["maxTotalTokens"].1 != Layer::Default
     }
 
     /// Keep a host-enforced cleanup deadline above the harness grace period.

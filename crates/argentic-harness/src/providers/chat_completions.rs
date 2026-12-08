@@ -594,6 +594,7 @@ fn parse_usage(usage: &Value) -> Option<Usage> {
             .or_else(|| usage["cache_read_tokens"].as_u64())
             .unwrap_or(0),
         cache_creation_tokens: usage["cache_creation_tokens"].as_u64().unwrap_or(0),
+        reasoning_tokens: usage["completion_tokens_details"]["reasoning_tokens"].as_u64(),
     })
 }
 

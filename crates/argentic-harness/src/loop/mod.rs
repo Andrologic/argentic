@@ -3,8 +3,11 @@
 mod compaction;
 pub use compaction::history_bytes;
 mod delegate;
+mod output;
 mod plan;
 mod repetition;
+mod telemetry;
+pub use telemetry::{ProviderUsage, RequestKind, RequestMeasurement, WorkUsage};
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests;
@@ -15,7 +18,7 @@ use std::{
     borrow::Cow,
     collections::{HashMap, HashSet, VecDeque},
     sync::{
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicU32, AtomicU8, Ordering},
         Arc, Mutex, MutexGuard,
     },
     time::Duration,
@@ -26,11 +29,15 @@ use futures::{stream, StreamExt};
 use serde_json::{json, Value};
 use tempfile::NamedTempFile;
 use thiserror::Error;
-use tokio::sync::{mpsc, oneshot, OwnedMutexGuard};
+use tokio::{
+    sync::{mpsc, oneshot, OwnedMutexGuard},
+    time::{self, Instant},
+};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use tracing::Instrument;
 
 use crate::{
-    config::{Layer, Settings},
+    config::Settings,
     providers::{
         contains_credential, credential::TextScreen, Chunk, DeliveryProgress, DeliveryStatus,
         Finish, Message, ModelName, Provider, ProviderError, Request, RunRequestBudget, ToolCall,
@@ -92,6 +99,7 @@ pub struct Artifact {
 #[derive(Debug)]
 pub struct RunReport {
     pub outcome: Result<Outcome, Failure>,
+    pub usage: Option<WorkUsage>,
     pub physical_end: PhysicalEnd,
     pub artifacts: Vec<Artifact>,
     pub messages: Vec<Message>,
@@ -161,6 +169,10 @@ pub struct Steer {
 
 #[derive(Debug)]
 pub enum Event<'a> {
+    ProviderUsage(ProviderUsage),
+    TextualToolCallUnexecuted {
+        turn: u32,
+    },
     VisibleText {
         turn: u32,
         text: &'a str,
@@ -186,6 +198,7 @@ pub enum Event<'a> {
         after_tokens: usize,
         truncated_tool_results: usize,
         summarized_messages: usize,
+        dropped_messages: usize,
     },
     HistoryPruned {
         before_bytes: usize,
@@ -359,11 +372,12 @@ pub struct Harness {
     context_window: Option<u32>,
     mission_message_count: usize,
     provider_credential: Option<String>,
+    strip_inline_think: bool,
     plan: PlanMode,
     delegation: bool,
     hooks: Vec<Arc<dyn Hook>>,
     tool_choices: ToolChoiceCache,
-    run_requests: Option<RunRequestBudget>,
+    run_requests: Option<Option<RunRequestBudget>>,
 }
 
 impl Harness {
@@ -375,6 +389,7 @@ impl Harness {
             context_window: None,
             mission_message_count: 1,
             provider_credential: None,
+            strip_inline_think: false,
             plan: PlanMode::Off,
             delegation: false,
             hooks: Vec::new(),
@@ -383,8 +398,10 @@ impl Harness {
         }
     }
 
+    /// Share a request ceiling with other runs. Passing None disables that
+    /// ceiling. Without an override, each run gets a fresh default ceiling.
     pub fn with_run_request_budget(mut self, budget: Option<RunRequestBudget>) -> Self {
-        self.run_requests = budget;
+        self.run_requests = Some(budget);
         self
     }
 
@@ -398,6 +415,11 @@ impl Harness {
     pub fn with_provider_credential(mut self, credential: Option<String>) -> Self {
         self.provider_credential =
             credential.filter(|key| key.len() >= crate::providers::MIN_SCREENED_CREDENTIAL_BYTES);
+        self
+    }
+
+    pub fn with_inline_think_stripping(mut self, enabled: bool) -> Self {
+        self.strip_inline_think = enabled;
         self
     }
 
@@ -442,18 +464,18 @@ impl Harness {
     ) -> RunReport {
         let settings = &self.settings;
         let turns = settings.limit("maxTurns");
-        let tokens = settings
-            .get("maxTotalTokens")
-            .filter(|(_, layer)| *layer != Layer::Default)
-            .map(|(limit, _)| u64::from(limit));
         let budget = Arc::new(Mutex::new(Budget {
             turns,
-            tokens,
-            requests: settings
-                .get("maxProviderRequests")
-                .filter(|(_, layer)| *layer != Layer::Default)
-                .map(|(limit, _)| Arc::new(std::sync::atomic::AtomicU32::new(limit))),
-            run_requests: self.run_requests.clone(),
+            tokens: Some(u64::from(settings.limit("maxTotalTokens"))),
+            require_reported_usage: settings.requires_reported_usage(),
+            requests: Some(Arc::new(AtomicU32::new(
+                settings.limit("maxProviderRequests"),
+            ))),
+            run_requests: self
+                .run_requests
+                .clone()
+                .unwrap_or_else(|| Some(RunRequestBudget::default())),
+            summary_allowance: Arc::new(AtomicU32::new(compaction::MAX_SUMMARY_REQUESTS_PER_WORK)),
             ..Budget::default()
         }));
         let output = ToolOutput::for_work(self.provider_credential.as_deref()).with_work_resources(
@@ -510,6 +532,7 @@ impl Harness {
                 cancel: &cancel,
                 tracker,
                 text: String::new(),
+                textual_call_nonce: NEXT_TEXTUAL_CALL_NONCE.fetch_add(1, Ordering::Relaxed),
                 artifacts: Vec::new(),
                 corrections: 0,
                 repetition: Default::default(),
@@ -533,6 +556,11 @@ impl Harness {
                 budget,
                 output,
                 turn_limit,
+                request_kind: if parent_tracker.is_some() {
+                    RequestKind::Delegate
+                } else {
+                    RequestKind::Turn
+                },
             };
             let grace = Duration::from_millis(u64::from(self.settings.limit("cancelGraceMs")));
             let (outcome, mut deadline, mut forced) = {
@@ -622,8 +650,13 @@ impl Harness {
                 work.messages.truncate(instance.history_end);
             }
             compaction::bound_history(&mut work.messages, instance.protected_prefix);
+            let usage = instance
+                .budget()
+                .ok()
+                .map(|budget| WorkUsage::snapshot(&budget, outcome.as_ref().err()));
             RunReport {
                 outcome,
+                usage,
                 physical_end: PhysicalEnd {
                     forced,
                     pending_workers,
@@ -637,6 +670,7 @@ impl Harness {
 }
 
 const PLAN_REQUIRED: &str = r#"{"error":"Present a plan using the plan tool before proceeding."}"#;
+static NEXT_TEXTUAL_CALL_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 struct RunResources<'a> {
     budget: Arc<Mutex<Budget>>,
@@ -648,7 +682,13 @@ struct RunResources<'a> {
 struct Budget {
     turns: u32,
     tokens: Option<u64>,
-    requests: Option<Arc<std::sync::atomic::AtomicU32>>,
+    require_reported_usage: bool,
+    requests: Option<Arc<AtomicU32>>,
+    wire_attempts: Arc<AtomicU32>,
+    summary_allowance: Arc<AtomicU32>,
+    charged_tokens: u64,
+    cache_read_tokens: u64,
+    cache_creation_tokens: u64,
     run_requests: Option<RunRequestBudget>,
     reviews: u32,
     review_turn: u32,
@@ -658,7 +698,11 @@ struct Budget {
 
 impl Budget {
     fn delivery(&self) -> DeliveryProgress {
-        DeliveryProgress::with_attempts(self.requests.clone(), self.run_requests.clone())
+        DeliveryProgress::with_attempts(
+            self.requests.clone(),
+            self.run_requests.clone(),
+            self.wire_attempts.clone(),
+        )
     }
 
     fn has_turn(&self) -> bool {
@@ -666,13 +710,38 @@ impl Budget {
     }
 
     fn charge(&mut self, tokens: u64) {
+        self.charged_tokens = self.charged_tokens.saturating_add(tokens);
+        if let Some(run) = &self.run_requests {
+            run.charge_tokens(tokens);
+        }
         self.tokens = self
             .tokens
             .map(|remaining| remaining.saturating_sub(tokens));
     }
 
+    fn record_cache_usage(&mut self, usage: Option<Usage>) {
+        if let Some(usage) = usage {
+            self.cache_read_tokens = self
+                .cache_read_tokens
+                .saturating_add(usage.cache_read_tokens);
+            self.cache_creation_tokens = self
+                .cache_creation_tokens
+                .saturating_add(usage.cache_creation_tokens);
+        }
+    }
+
+    fn refund(&mut self, tokens: u64) {
+        self.charged_tokens = self.charged_tokens.saturating_sub(tokens);
+        self.tokens = self
+            .tokens
+            .map(|remaining| remaining.saturating_add(tokens));
+        if let Some(run) = &self.run_requests {
+            run.refund_tokens(tokens);
+        }
+    }
+
     fn exhaust(&mut self) {
-        self.charge(u64::MAX);
+        self.tokens = self.tokens.map(|_| 0);
     }
 }
 
@@ -687,32 +756,43 @@ pub struct ReviewBudget {
 }
 
 impl ReviewBudget {
-    pub fn reserve(&self, prompt_tokens: u64, max_output: u32) -> Option<ReviewReservation> {
-        let mut budget = self.shared.lock().ok()?;
+    pub fn turn(&self) -> u32 {
+        self.turn
+    }
+
+    pub fn reserve(
+        &self,
+        prompt_tokens: u64,
+        max_output: u32,
+    ) -> Result<Option<ReviewReservation>, Failure> {
+        let mut budget = self
+            .shared
+            .lock()
+            .map_err(|_| Failure::Port("Work budget unavailable".into()))?;
         let tokens = prompt_tokens.saturating_add(u64::from(max_output));
         if budget.review_overrun
             || self.turn < budget.review_turn
             || budget.reviews >= MAX_REVIEWS_PER_WORK
             || budget.tokens.is_some_and(|remaining| remaining < tokens)
         {
-            return None;
+            return Ok(None);
         }
         if self.turn > budget.review_turn {
             budget.review_turn = self.turn;
             budget.reviews_this_turn = 0;
         }
         if budget.reviews_this_turn >= MAX_REVIEWS_PER_TURN {
-            return None;
+            return Ok(None);
         }
         budget.reviews_this_turn += 1;
         budget.reviews += 1;
         budget.charge(tokens);
-        Some(ReviewReservation {
+        Ok(Some(ReviewReservation {
             delivery: budget.delivery(),
             shared: self.shared.clone(),
             tokens,
             max_output,
-        })
+        }))
     }
 }
 
@@ -730,24 +810,31 @@ impl ReviewReservation {
         self.delivery.clone()
     }
 
+    pub fn release(self) {
+        if let Ok(mut budget) = self.shared.lock() {
+            budget.refund(self.tokens);
+        }
+    }
+
     /// Keep the reservation charged if the stream fails or omits usage.
     pub fn settle(self, usage: Option<Usage>) -> bool {
         let Ok(mut budget) = self.shared.lock() else {
             return false;
         };
+        budget.record_cache_usage(usage);
         let Some(remaining) = budget.tokens else {
             return true;
         };
         let Some(usage) = usage else {
-            return false;
+            return !budget.require_reported_usage;
         };
         let actual = usage.prompt_tokens.saturating_add(usage.completion_tokens);
         budget.review_overrun |= actual.saturating_sub(self.tokens) > remaining;
-        budget.tokens = Some(if actual <= self.tokens {
-            remaining.saturating_add(self.tokens - actual)
+        if actual <= self.tokens {
+            budget.refund(self.tokens - actual);
         } else {
-            remaining.saturating_sub(actual - self.tokens)
-        });
+            budget.charge(actual - self.tokens);
+        }
         actual <= self.tokens && usage.completion_tokens <= u64::from(self.max_output)
     }
 }
@@ -780,6 +867,7 @@ struct Instance<'a> {
     cancel: &'a CancellationToken,
     tracker: &'a TaskTracker,
     text: String,
+    textual_call_nonce: u64,
     artifacts: Vec<Artifact>,
     corrections: u32,
     repetition: repetition::Repetition,
@@ -805,6 +893,14 @@ struct Instance<'a> {
     budget: Arc<Mutex<Budget>>,
     output: ToolOutput,
     turn_limit: u32,
+    request_kind: RequestKind,
+}
+
+struct TurnAttempt {
+    deadline: Instant,
+    retries: u32,
+    reduced_output: bool,
+    requested_output: u32,
 }
 
 impl Instance<'_> {
@@ -821,18 +917,11 @@ impl Instance<'_> {
         Ok(())
     }
 
-    fn account(&self, charge: Result<u64, Failure>) -> Result<Option<u64>, Failure> {
+    fn charge_tokens(&self, tokens: u64, usage: Option<Usage>) -> Result<(), Failure> {
         let mut budget = self.budget()?;
-        match charge {
-            Ok(charge) => {
-                budget.charge(charge);
-                Ok(budget.tokens)
-            }
-            Err(error) => {
-                budget.exhaust();
-                Err(error)
-            }
-        }
+        budget.charge(tokens);
+        budget.record_cache_usage(usage);
+        Ok(())
     }
 
     async fn request(
@@ -842,12 +931,16 @@ impl Instance<'_> {
         definitions: &[ToolDefinition],
         tool_bytes: usize,
         remaining: Option<u64>,
-        requested_output: &mut u32,
+        attempt: &mut TurnAttempt,
     ) -> Result<Response, Failure> {
         let mut messages = Cow::Borrowed(work.messages.as_slice());
         for hook in &self.harness.hooks {
-            hook.prepare_request(turn, &mut messages, self.cancel)
-                .await?;
+            time::timeout_at(
+                attempt.deadline,
+                hook.prepare_request(turn, &mut messages, self.cancel),
+            )
+            .await
+            .map_err(|_| ProviderError::TurnTimeout)??;
         }
         let mut owned = match messages {
             Cow::Borrowed(messages) if std::ptr::eq(messages, work.messages.as_slice()) => None,
@@ -862,7 +955,13 @@ impl Instance<'_> {
         let mut index = 0;
         while let Some(steer) = self.pending_steer.get(index) {
             drop(guard.take());
-            match self.port.admit_steer(&steer.id, self.cancel).await? {
+            match time::timeout_at(
+                attempt.deadline,
+                self.port.admit_steer(&steer.id, self.cancel),
+            )
+            .await
+            .map_err(|_| ProviderError::TurnTimeout)??
+            {
                 SteerAdmission::Admit(admitted) => {
                     guard = admitted;
                     if let Some(reference) = &steer.reference {
@@ -913,7 +1012,7 @@ impl Instance<'_> {
         if max_output_tokens < min_output_tokens {
             return Err(Failure::TokenLimit);
         }
-        *requested_output = max_output_tokens;
+        attempt.requested_output = max_output_tokens;
         // An admitted steer may request other tools. Otherwise, force the
         // result tool by name when armed. The HTTP layer applies the fallback
         // learned in this session and keeps the full tool list to restore.
@@ -923,175 +1022,161 @@ impl Instance<'_> {
             && (turn == self.turn_limit
                 || self.budget()?.turns == 0
                 || self.delivery.remaining_attempts() == 1);
-        let tool_choice = if index == 0
-            && (self.force_submission || final_submission)
+        let force_choice = index == 0 && (self.force_submission || final_submission)
             // A tool-choice rejection refunds the work cap only. Keep the
             // last shared wire attempt available for inference.
-            && self.delivery.remaining_run_attempts() > 1
-            && self.tool_choice_rejected.load(Ordering::Relaxed) < 2
-        {
+            && self.delivery.remaining_run_attempts() > 1;
+        let choice_rejected = self.tool_choice_rejected.load(Ordering::Relaxed);
+        let tool_choice = if force_choice && choice_rejected < 2 {
             ToolChoice::Named(SUBMIT_RESULT)
         } else {
             ToolChoice::Auto
         };
         let delivery = self.delivery.clone();
-        let provider = self.harness.provider.clone();
-        let request = provider.stream(
-            Request {
-                model: &work.model,
-                reasoning_effort: work.reasoning_effort.as_deref(),
-                messages: messages.messages,
-                tools: definitions,
-                tool_choice,
-                tool_choice_rejected: Some(self.tool_choice_rejected),
-                max_output_tokens,
-                limits: (&self.harness.settings).into(),
-                delivery: delivery.clone(),
-            },
-            self.cancel.child_token(),
-        );
-        tokio::pin!(request);
-        // Start the request under admission. Waiting on HTTP while holding the
-        // gate would prevent Stop and the sender's own deadline from settling.
-        let first = futures::poll!(&mut request);
-        drop(guard);
-        let opened = match first {
-            std::task::Poll::Ready(result) => result,
-            std::task::Poll::Pending if self.pending_steer.is_empty() => request.await,
-            std::task::Poll::Pending => {
-                tokio::select! {
-                    biased;
-                    _ = delivery.accepted() => {
-                        self.settle_steer().await?;
-                        request.await
-                    }
-                    result = &mut request => result,
-                }
-            }
-        };
-        if opened.is_ok() {
-            // Providers which return a stream directly have accepted the turn.
-            delivery.report(DeliveryStatus::Accepted);
+        if force_choice && choice_rejected >= 2 {
+            delivery.record_tool_choice_fallback(2);
         }
-        // Keep the same offer across recovery attempts. Acceptance can still
-        // settle it immediately, including when opening the body fails.
-        if delivery.status() == DeliveryStatus::Accepted {
-            self.settle_steer().await?;
-        }
-        let mut stream = match opened {
-            Err(error @ ProviderError::Interrupted { .. }) => {
-                if delivery.status() != DeliveryStatus::NotDelivered {
-                    self.account_interrupted(input, max_output_tokens, 0)?;
-                }
-                return Err(error.into());
-            }
-            other => other?,
-        };
-        let mut text = String::new();
-        let mut reasoning = String::new();
-        let credential = self.harness.provider_credential.as_deref();
-        let mut text_screen = TextScreen::new(credential);
-        let mut reasoning_screen = TextScreen::new(credential);
-        let mut replay = None;
-        let mut calls = Vec::new();
-        let mut ids = HashSet::new();
-        let mut refused = HashSet::new();
+        let mut measurement = RequestMeasurement::new(turn, self.request_kind, max_output_tokens);
+        measurement.turn_recovery(attempt.retries, attempt.reduced_output);
         let mut bytes = 0usize;
-        while let Some(chunk) = stream.next().await {
-            self.active()?;
-            let chunk = match chunk {
-                Err(
-                    error @ (ProviderError::Interrupted { .. }
-                    | ProviderError::ContextWindowExceeded),
-                ) => {
-                    self.account_interrupted(input, max_output_tokens, bytes)?;
-                    return Err(error.into());
-                }
-                other => other?,
-            };
-            match chunk {
-                Chunk::Text(part) => {
-                    let part = text_screen.push(part);
-                    account_bytes(&mut bytes, part.len())?;
-                    self.visible_text(turn, &part).await?;
-                    text.push_str(&part);
-                }
-                Chunk::Reasoning(part) => {
-                    let part = reasoning_screen.push(part);
-                    account_bytes(&mut bytes, part.len())?;
-                    self.reasoning_text(turn, &part).await?;
-                    reasoning.push_str(&part);
-                }
-                Chunk::ToolCall(mut call) => {
-                    if credential.is_some_and(|key| {
-                        key.len() >= MIN_SCREENED_CREDENTIAL_BYTES
-                            && (call.id.contains(key) || call.name.contains(key))
-                    }) {
-                        return Err(credential_in_response());
-                    }
-                    if credential.is_some_and(|key| contains_credential(&call.arguments, key)) {
-                        refused.insert(call.id.clone());
-                        // Invalid JSON asks the Host's submission controller for its normal
-                        // correction without sending the credential to the controller.
-                        call.arguments.clear();
-                    }
-                    account_bytes(
-                        &mut bytes,
-                        call.arguments
-                            .len()
-                            .saturating_add(call.id.len())
-                            .saturating_add(call.name.len()),
-                    )?;
-                    if calls.len() >= 128
-                        || call.id.is_empty()
-                        || call.name.is_empty()
-                        || !ids.insert(call.id.clone())
-                    {
-                        return Err(ProviderError::Invalid("Invalid tool call batch".into()).into());
-                    }
-                    calls.push(call);
-                }
-                Chunk::Replay(mut state) => {
-                    if credential.is_some_and(|key| !state.screen(key)) {
-                        return Err(credential_in_response());
-                    }
-                    replay = Some(state);
-                }
-                Chunk::End { finish, usage } => {
-                    if finish == Finish::ContextWindowExceeded {
-                        if usage.is_some() {
-                            self.account(compaction::token_charge(
-                                usage,
-                                remaining,
-                                max_output_tokens,
-                            ))?;
-                        } else {
-                            self.account_interrupted(input, max_output_tokens, bytes)?;
+        let mut observed_bytes = 0usize;
+        let cancel = self.cancel.clone();
+        let stream = time::timeout_at(
+            attempt.deadline,
+            async {
+                let provider = self.harness.provider.clone();
+                let request = provider.stream(
+                    Request {
+                        model: &work.model,
+                        reasoning_effort: work.reasoning_effort.as_deref(),
+                        messages: messages.messages,
+                        tools: definitions,
+                        tool_choice,
+                        tool_choice_rejected: Some(self.tool_choice_rejected),
+                        max_output_tokens,
+                        limits: (&self.harness.settings).into(),
+                        delivery: delivery.clone(),
+                    },
+                    self.cancel.child_token(),
+                );
+                tokio::pin!(request);
+                // Start the request under admission. Waiting on HTTP while holding the
+                // gate would prevent Stop and the sender's own deadline from settling.
+                let first = futures::poll!(&mut request);
+                drop(guard);
+                let opened = match first {
+                    std::task::Poll::Ready(result) => result,
+                    std::task::Poll::Pending if self.pending_steer.is_empty() => request.await,
+                    std::task::Poll::Pending => {
+                        tokio::select! {
+                            biased;
+                            _ = delivery.accepted() => {
+                                self.settle_steer().await?;
+                                request.await
+                            }
+                            result = &mut request => result,
                         }
-                        return Err(ProviderError::ContextWindowExceeded.into());
                     }
-                    let tail = text_screen.finish();
-                    account_bytes(&mut bytes, tail.len())?;
-                    self.visible_text(turn, &tail).await?;
-                    text.push_str(&tail);
-                    let tail = reasoning_screen.finish();
-                    account_bytes(&mut bytes, tail.len())?;
-                    self.reasoning_text(turn, &tail).await?;
-                    reasoning.push_str(&tail);
-                    if finish != Finish::Length {
-                        self.port
-                            .assistant_message(turn, &text, self.cancel)
-                            .await?;
-                    }
-                    match finish {
-                        Finish::Filtered => return Err(Failure::Filtered),
-                        Finish::ToolCalls if calls.is_empty() => {
-                            return Err(ProviderError::Invalid(
-                                "Tool call finish without a tool call".into(),
-                            )
-                            .into())
+                };
+                if opened.is_ok() {
+                    // Providers which return a stream directly have accepted the turn.
+                    delivery.report(DeliveryStatus::Accepted);
+                }
+                // Keep the same offer across recovery attempts. Acceptance can still
+                // settle it immediately, including when opening the body fails.
+                if delivery.status() == DeliveryStatus::Accepted {
+                    self.settle_steer().await?;
+                }
+                let mut stream = opened?;
+                let mut text = String::new();
+                let mut reasoning = String::new();
+                let credential = self.harness.provider_credential.as_deref();
+                let mut text_screen = TextScreen::new(credential);
+                let mut think = output::InlineThink::new(self.harness.strip_inline_think);
+                let mut reasoning_screen = TextScreen::new(credential);
+                let mut replay = None;
+                let mut calls = Vec::new();
+                let mut ids = HashSet::new();
+                let mut refused = HashSet::new();
+                while let Some(chunk) = stream.next().await {
+                    self.active()?;
+                    let chunk = chunk?;
+                    match chunk {
+                        Chunk::Text(part) => {
+                            observed_bytes = observed_bytes.saturating_add(part.len());
+                            let part = text_screen.push(think.push(&part));
+                            account_bytes(&mut bytes, part.len())?;
+                            self.visible_text(turn, &part).await?;
+                            text.push_str(&part);
                         }
-                        _ => {
+                        Chunk::Reasoning(part) => {
+                            observed_bytes = observed_bytes.saturating_add(part.len());
+                            let part = reasoning_screen.push(part);
+                            account_bytes(&mut bytes, part.len())?;
+                            self.reasoning_text(turn, &part).await?;
+                            reasoning.push_str(&part);
+                        }
+                        Chunk::ToolCall(mut call) => {
+                            let metadata_bytes = call.id.len().saturating_add(call.name.len());
+                            observed_bytes = observed_bytes
+                                .saturating_add(metadata_bytes)
+                                .saturating_add(call.arguments.len());
+                            if credential.is_some_and(|key| {
+                                key.len() >= MIN_SCREENED_CREDENTIAL_BYTES
+                                    && (call.id.contains(key) || call.name.contains(key))
+                            }) {
+                                return Err(credential_in_response());
+                            }
+                            if credential
+                                .is_some_and(|key| contains_credential(&call.arguments, key))
+                            {
+                                refused.insert(call.id.clone());
+                                // Invalid JSON asks the Host's submission controller for its normal
+                                // correction without sending the credential to the controller.
+                                call.arguments.clear();
+                            }
+                            account_bytes(
+                                &mut bytes,
+                                metadata_bytes.saturating_add(call.arguments.len()),
+                            )?;
+                            if calls.len() >= 128
+                                || call.id.is_empty()
+                                || call.name.is_empty()
+                                || !ids.insert(call.id.clone())
+                            {
+                                return Err(ProviderError::Invalid(
+                                    "Invalid tool call batch".into(),
+                                )
+                                .into());
+                            }
+                            calls.push(call);
+                        }
+                        Chunk::Replay(mut state) => {
+                            if self.harness.strip_inline_think {
+                                output::strip_replay(&mut state);
+                            }
+                            if credential.is_some_and(|key| !state.screen(key)) {
+                                return Err(credential_in_response());
+                            }
+                            replay = Some(state);
+                        }
+                        Chunk::End { finish, usage } => {
+                            measurement.terminal(finish, usage);
+                            if finish == Finish::ContextWindowExceeded {
+                                return Err(ProviderError::ContextWindowExceeded.into());
+                            }
+                            let mut tail = text_screen.push(think.finish());
+                            tail.push_str(&text_screen.finish());
+                            account_bytes(&mut bytes, tail.len())?;
+                            self.visible_text(turn, &tail).await?;
+                            text.push_str(&tail);
+                            let tail = reasoning_screen.finish();
+                            account_bytes(&mut bytes, tail.len())?;
+                            self.reasoning_text(turn, &tail).await?;
+                            reasoning.push_str(&tail);
+                            if finish == Finish::Filtered {
+                                return Err(Failure::Filtered);
+                            }
                             return Ok(Response {
                                 text,
                                 reasoning,
@@ -1099,29 +1184,71 @@ impl Instance<'_> {
                                 calls,
                                 refused,
                                 finish,
-                                usage,
-                                input_tokens: input,
-                                max_output_tokens,
-                            })
+                            });
                         }
                     }
                 }
+                Err(ProviderError::Invalid("Provider ended without a terminal chunk".into()).into())
             }
+            .instrument(tracing::info_span!(
+                "argentic.provider",
+                turn,
+                max_output_tokens
+            )),
+        );
+        let response = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(Failure::Cancelled),
+            response = stream => response.unwrap_or(Err(ProviderError::TurnTimeout.into())),
+        };
+        let usage = measurement.usage();
+        let finish = measurement.finish_reason();
+        let estimate = if finish == Some(Finish::ContextWindowExceeded)
+            || matches!(
+                response,
+                Err(Failure::Provider(
+                    ProviderError::Interrupted { .. } | ProviderError::ContextWindowExceeded
+                ))
+            ) {
+            (1_024 + observed_bytes as u64 / 3).min(u64::from(max_output_tokens))
+        } else {
+            u64::from(max_output_tokens)
+        };
+        let charged = match usage {
+            Some(usage) => usage.prompt_tokens.saturating_add(usage.completion_tokens),
+            None if delivery.status() != DeliveryStatus::NotDelivered => {
+                input.saturating_add(estimate)
+            }
+            None => 0,
+        };
+        self.charge_tokens(charged, usage)?;
+        let token_error = match usage {
+            Some(usage)
+                if remaining.is_some_and(|limit| charged > limit)
+                    || usage.completion_tokens > u64::from(max_output_tokens) =>
+            {
+                Some(Failure::TokenLimit)
+            }
+            None if response.is_ok()
+                && finish != Some(Finish::Length)
+                && self.harness.settings.requires_reported_usage() =>
+            {
+                Some(Failure::MissingUsage)
+            }
+            _ => None,
+        };
+        if token_error.is_some() {
+            self.budget()?.exhaust();
         }
-        Err(ProviderError::Invalid("Provider ended without a terminal chunk".into()).into())
-    }
-
-    fn account_interrupted(
-        &self,
-        input: u64,
-        max_output: u32,
-        bytes: usize,
-    ) -> Result<(), Failure> {
-        // An error before the terminal chunk carries no usage. Leave room
-        // for buffered or hidden output even when no text was received.
-        let output = (1_024 + bytes as u64 / 3).min(u64::from(max_output));
-        self.account(Ok(input.saturating_add(output)))?;
-        Ok(())
+        let response = match token_error {
+            Some(error) => Err(error),
+            None => response,
+        };
+        let event = measurement.complete(&delivery, charged, response.as_ref().err());
+        self.port
+            .event(Event::ProviderUsage(event), self.cancel)
+            .await?;
+        response
     }
 
     async fn visible_text(&mut self, turn: u32, text: &str) -> Result<(), Failure> {
@@ -1177,7 +1304,10 @@ impl Instance<'_> {
             let call = &batch[0];
             if call.name == plan::TOOL && self.harness.plan != PlanMode::Off {
                 self.before(turn, call).await?;
-                let (result, revise) = self.update_plan(call).await?;
+                let (result, revise) = self
+                    .update_plan(call)
+                    .instrument(tracing::info_span!("argentic.tool.plan", turn))
+                    .await?;
                 self.publish_tool(turn, call, &result, &mut work.messages)
                     .await?;
                 if revise {
@@ -1199,7 +1329,11 @@ impl Instance<'_> {
                 self.before(turn, call).await?;
             }
             let outputs = if call.name == delegate::TOOL {
-                vec![match self.delegate(work, call).await {
+                vec![match self
+                    .delegate(work, call)
+                    .instrument(tracing::info_span!("argentic.tool.delegate", turn))
+                    .await
+                {
                     Ok(page) => Ok(page),
                     Err(delegate::DelegateError::Tool(error)) => Err(error),
                     Err(delegate::DelegateError::Budget(error)) => return Err(error),
@@ -1207,13 +1341,16 @@ impl Instance<'_> {
             } else if batch.len() > 1 {
                 stream::iter(batch.iter().cloned())
                     .map(|call| {
-                        self.harness.registry.execute_read(
-                            call,
-                            self.cancel.child_token(),
-                            self.tracker,
-                            &self.output,
-                            false,
-                        )
+                        self.harness
+                            .registry
+                            .execute_read(
+                                call,
+                                self.cancel.child_token(),
+                                self.tracker,
+                                &self.output,
+                                false,
+                            )
+                            .instrument(tracing::info_span!("argentic.tool", turn))
                     })
                     .buffered(batch.len())
                     .collect::<Vec<_>>()
@@ -1511,9 +1648,6 @@ struct Response {
     calls: Vec<ToolCall>,
     refused: HashSet<String>,
     finish: Finish,
-    usage: Option<crate::providers::Usage>,
-    input_tokens: u64,
-    max_output_tokens: u32,
 }
 
 const CREDENTIAL_ARGUMENTS: &str =

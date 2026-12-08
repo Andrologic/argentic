@@ -95,6 +95,14 @@
     "type": "object",
     "additionalProperties": false,
     "properties": {
+      "budgetProfile": {
+        "enum": ["local", "hosted"],
+        "description": "Default work ceilings selected at the host or user layer. Defaults to local. Explicit limit settings override the profile."
+      },
+      "recoverTextualToolCalls": {
+        "type": "boolean",
+        "description": "Allow eligible, schema-valid textual tool calls to use normal tool dispatch. Host or user only. Defaults to false."
+      },
       "maxTurns": {
         "type": "integer"
       },

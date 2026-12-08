@@ -276,6 +276,7 @@ impl Registry {
             .await?;
         let registry = self.clone();
         let output = output.clone();
+        let span = tracing::Span::current();
         let limits = settings.shell();
         let resources = output
             .work_resources
@@ -283,6 +284,7 @@ impl Registry {
             .unwrap_or_else(|| registry.direct_resources(settings));
         tracker
             .spawn_blocking(move || {
+                let _entered = span.enter();
                 let _guards = guards;
                 let text = run(
                     registry,
@@ -524,6 +526,7 @@ fn run(
             #[cfg(target_os = "linux")]
             git_objects: Result<Option<std::path::PathBuf>, String>,
         }
+        let staging = tracing::info_span!("argentic.shell.staging").entered();
         let mut snapshots = Vec::with_capacity(registry.roots.len());
         let mut all_readable = true;
         #[cfg(target_os = "linux")]
@@ -654,6 +657,7 @@ fn run(
             #[cfg(target_os = "linux")]
             resources: Some(resources),
         };
+        drop(staging);
         #[cfg(target_os = "macos")]
         drop(admission);
         let proxy = network
@@ -672,17 +676,20 @@ fn run(
         let run = linux::run;
         #[cfg(target_os = "macos")]
         let run = macos::run;
-        let outcome = run(
-            &args.command,
-            &filesystem,
-            proxy.as_ref(),
-            args.timeout_ms,
-            cancel,
-            // Hold the policy lease through the Bubblewrap startup gate.
-            #[cfg(target_os = "linux")]
-            || admission,
-        );
+        let outcome = tracing::info_span!("argentic.shell.launch").in_scope(|| {
+            run(
+                &args.command,
+                &filesystem,
+                proxy.as_ref(),
+                args.timeout_ms,
+                cancel,
+                // Hold the policy lease through the Bubblewrap startup gate.
+                #[cfg(target_os = "linux")]
+                || admission,
+            )
+        });
         drop(proxy);
+        let _publication_span = tracing::info_span!("argentic.shell.publication").entered();
         let result = outcome.and_then(|mut outcome| {
             let publication =
                 tokio::runtime::Handle::current().block_on(registry.lock_dispatch(

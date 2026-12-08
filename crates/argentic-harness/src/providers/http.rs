@@ -18,8 +18,8 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    Chunk, DeliveryStatus, Message, ModelName, ProviderError, ProviderStream, Request, TurnLimits,
-    LM_STUDIO_ENGINE_INTERRUPTION,
+    Chunk, DeliveryStatus, Message, ModelName, ProviderError, ProviderStream, Request, ToolChoice,
+    TurnLimits, LM_STUDIO_ENGINE_INTERRUPTION,
 };
 
 pub(super) const MAX_EVENT_BYTES: usize = 1024 * 1024;
@@ -174,16 +174,20 @@ impl HttpStream {
         request: Request<'_>,
         effort_field: &str,
     ) -> Result<ProviderStream, ProviderError> {
+        let delivery = request.delivery.clone();
         let budget = TurnBudget::new(request.limits, self.idle_timeout);
         if let Some(fields) = body.as_object_mut() {
             if request
                 .tool_choice_rejected
                 .is_some_and(|level| level.load(Ordering::Relaxed) >= 2)
+                && (fields.remove("tool_choice").is_some()
+                    || matches!(request.tool_choice, ToolChoice::Named(_)))
             {
-                fields.remove("tool_choice");
+                delivery.record_tool_choice_fallback(2);
             }
-            if self.attempt_effort_rejected() {
+            if self.attempt_effort_rejected() && request.reasoning_effort.is_some() {
                 fields.remove(effort_field);
+                delivery.record_effort_fallback();
             }
         }
         let mut retries = 0;
@@ -193,9 +197,10 @@ impl HttpStream {
             .tool_choice_rejected
             .is_some_and(|level| level.load(Ordering::Relaxed) == 1)
         {
-            downgrade_tool_choice(&mut body, &mut full_tools);
+            if let Some(level) = downgrade_tool_choice(&mut body, &mut full_tools) {
+                delivery.record_tool_choice_fallback(level);
+            }
         }
-        let delivery = request.delivery;
         let client = self.client.client(delivery.limits_attempts())?;
         let mut uncertain_attempt = false;
         loop {
@@ -278,6 +283,7 @@ impl HttpStream {
                         }
                     ) && self.drop_effort(&mut body, effort_field)
                     {
+                        delivery.record_effort_fallback();
                         continue;
                     }
                     if let Some(delay) =
@@ -348,12 +354,14 @@ impl HttpStream {
                             if let Some(shared) = request.tool_choice_rejected {
                                 shared.fetch_max(level, Ordering::Relaxed);
                             }
+                            delivery.record_tool_choice_fallback(level);
                             delivery.refund_work_attempt();
                             continue;
                         }
                     }
                     Some(Rejection::Effort) if self.drop_effort(&mut body, effort_field) => {
-                        continue
+                        delivery.record_effort_fallback();
+                        continue;
                     }
                     _ => {}
                 }

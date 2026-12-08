@@ -1,4 +1,4 @@
-use super::{Failure, Harness, Hook, Instance, RunResources, Work};
+use super::{Event, Failure, Harness, Hook, Instance, ProviderUsage, RunResources, Work, WorkPort};
 use crate::{
     providers::{Message, ToolCall, ToolDefinition},
     tools::Page,
@@ -6,7 +6,20 @@ use crate::{
 use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+
+struct ChildUsage(mpsc::Sender<ProviderUsage>);
+
+#[async_trait::async_trait]
+impl WorkPort for ChildUsage {
+    async fn event(&self, event: Event<'_>, _: &CancellationToken) -> Result<(), Failure> {
+        if let Event::ProviderUsage(usage) = event {
+            self.0.send(usage).await.map_err(|_| Failure::Cancelled)?;
+        }
+        Ok(())
+    }
+}
 
 pub(super) const TOOL: &str = "delegate";
 const MAX_CHILD_TURNS: u32 = 8;
@@ -73,6 +86,7 @@ impl Instance<'_> {
             self.harness.settings.clone(),
         )
         .with_provider_credential(self.harness.provider_credential.clone())
+        .with_inline_think_stripping(self.harness.strip_inline_think)
         .with_context_window(self.harness.context_window)
         .with_hook(Arc::new(ChildToolHooks(self.harness.hooks.clone())));
         let child = Work {
@@ -89,21 +103,33 @@ impl Instance<'_> {
         let budget = self.budget.clone();
         let output = self.output.clone();
         let tracker = self.tracker.clone();
+        let (send_usage, mut usage) = mpsc::channel(1);
         // Keep the child future and its blocking workers in the parent's tracker.
-        let result = self
-            .tracker
-            .spawn(async move {
-                let (_send, inbox) = tokio::sync::mpsc::channel(1);
-                let resources = RunResources {
-                    budget,
-                    output,
-                    parent_tracker: Some(&tracker),
-                };
-                harness
-                    .run_with_budget(child, &(), inbox, cancel, resources, MAX_CHILD_TURNS)
-                    .await
-            })
-            .await;
+        let mut child_task = self.tracker.spawn(async move {
+            let (_send, inbox) = mpsc::channel(1);
+            let resources = RunResources {
+                budget,
+                output,
+                parent_tracker: Some(&tracker),
+            };
+            harness
+                .run_with_budget(
+                    child,
+                    &ChildUsage(send_usage),
+                    inbox,
+                    cancel,
+                    resources,
+                    MAX_CHILD_TURNS,
+                )
+                .await
+        });
+        let result = loop {
+            tokio::select! {
+                biased;
+                Some(entry) = usage.recv() => self.port.event(Event::ProviderUsage(entry), self.cancel).await.map_err(DelegateError::Budget)?,
+                result = &mut child_task => break result,
+            }
+        };
         if let Err(limit) = self.check_delegate_budget() {
             let failure = match &result {
                 Ok(report) if matches!(report.outcome, Err(Failure::MissingUsage)) => {

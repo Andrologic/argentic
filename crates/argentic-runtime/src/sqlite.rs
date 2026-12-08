@@ -11,7 +11,7 @@ pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Initial engine-only schema equivalent to Macro after its migration 042.
 /// Macro keeps its migration ledger and must not replay this initializer.
 pub const INITIAL_SCHEMA: &str = include_str!("../assets/schema/post042.sql");
-pub const SCHEMA_REVISION: &str = "standalone-013";
+pub const SCHEMA_REVISION: &str = "standalone-014";
 const LEGACY_REVISION: &str = "post-042";
 const REVISION_SCHEMA: &str =
     "CREATE TABLE argentic_schema_revision (revision TEXT PRIMARY KEY NOT NULL)";
@@ -82,6 +82,18 @@ pub(crate) const ARGENTIC_PUBLICATION_INTENTS_SCHEMA: &str =
 const CALL_RECOVERY_SCHEMA: &str = include_str!("../assets/schema/call_recovery.sql");
 
 const STOP_RESOLUTIONS_SCHEMA: &str = include_str!("../assets/schema/stop_resolutions.sql");
+
+const ARGENTIC_USAGE_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS engine_argentic_usage (
+    system_id TEXT NOT NULL,
+    invocation_id TEXT NOT NULL,
+    activation_id TEXT NOT NULL,
+    attempt_id TEXT NOT NULL,
+    sequence INTEGER NOT NULL,
+    entry_json TEXT NOT NULL CHECK(json_valid(entry_json)),
+    PRIMARY KEY(system_id, invocation_id, activation_id, attempt_id, sequence),
+    FOREIGN KEY(system_id, invocation_id, activation_id)
+        REFERENCES engine_flow030_work_admissions(system_id, invocation_id, activation_id)
+)";
 
 const HUMAN_OBSERVATION_SCHEMA: &str = include_str!("../assets/schema/human_observation.sql");
 const FLOW_EVENT_RECORDS_SCHEMA: &str = include_str!("../assets/schema/flow_event_records_v1.sql");
@@ -177,6 +189,7 @@ const MIGRATIONS: &[Migration] = &[
         .legacy("engine_flow030_call_recovery"),
     Migration::new("013-stop-resolutions", STOP_RESOLUTIONS_SCHEMA)
         .legacy("engine_flow030_stop_resolutions"),
+    Migration::new("014-argentic-usage", ARGENTIC_USAGE_SCHEMA).legacy("engine_argentic_usage"),
 ];
 
 #[cfg(test)]
@@ -210,16 +223,16 @@ pub(crate) async fn has_clock_checkpoints(db: &mut SqliteConnection) -> Result<b
 
 // Embedded hosts run this at startup, before any work or clock tick can read
 // the schema. Standalone pools get these tables from the migration ledger.
-pub(crate) async fn prepare_argentic_publication(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+pub(crate) async fn prepare_argentic_journals(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     let mut connection = pool.acquire().await?;
     let count: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN (
-            'engine_argentic_publication_intents', 'engine_argentic_publication_summaries'
+            'engine_argentic_publication_intents', 'engine_argentic_publication_summaries', 'engine_argentic_usage'
          )",
     )
     .fetch_one(&mut *connection)
     .await?;
-    if count != 2 {
+    if count != 3 {
         let mut tx = connection.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query(ARGENTIC_PUBLICATION_INTENTS_SCHEMA)
             .execute(&mut *tx)
@@ -227,6 +240,7 @@ pub(crate) async fn prepare_argentic_publication(pool: &SqlitePool) -> Result<()
         sqlx::query(ARGENTIC_PUBLICATION_SUMMARIES_SCHEMA)
             .execute(&mut *tx)
             .await?;
+        sqlx::query(ARGENTIC_USAGE_SCHEMA).execute(&mut *tx).await?;
         tx.commit().await?;
     }
     Ok(())
@@ -659,6 +673,10 @@ mod tests {
             "013-stop-resolutions",
             "7821c049f1b0fd6cb81bfb75af3bb27380859906790d82871b4c4eccf47093ef",
         ),
+        (
+            "014-argentic-usage",
+            "2f4f47fc6a13379afea9fdb7e4a82c9943bb9f401023ff623a33326bced5b396",
+        ),
     ];
 
     #[test]
@@ -947,6 +965,7 @@ mod tests {
                 "011-stop-quarantine",
                 "012-call-recovery",
                 "013-stop-resolutions",
+                "014-argentic-usage",
             ]
         );
         drop(connection);

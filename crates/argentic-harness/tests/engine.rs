@@ -46,6 +46,7 @@ fn end_with_prompt_usage(finish: Finish, prompt_tokens: u64) -> Chunk {
             cache_creation_tokens: 0,
             prompt_tokens,
             completion_tokens: 5,
+            reasoning_tokens: None,
         }),
     }
 }
@@ -66,6 +67,14 @@ fn fixture_with_provider(
     provider: Arc<dyn Provider>,
     project: Value,
 ) -> (tempfile::TempDir, Harness) {
+    let settings = Settings::resolve(&json!({}), &json!({}), &project).unwrap();
+    fixture_with_settings(provider, settings)
+}
+
+fn fixture_with_settings(
+    provider: Arc<dyn Provider>,
+    settings: Settings,
+) -> (tempfile::TempDir, Harness) {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("notes.txt"), "result is 42\n").unwrap();
     let root = dir.path().canonicalize().unwrap();
@@ -84,7 +93,6 @@ fn fixture_with_provider(
         }),
     )
     .unwrap();
-    let settings = Settings::resolve(&json!({}), &json!({}), &project).unwrap();
     (dir, Harness::new(provider, Arc::new(registry), settings))
 }
 
@@ -105,6 +113,7 @@ struct Trace(Mutex<Vec<String>>);
 impl WorkPort for Trace {
     async fn event(&self, event: Event<'_>, _: &CancellationToken) -> Result<(), Failure> {
         let entry = match event {
+            Event::ProviderUsage(_) | Event::TextualToolCallUnexecuted { .. } => return Ok(()),
             Event::VisibleText { text, .. } => text.into(),
             Event::Reasoning { .. } => "reasoning".into(),
             Event::ToolResult { call, content, .. } => format!("{} {content}", call.id),
@@ -748,6 +757,7 @@ async fn compaction_reserves_tokens_for_the_next_agent_request() {
                         completion_tokens,
                         cache_read_tokens: 0,
                         cache_creation_tokens: 0,
+                        reasoning_tokens: None,
                     }),
                 }),
             ])))
@@ -929,7 +939,15 @@ async fn history_limit_includes_admitted_steering_before_delivery() {
         requests: requests.clone(),
         provider: scripted(vec![vec![end(Finish::Stop)], vec![end(Finish::Stop)]]),
     });
-    let (_dir, harness) = fixture_with_provider(provider, json!({}));
+    // The test targets the byte ceiling, which a 32 MiB transcript reaches
+    // after the default token ceiling is already exhausted.
+    let settings = Settings::resolve(
+        &json!({"maxTotalTokens":12_000_000}),
+        &json!({}),
+        &json!({}),
+    )
+    .unwrap();
+    let (_dir, harness) = fixture_with_settings(provider, settings);
     let mut work = work(false);
     work.messages
         .push(Message::User("x".repeat(32 * 1024 * 1024 - 4096)));
@@ -1827,11 +1845,12 @@ impl Authorizer for FixtureReview {
     ) -> Result<bool, String> {
         assert!(matches!(action, Approval::Delegate));
         let budget = self.0.lock().unwrap().clone().unwrap();
-        Ok(budget.reserve(5, 5).unwrap().settle(Some(Usage {
+        Ok(budget.reserve(5, 5).unwrap().unwrap().settle(Some(Usage {
             prompt_tokens: 45,
             completion_tokens: 5,
             cache_read_tokens: 0,
             cache_creation_tokens: 0,
+            reasoning_tokens: None,
         })))
     }
 }

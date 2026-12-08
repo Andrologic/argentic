@@ -1,6 +1,7 @@
 use std::{collections::BTreeMap, sync::Mutex};
 
 use crate::{
+    config::Layer,
     policy::{Policy, Preset},
     providers::{ProviderStream, ScriptedProvider},
 };
@@ -91,6 +92,7 @@ fn finish(finish: Finish) -> Result<Chunk, ProviderError> {
             completion_tokens: 10,
             cache_read_tokens: 0,
             cache_creation_tokens: 0,
+            reasoning_tokens: None,
         }),
     })
 }
@@ -392,10 +394,13 @@ async fn interrupted_turn_respects_retry_and_budget_limits() {
             .await;
         match limit {
             1 => assert!(matches!(report.outcome, Err(Failure::TokenLimit))),
-            2 => assert!(matches!(
-                report.outcome,
-                Err(Failure::Provider(ProviderError::RequestLimit))
-            )),
+            2 => {
+                assert!(matches!(
+                    report.outcome,
+                    Err(Failure::Provider(ProviderError::RequestLimit))
+                ));
+                assert_eq!(report.usage.unwrap().failure, Some("workRequestLimit"));
+            }
             _ => assert!(matches!(
                 report.outcome,
                 Err(Failure::Provider(ProviderError::Interrupted { .. }))
@@ -582,58 +587,60 @@ async fn tiny_turn_budgets_leave_the_first_request_for_the_mission() {
 }
 
 #[tokio::test]
-async fn textual_tool_call_gets_one_retry_without_dispatch_or_early_forcing() {
-    let raw = "<function=write>\n<parameter=path>ghost.txt</parameter>\n</function>";
-    for repeated in [false, true] {
-        let reply = vec![Ok(Chunk::Text(raw.into())), finish(Finish::Stop)];
-        let next = if repeated {
-            reply.clone()
-        } else {
-            vec![call("read", "list", "{}"), finish(Finish::ToolCalls)]
-        };
-        let (dir, script, harness) = fixture(
-            [
-                reply,
-                next,
-                vec![
-                    call("done", SUBMIT_RESULT, r#"{"results":{}}"#),
-                    finish(Finish::ToolCalls),
-                ],
+async fn h14_textual_tool_call_reminds_each_time_without_dispatch_or_early_forcing() {
+    let raw = "Let me write.\n<function=write>\n<parameter=path>ghost.txt</parameter>\n</function>";
+    let reply = vec![Ok(Chunk::Text(raw.into())), finish(Finish::Stop)];
+    let (dir, script, harness) = fixture(
+        [
+            reply.clone(),
+            reply,
+            vec![
+                call("done", SUBMIT_RESULT, r#"{"results":{}}"#),
+                finish(Finish::ToolCalls),
             ],
-            json!({}),
-        );
-        let (_, inbox) = mpsc::channel(1);
-        let report = harness
-            .run(work(true), &(), inbox, CancellationToken::new())
-            .await;
-        let outcome = report.outcome.unwrap();
-        assert!(outcome.submission.is_some());
-        assert_eq!(outcome.text, if repeated { raw } else { "" });
-        assert!(!dir.path().join("ghost.txt").exists());
-        let requests = script.requests.lock().unwrap();
+        ],
+        json!({}),
+    );
+    let (_, inbox) = mpsc::channel(1);
+    let report = harness
+        .run(work(true), &(), inbox, CancellationToken::new())
+        .await;
+    let outcome = report.outcome.unwrap();
+    assert!(outcome.submission.is_some());
+    assert!(outcome.text.is_empty());
+    assert!(!dir.path().join("ghost.txt").exists());
+    let requests = script.requests.lock().unwrap();
+    for request in &requests[1..] {
         assert_eq!(
-            requests[1].messages.last(),
+            request.messages.last(),
             Some(&Message::User(turn::TEXTUAL_CALL_PROMPT.into()))
         );
-        assert!(!requests[1].forced);
-        assert_eq!(requests[2].forced, repeated);
+        assert!(!request.forced);
     }
 }
 
 #[test]
-fn textual_tool_call_detection_requires_a_known_tool_and_call_shape() {
+fn h14_textual_tool_call_detection_requires_a_known_tool_and_call_shape() {
     let (_, _, harness) = fixture([], json!({}));
     let tools = harness.registry.tool_definitions();
     for text in [
         r#"<tool_call>{"name":"glob","arguments":{"pattern":"*.rs"}}</tool_call>"#,
         r#"<tool_call><function=glob><parameter=pattern>*.rs</parameter></function></tool_call>"#,
+        r#"Result: <function=list></function>"#,
+        r#"Let me look. {"name":"list","arguments":""}"#,
+        r#"Let me look. <tool_call>{"name":"glob","input":{"pattern":"*.rs"}}</tool_call>"#,
         r#"{"name":"list","parameters":{}}"#,
         r#"{"type":"function","function":{"name":"list","arguments":"{}"}}"#,
     ] {
-        assert!(turn::textual_tool_call(text, tools), "{text}");
+        assert!(output::textual_calls(text, tools).is_some(), "{text}");
     }
+    let pattern = r#"{\"[}]"#.repeat(150);
+    let large = format!(
+        "Let me look. {}",
+        json!({"name":"glob","input":{"pattern":pattern}})
+    );
+    assert!(output::textual_calls(&large, tools).is_some());
     for text in [
-        r#"Result: <function=list></function>"#,
         r#"{"name":"list","status":"done"}"#,
         r#"{"name":"list","description":"Lists files.","parameters":{}}"#,
         r#"{"type":"function","function":{"name":"list","parameters":{"type":"object","properties":{}}}}"#,
@@ -641,7 +648,7 @@ fn textual_tool_call_detection_requires_a_known_tool_and_call_shape() {
         r#"<tool_call>{"name":"unknown","arguments":{}}</tool_call>"#,
         r#"<function=list>plain answer</function>"#,
     ] {
-        assert!(!turn::textual_tool_call(text, tools), "{text}");
+        assert!(!output::textual_calls(text, tools).is_some(), "{text}");
     }
 }
 
@@ -954,4 +961,523 @@ fn add_tool_result(work: &mut Work, id: &str, content: String) {
             content,
         },
     ]);
+}
+
+#[derive(Default)]
+struct H14Events(Mutex<Vec<(String, Option<ProviderUsage>)>>);
+
+#[async_trait]
+impl WorkPort for H14Events {
+    async fn event(&self, event: Event<'_>, _: &CancellationToken) -> Result<(), Failure> {
+        let entry = match event {
+            Event::ProviderUsage(usage) => ("usage".into(), Some(usage)),
+            Event::TextualToolCallUnexecuted { turn } => {
+                (format!("textual call on turn {turn}"), None)
+            }
+            Event::Compaction { .. } => ("compaction".into(), None),
+            Event::VisibleText { text, .. } => (text.into(), None),
+            Event::ToolResult { call, .. } => (call.name.clone(), None),
+            _ => return Ok(()),
+        };
+        self.0.lock().unwrap().push(entry);
+        Ok(())
+    }
+}
+
+fn history_with_old_text(bytes: usize) -> Work {
+    let mut work = work(false);
+    work.messages.push(Message::Assistant {
+        text: "x".repeat(bytes),
+        reasoning: String::new(),
+        replay: None,
+        calls: vec![],
+    });
+    work.messages.push(Message::Assistant {
+        text: "Recent reply".into(),
+        reasoning: String::new(),
+        replay: None,
+        calls: vec![],
+    });
+    work.messages.push(Message::User("Current mission".into()));
+    work
+}
+
+#[tokio::test]
+async fn h14_failed_summary_accounts_for_delivery_and_keeps_fitting_history() {
+    for status in [
+        DeliveryStatus::NotDelivered,
+        DeliveryStatus::Uncertain,
+        DeliveryStatus::Accepted,
+    ] {
+        let (_, script, harness) = fixture(
+            [vec![finish(Finish::Stop)]],
+            json!({"maxTotalTokens":12_000,"maxOutputTokens":2048,"maxProviderRequests":2,
+                   "compaction":{"threshold":0.6,"keepRecentTurns":1}}),
+        );
+        script.open_errors.lock().unwrap().insert(
+            1,
+            (status, ProviderError::Transport("summary failed".into())),
+        );
+        let work = history_with_old_text(10_800);
+        let messages = work.messages.clone();
+        let port = H14Events::default();
+        let (_, inbox) = mpsc::channel(1);
+        let report = harness
+            .with_context_window(Some(6000))
+            .run(work, &port, inbox, CancellationToken::new())
+            .await;
+        assert!(report.outcome.is_ok(), "{:?}", report.outcome);
+        let requests = script.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].messages, messages);
+        let events = port.0.lock().unwrap();
+        let summary = events[0].1.unwrap();
+        assert!(matches!(summary.request, RequestKind::Summary));
+        assert_eq!(summary.delivery, status);
+        assert_eq!(
+            summary.charged_tokens > 0,
+            status != DeliveryStatus::NotDelivered
+        );
+        assert_eq!(summary.wire_attempts, 1);
+        assert_eq!(events[1].1.unwrap().usage.unwrap().completion_tokens, 10);
+        assert_eq!(events.len(), 2);
+        assert_eq!(
+            report.usage.unwrap().charged_tokens,
+            summary.charged_tokens + 110
+        );
+    }
+}
+
+#[tokio::test]
+async fn h14_failed_summary_trims_oversize_history_and_preserves_the_mission() {
+    let (_, script, harness) = fixture(
+        [
+            vec![Err(ProviderError::Transport("summary disconnected".into()))],
+            vec![finish(Finish::Stop)],
+        ],
+        json!({"maxTotalTokens":12_000,"maxOutputTokens":512,
+               "compaction":{"threshold":0.6,"keepRecentTurns":1}}),
+    );
+    let work = history_with_old_text(18_500);
+    let messages = work.messages.clone();
+    let port = H14Events::default();
+    let (_, inbox) = mpsc::channel(1);
+    let report = harness
+        .with_context_window(Some(6000))
+        .run(work, &port, inbox, CancellationToken::new())
+        .await;
+    assert!(report.outcome.is_ok(), "{:?}", report.outcome);
+    let requests = script.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(&requests[1].messages[..2], &messages[..2]);
+    assert_eq!(
+        requests[1].messages[2],
+        Message::User("1 earlier messages omitted".into())
+    );
+    assert_eq!(&requests[1].messages[3..], &messages[3..]);
+    let events = port.0.lock().unwrap();
+    assert_eq!(events[0].1.unwrap().delivery, DeliveryStatus::Accepted);
+    assert_eq!(events[1].0, "compaction");
+    assert!(matches!(events[2].1.unwrap().request, RequestKind::Turn));
+}
+
+#[tokio::test]
+async fn h14_compaction_preserves_history_when_it_only_exceeds_the_spend_limit() {
+    let (_, script, harness) = fixture(
+        [],
+        json!({"maxTotalTokens":4_000,"maxOutputTokens":512,
+               "compaction":{"threshold":0.6,"keepRecentTurns":1}}),
+    );
+    let work = history_with_old_text(18_500);
+    let messages = work.messages.clone();
+    let (_, inbox) = mpsc::channel(1);
+    let report = harness
+        .with_context_window(Some(20_000))
+        .run(work, &(), inbox, CancellationToken::new())
+        .await;
+    assert!(matches!(report.outcome, Err(Failure::TokenLimit)));
+    assert_eq!(report.messages, messages);
+    assert!(script.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn h14_textual_calls_validate_before_normal_dispatch() {
+    for arguments in [r#""""#, r#"{"limit":"wrong"}"#] {
+        let raw = format!(
+            "Let me look.\n<tool_call>{{\"name\":\"list\",\"arguments\":{arguments}}}</tool_call>"
+        );
+        let (_, script, harness) = fixture(
+            [
+                vec![Ok(Chunk::Text(raw)), finish(Finish::Stop)],
+                vec![Ok(Chunk::Text("Done".into())), finish(Finish::Stop)],
+            ],
+            json!({"recoverTextualToolCalls":true}),
+        );
+        let (_, inbox) = mpsc::channel(1);
+        let port = H14Events::default();
+        let report = harness
+            .run(work(false), &port, inbox, CancellationToken::new())
+            .await;
+        let outcome = report.outcome.unwrap();
+        let mut requests = script.requests.lock().unwrap();
+        let messages = &requests.pop().unwrap().messages;
+        if arguments == r#""""# {
+            assert_eq!(outcome.text, "Let me look.\nDone");
+            assert!(
+                matches!(&messages[2], Message::Assistant {calls, replay: None, text, ..}
+                if calls.len() == 1 && calls[0].name == "list" && calls[0].arguments == "{}" && text == "Let me look.\n")
+            );
+            let Message::Assistant { calls, .. } = &messages[2] else {
+                unreachable!()
+            };
+            assert!(calls[0].id.starts_with("agt_text_"));
+            assert!(
+                matches!(&messages[3], Message::Tool { call_id, .. } if call_id == &calls[0].id)
+            );
+            assert_eq!(port.0.lock().unwrap()[2].0, "list");
+        } else {
+            assert_eq!(outcome.text, "Done");
+            assert_eq!(
+                messages.last(),
+                Some(&Message::User(turn::TEXTUAL_CALL_PROMPT.into()))
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn h14_textual_calls_quoted_from_tool_results_or_guidance_stay_text() {
+    let raw = r#"<tool_call>{"name":"list","arguments":{}}</tool_call>"#;
+    let reply = format!("Here is the example from the workspace.\n{raw}");
+    for guidance in [true, false] {
+        let (_, script, harness) = fixture(
+            [vec![Ok(Chunk::Text(reply.clone())), finish(Finish::Stop)]],
+            json!({"recoverTextualToolCalls":true, "maxTurns":1}),
+        );
+        let mut work = work(false);
+        if guidance {
+            work.messages[0] = Message::System(format!("Project guidance\n{raw}"));
+        } else {
+            let content = json!({"text":"Example:\n<tool_call>\n{ \"name\": \"list\",\n \"arguments\": { } }\n</tool_call>"});
+            add_tool_result(&mut work, "prior-read", content.to_string());
+        }
+        let port = H14Events::default();
+        let (_, inbox) = mpsc::channel(1);
+        let report = harness
+            .run(work, &port, inbox, CancellationToken::new())
+            .await;
+        assert_eq!(report.outcome.unwrap().text, reply);
+        assert_eq!(script.requests.lock().unwrap().len(), 1);
+        assert!(!port.0.lock().unwrap().iter().any(|entry| entry.0 == "list"));
+    }
+}
+
+#[test]
+fn h14_textual_call_ids_vary_across_works_and_skip_ids_in_history() {
+    let (_, _, harness) = fixture([], json!({}));
+    let recover = |nonce, history: &[Message]| {
+        output::textual_calls(
+            r#"{"name":"list","arguments":{}}"#,
+            harness.registry.tool_definitions(),
+        )
+        .unwrap()
+        .recover(nonce, 1, None, history)
+        .unwrap()
+        .remove(0)
+        .id
+    };
+    let first = recover(25, &[]);
+    let second = recover(26, &[]);
+    assert_ne!(first, second);
+    let mut work = work(false);
+    add_tool_result(&mut work, &second, "Result".into());
+    assert_ne!(recover(26, &work.messages), second);
+}
+
+#[test]
+fn h14_inline_think_handles_every_split_and_preserves_partial_visible_text() {
+    for (text, expected) in [
+        (
+            "a<think>do not show</think>b<think>hidden</think>c<th",
+            "abc<th",
+        ),
+        ("<think>a<think>b</think>c</think>d", "d"),
+        ("Visible<THINK>hidden</tHiNk>ending", "Visibleending"),
+        (
+            "Use the <think> tag to wrap text.",
+            "Use the <think> tag to wrap text.",
+        ),
+        (
+            "Use <think>a<think>b</think>c<th",
+            "Use <think>a<think>b</think>c<th",
+        ),
+        ("<think>unfinished", ""),
+    ] {
+        for split in 0..=text.len() {
+            let mut strip = output::InlineThink::new(true);
+            let visible =
+                strip.push(&text[..split]) + &strip.push(&text[split..]) + &strip.finish();
+            assert_eq!(visible, expected, "{text:?} at chunk boundary {split}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn h14_inline_think_counts_toward_interrupted_turn_charge() {
+    let raw = format!("<think>{}</think>", "x".repeat(3000));
+    let (_, _, harness) = fixture(
+        [vec![
+            Ok(Chunk::Text(raw.clone())),
+            Err(ProviderError::Interrupted {
+                retryable: false,
+                message: "test interruption",
+            }),
+        ]],
+        json!({}),
+    );
+    let work = work(false);
+    let input = compaction::estimated_input_tokens(
+        compaction::history_bytes(&work.messages),
+        compaction::tool_bytes(harness.registry.tool_definitions()),
+    );
+    let port = H14Events::default();
+    let (_, inbox) = mpsc::channel(1);
+    let report = harness
+        .with_inline_think_stripping(true)
+        .run(work, &port, inbox, CancellationToken::new())
+        .await;
+    assert!(matches!(
+        report.outcome,
+        Err(Failure::Provider(ProviderError::Interrupted { .. }))
+    ));
+    let events = port.0.lock().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        events[0].1.unwrap().charged_tokens,
+        (input + 1024 + raw.len() / 3) as u64
+    );
+}
+
+#[tokio::test]
+async fn h14_usage_precedes_tools_and_inline_think_never_enters_history() {
+    let (_, _, harness) = fixture(
+        [
+            vec![
+                Ok(Chunk::Text("Visible<th".into())),
+                Ok(Chunk::Text("ink>Secret".into())),
+                Ok(Chunk::Text("</thi".into())),
+                Ok(Chunk::Text("nk> ending".into())),
+                call("list", "list", "{}"),
+                finish(Finish::ToolCalls),
+            ],
+            vec![finish(Finish::Stop)],
+        ],
+        json!({}),
+    );
+    let (_, inbox) = mpsc::channel(1);
+    let port = H14Events::default();
+    let report = harness
+        .with_inline_think_stripping(true)
+        .run(work(false), &port, inbox, CancellationToken::new())
+        .await;
+    assert_eq!(report.outcome.unwrap().text, "Visible ending");
+    assert!(!format!("{:?}", report.messages).contains("Secret"));
+    let events = port.0.lock().unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .map(|(event, _)| event.as_str())
+            .collect::<Vec<_>>(),
+        ["Visible", " ending", "usage", "list", "usage"]
+    );
+    for (index, turn) in [(2, 1), (4, 2)] {
+        let usage = events[index].1.unwrap();
+        assert_eq!(usage.turn, turn);
+        assert_eq!(usage.wire_attempts, 1);
+        assert_eq!(usage.retries, 0);
+        assert_eq!(usage.charged_tokens, 110);
+    }
+}
+
+#[test]
+fn h14_review_budget_surfaces_poisoning() {
+    let shared = Arc::new(Mutex::new(Budget::default()));
+    let poisoned = shared.clone();
+    assert!(std::thread::spawn(move || {
+        let _guard = poisoned.lock().unwrap();
+        panic!("poison the review budget");
+    })
+    .join()
+    .is_err());
+    let budget = ReviewBudget { shared, turn: 1 };
+    assert!(matches!(budget.reserve(1, 1), Err(Failure::Port(_))));
+}
+
+#[test]
+fn h14_profiles_are_finite_and_overrides_follow_layer_precedence() {
+    let local = Settings::default();
+    let hosted =
+        Settings::resolve(&json!({"budgetProfile":"hosted"}), &json!({}), &json!({})).unwrap();
+    for key in [
+        "maxTurns",
+        "maxOutputTokens",
+        "maxTotalTokens",
+        "maxProviderRequests",
+    ] {
+        assert!(hosted.limit(key) < local.limit(key) && local.limit(key) < u32::MAX);
+    }
+    assert_eq!(local.limit("maxTotalTokens"), 8_000_000);
+    assert_eq!(hosted.limit("maxTotalTokens"), 4_000_000);
+    let settings = Settings::resolve(
+        &json!({"maxProviderRequests":64}),
+        &json!({"budgetProfile":"hosted"}),
+        &json!({"maxProviderRequests":60}),
+    )
+    .unwrap();
+    assert_eq!(
+        settings.get("maxProviderRequests"),
+        Some((60, Layer::Project))
+    );
+    let enabled = json!({"recoverTextualToolCalls":true});
+    let empty = json!({});
+    assert!(
+        Settings::resolve(&enabled, &empty, &empty)
+            .unwrap()
+            .recover_textual_tool_calls
+    );
+    assert!(
+        Settings::resolve(&empty, &enabled, &empty)
+            .unwrap()
+            .recover_textual_tool_calls
+    );
+    assert_eq!(
+        Settings::resolve(&empty, &empty, &enabled).unwrap_err(),
+        "Project: recoverTextualToolCalls must be set by the host or user"
+    );
+}
+
+#[test]
+fn h14_inline_think_is_removed_from_provider_replay() {
+    let mut replay = serde_json::from_value::<crate::providers::Replay>(json!({
+        "format": "Responses",
+        "model": work(false).model,
+        "items": [
+            {"type":"reasoning", "encrypted_content":"opaque"},
+            {"type":"message", "role":"assistant", "content":[
+                {"type":"output_text", "text":"first<th"},
+                {"type":"output_text", "text":"ink>hidden</think> second<TH"},
+                {"type":"output_text", "text":42}
+            ]},
+            {"type":"function_call", "arguments":"{\"pattern\":\"<think>literal\"}"}
+        ]
+    }))
+    .unwrap();
+    output::strip_replay(&mut replay);
+    let items = serde_json::to_value(replay).unwrap()["items"].clone();
+    assert_eq!(items[0]["encrypted_content"], "opaque");
+    assert_eq!(items[1]["content"][0]["text"], "first");
+    assert_eq!(items[1]["content"][1]["text"], " second<TH");
+    assert_eq!(items[1]["content"][2]["text"], 42);
+    assert_eq!(items[2]["arguments"], r#"{"pattern":"<think>literal"}"#);
+}
+
+#[tokio::test]
+async fn h14_unrecovered_textual_calls_become_text_after_three_reminders() {
+    let reply = vec![
+        Ok(Chunk::Text(r#"Here: {"name":"list","input":{}}"#.into())),
+        finish(Finish::Stop),
+    ];
+    let (_dir, script, harness) = fixture(std::iter::repeat_n(reply, 5), json!({}));
+    let (_, inbox) = mpsc::channel(1);
+    let port = H14Events::default();
+    let report = harness
+        .run(work(false), &port, inbox, CancellationToken::new())
+        .await;
+    assert_eq!(
+        report.outcome.unwrap().text,
+        r#"Here: {"name":"list","input":{}}"#
+    );
+    assert_eq!(
+        port.0.lock().unwrap().last().unwrap().0,
+        "textual call on turn 4"
+    );
+    let requests = script.requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(
+        requests[3]
+            .messages
+            .iter()
+            .filter(|message| **message == Message::User(turn::TEXTUAL_CALL_PROMPT.into()))
+            .count(),
+        3
+    );
+}
+
+#[tokio::test]
+async fn h14_final_textual_call_uses_normal_completion_when_a_reminder_cannot_run() {
+    let raw = "To list files, the agent would send:\n{\"name\":\"list\",\"arguments\":{}}";
+    for settings in [json!({"maxTurns":1}), json!({"maxProviderRequests":1})] {
+        for required in [false, true] {
+            let (_, _, harness) = fixture(
+                [vec![Ok(Chunk::Text(raw.into())), finish(Finish::ToolCalls)]],
+                settings.clone(),
+            );
+            let (_, inbox) = mpsc::channel(1);
+            let port = H14Events::default();
+            let report = harness
+                .run(work(required), &port, inbox, CancellationToken::new())
+                .await;
+            if required {
+                assert!(matches!(
+                    report.outcome,
+                    Err(Failure::TurnLimit
+                        | Failure::OutputInvalid(_)
+                        | Failure::Provider(ProviderError::RequestLimit))
+                ));
+                assert!(
+                    matches!(report.messages.last(), Some(Message::User(text)) if text.contains("agsdl_submit_result"))
+                );
+            } else {
+                assert_eq!(report.outcome.unwrap().text, raw);
+            }
+            assert!(port
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|entry| entry.0 == "textual call on turn 1"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn h14_default_run_request_budget_is_fresh_and_explicit_budget_is_shared() {
+    for explicitly_shared in [false, true] {
+        let (_, _, mut harness) = fixture(
+            std::iter::repeat_n(vec![finish(Finish::Stop)], 2),
+            json!({}),
+        );
+        if explicitly_shared {
+            harness = harness
+                .with_run_request_budget(Some(RunRequestBudget::new(std::num::NonZeroU32::MIN)));
+        }
+        for second in [false, true] {
+            let (_, inbox) = mpsc::channel(1);
+            let report = harness
+                .run(work(false), &(), inbox, CancellationToken::new())
+                .await;
+            let usage = report.usage.unwrap();
+            assert_eq!(usage.run_wire_attempts, Some(1));
+            if explicitly_shared && second {
+                assert!(matches!(
+                    report.outcome,
+                    Err(Failure::Provider(ProviderError::RunRequestLimit))
+                ));
+                assert_eq!(usage.failure, Some("runRequestLimit"));
+            } else {
+                assert!(report.outcome.is_ok());
+                assert_eq!(usage.wire_attempts, 1);
+            }
+        }
+    }
 }

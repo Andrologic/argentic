@@ -19,7 +19,7 @@ use std::{
     collections::VecDeque,
     str::FromStr,
     sync::{
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering},
         Arc, Mutex,
     },
 };
@@ -234,6 +234,31 @@ impl Replay {
         true
     }
 
+    pub(crate) fn visible_text_parts_mut(&mut self) -> impl Iterator<Item = &mut String> {
+        let format = self.format;
+        self.items.iter_mut().flat_map(move |item| {
+            match (format, item["type"].as_str()) {
+                (WireFormat::Anthropic, Some("text")) => std::slice::from_mut(item),
+                (WireFormat::Responses, Some("message")) if item["role"] == "assistant" => item
+                    .get_mut("content")
+                    .and_then(Value::as_array_mut)
+                    .map(Vec::as_mut_slice)
+                    .unwrap_or_default(),
+                _ => &mut [],
+            }
+            .iter_mut()
+            .filter_map(|part| match part["type"].as_str() {
+                Some("text" | "output_text") => part.get_mut("text"),
+                Some("refusal") => part.get_mut("refusal"),
+                _ => None,
+            })
+            .filter_map(|part| match part {
+                Value::String(text) => Some(text),
+                _ => None,
+            })
+        })
+    }
+
     /// Approximate serialized size, for history budgets and compaction.
     pub(crate) fn byte_len(&self) -> usize {
         self.items.iter().map(|item| item.to_string().len()).sum()
@@ -288,7 +313,8 @@ pub struct Request<'a> {
     pub delivery: DeliveryProgress,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub enum DeliveryStatus {
     #[default]
     NotDelivered,
@@ -298,11 +324,89 @@ pub enum DeliveryStatus {
 
 /// A request allowance shared across the native works of one host run.
 #[derive(Clone)]
-pub struct RunRequestBudget(Arc<Mutex<u32>>);
+pub struct RunRequestBudget(Arc<RunBudget>);
+
+struct RunBudget {
+    limit: u32,
+    attempts: Mutex<RunAttempts>,
+    charged_tokens: AtomicU64,
+}
+
+struct RunAttempts {
+    available: u32,
+    reserved: u32,
+}
+
+// A summary can spend a shared wire attempt only if it can also hold one
+// for the main request. Other works cannot spend that reserved attempt.
+struct MainAttempt {
+    run: RunRequestBudget,
+    reserved: AtomicBool,
+}
+
+impl Drop for MainAttempt {
+    fn drop(&mut self) {
+        if *self.reserved.get_mut() {
+            if let Ok(mut attempts) = self.run.0.attempts.lock() {
+                attempts.available += 1;
+                attempts.reserved -= 1;
+            }
+        }
+    }
+}
+
+impl Default for RunRequestBudget {
+    fn default() -> Self {
+        Self::new(
+            std::num::NonZeroU32::new(crate::config::DEFAULT_RUN_PROVIDER_REQUESTS)
+                .unwrap_or(std::num::NonZeroU32::MIN),
+        )
+    }
+}
 
 impl RunRequestBudget {
     pub fn new(limit: std::num::NonZeroU32) -> Self {
-        Self(Arc::new(Mutex::new(limit.get())))
+        Self(Arc::new(RunBudget {
+            limit: limit.get(),
+            attempts: Mutex::new(RunAttempts {
+                available: limit.get(),
+                reserved: 0,
+            }),
+            charged_tokens: AtomicU64::new(0),
+        }))
+    }
+
+    pub fn limit(&self) -> u32 {
+        self.0.limit
+    }
+
+    pub fn remaining(&self) -> u32 {
+        self.0
+            .attempts
+            .lock()
+            .map_or(0, |attempts| attempts.available + attempts.reserved)
+    }
+
+    pub(crate) fn charge_tokens(&self, tokens: u64) {
+        let _ = self
+            .0
+            .charged_tokens
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |total| {
+                Some(total.saturating_add(tokens))
+            });
+    }
+
+    pub(crate) fn refund_tokens(&self, tokens: u64) {
+        let _ = self
+            .0
+            .charged_tokens
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |total| {
+                Some(total.saturating_sub(tokens))
+            });
+    }
+
+    pub fn charged_tokens(&self) -> u64 {
+        self.0.charged_tokens.load(Ordering::Relaxed)
     }
 }
 
@@ -312,62 +416,155 @@ impl RunRequestBudget {
 pub struct DeliveryProgress {
     status: tokio::sync::watch::Sender<DeliveryStatus>,
     remaining_attempts: Option<Arc<AtomicU32>>,
-    run_attempts: Option<RunRequestBudget>,
+    main_attempt: Option<Arc<MainAttempt>>,
+    summary_allowance: Option<Arc<AtomicU32>>,
+    stats: Arc<DeliveryStats>,
+    work_wire_attempts: Arc<AtomicU32>,
+}
+
+#[derive(Default)]
+struct DeliveryStats {
+    wire_attempts: AtomicU32,
+    tool_choice_fallback: AtomicU8,
+    effort_fallback: AtomicBool,
 }
 
 impl DeliveryProgress {
     pub(crate) fn with_attempts(
         remaining_attempts: Option<Arc<AtomicU32>>,
         run_attempts: Option<RunRequestBudget>,
+        work_wire_attempts: Arc<AtomicU32>,
     ) -> Self {
         Self {
             remaining_attempts,
-            run_attempts,
+            main_attempt: run_attempts.map(|run| {
+                Arc::new(MainAttempt {
+                    run,
+                    reserved: AtomicBool::new(false),
+                })
+            }),
+            work_wire_attempts,
             ..Self::default()
         }
     }
 
     pub(crate) fn fresh(&self) -> Self {
-        Self::with_attempts(self.remaining_attempts.clone(), self.run_attempts.clone())
+        Self {
+            remaining_attempts: self.remaining_attempts.clone(),
+            main_attempt: self.main_attempt.clone(),
+            work_wire_attempts: self.work_wire_attempts.clone(),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn summary(&self, allowance: Arc<AtomicU32>) -> Self {
+        Self {
+            summary_allowance: Some(allowance),
+            ..self.fresh()
+        }
+    }
+
+    pub fn wire_attempts(&self) -> u32 {
+        self.stats.wire_attempts.load(Ordering::Relaxed)
+    }
+
+    pub fn tool_choice_fallback(&self) -> u8 {
+        self.stats.tool_choice_fallback.load(Ordering::Relaxed)
+    }
+
+    pub fn effort_fallback(&self) -> bool {
+        self.stats.effort_fallback.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn record_tool_choice_fallback(&self, level: u8) {
+        self.stats
+            .tool_choice_fallback
+            .fetch_max(level, Ordering::Relaxed);
+    }
+
+    pub(super) fn record_effort_fallback(&self) {
+        self.stats.effort_fallback.store(true, Ordering::Relaxed);
     }
 
     pub(super) fn limits_attempts(&self) -> bool {
-        self.remaining_attempts.is_some() || self.run_attempts.is_some()
+        self.remaining_attempts.is_some() || self.main_attempt.is_some()
     }
 
     pub(crate) fn remaining_attempts(&self) -> u32 {
-        let work = self
-            .remaining_attempts
+        self.remaining_work_attempts()
+            .min(self.remaining_run_attempts())
+    }
+
+    pub(crate) fn remaining_work_attempts(&self) -> u32 {
+        self.remaining_attempts
             .as_ref()
-            .map_or(u32::MAX, |remaining| remaining.load(Ordering::Relaxed));
-        work.min(self.remaining_run_attempts())
+            .map_or(u32::MAX, |remaining| remaining.load(Ordering::Relaxed))
     }
 
     pub(crate) fn remaining_run_attempts(&self) -> u32 {
-        self.run_attempts
-            .as_ref()
-            .map_or(u32::MAX, |budget| budget.0.lock().map_or(0, |count| *count))
+        self.main_attempt.as_ref().map_or(u32::MAX, |main| {
+            main.run.0.attempts.lock().map_or(0, |attempts| {
+                attempts.available + u32::from(main.reserved.load(Ordering::Relaxed))
+            })
+        })
     }
 
     pub(super) fn charge_attempt(&self) -> Result<(), ProviderError> {
-        let mut run = self
-            .run_attempts
-            .as_ref()
-            .map(|budget| budget.0.lock().map_err(|_| ProviderError::RequestLimit))
+        let optional = self.summary_allowance.is_some();
+        let main = self.main_attempt.as_deref();
+        let mut run = main
+            .map(|main| {
+                main.run
+                    .0
+                    .attempts
+                    .lock()
+                    .map_err(|_| ProviderError::RunRequestLimit)
+            })
             .transpose()?;
-        if run.as_deref() == Some(&0) {
+        if optional && self.wire_attempts() != 0 {
             return Err(ProviderError::RequestLimit);
         }
-        if let Some(remaining) = &self.remaining_attempts {
-            remaining
+        let reserved = main.is_some_and(|main| main.reserved.load(Ordering::Relaxed));
+        let needed = u32::from(optional) + u32::from(!reserved);
+        if run
+            .as_deref()
+            .is_some_and(|attempts| attempts.available < needed)
+        {
+            return Err(ProviderError::RunRequestLimit);
+        }
+        let floor = u32::from(optional);
+        if let Some(allowance) = &self.summary_allowance {
+            allowance
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
                     value.checked_sub(1)
                 })
                 .map_err(|_| ProviderError::RequestLimit)?;
         }
-        if let Some(remaining) = run.as_deref_mut() {
-            *remaining -= 1;
+        if let Some(remaining) = &self.remaining_attempts {
+            if remaining
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                    (value > floor).then(|| value - 1)
+                })
+                .is_err()
+            {
+                if let Some(allowance) = &self.summary_allowance {
+                    allowance.fetch_add(1, Ordering::Relaxed);
+                }
+                return Err(ProviderError::RequestLimit);
+            }
         }
+        if let (Some(attempts), Some(main)) = (run.as_deref_mut(), main) {
+            attempts.available -= needed;
+            if optional && !reserved {
+                attempts.reserved += 1;
+                main.reserved.store(true, Ordering::Relaxed);
+            } else if !optional && reserved {
+                attempts.reserved -= 1;
+                main.reserved.store(false, Ordering::Relaxed);
+            }
+        }
+        self.stats.wire_attempts.fetch_add(1, Ordering::Relaxed);
+        self.work_wire_attempts.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
@@ -423,19 +620,29 @@ impl From<&crate::config::Settings> for TurnLimits {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Usage {
+    #[serde(alias = "prompt_tokens")]
     pub prompt_tokens: u64,
+    #[serde(alias = "completion_tokens")]
     pub completion_tokens: u64,
     /// A subset of prompt_tokens.
     #[serde(default)]
+    #[serde(alias = "cache_read_tokens")]
     pub cache_read_tokens: u64,
     /// A subset of prompt_tokens.
     #[serde(default)]
+    #[serde(alias = "cache_creation_tokens")]
     pub cache_creation_tokens: u64,
+    /// A subset of completion_tokens when the provider reports it.
+    #[serde(default)]
+    #[serde(alias = "reasoning_tokens")]
+    pub reasoning_tokens: Option<u64>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Finish {
     Stop,
     ToolCalls,
@@ -485,6 +692,8 @@ pub enum ProviderError {
     TurnTimeout,
     #[error("Provider request budget exhausted")]
     RequestLimit,
+    #[error("Run provider request budget exhausted")]
+    RunRequestLimit,
     #[error("Provider turn response byte budget exceeded")]
     ResponseTooLarge,
     #[error("Provider request cancelled")]
@@ -605,10 +814,48 @@ mod request_budget_tests {
     use super::*;
 
     #[test]
+    fn h14_summary_reserves_a_main_request_against_concurrent_works() {
+        let run = RunRequestBudget::new(std::num::NonZeroU32::MIN.saturating_add(2));
+        let delivery = DeliveryProgress::with_attempts(None, Some(run.clone()), Arc::default());
+        let summary = delivery.summary(Arc::new(AtomicU32::new(2)));
+        assert_eq!(summary.charge_attempt(), Ok(()));
+        assert_eq!(summary.charge_attempt(), Err(ProviderError::RequestLimit));
+        let concurrent = DeliveryProgress::with_attempts(None, Some(run.clone()), Arc::default());
+        assert_eq!(concurrent.charge_attempt(), Ok(()));
+        assert_eq!(
+            concurrent.charge_attempt(),
+            Err(ProviderError::RunRequestLimit)
+        );
+        assert_eq!(run.remaining(), 1);
+        assert_eq!(delivery.fresh().charge_attempt(), Ok(()));
+        assert_eq!(run.remaining(), 0);
+    }
+
+    #[test]
+    fn h14_abandoned_main_request_releases_its_reservation() {
+        let run = RunRequestBudget::new(std::num::NonZeroU32::MIN.saturating_add(1));
+        let delivery = DeliveryProgress::with_attempts(None, Some(run.clone()), Arc::default());
+        let summary = delivery.summary(Arc::new(AtomicU32::new(1)));
+        assert_eq!(summary.charge_attempt(), Ok(()));
+        let concurrent = DeliveryProgress::with_attempts(None, Some(run.clone()), Arc::default());
+        assert_eq!(
+            concurrent.charge_attempt(),
+            Err(ProviderError::RunRequestLimit)
+        );
+        drop(summary);
+        drop(delivery);
+        assert_eq!(concurrent.charge_attempt(), Ok(()));
+        assert_eq!(run.remaining(), 0);
+    }
+
+    #[test]
     fn simultaneous_works_share_the_run_limit_without_spending_rejected_attempts() {
         let run = RunRequestBudget::new(std::num::NonZeroU32::MIN.saturating_add(2));
-        let depleted_work =
-            DeliveryProgress::with_attempts(Some(Arc::new(AtomicU32::new(0))), Some(run.clone()));
+        let depleted_work = DeliveryProgress::with_attempts(
+            Some(Arc::new(AtomicU32::new(0))),
+            Some(run.clone()),
+            Arc::default(),
+        );
         assert_eq!(
             depleted_work.charge_attempt(),
             Err(ProviderError::RequestLimit)
@@ -620,8 +867,11 @@ mod request_budget_tests {
             for _ in 0..8 {
                 scope.spawn(|| {
                     let work = Arc::new(AtomicU32::new(1));
-                    let delivery =
-                        DeliveryProgress::with_attempts(Some(work.clone()), Some(run.clone()));
+                    let delivery = DeliveryProgress::with_attempts(
+                        Some(work.clone()),
+                        Some(run.clone()),
+                        Arc::default(),
+                    );
                     barrier.wait();
                     match delivery.charge_attempt() {
                         Ok(()) => {
@@ -629,7 +879,7 @@ mod request_budget_tests {
                             assert_eq!(work.load(Ordering::Relaxed), 0);
                         }
                         Err(error) => {
-                            assert_eq!(error, ProviderError::RequestLimit);
+                            assert_eq!(error, ProviderError::RunRequestLimit);
                             assert_eq!(work.load(Ordering::Relaxed), 1);
                         }
                     }

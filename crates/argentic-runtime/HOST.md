@@ -1477,6 +1477,35 @@ identity are rechecked with retained input guards. Changes are refused until a
 new process explicitly approves its inputs. `close` succeeds only after a
 successful native shutdown; dropping the host is not a Stop receipt.
 
+### Argentic provider usage journal
+
+The `engine_argentic_usage` table in the standalone SQLite store records
+usage for native Argentic activations. Its key is
+`(system_id, invocation_id, activation_id, attempt_id, sequence)`. For one
+attempt, read `entry_json` in ascending `sequence` order.
+
+Each entry has `v: 1`, a `kind`, and a `usage` object.
+
+- `argentic.providerUsage` describes a turn, summary, review or delegate
+  request. It includes the provider's reported prompt, completion, cache
+  and reasoning token counts when available. `chargedTokens` is the
+  amount charged against the work ceiling, including cached input or the
+  estimate used when the provider did not report usage. The entry also
+  records the output cap, latency, wire attempts, retries, fallbacks,
+  delivery, finish reason and failure.
+- `argentic.workUsage` contains the final work totals for charged tokens,
+  cache reads and creation, and wire attempts. It includes remaining work
+  budgets and cumulative run totals. A `failure` of `workRequestLimit`
+  identifies the per-work ceiling. `runRequestLimit` identifies the shared
+  run ceiling.
+
+The journal stores counts and status fields. The host retains its rows with
+the work admissions in the database, with no automatic expiry. It queues
+entries in order and flushes for up to one second at work end. A full queue,
+storage error, or writer stopped with entries pending can leave gaps and
+emits `argentic.usageJournalUnavailable` on stderr. In-memory budgets are
+enforced independently of the journal.
+
 ### Upgrade standalone storage
 
 Drain and close the current host and back up the entire private data directory
@@ -1484,7 +1513,7 @@ before opening it with a new binary. Opening `post-042` validates the complete
 DDL of the baseline and any previously installed optional groups. The host
 records recognized groups without rebuilding their data, installs missing
 groups in migration order, and backfills human request counts from retained
-requests. The DDL, the `standalone-013` revision and the records in
+requests. The DDL, the `standalone-014` revision and the records in
 `argentic_schema_migrations` commit together. Each record contains a migration
 ID, a UTC timestamp and a SHA-256 checksum of that migration's SQL. Opening a
 versioned file checks both the complete DDL and every ledger row before recovery.
@@ -1505,7 +1534,8 @@ Every launched native Call records a row in `engine_flow030_call_recovery`,
 and replay verification reads those rows, so they cannot be pruned. A database
 that has run any Call can return to `standalone-011` only by restoring the
 pre-upgrade backup. Otherwise, close the current host, back up the data and
-check both counts.
+check both counts. The rollback discards the usage telemetry in
+`engine_argentic_usage`; export it first if you need it.
 
 ```sql
 SELECT (SELECT COUNT(*) FROM engine_flow030_call_recovery),
@@ -1516,10 +1546,11 @@ Continue only if both counts are zero.
 
 ```sql
 BEGIN IMMEDIATE;
+DROP TABLE engine_argentic_usage;
 DROP TABLE engine_flow030_stop_resolutions;
 DROP TABLE engine_flow030_call_recovery;
 DELETE FROM argentic_schema_migrations
- WHERE id IN ('012-call-recovery', '013-stop-resolutions');
+ WHERE id IN ('012-call-recovery', '013-stop-resolutions', '014-argentic-usage');
 UPDATE argentic_schema_revision SET revision='standalone-011';
 COMMIT;
 ```
@@ -1544,6 +1575,7 @@ Call has Call recovery rows, so in practice it needs the backup.
 
 ```sql
 BEGIN IMMEDIATE;
+DROP TABLE engine_argentic_usage;
 DROP TABLE engine_flow030_stop_resolutions;
 DROP TABLE engine_flow030_call_recovery;
 DROP TABLE engine_human_answer_ids;

@@ -17,14 +17,16 @@ engine module. Missing values inherit the previous layer.
 
 | Setting | Default | Scope |
 | --- | ---: | --- |
+| `budgetProfile` | `local` | Default work ceilings. `hosted` sets 32 turns, 4,096 output tokens, 4,000,000 total tokens and 48 provider attempts. |
 | `maxTurns` | 96 | Provider turns in one work |
 | `maxOutputTokens` | 16,384 | Output per response, also subject to model, context and remaining token budgets |
-| `maxTotalTokens` | Unset | Tokens per work, including reviews and delegation |
-| `maxProviderRequests` | Unset | HTTP attempts per work, including retries, summaries, reviews and delegation |
+| `maxTotalTokens` | 8,000,000 | Tokens per work, including reviews and delegation |
+| `maxProviderRequests` | 128 | HTTP attempts per work, including retries, summaries, reviews and delegation |
 | `cancelGraceMs` | 250 ms | Time to join callbacks and tool workers after Stop. May be zero. |
 | `maxParallelReads` | 4 | Concurrent read tools when no reviewer is attached |
 | `maxTurnMs` | 600,000 ms | Connection, retries and response reads for one turn |
 | `maxTurnBytes` | 16 MiB | Response bytes per turn, including error bodies and SSE comments |
+| `recoverTextualToolCalls` | `false` | Host or user opt-in to schema-validated recovery of textual calls. |
 | `forceSubmissionOnCorrection` | `true` | Request the result tool after a missing required submission |
 | `compaction.enabled` | `true` | Allow proactive compaction and context recovery |
 | `compaction.threshold` | 0.8 | Proactive threshold as a fraction of the configured window. Strictly between zero and one. |
@@ -47,7 +49,8 @@ engine module. Missing values inherit the previous layer.
 | `shellToolchainMounts` | `[]` | Host-only Linux toolchain files or directories to mount read-only |
 | `shellToolchainPath` | `[]` | Host-only Linux directories to prepend to the sandbox `PATH` |
 
-The project layer can lower inherited numeric limits. In the crate API,
+The host or user can select the budget profile. Explicit limits take
+precedence. The project layer can lower inherited numeric limits. In the crate API,
 the user layer can override non-shell numeric limits, and can only lower
 numeric shell limits. A lower layer cannot re-enable `shellGit` once an
 upper layer turns it off. `Settings::get` reports the effective ceiling
@@ -70,7 +73,7 @@ The native host file also accepts these top-level fields.
 | `shellStagingDirectory` | System temporary directory | Existing absolute staging path outside all admitted roots |
 | `shellNetwork` | `"blanket"` | Select the proxy's blanket or intercept mode |
 | `deferMcpTools` | Auto | Use `mcp_search` if direct MCP definitions, built-in tool schemas, and the system prompt together exceed a quarter of the configured context window. The estimate uses three bytes per token and a 32,768-token window when unset. `true` forces search and `false` forces direct exposure. |
-| `maxRunProviderRequests` | Unset | Optional request cap shared by all Argentic activations in one run |
+| `maxRunProviderRequests` | 512 | HTTP request cap shared by all Argentic activations in one run |
 
 ## Providers
 
@@ -94,6 +97,8 @@ network request occurs when the work starts.
 | `promptCacheKey` | Unset | OpenAI Responses cache key |
 | `reasoningReplay` | `"off"` | Chat Completions reasoning field in assistant history |
 | `modelReasoningReplay` | `{}` | Override replay for exact entries in `models` |
+| `stripInlineThink` | `false` | Opt into lossy stripping of inline thinking |
+| `modelStripInlineThink` | `{}` | Override inline thinking stripping for exact entries in `models` |
 
 For Claude Messages and OpenAI Responses, a single host can configure both
 protocols.
@@ -279,16 +284,59 @@ the provider, Argentic charges the estimated prompt plus an output estimate
 of 1,024 tokens and one token per three received response bytes, bounded by
 the requested output allowance. A response that reaches its output limit
 without usage incurs the estimated prompt and full requested output allowance.
-Missing usage on a completed response still fails a token-limited work. A
-provider can charge more than the estimate for a request it has already taken.
+A completed response without usage incurs the same estimate under the default
+token ceiling. An explicitly configured work token ceiling requires reported
+usage for completed responses. A provider can charge more than the estimate
+for a request it has already taken.
 
 `maxProviderRequests` limits native HTTP attempts per work. Retries,
 summaries, model reviews and delegated agents share that limit. A recognized
 HTTP 400 or 422 tool-choice rejection is refunded before trying the fallback.
 The harness remembers that fallback for the provider and wire model ID in
 the session. The native host shares the fallback across a run's activations.
-The optional `maxRunProviderRequests` cap still counts every HTTP attempt
-across the run.
+The host's `maxRunProviderRequests` defaults to 512 and counts every HTTP
+attempt across activations. Summary calls share both ceilings. Compaction
+leaves a main wire attempt available and may spend at most eight summary
+attempts per work. Summary timeouts scale at one second per 1,024 estimated
+input tokens with a floor of 60 seconds for local and 15 seconds for hosted,
+subject to `maxTurnMs` and any remaining recovery deadline. If a summary
+cannot be used, the harness keeps the conversation when it fits. To fit the
+context window, it can trim complete exchanges and insert an omission notice.
+If the remaining spend would require discarding more context, the work ends
+with `TokenLimit`.
+
+The local profile can reach its 96-turn ceiling at about 80,000 charged
+tokens per turn, and the hosted profile can reach 32 turns at about 120,000.
+These averages leave some room for optional requests. Long prompts, reviews,
+delegation and retries can spend the budget sooner. Cached input reads count
+in full toward the limit. Telemetry reports cache reads and creation
+separately. A crate embedder gets a fresh default request ceiling for every
+call to `Harness::run` and can pass an explicit `RunRequestBudget` to share
+the ceiling.
+
+The runtime stores provider request and work budget events in the
+`engine_argentic_usage` journal, keyed by run, activation, attempt and sequence.
+A provider event records measured usage or the conservative charge, the output
+cap, latency, delivery, retries, fallbacks and finish reason. Work-end entries
+include cumulative run requests and charged tokens plus any exhaustion reason.
+
+The loop recognizes trailing `<tool_call>`, `<function=...>` and JSON calls,
+including after prose. It reminds the model to use native calls up to three
+times per work. When another reminder cannot run, the reply is handled as
+text and normal submission rules apply.
+
+`recoverTextualToolCalls` is off by default. Only the host or user layer can
+set it. Recovery validates the full batch against advertised schemas and
+sends it through normal tool policy. It refuses blocks found verbatim or
+after whitespace normalization in retained tool results or prompt text,
+including repository guidance. Repository text and other untrusted input
+can still prompt a model to generate a call in a different form. Enable
+recovery only when you trust the input or accept that prompt injection risk.
+
+`stripInlineThink` and `modelStripInlineThink` opt into lossy filtering of
+generated text and provider replay. The filter removes leading blocks and
+closed inline blocks, including nested tags and mixed case. A leading tag
+or a closed block used as literal text can be removed along with its contents.
 
 Three consecutive tool turns with identical calls and results, or identical
 error batches, prompt the model to change its approach. Five identical
@@ -981,8 +1029,8 @@ at 4,096 output tokens if the requested allowance was higher. This cap
 applies to that request only. Later requests use the configured allowance,
 subject to the reported window if one is available. When the prompt still
 does not fit, Argentic compacts and retries once if the retained history
-shrinks. It keeps the mission and the latest tool exchange paired and can
-shorten large tool results. Recovery summaries use the reported context
+shrinks. It keeps the mission and preserves pairing when shortening or removing
+older tool exchanges. Recovery summaries use the reported context
 window when available. With a 32,768-token estimate and a smaller actual
 window, a summary can itself exceed the provider's limit. Set the context
 window for such endpoints. Disabling compaction disables the history retry.

@@ -120,6 +120,35 @@ mod tests {
     }
 
     #[test]
+    fn h14_inline_think_configuration_overrides_the_provider_per_model() {
+        let mut value = responses_config();
+        let provider = &mut value["providers"]["local"];
+        provider["models"] = json!(["gpt-5.4", "gpt-5.4#raw"]);
+        provider["stripInlineThink"] = json!(true);
+        provider["modelStripInlineThink"] = json!({"gpt-5.4#raw":false});
+        let config: ArgenticConfig030 = serde_json::from_value(value.clone()).unwrap();
+        config.validate().unwrap();
+        assert!(config.strip_inline_think(&"local/gpt-5.4".parse().unwrap()));
+        assert!(!config.strip_inline_think(&"local/gpt-5.4#raw".parse().unwrap()));
+    }
+
+    #[test]
+    fn h14_project_cannot_enable_textual_tool_recovery() {
+        let mut config = responses_config();
+        config["settings"]["recoverTextualToolCalls"] = json!(true);
+        let adapter = ArgenticAdapter030::new(serde_json::from_value(config).unwrap()).unwrap();
+        let agent =
+            json!({"permissions":"read-only","harnessSettings":{"recoverTextualToolCalls":true}});
+        let error = adapter.qualify_agent(&agent, "/agents/worker").unwrap_err();
+        assert_eq!(error.code, "HARNESS_SETTINGS");
+        assert_eq!(
+            error.pointer,
+            "/agents/worker/harnessSettings/recoverTextualToolCalls"
+        );
+        assert!(error.message.contains("host or user"));
+    }
+
+    #[test]
     fn responses_rejects_host_token_limits_below_the_protocol_minimum() {
         for limit in ["maxOutputTokens", "maxTotalTokens"] {
             let mut config = responses_config();
@@ -315,13 +344,13 @@ impl HarnessAdapter030 for ArgenticAdapter030 {
     }
 
     fn executor(&self, context: AgentExecutorContext030<'_>) -> Result<Arc<dyn AgentExecutor030>> {
-        let run_requests = self.0.max_run_provider_requests.map(RunRequestBudget::new);
-        let http = if run_requests.is_some() {
-            HttpClient::for_counted_run()
-        } else {
-            HttpClient::new()
-        }
-        .map_err(|error| provider_failure("Provider HTTP client", error))?;
+        let run_requests = self
+            .0
+            .max_run_provider_requests
+            .map(RunRequestBudget::new)
+            .unwrap_or_default();
+        let http = HttpClient::for_counted_run()
+            .map_err(|error| provider_failure("Provider HTTP client", error))?;
         Ok(Arc::new(Executor {
             host: context.host.clone(),
             config: self.0.clone(),
@@ -361,7 +390,7 @@ struct Executor {
     host: HostContext,
     config: Arc<ArgenticConfig030>,
     http: HttpClient,
-    run_requests: Option<RunRequestBudget>,
+    run_requests: RunRequestBudget,
     // The Host creates one executor per run. The reducer serializes works
     // with the same instance ID and waits for the previous owner to join.
     sessions: Arc<session::IdleSessions>,
@@ -652,6 +681,8 @@ impl Executor {
             &admission::agent_pointer(agent),
             self.config.shell_network,
         )?;
+        let (usage, usage_writer) = port::UsageJournal::new(&work);
+        let usage = Arc::new(usage);
         let model_reviewer = if reviewer == Some(Reviewer::Model) {
             let name = self
                 .config
@@ -678,6 +709,7 @@ impl Executor {
                 authorization: self.approvals.clone(),
                 operator: work.operator.clone(),
                 events: events.clone(),
+                usage: usage.clone(),
                 policy_digest: work.policy.fingerprint(),
                 credentials: credential
                     .iter()
@@ -800,6 +832,7 @@ impl Executor {
             person,
             sources.clone(),
             credential.clone(),
+            usage,
         );
         let context = self.host.clone();
         let work_store = work.operator.work_store();
@@ -981,7 +1014,8 @@ impl Executor {
         messages.push(Message::User(mission));
         let (_send, steer) = tokio::sync::mpsc::channel(1);
         let mut harness = Harness::new(provider, registry, settings)
-            .with_run_request_budget(self.run_requests.clone())
+            .with_run_request_budget(Some(self.run_requests.clone()))
+            .with_inline_think_stripping(self.config.strip_inline_think(&model))
             .with_tool_choice_cache(self.tool_choices.clone())
             .with_provider_credential(credential)
             .with_context_window(context_window)
@@ -1015,6 +1049,12 @@ impl Executor {
                 report = &mut run => (report, None),
             }
         };
+        // Provider usage is final once the run returns; record it before reaping.
+        let journal = port.usage_journal();
+        if let Some(usage) = report.usage {
+            journal.work(usage);
+        }
+        journal.finish(usage_writer, &cancel).await;
         let attempt = port.attempt().clone();
         let context = self.host.clone();
         let cleanup_attempt = attempt.clone();
@@ -1161,6 +1201,7 @@ fn provider_failure(
         | ProviderError::Interrupted { .. }
         | ProviderError::TurnTimeout
         | ProviderError::RequestLimit
+        | ProviderError::RunRequestLimit
         | ProviderError::ResponseTooLarge => error.to_string(),
         ProviderError::Cancelled => "was cancelled".into(),
     };
