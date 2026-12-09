@@ -619,13 +619,16 @@ Dropping the future closes the request and invalidates any queued reply.
 `McpPrivateHost::lock_current` must hold the actual revocation guard through
 the HTTP handoff. Argentic acquires it before acquiring the normal
 project policy and run admission guards. Use a policy revision that
-detects changes even when configuration values are restored. An authored
+detects changes even when configuration values are restored. The guarded HTTP
+handoff ends once the connection accepts the request body. The machine clock
+and Stop still apply while the runtime waits for the response. An authored
 `answerTimeoutMs` can shorten the 120 second prompt limit. The machine
 clock continues to run and can expire first.
 
 Private calls discard server content and use only `passed` or `failed` with
 empty `data`. This applies to tokens from the vault as well. A live result is
-recorded before session cleanup. `HostState::private_mcp_status` reads the
+recorded before session cleanup and prevents a later timeout from overriding the result.
+`HostState::private_mcp_status` reads the
 prompt state and any confirmed status under the retained run scope. An
 intent with no confirmed status can represent an external effect. The
 runtime never repeats that attempt. Process restart expires pending cards

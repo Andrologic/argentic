@@ -415,7 +415,15 @@ impl HumanBroker030 {
                 .bind(work_id.as_str())
                 .fetch_one(&mut *db)
                 .await?;
-                if finished {
+                if finished
+                    || crate::engine::mcp_private::outcome_recorded(
+                        db,
+                        &self.identity.system_start_id,
+                        &self.identity.flow_invocation_id,
+                        work_id.as_str(),
+                    )
+                    .await?
+                {
                     continue;
                 }
             }

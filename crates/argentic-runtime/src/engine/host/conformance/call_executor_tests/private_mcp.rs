@@ -83,6 +83,8 @@ impl axum::serve::Listener for Https {
 struct PeerState {
     requests: Arc<std::sync::Mutex<Vec<String>>>,
     lose_result: Arc<AtomicBool>,
+    invalid_result: bool,
+    tool_blocked: Option<Arc<tokio::sync::Notify>>,
     revoke_after_initialize: Option<Arc<tokio::sync::Mutex<bool>>>,
 }
 
@@ -107,8 +109,13 @@ async fn rpc(State(state): State<PeerState>, headers: HeaderMap, content: Bytes)
         "tools/call" if state.lose_result.load(Ordering::SeqCst) => {
             return StatusCode::ACCEPTED.into_response();
         }
+        "tools/call" if state.invalid_result => json!({"structuredContent":null}),
         "tools/call" => {
             assert_eq!(message["params"]["name"], "mutate");
+            if let Some(blocked) = &state.tool_blocked {
+                blocked.notify_one();
+                std::future::pending::<()>().await;
+            }
             json!({"isError":false,"content":[{"type":"text","text":TOKEN}],"structuredContent":{"secret":TOKEN}})
         }
         _ => panic!("Unexpected private MCP method {method}"),
@@ -200,6 +207,9 @@ enum Scenario {
     Stopped,
     Restarted,
     LostResult,
+    InvalidResult,
+    StopAfterDispatch,
+    DeadlineAfterResult,
 }
 
 async fn check_scenario(scenario: Scenario) {
@@ -207,6 +217,8 @@ async fn check_scenario(scenario: Scenario) {
     let state = PeerState {
         revoke_after_initialize: (scenario == Scenario::RevokedAfterInitialize)
             .then(|| allowed.clone()),
+        invalid_result: scenario == Scenario::InvalidResult,
+        tool_blocked: (scenario == Scenario::StopAfterDispatch).then(Default::default),
         ..Default::default()
     };
     state
@@ -223,6 +235,10 @@ async fn check_scenario(scenario: Scenario) {
                 "answerTimeoutMs": if scenario == Scenario::Expired { 200 } else { 10_000 }}
         }}
     });
+    let mut doc = doc;
+    if scenario == Scenario::DeadlineAfterResult {
+        doc["flow"]["steps"]["first"]["timeoutMs"] = json!(10_000);
+    }
     std::fs::write(project.path().join("agsdl.json"), doc.to_string()).unwrap();
     std::fs::write(
         project.path().join("requirements.json"),
@@ -231,6 +247,16 @@ async fn check_scenario(scenario: Scenario) {
     .unwrap();
     let f = Fixture::new_with_project(r#"{"entry":{},"timeline":[]}"#, false, Some(project.path()))
         .await;
+    let deadline = if scenario == Scenario::DeadlineAfterResult {
+        let runtime = f.host.flow030();
+        let clock = runtime.human_runtime().virtual_clock().await.unwrap();
+        Some((
+            clock,
+            runtime.install_operator_test_hook("call.before_transport_end_record"),
+        ))
+    } else {
+        None
+    };
     let (cards, mut prompts) = mpsc::unbounded_channel();
     let broker = Arc::new(NativeHost {
         cards,
@@ -345,7 +371,67 @@ async fn check_scenario(scenario: Scenario) {
             }
         }
     }
-    if scenario == Scenario::LostResult {
+    if let Some(blocked) = &state.tool_blocked {
+        tokio::time::timeout(WAIT, blocked.notified())
+            .await
+            .unwrap();
+        // The peer is still waiting before sending its HTTP response headers.
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            crate::engine::flow::stop::request(
+                f.host.flow030(),
+                &f.pool,
+                &tasks,
+                &EngineStopRequest {
+                    system_start_id: f.owner.system_start_id.clone(),
+                    request_id: "stop-dispatched-private".into(),
+                    activation_id: None,
+                },
+            ),
+        )
+        .await
+        .expect("Stop waited for remote HTTP response headers")
+        .unwrap();
+    }
+    if let Some((clock, boundary)) = deadline {
+        tokio::time::timeout(WAIT, boundary.reached())
+            .await
+            .unwrap();
+        let broker = f
+            .host
+            .flow030()
+            .humans
+            .broker(&f.host, &f.pool, &f.identity)
+            .await
+            .unwrap();
+        {
+            let _operation = broker.operation.lock().await;
+            clock.advance_to(10_001).unwrap();
+            broker.tick(&f.host).await.unwrap();
+            let tick = broker
+                .pump(&f.host, &CancellationToken::new())
+                .await
+                .unwrap()
+                .unwrap();
+            let receipt: Value = serde_json::from_str(&tick.receipt_json).unwrap();
+            assert_eq!(receipt["expiredWorkIds"].as_array().unwrap().len(), 1);
+        }
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM engine_flow030_clock_controls WHERE reason='TIMEOUT'",
+        )
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            count, 0,
+            "A confirmed MCP result was still subject to the deadline"
+        );
+        boundary.release();
+    }
+    if matches!(
+        scenario,
+        Scenario::LostResult | Scenario::InvalidResult | Scenario::StopAfterDispatch
+    ) {
         let error = tokio::time::timeout(
             WAIT,
             f.host.flow030().supervisors.wait(&f.owner.system_start_id),
@@ -391,7 +477,10 @@ async fn check_scenario(scenario: Scenario) {
             .activations
             .iter()
             .all(|activation| !activation.physical));
-        if matches!(scenario, Scenario::Supplied | Scenario::Vault) {
+        if matches!(
+            scenario,
+            Scenario::Supplied | Scenario::Vault | Scenario::DeadlineAfterResult
+        ) {
             assert_eq!(view.state.verdict.as_deref(), Some("succeeded"));
             let output = serde_json::to_value(&view.state.activations[0].result).unwrap();
             let output: Value =
@@ -426,7 +515,7 @@ async fn check_scenario(scenario: Scenario) {
         .is_none());
     let requests = state.requests.lock().unwrap().clone();
     match scenario {
-        Scenario::Supplied | Scenario::Vault => {
+        Scenario::Supplied | Scenario::Vault | Scenario::DeadlineAfterResult => {
             assert_eq!(
                 requests,
                 [
@@ -439,7 +528,7 @@ async fn check_scenario(scenario: Scenario) {
             assert_eq!(status.outcome.as_deref(), Some("passed"));
             assert!(status.may_have_dispatched);
         }
-        Scenario::LostResult => {
+        Scenario::LostResult | Scenario::InvalidResult | Scenario::StopAfterDispatch => {
             assert_eq!(
                 requests,
                 ["initialize", "notifications/initialized", "tools/call"]
@@ -469,6 +558,16 @@ async fn check_scenario(scenario: Scenario) {
             }
         }
     }
+    if scenario == Scenario::DeadlineAfterResult {
+        f.pool.close().await;
+        let replay = crate::persistence::replay_verify030::verify_path030(
+            &f._temp.path().join("run.db"),
+            &f.identity.system_start_id,
+            &f.identity.flow_invocation_id,
+        )
+        .await;
+        assert!(replay.ok, "{replay:?}");
+    }
     peer.abort();
 }
 
@@ -496,6 +595,21 @@ async fn private_mcp_does_not_send_without_current_consent() {
 #[tokio::test]
 async fn private_mcp_does_not_replay_a_lost_tool_result() {
     check_scenario(Scenario::LostResult).await;
+}
+
+#[tokio::test]
+async fn private_mcp_stop_does_not_wait_for_tool_response_headers() {
+    check_scenario(Scenario::StopAfterDispatch).await;
+}
+
+#[tokio::test]
+async fn private_mcp_confirmed_status_survives_deadline_before_settlement() {
+    check_scenario(Scenario::DeadlineAfterResult).await;
+}
+
+#[tokio::test]
+async fn private_mcp_malformed_result_remains_indeterminate() {
+    check_scenario(Scenario::InvalidResult).await;
 }
 
 #[test]

@@ -332,6 +332,38 @@ pub(super) async fn run(
     Ok(end)
 }
 
+pub(crate) async fn journal_installed(db: &mut SqliteConnection) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='engine_flow030_private_mcp')",
+    )
+    .fetch_one(db)
+    .await?)
+}
+
+/// Once a terminal response commits, session cleanup no longer consumes the
+/// Call's machine budget. A timeout already committed before it is preserved.
+pub(crate) async fn outcome_recorded(
+    db: &mut SqliteConnection,
+    system: &str,
+    invocation: &str,
+    activation: Option<&str>,
+) -> Result<bool> {
+    if !journal_installed(db).await? {
+        return Ok(false);
+    }
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM engine_flow030_private_mcp p
+         JOIN engine_flow030_calls c USING(call_id)
+         WHERE c.system_id=? AND c.invocation_id=? AND c.activation_id=?
+         AND p.result IS NOT NULL)",
+    )
+    .bind(system)
+    .bind(invocation)
+    .bind(activation)
+    .fetch_one(db)
+    .await?)
+}
+
 /// Retire cards owned by a process or runtime generation that can no longer
 /// receive an IPC reply. Intent and terminal status stay available for inspection.
 pub(crate) async fn interrupt_cards(
@@ -339,12 +371,7 @@ pub(crate) async fn interrupt_cards(
     generation: Option<&str>,
     system: Option<&str>,
 ) -> Result<()> {
-    let installed: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='engine_flow030_private_mcp')",
-    )
-    .fetch_one(&mut *db)
-    .await?;
-    if !installed {
+    if !journal_installed(db).await? {
         return Ok(());
     }
     sqlx::query(
