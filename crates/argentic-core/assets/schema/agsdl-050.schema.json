@@ -859,6 +859,10 @@
             "tool": {
               "type": "string",
               "minLength": 1
+            },
+            "requestSecret": {
+              "type": "boolean",
+              "description": "Allow this call to request its declared HTTPS MCP Bearer token from the native host."
             }
           }
         },

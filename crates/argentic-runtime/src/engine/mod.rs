@@ -15,6 +15,7 @@ pub(crate) mod harness_config;
 pub(crate) mod host;
 pub(crate) mod human;
 pub(crate) mod mcp_http;
+pub(crate) mod mcp_private;
 pub(crate) mod projection;
 pub(crate) mod qualification;
 pub(crate) mod route;

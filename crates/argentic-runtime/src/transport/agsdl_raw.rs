@@ -55,6 +55,8 @@ pub(crate) enum Protocol {
 pub(crate) struct HttpServer {
     pub url: url::Url,
     pub addresses: Vec<SocketAddr>,
+    #[cfg(test)]
+    pub test_root: Option<reqwest::Certificate>,
     pub headers: reqwest::header::HeaderMap,
     pub secret_values: Vec<String>,
     /// Captured tools/list schema, bound by the native host to this exact tool.
@@ -429,6 +431,7 @@ struct HttpWire {
     listener: Option<tokio::task::JoinHandle<()>>,
     listener_stop: Option<CancellationToken>,
     sse_retry_cap_ms: u64,
+    private: bool,
 }
 type PostResponse = futures::future::BoxFuture<'static, reqwest::Result<reqwest::Response>>;
 type ListenerFailure = watch::Receiver<Option<CallError>>;
@@ -590,12 +593,18 @@ fn start_with_stdio(
             for address in &mut pinned {
                 address.set_port(0);
             }
-            let client = reqwest::Client::builder()
+            let builder = reqwest::Client::builder()
                 .connect_timeout(HTTP_CONNECT_TIMEOUT)
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
                 .retry(reqwest::retry::never())
-                .resolve_to_addrs(host, &pinned)
+                .resolve_to_addrs(host, &pinned);
+            #[cfg(test)]
+            let builder = match config.test_root {
+                Some(root) => builder.add_root_certificate(root),
+                None => builder,
+            };
+            let client = builder
                 .build()
                 .map_err(|e| CallError::transport(e.to_string()))?;
             secret_values = config.secret_values;
@@ -624,6 +633,7 @@ fn start_with_stdio(
                 listener: None,
                 listener_stop: None,
                 sse_retry_cap_ms: MAX_SSE_RETRY_MS,
+                private: false,
             })
         }
     };
@@ -1057,6 +1067,49 @@ impl Session {
             .await
     }
 
+    pub(crate) fn set_private_admission(&mut self, admission: ToolAdmission, call_id: &str) {
+        let Wire::Http(http) = &mut self.wire else {
+            unreachable!("private credential requires HTTP");
+        };
+        http.private = true;
+        self.set_tool_admission(admission);
+        self.set_tool_request_scope(call_id);
+    }
+
+    /// Keep only the terminal status of a private call. No server-controlled
+    /// output, including an echo of the authorization header, leaves the session.
+    pub(crate) async fn call_private(
+        &mut self,
+        tool: &str,
+        args: &str,
+        host: std::sync::Arc<dyn HostPort>,
+        identity: &CallIdentity,
+        control: &Control,
+    ) -> Result<bool> {
+        self.initialize(host.clone(), identity, control).await?;
+        let pending = self.dispatch_tool(tool, args, control, None, None).await?;
+        let raw = match self
+            .receive_tool(
+                pending.id,
+                pending.response,
+                host.as_ref(),
+                identity,
+                control,
+            )
+            .await
+        {
+            Err(error) if error.code == "MCP_RPC_ERROR" => return Ok(true),
+            result => result?,
+        };
+        let ToolResult::Complete(result) = tool_result(&raw, false)? else {
+            return Err(CallError::transport(
+                "Private MCP call did not return a terminal result",
+            ));
+        };
+        self.tool_in_flight = false;
+        Ok(result.is_error)
+    }
+
     pub(crate) fn set_sse_retry_cap_ms(&mut self, cap_ms: std::num::NonZeroU64) {
         if let Wire::Http(http) = &mut self.wire {
             http.sse_retry_cap_ms = cap_ms.get().min(MAX_SSE_RETRY_MS);
@@ -1141,6 +1194,19 @@ impl Session {
                         .cloned(),
                     protocol_version: http.version,
                 });
+                if http.private {
+                    debug_assert!(before_send.is_none());
+                    let request = http.post(&message)?.body(message);
+                    let response = private_send(
+                        self.tool_admission.as_ref().expect("private admission"),
+                        request,
+                        identity,
+                        control,
+                    )
+                    .await?;
+                    self.tool_in_flight = true;
+                    return Ok((id, Some(Box::pin(async move { Ok(response) }))));
+                }
                 Some(
                     delivery
                         .handoff(
@@ -1304,6 +1370,18 @@ impl Session {
 
     async fn send(&mut self, message: &str, control: &Control) -> Result<()> {
         control.check()?;
+        if let Wire::Http(http) = &mut self.wire {
+            if http.private {
+                let response = private_send(
+                    self.tool_admission.as_ref().expect("private admission"),
+                    http.post(message)?.body(message.to_owned()),
+                    None,
+                    control,
+                )
+                .await?;
+                return http.accept_response(response);
+            }
+        }
         let listener = self.wire.listener_failure();
         tokio::select! {
             biased;
@@ -1397,7 +1475,9 @@ impl Session {
             if let Some(method) = fields.get("method") {
                 let method = string(method)?;
                 if let Some(request_id) = fields.get("id") {
-                    if matches!(self.protocol, Protocol::Modern) {
+                    if matches!(self.protocol, Protocol::Modern)
+                        || matches!(&self.wire, Wire::Http(http) if http.private)
+                    {
                         return Err(CallError::transport(
                             "Modern MCP forbids server-initiated requests",
                         ));
@@ -1466,6 +1546,12 @@ impl Session {
                 }
                 if method == "tools/call" {
                     self.tool_in_flight = false;
+                    if matches!(&self.wire, Wire::Http(http) if http.private) {
+                        return Err(CallError::new(
+                            "MCP_RPC_ERROR",
+                            "Private MCP tool returned an error",
+                        ));
+                    }
                 }
                 return Err(CallError::transport("MCP returned a JSON-RPC error"));
             }
@@ -1478,6 +1564,25 @@ impl Session {
 
     pub(crate) fn tool_in_flight(&self) -> bool {
         self.tool_in_flight
+    }
+
+    pub(crate) async fn close_private(&mut self, control: &Control) {
+        let Wire::Http(http) = &mut self.wire else {
+            unreachable!()
+        };
+        http.responses.clear();
+        if http.session.is_some() {
+            let _ = tokio::time::timeout(
+                HTTP_SESSION_CLOSE_TIMEOUT,
+                private_send(
+                    self.tool_admission.as_ref().expect("private admission"),
+                    http.request(reqwest::Method::DELETE),
+                    None,
+                    control,
+                ),
+            )
+            .await;
+        }
     }
 
     pub(crate) async fn shutdown(self, received: bool) -> (PhysicalEvidence, Option<CallError>) {
@@ -1500,11 +1605,13 @@ impl Session {
                 // Session cleanup is independent of whether a tool stopped.
                 http.responses.clear();
                 if http.session.is_some() {
-                    let _ = tokio::time::timeout(
-                        HTTP_SESSION_CLOSE_TIMEOUT,
-                        http.request(reqwest::Method::DELETE).send(),
-                    )
-                    .await;
+                    if !http.private {
+                        let _ = tokio::time::timeout(
+                            HTTP_SESSION_CLOSE_TIMEOUT,
+                            http.request(reqwest::Method::DELETE).send(),
+                        )
+                        .await;
+                    }
                 }
                 (
                     PhysicalEvidence::Remote {
@@ -1662,7 +1769,10 @@ impl HttpWire {
             request = request.header("mcp-protocol-version", version);
         }
         if let Some(session) = &self.session {
-            request = request.header("mcp-session-id", session);
+            let mut value =
+                reqwest::header::HeaderValue::from_str(session).expect("validated response header");
+            value.set_sensitive(self.private);
+            request = request.header("mcp-session-id", value);
         }
         request
     }
@@ -1736,6 +1846,18 @@ impl HttpWire {
             let session = session
                 .to_str()
                 .map_err(|_| CallError::transport("Invalid MCP session header"))?;
+            if self.private
+                && self
+                    .headers
+                    .get(reqwest::header::AUTHORIZATION)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.strip_prefix("Bearer "))
+                    .is_some_and(|token| session.contains(token))
+            {
+                return Err(CallError::transport(
+                    "MCP session echoed its private credential",
+                ));
+            }
             if self
                 .session
                 .as_deref()
@@ -2020,6 +2142,30 @@ async fn listener_error(listener: Option<&ListenerFailure>) -> CallError {
     std::future::pending().await
 }
 
+async fn private_send(
+    admission: &ToolAdmission,
+    request: reqwest::RequestBuilder,
+    identity: Option<HttpToolIdentity>,
+    control: &Control,
+) -> Result<reqwest::Response> {
+    let _lease = tokio::select! {
+        biased;
+        error = control.cancelled() => return Err(error),
+        lease = tokio::time::timeout(TOOL_HANDOFF_TIMEOUT, admission(identity)) => {
+            lease.map_err(|_| CallError::new("MCP_PRIVATE_UNAVAILABLE", "Private MCP admission timed out"))??
+        }
+    };
+    control.check()?;
+    tokio::select! {
+        biased;
+        error = control.cancelled() => Err(error),
+        response = tokio::time::timeout(TOOL_HANDOFF_TIMEOUT, request.send()) => {
+            response.map_err(|_| handoff_timeout(None))?
+                .map_err(|_| CallError::transport("Private MCP HTTP request failed"))
+        }
+    }
+}
+
 struct HttpDelivery<'a> {
     admission: Option<&'a ToolAdmission>,
     control: &'a Control,
@@ -2203,7 +2349,7 @@ impl Wire {
                         "MCP HTTP has no response stream; effect will not be retried",
                     )
                 })?;
-                let can_resume = http.version != Some("2026-07-28");
+                let can_resume = !http.private && http.version != Some("2026-07-28");
                 if let Some(value) = body.next(can_resume).await? {
                     return Ok(value);
                 }

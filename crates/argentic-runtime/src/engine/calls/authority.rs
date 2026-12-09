@@ -127,7 +127,9 @@ impl CallAuthority030 for NativeCallAuthority030<'_> {
             if let Some(mcp) = step.get("mcp") {
                 let server = mcp["server"].as_str().ok_or(StoreError030::Authority)?;
                 let declaration = &document["mcpServers"][server];
-                if (!declaration["command"].is_array() && !declaration["url"].is_string())
+                if (mcp["requestSecret"] == true
+                    && crate::engine::qualification::private_mcp_endpoint(declaration).is_none())
+                    || (!declaration["command"].is_array() && !declaration["url"].is_string())
                     || crate::engine::qualification::mcp_endpoint_diagnostic(server, declaration)
                         .is_some()
                 {

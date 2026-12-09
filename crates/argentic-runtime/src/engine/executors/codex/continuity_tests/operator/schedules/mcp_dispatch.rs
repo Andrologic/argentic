@@ -51,6 +51,7 @@ impl Peer {
             .with_state(self);
         let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         let http = raw_mcp::HttpServer {
+            test_root: None,
             url: format!("http://{addr}/").parse().unwrap(),
             addresses: vec![addr],
             headers: Default::default(),

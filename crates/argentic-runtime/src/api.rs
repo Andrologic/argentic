@@ -297,6 +297,38 @@ impl HostState {
     ) -> Result<RuntimeProjectionPage030> {
         crate::agsdl_host_projection030::read(self, pool, query, continuation).await
     }
+    /// Inspect the private MCP journal for one call in an exact retained run.
+    pub async fn private_mcp_status(
+        &self,
+        pool: &SqlitePool,
+        scope: &crate::engine::projection::RuntimeProjectionScope030,
+        call_id: &str,
+    ) -> Result<Option<crate::host::McpPrivateStatus>> {
+        let row: Option<(String, bool, Option<String>, String)> = sqlx::query_as(
+            "SELECT p.prompt_state,p.intent_ms IS NOT NULL,p.result,r.source_json
+             FROM engine_flow030_private_mcp p JOIN engine_flow030_calls c ON p.call_id=c.call_id
+             JOIN engine_flow030_runs r ON r.system_id=c.system_id AND r.invocation_id=c.invocation_id
+             WHERE c.call_id=? AND c.system_id=? AND r.snapshot_id=?",
+        )
+        .bind(call_id)
+        .bind(&scope.system_start_id)
+        .bind(&scope.snapshot_id)
+        .fetch_optional(pool)
+        .await
+        ?;
+        let Some((prompt_state, may_have_dispatched, outcome, source)) = row else {
+            return Ok(None);
+        };
+        let source: crate::persistence::dto::EngineSourceRevision = serde_json::from_str(&source)?;
+        Ok(
+            (source == scope.source).then_some(crate::host::McpPrivateStatus {
+                prompt_state,
+                may_have_dispatched,
+                outcome,
+            }),
+        )
+    }
+
     /// Commit a live operator transition and wake the run supervisor.
     pub async fn control_run(
         &self,

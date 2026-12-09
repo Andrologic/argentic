@@ -24,6 +24,9 @@ pub struct Diagnostic {
 pub struct McpServerQualification {
     /// Authored JSON pointers to call steps, including composition definitions.
     pub direct_call_steps: Vec<String>,
+    /// Direct calls that may request a token at execution time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub private_call_steps: Vec<String>,
     /// Names of agents eligible to discover this server.
     pub agent_equipment: Vec<String>,
     /// Endpoint or transport availability diagnostic, if any.
@@ -101,6 +104,11 @@ pub(crate) fn declared_steps030(document: &Value) -> impl Iterator<Item = (Strin
     flow.chain(bodies)
 }
 
+pub(crate) fn private_mcp_endpoint(server: &Value) -> Option<url::Url> {
+    let url = crate::engine::mcp_http::endpoint(server["url"].as_str()?).ok()?;
+    (url.scheme() == "https" && url.query().is_none()).then_some(url)
+}
+
 pub(crate) fn mcp_endpoint_diagnostic(name: &str, server: &Value) -> Option<Diagnostic> {
     let error = crate::engine::mcp_http::endpoint(server["url"].as_str()?).err()?;
     let name = name.replace('~', "~0").replace('/', "~1");
@@ -140,6 +148,20 @@ pub(crate) fn qualify_product030(
                 .as_str()
                 .and_then(|name| mcp_servers.get_mut(name))
             {
+                if step["mcp"]["requestSecret"] == true {
+                    let server = step["mcp"]["server"]
+                        .as_str()
+                        .expect("qualified server key");
+                    if private_mcp_endpoint(&document["mcpServers"][server]).is_none() {
+                        report.diagnostic = Some(Diagnostic {
+                            code: "MCP_PRIVATE_ENDPOINT".into(),
+                            pointer: format!("{pointer}/mcp/requestSecret"),
+                            message: "Private MCP calls require HTTPS without query parameters"
+                                .into(),
+                        });
+                    }
+                    report.private_call_steps.push(pointer.clone());
+                }
                 report.direct_call_steps.push(pointer);
             }
         }
@@ -194,7 +216,7 @@ pub(crate) fn qualify_product030(
     let mut linux_stdio = None;
     for (name, report) in &mut mcp_servers {
         report.agent_equipment.sort();
-        if document["mcpServers"][name].get("url").is_some() {
+        if report.diagnostic.is_some() || document["mcpServers"][name].get("url").is_some() {
             continue;
         }
         let transport = crate::engine::calls::native::raw_mcp::require_stdio();

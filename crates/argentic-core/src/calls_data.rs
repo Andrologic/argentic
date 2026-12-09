@@ -99,7 +99,11 @@ pub(crate) fn prepare_call(step_json: &Value, source: &Value, input: &Value) -> 
         return fail("SHAPE", "/parse", "parse applies only to commands.");
     }
     let mcp = exact::record(step.get("mcp"), "")?;
-    if mcp.iter().any(|(k, _)| !matches!(k, "server" | "tool")) {
+    if mcp.iter().any(|(name, value)| match name {
+        "server" | "tool" => false,
+        "requestSecret" => !matches!(value, E::Bool(_)),
+        _ => true,
+    }) {
         return fail("SHAPE", "/mcp", "Invalid MCP target.");
     }
     let output = decode(source.get("outputJson"))?;

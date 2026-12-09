@@ -1785,6 +1785,13 @@
           "items": {
             "type": "string"
           }
+        },
+        "privateCallSteps": {
+          "description": "Direct calls that may request a token at execution time.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       },
       "additionalProperties": false

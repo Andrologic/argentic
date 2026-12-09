@@ -599,6 +599,39 @@ directory outside all agent write grants. Macro must protect it from changes
 by other processes and from replacement between validation and launch,
 including when Macro provides its own sandbox or workspace mounts.
 
+### Private bearer prompts for direct calls
+
+AgSDL 0.5 direct calls can set `mcp.requestSecret` to `true`. They must use
+a declared HTTPS server without a query string and exactly one project
+secret routed as Bearer. Qualification lists these blocks in
+`McpServerQualification::private_call_steps`. An embedded host can use this
+list to defer a missing vault entry if every use of the server supports
+private prompts. The native host must still approve the endpoint and tool.
+
+Install a broker with `HostContext::with_mcp_private`. The runtime calls
+`McpPrivateHost::request` only after the configured vault provider returns
+`None`. Since that provider can also return `None` on error, confirm that
+the entry is genuinely absent before displaying the private card. The
+request identifies the exact run, activation, call, revision, tool and
+DNS-pinned destination. Bind replies to the request and its owning UI.
+Dropping the future closes the request and invalidates any queued reply.
+
+`McpPrivateHost::lock_current` must hold the actual revocation guard through
+the HTTP handoff. Argentic acquires it before acquiring the normal
+project policy and run admission guards. Use a policy revision that
+detects changes even when configuration values are restored. An authored
+`answerTimeoutMs` can shorten the 120 second prompt limit. The machine
+clock continues to run and can expire first.
+
+Private calls discard server content and use only `passed` or `failed` with
+empty `data`. This applies to tokens from the vault as well. A live result is
+recorded before session cleanup. `HostState::private_mcp_status` reads the
+prompt state and any confirmed status under the retained run scope. An
+intent with no confirmed status can represent an external effect. The
+runtime never repeats that attempt. Process restart expires pending cards
+and revokes the old run owner. The standalone JSON-lines host does not
+expose token entry.
+
 ### Remote endpoints and Codex equipment
 
 Present the exact source revision and retained snapshot, server ID, endpoint
@@ -1513,7 +1546,7 @@ before opening it with a new binary. Opening `post-042` validates the complete
 DDL of the baseline and any previously installed optional groups. The host
 records recognized groups without rebuilding their data, installs missing
 groups in migration order, and backfills human request counts from retained
-requests. The DDL, the `standalone-014` revision and the records in
+requests. The DDL, the `standalone-015` revision and the records in
 `argentic_schema_migrations` commit together. Each record contains a migration
 ID, a UTC timestamp and a SHA-256 checksum of that migration's SQL. Opening a
 versioned file checks both the complete DDL and every ledger row before recovery.
@@ -1534,23 +1567,25 @@ Every launched native Call records a row in `engine_flow030_call_recovery`,
 and replay verification reads those rows, so they cannot be pruned. A database
 that has run any Call can return to `standalone-011` only by restoring the
 pre-upgrade backup. Otherwise, close the current host, back up the data and
-check both counts. The rollback discards the usage telemetry in
+check the three counts. The rollback discards the usage telemetry in
 `engine_argentic_usage`; export it first if you need it.
 
 ```sql
 SELECT (SELECT COUNT(*) FROM engine_flow030_call_recovery),
-       (SELECT COUNT(*) FROM engine_flow030_stop_resolutions);
+       (SELECT COUNT(*) FROM engine_flow030_stop_resolutions),
+       (SELECT COUNT(*) FROM engine_flow030_private_mcp);
 ```
 
-Continue only if both counts are zero.
+Continue only if all three counts are zero.
 
 ```sql
 BEGIN IMMEDIATE;
+DROP TABLE engine_flow030_private_mcp;
 DROP TABLE engine_argentic_usage;
 DROP TABLE engine_flow030_stop_resolutions;
 DROP TABLE engine_flow030_call_recovery;
 DELETE FROM argentic_schema_migrations
- WHERE id IN ('012-call-recovery', '013-stop-resolutions', '014-argentic-usage');
+ WHERE id IN ('012-call-recovery', '013-stop-resolutions', '014-argentic-usage', '015-private-mcp');
 UPDATE argentic_schema_revision SET revision='standalone-011';
 COMMIT;
 ```
@@ -1565,16 +1600,18 @@ tables, close the current host, back up the data and check these counts.
 SELECT (SELECT COUNT(*) FROM engine_human_answer_ids),
        (SELECT COUNT(*) FROM engine_stop_quarantine),
        (SELECT COUNT(*) FROM engine_flow030_call_recovery),
-       (SELECT COUNT(*) FROM engine_flow030_stop_resolutions);
+       (SELECT COUNT(*) FROM engine_flow030_stop_resolutions),
+       (SELECT COUNT(*) FROM engine_flow030_private_mcp);
 ```
 
-Continue only if all four counts are zero. Use the backup if any count is
+Continue only if all five counts are zero. Use the backup if any count is
 nonzero so the downgrade preserves keyed receipts, quarantine, Call
 evidence and operator dispositions. Any database that has launched a native
 Call has Call recovery rows, so in practice it needs the backup.
 
 ```sql
 BEGIN IMMEDIATE;
+DROP TABLE engine_flow030_private_mcp;
 DROP TABLE engine_argentic_usage;
 DROP TABLE engine_flow030_stop_resolutions;
 DROP TABLE engine_flow030_call_recovery;

@@ -646,6 +646,20 @@ impl<'a> Reader<'a> {
                 project.secrets.insert(server, names);
             }
         }
+        for (pointer, step) in crate::engine::qualification::declared_steps030(doc) {
+            if step["mcp"]["requestSecret"] == true
+                && !step["mcp"]["server"]
+                    .as_str()
+                    .and_then(|server| project.secrets.get(server))
+                    .is_some_and(|names| names.len() == 1)
+            {
+                return Err(invalid(
+                    MANIFEST,
+                    &format!("{pointer}/mcp/requestSecret"),
+                    "A private MCP call requires exactly one declared secret",
+                ));
+            }
+        }
         for (server, values) in mcp {
             let pointer = child("/mcpFiles", &server);
             if doc["mcpServers"][&server].get("command").is_none() {

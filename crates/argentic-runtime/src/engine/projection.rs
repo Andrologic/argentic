@@ -217,6 +217,14 @@ pub(crate) async fn read(
         (SELECT json_group_array(h.effect_id) FROM engine_flow030_handoffs h
           WHERE h.system_id=r.system_id AND h.invocation_id=r.invocation_id
           AND h.receipt_json ->> '$.kind'='nativeOwnedHandoff030') AS handoffs,
+        (SELECT json_group_array(c.activation_id) FROM engine_flow030_private_mcp p
+          JOIN engine_flow030_calls c USING(call_id)
+          WHERE c.system_id=r.system_id AND c.invocation_id=r.invocation_id
+          AND (p.intent_ms IS NULL OR p.result IS NOT NULL)) AS private_mcp_resolved,
+        EXISTS(SELECT 1 FROM engine_flow030_private_mcp p
+          JOIN engine_flow030_calls c USING(call_id)
+          WHERE c.system_id=r.system_id AND c.invocation_id=r.invocation_id
+          AND p.intent_ms IS NOT NULL AND p.result IS NULL) AS private_mcp_unresolved,
         EXISTS(SELECT 1 FROM engine_flow030_interruptions i WHERE i.system_id=r.system_id) AS interrupted,
         EXISTS(SELECT 1 FROM engine_flow030_owners o WHERE o.system_id=r.system_id AND o.status='revoked') AS revoked FROM engine_start030_requests s JOIN engine_flow030_runs r ON r.system_id=s.system_id AND r.invocation_id=s.invocation_id WHERE s.system_id=?")
         .bind(&query.system_start_id).fetch_optional(&mut *tx).await?
@@ -268,6 +276,9 @@ pub(crate) async fn read(
     tx.commit().await?;
     let interrupted: bool = row.try_get("interrupted")?;
     let revoked: bool = row.try_get("revoked")?;
+    let private_mcp_resolved: BTreeSet<String> =
+        serde_json::from_str(row.try_get("private_mcp_resolved")?)?;
+    let private_mcp_unresolved: bool = row.try_get("private_mcp_unresolved")?;
     let mcp_uncertain = current
         && host
             .flow030()
@@ -276,8 +287,13 @@ pub(crate) async fn read(
     let mut snapshot_version = current
         .then(|| snapshot_version(&handoffs, interrupted, revoked, mcp_uncertain))
         .transpose()?;
-    if let Some(resolution) = &resolution {
-        let facts = serde_json::to_vec(&(snapshot_version, resolution))?;
+    if resolution.is_some() || !private_mcp_resolved.is_empty() || private_mcp_unresolved {
+        let facts = serde_json::to_vec(&(
+            snapshot_version,
+            &resolution,
+            &private_mcp_resolved,
+            private_mcp_unresolved,
+        ))?;
         snapshot_version = Some(format!("{:x}", Sha256::digest(facts)));
     }
     let total =
@@ -324,12 +340,11 @@ pub(crate) async fn read(
                 (id.clone(), status)
             })
             .collect();
-        page.termination_uncertain = (interrupted
-            || ((revoked || mcp_uncertain) && page.verdict.is_none()))
-            && state
-                .activations
-                .iter()
-                .any(|activation| activation.physical);
+        page.termination_uncertain = (private_mcp_unresolved && (revoked || mcp_uncertain))
+            || ((interrupted || ((revoked || mcp_uncertain) && page.verdict.is_none()))
+                && state.activations.iter().any(|activation| {
+                    activation.physical && !private_mcp_resolved.contains(&activation.id)
+                }));
     }
     Ok(page)
 }

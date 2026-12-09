@@ -135,6 +135,109 @@ pub type McpHttpAuthorizer = dyn Fn(
     + Send
     + Sync;
 
+/// Correlates a native prompt with one retained call and DNS-pinned endpoint.
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpPrivateRequest {
+    /// Opaque identifier of the one-shot prompt.
+    pub request_id: String,
+    /// Host run identifier.
+    pub system_start_id: String,
+    /// Flow invocation within the run.
+    pub flow_invocation_id: String,
+    /// Run owner epoch.
+    pub owner_epoch: String,
+    /// Native host generation.
+    pub generation: String,
+    /// Retained workflow revision and fingerprint.
+    pub source: EngineSourceRevision,
+    /// Authored block address, including composition segments.
+    pub step: Vec<String>,
+    /// Specific visit to this block.
+    pub activation_id: String,
+    /// Effect that started the visit.
+    pub effect_id: String,
+    /// Reserved native call identifier.
+    pub call_id: String,
+    /// Server declared in the workflow.
+    pub server: String,
+    /// Exact tool to execute.
+    pub tool: String,
+    /// Canonical URL shown on the card.
+    pub url: String,
+    /// Addresses authorized for this session, in canonical order.
+    pub addresses: Vec<std::net::SocketAddr>,
+    /// Name declared in the retained secrets requirements.
+    pub secret_name: String,
+    /// Upper bound for the card lifetime in milliseconds.
+    pub timeout_ms: u64,
+}
+
+/// In-memory bearer header. It has no serialization or debug implementation.
+pub struct McpPrivateBearer(pub(crate) reqwest::header::HeaderValue);
+
+impl McpPrivateBearer {
+    /// Validate a token and mark the resulting header as sensitive.
+    pub fn from_token(token: &str) -> Option<Self> {
+        if token.is_empty() || token.len() > 4096 || !token.bytes().all(|b| b.is_ascii_graphic()) {
+            return None;
+        }
+        let mut header = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}")).ok()?;
+        header.set_sensitive(true);
+        Some(Self(header))
+    }
+}
+
+/// Decision delivered through the future for one exact prompt.
+pub enum McpPrivateDecision {
+    /// Continue with a freshly supplied token.
+    Supplied(McpPrivateBearer),
+    /// The person refused the request.
+    Declined,
+    /// The host could not safely open or maintain the card.
+    Unavailable,
+}
+
+/// A lease retaining the native lock that serializes changes to private MCP consent.
+pub struct McpPrivateLease(pub(crate) Box<dyn Send>);
+
+impl McpPrivateLease {
+    /// Own the host's actual revocation guard through the HTTP handoff.
+    pub fn new(guard: impl Send + 'static) -> Self {
+        Self(Box::new(guard))
+    }
+}
+
+/// Native private MCP broker. This interface is only available to embedded hosts.
+pub trait McpPrivateHost: Send + Sync {
+    /// Confirm the vault entry is absent, then prompt on the owning private UI.
+    /// Correlate any reply by request and owner. Close the card when this future
+    /// is dropped, including on timeout or run cancellation.
+    fn request<'a>(
+        &'a self,
+        request: &'a McpPrivateRequest,
+    ) -> PolicyFuture<'a, McpPrivateDecision>;
+
+    /// Confirm current consent for the exact request, including changes reverted
+    /// since the first check. Hold it through the HTTP handoff. This guard
+    /// must be independently acquirable before the regular project policy lease.
+    fn lock_current<'a>(
+        &'a self,
+        request: &'a McpPrivateRequest,
+    ) -> PolicyFuture<'a, Option<McpPrivateLease>>;
+}
+
+/// Operator view of one private MCP call. It contains only journal metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpPrivateStatus {
+    /// Last recorded prompt status.
+    pub prompt_state: String,
+    /// An HTTP tool handoff was durably reserved and may have reached the server.
+    pub may_have_dispatched: bool,
+    /// The confirmed terminal status, if received before interruption.
+    pub outcome: Option<String>,
+}
+
 /// File publication failures observed after the Argentic workers have joined.
 /// Details can contain workspace paths and belong in an operator-only sink.
 #[derive(Debug)]
@@ -159,6 +262,9 @@ pub struct HostContext {
     harnesses: crate::harness::HarnessRegistry030,
     mcp_secrets: Option<Arc<McpSecretProvider>>,
     mcp_http: Option<Arc<McpHttpAuthorizer>>,
+    mcp_private: Option<Arc<dyn McpPrivateHost>>,
+    #[cfg(test)]
+    pub(crate) mcp_test_root: Option<reqwest::Certificate>,
     remote_mcp_tool_budget_ms: NonZeroU64,
     pub(crate) mcp_sse_retry_cap_ms: NonZeroU64,
     pub(crate) max_active_work_per_run: Option<NonZeroU32>,
@@ -181,6 +287,9 @@ impl HostContext {
             harnesses: crate::harness::HarnessRegistry030::with_codex(),
             mcp_secrets: None,
             mcp_http: None,
+            mcp_private: None,
+            #[cfg(test)]
+            mcp_test_root: None,
             remote_mcp_tool_budget_ms: Self::DEFAULT_REMOTE_MCP_TOOL_BUDGET_MS,
             mcp_sse_retry_cap_ms: NonZeroU64::new(
                 crate::agsdl_host_calls::raw_mcp::MAX_SSE_RETRY_MS,
@@ -254,6 +363,16 @@ impl HostContext {
         self.mcp_http = Some(authorize);
         self
     }
+    /// Install the private credential broker for opted-in native HTTPS calls.
+    pub fn with_mcp_private(mut self, host: Arc<dyn McpPrivateHost>) -> Self {
+        self.mcp_private = Some(host);
+        self
+    }
+
+    pub(crate) fn mcp_private(&self) -> Option<&Arc<dyn McpPrivateHost>> {
+        self.mcp_private.as_ref()
+    }
+
     /// Opt in to publication reports. A full or closed channel never delays
     /// Stop or grants authority to replay a write.
     pub fn with_argentic_publication_reports(

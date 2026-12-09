@@ -748,6 +748,10 @@ fn run_input_prototype_schema() -> Result<Value, SchemaError> {
     let mut schema: serde_json::Value =
         serde_json::from_str(RUN_INPUT_SCHEMA_JSON).expect("pinned AgSDL 0.5 schema");
     schema["properties"]["contract"]["const"] = serde_json::json!(crate::RUN_INPUT_PROTOTYPE);
+    schema["$defs"]["callStep"]["properties"]["mcp"]["properties"]
+        .as_object_mut()
+        .expect("pinned MCP call properties")
+        .remove("requestSecret");
     parse_pinned("run-input prototype schema", &schema.to_string())
 }
 

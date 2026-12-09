@@ -645,9 +645,25 @@ impl CallTransport030 for NativeCallTransport030 {
     ) -> transport::Result<
         BoxFuture<'static, Result<crate::persistence::call_protocol030::CallEnd030>>,
     > {
+        let private = argentic_core::durable_json::value(attempt.declaration_json())
+            .map_err(|_| transport::CallError::transport("Invalid retained Call declaration"))?
+            ["mcp"]["requestSecret"]
+            == true;
+        if private && !matches!(&prepared, PreparedCall030::Mcp { .. }) {
+            return Err(transport::CallError::new(
+                "MCP_PRIVATE_ENDPOINT",
+                "Private MCP requires HTTPS",
+            ));
+        }
         #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
-        let mut started =
-            start_transport(&self.config, grant, &prepared, &capture, attempt.call_id())?;
+        let mut started = start_transport(
+            &self.config,
+            grant,
+            &prepared,
+            &capture,
+            attempt.call_id(),
+            private,
+        )?;
         let humans = self
             .humans
             .clone()
@@ -664,6 +680,34 @@ impl CallTransport030 for NativeCallTransport030 {
                     // leave the witness available until the end proof commits.
                     process.retain_reap_witness();
                 }
+            }
+            if private {
+                let (
+                    StartedTransport::RemoteMcp(remote),
+                    PreparedCall030::Mcp {
+                        tool,
+                        arguments_json,
+                        ..
+                    },
+                ) = (started, &prepared)
+                else {
+                    return Err(failure(
+                        "MCP_PRIVATE_ENDPOINT",
+                        "call",
+                        "Private MCP requires HTTPS",
+                    ));
+                };
+                return crate::engine::mcp_private::run(
+                    *remote,
+                    tool,
+                    arguments_json,
+                    &attempt,
+                    &control,
+                    std::sync::Arc::new(NoHuman),
+                    recovery.pool,
+                    recovery.admit_tool,
+                )
+                .await;
             }
             run_transport(
                 started,
@@ -718,6 +762,7 @@ fn start_transport(
     prepared: &PreparedCall030,
     capture: &StartCapture030,
     containment_id: &str,
+    private: bool,
 ) -> transport::Result<StartedTransport> {
     match prepared {
         PreparedCall030::Command { command, .. } => {
@@ -765,6 +810,12 @@ fn start_transport(
                 let remote = remote_mcp(config, capture, server, url)?;
                 Ok(StartedTransport::RemoteMcp(Box::new(remote)))
             } else {
+                if private {
+                    return Err(transport::CallError::new(
+                        "MCP_PRIVATE_ENDPOINT",
+                        "Private MCP requires HTTPS",
+                    ));
+                }
                 raw_mcp::require_stdio()?;
                 raw_mcp::start_attributed(
                     mcp_server(config, grant, capture, server)?,

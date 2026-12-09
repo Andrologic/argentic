@@ -328,6 +328,7 @@ async fn http_fixture_at(
                 Protocol::Legacy
             },
             transport: ServerTransport::Http(HttpServer {
+                test_root: None,
                 secret_values: Vec::new(),
                 url: format!("http://{host}:{}/mcp", address.port())
                     .parse()
@@ -358,6 +359,7 @@ fn dummy_host() -> Arc<TestHost> {
         capture_digest: "unused".into(),
         protocol: Protocol::Legacy,
         transport: ServerTransport::Http(HttpServer {
+            test_root: None,
             secret_values: Vec::new(),
             url: "http://127.0.0.1:1/mcp".parse().unwrap(),
             addresses: vec!["127.0.0.1:1".parse().unwrap()],
@@ -932,6 +934,7 @@ async fn literal_endpoint_must_match_every_captured_address_and_port() {
             capture_digest: "native-capture".into(),
             protocol: Protocol::Legacy,
             transport: ServerTransport::Http(HttpServer {
+                test_root: None,
                 secret_values: Vec::new(),
                 url: url.parse().unwrap(),
                 addresses: addresses
@@ -1395,6 +1398,7 @@ async fn stop_during_legacy_get_human_closes_request_without_call_replay() {
         capture_digest: "unused".into(),
         protocol: Protocol::Legacy,
         transport: ServerTransport::Http(HttpServer {
+            test_root: None,
             secret_values: Vec::new(),
             url: "http://127.0.0.1:1/mcp".parse().unwrap(),
             addresses: vec!["127.0.0.1:1".parse().unwrap()],

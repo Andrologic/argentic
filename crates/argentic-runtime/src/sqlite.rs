@@ -11,7 +11,7 @@ pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Initial engine-only schema equivalent to Macro after its migration 042.
 /// Macro keeps its migration ledger and must not replay this initializer.
 pub const INITIAL_SCHEMA: &str = include_str!("../assets/schema/post042.sql");
-pub const SCHEMA_REVISION: &str = "standalone-014";
+pub const SCHEMA_REVISION: &str = "standalone-015";
 const LEGACY_REVISION: &str = "post-042";
 const REVISION_SCHEMA: &str =
     "CREATE TABLE argentic_schema_revision (revision TEXT PRIMARY KEY NOT NULL)";
@@ -78,6 +78,8 @@ pub(crate) const ARGENTIC_PUBLICATION_INTENTS_SCHEMA: &str =
     FOREIGN KEY(system_id, invocation_id, activation_id)
         REFERENCES engine_flow030_work_admissions(system_id, invocation_id, activation_id)
 )";
+
+const PRIVATE_MCP_SCHEMA: &str = include_str!("../assets/schema/private_mcp.sql");
 
 const CALL_RECOVERY_SCHEMA: &str = include_str!("../assets/schema/call_recovery.sql");
 
@@ -190,6 +192,7 @@ const MIGRATIONS: &[Migration] = &[
     Migration::new("013-stop-resolutions", STOP_RESOLUTIONS_SCHEMA)
         .legacy("engine_flow030_stop_resolutions"),
     Migration::new("014-argentic-usage", ARGENTIC_USAGE_SCHEMA).legacy("engine_argentic_usage"),
+    Migration::new("015-private-mcp", PRIVATE_MCP_SCHEMA),
 ];
 
 #[cfg(test)]
@@ -227,12 +230,13 @@ pub(crate) async fn prepare_argentic_journals(pool: &SqlitePool) -> Result<(), s
     let mut connection = pool.acquire().await?;
     let count: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN (
-            'engine_argentic_publication_intents', 'engine_argentic_publication_summaries', 'engine_argentic_usage'
+            'engine_argentic_publication_intents', 'engine_argentic_publication_summaries',
+            'engine_argentic_usage', 'engine_flow030_private_mcp'
          )",
     )
     .fetch_one(&mut *connection)
     .await?;
-    if count != 3 {
+    if count != 4 {
         let mut tx = connection.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query(ARGENTIC_PUBLICATION_INTENTS_SCHEMA)
             .execute(&mut *tx)
@@ -241,6 +245,7 @@ pub(crate) async fn prepare_argentic_journals(pool: &SqlitePool) -> Result<(), s
             .execute(&mut *tx)
             .await?;
         sqlx::query(ARGENTIC_USAGE_SCHEMA).execute(&mut *tx).await?;
+        sqlx::query(PRIVATE_MCP_SCHEMA).execute(&mut *tx).await?;
         tx.commit().await?;
     }
     Ok(())
@@ -677,6 +682,10 @@ mod tests {
             "014-argentic-usage",
             "2f4f47fc6a13379afea9fdb7e4a82c9943bb9f401023ff623a33326bced5b396",
         ),
+        (
+            "015-private-mcp",
+            "fa2024067d38c114ac964aafb979ccfec52aa27606dd0ed09215386715caa306",
+        ),
     ];
 
     #[test]
@@ -966,6 +975,7 @@ mod tests {
                 "012-call-recovery",
                 "013-stop-resolutions",
                 "014-argentic-usage",
+                "015-private-mcp",
             ]
         );
         drop(connection);

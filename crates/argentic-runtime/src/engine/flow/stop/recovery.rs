@@ -73,6 +73,7 @@ pub(super) async fn mark_interrupted_tx(
     generation: Option<&str>,
     system: Option<&str>,
 ) -> Result<()> {
+    crate::engine::mcp_private::interrupt_cards(db, generation, system).await?;
     let interrupted = sqlx::query_scalar::<_, String>(
         "INSERT OR IGNORE INTO engine_flow030_interruptions(system_id)
          SELECT o.system_id FROM engine_flow030_owners o

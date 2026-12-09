@@ -129,8 +129,10 @@ pub(crate) async fn recovered_call_end(
     observe_witness: bool,
 ) -> Result<Option<String>> {
     let row = sqlx::query(
-        "SELECT c.call_id,c.attempt_json,r.executor_json,r.physical_end
+        "SELECT c.call_id,c.attempt_json,r.executor_json,r.physical_end,
+                p.call_id IS NOT NULL AND (p.intent_ms IS NULL OR p.result IS NOT NULL) AS private_resolved
          FROM engine_flow030_calls c JOIN engine_flow030_call_recovery r USING(call_id)
+         LEFT JOIN engine_flow030_private_mcp p USING(call_id)
          WHERE c.system_id=? AND c.invocation_id=? AND c.activation_id=? AND c.start_effect_id=?
          AND c.status IN ('launched','received')",
     )
@@ -162,6 +164,9 @@ pub(crate) async fn recovered_call_end(
             _ => false,
         };
         require(correlated, "Invalid retained Call executor identity")?;
+    }
+    if row.try_get::<bool, _>("private_resolved")? {
+        return Ok(Some(call_id));
     }
     match row.try_get::<Option<&str>, _>("physical_end")? {
         Some("transportJoined" | "linuxReaper") => return Ok(Some(call_id)),
@@ -1570,6 +1575,20 @@ async fn validate_result_tx(
             && (matches!(result, CallResult030::Failed { code } if code == "TIMEOUT")
                 || result == &clock_failure(attempt)?)
         {
+            return Ok(());
+        }
+    }
+    if matches!((result, &received.end), (CallResult030::Failed { code }, CallEnd030::TimedOut) if code == "TIMEOUT")
+        && durable_json::value(attempt.declaration_json())?["mcp"]["requestSecret"] == true
+    {
+        let prompt_expired: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM engine_flow030_private_mcp
+             WHERE call_id=? AND prompt_state='expired' AND intent_ms IS NULL)",
+        )
+        .bind(attempt.call_id())
+        .fetch_one(db)
+        .await?;
+        if prompt_expired {
             return Ok(());
         }
     }
