@@ -135,6 +135,9 @@ fn read(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 struct Inputs {
+    // Supervisors and their policy leases retain these inputs even if the
+    // caller drops Host before shutdown. They can still commit to SQLite.
+    database_lock: Mutex<DatabaseLock>,
     workspace: PathBuf,
     scope: Value,
     source_path: PathBuf,
@@ -459,7 +462,6 @@ pub struct Host {
     tasks: StreamTasks,
     policies: Policies,
     context: HostContext,
-    database_lock: Arc<Mutex<DatabaseLock>>,
     shutdown_complete: Arc<AtomicBool>,
     start_slots: Option<Arc<Semaphore>>,
     quarantined: u32,
@@ -859,6 +861,7 @@ impl Host {
         windows_storage::require_private_contents(&data)?;
         let retained = opened.retain(&data)?;
         let inputs = Inputs {
+            database_lock: Mutex::new(lock),
             scope: scope(&workspace, &policy_value.owner, &retained)?,
             workspace,
             source_path,
@@ -905,7 +908,6 @@ impl Host {
             tasks: StreamTasks::default(),
             policies,
             context,
-            database_lock: Arc::new(Mutex::new(lock)),
             shutdown_complete: Arc::new(AtomicBool::new(false)),
             start_slots: None,
             quarantined,
@@ -1192,7 +1194,6 @@ impl Host {
             tasks: self.tasks.clone(),
             policies: self.policies.clone(),
             context: self.context.clone(),
-            database_lock: self.database_lock.clone(),
             shutdown_complete: self.shutdown_complete.clone(),
             start_slots: None,
             quarantined: self.quarantined,
@@ -1583,7 +1584,11 @@ impl Host {
             ));
         }
         self.pool.close().await;
-        self.database_lock
+        self.policies
+            .0
+            .read()
+            .await
+            .database_lock
             .lock()
             .expect("database ownership lock")
             .release()
@@ -3847,12 +3852,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dropping_host_keeps_database_owned_until_the_supervisor_finishes() {
+        let f = Fixture::new(&WAIT.replace("86400000", "20"));
+        let host = f.open().await.unwrap();
+        let pass = host
+            .engine
+            .flow030()
+            .install_operator_test_hook("supervisor.pass");
+        let started = host.start("start".into(), entry(), false).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), pass.reached())
+            .await
+            .unwrap();
+        drop(host);
+        let lock = File::options()
+            .read(true)
+            .write(true)
+            .open(f.data.join("engine.lock"))
+            .unwrap();
+        assert!(matches!(
+            lock.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        pass.release();
+        let reopened = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                match f.open().await {
+                    Ok(host) => return host,
+                    Err(error) if error.code == "RUNTIME_UNAVAILABLE" => {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                    Err(error) => panic!("reopen: {error:?}"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let runs = reopened.runs().await.unwrap();
+        assert_eq!(runs[0].receipt, started.receipt);
+        assert!(!runs[0].interrupted);
+        reopened.drain_on_disconnect().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn close_releases_database_ownership_with_a_duplicated_descriptor() {
         let f = Fixture::new(WAIT);
         let host = f.open().await.unwrap();
         // Duplicated descriptors share an open file description on Unix.
         // A child can briefly keep one between fork and exec.
         let duplicate = host
+            .policies
+            .0
+            .read()
+            .await
             .database_lock
             .lock()
             .unwrap()
