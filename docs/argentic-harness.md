@@ -18,10 +18,16 @@ fenêtre est inconnue, il prend 32 768 jetons comme référence. Le réglage
 suivante. Le harnais vérifie leurs schémas et leurs permissions avant
 l’appel. Si un outil devient indisponible, il faut le rechercher à nouveau.
 
-Sous Linux, chaque exécution peut disposer de ses propres limites de mémoire,
-de processeur, de processus et de stockage de préparation. Sur un hôte partagé,
-activez `settings.shellRequireCgroup` pour refuser les commandes et les
-serveurs MCP locaux si l’isolation ne peut pas être établie.
+Sur un poste Linux ou macOS, `settings.shellRequireCgroup` vaut `false` par
+défaut. Le shell et les serveurs MCP locaux peuvent ainsi démarrer sans
+cgroup. Dans ce cas, le runtime signale le mode dégradé par un événement
+`argentic.workResources`. Les plafonds de mémoire, de CPU et de processus
+par exécution nécessitent un cgroup Linux.
+
+Sur un serveur Linux partagé, configurez un cgroup v2 délégué et un volume
+de staging dédié par exécution simultanée, puis activez
+`settings.shellRequireCgroup`. Si l’un des deux manque, le harnais refuse
+le lancement avec `WORK_RESOURCE_UNAVAILABLE`.
 [Configuration des cgroups et des volumes](../crates/argentic-harness/REFERENCE.md#per-work-resource-isolation-on-linux)
 
 `stopCleanupMs` fixe le délai de nettoyage après un arrêt. Sa valeur par
