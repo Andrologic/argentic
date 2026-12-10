@@ -1019,6 +1019,7 @@ impl Executor {
             .with_tool_choice_cache(self.tool_choices.clone())
             .with_provider_credential(credential)
             .with_context_window(context_window)
+            .with_protected_prefix_len(initial_context)
             .with_mission_message_count(mission_messages)
             .with_plan(plan_mode)
             .with_delegation()

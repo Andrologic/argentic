@@ -370,6 +370,7 @@ pub struct Harness {
     registry: Arc<Registry>,
     settings: Settings,
     context_window: Option<u32>,
+    protected_prefix_len: Option<usize>,
     mission_message_count: usize,
     provider_credential: Option<String>,
     strip_inline_think: bool,
@@ -387,6 +388,7 @@ impl Harness {
             registry,
             settings,
             context_window: None,
+            protected_prefix_len: None,
             mission_message_count: 1,
             provider_credential: None,
             strip_inline_think: false,
@@ -425,6 +427,14 @@ impl Harness {
 
     pub fn with_context_window(mut self, context_window: Option<u32>) -> Self {
         self.context_window = context_window;
+        self
+    }
+
+    /// Protect this many leading messages, including the system instructions,
+    /// from history pruning and compaction. By default, the leading system
+    /// messages and the user message immediately after them are protected.
+    pub fn with_protected_prefix_len(mut self, count: usize) -> Self {
+        self.protected_prefix_len = Some(count);
         self
     }
 
@@ -539,7 +549,10 @@ impl Harness {
                 force_submission: false,
                 tool_choice_rejected: &tool_choice_rejected,
                 history_end: work.messages.len(),
-                protected_prefix: compaction::prefix_len(&work.messages),
+                protected_prefix: self
+                    .protected_prefix_len
+                    .unwrap_or_else(|| compaction::prefix_len(&work.messages))
+                    .min(mission_end),
                 mission: (mission_count > 0).then_some((mission_end - mission_count)..mission_end),
                 correction_start: None,
                 response_text_start: None,
