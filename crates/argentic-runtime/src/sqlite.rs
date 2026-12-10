@@ -11,7 +11,7 @@ pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Initial engine-only schema equivalent to Macro after its migration 042.
 /// Macro keeps its migration ledger and must not replay this initializer.
 pub const INITIAL_SCHEMA: &str = include_str!("../assets/schema/post042.sql");
-pub const SCHEMA_REVISION: &str = "standalone-015";
+pub const SCHEMA_REVISION: &str = "standalone-016";
 const LEGACY_REVISION: &str = "post-042";
 const REVISION_SCHEMA: &str =
     "CREATE TABLE argentic_schema_revision (revision TEXT PRIMARY KEY NOT NULL)";
@@ -193,6 +193,10 @@ const MIGRATIONS: &[Migration] = &[
     Migration::new(
         "015-previous-owners",
         include_str!("../assets/schema/previous_owners.sql"),
+    ),
+    Migration::new(
+        "016-retain-previous-owners",
+        include_str!("../assets/schema/retain_previous_owners.sql"),
     ),
 ];
 
@@ -685,6 +689,10 @@ mod tests {
             "015-previous-owners",
             "7c75685a09c41948e76dcfe4291b2bfccd02d23d2a3f20e4d1d6b2bc0a2bf6eb",
         ),
+        (
+            "016-retain-previous-owners",
+            "73d0dab92104878e82738dcf8c198297382fea6b398f3ae2c03d70688194cb78",
+        ),
     ];
 
     #[test]
@@ -975,6 +983,7 @@ mod tests {
                 "013-stop-resolutions",
                 "014-argentic-usage",
                 "015-previous-owners",
+                "016-retain-previous-owners",
             ]
         );
         drop(connection);

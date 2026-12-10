@@ -1359,15 +1359,16 @@ with `scope`, `requestId` and `action`. The action takes one of these forms.
   history and produces no timeout result. Results committed before Stop keep
   their clock retirement in the same transaction.
 
-Operator transitions and clock changes are journaled. A new host cannot
-reattach to the held Codex work. On reopening an unfinished run, `inspect`
-reports `verdict: "interrupted"`. Each retained hold has `kind: "interrupted"`
+Operator transitions and clock changes are journaled. When the host restarts
+with Codex work on hold, `inspect` reports `verdict: "interrupted"` for that
+run. Each retained hold has `kind: "interrupted"`
 and `code: "INTERRUPTED"`. `interruptedWhilePaused` records a pause at
 the restart boundary. The work-level code is a host status. The whole-run
 AgSDL recovery outcome follows no normal or error route and creates no
 step failure. If a clock ticket was outstanding, fencing retains its exact
 identity and digest for replay without applying its output. A previously
-committed Stop keeps its existing recovery rules.
+committed Stop keeps its existing recovery rules. For pending native approvals,
+see [recovery after a host restart](#recovery-after-a-host-restart).
 
 ## Storage, API and limits
 
@@ -1382,6 +1383,8 @@ database-level locks. The bundled SQLite `memdb` VFS defaults to a 1 GiB limit
 per database. Writes that exceed it fail with `SQLITE_FULL`, reported by the
 runtime as `STORAGE`.
 Application-owned pools and Macro keep their own schema lifecycle.
+
+### Recovery after a host restart
 
 If a standalone client loses a Start reply, it can retry after reopening
 the host. Use the same request ID, source, entry and optional session
@@ -1539,7 +1542,7 @@ before opening it with a new binary. Opening `post-042` validates the complete
 DDL of the baseline and any previously installed optional groups. The host
 records recognized groups without rebuilding their data, installs missing
 groups in migration order, and backfills human request counts from retained
-requests. The DDL, the `standalone-015` revision and the records in
+requests. The DDL, the `standalone-016` revision and the records in
 `argentic_schema_migrations` commit together. Each record contains a migration
 ID, a UTC timestamp and a SHA-256 checksum of that migration's SQL. Opening a
 versioned file checks both the complete DDL and every ledger row before recovery.
@@ -1579,7 +1582,8 @@ DROP TABLE engine_argentic_usage;
 DROP TABLE engine_flow030_stop_resolutions;
 DROP TABLE engine_flow030_call_recovery;
 DELETE FROM argentic_schema_migrations
- WHERE id IN ('012-call-recovery', '013-stop-resolutions', '014-argentic-usage', '015-previous-owners');
+ WHERE id IN ('012-call-recovery', '013-stop-resolutions', '014-argentic-usage', '015-previous-owners',
+              '016-retain-previous-owners');
 UPDATE argentic_schema_revision SET revision='standalone-011';
 COMMIT;
 ```

@@ -1121,7 +1121,7 @@ async fn verify_settlement(
     .map_err(storage)?;
     let epoch: &str = row.try_get("owner_epoch").map_err(storage)?;
     if owner.as_deref() != Some(epoch)
-        && (status == "pending"
+        && (status != "settled"
             || !crate::engine::flow::recovery::previous_owner(db, id, epoch, None)
                 .await
                 .map_err(storage)?)

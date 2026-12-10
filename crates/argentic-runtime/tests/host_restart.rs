@@ -297,13 +297,9 @@ async fn native_approval_survives_killing_the_host() {
     )
     .await;
     assert!(replay.ok, "{replay:?}");
-    let mut db = SqliteConnection::connect_with(
-        &SqliteConnectOptions::new()
-            .filename(database)
-            .read_only(true),
-    )
-    .await
-    .unwrap();
+    let mut db = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(database))
+        .await
+        .unwrap();
     let (ticket, committed): (String, bool) = sqlx::query_as(
         "SELECT ticket_json,output_json IS NOT NULL FROM engine_flow030_clock_events
          WHERE system_id=? AND invocation_id=? AND ticket_json=?",
@@ -314,6 +310,15 @@ async fn native_approval_survives_killing_the_host() {
     .fetch_one(&mut db)
     .await
     .unwrap();
+    let deletion = sqlx::query("DELETE FROM engine_flow030_previous_owners WHERE system_id=?")
+        .bind(identity["systemStartId"].as_str().unwrap())
+        .execute(&mut db)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        deletion.as_database_error().unwrap().message(),
+        "retained previous flow owner"
+    );
     assert_eq!(ticket, pending_ticket);
     assert!(committed);
 }
@@ -329,11 +334,11 @@ async fn an_approval_can_expire_while_the_host_is_down() {
     sleep(Duration::from_millis(deadline_ms)).await;
 
     let mut after = Process::open(temp.path(), POLICY, true).await;
-    assert_eq!(verdict(&mut after, &scope, &identity).await, "failed");
     let page = after.result(json!({"op":"humans","scope":scope})).await;
     let expired = &page["requests"][0];
     assert_eq!(expired["id"], request["id"]);
     assert_eq!(expired["status"], "expired");
+    assert_eq!(verdict(&mut after, &scope, &identity).await, "failed");
     assert!(after
         .send(answer(&scope, &request, "late"))
         .await
