@@ -231,6 +231,25 @@ async fn lookup_tx<A: StartAuthority030, H: StartIntentHook + ?Sized>(
     hook: &H,
 ) -> Result<Option<RetainedStart030>> {
     hook.reserve(db, request).await?;
+    let Some(retained) = read_retained_tx(db, request).await? else {
+        return Ok(None);
+    };
+    authority.verify_retained(&retained.capture)?;
+    authority
+        .owner(db, &retained.receipt.identity)
+        .await
+        .map_err(store_error)?;
+    hook.verify(db, &retained.receipt.identity.system_start_id)
+        .await?;
+    Ok(Some(retained))
+}
+
+/// Read and correlate the immutable Start. The caller verifies the owner
+/// and host-specific capture before returning the record.
+pub(crate) async fn read_retained_tx(
+    db: &mut SqliteConnection,
+    request: &EngineStartRequest,
+) -> Result<Option<RetainedStart030>> {
     let Some(row) = sqlx::query("SELECT request_json,capture_json,receipt_json,system_id,invocation_id,snapshot_id,capture_epoch FROM engine_start030_requests WHERE request_id=?")
         .bind(&request.request_id).fetch_optional(&mut *db).await? else { return Ok(None); };
     let prior: EngineStartRequest = serde_json::from_str(row.try_get("request_json")?)?;
@@ -256,12 +275,6 @@ async fn lookup_tx<A: StartAuthority030, H: StartIntentHook + ?Sized>(
         ));
     }
     validate_capture(request, &capture)?;
-    authority.verify_retained(&capture)?;
-    authority
-        .owner(db, &receipt.identity)
-        .await
-        .map_err(store_error)?;
-    hook.verify(db, &receipt.identity.system_start_id).await?;
     Ok(Some(RetainedStart030 { receipt, capture }))
 }
 

@@ -1304,6 +1304,9 @@ impl Host {
                         .expect("Start commit marker")
                         .clone();
                     let Some(identity) = identity else {
+                        if error.kind() == api::HostErrorCode::Authority {
+                            return adapter.read_previous_start(&request).await?.ok_or(error);
+                        }
                         return Err(error);
                     };
                     let _gate = session.lock_admission().await;
@@ -1616,6 +1619,55 @@ struct Start<'a> {
     checkpoint: Option<ArgenticSessionCheckpoint>,
 }
 impl Start<'_> {
+    /// A committed receipt can outlive its owner. This read-only path never
+    /// creates a reservation, attaches a supervisor or changes an owner row.
+    async fn read_previous_start(
+        &self,
+        request: &EngineStartRequest,
+    ) -> Result<Option<RetainedStart030>> {
+        let inputs = self.host.policies.acquire().await?;
+        let mut tx = self.host.pool.begin().await?;
+        let Some(retained) = start030::read_retained_tx(&mut tx, request).await? else {
+            return Ok(None);
+        };
+        let capture = &retained.capture;
+        self.verify_retained(capture)?;
+        let private: Value = serde_json::from_str(&capture.private_capture_json)?;
+        let id = &capture.identity;
+        let previous: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM engine_flow030_owners o
+             JOIN engine_flow030_runs r USING(system_id,invocation_id)
+             WHERE o.system_id=? AND o.invocation_id=? AND o.snapshot_id=? AND o.capture_epoch=?
+             AND o.status='revoked' AND o.generation=? AND o.generation<>? AND o.capture_sha256=?
+             AND r.snapshot_id=o.snapshot_id AND r.epoch=o.capture_epoch AND r.plan_json=?)",
+        )
+        .bind(&id.system_start_id)
+        .bind(&id.flow_invocation_id)
+        .bind(&id.snapshot_id)
+        .bind(&id.epoch)
+        .bind(private["generation"].as_str())
+        .bind(self.session.generation())
+        .bind(crate::agsdl_host_flow030::digest(capture)?)
+        .bind(&capture.compiled_plan_json)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !previous {
+            return Ok(None);
+        }
+        if private["callScopeJson"].as_str() != Some(&inputs.scope.to_string())
+            || private["callPermissionsJson"].as_str() != Some(&inputs.permissions().to_string())
+        {
+            return Err(failure(
+                "CAPTURE_CHANGED",
+                "source",
+                "Retained Start belongs to a different workspace or policy",
+            ));
+        }
+        tx.commit().await?;
+        self.session.ensure_live()?;
+        Ok(Some(retained))
+    }
+
     async fn read_settled(&self, request: &EngineStartRequest) -> Result<Option<RetainedStart030>> {
         #[cfg(test)]
         if self
@@ -2380,7 +2432,7 @@ mod tests {
             let runs = reopened.runs().await.unwrap();
             assert_eq!(runs.len(), 1, "{boundary}");
             let retry = reopened.start("start".into(), entry(), false).await;
-            assert_eq!(retry.unwrap_err().code, "AUTHORITY");
+            assert_eq!(retry.unwrap().receipt, runs[0].receipt);
             let retained = &reopened.runs_page(None).await.unwrap().runs[0];
             assert_eq!(retained.request_id, "start");
             assert_eq!(retained.run.receipt, runs[0].receipt);
@@ -3926,6 +3978,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn previous_start_receipt_is_bound_to_the_original_workspace() {
+        let mut f = Fixture::new(WAIT);
+        let host = f.open().await.unwrap();
+        let started = host.start("start".into(), entry(), false).await.unwrap();
+        host.drain_on_disconnect().await.unwrap();
+        f.workspace = f._temp.path().join("other-workspace");
+        std::fs::create_dir(&f.workspace).unwrap();
+        let reopened = f.open().await.unwrap();
+        let error = reopened
+            .start("start".into(), entry(), false)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "CAPTURE_CHANGED");
+        assert_eq!(reopened.runs().await.unwrap()[0].receipt, started.receipt);
+        assert!(reopened.active_runs().await.unwrap().is_empty());
+        reopened.drain_on_disconnect().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn restart_marks_unfinished_run_interrupted_without_adoption() {
         const CHILD: &str = "ARGENTIC_SYNTHETIC_CRASH_ROOT";
         if let Some(root) = std::env::var_os(CHILD) {
@@ -3986,10 +4057,21 @@ mod tests {
                 assert_eq!(page.verdict.as_deref(), Some("interrupted"));
             }
             assert!(host.active_runs().await.unwrap().is_empty());
-            assert!(host
-                .start("before-crash".into(), entry(), false)
-                .await
-                .is_err());
+            assert_eq!(
+                host.start("before-crash".into(), entry(), false)
+                    .await
+                    .unwrap()
+                    .receipt,
+                runs[0].receipt
+            );
+            assert_eq!(
+                host.start("before-crash".into(), None, false)
+                    .await
+                    .unwrap_err()
+                    .code,
+                "CORRELATION"
+            );
+            assert!(host.active_runs().await.unwrap().is_empty());
             assert_eq!(host.runs().await.unwrap().len(), 1);
             host.shutdown(&[]).await.unwrap();
             host.close().await.unwrap();
