@@ -207,6 +207,28 @@ fn snapshot_matches(private_capture_json: &str, scope: &Value) -> Result<()> {
     }
     Ok(())
 }
+
+fn previous_scope_matches(captured: &Value, current: &Value) -> bool {
+    if captured == current {
+        return true;
+    }
+    let (Some(captured), Some(current)) = (captured.as_object(), current.as_object()) else {
+        return false;
+    };
+    let mut expected = current.clone();
+    // Document-only hosts predate documentLocation. Project captures have
+    // always identified their retained snapshot and document location.
+    if !captured.contains_key("documentLocation") && !current.contains_key("projectSnapshot") {
+        expected.remove("documentLocation");
+    }
+    // Project MCP declarations were added after snapshot support.
+    if !captured.contains_key("projectMcp")
+        && current.get("projectMcp") == Some(&json!({"files": {}, "secrets": {}}))
+    {
+        expected.remove("projectMcp");
+    }
+    captured == &expected
+}
 #[derive(Clone)]
 struct Policies(Arc<RwLock<Inputs>>);
 impl Policies {
@@ -1654,7 +1676,9 @@ impl Start<'_> {
         if !previous {
             return Ok(None);
         }
-        if private["callScopeJson"].as_str() != Some(&inputs.scope.to_string())
+        let captured_scope: Value =
+            serde_json::from_str(private["callScopeJson"].as_str().unwrap_or(""))?;
+        if !previous_scope_matches(&captured_scope, &inputs.scope)
             || private["callPermissionsJson"].as_str() != Some(&inputs.permissions().to_string())
         {
             return Err(failure(
@@ -1880,6 +1904,28 @@ impl StartAuthority030 for Start<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn previous_start_scopes_keep_the_authority_fields_of_their_edition() {
+        let legacy = json!({"projectId":"p","root":"/w","rootIdentity":"inode-1",
+            "sourceOwner":{"projectId":"p","planId":"plan","branch":"main"}});
+        let mut current = legacy.clone();
+        current["documentLocation"] = json!("file:///docs/plan.json");
+        assert!(previous_scope_matches(&legacy, &current));
+        let mut replaced = current.clone();
+        replaced["rootIdentity"] = json!("inode-2");
+        assert!(!previous_scope_matches(&legacy, &replaced));
+        let mut relocated = current.clone();
+        relocated["documentLocation"] = json!("file:///elsewhere/plan.json");
+        assert!(!previous_scope_matches(&current, &relocated));
+        current["projectSnapshot"] = json!("snapshot");
+        assert!(!previous_scope_matches(&legacy, &current));
+        let before_project_mcp = current.clone();
+        current["projectMcp"] = json!({"files": {}, "secrets": {}});
+        assert!(previous_scope_matches(&before_project_mcp, &current));
+        current["projectMcp"]["files"] = json!({"server": ["tools/server"]});
+        assert!(!previous_scope_matches(&before_project_mcp, &current));
+    }
 
     #[test]
     fn replay_needs_the_snapshot_of_the_current_host() {
