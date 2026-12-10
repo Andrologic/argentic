@@ -92,7 +92,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     if args.is_empty() || args.iter().any(|a| a == "--help") {
-        println!("argentic-host --data DIR --workspace DIR --source FILE_OR_PROJECT --policy FILE --approve-policy SHA256 --stop-on-exit [--codex] [--codex-auth-file FILE] [--argentic-config FILE]\nJSON-lines commands: preflight, start, runs, inspect, humans, answer, controlRun, deliver, stop, resolveStop, shutdown, quit.\n--schema prints the JSON-lines protocol schema.\n--codex opts into the Codex harness for preflight and start.\n--argentic-config FILE loads the Argentic provider configuration and opts into the Argentic harness for preflight and start.\n--codex-auth-file opts into native, memory-only reuse of an existing ChatGPT file session, without its configuration or refresh writes.\n--stop-on-exit consents to native Stop/drain of this process's runs on EOF, Ctrl-C, Unix SIGTERM or output disconnection.");
+        println!("argentic-host --data DIR --workspace DIR --source FILE_OR_PROJECT --policy FILE --approve-policy SHA256 --stop-on-exit [--resume-after-restart] [--codex] [--codex-auth-file FILE] [--argentic-config FILE]\nJSON-lines commands: preflight, start, runs, inspect, humans, answer, controlRun, deliver, stop, resolveStop, shutdown, quit.\n--schema prints the JSON-lines protocol schema.\n--codex opts into the Codex harness for preflight and start.\n--argentic-config FILE loads the Argentic provider configuration and opts into the Argentic harness for preflight and start.\n--codex-auth-file opts into native, memory-only reuse of an existing ChatGPT file session, without its configuration or refresh writes.\n--stop-on-exit consents to native Stop/drain of this process's runs on EOF, Ctrl-C, Unix SIGTERM or output disconnection.\n--resume-after-restart resumes eligible unfinished runs after an unexpected host exit.");
         return Ok(());
     }
     let mut data = None;
@@ -103,6 +103,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut allowed = BTreeSet::new();
     let mut argentic_config = None;
     let mut stop_on_exit = false;
+    let mut resume_after_restart = false;
     let mut auth_file = None;
     let mut i = 0;
     while i < args.len() {
@@ -111,6 +112,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 allowed.insert("codex".into());
             }
             "--stop-on-exit" => stop_on_exit = true,
+            "--resume-after-restart" => resume_after_restart = true,
             name @ ("--data" | "--workspace" | "--source" | "--policy" | "--approve-policy"
             | "--codex-auth-file" | "--argentic-config") => {
                 i += 1;
@@ -132,20 +134,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if !stop_on_exit {
         return Err("Explicit --stop-on-exit consent is required".into());
     }
-    let host = Host::open_with_options(HostOptions::new(
-        &data.ok_or("Missing --data")?,
-        &workspace.ok_or("Missing --workspace")?,
-        &source.ok_or("Missing --source")?,
-        &policy.ok_or("Missing --policy")?,
-        &approved.ok_or("Missing --approve-policy")?,
-    ))
-    .await
-    .map_err(|e| format!("{}: {}", e.code, e.message))?;
-    let host = match auth_file {
-        Some(path) => host.with_codex_auth_file(path),
-        None => host,
-    };
-    let host = if let Some(path) = argentic_config {
+    let argentic_config = if let Some(path) = argentic_config {
         let bytes = std::fs::read(path)?;
         let config = serde_json::from_slice(&bytes).map_err(|error| {
             format!(
@@ -155,11 +144,34 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             )
         })?;
         allowed.insert("argentic".into());
-        host.with_argentic(config)
-            .map_err(|e| format!("{}: {}", e.code, e.message))?
+        Some(config)
     } else {
-        host
+        None
     };
+    let configure = |host: Host| {
+        let host = match auth_file {
+            Some(path) => host.with_codex_auth_file(path),
+            None => host,
+        };
+        match argentic_config {
+            Some(config) => host.with_argentic(config),
+            None => Ok(host),
+        }
+    };
+    let (data, workspace, source, policy, approved) = (
+        data.ok_or("Missing --data")?,
+        workspace.ok_or("Missing --workspace")?,
+        source.ok_or("Missing --source")?,
+        policy.ok_or("Missing --policy")?,
+        approved.ok_or("Missing --approve-policy")?,
+    );
+    let options = HostOptions::new(&data, &workspace, &source, &policy, &approved);
+    let host = if resume_after_restart {
+        Host::open_resuming(options, &allowed, configure).await
+    } else {
+        Host::open_with_options(options).await.and_then(configure)
+    }
+    .map_err(|e| format!("{}: {}", e.code, e.message))?;
     serve(
         &host,
         tokio::io::BufReader::new(tokio::io::stdin()),

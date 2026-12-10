@@ -781,6 +781,25 @@ impl Host {
     /// must be outside the workspace and can be owned by one process at a time.
     /// Fences previous runs and reconciles persisted whole-run Stops.
     pub async fn open_with_options(options: HostOptions<'_>) -> Result<Self> {
+        Self::open_configured(options, None, Ok).await
+    }
+
+    /// Opens exclusive storage and resumes eligible unfinished 0.4 flow runs.
+    /// Configure harnesses and resource limits before recovery starts. Use
+    /// the same explicit harness authorizations required for a new Start.
+    pub async fn open_resuming(
+        options: HostOptions<'_>,
+        allowed_harnesses: &BTreeSet<String>,
+        configure: impl FnOnce(Self) -> Result<Self>,
+    ) -> Result<Self> {
+        Self::open_configured(options, Some(allowed_harnesses), configure).await
+    }
+
+    async fn open_configured(
+        options: HostOptions<'_>,
+        resume: Option<&BTreeSet<String>>,
+        configure: impl FnOnce(Self) -> Result<Self>,
+    ) -> Result<Self> {
         let HostOptions {
             data,
             workspace,
@@ -901,7 +920,6 @@ impl Host {
         };
         inputs.verify()?;
         let pool = crate::sqlite::open_standalone(&data.join("engine.sqlite")).await?;
-        api::interrupt_previous_runs(&pool).await?;
         let journal_mode: String = sqlx::query_scalar("PRAGMA journal_mode")
             .fetch_one(&pool)
             .await?;
@@ -910,21 +928,11 @@ impl Host {
         } else {
             Engine::new()
         };
-        engine.recover_pending_stops(&pool).await?;
-        let quarantined = sqlx::query_scalar("SELECT count(*) FROM engine_stop_quarantine")
-            .fetch_one(&pool)
-            .await?;
-        if quarantined != 0 {
-            crate::agsdl_host_diagnostics030::report(serde_json::json!({
-                "kind": "argentic.stopRecoveryQuarantined",
-                "count": quarantined,
-            }));
-        }
         let policies = Policies(Arc::new(RwLock::new(inputs)));
         let context = HostContext::new(data.clone(), Arc::new(policies.clone()));
         #[cfg(target_os = "linux")]
         let context = context.with_private_data_root(data);
-        Ok(Self {
+        let mut host = configure(Self {
             engine,
             pool,
             tasks: StreamTasks::default(),
@@ -932,8 +940,118 @@ impl Host {
             context,
             shutdown_complete: Arc::new(AtomicBool::new(false)),
             start_slots: None,
-            quarantined,
-        })
+            quarantined: 0,
+        })?;
+        let recovered = if let Some(allowed) = resume {
+            host.prepare_recovery(allowed).await?
+        } else {
+            api::interrupt_previous_runs(&host.pool).await?;
+            Vec::new()
+        };
+        host.engine.recover_pending_stops(&host.pool).await?;
+        host.quarantined = sqlx::query_scalar("SELECT count(*) FROM engine_stop_quarantine")
+            .fetch_one(&host.pool)
+            .await?;
+        if host.quarantined != 0 {
+            crate::agsdl_host_diagnostics030::report(serde_json::json!({
+                "kind": "argentic.stopRecoveryQuarantined",
+                "count": host.quarantined,
+            }));
+        }
+        for (adoption, executors) in recovered {
+            crate::agsdl_host_runtime030::spawn_supervisor_with_approvals030(
+                host.engine.clone(),
+                host.pool.clone(),
+                host.context.clone(),
+                host.tasks.clone(),
+                adoption.owner,
+                executors,
+                adoption.approvals,
+            )?;
+        }
+        Ok(host)
+    }
+
+    async fn prepare_recovery(
+        &self,
+        allowed: &BTreeSet<String>,
+    ) -> Result<
+        Vec<(
+            crate::engine::flow::recovery::Adoption,
+            crate::agsdl_host_runtime030::Executors030,
+        )>,
+    > {
+        use crate::engine::flow::{self, recovery};
+        let inputs = self.policies.acquire().await?;
+        let scope = inputs.scope.to_string();
+        let lease = self.engine.start_lease().await?;
+        let mut prepared = Vec::new();
+        for capture in recovery::candidates(&self.pool).await? {
+            let Ok(private) = serde_json::from_str::<Value>(&capture.private_capture_json) else {
+                continue;
+            };
+            if capture.source != inputs.source
+                || private["callScopeJson"].as_str() != Some(&scope)
+                || private["hostPolicySha256"].as_str() != Some(&inputs.policy_digest)
+            {
+                continue;
+            }
+            let Ok(authored) = argentic_core::durable_json::value(&capture.authored_source) else {
+                continue;
+            };
+            if authored["agents"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .any(|(_, agent)| {
+                    agent["harness"].as_str().is_none_or(|id| {
+                        !allowed.contains(id) || self.context.harnesses().get(id).is_none()
+                    })
+                })
+            {
+                continue;
+            }
+            let adoption = match recovery::adopt(&self.engine, &lease, &self.pool, &capture).await {
+                Ok(Some(adoption)) => adoption,
+                Ok(None) => continue,
+                Err(error) if error.code == "CORRELATION" || error.code == "AUTHORITY" => continue,
+                Err(error) => return Err(error),
+            };
+            let system = &capture.identity.system_start_id;
+            let executors = async {
+                let executors = self.engine.prepare_executors030(
+                    &self.pool,
+                    &self.context,
+                    &self.tasks,
+                    &adoption.owner,
+                    &capture,
+                    Arc::new(self.policies.clone()),
+                )?;
+                if executors.clock.is_some() {
+                    let broker = self
+                        .engine
+                        .flow030()
+                        .humans
+                        .broker(&self.engine, &self.pool, &capture.identity)
+                        .await?;
+                    broker.observe_deadlines(&self.engine).await?;
+                }
+                Ok::<_, EngineFailure>(executors)
+            }
+            .await;
+            match executors {
+                Ok(executors) => prepared.push((adoption, executors)),
+                Err(error) if error.code == "STORAGE" => return Err(error),
+                Err(error) => {
+                    flow::interrupt_run030(&self.pool, system, false).await?;
+                    let registry = &self.engine.flow030().supervisors;
+                    registry.fail_reservation(system, error);
+                    registry.release_unattached_capacity(system);
+                }
+            }
+        }
+        flow::interrupt_previous_runs_except030(&self.pool, Some(lease.generation())).await?;
+        Ok(prepared)
     }
     /// Returns the source revision authenticated at open, including exact bytes' digest.
     /// Read the currently captured source revision.
@@ -1660,13 +1778,18 @@ impl Start<'_> {
             "SELECT EXISTS(SELECT 1 FROM engine_flow030_owners o
              JOIN engine_flow030_runs r USING(system_id,invocation_id)
              WHERE o.system_id=? AND o.invocation_id=? AND o.snapshot_id=? AND o.capture_epoch=?
-             AND o.status='revoked' AND o.generation=? AND o.generation<>? AND o.capture_sha256=?
+             AND o.status='revoked' AND (o.generation=? OR EXISTS(
+                 SELECT 1 FROM engine_flow030_previous_owners p
+                 WHERE p.system_id=o.system_id AND p.invocation_id=o.invocation_id
+                   AND p.owner_epoch='0' AND p.generation=?))
+             AND o.generation<>? AND o.capture_sha256=?
              AND r.snapshot_id=o.snapshot_id AND r.epoch=o.capture_epoch AND r.plan_json=?)",
         )
         .bind(&id.system_start_id)
         .bind(&id.flow_invocation_id)
         .bind(&id.snapshot_id)
         .bind(&id.epoch)
+        .bind(private["generation"].as_str())
         .bind(private["generation"].as_str())
         .bind(self.session.generation())
         .bind(crate::agsdl_host_flow030::digest(capture)?)
@@ -1811,7 +1934,8 @@ impl StartAuthority030 for Start<'_> {
             .and_then(|entry| entry.unassessed.as_ref());
         let mut private = json!({"format":"macro-native-flow-capture/030","generation":p.generation,
             "callScopeJson":p.scope.to_string(),"callPermissionsJson":p.permissions.to_string(),"nativeCatalogueJson":p.observation.to_string(),
-            "displayCardsJson":"[]","associations":r.associations,"entryUnassessed":entry_unassessed});
+            "displayCardsJson":"[]","associations":r.associations,"entryUnassessed":entry_unassessed,
+            "hostPolicySha256":inputs.policy_digest});
         if let Some(checkpoint) = &self.checkpoint {
             let resume = prepare_resume(&self.host.pool, &r.source, &private, checkpoint).await?;
             private[SessionResume::CAPTURE_KEY] = serde_json::to_value(resume)?;

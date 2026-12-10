@@ -58,7 +58,7 @@ project and archive markers in the table have the prefix `agsdl-`.
   refuse `call` steps. Lower-level `Engine` integrations can admit qualified
   native calls with the appropriate host context.
 - The [0.4.0 scenario tests](src/engine/host/conformance/mod.rs) record the
-  scope of the native profile, including the omitted ordinary-resume cases
+  scope of the native profile, including the skipped live Call restart
   and adapted steer-message expectations.
 
 ## Integrating from Rust
@@ -1389,14 +1389,27 @@ checkpoint, with the original workspace and permissions. The host returns
 the committed receipt, including its original run ID. It creates no work
 on this path. Use `inspect` to read the current verdict.
 
-After a crash, an ordinary unfinished 0.4.0 run reports
-`verdict: "interrupted"` in `inspect`. The `runs` list also reports
-`interrupted: true`. The host fences the old owner and does not retry its work
-or adopt its session. `terminationUncertain` indicates that activity may have
+By default, an unfinished run reports `verdict: "interrupted"` in `inspect`
+after a crash. The `runs` list reports `interrupted: true`.
+`terminationUncertain` indicates that activity may have
 survived the interruption. A remote MCP question whose answer was sent without
 a confirmed response stays reserved; while its call's termination is uncertain,
 the human projection reports that request as `uncertain` with
 `phase: "afterResolution"` rather than `resolved`.
+
+Use `--resume-after-restart` with stdio or `Host::open_resuming` in Rust to
+resume eligible runs in editions with the 0.4 flow model. The source, workspace
+and exact approved policy must match the Start capture. A pending authored
+approval keeps its request ID, revision, choices and original deadline. Time
+spent offline counts toward that deadline. The new owner restores the local
+waiter and evaluates any outstanding clock ticket.
+
+Runs with uncertain outbox effects, reserved answers, live agents or Calls,
+or pending route work that needs its original owner still interrupt. Starts
+captured before the approved policy digest was recorded also interrupt. The
+published `restart-resumes-run` scenario requires live Call resumption and is
+skipped. The [subprocess regression](tests/host_restart.rs) covers native flow
+approvals. A graceful shutdown still issues Stop.
 
 A durable whole-run Stop survives restart in editions with the 0.4 flow
 model. On open, the host rechecks Starts that never crossed the executor
@@ -1471,7 +1484,7 @@ work broker, which interrupts the run. No version in the journal proves which
 engine wrote it, so replay does not admit it. The previous engine could
 accept and close such results, for example about 1.8 MB of plain text, so a
 work in progress across the upgrade with such a result is interrupted. The
-standalone host already interrupts unfinished runs when it restarts.
+standalone host records interruption when it reopens a run with a live executor.
 
 Upgrade note for journals written by `629f525`. If the process crashed after
 committing a Call's terminal result and before reserving its clock retirement,
@@ -1522,7 +1535,7 @@ before opening it with a new binary. Opening `post-042` validates the complete
 DDL of the baseline and any previously installed optional groups. The host
 records recognized groups without rebuilding their data, installs missing
 groups in migration order, and backfills human request counts from retained
-requests. The DDL, the `standalone-014` revision and the records in
+requests. The DDL, the `standalone-015` revision and the records in
 `argentic_schema_migrations` commit together. Each record contains a migration
 ID, a UTC timestamp and a SHA-256 checksum of that migration's SQL. Opening a
 versioned file checks both the complete DDL and every ledger row before recovery.
@@ -1542,24 +1555,27 @@ The previous release stores revision `standalone-011`. It does not know the
 Every launched native Call records a row in `engine_flow030_call_recovery`,
 and replay verification reads those rows, so they cannot be pruned. A database
 that has run any Call can return to `standalone-011` only by restoring the
-pre-upgrade backup. Otherwise, close the current host, back up the data and
-check both counts. The rollback discards the usage telemetry in
+pre-upgrade backup. The same applies once a run has transferred owners.
+Otherwise, close the current host, back up the data and check the counts.
+The rollback discards the usage telemetry in
 `engine_argentic_usage`; export it first if you need it.
 
 ```sql
 SELECT (SELECT COUNT(*) FROM engine_flow030_call_recovery),
-       (SELECT COUNT(*) FROM engine_flow030_stop_resolutions);
+       (SELECT COUNT(*) FROM engine_flow030_stop_resolutions),
+       (SELECT COUNT(*) FROM engine_flow030_previous_owners);
 ```
 
-Continue only if both counts are zero.
+Continue only if all counts are zero.
 
 ```sql
 BEGIN IMMEDIATE;
+DROP TABLE engine_flow030_previous_owners;
 DROP TABLE engine_argentic_usage;
 DROP TABLE engine_flow030_stop_resolutions;
 DROP TABLE engine_flow030_call_recovery;
 DELETE FROM argentic_schema_migrations
- WHERE id IN ('012-call-recovery', '013-stop-resolutions', '014-argentic-usage');
+ WHERE id IN ('012-call-recovery', '013-stop-resolutions', '014-argentic-usage', '015-previous-owners');
 UPDATE argentic_schema_revision SET revision='standalone-011';
 COMMIT;
 ```
@@ -1574,16 +1590,18 @@ tables, close the current host, back up the data and check these counts.
 SELECT (SELECT COUNT(*) FROM engine_human_answer_ids),
        (SELECT COUNT(*) FROM engine_stop_quarantine),
        (SELECT COUNT(*) FROM engine_flow030_call_recovery),
-       (SELECT COUNT(*) FROM engine_flow030_stop_resolutions);
+       (SELECT COUNT(*) FROM engine_flow030_stop_resolutions),
+       (SELECT COUNT(*) FROM engine_flow030_previous_owners);
 ```
 
-Continue only if all four counts are zero. Use the backup if any count is
+Continue only if all counts are zero. Use the backup if any count is
 nonzero so the downgrade preserves keyed receipts, quarantine, Call
-evidence and operator dispositions. Any database that has launched a native
+evidence, operator dispositions and transferred ownership. Any database that has launched a native
 Call has Call recovery rows, so in practice it needs the backup.
 
 ```sql
 BEGIN IMMEDIATE;
+DROP TABLE engine_flow030_previous_owners;
 DROP TABLE engine_argentic_usage;
 DROP TABLE engine_flow030_stop_resolutions;
 DROP TABLE engine_flow030_call_recovery;

@@ -853,7 +853,19 @@ pub(super) async fn supervise030(
     executors: &Executors030,
     wake: watch::Receiver<u64>,
     cancel: &CancellationToken,
+    approvals: BTreeMap<String, String>,
 ) -> Result<()> {
+    if !approvals.is_empty() {
+        let lease = host.start_lease().await?;
+        for id in approvals.values() {
+            lease.admit_owned_stream(
+                owner,
+                tasks,
+                format!("flow030:{}:{id}", owner.system_start_id),
+                std::future::pending(),
+            )?;
+        }
+    }
     let event_app = app.clone();
     let (event_pool, event_config, event_tasks) = (pool.clone(), config.clone(), tasks.clone());
     let emitter = Arc::new(move |project| {
@@ -865,7 +877,7 @@ pub(super) async fn supervise030(
             project,
         )
     });
-    supervise_with_emitter030(
+    supervise_with_steer_port030(
         Some(app),
         host,
         pool,
@@ -876,11 +888,14 @@ pub(super) async fn supervise030(
         wake,
         cancel,
         emitter,
+        None,
+        approvals,
     )
     .await
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) async fn supervise_with_emitter030(
     app: Option<&HostState>,
     host: &HostState,
@@ -894,7 +909,18 @@ pub(crate) async fn supervise_with_emitter030(
     emitter: Arc<dyn Fn(String) -> EventEmitter030 + Send + Sync>,
 ) -> Result<()> {
     supervise_with_steer_port030(
-        app, host, pool, config, tasks, owner, executors, wake, cancel, emitter, None,
+        app,
+        host,
+        pool,
+        config,
+        tasks,
+        owner,
+        executors,
+        wake,
+        cancel,
+        emitter,
+        None,
+        BTreeMap::new(),
     )
     .await
 }
@@ -912,7 +938,9 @@ pub(crate) async fn supervise_with_steer_port030(
     cancel: &CancellationToken,
     emitter: Arc<dyn Fn(String) -> EventEmitter030 + Send + Sync>,
     steer_port: Option<SteerDeliveryPort030>,
+    approvals: BTreeMap<String, String>,
 ) -> Result<()> {
+    let in_flight = approvals.values().cloned().collect();
     let mut driver = NativeDriver030 {
         app,
         emitter,
@@ -926,14 +954,14 @@ pub(crate) async fn supervise_with_steer_port030(
         joining: FuturesUnordered::new(),
         joined: BTreeMap::new(),
         ready: BTreeMap::new(),
-        approvals: BTreeMap::new(),
+        approvals,
         calls: BTreeMap::new(),
         call_joins: FuturesUnordered::new(),
         joined_calls: BTreeMap::new(),
         steer_delivery: steer_port
             .unwrap_or_else(|| native_steer_port030(app.cloned(), pool.clone())),
         steering: FuturesUnordered::new(),
-        in_flight: BTreeSet::new(),
+        in_flight,
     };
     // Keep the driver outside the unwind boundary so panic follows the same
     // cooperative cancellation and physical joins as an ordinary dispatch error.
@@ -1166,4 +1194,6 @@ pub(crate) use agent::{
     SteerDeliveryPort030,
 };
 pub use agent::{AgentExecutor030, AgentWork030, WorkEventSink030};
-pub(crate) use registry::{spawn_supervisor030, RuntimeRegistry030};
+pub(crate) use registry::{
+    spawn_supervisor030, spawn_supervisor_with_approvals030, RuntimeRegistry030,
+};

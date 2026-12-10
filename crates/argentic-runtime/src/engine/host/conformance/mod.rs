@@ -959,6 +959,7 @@ async fn native_timeline(
                 })
             })
         }),
+        BTreeMap::new(),
     );
     let checkpoint = scenario
         .timeline
@@ -1496,6 +1497,25 @@ async fn replay_after_restart(
                 f.pool.close().await;
                 f.host = HostState::new();
                 f.pool = crate::sqlite::open_file(&f._temp.path().join("run.db")).await?;
+                if mode == "interrupt" {
+                    let capture: String = sqlx::query_scalar(
+                        "SELECT capture_json FROM engine_start030_requests WHERE system_id=?",
+                    )
+                    .bind(&f.identity.system_start_id)
+                    .fetch_one(&f.pool)
+                    .await?;
+                    assert!(
+                        flow::recovery::adopt(
+                            &f.host,
+                            &f.host.start_lease().await?,
+                            &f.pool,
+                            &serde_json::from_str(&capture)?,
+                        )
+                        .await?
+                        .is_none(),
+                        "Live Call was eligible for resumption"
+                    );
+                }
                 crate::api::interrupt_previous_runs(&f.pool).await?;
                 flow::recover_pending_stops030(&f.host, &f.pool).await?;
                 let page = f
@@ -1613,13 +1633,8 @@ async fn check_agsdl040_published_runs() {
             .iter()
             .position(|e| matches!(e, TimelineEvent030::HostRestart(_)))
             .map(|i| scenario.timeline[i..].to_vec());
-        if matches!(after_restart.as_deref(), Some([TimelineEvent030::HostRestart(mode), ..]) if mode == "resume")
-            && !scenario
-                .timeline
-                .iter()
-                .any(|e| matches!(e, TimelineEvent030::StopRun))
-        {
-            eprintln!("{name}: SKIP optional resumption of ordinary runs");
+        if name == "restart-resumes-run" {
+            eprintln!("{name}: SKIP resumption of a live Call across host restart");
             continue;
         }
         let result = std::panic::AssertUnwindSafe(async {

@@ -295,6 +295,18 @@ pub(crate) fn spawn_supervisor030(
     owner: EngineOwner,
     executors: Executors030,
 ) -> Result<()> {
+    spawn_supervisor_with_approvals030(app, pool, config, tasks, owner, executors, BTreeMap::new())
+}
+
+pub(crate) fn spawn_supervisor_with_approvals030(
+    app: HostState,
+    pool: SqlitePool,
+    config: HostContext,
+    tasks: StreamTasks,
+    owner: EngineOwner,
+    executors: Executors030,
+    approvals: BTreeMap<String, String>,
+) -> Result<()> {
     let host = app.clone();
     let mut handles = host
         .flow030()
@@ -339,6 +351,7 @@ pub(crate) fn spawn_supervisor030(
             &executors,
             receiver,
             &task_cancel,
+            approvals,
         )
         .await;
         if let Err(error) = &outcome {

@@ -1,0 +1,352 @@
+use argentic_runtime::persistence::{
+    dto::EngineOwner, flow030::FlowIdentity030, replay_verify030::verify_path030,
+};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use sqlx::{sqlite::SqliteConnectOptions, Connection, SqliteConnection};
+use std::{path::Path, process::Stdio, time::Duration};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
+    process::{Child, ChildStdin, ChildStdout, Command},
+    time::{sleep, timeout},
+};
+
+struct Process {
+    child: Child,
+    input: ChildStdin,
+    output: Lines<BufReader<ChildStdout>>,
+}
+
+impl Process {
+    async fn open(root: &Path, policy: &[u8], resume: bool) -> Self {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_argentic-host"));
+        command.args([
+            "--stop-on-exit",
+            "--approve-policy",
+            &format!("{:x}", Sha256::digest(policy)),
+        ]);
+        for (flag, name) in [
+            ("--data", "data"),
+            ("--workspace", "workspace"),
+            ("--source", "source.json"),
+            ("--policy", "policy.json"),
+        ] {
+            command.arg(flag).arg(root.join(name));
+        }
+        if resume {
+            command.arg("--resume-after-restart");
+        }
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let input = child.stdin.take().unwrap();
+        let output = BufReader::new(child.stdout.take().unwrap()).lines();
+        let mut process = Self {
+            child,
+            input,
+            output,
+        };
+        assert_eq!(process.read().await["ready"], true);
+        process
+    }
+
+    async fn read(&mut self) -> Value {
+        let line = timeout(Duration::from_secs(10), self.output.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("Host stdout ended");
+        serde_json::from_str(&line).unwrap()
+    }
+
+    async fn send(&mut self, command: Value) -> Value {
+        self.input
+            .write_all(format!("{command}\n").as_bytes())
+            .await
+            .unwrap();
+        self.read().await
+    }
+
+    async fn result(&mut self, command: Value) -> Value {
+        let reply = self.send(command).await;
+        reply
+            .get("result")
+            .unwrap_or_else(|| panic!("{reply}"))
+            .clone()
+    }
+
+    async fn approval(&mut self, scope: &Value, previous: Option<&Value>) -> Value {
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let page = self.result(json!({"op":"humans", "scope":scope})).await;
+                if let Some(request) = page["requests"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|r| r["status"] == "open" && previous != Some(&r["id"]))
+                {
+                    return request.clone();
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("Native approval did not open")
+    }
+}
+
+const POLICY: &[u8] = br#"{"owner":{"projectId":"project","planId":"plan","branch":"standalone"},"sourceRevision":"1","permissions":"workspace","readOnly":false}"#;
+
+fn fixture(flow: Value) -> tempfile::TempDir {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    std::fs::create_dir(root.join("workspace")).unwrap();
+    std::fs::write(
+        root.join("source.json"),
+        json!({
+            "contract":"agsdl-0.4.0", "id":"approval-recovery", "agents":{}, "flow":flow,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(root.join("policy.json"), POLICY).unwrap();
+    temp
+}
+
+async fn start(process: &mut Process) -> (Value, Value) {
+    let start = process
+        .result(json!({
+            "op":"start","requestId":"start-approval-run",
+            "entry":{"deliveryId":"entry","messageJson":"{\"prompt\":\"Review this\"}"},
+        }))
+        .await;
+    let identity = start["receipt"]["identity"].clone();
+    let scope = json!({"systemStartId":identity["systemStartId"],"source":start["source"]});
+    (identity, scope)
+}
+
+fn answer(scope: &Value, request: &Value, answer_id: &str) -> Value {
+    json!({"op":"answer","input":{
+        "scope":scope,"requestId":request["id"],"expectedRevision":request["revision"],"answerId":answer_id,
+        "answer":{"kind":"approval","choice":"yes","comment":"Approved"},
+    }})
+}
+
+fn wait_flow(deadline_ms: u64) -> Value {
+    json!({"entry":"review","steps":{
+        "review":{"type":"approval","title":"Review","timeoutMs":deadline_ms,"next":{"yes":[],"no":[]}},
+    }})
+}
+
+async fn verdict(process: &mut Process, scope: &Value, identity: &Value) -> Value {
+    let mut query = scope.clone();
+    query["snapshotId"] = identity["snapshotId"].clone();
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let page = process.result(json!({"op":"inspect","query":query})).await;
+            if page["verdict"].is_string() {
+                return page["verdict"].clone();
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("Run remained unfinished")
+}
+
+async fn stage_pending_tick(database: &Path, identity: &Value) -> String {
+    // Model a crash after a pure clock ticket was reserved and before its
+    // decision committed. The host must settle these exact bytes on reopen.
+    let mut db = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(database))
+        .await
+        .unwrap();
+    let system = identity["systemStartId"].as_str().unwrap();
+    let invocation = identity["flowInvocationId"].as_str().unwrap();
+    // The real crash can already have left a ticket between reservation and commit.
+    let pending: Option<String> = sqlx::query_scalar(
+        "SELECT ticket_json FROM engine_flow030_clock_events
+         WHERE system_id=? AND invocation_id=? AND output_json IS NULL",
+    )
+    .bind(system)
+    .bind(invocation)
+    .fetch_optional(&mut db)
+    .await
+    .unwrap();
+    if let Some(ticket) = pending {
+        return ticket;
+    }
+    let (epoch, revision, head, now): (String, String, String, String) =
+        sqlx::query_as("SELECT owner_epoch,revision,state_json,observed_ms FROM engine_flow030_clock WHERE system_id=? AND invocation_id=?")
+            .bind(system).bind(invocation).fetch_one(&mut db).await.unwrap();
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Ticket {
+        identity: FlowIdentity030,
+        owner: EngineOwner,
+        event_id: &'static str,
+        expected_revision: String,
+        state_json: String,
+        event_json: String,
+        options_json: &'static str,
+    }
+
+    let owner = EngineOwner {
+        system_start_id: system.into(),
+        owner_epoch: epoch,
+    };
+    let event_id = "tick-reserved-before-restart";
+    let event_json =
+        json!({"owner":owner, "eventId":event_id, "nowMs":now, "event":{"kind":"tick"}})
+            .to_string();
+    let ticket = serde_json::to_string(&Ticket {
+        identity: serde_json::from_value(identity.clone()).unwrap(),
+        owner,
+        event_id,
+        expected_revision: revision,
+        state_json: head,
+        event_json,
+        options_json: r#"{"maxSliceMs":2147483647}"#,
+    })
+    .unwrap();
+    sqlx::query("INSERT INTO engine_flow030_clock_events(system_id,invocation_id,event_id,ticket_json) VALUES(?,?,?,?)")
+        .bind(system).bind(invocation).bind(event_id).bind(&ticket).execute(&mut db).await.unwrap();
+    db.close().await.unwrap();
+    ticket
+}
+
+#[tokio::test]
+async fn native_approval_survives_killing_the_host() {
+    let temp = fixture(json!({"entry":"review","steps":{
+        "review":{"type":"approval","title":"Review","timeoutMs":86400000,"next":{"yes":"confirm","no":[]}},
+        "confirm":{"type":"approval","title":"Confirm","timeoutMs":86400000,"next":{"yes":[],"no":[]}},
+    }}));
+    let root = temp.path();
+    let mut before = Process::open(root, POLICY, false).await;
+    let (identity, scope) = start(&mut before).await;
+    let request = before.approval(&scope, None).await;
+    before.child.kill().await.unwrap();
+    let database = root.join("data/engine.sqlite");
+    let pending_ticket = stage_pending_tick(&database, &identity).await;
+
+    let mut after = Process::open(root, POLICY, true).await;
+    assert_eq!(start(&mut after).await, (identity.clone(), scope.clone()));
+    let reopened = after.approval(&scope, None).await;
+    let facts = |r: &Value| serde_json::from_str::<Value>(r["flowJson"].as_str().unwrap()).unwrap();
+    assert_eq!(reopened["id"], request["id"]);
+    assert_eq!(reopened["revision"], request["revision"]);
+    assert_eq!(reopened["workIds"], request["workIds"]);
+    for key in ["scope", "content", "occurrences"] {
+        assert_eq!(facts(&reopened)[key], facts(&request)[key]);
+    }
+    for key in ["openedAtMs", "timeoutMs"] {
+        assert_eq!(
+            facts(&reopened)["clock"]["value"][key],
+            facts(&request)["clock"]["value"][key]
+        );
+    }
+    assert!(facts(&request)["clock"]["value"]["openedAtMs"].is_string());
+    assert!(!facts(&request)["clock"]["value"]["timeoutMs"].is_null());
+
+    let submission = answer(&scope, &request, "review-answer");
+    let mut wrong_scope = submission.clone();
+    wrong_scope["input"]["scope"]["source"]["revision"] = "foreign".into();
+    assert!(after.send(wrong_scope).await.get("error").is_some());
+    let receipt = after.result(submission.clone()).await;
+    let confirm = after.approval(&scope, Some(&request["id"])).await;
+    after.child.kill().await.unwrap();
+
+    let mut after = Process::open(root, POLICY, true).await;
+    assert_eq!(after.result(submission).await, receipt);
+    assert_eq!(
+        after.approval(&scope, Some(&request["id"])).await["id"],
+        confirm["id"]
+    );
+    let submitted = answer(&scope, &confirm, "confirm-answer");
+    let receipt = after.result(submitted.clone()).await;
+    assert_eq!(verdict(&mut after, &scope, &identity).await, "succeeded");
+    assert_eq!(after.result(submitted).await, receipt);
+    assert_eq!(
+        after.result(json!({"op":"humans","scope":scope})).await["total"],
+        "2"
+    );
+    after.result(json!({"op":"quit","approved":[]})).await;
+    assert!(after.child.wait().await.unwrap().success());
+
+    let mut retired = Process::open(root, POLICY, false).await;
+    assert_eq!(start(&mut retired).await, (identity.clone(), scope.clone()));
+    retired.result(json!({"op":"quit","approved":[]})).await;
+    assert!(retired.child.wait().await.unwrap().success());
+
+    let replay = verify_path030(
+        &database,
+        identity["systemStartId"].as_str().unwrap(),
+        identity["flowInvocationId"].as_str().unwrap(),
+    )
+    .await;
+    assert!(replay.ok, "{replay:?}");
+    let mut db = SqliteConnection::connect_with(
+        &SqliteConnectOptions::new()
+            .filename(database)
+            .read_only(true),
+    )
+    .await
+    .unwrap();
+    let (ticket, committed): (String, bool) = sqlx::query_as(
+        "SELECT ticket_json,output_json IS NOT NULL FROM engine_flow030_clock_events
+         WHERE system_id=? AND invocation_id=? AND ticket_json=?",
+    )
+    .bind(identity["systemStartId"].as_str().unwrap())
+    .bind(identity["flowInvocationId"].as_str().unwrap())
+    .bind(&pending_ticket)
+    .fetch_one(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(ticket, pending_ticket);
+    assert!(committed);
+}
+
+#[tokio::test]
+async fn an_approval_can_expire_while_the_host_is_down() {
+    let deadline_ms = 2_000;
+    let temp = fixture(wait_flow(deadline_ms));
+    let mut before = Process::open(temp.path(), POLICY, false).await;
+    let (identity, scope) = start(&mut before).await;
+    let request = before.approval(&scope, None).await;
+    before.child.kill().await.unwrap();
+    sleep(Duration::from_millis(deadline_ms)).await;
+
+    let mut after = Process::open(temp.path(), POLICY, true).await;
+    assert_eq!(verdict(&mut after, &scope, &identity).await, "failed");
+    let page = after.result(json!({"op":"humans","scope":scope})).await;
+    let expired = &page["requests"][0];
+    assert_eq!(expired["id"], request["id"]);
+    assert_eq!(expired["status"], "expired");
+    assert!(after
+        .send(answer(&scope, &request, "late"))
+        .await
+        .get("error")
+        .is_some());
+}
+
+#[tokio::test]
+async fn a_changed_approved_policy_fences_the_previous_run() {
+    let temp = fixture(wait_flow(86_400_000));
+    let mut before = Process::open(temp.path(), POLICY, false).await;
+    let (identity, scope) = start(&mut before).await;
+    let request = before.approval(&scope, None).await;
+    before.child.kill().await.unwrap();
+    let mut changed = POLICY.to_vec();
+    changed.push(b'\n');
+    std::fs::write(temp.path().join("policy.json"), &changed).unwrap();
+
+    let mut after = Process::open(temp.path(), &changed, true).await;
+    assert_eq!(verdict(&mut after, &scope, &identity).await, "interrupted");
+    assert!(after
+        .send(answer(&scope, &request, "old-policy"))
+        .await
+        .get("error")
+        .is_some());
+}

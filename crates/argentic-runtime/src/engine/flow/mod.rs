@@ -1095,6 +1095,7 @@ mod commit;
 mod control;
 mod outbox;
 mod ownership;
+pub(crate) mod recovery;
 pub(crate) mod route_preparation;
 
 #[cfg(test)]
@@ -1117,8 +1118,9 @@ use stop::inspect_system_stop_request030;
 #[cfg(test)]
 pub(crate) use stop::request_system_stop030;
 pub(crate) use stop::{
-    interrupt_previous_runs030, interrupt_run030, read_retained_stop, recover_pending_stops030,
-    settle_stopped_timeout_tx, NativeSystemStopReceipt030, SupersededClockTicket030,
+    interrupt_previous_runs030, interrupt_previous_runs_except030, interrupt_run030,
+    read_retained_stop, recover_pending_stops030, settle_stopped_timeout_tx,
+    NativeSystemStopReceipt030, SupersededClockTicket030,
 };
 // Only some platforms run the recovery tests that scope this task local.
 pub(crate) use stop::flow040_contracts_json;
