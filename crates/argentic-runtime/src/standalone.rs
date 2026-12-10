@@ -958,17 +958,13 @@ impl Host {
                 "count": host.quarantined,
             }));
         }
-        for (adoption, executors) in recovered {
-            crate::agsdl_host_runtime030::spawn_supervisor_with_approvals030(
-                host.engine.clone(),
-                host.pool.clone(),
-                host.context.clone(),
-                host.tasks.clone(),
-                adoption.owner,
-                executors,
-                adoption.approvals,
-            )?;
-        }
+        crate::agsdl_host_runtime030::spawn_recovered_supervisors030(
+            &host.engine,
+            &host.pool,
+            &host.context,
+            &host.tasks,
+            recovered,
+        )?;
         Ok(host)
     }
 
@@ -1049,12 +1045,12 @@ impl Host {
             .await;
             match executors {
                 Ok(executors) => prepared.push((adoption, executors)),
-                Err(error) if error.code == "STORAGE" => return Err(error),
                 Err(error) => {
                     flow::interrupt_run030(&self.pool, system, false).await?;
-                    let registry = &self.engine.flow030().supervisors;
-                    registry.fail_reservation(system, error);
-                    registry.release_unattached_capacity(system);
+                    self.engine.flow030().discard_unattached_recovery(system)?;
+                    if error.code == "STORAGE" {
+                        return Err(error);
+                    }
                 }
             }
         }
@@ -2133,6 +2129,7 @@ mod tests {
     }
     mod argentic_tests;
     mod observation_benchmark;
+    mod recovery_cleanup;
 
     const WAIT: &str = r#"{"contract":"agsdl-0.3.0","id":"standalone","agents":{},"flow":{"entry":"wait","steps":{"wait":{"type":"approval","title":"Continue?","timeoutMs":86400000,"next":{"yes":[],"no":[]}}}}}"#;
     #[tokio::test]

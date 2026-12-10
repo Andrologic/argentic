@@ -1,0 +1,117 @@
+use super::*;
+use crate::{
+    engine::flow::recovery::Adoption,
+    engine::runtime::{spawn_recovered_supervisors030, Executors030},
+    persistence::dto::EngineOwner,
+};
+
+fn recovered(system: &str) -> (Adoption, Executors030) {
+    (
+        Adoption {
+            owner: EngineOwner {
+                system_start_id: system.into(),
+                owner_epoch: "epoch".into(),
+            },
+            approvals: Default::default(),
+        },
+        Executors030 {
+            agents: Default::default(),
+            calls: None,
+            humans: None,
+            clock: None,
+        },
+    )
+}
+
+#[tokio::test]
+async fn failed_clock_preparation_fences_adoption_and_removes_reservation() {
+    let f = Fixture::new(&WAIT.replace("agsdl-0.3.0", argentic_core::AGSDL_040));
+    let mut host = f.open().await.unwrap();
+    let runtime = host.engine.flow030();
+    let pass = runtime.install_operator_test_hook("supervisor.pass");
+    let started = host.start("start".into(), entry(), false).await.unwrap();
+    let system = &started.receipt.identity.system_start_id;
+    tokio::time::timeout(std::time::Duration::from_secs(5), pass.reached())
+        .await
+        .unwrap();
+    runtime.supervisors.crash_operator_fixture(system).await;
+    host.engine = Engine::new_wal();
+
+    // Broker attachment writes the clock after the owner transfer committed.
+    sqlx::query("CREATE TRIGGER reject_clock BEFORE INSERT ON engine_flow030_clock BEGIN SELECT RAISE(ABORT, 'clock write refused'); END")
+        .execute(&host.pool).await.unwrap();
+    let error = host.prepare_recovery(&BTreeSet::new()).await.err().unwrap();
+    assert_eq!(error.code, "STORAGE");
+    let (status, interrupted, adopted): (String, bool, bool) = sqlx::query_as(
+        "SELECT status, EXISTS(SELECT 1 FROM engine_flow030_interruptions WHERE system_id=o.system_id),
+            EXISTS(SELECT 1 FROM engine_flow030_previous_owners WHERE system_id=o.system_id)
+         FROM engine_flow030_owners o WHERE system_id=?",
+    ).bind(system).fetch_one(&host.pool).await.unwrap();
+    assert_eq!(status, "revoked");
+    assert!(interrupted && adopted);
+    let flow = host.engine.flow030();
+    assert!(!flow.supervisors.is_registered(system).unwrap());
+    let lease = host.engine.start_lease().await.unwrap();
+    assert!(flow
+        .retiring_controls(lease.generation())
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn missing_second_reservation_leaves_first_supervisor_unstarted() {
+    let f = Fixture::new(WAIT);
+    let host = f.open().await.unwrap();
+    let registry = &host.engine.flow030().supervisors;
+    registry.reserve("first").unwrap();
+    let error = spawn_recovered_supervisors030(
+        &host.engine,
+        &host.pool,
+        &host.context,
+        &host.tasks,
+        vec![recovered("first"), recovered("missing")],
+    )
+    .unwrap_err();
+    assert_eq!(error.code, "RUNTIME_UNAVAILABLE");
+    assert!(!registry.has_task("first").unwrap());
+}
+
+#[tokio::test]
+async fn failed_second_approval_joins_only_the_waiter_it_installed() {
+    let f = Fixture::new(WAIT);
+    let host = f.open().await.unwrap();
+    let (mut adoption, executors) = recovered("run");
+    let lease = host.engine.start_lease().await.unwrap();
+    lease
+        .retain_committed_owner(adoption.owner.clone())
+        .unwrap();
+    lease
+        .admit_owned_stream(
+            &adoption.owner,
+            &host.tasks,
+            "flow030:run:busy".into(),
+            std::future::pending(),
+        )
+        .unwrap();
+    drop(lease);
+    adoption.approvals = [("a".into(), "first".into()), ("b".into(), "busy".into())].into();
+    let registry = &host.engine.flow030().supervisors;
+    registry.reserve("run").unwrap();
+    spawn_recovered_supervisors030(
+        &host.engine,
+        &host.pool,
+        &host.context,
+        &host.tasks,
+        vec![(adoption, executors)],
+    )
+    .unwrap();
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), registry.wait("run"))
+        .await
+        .unwrap();
+    assert_eq!(outcome.unwrap_err().code, "CORRELATION");
+    assert!(!host.tasks.has_active_task("flow030:run:first"));
+    assert!(host.tasks.has_active_task("flow030:run:busy"));
+    assert_eq!(host.tasks.unjoined_flow_effects("run").unwrap(), ["busy"]);
+    assert!(host.tasks.cancel_owned("flow030:run:first").await.unwrap());
+    host.tasks.cancel_owned("flow030:run:busy").await.unwrap();
+}

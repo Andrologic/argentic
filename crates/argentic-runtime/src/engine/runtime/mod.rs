@@ -855,17 +855,6 @@ pub(super) async fn supervise030(
     cancel: &CancellationToken,
     approvals: BTreeMap<String, String>,
 ) -> Result<()> {
-    if !approvals.is_empty() {
-        let lease = host.start_lease().await?;
-        for id in approvals.values() {
-            lease.admit_owned_stream(
-                owner,
-                tasks,
-                format!("flow030:{}:{id}", owner.system_start_id),
-                std::future::pending(),
-            )?;
-        }
-    }
     let event_app = app.clone();
     let (event_pool, event_config, event_tasks) = (pool.clone(), config.clone(), tasks.clone());
     let emitter = Arc::new(move |project| {
@@ -940,7 +929,6 @@ pub(crate) async fn supervise_with_steer_port030(
     steer_port: Option<SteerDeliveryPort030>,
     approvals: BTreeMap<String, String>,
 ) -> Result<()> {
-    let in_flight = approvals.values().cloned().collect();
     let mut driver = NativeDriver030 {
         app,
         emitter,
@@ -954,18 +942,31 @@ pub(crate) async fn supervise_with_steer_port030(
         joining: FuturesUnordered::new(),
         joined: BTreeMap::new(),
         ready: BTreeMap::new(),
-        approvals,
+        approvals: BTreeMap::new(),
         calls: BTreeMap::new(),
         call_joins: FuturesUnordered::new(),
         joined_calls: BTreeMap::new(),
         steer_delivery: steer_port
             .unwrap_or_else(|| native_steer_port030(app.cloned(), pool.clone())),
         steering: FuturesUnordered::new(),
-        in_flight,
+        in_flight: BTreeSet::new(),
     };
     // Keep the driver outside the unwind boundary so panic follows the same
     // cooperative cancellation and physical joins as an ordinary dispatch error.
     let outcome = std::panic::AssertUnwindSafe(async {
+    if !approvals.is_empty() {
+        let lease = host.start_lease().await?;
+        for (work, effect) in approvals {
+            lease.admit_owned_stream(
+                owner,
+                tasks,
+                format!("flow030:{}:{effect}", owner.system_start_id),
+                std::future::pending(),
+            )?;
+            driver.in_flight.insert(effect.clone());
+            driver.approvals.insert(work, effect);
+        }
+    }
     loop {
         // Subscribe/mark observed BEFORE reading state. A wake during the read
         // remains unseen and changed() returns immediately on the next select.
@@ -1195,5 +1196,5 @@ pub(crate) use agent::{
 };
 pub use agent::{AgentExecutor030, AgentWork030, WorkEventSink030};
 pub(crate) use registry::{
-    spawn_supervisor030, spawn_supervisor_with_approvals030, RuntimeRegistry030,
+    spawn_recovered_supervisors030, spawn_supervisor030, RuntimeRegistry030,
 };

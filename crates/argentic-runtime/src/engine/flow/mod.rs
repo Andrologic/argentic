@@ -808,6 +808,14 @@ impl FlowHost030 {
     ) {
         self.supervisors.fail_reservation(system, error);
     }
+    pub(crate) fn discard_unattached_recovery(&self, system: &str) -> Result<()> {
+        self.supervisors.remove_unattached(system)?;
+        self.controls
+            .lock()
+            .map_err(|_| unavailable())?
+            .remove(system);
+        Ok(())
+    }
     pub(crate) fn human_runtime(&self) -> &crate::engine::human::HumanRuntime030 {
         &self.humans
     }
