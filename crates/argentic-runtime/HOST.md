@@ -1195,12 +1195,12 @@ Treat `interrupted` or a missing command response as an uncertain outcome. A
 Start past the commit boundary keeps its worker through commit and supervisor
 attachment. After reopening the same data directory, search `ready.runs` by
 `requestId` and follow `runsNextPage` through `runs` pages. A matching record
-contains the committed receipt. Replaying a retired Start can return
-`AUTHORITY`. If you need to re-send the Start, use the identical request with
-its original `requestId` to prevent a second run. For an answer, inspect the
-human request and its revision before submitting again. For a delivery or
-operator action, inspect the run and correlate the retained state with the
-original operation.
+contains the committed receipt. If you re-send the identical Start with its
+original `requestId` under the same source, workspace and permissions, the
+host returns the committed receipt without starting another run. For an
+answer, inspect the human request and its revision before submitting again.
+For a delivery or operator action, inspect the run and correlate the retained
+state with the original operation.
 
 Disconnect drainage records describe host shutdown. A standalone
 `{"drained":true}` confirms that the host drained and closed. All shutdown
