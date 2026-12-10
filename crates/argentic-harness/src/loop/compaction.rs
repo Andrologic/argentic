@@ -737,7 +737,7 @@ pub(super) fn tool_bytes(definitions: &[ToolDefinition]) -> usize {
 }
 
 // A hard retention limit also applies with compaction disabled.
-// Cut only at a turn boundary, after the original mission.
+// Cut only at a turn boundary, after the protected prefix.
 pub(super) fn bound_history(messages: &mut Vec<Message>, prefix: usize) {
     if history_bytes(messages) <= MAX_HISTORY_BYTES {
         return;
