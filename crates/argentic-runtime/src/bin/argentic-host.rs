@@ -807,16 +807,16 @@ mod output_tests {
                     let CommandResult::Start(result) = result else {
                         panic!("Expected Start")
                     };
-                    started.send(result.receipt).unwrap();
+                    started.send(result).unwrap();
                     std::future::pending().await
                 }
             },
         );
         let (served, retained) = tokio::time::timeout(Duration::from_secs(10), async {
             tokio::join!(serve, async {
-                let receipt = reached.await.unwrap();
+                let result = reached.await.unwrap();
                 interrupt.send(()).unwrap();
-                receipt
+                result
             })
         })
         .await
@@ -831,14 +831,21 @@ mod output_tests {
         );
         assert_eq!(output[2], json!({"drained":true}));
         let reopened = reopen_host(dir.path()).await;
-        let retry = execute(&reopened, serde_json::from_str(START).unwrap(), &allowed).await;
-        assert_eq!(retry.unwrap_err().code, "AUTHORITY");
+        let (CommandResult::Start(retry), _) =
+            execute(&reopened, serde_json::from_str(START).unwrap(), &allowed)
+                .await
+                .unwrap()
+        else {
+            panic!("Expected Start");
+        };
+        assert_eq!(retry.receipt, retained.receipt);
+        assert_eq!(retry.source, retained.source);
         let inventory = reopened.runs_page(None).await.unwrap();
         assert_eq!(inventory.runs.len(), 1);
         assert_eq!(inventory.runs[0].request_id, "start-1");
-        assert_eq!(inventory.runs[0].run.receipt, retained);
+        assert_eq!(inventory.runs[0].run.receipt, retained.receipt);
         let query = serde_json::from_value(json!({
-            "systemStartId":retained.identity.system_start_id,
+            "systemStartId":retained.receipt.identity.system_start_id,
             "source":inventory.runs[0].run.source,
         }))
         .unwrap();

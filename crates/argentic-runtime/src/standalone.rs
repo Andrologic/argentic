@@ -135,6 +135,9 @@ fn read(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 struct Inputs {
+    // Supervisors and their policy leases retain these inputs even if the
+    // caller drops Host before shutdown. They can still commit to SQLite.
+    database_lock: Mutex<DatabaseLock>,
     workspace: PathBuf,
     scope: Value,
     source_path: PathBuf,
@@ -203,6 +206,28 @@ fn snapshot_matches(private_capture_json: &str, scope: &Value) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+fn previous_scope_matches(captured: &Value, current: &Value) -> bool {
+    if captured == current {
+        return true;
+    }
+    let (Some(captured), Some(current)) = (captured.as_object(), current.as_object()) else {
+        return false;
+    };
+    let mut expected = current.clone();
+    // Document-only hosts predate documentLocation. Project captures have
+    // always identified their retained snapshot and document location.
+    if !captured.contains_key("documentLocation") && !current.contains_key("projectSnapshot") {
+        expected.remove("documentLocation");
+    }
+    // Project MCP declarations were added after snapshot support.
+    if !captured.contains_key("projectMcp")
+        && current.get("projectMcp") == Some(&json!({"files": {}, "secrets": {}}))
+    {
+        expected.remove("projectMcp");
+    }
+    captured == &expected
 }
 #[derive(Clone)]
 struct Policies(Arc<RwLock<Inputs>>);
@@ -459,7 +484,6 @@ pub struct Host {
     tasks: StreamTasks,
     policies: Policies,
     context: HostContext,
-    database_lock: Arc<Mutex<DatabaseLock>>,
     shutdown_complete: Arc<AtomicBool>,
     start_slots: Option<Arc<Semaphore>>,
     quarantined: u32,
@@ -859,6 +883,7 @@ impl Host {
         windows_storage::require_private_contents(&data)?;
         let retained = opened.retain(&data)?;
         let inputs = Inputs {
+            database_lock: Mutex::new(lock),
             scope: scope(&workspace, &policy_value.owner, &retained)?,
             workspace,
             source_path,
@@ -905,7 +930,6 @@ impl Host {
             tasks: StreamTasks::default(),
             policies,
             context,
-            database_lock: Arc::new(Mutex::new(lock)),
             shutdown_complete: Arc::new(AtomicBool::new(false)),
             start_slots: None,
             quarantined,
@@ -1192,7 +1216,6 @@ impl Host {
             tasks: self.tasks.clone(),
             policies: self.policies.clone(),
             context: self.context.clone(),
-            database_lock: self.database_lock.clone(),
             shutdown_complete: self.shutdown_complete.clone(),
             start_slots: None,
             quarantined: self.quarantined,
@@ -1303,6 +1326,9 @@ impl Host {
                         .expect("Start commit marker")
                         .clone();
                     let Some(identity) = identity else {
+                        if error.kind() == api::HostErrorCode::Authority {
+                            return adapter.read_previous_start(&request).await?.ok_or(error);
+                        }
                         return Err(error);
                     };
                     let _gate = session.lock_admission().await;
@@ -1583,7 +1609,11 @@ impl Host {
             ));
         }
         self.pool.close().await;
-        self.database_lock
+        self.policies
+            .0
+            .read()
+            .await
+            .database_lock
             .lock()
             .expect("database ownership lock")
             .release()
@@ -1611,6 +1641,57 @@ struct Start<'a> {
     checkpoint: Option<ArgenticSessionCheckpoint>,
 }
 impl Start<'_> {
+    /// A committed receipt can outlive its owner. This read-only path never
+    /// creates a reservation, attaches a supervisor or changes an owner row.
+    async fn read_previous_start(
+        &self,
+        request: &EngineStartRequest,
+    ) -> Result<Option<RetainedStart030>> {
+        let inputs = self.host.policies.acquire().await?;
+        let mut tx = self.host.pool.begin().await?;
+        let Some(retained) = start030::read_retained_tx(&mut tx, request).await? else {
+            return Ok(None);
+        };
+        let capture = &retained.capture;
+        self.verify_retained(capture)?;
+        let private: Value = serde_json::from_str(&capture.private_capture_json)?;
+        let id = &capture.identity;
+        let previous: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM engine_flow030_owners o
+             JOIN engine_flow030_runs r USING(system_id,invocation_id)
+             WHERE o.system_id=? AND o.invocation_id=? AND o.snapshot_id=? AND o.capture_epoch=?
+             AND o.status='revoked' AND o.generation=? AND o.generation<>? AND o.capture_sha256=?
+             AND r.snapshot_id=o.snapshot_id AND r.epoch=o.capture_epoch AND r.plan_json=?)",
+        )
+        .bind(&id.system_start_id)
+        .bind(&id.flow_invocation_id)
+        .bind(&id.snapshot_id)
+        .bind(&id.epoch)
+        .bind(private["generation"].as_str())
+        .bind(self.session.generation())
+        .bind(crate::agsdl_host_flow030::digest(capture)?)
+        .bind(&capture.compiled_plan_json)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !previous {
+            return Ok(None);
+        }
+        let captured_scope: Value =
+            serde_json::from_str(private["callScopeJson"].as_str().unwrap_or(""))?;
+        if !previous_scope_matches(&captured_scope, &inputs.scope)
+            || private["callPermissionsJson"].as_str() != Some(&inputs.permissions().to_string())
+        {
+            return Err(failure(
+                "CAPTURE_CHANGED",
+                "source",
+                "Retained Start belongs to a different workspace or policy",
+            ));
+        }
+        tx.commit().await?;
+        self.session.ensure_live()?;
+        Ok(Some(retained))
+    }
+
     async fn read_settled(&self, request: &EngineStartRequest) -> Result<Option<RetainedStart030>> {
         #[cfg(test)]
         if self
@@ -1823,6 +1904,28 @@ impl StartAuthority030 for Start<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn previous_start_scopes_keep_the_authority_fields_of_their_edition() {
+        let legacy = json!({"projectId":"p","root":"/w","rootIdentity":"inode-1",
+            "sourceOwner":{"projectId":"p","planId":"plan","branch":"main"}});
+        let mut current = legacy.clone();
+        current["documentLocation"] = json!("file:///docs/plan.json");
+        assert!(previous_scope_matches(&legacy, &current));
+        let mut replaced = current.clone();
+        replaced["rootIdentity"] = json!("inode-2");
+        assert!(!previous_scope_matches(&legacy, &replaced));
+        let mut relocated = current.clone();
+        relocated["documentLocation"] = json!("file:///elsewhere/plan.json");
+        assert!(!previous_scope_matches(&current, &relocated));
+        current["projectSnapshot"] = json!("snapshot");
+        assert!(!previous_scope_matches(&legacy, &current));
+        let before_project_mcp = current.clone();
+        current["projectMcp"] = json!({"files": {}, "secrets": {}});
+        assert!(previous_scope_matches(&before_project_mcp, &current));
+        current["projectMcp"]["files"] = json!({"server": ["tools/server"]});
+        assert!(!previous_scope_matches(&before_project_mcp, &current));
+    }
 
     #[test]
     fn replay_needs_the_snapshot_of_the_current_host() {
@@ -2375,7 +2478,7 @@ mod tests {
             let runs = reopened.runs().await.unwrap();
             assert_eq!(runs.len(), 1, "{boundary}");
             let retry = reopened.start("start".into(), entry(), false).await;
-            assert_eq!(retry.unwrap_err().code, "AUTHORITY");
+            assert_eq!(retry.unwrap().receipt, runs[0].receipt);
             let retained = &reopened.runs_page(None).await.unwrap().runs[0];
             assert_eq!(retained.request_id, "start");
             assert_eq!(retained.run.receipt, runs[0].receipt);
@@ -3847,12 +3950,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dropping_host_keeps_database_owned_until_the_supervisor_finishes() {
+        let f = Fixture::new(&WAIT.replace("86400000", "20"));
+        let host = f.open().await.unwrap();
+        let pass = host
+            .engine
+            .flow030()
+            .install_operator_test_hook("supervisor.pass");
+        let started = host.start("start".into(), entry(), false).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), pass.reached())
+            .await
+            .unwrap();
+        drop(host);
+        let lock = File::options()
+            .read(true)
+            .write(true)
+            .open(f.data.join("engine.lock"))
+            .unwrap();
+        assert!(matches!(
+            lock.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        pass.release();
+        let reopened = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                match f.open().await {
+                    Ok(host) => return host,
+                    Err(error) if error.code == "RUNTIME_UNAVAILABLE" => {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                    Err(error) => panic!("reopen: {error:?}"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let runs = reopened.runs().await.unwrap();
+        assert_eq!(runs[0].receipt, started.receipt);
+        assert!(!runs[0].interrupted);
+        reopened.drain_on_disconnect().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn close_releases_database_ownership_with_a_duplicated_descriptor() {
         let f = Fixture::new(WAIT);
         let host = f.open().await.unwrap();
         // Duplicated descriptors share an open file description on Unix.
         // A child can briefly keep one between fork and exec.
         let duplicate = host
+            .policies
+            .0
+            .read()
+            .await
             .database_lock
             .lock()
             .unwrap()
@@ -3872,6 +4021,25 @@ mod tests {
         drop(duplicate);
         reopened.shutdown(&[]).await.unwrap();
         reopened.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn previous_start_receipt_is_bound_to_the_original_workspace() {
+        let mut f = Fixture::new(WAIT);
+        let host = f.open().await.unwrap();
+        let started = host.start("start".into(), entry(), false).await.unwrap();
+        host.drain_on_disconnect().await.unwrap();
+        f.workspace = f._temp.path().join("other-workspace");
+        std::fs::create_dir(&f.workspace).unwrap();
+        let reopened = f.open().await.unwrap();
+        let error = reopened
+            .start("start".into(), entry(), false)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "CAPTURE_CHANGED");
+        assert_eq!(reopened.runs().await.unwrap()[0].receipt, started.receipt);
+        assert!(reopened.active_runs().await.unwrap().is_empty());
+        reopened.drain_on_disconnect().await.unwrap();
     }
 
     #[tokio::test]
@@ -3935,10 +4103,21 @@ mod tests {
                 assert_eq!(page.verdict.as_deref(), Some("interrupted"));
             }
             assert!(host.active_runs().await.unwrap().is_empty());
-            assert!(host
-                .start("before-crash".into(), entry(), false)
-                .await
-                .is_err());
+            assert_eq!(
+                host.start("before-crash".into(), entry(), false)
+                    .await
+                    .unwrap()
+                    .receipt,
+                runs[0].receipt
+            );
+            assert_eq!(
+                host.start("before-crash".into(), None, false)
+                    .await
+                    .unwrap_err()
+                    .code,
+                "CORRELATION"
+            );
+            assert!(host.active_runs().await.unwrap().is_empty());
             assert_eq!(host.runs().await.unwrap().len(), 1);
             host.shutdown(&[]).await.unwrap();
             host.close().await.unwrap();

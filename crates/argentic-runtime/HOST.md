@@ -1195,12 +1195,12 @@ Treat `interrupted` or a missing command response as an uncertain outcome. A
 Start past the commit boundary keeps its worker through commit and supervisor
 attachment. After reopening the same data directory, search `ready.runs` by
 `requestId` and follow `runsNextPage` through `runs` pages. A matching record
-contains the committed receipt. Replaying a retired Start can return
-`AUTHORITY`. If you need to re-send the Start, use the identical request with
-its original `requestId` to prevent a second run. For an answer, inspect the
-human request and its revision before submitting again. For a delivery or
-operator action, inspect the run and correlate the retained state with the
-original operation.
+contains the committed receipt. If you re-send the identical Start with its
+original `requestId` under the same source, workspace and permissions, the
+host returns the committed receipt without starting another run. For an
+answer, inspect the human request and its revision before submitting again.
+For a delivery or operator action, inspect the run and correlate the retained
+state with the original operation.
 
 Disconnect drainage records describe host shutdown. A standalone
 `{"drained":true}` confirms that the host drained and closed. All shutdown
@@ -1371,14 +1371,23 @@ committed Stop keeps its existing recovery rules.
 
 ## Storage, API and limits
 
-`standalone::Host::open_with_options` owns an exclusive OS file lock for its lifetime. It
-opens a new engine-only database or validates and upgrades an existing
+`standalone::Host::open_with_options` acquires an exclusive OS file lock.
+If the caller drops the host while a supervisor is still running, the
+supervisor retains the lock until it finishes. Call `shutdown` and `close`
+to release ownership explicitly. The host opens a new engine-only database
+or validates and upgrades an existing
 standalone database before fencing earlier owners. `sqlite::memory()` uses
 the same migration sequence in an independent in-memory pool with
 database-level locks. The bundled SQLite `memdb` VFS defaults to a 1 GiB limit
 per database. Writes that exceed it fail with `SQLITE_FULL`, reported by the
 runtime as `STORAGE`.
 Application-owned pools and Macro keep their own schema lifecycle.
+
+If a standalone client loses a Start reply, it can retry after reopening
+the host. Use the same request ID, source, entry and optional session
+checkpoint, with the original workspace and permissions. The host returns
+the committed receipt, including its original run ID. It creates no work
+on this path. Use `inspect` to read the current verdict.
 
 After a crash, an ordinary unfinished 0.4.0 run reports
 `verdict: "interrupted"` in `inspect`. The `runs` list also reports
