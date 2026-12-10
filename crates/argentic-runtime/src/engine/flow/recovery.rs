@@ -12,7 +12,7 @@ use crate::{
 };
 use serde_json::{json, Value};
 use sqlx::{Connection, Row, SqliteConnection, SqlitePool};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, num::NonZeroU32, sync::Arc};
 
 const CANDIDATES: &str = "FROM engine_flow030_owners o
     JOIN engine_flow030_runs r USING(system_id,invocation_id)
@@ -78,6 +78,7 @@ pub(crate) async fn adopt(
     lease: &HostStartLease,
     pool: &SqlitePool,
     capture: &StartCapture030,
+    max_active_work: Option<NonZeroU32>,
 ) -> Result<Option<Adoption>> {
     let id = &capture.identity;
     let admission = host.run_admission_lock(&id.system_start_id);
@@ -88,10 +89,16 @@ pub(crate) async fn adopt(
         .execute(&mut *db)
         .await?;
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    // A previous Argentic handoff can own session history and a spent run budget.
+    // Both live in its executor and cannot be reconstructed at adoption.
     let old: Option<(String, String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT o.owner_epoch,o.generation,r.state_json {CANDIDATES}
              AND o.system_id=? AND o.invocation_id=? AND o.snapshot_id=? AND o.capture_epoch=?
-             AND o.generation<>? AND o.capture_sha256=? AND c.capture_json=? AND r.plan_json=?"
+             AND o.generation<>? AND o.capture_sha256=? AND c.capture_json=? AND r.plan_json=?
+             AND NOT EXISTS(SELECT 1 FROM engine_flow030_handoffs h
+               JOIN json_each(?, '$.agents') a ON a.key = h.receipt_json ->> '$.workAttempt.agent'
+               WHERE h.system_id=o.system_id AND h.invocation_id=o.invocation_id
+                 AND a.value ->> '$.harness' = 'argentic')"
     )))
     .bind(&id.system_start_id)
     .bind(&id.flow_invocation_id)
@@ -101,6 +108,7 @@ pub(crate) async fn adopt(
     .bind(digest(capture)?)
     .bind(serde_json::to_string(capture)?)
     .bind(&capture.compiled_plan_json)
+    .bind(&capture.authored_source)
     .fetch_optional(&mut *tx)
     .await?;
     let Some((epoch, generation, raw)) = old else {
@@ -114,7 +122,9 @@ pub(crate) async fn adopt(
     let Some(approvals) = restartable_effects(&mut tx, &state, &plan, &epoch).await? else {
         return Ok(None);
     };
-    if host.flow030().supervisors.check_active_capacity().is_err() {
+    if max_active_work.is_some_and(|limit| approvals.len() > limit.get() as usize)
+        || host.flow030().supervisors.check_active_capacity().is_err()
+    {
         return Ok(None);
     }
     let owner = EngineOwner {

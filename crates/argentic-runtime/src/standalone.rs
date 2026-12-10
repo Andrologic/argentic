@@ -1011,7 +1011,15 @@ impl Host {
             {
                 continue;
             }
-            let adoption = match recovery::adopt(&self.engine, &lease, &self.pool, &capture).await {
+            let adoption = match recovery::adopt(
+                &self.engine,
+                &lease,
+                &self.pool,
+                &capture,
+                self.context.max_active_work_per_run,
+            )
+            .await
+            {
                 Ok(Some(adoption)) => adoption,
                 Ok(None) => continue,
                 Err(error) if error.code == "CORRELATION" || error.code == "AUTHORITY" => continue,

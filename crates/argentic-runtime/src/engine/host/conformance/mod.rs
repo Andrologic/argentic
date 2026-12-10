@@ -1510,6 +1510,7 @@ async fn replay_after_restart(
                             &f.host.start_lease().await?,
                             &f.pool,
                             &serde_json::from_str(&capture)?,
+                            None,
                         )
                         .await?
                         .is_none(),

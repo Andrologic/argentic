@@ -1,3 +1,9 @@
+use argentic_runtime::{
+    harness::ArgenticConfig030,
+    standalone::{Host, HostOptions},
+};
+#[path = "support/mock_chat.rs"]
+mod mock_chat;
 use argentic_runtime::persistence::{
     dto::EngineOwner, flow030::FlowIdentity030, replay_verify030::verify_path030,
 };
@@ -32,6 +38,10 @@ impl Process {
             ("--policy", "policy.json"),
         ] {
             command.arg(flag).arg(root.join(name));
+        }
+        let config = root.join("argentic.json");
+        if config.exists() {
+            command.arg("--argentic-config").arg(config);
         }
         if resume {
             command.arg("--resume-after-restart");
@@ -349,4 +359,87 @@ async fn a_changed_approved_policy_fences_the_previous_run() {
         .await
         .get("error")
         .is_some());
+}
+
+#[tokio::test]
+async fn restart_fences_an_approval_after_argentic_has_spent_its_run_budget() {
+    let temp = fixture(wait_flow(86_400_000));
+    let root = temp.path();
+    let mut server = mock_chat::Server::start().await;
+    let mut config = mock_chat::config(&server.base_url, None);
+    config["maxRunProviderRequests"] = json!(1);
+    std::fs::write(root.join("argentic.json"), config.to_string()).unwrap();
+    let mut doc = mock_chat::document();
+    doc["flow"]["steps"]["read"]["next"] = json!("review");
+    doc["flow"]["steps"]["review"] = wait_flow(86_400_000)["steps"]["review"].clone();
+    std::fs::write(root.join("source.json"), doc.to_string()).unwrap();
+
+    let mut before = Process::open(root, POLICY, false).await;
+    let (identity, scope) = start(&mut before).await;
+    server.next().await.tool(
+        "agsdl_submit_result",
+        json!({"results":{"report":{"body":"done"}}}),
+    );
+    let request = before.approval(&scope, None).await;
+    before.child.kill().await.unwrap();
+
+    let mut after = Process::open(root, POLICY, true).await;
+    assert_eq!(verdict(&mut after, &scope, &identity).await, "interrupted");
+    assert!(after
+        .send(answer(&scope, &request, "after-restart"))
+        .await
+        .get("error")
+        .is_some());
+}
+
+#[tokio::test]
+async fn restart_fences_approvals_above_the_new_work_limit() {
+    let mut flow = wait_flow(86_400_000);
+    let next = flow["steps"]["review"].clone();
+    flow["steps"]["review"]["next"]["yes"] = json!(["left", "right"]);
+    flow["steps"]["left"] = next.clone();
+    flow["steps"]["right"] = next;
+    let temp = fixture(flow);
+    let root = temp.path();
+    let mut before = Process::open(root, POLICY, false).await;
+    let (_, scope) = start(&mut before).await;
+    let first = before.approval(&scope, None).await;
+    before.result(answer(&scope, &first, "open-both")).await;
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let page = before.result(json!({"op":"humans", "scope":scope})).await;
+            if page["requests"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|r| r["status"] == "open")
+                .count()
+                == 2
+            {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("Both approvals must be waiting before restart");
+    before.child.kill().await.unwrap();
+
+    let host = Host::open_resuming(
+        HostOptions::new(
+            &root.join("data"),
+            &root.join("workspace"),
+            &root.join("source.json"),
+            &root.join("policy.json"),
+            &format!("{:x}", Sha256::digest(POLICY)),
+        ),
+        &Default::default(),
+        |host| Ok(host.with_max_active_work_per_run(std::num::NonZeroU32::MIN)),
+    )
+    .await
+    .unwrap();
+    assert!(host.runs().await.unwrap()[0].interrupted);
+    assert!(host.active_runs().await.unwrap().is_empty());
+    host.shutdown(&[]).await.unwrap();
+    host.close().await.unwrap();
 }
