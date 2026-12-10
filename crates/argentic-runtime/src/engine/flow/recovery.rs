@@ -1,0 +1,292 @@
+//! Owner transfer at exclusive standalone startup.
+
+use super::{digest, refused, unavailable, FlowControl030};
+use crate::{
+    engine::host::{HostStartLease, HostState},
+    persistence::{
+        dto::EngineOwner,
+        flow030::{FlowEffect030, FlowEffectKind030, FlowIdentity030, FlowPlan030, FlowState030},
+        start030::StartCapture030,
+        Result,
+    },
+};
+use serde_json::{json, Value};
+use sqlx::{Connection, Row, SqliteConnection, SqlitePool};
+use std::{collections::BTreeMap, num::NonZeroU32, sync::Arc};
+
+const CANDIDATES: &str = "FROM engine_flow030_owners o
+    JOIN engine_flow030_runs r USING(system_id,invocation_id)
+    JOIN engine_start030_requests c USING(system_id,invocation_id)
+    WHERE o.status='live' AND NOT json_extract(r.state_json,'$.stopping')
+      AND json_extract(r.state_json,'$.verdict') IS NULL
+      AND NOT EXISTS(SELECT 1 FROM engine_flow030_interruptions i WHERE i.system_id=o.system_id)
+      AND NOT EXISTS(SELECT 1 FROM engine_stop_quarantine q WHERE q.system_id=o.system_id)
+      AND NOT EXISTS(SELECT 1 FROM engine_flow030_outbox e
+        WHERE e.system_id=o.system_id AND e.invocation_id=o.invocation_id AND e.status='uncertain')
+      AND NOT EXISTS(SELECT 1 FROM engine_flow030_human_requests h
+        WHERE h.system_id=o.system_id AND h.invocation_id=o.invocation_id AND h.delivery!='acknowledged'
+          AND (h.kind!='approval' OR h.delivery='reserved'))";
+
+pub(crate) async fn candidates(pool: &SqlitePool) -> Result<Vec<StartCapture030>> {
+    let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT c.capture_json {CANDIDATES} ORDER BY c.rowid"
+    )))
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .iter()
+        .filter_map(|raw| serde_json::from_str(raw).ok())
+        .collect())
+}
+
+/// Keep immutable native receipts and clock tickets attributed to the owner
+/// that wrote them. Only a current owner can act on that history.
+pub(crate) async fn previous_owner(
+    db: &mut SqliteConnection,
+    id: &FlowIdentity030,
+    epoch: &str,
+    generation: Option<&str>,
+) -> std::result::Result<bool, sqlx::Error> {
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='engine_flow030_previous_owners')",
+    )
+    .fetch_one(&mut *db)
+    .await?;
+    if !exists {
+        return Ok(false);
+    }
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM engine_flow030_previous_owners
+         WHERE system_id=? AND invocation_id=? AND owner_epoch=? AND (? IS NULL OR generation=?))",
+    )
+    .bind(&id.system_start_id)
+    .bind(&id.flow_invocation_id)
+    .bind(epoch)
+    .bind(generation)
+    .bind(generation)
+    .fetch_one(db)
+    .await
+}
+
+pub(crate) struct Adoption {
+    pub owner: EngineOwner,
+    pub approvals: BTreeMap<String, String>,
+}
+
+pub(crate) async fn adopt(
+    host: &HostState,
+    lease: &HostStartLease,
+    pool: &SqlitePool,
+    capture: &StartCapture030,
+    max_active_work: Option<NonZeroU32>,
+) -> Result<Option<Adoption>> {
+    let id = &capture.identity;
+    let admission = host.run_admission_lock(&id.system_start_id);
+    let _gate = admission.lock().await;
+    lease.ensure_live()?;
+    let mut db = pool.acquire().await?;
+    sqlx::query("PRAGMA synchronous=FULL")
+        .execute(&mut *db)
+        .await?;
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    // Rebuilding these executors loses Codex instance-to-thread mappings or
+    // Argentic session history and remaining run budget.
+    let old: Option<(String, String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT o.owner_epoch,o.generation,r.state_json {CANDIDATES}
+             AND o.system_id=? AND o.invocation_id=? AND o.snapshot_id=? AND o.capture_epoch=?
+             AND o.generation<>? AND o.capture_sha256=? AND c.capture_json=? AND r.plan_json=?
+             AND NOT EXISTS(SELECT 1 FROM engine_flow030_handoffs h
+               JOIN json_each(?, '$.agents') a ON a.key = h.receipt_json ->> '$.workAttempt.agent'
+               WHERE h.system_id=o.system_id AND h.invocation_id=o.invocation_id
+                 AND a.value ->> '$.harness' IN ('argentic', 'codex'))"
+    )))
+    .bind(&id.system_start_id)
+    .bind(&id.flow_invocation_id)
+    .bind(&id.snapshot_id)
+    .bind(&id.epoch)
+    .bind(lease.generation())
+    .bind(digest(capture)?)
+    .bind(serde_json::to_string(capture)?)
+    .bind(&capture.compiled_plan_json)
+    .bind(&capture.authored_source)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((epoch, generation, raw)) = old else {
+        return Ok(None);
+    };
+    let state: FlowState030 = serde_json::from_str(&raw)?;
+    let plan: FlowPlan030 = serde_json::from_str(&capture.compiled_plan_json)?;
+    if state.identity != *id || !argentic_core::uses_040_flow(&plan.versions.contract) {
+        return Ok(None);
+    }
+    let Some(approvals) = restartable_effects(&mut tx, &state, &plan, &epoch).await? else {
+        return Ok(None);
+    };
+    if max_active_work.is_some_and(|limit| approvals.len() > limit.get() as usize)
+        || host.flow030().supervisors.check_active_capacity().is_err()
+    {
+        return Ok(None);
+    }
+    let owner = EngineOwner {
+        system_start_id: id.system_start_id.clone(),
+        owner_epoch: uuid::Uuid::new_v4().to_string(),
+    };
+    sqlx::query("INSERT INTO engine_flow030_previous_owners VALUES(?,?,?,?)")
+        .bind(&id.system_start_id)
+        .bind(&id.flow_invocation_id)
+        .bind(&epoch)
+        .bind(&generation)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE engine_flow030_outbox SET owner_epoch=? WHERE system_id=? AND invocation_id=? AND status='pending'")
+        .bind(&owner.owner_epoch).bind(&id.system_start_id).bind(&id.flow_invocation_id)
+        .execute(&mut *tx).await?;
+    sqlx::query("UPDATE engine_flow030_owners SET owner_epoch=?,generation=? WHERE system_id=?")
+        .bind(&owner.owner_epoch)
+        .bind(lease.generation())
+        .bind(&id.system_start_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    host.flow030()
+        .supervisors
+        .reserve(&id.system_start_id)
+        .map_err(|_| unavailable())?;
+    lease
+        .retain_committed_owner(owner.clone())
+        .map_err(|_| unavailable())?;
+    host.flow030()
+        .controls
+        .lock()
+        .map_err(|_| unavailable())?
+        .insert(
+            id.system_start_id.clone(),
+            Arc::new(FlowControl030 {
+                owner: owner.clone(),
+                identity: id.clone(),
+                generation: lease.generation().into(),
+                admission: admission.clone(),
+            }),
+        );
+    Ok(Some(Adoption { owner, approvals }))
+}
+
+async fn restartable_effects(
+    db: &mut SqliteConnection,
+    state: &FlowState030,
+    plan: &FlowPlan030,
+    epoch: &str,
+) -> Result<Option<BTreeMap<String, String>>> {
+    let id = &state.identity;
+    let rows = sqlx::query(
+            "SELECT e.effect_id,e.effect_json,e.status,e.owner_epoch,e.settlement_json,
+                    h.receipt_json,h.owner_epoch AS handoff_epoch,h.generation
+             FROM engine_flow030_outbox e LEFT JOIN engine_flow030_handoffs h USING(system_id,invocation_id,effect_id)
+             WHERE e.system_id=? AND e.invocation_id=? AND (e.status='pending' OR EXISTS(
+               SELECT 1 FROM json_each(?) a WHERE a.value ->> '$.physical'=1 AND a.value ->> '$.startEffectId'=e.effect_id))",
+        )
+        .bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(serde_json::to_string(&state.activations)?)
+        .fetch_all(&mut *db).await?;
+    let mut approvals = BTreeMap::new();
+    let mut outstanding = state.activations.iter().filter(|a| a.physical).count();
+    for row in rows {
+        let effect_id: &str = row.try_get("effect_id")?;
+        let status: &str = row.try_get("status")?;
+        let effect_epoch: &str = row.try_get("owner_epoch")?;
+        let handoff: Option<&str> = row.try_get("receipt_json")?;
+        let effect: FlowEffect030 = serde_json::from_str(row.try_get("effect_json")?)?;
+        if effect.id != effect_id || effect.identity != *id {
+            return Err(refused());
+        }
+        let FlowEffectKind030::Start {
+            work,
+            step,
+            agent,
+            occurrence,
+            ..
+        } = &effect.kind
+        else {
+            if status == "pending"
+                && effect_epoch == epoch
+                && handoff.is_none()
+                && matches!(
+                    effect.kind,
+                    FlowEffectKind030::Failure { .. }
+                        | FlowEffectKind030::Return { .. }
+                        | FlowEffectKind030::RunEnded { .. }
+                )
+            {
+                continue;
+            }
+            return Ok(None);
+        };
+        let Some(activation) = state.activations.iter().find(|a| {
+            a.id == work.activation_id && a.start_effect_id.as_deref() == Some(effect_id)
+        }) else {
+            return Ok(None);
+        };
+        if !activation.physical
+            || activation.phase != "running"
+            || activation.stop_effect_id.is_some()
+            || activation.step != *step
+            || activation.agent != *agent
+            || activation.instance_id != work.agent_instance_id
+            || work.start_effect_id != effect_id
+        {
+            return Ok(None);
+        }
+        outstanding -= 1;
+        // A pending Start hasn't crossed the native admission boundary. Routed
+        // occurrences still need the preparation authority of their producer.
+        if status == "pending" && effect_epoch == epoch && handoff.is_none() && occurrence.is_none()
+        {
+            continue;
+        }
+        // The reducer tracks approval waiters as physical for Stop. The native
+        // approval executor registers only a cancellable, IO-free future.
+        if status != "settled"
+            || agent.is_some()
+            || work.agent_instance_id.is_some()
+            || !plan
+                .steps
+                .iter()
+                .any(|entry| Some(&entry.address) == step.as_ref() && entry.r#type == "approval")
+        {
+            return Ok(None);
+        }
+        let (Some(handoff), Some(generation)) =
+            (handoff, row.try_get::<Option<&str>, _>("generation")?)
+        else {
+            return Ok(None);
+        };
+        if row.try_get::<Option<&str>, _>("settlement_json")? != Some(handoff)
+            || row.try_get::<Option<&str>, _>("handoff_epoch")? != Some(effect_epoch)
+            || serde_json::from_str::<Value>(handoff)?
+                != json!({
+                    "kind":"nativeOwnedHandoff030", "identity":id, "effectId":effect_id,
+                    "ownerEpoch":effect_epoch, "generation":generation,
+                    "requestId":format!("flow030:{}:{effect_id}", id.system_start_id),
+                })
+        {
+            return Ok(None);
+        }
+        let request_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM engine_flow030_human_requests r
+             JOIN engine_flow030_clock_works w USING(system_id,invocation_id)
+             JOIN engine_flow030_handoff_clock h USING(system_id,invocation_id,start_effect_id)
+             WHERE r.system_id=? AND r.invocation_id=? AND r.work_ids_json=? AND r.kind='approval'
+               AND r.delivery='pending' AND w.kind='approval' AND w.activation_id=? AND w.start_effect_id=?
+               AND w.retired=0 AND w.owner_epoch=? AND w.generation=?
+               AND h.owner_epoch=w.owner_epoch AND h.generation=w.generation
+               AND w.admitted_ms=h.started_ms AND r.opened_ms=h.started_ms",
+        )
+        .bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(json!([work.activation_id]).to_string())
+        .bind(&work.activation_id).bind(effect_id).bind(effect_epoch).bind(generation)
+        .fetch_one(&mut *db).await?;
+        if request_count != 1 {
+            return Ok(None);
+        }
+        approvals.insert(work.activation_id.clone(), effect_id.to_owned());
+    }
+    Ok((outstanding == 0).then_some(approvals))
+}

@@ -203,13 +203,15 @@ pub(crate) struct HumanBroker030 {
     identity: FlowIdentity030,
     owner: EngineOwner,
     generation: String,
+    journal_owner: EngineOwner,
+    journal_generation: String,
     clock: Arc<dyn Clock030>,
     jobs: Arc<ClockBroker030>,
     question_validators: Mutex<BTreeMap<String, Arc<dyn QuestionValidator030>>>,
 }
 impl HumanBroker030 {
-    /// Attach within a live generation. Existing journals are read, never replayed
-    /// as effects. A different owner/generation fails closed, preserving history.
+    /// The live owner authorizes writes. The original journal attribution
+    /// remains fixed across a proved owner transfer.
     pub(crate) async fn attach(
         host: &HostState,
         pool: SqlitePool,
@@ -223,10 +225,12 @@ impl HumanBroker030 {
             .lock_owned()
             .await;
         let owner = lease.owner(&identity.system_start_id)?;
-        let broker = Self {
+        let mut broker = Self {
             operation: Default::default(),
             pool,
             identity,
+            journal_owner: owner.clone(),
+            journal_generation: lease.generation().into(),
             owner,
             generation: lease.generation().into(),
             clock,
@@ -246,11 +250,21 @@ impl HumanBroker030 {
             .bind(&broker.identity.system_start_id).bind(&broker.identity.flow_invocation_id)
             .bind(&broker.owner.owner_epoch).bind(&broker.generation).bind(broker.clock.now_ms().to_string()).bind(initial).execute(&mut *tx).await?;
         let row = broker.clock_row(&mut tx).await?;
+        let epoch: &str = row.try_get("owner_epoch")?;
+        let generation: &str = row.try_get("generation")?;
         require(
-            row.try_get::<&str, _>("owner_epoch")? == broker.owner.owner_epoch
-                && row.try_get::<&str, _>("generation")? == broker.generation,
-            "Clock generation was lost; no automatic replay",
+            (epoch == broker.owner.owner_epoch && generation == broker.generation)
+                || crate::engine::flow::recovery::previous_owner(
+                    &mut tx,
+                    &broker.identity,
+                    epoch,
+                    Some(generation),
+                )
+                .await?,
+            "Clock owner is outside the run's retained ownership",
         )?;
+        broker.journal_owner.owner_epoch = epoch.into();
+        broker.journal_generation = generation.into();
         tx.commit().await?;
         Ok(broker)
     }

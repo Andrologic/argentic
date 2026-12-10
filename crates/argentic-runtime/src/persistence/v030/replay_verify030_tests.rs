@@ -277,6 +277,22 @@ async fn physical_end_requires_its_settled_stop_even_with_a_valid_start() {
     );
 }
 
+#[tokio::test]
+async fn uncertain_effect_requires_the_current_owner() {
+    let (_directory, path, _) = fixture().await;
+    mutate(
+        &path,
+        include_str!("../../../assets/schema/previous_owners.sql"),
+    )
+    .await;
+    mutate(&path, "UPDATE engine_flow030_outbox SET status='uncertain'").await;
+    assert!(verify_path030(&path, "system", "invocation").await.ok);
+    mutate(&path, "INSERT INTO engine_flow030_previous_owners VALUES('system','invocation','owner','generation');
+        UPDATE engine_flow030_owners SET owner_epoch='next',generation='next-generation'").await;
+    let replay = verify_path030(&path, "system", "invocation").await;
+    assert_eq!(replay.divergence.unwrap().field, "outbox.ownerEpoch");
+}
+
 async fn native_no_admission_fixture(reason: &str) -> (tempfile::TempDir, PathBuf) {
     let (directory, path, entered) = fixture().await;
     let original_status = match reason {
