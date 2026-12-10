@@ -115,3 +115,59 @@ async fn failed_second_approval_joins_only_the_waiter_it_installed() {
     assert!(host.tasks.cancel_owned("flow030:run:first").await.unwrap());
     host.tasks.cancel_owned("flow030:run:busy").await.unwrap();
 }
+
+#[tokio::test]
+async fn completed_codex_work_fences_its_named_instance_at_restart() {
+    let source = json!({
+        "contract":"agsdl-0.4.0","id":"codex-restart",
+        "agents":{"worker":{"harness":"codex","permissions":"workspace"}},
+        "flow":{"entry":"first","steps":{
+            "first":{"type":"agent","agent":"worker","instance":"editor","next":"review"},
+            "review":{"type":"approval","title":"Continue?","timeoutMs":86400000,"next":{"yes":"second","no":[]}},
+            "second":{"type":"agent","agent":"worker","instance":"editor","next":[]}
+        }}
+    });
+    let fixture = Fixture::new(&source.to_string());
+    let mut registry = crate::harness::HarnessRegistry030::default();
+    let runs = Arc::new(Mutex::new(Vec::new()));
+    registry
+        .register(Arc::new(RoutingAdapter {
+            id: "codex",
+            adapter_id: api::CODEX_ADAPTER,
+            module: api::codex_module().into_string(),
+            runs: runs.clone(),
+        }))
+        .unwrap();
+    let mut host = fixture.open().await.unwrap().with_harnesses(registry);
+    let allowed = BTreeSet::from(["codex".into()]);
+    let runtime = host.engine.flow030();
+    let selected = runtime.install_operator_test_hook("supervisor.host.selected");
+    let start = host
+        .start_with_harnesses("original".into(), entry(), &allowed)
+        .await
+        .unwrap();
+    let system = &start.receipt.identity.system_start_id;
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        selected.reached().await;
+        let committed = runtime.install_operator_test_hook("approval.clock.ack");
+        selected.release();
+        committed.reached().await;
+    })
+    .await
+    .expect("Codex work must finish and the native approval must commit");
+    assert_eq!(
+        runs.lock().unwrap().as_slice(),
+        [("codex".into(), "worker".into())]
+    );
+    host.engine
+        .flow030()
+        .supervisors
+        .crash_operator_fixture(system)
+        .await;
+    host.engine = Engine::new_wal();
+
+    assert!(host.prepare_recovery(&allowed).await.unwrap().is_empty());
+    assert!(host.runs().await.unwrap()[0].interrupted);
+    host.shutdown(&[]).await.unwrap();
+    host.close().await.unwrap();
+}

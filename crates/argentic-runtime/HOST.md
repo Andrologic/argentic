@@ -1409,9 +1409,11 @@ waiter and evaluates any outstanding clock ticket.
 
 Runs with uncertain outbox effects, reserved answers, live agents or Calls,
 or pending route work that needs its original owner still interrupt. The host
-also interrupts a run if an Argentic agent has already taken work, since its
-conversation history and remaining provider budget belong to the previous
-executor. A run with more pending native approvals than the new host's
+also interrupts a run once an Argentic or Codex agent has taken work, even
+if that work finished before the crash. The Argentic executor keeps the
+conversation history and remaining provider budget in memory. The Codex
+executor keeps the mapping from agent instances to thread IDs in memory.
+A run with more pending native approvals than the new host's
 active-work limit is interrupted before ownership transfers. Starts
 captured before the approved policy digest was recorded also interrupt. The
 published `restart-resumes-run` scenario requires live Call resumption and is

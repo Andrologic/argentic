@@ -89,8 +89,8 @@ pub(crate) async fn adopt(
         .execute(&mut *db)
         .await?;
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
-    // A previous Argentic handoff can own session history and a spent run budget.
-    // Both live in its executor and cannot be reconstructed at adoption.
+    // Rebuilding these executors loses Codex instance-to-thread mappings or
+    // Argentic session history and remaining run budget.
     let old: Option<(String, String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT o.owner_epoch,o.generation,r.state_json {CANDIDATES}
              AND o.system_id=? AND o.invocation_id=? AND o.snapshot_id=? AND o.capture_epoch=?
@@ -98,7 +98,7 @@ pub(crate) async fn adopt(
              AND NOT EXISTS(SELECT 1 FROM engine_flow030_handoffs h
                JOIN json_each(?, '$.agents') a ON a.key = h.receipt_json ->> '$.workAttempt.agent'
                WHERE h.system_id=o.system_id AND h.invocation_id=o.invocation_id
-                 AND a.value ->> '$.harness' = 'argentic')"
+                 AND a.value ->> '$.harness' IN ('argentic', 'codex'))"
     )))
     .bind(&id.system_start_id)
     .bind(&id.flow_invocation_id)
