@@ -2,6 +2,7 @@ use std::{
     collections::{hash_map::RandomState, VecDeque},
     hash::BuildHasher,
     io::ErrorKind,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, OnceLock,
@@ -41,6 +42,24 @@ pub(super) fn bearer(api_key: Option<&str>) -> Result<Option<HeaderValue>, Provi
         .transpose()
 }
 
+/// Check the destination before loading or attaching a provider credential.
+pub fn validate_credential_endpoint(endpoint: &Url) -> Result<(), ProviderError> {
+    let host = endpoint.host_str().unwrap_or_default();
+    let loopback = host == "localhost"
+        || host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    if endpoint.scheme() == "https" || (endpoint.scheme() == "http" && loopback) {
+        Ok(())
+    } else {
+        Err(ProviderError::Invalid(
+            "Provider credentials require HTTPS or a loopback HTTP endpoint".into(),
+        ))
+    }
+}
+
 /// Connection pool for providers driven by the same Tokio runtime.
 ///
 /// Create a separate pool for each runtime driving provider requests.
@@ -51,6 +70,7 @@ pub struct HttpClient(Arc<ClientPools>);
 struct ClientPools {
     standard: OnceLock<Result<Client, ProviderError>>,
     counted: OnceLock<Result<Client, ProviderError>>,
+    authenticated_loopback: OnceLock<Result<Client, ProviderError>>,
 }
 
 impl HttpClient {
@@ -65,15 +85,27 @@ impl HttpClient {
 
     fn with_initial_pool(counted: bool) -> Result<Self, ProviderError> {
         let client = Self(Arc::default());
-        client.client(counted)?;
+        client.client(counted, false)?;
         Ok(client)
     }
 
-    fn build(counted: bool) -> Result<Client, ProviderError> {
+    fn build(counted: bool, direct_loopback: bool) -> Result<Client, ProviderError> {
         let builder = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
             .pool_max_idle_per_host(8);
+        // An environment proxy or DNS override must never receive local HTTP credentials.
+        let builder = if direct_loopback {
+            builder.no_proxy().resolve_to_addrs(
+                "localhost",
+                &[
+                    SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                    SocketAddr::from((Ipv6Addr::LOCALHOST, 0)),
+                ],
+            )
+        } else {
+            builder
+        };
         // A capped request can only retry through the loop that charges it.
         let builder = if counted {
             builder.retry(reqwest::retry::never())
@@ -83,13 +115,15 @@ impl HttpClient {
         builder.build().map_err(transport)
     }
 
-    fn client(&self, counted: bool) -> Result<&Client, ProviderError> {
-        let pool = if counted {
+    fn client(&self, counted: bool, direct_loopback: bool) -> Result<&Client, ProviderError> {
+        let pool = if direct_loopback {
+            &self.0.authenticated_loopback
+        } else if counted {
             &self.0.counted
         } else {
             &self.0.standard
         };
-        pool.get_or_init(|| Self::build(counted))
+        pool.get_or_init(|| Self::build(counted || direct_loopback, direct_loopback))
             .as_ref()
             .map_err(Clone::clone)
     }
@@ -98,6 +132,7 @@ impl HttpClient {
 pub(super) struct HttpStream {
     client: HttpClient,
     endpoint: Url,
+    authenticated_loopback: bool,
     headers: HeaderMap,
     effort_rejected: Option<AtomicBool>,
     pub(super) idle_timeout: Duration,
@@ -119,12 +154,15 @@ impl HttpStream {
             return Err(ProviderError::Invalid("Invalid provider endpoint".into()));
         }
         let mut headers = HeaderMap::new();
+        let authenticated_loopback = credential.is_some() && endpoint.scheme() == "http";
         if let Some(value) = credential {
+            validate_credential_endpoint(&endpoint)?;
             headers.insert(header, value);
         }
         Ok(Self {
             client,
             endpoint,
+            authenticated_loopback,
             headers,
             effort_rejected: None,
             idle_timeout: DEFAULT_STREAM_IDLE_TIMEOUT,
@@ -201,7 +239,9 @@ impl HttpStream {
                 delivery.record_tool_choice_fallback(level);
             }
         }
-        let client = self.client.client(delivery.limits_attempts())?;
+        let client = self
+            .client
+            .client(delivery.limits_attempts(), self.authenticated_loopback)?;
         let mut uncertain_attempt = false;
         loop {
             let wire = client
@@ -1261,6 +1301,25 @@ fn decode<E: Events>(
 pub(super) mod tests {
     use super::*;
 
+    #[test]
+    fn constructors_validate_credentials_even_without_the_host(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let remote = Url::parse("http://provider.test/v1")?;
+        let pool = HttpClient::new()?;
+        for header in [
+            reqwest::header::AUTHORIZATION,
+            HeaderName::from_static("x-api-key"),
+        ] {
+            assert!(HttpStream::new(remote.clone(), None, header.clone(), pool.clone()).is_ok());
+            let credential = HeaderValue::from_static("fixture");
+            assert!(matches!(
+                HttpStream::new(remote.clone(), Some(credential), header, pool.clone()),
+                Err(ProviderError::Invalid(_))
+            ));
+        }
+        Ok(())
+    }
+
     fn check_partitions(bytes: &[u8], mut check: impl FnMut(&[&[u8]])) {
         for split in 0..=bytes.len() {
             let (left, right) = bytes.split_at(split);
@@ -1410,13 +1469,16 @@ pub(super) mod tests {
                 HttpClient::new()?
             };
             let clone = http.clone();
-            assert!(std::ptr::eq(http.client(counted)?, clone.client(counted)?));
+            assert!(std::ptr::eq(
+                http.client(counted, false)?,
+                clone.client(counted, false)?
+            ));
             assert_eq!(http.0.standard.get().is_some(), !counted);
             assert_eq!(http.0.counted.get().is_some(), counted);
 
             assert!(std::ptr::eq(
-                http.client(!counted)?,
-                clone.client(!counted)?
+                http.client(!counted, false)?,
+                clone.client(!counted, false)?
             ));
             assert!(http.0.standard.get().is_some());
             assert!(http.0.counted.get().is_some());

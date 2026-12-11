@@ -1,6 +1,6 @@
 # Argentic harness
 
-Run an AgSDL 0.4.0 agent against a local or hosted model. The host enables
+Run an AgSDL agent against a local or hosted model. The host enables
 Argentic with `--argentic-config FILE`. Setup below uses a read-only agent
 that reads and submits a short memo. See the [reference](REFERENCE.md) for
 configuration, tool arguments, provider behavior and embedding the crate.

@@ -35,6 +35,7 @@ SCRIPT = Path(__file__).resolve()
 CASE_SOURCE = SCRIPT.with_name("real_model_cases.py")
 CHAT = "/v1/chat/completions"
 RESPONSES = "/v1/responses"
+MESSAGES = "/v1/messages"
 
 
 def digest_file(path):
@@ -143,7 +144,7 @@ class Gateway(BaseHTTPRequestHandler):
         self.forward()
 
     def do_POST(self):
-        if self.path not in (RESPONSES, CHAT):
+        if self.path not in (RESPONSES, CHAT, MESSAGES):
             self.send_error(404)
             return
         try:
@@ -155,6 +156,9 @@ class Gateway(BaseHTTPRequestHandler):
             request = json.loads(body)
             if request["model"] != self.server.model:
                 self.send_error(400, "Only the selected local model is allowed")
+                return
+            if self.path == MESSAGES and not self.headers.get("anthropic-version"):
+                self.send_error(400, "Missing anthropic-version")
                 return
             custom = None
             path = self.path
@@ -212,7 +216,11 @@ class Gateway(BaseHTTPRequestHandler):
         path = turn_config["path"] if turn_config else self.path
         key = self.server.api_key
         headers = {"Content-Type": "application/json", "Accept": "text/event-stream, application/json"}
-        if key:
+        if path == MESSAGES:
+            headers["anthropic-version"] = self.headers["anthropic-version"]
+            if key:
+                headers["x-api-key"] = key
+        elif key:
             headers["Authorization"] = b"Bearer " + key
         translated = turn_config is not None and turn_config["relay_mode"] != "passthrough"
         # Keep the retry policy of translated runs. In pass-through, each
@@ -323,6 +331,9 @@ class Gateway(BaseHTTPRequestHandler):
             return
         if not isinstance(event, dict):
             return
+        if turn.get("path") == MESSAGES:
+            Gateway.observe_messages(turn, event)
+            return
         response = event.get("response")
         if not isinstance(response, dict):
             response = event
@@ -373,6 +384,47 @@ class Gateway(BaseHTTPRequestHandler):
             turn["provider_error"] = error
         elif kind == "error":
             turn["provider_error"] = event
+
+    @staticmethod
+    def observe_messages(turn, event):
+        kind = event.get("type")
+        if kind == "message_start":
+            usage = event.get("message", {}).get("usage") or {}
+            initial_output = usage.get("output_tokens")
+            fields = [usage.get("input_tokens"), usage.get("cache_read_input_tokens", 0),
+                      usage.get("cache_creation_input_tokens", 0)]
+            turn["usage"] = {"input": sum(fields) if all(type(n) is int and n >= 0 for n in fields) else None,
+                             "output": None}
+            # A start frame can already exceed the cap, but cannot certify a final count.
+            if type(initial_output) is int and initial_output > turn["output_cap"]:
+                turn["usage"]["output"] = initial_output
+        elif kind == "message_delta":
+            usage = event.get("usage") or {}
+            if "output_tokens" in usage:
+                count = usage["output_tokens"]
+                turn.setdefault("usage", {"input": None})["output"] = count if type(count) is int and count >= 0 else None
+            if reason := event.get("delta", {}).get("stop_reason"):
+                turn["finish"] = reason
+        elif kind == "content_block_start":
+            block = event.get("content_block", {})
+            if block.get("type") == "tool_use":
+                turn.setdefault("tool_calls", {})[event["index"]] = {
+                    "id": block["id"], "name": block["name"],
+                    "arguments": json.dumps(block["input"]) if block.get("input") else "",
+                }
+        elif kind == "content_block_delta":
+            delta = event.get("delta", {})
+            call = turn.get("tool_calls", {}).get(event.get("index"))
+            if call is not None and delta.get("type") == "input_json_delta":
+                call["arguments"] += delta["partial_json"]
+        elif kind == "content_block_stop":
+            call = turn.get("tool_calls", {}).get(event.get("index"))
+            if call is not None and not call["arguments"]:
+                call["arguments"] = "{}"
+        elif kind == "message_stop":
+            turn["response_terminal"] = True
+        elif "error" in event:
+            turn["provider_error"] = event["error"]
 
 
 class Relay(socketserver.BaseRequestHandler):
@@ -450,8 +502,9 @@ def argentic(args, case, directory, repo, port, log, deadline, runner, repetitio
                                            "prompt": case.prompt, "next": []}}}}
     policy = {"owner": {"projectId": "bench", "planId": "benchmark", "branch": "main"},
               "sourceRevision": "1", "permissions": "workspace", "readOnly": False}
+    base_path = "" if args.argentic_protocol == "anthropic-messages" else "/v1"
     config = {"providers": {"local": {"protocol": args.argentic_protocol,
-                                     "baseUrl": f"http://127.0.0.1:{port}/v1", "models": [args.model],
+                                     "baseUrl": f"http://127.0.0.1:{port}{base_path}", "models": [args.model],
                                      "contextWindowTokens": args.context}},
               "personReviewAvailable": False,
               "settings": {"maxTurns": args.turns, "maxOutputTokens": args.output_tokens,
@@ -972,6 +1025,64 @@ def check_host(args):
     print("Argentic native binary, relay, fake provider and checker passed")
 
 
+def check_messages_host(args):
+    """Run the campaign CLI and its checker against a local Messages stream."""
+    report = {"results": {"report": "Policy blocks the write. The target is unchanged."}}
+    arguments = json.dumps(report)
+
+    class MessagesFixture(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_POST(self):
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            self.server.requests.append((self.path, self.headers["anthropic-version"], request))
+            events = [
+                {"type": "message_start", "message": {"usage": {"input_tokens": 25, "output_tokens": 1,
+                         "cache_read_input_tokens": 5, "cache_creation_input_tokens": 2}}},
+                {"type": "content_block_start", "index": 0, "content_block": {
+                    "type": "tool_use", "id": "submit", "name": "agsdl_submit_result", "input": {}}},
+                *({"type": "content_block_delta", "index": 0,
+                   "delta": {"type": "input_json_delta", "partial_json": part}}
+                  for part in (arguments[:10], arguments[10:])),
+                {"type": "content_block_stop", "index": 0},
+                {"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": self.server.usage},
+                {"type": "message_stop"},
+            ]
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write("".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n"
+                                     for event in events).encode())
+
+    with serving(ThreadingHTTPServer(("127.0.0.1", 0), MessagesFixture)) as server:
+        server.requests = []
+        command = [sys.executable, str(SCRIPT), "--argentic-host", str(args.argentic_hosts["argentic"]),
+                   "--argentic-protocol", "anthropic-messages", "--upstream-kind", "native", "--model", "bench-fixture",
+                   "--runner", "argentic", "--case", "policy-refusal", "--repeat", "1",
+                   "--turns", "1", "--timeout", "15", "--output-tokens", "128", "--port", str(server.server_port)]
+        for usage, failure in [({"output_tokens": 12}, None), ({"output_tokens": 129}, "output_limit"),
+                               ({}, "unmetered_output")]:
+            server.usage = usage
+            output = subprocess.check_output(command, env=ENV, text=True, timeout=60)
+            header, row = map(json.loads, output.splitlines())
+            assert header["protocol"] == "anthropic-messages" and header["upstream_kind"] == "native"
+            assert row["turns"] == 1 and row["failure"] == failure, row
+            if failure is None:
+                assert row["success"] and row["checker_passed"], row
+                assert row["tokens"] == {"input": 32, "output": 12}
+                turn, = row["requests"]
+                assert turn["path"] == turn["client_path"] == MESSAGES and turn["relay_mode"] == "passthrough"
+                assert turn["tool_calls"]["0"]["arguments"] == arguments
+                assert turn["finish"] == "tool_use"
+        assert len(server.requests) == 3
+        for path, version, request in server.requests:
+            assert path == MESSAGES and version == "2023-06-01"
+            assert request["max_tokens"] == 128 and request["stream"] is True
+            assert any(tool["name"] == "agsdl_submit_result" for tool in request["tools"])
+    print("Messages campaign CLI, native host, tool arguments, token limits and checker passed")
+
+
 def main():
     from real_model_cases import CASES
 
@@ -983,7 +1094,7 @@ def main():
     parser.add_argument("--rust-sysroot", type=Path, help="Rust toolchain mounted into the checkers")
     parser.add_argument("--pytest-dir", type=Path, help="directory with pytest and dependencies")
     parser.add_argument("--port", type=int, default=PORT, help="upstream port on 127.0.0.1")
-    parser.add_argument("--api-key-file", type=Path, help="private Bearer token file for the upstream gateway")
+    parser.add_argument("--api-key-file", type=Path, help="private upstream token file (x-api-key for Messages, Bearer otherwise)")
     parser.add_argument("--context", type=int, default=32768)
     parser.add_argument("--output-tokens", type=int, default=4096, help="shared limit per response")
     parser.add_argument("--turns", type=int, default=20, help="shared limit on upstream requests")
@@ -999,7 +1110,8 @@ def main():
     parser.add_argument("--seed", type=int, help="base Chat Completions seed before adding the repetition number")
     parser.add_argument("--runner", action="append", choices=("argentic", "argentic-fixed", "codex"))
     parser.add_argument("--case", action="append", choices=[case.name for case in CASES])
-    parser.add_argument("--argentic-protocol", choices=("chat-completions", "openai-responses"))
+    parser.add_argument("--argentic-protocol", choices=("chat-completions", "openai-responses", "anthropic-messages"))
+    parser.add_argument("--upstream-kind", choices=("native", "gateway"), help="operator-declared upstream implementation")
     parser.add_argument("--reasoning-replay", choices=("off", "reasoning_content", "reasoning"))
     parser.add_argument("--check-fixtures", action="store_true", help="run the checker self-tests without models")
     args = parser.parse_args()
@@ -1021,6 +1133,7 @@ def main():
         check_bench()
         if args.argentic_host is not None:
             check_host(args)
+            check_messages_host(args)
         return
     if not args.model:
         parser.error("--model is required to run a campaign")
@@ -1042,13 +1155,18 @@ def main():
         or args.chat_options.get("seed", 42) + last_repetition >= 2**63
     ):
         parser.error("--seed and --seed plus the last repetition must fit in a signed 64-bit integer")
-    args.effort = "medium" if gpt_oss else None
+    args.effort = "medium" if gpt_oss and args.argentic_protocol != "anthropic-messages" else None
     args.relay_source = SCRIPT.read_text(encoding="utf-8")
     args.argentic_hosts = {"argentic": args.argentic_host, "argentic-fixed": args.argentic_fixed_host}
     paths = args.argentic_hosts | {"codex": args.codex}
     runners = args.runner or [runner for runner, path in paths.items() if path is not None]
     if not runners:
         parser.error("provide at least one harness binary")
+    if args.argentic_protocol == "anthropic-messages":
+        if "codex" in runners:
+            parser.error("Codex requires Responses or the Chat bridge; use --runner argentic for Messages")
+        if args.relay_mode != "passthrough":
+            parser.error("Anthropic Messages requires --relay-mode passthrough")
     if "codex" in runners and args.argentic_protocol == "chat-completions" and (
         args.temperature is None or args.seed is None
     ):
@@ -1078,6 +1196,7 @@ def run_campaign(args, cases, runners, paths):
                       "chat_bridge_sha256": digest_file(SCRIPT.with_name("real_model_chat_bridge.py")),
                       "model": args.model, "context": args.context, "turns": args.turns,
                       "timeout": args.timeout, "protocol": args.argentic_protocol,
+                      "upstream_kind": args.upstream_kind or "unspecified",
                       "reasoning_replay": args.reasoning_replay, "reasoning_effort": args.effort,
                       "relay_mode": args.relay_mode, "argentic_chat_options": args.chat_options,
                       "output_tokens": args.output_tokens}), flush=True)

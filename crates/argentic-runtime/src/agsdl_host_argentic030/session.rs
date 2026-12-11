@@ -9,7 +9,10 @@ use std::{
 };
 
 use argentic_core::durable_json;
-use argentic_harness::{providers::Message, r#loop::history_bytes};
+use argentic_harness::{
+    providers::{Message, RunRequestBudget, RunRequestCheckpoint},
+    r#loop::history_bytes,
+};
 use flate2::{read::DeflateDecoder, write::DeflateEncoder, Compression};
 use serde::{de::IgnoredAny, Deserialize, Serialize};
 use serde_json::Value;
@@ -52,6 +55,8 @@ pub(crate) struct SessionResume {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CheckpointHistory<T> {
     provider_binding: ProviderBinding,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    run_budget: Option<RunRequestCheckpoint>,
     messages: T,
 }
 
@@ -112,12 +117,19 @@ fn unavailable() -> EngineFailure {
     )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CheckpointUse {
+    Inspect,
+    Import,
+    ApprovalRestart,
+}
+
 async fn eligible_checkpoint(
     db: &mut SqliteConnection,
     source: &EngineSourceRevision,
     system_id: &str,
     activation_id: &str,
-    require_provider_binding: bool,
+    purpose: CheckpointUse,
 ) -> Result<(StartCapture030, String, Instance030)> {
     let exists: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='engine_argentic_session_checkpoints')",
@@ -149,15 +161,16 @@ async fn eligible_checkpoint(
     .bind(system_id)
     .bind(activation_id)
     .bind(MAX_IDLE_JSON_BYTES as i64)
-    .bind(require_provider_binding)
+    .bind(purpose != CheckpointUse::Inspect)
     .fetch_optional(&mut *db)
     .await?;
     let (instance, capture, state, interrupted) = row.ok_or_else(unavailable)?;
     let capture: StartCapture030 = serde_json::from_str(&capture)?;
     let state: FlowState030 = serde_json::from_str(&state)?;
     if capture.source != *source
-        || (state.verdict.is_none() && !interrupted)
-        || state.activations.iter().any(|work| work.physical)
+        || (purpose != CheckpointUse::ApprovalRestart
+            && ((state.verdict.is_none() && !interrupted)
+                || state.activations.iter().any(|work| work.physical)))
         || super::publication::instance_has_intent(db, &capture.identity, &instance).await?
     {
         return Err(unavailable());
@@ -203,6 +216,124 @@ async fn eligible_checkpoint(
     Ok((capture, session.agent, session.selector))
 }
 
+/// Transferred only to the new executor for this same run. Startup still has
+/// exclusive ownership and has verified every physical activation is an approval.
+pub(crate) struct RestartCheckpoint {
+    agent: String,
+    instance: String,
+    activation: String,
+    raw: Vec<u8>,
+}
+
+pub(crate) async fn restart_checkpoint(
+    db: &mut SqliteConnection,
+    capture: &StartCapture030,
+    state: &FlowState030,
+    effect: &str,
+    agent: &str,
+    activation: &str,
+) -> Result<Option<RestartCheckpoint>> {
+    let private: Value = serde_json::from_str(&capture.private_capture_json)?;
+    if private.get(SessionResume::CAPTURE_KEY).is_some() {
+        // Consumption of a checkpoint imported from another run is process-local.
+        return Ok(None);
+    }
+    let Some(instance) = state
+        .activations
+        .iter()
+        .find(|work| {
+            work.id == activation
+                && work.agent.as_deref() == Some(agent)
+                && work.start_effect_id.as_deref() == Some(effect)
+                && !work.physical
+        })
+        .and_then(|work| work.instance_id.as_ref())
+    else {
+        return Ok(None);
+    };
+    let id = &capture.identity;
+    let settled: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM engine_flow030_outbox e
+         JOIN engine_flow030_handoffs h USING(system_id,invocation_id,effect_id)
+         JOIN engine_flow030_work_admissions a ON a.system_id=e.system_id
+            AND a.invocation_id=e.invocation_id AND a.start_effect_id=e.effect_id
+         WHERE e.system_id=? AND e.invocation_id=? AND e.effect_id=? AND a.activation_id=?
+           AND e.status='settled' AND e.settlement_json=h.receipt_json
+           AND h.owner_epoch=e.owner_epoch AND h.owner_epoch=a.owner_epoch AND h.generation=a.generation
+           AND h.receipt_json ->> '$.workAttempt.work.agentInstanceId'=?)",
+    ).bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(effect)
+     .bind(activation).bind(instance).fetch_one(&mut *db).await?;
+    if !settled {
+        return Ok(None);
+    }
+    match eligible_checkpoint(
+        db,
+        &capture.source,
+        &id.system_start_id,
+        activation,
+        CheckpointUse::ApprovalRestart,
+    )
+    .await
+    {
+        Ok((stored, name, _)) if stored.identity == *id && name == agent => (),
+        Err(error) if error.code == "STORAGE" => return Err(error),
+        _ => return Ok(None),
+    }
+    Ok(Some(RestartCheckpoint {
+        raw: checkpoint_bytes(db, &id.system_start_id, activation).await?,
+        agent: agent.to_owned(),
+        instance: instance.clone(),
+        activation: activation.to_owned(),
+    }))
+}
+
+impl RestartCheckpoint {
+    pub(crate) fn restore(
+        self,
+        agents: &mut BTreeMap<String, std::sync::Arc<dyn crate::harness::AgentExecutor030>>,
+        capture: &StartCapture030,
+    ) -> Result<()> {
+        let executor = agents
+            .get_mut("argentic")
+            .and_then(std::sync::Arc::get_mut)
+            .ok_or_else(unavailable)?;
+        let executor = executor
+            .as_any_mut()
+            .and_then(|executor| executor.downcast_mut::<super::Executor>())
+            .ok_or_else(unavailable)?;
+        let plan: crate::persistence::flow030::FlowPlan030 =
+            serde_json::from_str(&capture.compiled_plan_json)?;
+        let frozen = plan
+            .agents
+            .iter()
+            .find(|entry| entry["agentName"] == self.agent)
+            .ok_or_else(unavailable)?;
+        executor.verify_evidence(frozen)?;
+        let model = super::required(frozen, "modelName")?
+            .parse()
+            .map_err(|_| unavailable())?;
+        let (_, key) = executor.config.provider(&model, executor.http.clone())?;
+        let provider = ProviderCredential {
+            root: executor.host.root(),
+            value: key.as_deref(),
+        };
+        let (history, budget) = decode_checkpoint(
+            &self.raw,
+            &capture.identity.system_start_id,
+            &self.activation,
+            Some(&provider),
+        )?;
+        executor.run_requests = budget
+            .and_then(|budget| budget.restore(executor.run_requests.limit()))
+            .ok_or_else(unavailable)?;
+        executor.sessions.lock().unwrap().insert(
+            self.instance,
+            (provider.live_digest(), IdleHistory::sleep(history)),
+        );
+        Ok(())
+    }
+}
+
 pub(crate) async fn prepare_resume(
     pool: &SqlitePool,
     source: &EngineSourceRevision,
@@ -215,7 +346,7 @@ pub(crate) async fn prepare_resume(
         source,
         &checkpoint.system_start_id,
         &checkpoint.activation_id,
-        true,
+        CheckpointUse::Import,
     )
     .await?;
     tx.commit().await?;
@@ -262,29 +393,50 @@ async fn load_checkpoint(
         source,
         system_id,
         activation_id,
-        provider.is_some(),
+        if provider.is_some() {
+            CheckpointUse::Import
+        } else {
+            CheckpointUse::Inspect
+        },
     )
     .await?;
-    let raw: Vec<u8> = sqlx::query_scalar(
+    let raw = checkpoint_bytes(&mut tx, system_id, activation_id).await?;
+    tx.commit().await?;
+    decode_checkpoint(&raw, system_id, activation_id, provider).map(|(history, _)| history)
+}
+
+async fn checkpoint_bytes(
+    db: &mut SqliteConnection,
+    system_id: &str,
+    activation_id: &str,
+) -> Result<Vec<u8>> {
+    Ok(sqlx::query_scalar(
         "SELECT history FROM engine_argentic_session_checkpoints WHERE system_id=? AND activation_id=?",
     )
     .bind(system_id)
     .bind(activation_id)
-    .fetch_one(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    let raw = std::str::from_utf8(&raw).map_err(|_| unavailable())?;
-    let messages = if raw.starts_with('[') {
+    .fetch_one(db)
+    .await?)
+}
+
+fn decode_checkpoint(
+    raw: &[u8],
+    system_id: &str,
+    activation_id: &str,
+    provider: Option<&ProviderCredential<'_>>,
+) -> Result<(Vec<Message>, Option<RunRequestCheckpoint>)> {
+    let raw = std::str::from_utf8(raw).map_err(|_| unavailable())?;
+    let (messages, budget) = if raw.starts_with('[') {
         // Existing arrays remain available to the native operator, but the
         // eligibility check refuses to send them to a provider.
-        raw
+        (raw, None)
     } else {
         let history: CheckpointHistory<IgnoredAny> =
             serde_json::from_str(raw).map_err(|_| unavailable())?;
         if let Some(provider) = provider {
             provider.verify(system_id, activation_id, &history.provider_binding)?;
         }
-        checkpoint_messages(raw)?
+        (checkpoint_messages(raw)?, history.run_budget)
     };
     let history = decode_history(messages).map_err(|_| unavailable())?;
     if history
@@ -293,7 +445,7 @@ async fn load_checkpoint(
     {
         return Err(unavailable());
     }
-    Ok(history)
+    Ok((history, budget))
 }
 
 fn checkpoint_messages(raw: &str) -> Result<&str> {
@@ -319,6 +471,7 @@ pub(super) async fn stage_checkpoint(
     pool: &SqlitePool,
     attempt: &FlowWorkAttempt030,
     messages: &[Message],
+    run_requests: &RunRequestBudget,
     provider: &ProviderCredential<'_>,
 ) -> Result<()> {
     let work = attempt.work();
@@ -328,6 +481,7 @@ pub(super) async fn stage_checkpoint(
     let identity = attempt.identity();
     let checkpoint = CheckpointHistory {
         provider_binding: provider.bind(&identity.system_start_id, &work.activation_id)?,
+        run_budget: run_requests.idle_checkpoint(),
         messages,
     };
     let mut history = Vec::new();

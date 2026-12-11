@@ -22,8 +22,8 @@ AgSDL 0.5.0 projects use `agsdl-project-2` and portable archives use
 resource of the entry message before creating the run. The compiled plan
 retains the validated value and the authored contract. The crate version
 and the version suffixes in persisted types are independent of that marker.
-See the published [project format](https://github.com/Andrologic/AgSDL/blob/v0.5.0/spec/project.md)
-and [archive format](https://github.com/Andrologic/AgSDL/blob/v0.5.0/spec/archive.md).
+See the published [project format](https://github.com/Andrologic/AgSDL/blob/v0.6.0/spec/project.md)
+and [archive format](https://github.com/Andrologic/AgSDL/blob/v0.6.0/spec/archive.md).
 
 ## Support matrix
 
@@ -1409,10 +1409,19 @@ waiter and evaluates any outstanding clock ticket.
 
 Runs with uncertain outbox effects, reserved answers, live agents or Calls,
 or pending route work that needs its original owner still interrupt. The host
-also interrupts a run once an Argentic or Codex agent has taken work, even
-if that work finished before the crash. The Argentic executor keeps the
-conversation history and remaining provider budget in memory. The Codex
-executor keeps the mapping from agent instances to thread IDs in memory.
+can resume an approval after one Argentic agent activation on a shared or named
+instance. Opening with restart enabled retains that instance's conversation
+and run request budget in the private database. Rust hosts can also retain
+these checkpoints in advance with `Host::with_argentic_session_checkpoints`.
+
+Recovery requires a settled handoff, an accepted result with joined descendants,
+and a checkpoint for the same work. Only native approval waiters may still be
+active. The host checks the Argentic configuration and provider credential,
+restores the conversation to its original instance, and carries forward the
+remaining wire requests and charged tokens. An older checkpoint without a
+budget, a new instance, a cross-run checkpoint import followed by agent work,
+or a second Argentic handoff makes the run ineligible. A Codex handoff also
+interrupts the run because its instance-to-thread mapping lived in memory.
 A run with more pending native approvals than the new host's
 active-work limit is interrupted before ownership transfers. Starts
 captured before the approved policy digest was recorded also interrupt. The

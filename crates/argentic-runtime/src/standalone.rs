@@ -785,6 +785,7 @@ impl Host {
     }
 
     /// Opens exclusive storage and resumes eligible unfinished 0.4 flow runs.
+    /// Retains private conversation and budget checkpoints for continuous Argentic work.
     /// Configure harnesses and resource limits before recovery starts. Use
     /// the same explicit harness authorizations required for a new Start.
     pub async fn open_resuming(
@@ -929,7 +930,8 @@ impl Host {
             Engine::new()
         };
         let policies = Policies(Arc::new(RwLock::new(inputs)));
-        let context = HostContext::new(data.clone(), Arc::new(policies.clone()));
+        let mut context = HostContext::new(data.clone(), Arc::new(policies.clone()));
+        context.argentic_session_checkpoints = resume.is_some();
         #[cfg(target_os = "linux")]
         let context = context.with_private_data_root(data);
         let mut host = configure(Self {
@@ -980,6 +982,7 @@ impl Host {
         use crate::engine::flow::{self, recovery};
         let inputs = self.policies.acquire().await?;
         let scope = inputs.scope.to_string();
+        let permissions = inputs.permissions().to_string();
         let lease = self.engine.start_lease().await?;
         let mut prepared = Vec::new();
         for capture in recovery::candidates(&self.pool).await? {
@@ -988,6 +991,7 @@ impl Host {
             };
             if capture.source != inputs.source
                 || private["callScopeJson"].as_str() != Some(&scope)
+                || private["callPermissionsJson"].as_str() != Some(&permissions)
                 || private["hostPolicySha256"].as_str() != Some(&inputs.policy_digest)
             {
                 continue;
@@ -1007,12 +1011,26 @@ impl Host {
             {
                 continue;
             }
-            let adoption = match recovery::adopt(
+            let (adoption, executors) = match recovery::adopt(
                 &self.engine,
                 &lease,
                 &self.pool,
                 &capture,
                 self.context.max_active_work_per_run,
+                |owner, checkpoint| {
+                    let mut executors = self.engine.prepare_executors030(
+                        &self.pool,
+                        &self.context,
+                        &self.tasks,
+                        owner,
+                        &capture,
+                        Arc::new(self.policies.clone()),
+                    )?;
+                    if let Some(checkpoint) = checkpoint {
+                        checkpoint.restore(&mut executors.agents, &capture)?;
+                    }
+                    Ok(executors)
+                },
             )
             .await
             {
@@ -1023,14 +1041,6 @@ impl Host {
             };
             let system = &capture.identity.system_start_id;
             let executors = async {
-                let executors = self.engine.prepare_executors030(
-                    &self.pool,
-                    &self.context,
-                    &self.tasks,
-                    &adoption.owner,
-                    &capture,
-                    Arc::new(self.policies.clone()),
-                )?;
                 if executors.clock.is_some() {
                     let broker = self
                         .engine

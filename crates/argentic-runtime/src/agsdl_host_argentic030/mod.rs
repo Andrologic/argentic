@@ -493,6 +493,10 @@ impl Executor {
 }
 
 impl AgentExecutor030 for Executor {
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+
     fn supports_operator_hold(&self) -> bool {
         !self.has_mcp_equipment
     }
@@ -1186,6 +1190,7 @@ impl Executor {
                     &work_store,
                     port.attempt(),
                     report.messages.get(initial_context..).unwrap_or_default(),
+                    &self.run_requests,
                     &provider_credential,
                 ) => result,
             };

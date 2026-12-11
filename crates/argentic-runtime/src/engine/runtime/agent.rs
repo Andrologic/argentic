@@ -36,6 +36,11 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 pub trait AgentExecutor030: Send + Sync {
+    /// Allows the host to initialize a concrete executor before attaching it.
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        None
+    }
+
     fn supports_operator_hold(&self) -> bool {
         false
     }
