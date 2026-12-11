@@ -1643,10 +1643,12 @@ Each entry has `v: 1`, a `kind`, and a `usage` object.
 
 The journal stores counts and status fields. The host retains its rows with
 the work admissions in the database, with no automatic expiry. It queues
-entries in order and flushes for up to one second at work end. A full queue,
-storage error, or writer stopped with entries pending can leave gaps and
-emits `argentic.usageJournalUnavailable` on stderr. In-memory budgets are
-enforced independently of the journal.
+entries in order and flushes them alongside physical cleanup for up to one
+second at work end. On Stop, the remaining cleanup deadline also bounds
+the flush. The final work row records `cancelled` when Stop interrupts a
+provider stream. A full queue, storage error, or writer stopped with entries
+pending can leave gaps and emits `argentic.usageJournalUnavailable` on
+stderr. In-memory budgets are enforced independently of the journal.
 
 ### Upgrade standalone storage
 
