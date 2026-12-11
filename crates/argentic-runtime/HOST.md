@@ -1483,8 +1483,66 @@ on open. Application-owned pools must apply the DDL for
 [Stop resolutions](assets/schema/stop_resolutions.sql) before using these APIs.
 Run history and projections remain available for 0.3.0 databases.
 
-Upgrade note for work journals. Each transition replays the work's journal
-and requires every recorded receipt to be the one the current engine gives.
+### Retained work tickets and decisions
+
+In `engine_flow030_work_events`, the `stateJson` field of both `ticket_json`
+and `decision_json` can hold the original journal text or a string in the
+following format.
+
+```text
+@work-state/1:<uncompressed UTF-8 byte length>:<standard padded base64 of one zlib stream>
+```
+
+The leading `@` distinguishes the frame from any valid legacy JSON text.
+The writer tries fast DEFLATE at 16 KiB through the 8,000,000-byte work
+transport limit and keeps the frame when it saves at least 25% of the
+journal bytes. The reader bounds the input and output, checks the zlib
+checksum, consumes the entire stream and requires the declared byte count
+and UTF-8. Decoding preserves whitespace, escapes, and number spellings.
+
+Reservations and retries decode the ticket for identity and revision checks.
+Committed duplicates return the full decision. Check claims compare its
+decoded state to the live journal. Commit reconciliation hashes the stored
+row bytes. Route verification, terminal settlement and clock retirement read
+the attribution, event and receipt fields directly. The live work-state
+table and the controller continue to use the original journal and its
+uncompressed transport limits. File-based flow replay checks Start settlement
+and provider-attempt correlation. The work replay check separately feeds
+each ticket to a fresh controller in revision order and compares its result
+with the stored receipt and journal.
+
+Compression runs inside the work reservation or decision transaction.
+General admissions do not scan or inflate previous tickets. Each historical
+row can be read independently. Repeated snapshots still grow quadratically
+for histories with roughly constant event size and compression ratio.
+Incompressible histories incur compression CPU and keep their original size.
+The runtime reads a mix of old and new rows without migration. Tools that read
+`stateJson` directly need the version 1 decoder for framed rows. Restore a
+pre-upgrade backup to use an older binary with such a database.
+
+On Linux arm64 with local NVMe storage, the release test
+`more_than_a_thousand_work_events_can_complete_and_replay` produced 1,003
+decisions from 1,001 visible-text events, one submission and physical end.
+The table reports medians of three interleaved runs per version, each in a
+new process on a fresh SQLite file. Both versions ran the same read-only
+replay check of every work ticket, state and receipt after flow replay.
+Times exclude compilation. CPU is user plus system time.
+
+| Measurement | Raw snapshots (`9bae33a`) | Version 1 encoding |
+| --- | ---: | ---: |
+| Wall time | 84.71 s | 45.84 s |
+| CPU time | 47.83 s | 27.54 s |
+| Ticket and decision bytes | 1,188,285,834 | 35,333,247 |
+| SQLite file bytes after WAL checkpoint | 1,196,023,808 | 41,345,024 |
+
+Wall times ranged from 76.20 to 93.14 s before and from 35.72 to 46.65 s
+after. The row sizes sum the byte lengths of `ticket_json` and
+`decision_json`. The file sizes include all tables, indexes and free pages. The median
+allocated filesystem sizes were 1,196,023,808 and 41,349,120 bytes.
+
+On a cold start, the work controller replays the journal and requires each
+recorded receipt to match the current engine. An owned attempt can reuse
+its verified prefix while the state and controller inputs still match.
 A work still running across the upgrade whose journal recorded a receipt the
 current engine decides differently (a result nested more than 117 levels or
 beyond the `SIZE` bound above, or a transition the current engine stops with

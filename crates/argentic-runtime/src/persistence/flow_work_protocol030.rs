@@ -28,6 +28,8 @@ use sha2::{Digest, Sha256};
 use sqlx::{Connection, Row, SqliteConnection, SqlitePool};
 use tokio_util::sync::CancellationToken;
 
+mod storage;
+
 pub(crate) const EMPTY_JOURNAL: &str = r#"{"format":"macro-agsdl-work-journal/1","events":[]}"#;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,7 +104,7 @@ pub(crate) async fn claim_check030(
     let decision: String = sqlx::query_scalar("SELECT decision_json FROM engine_flow030_work_events WHERE system_id=? AND invocation_id=? AND event_id=?")
         .bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(row.try_get::<&str,_>("event_id")?)
         .fetch_one(&mut *db).await?;
-    let decision: ProtocolDecision030 = serde_json::from_str(&decision)?;
+    let decision = ProtocolDecision030::from_storage(&decision)?;
     let current: String = sqlx::query_scalar("SELECT state_json FROM engine_flow030_work_state WHERE system_id=? AND invocation_id=? AND activation_id=?")
         .bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(&attempt.work().activation_id).fetch_one(&mut *db).await?;
     require(
@@ -600,7 +602,7 @@ async fn reserve_tx(
         .bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(&input.event_id).fetch_optional(&mut *db).await?;
     if let Some(row) = existing {
         let raw_ticket: &str = row.try_get("ticket_json")?;
-        let mut ticket: FlowWorkTicket030 = serde_json::from_str(raw_ticket)?;
+        let mut ticket = FlowWorkTicket030::from_storage(raw_ticket)?;
         require(
             ticket.identity == *id
                 && ticket.input == *input
@@ -610,7 +612,9 @@ async fn reserve_tx(
             "Conflicting event identity",
         )?;
         if let Some(raw) = row.try_get::<Option<&str>, _>("decision_json")? {
-            return Ok(Reservation030::Committed(serde_json::from_str(raw)?));
+            return Ok(Reservation030::Committed(
+                ProtocolDecision030::from_storage(raw)?,
+            ));
         }
         let current = sqlx::query("SELECT revision,state_json FROM engine_flow030_work_state WHERE system_id=? AND invocation_id=? AND activation_id=?")
             .bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(&input.context.work.activation_id)
@@ -626,7 +630,7 @@ async fn reserve_tx(
             ticket.flow_revision = bound.flow_revision;
             ticket.ticket_id = uuid::Uuid::new_v4().to_string();
             let changed = sqlx::query("UPDATE engine_flow030_work_events SET ticket_json=? WHERE system_id=? AND invocation_id=? AND event_id=? AND decision_json IS NULL AND ticket_json=?")
-                .bind(json(&ticket)?).bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(&input.event_id).bind(raw_ticket)
+                .bind(ticket.storage_json()?).bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(&input.event_id).bind(raw_ticket)
                 .execute(&mut *db).await?.rows_affected();
             require(changed == 1, "Pending ticket changed")?;
         }
@@ -663,7 +667,7 @@ async fn reserve_tx(
         .bind(&id.flow_invocation_id)
         .bind(&input.event_id)
         .bind(&input.context.work.activation_id)
-        .bind(json(&ticket)?)
+        .bind(ticket.storage_json()?)
         .execute(&mut *db)
         .await?;
     Ok(Reservation030::Pending(Box::new(ticket)))
@@ -702,12 +706,12 @@ async fn commit_tx(
         .bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(&ticket.input.event_id).fetch_optional(&mut *db).await?
         .ok_or_else(|| denied("Work ticket missing"))?;
     require(
-        serde_json::from_str::<FlowWorkTicket030>(row.try_get("ticket_json")?)? == *ticket,
+        FlowWorkTicket030::from_storage(row.try_get("ticket_json")?)? == *ticket,
         "Work ticket differs",
     )?;
     if let Some(raw) = row.try_get::<Option<&str>, _>("decision_json")? {
         require(
-            serde_json::from_str::<ProtocolDecision030>(raw)? == *decision,
+            ProtocolDecision030::from_storage(raw)? == *decision,
             "Work decision differs",
         )?;
         return Ok(());
@@ -750,7 +754,7 @@ async fn commit_tx(
         .bind(&ticket.input.expected_revision).bind(&ticket.state_json).execute(&mut *db).await?.rows_affected();
     require(changed == 1, "Work CAS failed")?;
     sqlx::query("UPDATE engine_flow030_work_events SET decision_json=? WHERE system_id=? AND invocation_id=? AND event_id=? AND decision_json IS NULL")
-        .bind(json(decision)?).bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(&ticket.input.event_id).execute(&mut *db).await?;
+        .bind(decision.storage_json()?).bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(&ticket.input.event_id).execute(&mut *db).await?;
     Ok(())
 }
 
@@ -1223,8 +1227,8 @@ pub(crate) async fn inspect_work_commit(
             && format!("{:x}", Sha256::digest(decision_raw.as_bytes())) == marker.decision_sha256(),
         "Work marker differs",
     )?;
-    let ticket: FlowWorkTicket030 = serde_json::from_str(ticket_raw)?;
-    let decision: ProtocolDecision030 = serde_json::from_str(decision_raw)?;
+    let ticket = FlowWorkTicket030::from_storage(ticket_raw)?;
+    let decision = ProtocolDecision030::from_storage(decision_raw)?;
     require(
         ticket.identity == *marker.identity()
             && ticket.input.event_id == marker.event_id()

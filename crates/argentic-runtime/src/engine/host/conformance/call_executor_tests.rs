@@ -3084,6 +3084,65 @@ impl AgentExecutor030 for EmittingAgent {
     }
 }
 
+/// Reopen the single-work fixture and reproduce each retained transition with a fresh
+/// controller. The live evaluator and its cache are unavailable to this connection.
+#[cfg(unix)]
+async fn replay_stored_work(path: &std::path::Path) -> usize {
+    use crate::persistence::{
+        flow_work_protocol030::{FlowWorkTicket030, EMPTY_JOURNAL},
+        work_dto030::ProtocolDecision030,
+    };
+    use argentic_core::calculation::{WorkJournalEvaluator, WorkJournalInput};
+    use futures::TryStreamExt;
+    use sqlx::Connection;
+
+    let mut db = sqlx::SqliteConnection::connect_with(
+        &sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(path)
+            .read_only(true),
+    )
+    .await
+    .unwrap();
+    let mut controller = WorkJournalEvaluator::new(crate::native_numbers::normalize);
+    let mut state = EMPTY_JOURNAL.to_owned();
+    let mut count = 0;
+    let mut rows = sqlx::query(
+        "SELECT event_id,ticket_json,decision_json FROM engine_flow030_work_events ORDER BY rowid",
+    )
+    .fetch(&mut db);
+    while let Some(row) = rows.try_next().await.unwrap() {
+        let ticket = FlowWorkTicket030::from_storage(row.get("ticket_json")).unwrap();
+        let decision = ProtocolDecision030::from_storage(row.get("decision_json")).unwrap();
+        assert_eq!(ticket.input.event_id, row.get::<&str, _>("event_id"));
+        assert_eq!(ticket.input.expected_revision, count.to_string());
+        assert_eq!(ticket.state_json, state);
+        let (next, receipt) = controller
+            .evaluate(WorkJournalInput {
+                context_json: &serde_json::to_string(&ticket.input.context).unwrap(),
+                contract_json: &ticket.contract_json,
+                options_json: &ticket.options_json,
+                expected_revision: &ticket.input.expected_revision,
+                state_json: &state,
+                event_id: &ticket.input.event_id,
+                event_json: &ticket.input.event_json,
+            })
+            .unwrap();
+        assert_eq!(receipt, decision.receipt_json);
+        assert_eq!(next, decision.state_json);
+        state = next;
+        count += 1;
+    }
+    drop(rows);
+    let (revision, current): (String, String) =
+        sqlx::query_as("SELECT revision,state_json FROM engine_flow030_work_state")
+            .fetch_one(&mut db)
+            .await
+            .unwrap();
+    assert_eq!(revision, count.to_string());
+    assert_eq!(current, state);
+    count
+}
+
 /// Runs one agent step emitting `script`, with `onError: recover`, and
 /// returns each step's result code.
 #[cfg(unix)]
@@ -3115,6 +3174,7 @@ async fn run_emitting_agent(
     )
     .await;
     assert!(replay.ok, "{:?}", replay.divergence);
+    assert!(replay_stored_work(&f._temp.path().join("run.db")).await > 0);
     view.state
         .activations
         .iter()
@@ -3254,8 +3314,8 @@ async fn committed_work_events_release_their_owned_operations() {
     let (ticket, decision): (String, String) = sqlx::query_as(
         "SELECT ticket_json,decision_json FROM engine_flow030_work_events ORDER BY rowid DESC LIMIT 1"
     ).fetch_one(&mut db).await.unwrap();
-    let ticket: FlowWorkTicket030 = serde_json::from_str(&ticket).unwrap();
-    let decision: ProtocolDecision030 = serde_json::from_str(&decision).unwrap();
+    let ticket = FlowWorkTicket030::from_storage(&ticket).unwrap();
+    let decision = ProtocolDecision030::from_storage(&decision).unwrap();
     assert_eq!(ticket.input.expected_revision, "6");
     let cold =
         crate::calculation::work(&serde_json::to_string(&ticket.work_input()).unwrap()).unwrap();
