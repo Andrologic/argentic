@@ -481,8 +481,13 @@ impl AgentExecutor030 for Executor {
         let pointer = admission::agent_pointer(agent);
         let entry = registry_agent(&registry["agents"], agent)?;
         self.verify_evidence(entry)?;
-        ArgenticAdapter030(self.config.clone())
-            .qualify_agent(&work.document()["agents"][agent], &pointer)?;
+        let mut definition = work.document()["agents"][agent].clone();
+        if let Some(model) = entry.get("modelOverride") {
+            // The registry and compiled plan bind the replacement before
+            // dispatch, while the authenticated authored declaration stays intact.
+            definition["model"] = model.clone();
+        }
+        ArgenticAdapter030(self.config.clone()).qualify_agent(&definition, &pointer)?;
         admission::validate_document(work.document(), work.document_location())?;
         let reviewer = work.policy().reviewer();
         if reviewer == Some(Reviewer::Model) && self.config.reviewer_model.is_none() {
@@ -803,7 +808,7 @@ impl Executor {
         }
         let tool_approvals = Arc::new(approval::ToolApprovals {
             approvals: approvals.clone(),
-            person: person.clone().filter(|_| approvals.is_some()),
+            person: person.clone(),
             live_policy: self.approvals.clone(),
             attempt: work.attempt.clone(),
             sequence: std::sync::atomic::AtomicU64::new(0),
