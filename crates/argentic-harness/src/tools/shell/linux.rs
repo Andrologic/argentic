@@ -53,6 +53,7 @@ pub(super) fn preflight_mode(network: bool, mcp: bool) -> Result<(), String> {
         binary()?,
         ":",
         &Filesystem {
+            check_ended: None,
             mounts: &[super::Mount {
                 path: dir.path(),
                 write: false,
@@ -72,10 +73,10 @@ pub(super) fn preflight_mode(network: bool, mcp: bool) -> Result<(), String> {
     )
     .map_err(|error| error.to_string())
     .and_then(|output| {
-        if output.starts_with("Exit status: 0\n") {
+        if output.exit_code() == Some(0) {
             Ok(())
         } else {
-            Err(output)
+            Err(output.tool_text())
         }
     })
     .map_err(|error| {
@@ -94,7 +95,7 @@ pub(super) fn run<Guard>(
     timeout_ms: u64,
     cancel: &CancellationToken,
     admission: impl FnOnce() -> Guard,
-) -> Result<String, String> {
+) -> Result<super::ShellOutcome, String> {
     let program = binary()?;
     run_inner(
         program,
@@ -121,12 +122,18 @@ fn run_inner<Guard>(
     cancel: &CancellationToken,
     mcp: bool,
     admission: impl FnOnce() -> Guard,
-) -> io::Result<String> {
+) -> io::Result<super::ShellOutcome> {
     let budgets = filesystem.budgets()?;
     let start = Instant::now();
     let timeout = Duration::from_millis(timeout_ms);
     let base = start + timeout;
-    let deadline = || proxy.map_or(base, |proxy| proxy.clock.deadline(base));
+    let deadline = || {
+        if filesystem.check_ended.is_some() {
+            base
+        } else {
+            proxy.map_or(base, |proxy| proxy.clock.deadline(base))
+        }
+    };
     let arguments = super::BASH_ARGS
         .iter()
         .chain(&[command])
@@ -170,23 +177,38 @@ fn run_inner<Guard>(
     let mut out = Capture::default();
     let mut err = Capture::default();
     let mut next_budget_check = Instant::now() + STAGING_CHECK_INTERVAL;
-    let status = loop {
+    let interrupted = || cancel.is_cancelled() || Instant::now() >= deadline();
+    let mut status = 'running: loop {
         out.pump(&mut stdout)?;
         err.pump(&mut stderr)?;
-        if let Some(status) = sandbox.supervisor.try_wait()? {
-            if sandbox.namespace_dead()? {
-                break status;
-            }
+        if let Some(status) = sandbox.exited_status()? {
+            break Some(status);
         }
-        super::super::check_cancel(cancel)?;
+        if cancel.is_cancelled() {
+            if filesystem.check_ended.is_none() {
+                super::super::check_cancel(cancel)?;
+            }
+            sandbox.close()?;
+            break None;
+        }
         if Instant::now() >= deadline() {
             sandbox.check_resources(filesystem.resources)?;
-            return Err(io::Error::other("Shell command timed out"));
+            if filesystem.check_ended.is_none() {
+                return Err(io::Error::other("Shell command timed out"));
+            }
+            sandbox.close()?;
+            break None;
         }
         if !budgets.is_empty() && Instant::now() >= next_budget_check {
             // Returning here drops Sandbox, which kills PID 1 and waits.
             for budget in &budgets {
-                budget.check(cancel, &deadline)?;
+                if let Err(error) = budget.check(cancel, &deadline) {
+                    if filesystem.check_ended.is_some() && interrupted() {
+                        sandbox.close()?;
+                        break 'running None;
+                    }
+                    return Err(error);
+                }
             }
             next_budget_check = Instant::now() + STAGING_CHECK_INTERVAL;
         }
@@ -195,7 +217,7 @@ fn run_inner<Guard>(
     let resource_note = match sandbox.check_resources(filesystem.resources) {
         Ok(()) => String::new(),
         Err(error)
-            if status.success()
+            if status.is_some_and(|status| status.success())
                 && error
                     .get_ref()
                     .is_some_and(|source| source.is::<crate::tools::ResourceError>()) =>
@@ -207,14 +229,25 @@ fn run_inner<Guard>(
     if let Some(resources) = filesystem.resources {
         resources.check_staging()?;
     }
-    for budget in &budgets {
-        budget.check(cancel, &deadline)?;
+    if status.is_some() {
+        for budget in &budgets {
+            if let Err(error) = budget.check(cancel, &deadline) {
+                if filesystem.check_ended.is_some() && interrupted() {
+                    status = None;
+                    break;
+                }
+                return Err(error);
+            }
+        }
     }
-    out.pump(&mut stdout)?;
-    err.pump(&mut stderr)?;
-    let status = status
-        .code()
-        .map_or_else(|| status.to_string(), |code| code.to_string());
+    if filesystem.check_ended.is_some() {
+        out.finish(&mut stdout)?;
+        err.finish(&mut stderr)?;
+    } else {
+        out.pump(&mut stdout)?;
+        err.pump(&mut stderr)?;
+    }
+    let truncated = out.truncated || err.truncated;
     let stdout = out.into_text();
     let (landlock, stdout) = if RELAY.is_some() {
         match stdout.split_once('\n') {
@@ -224,10 +257,13 @@ fn run_inner<Guard>(
     } else {
         ("Landlock: helper unavailable", stdout.as_str())
     };
-    Ok(format!(
-        "Exit status: {status}\n{resource_note}{landlock}\nstdout:\n{stdout}\nstderr:\n{}",
-        err.into_text()
-    ))
+    Ok(super::ShellOutcome {
+        status,
+        notices: format!("{resource_note}{landlock}\n"),
+        stdout: stdout.into(),
+        stderr: err.into_text(),
+        truncated,
+    })
 }
 
 #[cfg(test)]
@@ -374,6 +410,7 @@ with open("marker", "w") as marker:
         let error = run(
             "python3 -c 'pages = bytearray(96 * 1024 * 1024); print(len(pages))'",
             &Filesystem {
+                check_ended: None,
                 mounts: &[super::super::Mount {
                     path: workspace.path(),
                     write: false,
@@ -432,6 +469,7 @@ with open("marker", "w") as marker:
                 program,
                 command,
                 &Filesystem {
+                    check_ended: None,
                     mounts: &[super::super::Mount {
                         path: dir.path(),
                         write: false,
@@ -450,6 +488,7 @@ with open("marker", "w") as marker:
                 || (),
             )
             .unwrap()
+            .tool_text()
         };
         // The subshell exits while its child still sleeps, making the relay
         // the child's new parent. Keep the main shell alive while it exits.

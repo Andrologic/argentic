@@ -1,7 +1,9 @@
 //! The native controller owns admission, result validation and physical joins.
 mod admission;
 mod approval;
+mod completion;
 mod config;
+pub(crate) use completion::CompletionShell;
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "aarch64", target_arch = "x86_64")
@@ -292,6 +294,26 @@ impl HarnessAdapter030 for ArgenticAdapter030 {
         crate::agsdl_host_content030::qualify_harness_skill_folders(document, scope, self.id())
     }
 
+    fn qualify_workspace(
+        &self,
+        document: &Value,
+        workspace: &Path,
+        private: &Path,
+        ceiling: &crate::permissions::RequestedPermissions,
+        read_only: bool,
+        observation: &mut HarnessObservation030,
+    ) -> Result<()> {
+        completion::qualify_workspace(
+            &self.0,
+            document,
+            workspace,
+            private,
+            ceiling,
+            read_only,
+            observation,
+        )
+    }
+
     fn observe<'a>(
         &'a self,
         _: &'a HostContext,
@@ -494,8 +516,9 @@ impl AgentExecutor030 for Executor {
                 "{pointer}/permissions/reviewer"
             )));
         }
+        let policies = self.policies(work.policy())?;
         let shell = admission::admit_shell(
-            &self.policies(work.policy())?,
+            &policies,
             reviewer.is_some() && self.config.person_review_available,
             &pointer,
             self.config.shell_network,
@@ -511,6 +534,12 @@ impl AgentExecutor030 for Executor {
             &pointer,
         )?;
         let contract: Value = argentic_core::durable_json::value(work.contract_json())?;
+        if let Some(command) = contract
+            .pointer("/completionCheck/command")
+            .and_then(Value::as_str)
+        {
+            completion::qualify_command(work.policy(), &policies, command, &pointer)?;
+        }
         AttestedWorkPolicy030::new(
             work,
             ADAPTER,
@@ -829,7 +858,7 @@ impl Executor {
             _ => PlanMode::Off,
         };
         let inbox = std::mem::replace(&mut work.steer, crate::agsdl_host_steer030::channel030().1);
-        let port = port::Port::new(
+        let mut port = port::Port::new(
             events,
             &work,
             inbox,
@@ -988,6 +1017,17 @@ impl Executor {
         if let Some(reviewer) = &model_reviewer {
             credentials.extend(reviewer.credentials.iter().map(String::as_str));
         }
+        let check_workers = (!contract["completionCheck"].is_null()).then(|| {
+            let shell = CompletionShell::new(
+                registry.clone(),
+                settings.clone(),
+                &credentials,
+                port.attempt().provider_attempt_id(),
+            );
+            let workers = shell.workers.clone();
+            port.set_completion_shell(shell);
+            workers
+        });
         let project = prompt::project_instructions(
             &registry,
             &policies,
@@ -1074,6 +1114,10 @@ impl Executor {
                         .test_yield("argentic.cleanup.workers")
                         .await;
                     report.physical_end.wait_for_workers().await;
+                    if let Some(workers) = check_workers {
+                        workers.close();
+                        workers.wait().await;
+                    }
                     context.report_argentic_publication(&cleanup_attempt, &report);
                 },
                 tools.close(),

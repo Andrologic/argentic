@@ -65,7 +65,10 @@ use crate::{
     providers::ToolCall,
 };
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 #[cfg(all(
@@ -221,6 +224,63 @@ pub fn preflight_network(network: bool) -> Result<(), String> {
     Err("Argentic shell requires Linux x86-64 or ARM64 with Bubblewrap, or macOS ARM64 with Seatbelt".into())
 }
 
+#[cfg_attr(
+    not(any(
+        all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ),
+        all(target_os = "macos", target_arch = "aarch64")
+    )),
+    allow(dead_code)
+)]
+enum Purpose {
+    Tool,
+    CompletionCheck {
+        read_only: bool,
+        process_pending: Arc<AtomicBool>,
+    },
+}
+
+/// A check may fail before launch or after a confirmed join. Only an unconfirmed
+/// process prevents the host from issuing physical-end evidence for the work.
+#[derive(Debug)]
+pub struct ShellCheckError {
+    pub detail: String,
+    pub physical_end_confirmed: bool,
+}
+
+/// Process status and bounded streams before formatting a model-facing tool result.
+#[derive(Debug)]
+pub struct ShellOutcome {
+    status: Option<std::process::ExitStatus>,
+    pub stdout: String,
+    pub stderr: String,
+    pub truncated: bool,
+    notices: String,
+}
+
+impl ShellOutcome {
+    pub fn exit_code(&self) -> Option<i32> {
+        self.status.and_then(|status| status.code())
+    }
+
+    fn tool_text(&self) -> String {
+        let status = self.status.map_or_else(
+            || "timeout".into(),
+            |status| {
+                status
+                    .code()
+                    .map_or_else(|| status.to_string(), |code| code.to_string())
+            },
+        );
+        format!(
+            "Exit status: {status}\n{}stdout:\n{}\nstderr:\n{}",
+            self.notices, self.stdout, self.stderr
+        )
+    }
+}
+
 impl Registry {
     pub(super) async fn shell(
         self: &Arc<Self>,
@@ -230,10 +290,81 @@ impl Registry {
         output: &super::ToolOutput,
         settings: &crate::config::Settings,
     ) -> Result<Page, String> {
+        let args: Arguments = serde_json::from_str(&call.arguments).map_err(|e| e.to_string())?;
+        self.run_shell(
+            call,
+            args,
+            cancel,
+            tracker,
+            output,
+            settings,
+            Purpose::Tool,
+            |outcome, output, id| {
+                output
+                    .one_shot(&outcome.tool_text(), id)
+                    .map_err(|error| error.to_string())
+            },
+        )
+        .await
+    }
+
+    /// Run a host-reserved check through the same root gates, policy and work resources as Bash.
+    /// The caller owns the worker until it joins, including after cancellation.
+    pub async fn completion_check(
+        self: &Arc<Self>,
+        id: String,
+        command: String,
+        timeout_ms: u64,
+        read_only: bool,
+        cancel: CancellationToken,
+        settings: &crate::config::Settings,
+    ) -> Result<ShellOutcome, ShellCheckError> {
+        let call = ToolCall {
+            id,
+            name: "shell".into(),
+            arguments: serde_json::json!({"command":command,"timeout_ms":timeout_ms}).to_string(),
+        };
+        let process_pending = Arc::new(AtomicBool::new(false));
+        self.run_shell(
+            call,
+            Arguments {
+                command,
+                timeout_ms,
+            },
+            cancel,
+            &TaskTracker::new(),
+            &super::ToolOutput::default(),
+            settings,
+            Purpose::CompletionCheck {
+                read_only,
+                process_pending: process_pending.clone(),
+            },
+            |outcome, _, _| Ok(outcome),
+        )
+        .await
+        .map_err(|detail| ShellCheckError {
+            detail,
+            physical_end_confirmed: !process_pending.load(Ordering::Acquire),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_shell<T: Send + 'static>(
+        self: &Arc<Self>,
+        call: ToolCall,
+        args: Arguments,
+        cancel: CancellationToken,
+        tracker: &TaskTracker,
+        output: &super::ToolOutput,
+        settings: &crate::config::Settings,
+        purpose: Purpose,
+        finish: impl FnOnce(ShellOutcome, &super::ToolOutput, &str) -> Result<T, String>
+            + Send
+            + 'static,
+    ) -> Result<T, String> {
         if !self.toolbox.shell {
             return Err("Shell tool is disabled".into());
         }
-        let args: Arguments = serde_json::from_str(&call.arguments).map_err(|e| e.to_string())?;
         if !(1..=300_000).contains(&args.timeout_ms) {
             return Err("Shell timeout_ms must be between 1 and 300000".into());
         }
@@ -244,6 +375,9 @@ impl Registry {
             .map(|policy| policy.parsed_shell_effect(&parsed))
             .max()
             .unwrap_or(Effect::Deny);
+        if matches!(purpose, Purpose::CompletionCheck { .. }) && effect != Effect::Allow {
+            return Err("Completion check requires unconditional shell permission".into());
+        }
         if effect != Effect::Deny {
             self.shell_network_for(None)?;
         }
@@ -286,7 +420,7 @@ impl Registry {
             .spawn_blocking(move || {
                 let _entered = span.enter();
                 let _guards = guards;
-                let text = run(
+                let outcome = run(
                     registry,
                     &args,
                     &call,
@@ -295,12 +429,9 @@ impl Registry {
                     &output,
                     &limits,
                     &resources,
+                    purpose,
                 )?;
-                // Shell output starts with its status and is retained once. Replaying
-                // a shell call to retrieve a cursor would repeat its effects.
-                output
-                    .one_shot(&text, &call.id)
-                    .map_err(|error| error.to_string())
+                finish(outcome, &output, &call.id)
             })
             .await
             .map_err(|e| e.to_string())?
@@ -424,6 +555,7 @@ struct Mount<'a> {
     all(target_os = "macos", target_arch = "aarch64")
 ))]
 struct Filesystem<'a> {
+    check_ended: Option<Arc<AtomicBool>>,
     mounts: &'a [Mount<'a>],
     scratch: Option<&'a std::path::Path>,
     limits: &'a ShellSettings,
@@ -465,6 +597,160 @@ impl Filesystem<'_> {
     }
 }
 
+/// Verify the resource and toolchain ceilings required by a host check before admitting the work.
+pub fn qualify_check_resources(
+    settings: &crate::config::Settings,
+    policies: &[Policy],
+    roots: &[&std::path::Path],
+    read_only: bool,
+    staging: Option<&std::path::Path>,
+) -> Result<(), String> {
+    #[cfg(any(
+        all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ),
+        all(target_os = "macos", target_arch = "aarch64")
+    ))]
+    {
+        let resources = Arc::new(WorkResources::with_reporter(settings, |_| {}));
+        let parent = staging_parent(
+            &resources,
+            staging,
+            &settings.shell(),
+            policies.iter(),
+            roots.iter().copied(),
+            &CancellationToken::new(),
+        )?;
+        let in_memory = workspace::memory_filesystem(&parent).map_err(|error| error.to_string())?;
+        let limits = settings.shell().for_staging(in_memory);
+        let mut disk = 0;
+        let mut all_readable = true;
+        let mut workspace_writable = false;
+        for (index, root) in roots.iter().enumerate() {
+            let zone = if index == 0 {
+                crate::policy::Zone::Workspace
+            } else {
+                crate::policy::Zone::Outside
+            };
+            let permits = |action, path: &std::path::Path| {
+                policies
+                    .iter()
+                    .all(|policy| policy.blanket_allows_mount(action, path, zone))
+            };
+            let read = permits(Action::Read, root);
+            let write = !read_only && read && permits(Action::Write, root);
+            all_readable &= read;
+            workspace_writable |= index == 0 && write;
+            disk += limits.root_reservation(write);
+            let directory = cap_std::fs::Dir::open_ambient_dir(root, cap_std::ambient_authority())
+                .map_err(|error| error.to_string())?;
+            #[cfg(target_os = "linux")]
+            if limits.git
+                && permits(Action::Read, &root.join(".git"))
+                && git::is_checkout(&directory)
+            {
+                resources
+                    .retain_shell_storage(
+                        false,
+                        limits.stage_bytes.min(git::MAX_BYTES) * roots.len() as u64,
+                    )
+                    .map_err(|error| error.to_string())?;
+            }
+            drop(directory);
+        }
+        if all_readable && workspace_writable && !in_memory {
+            disk += limits.scratch_bytes;
+        }
+        let _reservation = resources.reserve(disk).map_err(|error| error.to_string())?;
+        // Staging needs a writable directory even for a read-only workspace.
+        tempfile::tempdir_in(parent)
+            .and_then(|dir| dir.close())
+            .map_err(|error| error.to_string())
+    }
+    #[cfg(not(any(
+        all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ),
+        all(target_os = "macos", target_arch = "aarch64")
+    )))]
+    {
+        let _ = (settings, policies, roots, read_only, staging);
+        preflight()
+    }
+}
+
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+impl ShellSettings {
+    fn for_staging(mut self, in_memory: bool) -> Self {
+        if in_memory {
+            const MEMORY_TREE_BYTES: u64 = 128 * 1024 * 1024;
+            self.stage_bytes = self.stage_bytes.min(MEMORY_TREE_BYTES);
+            self.scratch_bytes = self.scratch_bytes.min(MEMORY_TREE_BYTES);
+            self.file_bytes = self.file_bytes.min(MEMORY_TREE_BYTES);
+            self.tmp_bytes = self.tmp_bytes.min(64 * 1024 * 1024);
+        }
+        self
+    }
+
+    fn root_reservation(&self, write: bool) -> u64 {
+        if !write {
+            return self.stage_bytes;
+        }
+        self.stage_bytes
+            + self.scratch_bytes
+            + if cfg!(target_os = "linux") {
+                self.stage_bytes.min(512 * 1024 * 1024)
+            } else {
+                0
+            }
+    }
+}
+
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+fn staging_parent<'a>(
+    resources: &WorkResources,
+    staging: Option<&std::path::Path>,
+    limits: &ShellSettings,
+    policies: impl Iterator<Item = &'a Policy> + Clone,
+    roots: impl Iterator<Item = &'a std::path::Path> + Clone,
+    cancel: &CancellationToken,
+) -> Result<std::path::PathBuf, String> {
+    #[cfg(target_os = "macos")]
+    let _ = (limits, policies, roots, cancel);
+    resources.admit().map_err(|error| error.to_string())?;
+    let parent = staging
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(std::env::temp_dir);
+    #[cfg(target_os = "linux")]
+    let parent = resources
+        .staging_path()
+        .map_err(|error| error.to_string())?
+        .unwrap_or(&parent);
+    let parent = parent
+        .canonicalize()
+        .map_err(|error| resources.staging_error(error).to_string())?;
+    #[cfg(target_os = "linux")]
+    limits
+        .toolchains
+        .check(policies, roots, &parent, cancel)
+        .map_err(|error| error.to_string())?;
+    Ok(parent)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run(
     registry: Arc<Registry>,
@@ -475,7 +761,8 @@ fn run(
     output: &super::ToolOutput,
     limits: &ShellSettings,
     resources: &Arc<WorkResources>,
-) -> Result<String, String> {
+    purpose: Purpose,
+) -> Result<ShellOutcome, String> {
     #[cfg(any(
         all(
             target_os = "linux",
@@ -486,38 +773,16 @@ fn run(
     {
         recheck_shell(&admission, &args.command, approved_by)?;
         let network = registry.shell_network_for(admission.policy.as_ref())?;
-        resources.admit().map_err(|error| error.to_string())?;
-        let parent = registry
-            .shell_staging_directory
-            .clone()
-            .unwrap_or_else(std::env::temp_dir);
-        #[cfg(target_os = "linux")]
-        let parent = resources
-            .staging_path()
-            .map_err(|error| error.to_string())?
-            .unwrap_or(&parent);
-        let parent = parent
-            .canonicalize()
-            .map_err(|error| resources.staging_error(error).to_string())?;
-        #[cfg(target_os = "linux")]
-        limits
-            .toolchains
-            .check(
-                registry.policy.iter().chain(admission.policy.iter()),
-                registry.roots.iter().map(|root| root.path.as_path()),
-                &parent,
-                cancel,
-            )
-            .map_err(|error| error.to_string())?;
+        let parent = staging_parent(
+            resources,
+            registry.shell_staging_directory.as_deref(),
+            limits,
+            registry.policy.iter().chain(admission.policy.iter()),
+            registry.roots.iter().map(|root| root.path.as_path()),
+            cancel,
+        )?;
         let in_memory = workspace::memory_filesystem(&parent).map_err(|error| error.to_string())?;
-        let mut limits = limits.clone();
-        if in_memory {
-            const MEMORY_TREE_BYTES: u64 = 128 * 1024 * 1024;
-            limits.stage_bytes = limits.stage_bytes.min(MEMORY_TREE_BYTES);
-            limits.scratch_bytes = limits.scratch_bytes.min(MEMORY_TREE_BYTES);
-            limits.file_bytes = limits.file_bytes.min(MEMORY_TREE_BYTES);
-            limits.tmp_bytes = limits.tmp_bytes.min(64 * 1024 * 1024);
-        }
+        let limits = limits.clone().for_staging(in_memory);
         let limits = &limits;
         struct StagedRoot {
             snapshot: workspace::Snapshot,
@@ -546,19 +811,19 @@ fn run(
             };
             let read = permits_mount(Action::Read, &root.path);
             all_readable &= read;
-            let write = registry.toolbox.writes
+            let write = !matches!(
+                purpose,
+                Purpose::CompletionCheck {
+                    read_only: true,
+                    ..
+                }
+            ) && registry.toolbox.writes
                 && !admission.read_only
                 && read
                 && permits_mount(Action::Write, &root.path);
             // Reserve before creating the copy. A writable root has separate
             // limits for publishable and excluded files.
-            let disk = limits.stage_bytes
-                + if write { limits.scratch_bytes } else { 0 }
-                + if write && cfg!(target_os = "linux") {
-                    limits.stage_bytes.min(512 * 1024 * 1024)
-                } else {
-                    0
-                };
+            let disk = limits.root_reservation(write);
             let storage = resources.reserve(disk).map_err(|error| error.to_string())?;
             #[cfg(target_os = "linux")]
             let hash_for_git = limits.git
@@ -651,6 +916,8 @@ fn run(
             })
             .collect::<Vec<_>>();
         let filesystem = Filesystem {
+            check_ended: matches!(purpose, Purpose::CompletionCheck { .. })
+                .then(|| Arc::new(AtomicBool::new(false))),
             mounts: &mounts,
             scratch: scratch.as_ref().and_then(Scratch::path),
             limits,
@@ -660,7 +927,7 @@ fn run(
         drop(staging);
         #[cfg(target_os = "macos")]
         drop(admission);
-        let proxy = network
+        let mut proxy = network
             .then(|| {
                 proxy::Proxy::start(
                     registry.clone(),
@@ -676,6 +943,12 @@ fn run(
         let run = linux::run;
         #[cfg(target_os = "macos")]
         let run = macos::run;
+        if let Purpose::CompletionCheck {
+            process_pending, ..
+        } = &purpose
+        {
+            process_pending.store(true, Ordering::Release);
+        }
         let outcome = tracing::info_span!("argentic.shell.launch").in_scope(|| {
             run(
                 &args.command,
@@ -688,9 +961,30 @@ fn run(
                 || admission,
             )
         });
+        if let Purpose::CompletionCheck {
+            process_pending, ..
+        } = &purpose
+        {
+            if let Some(proxy) = proxy.as_mut() {
+                proxy.join().map_err(|error| error.to_string())?;
+            }
+            if filesystem
+                .check_ended
+                .as_ref()
+                .is_some_and(|ended| ended.load(Ordering::Acquire))
+            {
+                process_pending.store(false, Ordering::Release);
+            }
+        }
         drop(proxy);
         let _publication_span = tracing::info_span!("argentic.shell.publication").entered();
         let result = outcome.and_then(|mut outcome| {
+            if outcome.status.is_none() {
+                if !cancel.is_cancelled() {
+                    outcome.stderr.push_str("\nCHECK_TIMEOUT: Host completion-check time limit expired");
+                }
+                return Ok((outcome, None, Vec::new()));
+            }
             let publication =
                 tokio::runtime::Handle::current().block_on(registry.lock_dispatch(
                     call,
@@ -744,19 +1038,13 @@ fn run(
                 discarded += snapshot.notices.discarded();
                 snapshot.notices.write_to(&mut notices, index);
             }
-            if let Some(status_end) = outcome.find('\n') {
-                outcome.insert_str(status_end + 1, &notices);
-                if discarded != 0 {
-                    outcome.insert_str(
-                        status_end + 1,
-                        &format!(
-                            "Publication status: partial ({} applied, {discarded} discarded)\n",
-                            pending.len()
-                        ),
-                    );
-                }
+            outcome.notices.insert_str(0, &notices);
+            if discarded != 0 {
+                outcome.notices.insert_str(0, &format!(
+                    "Publication status: partial ({} applied, {discarded} discarded)\n", pending.len()
+                ));
             }
-            Ok((outcome, publication, pending))
+            Ok((outcome, Some(publication), pending))
         });
         let mut cleanup_errors = Vec::new();
         for staged in snapshots {
@@ -815,6 +1103,7 @@ fn run(
             output,
             limits,
             resources,
+            purpose,
         );
         preflight()?;
         unreachable!()
@@ -925,6 +1214,80 @@ mod dispatch_tests {
             .with_shell_network(ShellNetwork::Intercept)
             .with_authorizer(live.clone());
         (Arc::new(registry), live)
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_check_waiting_for_its_root_confirms_no_process_started() {
+        let root = tempfile::tempdir().unwrap();
+        let policy =
+            Policy::compile_rules(root.path(), None, Some(Preset::Workspace), None, &[]).unwrap();
+        let registry = Arc::new(
+            Registry::new(&[root.path().into()], policy, serde_json::json!(true))
+                .unwrap()
+                .with_shell()
+                .with_writes(),
+        );
+        let _gate = registry.root_gates[0].clone().write_owned().await;
+        let cancel = CancellationToken::new();
+        let settings = crate::config::Settings::default();
+        let check = registry.completion_check(
+            "check".into(),
+            "touch marker".into(),
+            30000,
+            false,
+            cancel.clone(),
+            &settings,
+        );
+        tokio::pin!(check);
+        tokio::select! {
+            biased;
+            result = &mut check => panic!("check did not wait for the gate: {result:?}"),
+            _ = tokio::task::yield_now() => {}
+        }
+        cancel.cancel();
+        let error = tokio::time::timeout(Duration::from_secs(1), check)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(error.physical_end_confirmed);
+        assert!(error.detail.contains("cancelled"));
+        assert!(!root.path().join("marker").exists());
+    }
+
+    #[tokio::test]
+    async fn completion_check_timeout_returns_streams_after_join_and_discards_writes() {
+        if let Err(reason) = preflight() {
+            assert_ne!(
+                std::env::var("ARGENTIC_REQUIRE_BWRAP").as_deref(),
+                Ok("1"),
+                "{reason}"
+            );
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let policy =
+            Policy::compile_rules(root.path(), None, Some(Preset::Workspace), None, &[]).unwrap();
+        let registry = Arc::new(
+            Registry::new(&[root.path().into()], policy, serde_json::json!(true))
+                .unwrap()
+                .with_shell()
+                .with_writes(),
+        );
+        let outcome = registry
+            .completion_check(
+                "check".into(),
+                "printf checking; printf pending > marker; sleep 60 & wait".into(),
+                1000,
+                false,
+                CancellationToken::new(),
+                &crate::config::Settings::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.exit_code(), None);
+        assert_eq!(outcome.stdout, "checking");
+        assert!(outcome.stderr.contains("CHECK_TIMEOUT"));
+        assert!(!root.path().join("marker").exists());
     }
 
     async fn shell_call(registry: Arc<Registry>, command: String) -> Result<Page, String> {

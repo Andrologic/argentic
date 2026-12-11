@@ -308,7 +308,7 @@ impl Fixture {
                         .await
                     })
                 }),
-                check: Arc::new(move |attempt, check, cancel| {
+                check: Arc::new(move |attempt, check, shell, cancel| {
                     let (host, pool, config, tasks) = (
                         check_host.clone(),
                         check_pool.clone(),
@@ -324,6 +324,7 @@ impl Fixture {
                             &attempt,
                             "project",
                             &check,
+                            shell,
                             &cancel,
                         )
                         .await

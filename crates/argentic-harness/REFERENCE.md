@@ -1095,7 +1095,19 @@ an explicit refusal as a filtered finish.
 
 The [Host's Argentic module](../argentic-core/assets/harnesses/argentic/module.json)
 declares native planning and reviewers and harness enforcement for delegation.
-`completionCheck` is unavailable in this adapter.
+For an agent with a `completionCheck`, the host requires a working shell
+sandbox and an unconditional shell grant for the declared command and its
+subcommands in both the agent and host policies. Before Start, the host
+verifies that the work's staging budget can cover the configured roots.
+The check runs in the same
+filtered workspace as the shell tool, under the work's resource limits,
+network policy and publication rules. The command has 30 seconds. The host
+returns up to 65,536 bytes of stdout and stderr combined, taking stdout first.
+
+A zero exit status accepts the submission. A failed check sends the status and
+output back to the same conversation. The first failure beyond `maxFailures`
+ends the work with `CHECK_FAILED`. When the check lists `choices`, only
+submissions selecting one of those choices run it.
 
 After a missing required submission, Argentic forces the result tool by name
 by default. If the provider rejects the named choice, Argentic retries with

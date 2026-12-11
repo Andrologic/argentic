@@ -7,7 +7,11 @@ use std::{
     os::fd::{AsRawFd, FromRawFd, RawFd},
     os::unix::process::CommandExt,
     path::Path,
-    process::{Child, Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -95,6 +99,7 @@ fn close_namespace(process: &File) -> io::Result<()> {
 pub(in crate::tools::shell) struct Sandbox {
     pub(in crate::tools::shell) supervisor: Child,
     namespace: Option<File>,
+    check_ended: Option<Arc<AtomicBool>>,
     leaf: Option<Leaf>,
 }
 
@@ -109,8 +114,20 @@ impl Sandbox {
         }
     }
 
-    pub(in crate::tools::shell) fn namespace_dead(&self) -> io::Result<bool> {
-        self.namespace.as_ref().map_or(Ok(false), poll_dead)
+    pub(in crate::tools::shell) fn exited_status(&mut self) -> io::Result<Option<ExitStatus>> {
+        if let Some(status) = self.supervisor.try_wait()? {
+            if self.namespace.as_ref().map_or(Ok(false), poll_dead)? {
+                self.confirm_check_end();
+                return Ok(Some(status));
+            }
+        }
+        Ok(None)
+    }
+
+    fn confirm_check_end(&self) {
+        if let Some(ended) = &self.check_ended {
+            ended.store(true, Ordering::Release);
+        }
     }
 
     pub(in crate::tools::shell) fn close(&mut self) -> io::Result<()> {
@@ -134,6 +151,9 @@ impl Sandbox {
         }
         errors.extend(self.supervisor.wait().err());
         if errors.is_empty() {
+            if self.namespace.is_some() {
+                self.confirm_check_end();
+            }
             Ok(())
         } else {
             Err(io::Error::other(
@@ -485,6 +505,7 @@ pub(in crate::tools::shell) fn launch<Guard>(
     let mut sandbox = Sandbox {
         supervisor,
         namespace: None,
+        check_ended: filesystem.check_ended.clone(),
         leaf,
     };
     drop(relay);
@@ -546,7 +567,9 @@ mod tests {
 
     #[test]
     fn close_reaps_supervisor_even_when_namespace_signal_fails() {
+        let ended = Arc::new(AtomicBool::new(false));
         let mut sandbox = Sandbox {
+            check_ended: Some(ended.clone()),
             supervisor: Command::new("/bin/sleep")
                 .arg("120")
                 .process_group(0)
@@ -562,6 +585,7 @@ mod tests {
             sandbox.supervisor.wait().unwrap();
         }
         assert!(close.is_err());
+        assert!(!ended.load(Ordering::Acquire));
         assert!(reaped);
     }
 }

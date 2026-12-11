@@ -1226,6 +1226,42 @@ fn sandbox_present() -> bool {
     all(target_os = "macos", target_arch = "aarch64")
 ))]
 #[tokio::test]
+async fn completion_check_retains_physical_end_on_staging_budget_error() {
+    if !sandbox_present() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let registry = Arc::new(registry(root.path(), Some(Preset::Workspace), &[]).with_shell());
+    let settings = argentic_harness::config::Settings::resolve(
+        &json!({"shellStageMiB": 1}),
+        &json!({}),
+        &json!({}),
+    )
+    .unwrap();
+    let error = registry
+        .completion_check(
+            "check".into(),
+            "printf '%1100000s' x > marker".into(),
+            30000,
+            false,
+            CancellationToken::new(),
+            &settings,
+        )
+        .await
+        .unwrap_err();
+    assert!(error.detail.contains("byte budget exceeded"), "{error:?}");
+    assert!(error.physical_end_confirmed, "{error:?}");
+    assert!(!root.path().join("marker").exists());
+}
+
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+#[tokio::test]
 async fn shell_cleans_restrictive_staging_directories_after_failure() {
     if !sandbox_present() {
         return;

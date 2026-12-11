@@ -30,7 +30,7 @@ use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
 #[derive(Clone)]
-pub(super) struct Port(Arc<PortState>);
+pub(super) struct Port(Arc<PortState>, Option<Arc<super::CompletionShell>>);
 
 struct PortState {
     events: WorkEventSink030,
@@ -54,6 +54,10 @@ struct PendingSteer {
 }
 
 impl Port {
+    pub(super) fn set_completion_shell(&mut self, shell: super::CompletionShell) {
+        self.1 = Some(Arc::new(shell));
+    }
+
     pub(super) fn usage_journal(&self) -> &UsageJournal {
         &self.0.usage
     }
@@ -80,20 +84,23 @@ impl Port {
         credential: Option<String>,
         usage: Arc<UsageJournal>,
     ) -> Self {
-        Self(Arc::new(PortState {
-            events,
-            usage,
-            attempt: work.attempt.clone(),
-            tasks: work.tasks.clone(),
-            inbox: Mutex::new(inbox),
-            plan_lock: work.plan_lock.clone(),
-            approvals,
-            delivery: Mutex::default(),
-            controller_ended: AtomicBool::new(false),
-            sources,
-            sequence: AtomicU64::new(0),
-            credential,
-        }))
+        Self(
+            Arc::new(PortState {
+                events,
+                usage,
+                attempt: work.attempt.clone(),
+                tasks: work.tasks.clone(),
+                inbox: Mutex::new(inbox),
+                plan_lock: work.plan_lock.clone(),
+                approvals,
+                delivery: Mutex::default(),
+                controller_ended: AtomicBool::new(false),
+                sources,
+                sequence: AtomicU64::new(0),
+                credential,
+            }),
+            None,
+        )
     }
 }
 
@@ -571,7 +578,7 @@ impl WorkPort for Port {
         let receipt = self
             .0
             .events
-            .emit(event, cancel)
+            .emit_with_shell(event, cancel, self.1.clone())
             .await
             .map_err(port_error)?;
         let receipt: Value = argentic_core::durable_json::value(&receipt.receipt_json)

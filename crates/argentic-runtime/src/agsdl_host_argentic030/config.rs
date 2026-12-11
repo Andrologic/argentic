@@ -427,7 +427,7 @@ impl ArgenticConfig030 {
         Ok(format!("sha256:{:x}", Sha256::digest(bytes)))
     }
 
-    fn settings(&self, settings: &Value, pointer: &str) -> Result<Settings> {
+    pub(super) fn settings(&self, settings: &Value, pointer: &str) -> Result<Settings> {
         if settings.get("recoverTextualToolCalls").is_some() {
             return Err(failure(
                 "HARNESS_SETTINGS",

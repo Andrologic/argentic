@@ -15,8 +15,8 @@ pub use shell::mcp as linux_mcp;
 pub(crate) use shell::LinuxToolchains;
 pub use shell::{preflight as shell_preflight, preflight_network as shell_network_preflight};
 pub use shell::{
-    shell_network_allowed, shell_read_conflict, ShellNetwork, ShellReadConflict,
-    SHELL_NETWORK_PATTERN,
+    qualify_check_resources, shell_network_allowed, shell_read_conflict, ShellCheckError,
+    ShellNetwork, ShellOutcome, ShellReadConflict, SHELL_NETWORK_PATTERN,
 };
 
 mod confined;

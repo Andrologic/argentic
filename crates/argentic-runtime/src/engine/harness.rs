@@ -69,6 +69,19 @@ pub trait HarnessAdapter030: Send + Sync {
         Ok(())
     }
 
+    /// Qualify capabilities that depend on the resolved workspace and host policy before Start.
+    fn qualify_workspace(
+        &self,
+        _document: &Value,
+        _workspace: &std::path::Path,
+        _private: &std::path::Path,
+        _ceiling: &crate::permissions::RequestedPermissions,
+        _read_only: bool,
+        _observation: &mut HarnessObservation030,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     /// Create one executor for the run. Provider work begins in AgentExecutor030::run.
     fn executor(&self, context: AgentExecutorContext030<'_>) -> Result<Arc<dyn AgentExecutor030>>;
 
