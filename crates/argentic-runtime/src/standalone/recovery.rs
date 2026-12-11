@@ -63,7 +63,7 @@ impl Host {
     }
 }
 
-// Called inside the same immediate transaction that will transfer ownership.
+// Called inside the same transaction that will transfer ownership.
 // Every Argentic handoff shares the run allowance. Only a single serial instance
 // can prove that its last idle snapshot covers every request.
 async fn approval_checkpoint(
