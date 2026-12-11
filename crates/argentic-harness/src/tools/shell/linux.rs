@@ -241,8 +241,8 @@ fn run_inner<Guard>(
         }
     }
     if filesystem.check_ended.is_some() {
-        out.finish(&mut stdout)?;
-        err.finish(&mut stderr)?;
+        out.finish(&mut stdout, interrupted)?;
+        err.finish(&mut stderr, interrupted)?;
     } else {
         out.pump(&mut stdout)?;
         err.pump(&mut stderr)?;
