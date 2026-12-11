@@ -321,7 +321,7 @@ pub(crate) fn spawn_supervisor030(
         tasks,
         owner,
         executors,
-        BTreeMap::new(),
+        None,
         supports_hold,
     );
     Ok(())
@@ -361,9 +361,9 @@ pub(crate) fn spawn_recovered_supervisors030(
             pool.clone(),
             config.clone(),
             tasks.clone(),
-            adoption.owner,
+            adoption.owner.clone(),
             executors,
-            adoption.approvals,
+            Some(adoption),
             supports_hold,
         );
     }
@@ -399,7 +399,7 @@ fn launch_supervisor(
     tasks: StreamTasks,
     owner: EngineOwner,
     executors: Executors030,
-    approvals: BTreeMap<String, String>,
+    adoption: Option<flow::recovery::Adoption>,
     supports_operator_hold: bool,
 ) {
     handle.supports_operator_hold = supports_operator_hold;
@@ -418,7 +418,7 @@ fn launch_supervisor(
             &executors,
             receiver,
             &task_cancel,
-            approvals,
+            adoption,
         )
         .await;
         if let Err(error) = &outcome {

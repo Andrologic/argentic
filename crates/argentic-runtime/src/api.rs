@@ -1,6 +1,7 @@
 //! Host operations over one engine. Ownership, leases and registries stay private.
 #![deny(missing_docs)]
 
+mod call_recovery;
 mod compilation;
 mod error;
 mod human;

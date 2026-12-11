@@ -959,7 +959,7 @@ async fn native_timeline(
                 })
             })
         }),
-        BTreeMap::new(),
+        None,
     );
     let checkpoint = scenario
         .timeline
@@ -1510,7 +1510,7 @@ async fn replay_after_restart(
                             &f.host.start_lease().await?,
                             &f.pool,
                             &serde_json::from_str(&capture)?,
-                            None,
+                            flow::recovery::Profile::Standalone(None),
                             async |_, _, _, _| Ok(Some(())),
                         )
                         .await?

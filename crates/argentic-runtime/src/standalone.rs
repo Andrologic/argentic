@@ -1026,7 +1026,7 @@ impl Host {
                 &lease,
                 &self.pool,
                 &capture,
-                self.context.max_active_work_per_run,
+                recovery::Profile::Standalone(self.context.max_active_work_per_run),
                 async |db, owner, state, approvals| {
                     self.prepare_restart_executors(db, &capture, owner, state, approvals)
                         .await

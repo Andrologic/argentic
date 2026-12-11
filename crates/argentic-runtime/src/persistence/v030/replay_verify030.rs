@@ -442,6 +442,26 @@ pub(crate) async fn restart_history_matches(
     }
 }
 
+pub(crate) async fn verify_recovered_call(
+    db: &mut SqliteConnection,
+    id: &FlowIdentity030,
+) -> crate::persistence::Result<()> {
+    verify(db, &id.system_start_id, &id.flow_invocation_id, true)
+        .await
+        .map(|_| ())
+        .map_err(|error| {
+            crate::persistence::failure(
+                if error.field == "database" {
+                    "STORAGE"
+                } else {
+                    "CORRELATION"
+                },
+                "recovery",
+                "The recovered Call journal diverged",
+            )
+        })
+}
+
 async fn verify(
     db: &mut SqliteConnection,
     system: &str,

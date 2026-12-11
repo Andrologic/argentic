@@ -299,6 +299,7 @@ struct NativeDriver030<'a> {
         BoxFuture<'a, (String, Result<Option<crate::engine::calls::JoinedCall030>>)>,
     >,
     joined_calls: BTreeMap<String, crate::engine::calls::JoinedCall030>,
+    call_route: Option<flow::recovery::CallRoute>,
     steer_delivery: SteerDeliveryPort030,
     steering: FuturesUnordered<BoxFuture<'a, (String, Result<bool>)>>,
     in_flight: BTreeSet<String>,
@@ -823,13 +824,19 @@ impl EffectDriver030 for NativeDriver030<'_> {
     }
     fn source_owner<'a>(
         &'a self,
-        _reference: &PrepareRef030,
+        reference: &PrepareRef030,
         producer: &Producer030,
     ) -> SourceOwnership030<'a> {
         // A compose owns the selected route, but its body's actual producer
         // owns the physical work. Never substitute the wrapper's activation.
         if let Some(joined) = self.joined_calls.get(&producer.activation_id) {
             SourceOwnership030::Call(joined)
+        } else if let Some(proof) = self
+            .call_route
+            .as_ref()
+            .filter(|proof| proof.reference() == reference)
+        {
+            SourceOwnership030::RecoveredCall(proof)
         } else if let Some(joined) = self.joined.get(&producer.activation_id) {
             SourceOwnership030::Agent(joined)
         } else if producer.kind == "join" {
@@ -853,7 +860,7 @@ pub(super) async fn supervise030(
     executors: &Executors030,
     wake: watch::Receiver<u64>,
     cancel: &CancellationToken,
-    approvals: BTreeMap<String, String>,
+    adoption: Option<flow::recovery::Adoption>,
 ) -> Result<()> {
     let event_app = app.clone();
     let (event_pool, event_config, event_tasks) = (pool.clone(), config.clone(), tasks.clone());
@@ -878,7 +885,7 @@ pub(super) async fn supervise030(
         cancel,
         emitter,
         None,
-        approvals,
+        adoption,
     )
     .await
 }
@@ -898,18 +905,7 @@ pub(crate) async fn supervise_with_emitter030(
     emitter: Arc<dyn Fn(String) -> EventEmitter030 + Send + Sync>,
 ) -> Result<()> {
     supervise_with_steer_port030(
-        app,
-        host,
-        pool,
-        config,
-        tasks,
-        owner,
-        executors,
-        wake,
-        cancel,
-        emitter,
-        None,
-        BTreeMap::new(),
+        app, host, pool, config, tasks, owner, executors, wake, cancel, emitter, None, None,
     )
     .await
 }
@@ -927,8 +923,13 @@ pub(crate) async fn supervise_with_steer_port030(
     cancel: &CancellationToken,
     emitter: Arc<dyn Fn(String) -> EventEmitter030 + Send + Sync>,
     steer_port: Option<SteerDeliveryPort030>,
-    approvals: BTreeMap<String, String>,
+    adoption: Option<flow::recovery::Adoption>,
 ) -> Result<()> {
+    let (approvals, call_route) = match adoption {
+        Some(adoption) if adoption.owner == *owner => (adoption.approvals, adoption.call_route),
+        Some(_) => return Err(failure("CORRELATION", "runtime", "Recovered owner differs")),
+        None => Default::default(),
+    };
     let mut driver = NativeDriver030 {
         app,
         emitter,
@@ -946,6 +947,7 @@ pub(crate) async fn supervise_with_steer_port030(
         calls: BTreeMap::new(),
         call_joins: FuturesUnordered::new(),
         joined_calls: BTreeMap::new(),
+        call_route,
         steer_delivery: steer_port
             .unwrap_or_else(|| native_steer_port030(app.cloned(), pool.clone())),
         steering: FuturesUnordered::new(),
