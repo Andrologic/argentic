@@ -48,6 +48,22 @@ def display(models):
                 print(f"| {case} | {len(pairs)} | {counts[0]} | {counts[1]} |")
 
 
+def campaign_identity(header, runner, source):
+    settings = {key: value for key, value in header.items() if key != "binaries_sha256"}
+    binary = header.get("binaries_sha256", {}).get(runner)
+    required = ("revision", "model", "protocol", "bench_sha256", "fixtures_sha256",
+                "chat_bridge_sha256", "context", "turns", "timeout", "output_tokens",
+                "upstream_kind", "relay_mode")
+    # An explicit null records a disabled option. A missing key says nothing.
+    options = ("reasoning_effort", "reasoning_replay", "argentic_chat_options")
+    if (binary and (settings.get("environment") or settings.get("platform"))
+            and all(settings.get(key) for key in required)
+            and all(key in settings for key in options)):
+        return settings, binary
+    # Summarize legacy data within one section and runner only.
+    return (source, runner), binary
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("jsonl", nargs="+", type=Path)
@@ -72,12 +88,7 @@ def main():
                 model, runner = row["model"], row["runner"]
                 if header.get("model", model) != model:
                     parser.error(f"{path}: result model differs from campaign header")
-                # Legacy files can be summarized alone. Without provenance we
-                # cannot establish that two sets of repetitions are comparable.
-                shared = {k: v for k, v in header.items() if k not in ("binaries_sha256", "environment", "platform")}
-                if not all(shared.get(k) for k in ("revision", "protocol", "bench_sha256", "fixtures_sha256")):
-                    shared = source
-                binary = header.get("binaries_sha256", {}).get(runner) or source
+                shared, binary = campaign_identity(header, runner, source)
                 if settings.setdefault(model, shared) != shared:
                     parser.error(f"{path}: incompatible campaign settings for {model}")
                 if binaries.setdefault((model, runner), binary) != binary:
