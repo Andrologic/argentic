@@ -100,15 +100,18 @@ pub(crate) async fn adopt<T>(
     let admission = host.run_admission_lock(&id.system_start_id);
     let _gate = admission.lock().await;
     lease.ensure_live()?;
-    // Serialize the candidate once, before taking SQLite's writer lock.
-    // Both comparisons below use the same bytes and still run under the lock.
+    // Both comparisons use the same bytes in the ownership transaction.
     let capture_json = serde_json::to_string(capture)?;
     let capture_sha256 = crate::source::sha256(capture_json.as_bytes());
     let mut db = pool.acquire().await?;
     sqlx::query("PRAGMA synchronous=FULL")
         .execute(&mut *db)
         .await?;
-    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    // Startup holds engine.lock and hasn't launched supervisors yet. Keep
+    // eligibility, replay and transfer in one snapshot, but let SQLite acquire
+    // the WAL writer only on the first INSERT. If another connection commits
+    // meanwhile, upgrading the stale snapshot fails before any owner changes.
+    let mut tx = db.begin().await?;
     let old: Option<(String, String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT o.owner_epoch,o.generation,r.state_json {CANDIDATES}
              AND o.system_id=? AND o.invocation_id=? AND o.snapshot_id=? AND o.capture_epoch=?

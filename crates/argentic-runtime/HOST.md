@@ -1425,9 +1425,13 @@ Before transferring ownership, the host checks each activation's admission,
 permissions, settled handoff and accepted result with joined descendants.
 In the same transaction, it replays the flow and all retained work decisions,
 including earlier activations whose conversation payloads have been retired.
-A missing journal or a divergent receipt prevents adoption. Replaying a long
-history can extend the time the host holds the SQLite write lock. Pending
-human clock tickets are reconciled separately after the transfer.
+A missing journal or a divergent receipt prevents adoption. A long history
+can delay readiness. The host holds the exclusive host lock throughout
+startup, but defers acquiring the SQLite writer until the first ownership
+change. If another connection commits during replay, SQLite refuses to
+promote the stale snapshot. Opening fails with `STORAGE` and that run keeps
+its previous owner. Pending human clock tickets are reconciled separately
+after the transfer.
 Each work must have ended before the next started. Only native approval waiters
 may still be active. The host checks the Argentic configuration and provider
 credential, then restores the latest conversation, remaining wire requests
@@ -1446,6 +1450,37 @@ captured before the approved policy digest was recorded also interrupt. The
 published `restart-resumes-run` scenario requires live Call resumption and is
 skipped. The [subprocess regression](tests/host_restart.rs) covers native flow
 approvals. A graceful shutdown still issues Stop.
+
+#### Restart cost
+
+On a shared Linux ARM64 host, loading captures individually reduced median
+peak RSS at readiness from 83,668 to 65,244 KiB. This compared the debug
+build at `24f3e2d` with the capture-loading change alone, alternating three
+opens each. The fixture started 24 one-day approvals on the same 0.4 document
+with a 256 KiB text resource (12,861,672 bytes of Start captures in total).
+Each open used a fresh copy of the killed host's database and adopted all
+24 runs. Peak RSS came from `VmHWM` at the stdio ready message.
+
+A separate experiment varied the number of completed Argentic activations
+on one named instance before a one-day approval. Each activation submitted
+one result through a simulated Chat Completions server. The host was killed
+at the approval. Both transaction modes used the same saved databases and
+loaded captures individually.
+
+| Activations | Longest writer hold, immediate | Longest writer hold, deferred | Time to ready, immediate | Time to ready, deferred |
+|---:|---:|---:|---:|---:|
+| 1 | 117 ms | 39 ms | 260 ms | 307 ms |
+| 8 | 277 ms | 43 ms | 365 ms | 429 ms |
+| 32 | 1,193 ms | 36 ms | 1,328 ms | 1,167 ms |
+
+Each cell is the median of three fresh opens with `--resume-after-restart`.
+Separate traced opens measured the longest exclusive lock interval on byte
+120 of `engine.sqlite-shm` up to readiness using `strace -f -ttt -y -e trace=fcntl`.
+Untraced opens measured process launch to ready. Tracing adds overhead and
+machine load varied. These debug measurements illustrate writer occupancy.
+They do not predict production latency. Replay still processes the full history.
+
+#### Stop recovery
 
 A durable whole-run Stop survives restart in editions with the 0.4 flow
 model. On open, the host rechecks Starts that never crossed the executor

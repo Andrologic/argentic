@@ -23,9 +23,7 @@ fn recovered(system: &str) -> (Adoption, Executors030) {
     )
 }
 
-#[tokio::test]
-async fn failed_clock_preparation_fences_adoption_and_removes_reservation() {
-    let f = Fixture::new(&WAIT.replace("agsdl-0.3.0", argentic_core::AGSDL_040));
+async fn crashed_approval(f: &Fixture) -> (Host, String) {
     let mut host = f.open().await.unwrap();
     let runtime = host.engine.flow030();
     let pass = runtime.install_operator_test_hook("supervisor.pass");
@@ -36,6 +34,69 @@ async fn failed_clock_preparation_fences_adoption_and_removes_reservation() {
         .unwrap();
     runtime.supervisors.crash_operator_fixture(system).await;
     host.engine = Engine::new_wal();
+    (host, system.clone())
+}
+
+#[tokio::test]
+async fn restart_allows_writes_during_preparation_but_cannot_adopt_a_stale_snapshot() {
+    use crate::engine::flow::recovery;
+    let f = Fixture::new(&WAIT.replace("agsdl-0.3.0", argentic_core::AGSDL_040));
+    let (host, system) = crashed_approval(&f).await;
+    let rowid = recovery::candidate_rowids(&host.pool).await.unwrap()[0];
+    let capture = recovery::candidate(&host.pool, rowid)
+        .await
+        .unwrap()
+        .unwrap();
+    let lease = host.engine.start_lease().await.unwrap();
+    let mut writer = host.pool.acquire().await.unwrap();
+    sqlx::query("PRAGMA busy_timeout=0")
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+    sqlx::query("CREATE TABLE concurrent_write (value INTEGER)")
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+    let error = recovery::adopt(
+        &host.engine,
+        &lease,
+        &host.pool,
+        &capture,
+        None,
+        async |_, _, _, _| {
+            // A second connection can commit while the first is replaying.
+            sqlx::query("INSERT INTO concurrent_write VALUES (1)")
+                .execute(&mut *writer)
+                .await
+                .unwrap();
+            Ok(Some(()))
+        },
+    )
+    .await
+    .err()
+    .unwrap();
+    assert_eq!(error.code, "STORAGE");
+    let counts: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM concurrent_write),
+                (SELECT count(*) FROM engine_flow030_previous_owners)",
+    )
+    .fetch_one(&mut *writer)
+    .await
+    .unwrap();
+    assert_eq!(counts, (1, 0));
+    assert!(!host
+        .engine
+        .flow030()
+        .supervisors
+        .is_registered(&system)
+        .unwrap());
+}
+
+#[tokio::test]
+async fn failed_clock_preparation_fences_adoption_and_removes_reservation() {
+    let f = Fixture::new(&WAIT.replace("agsdl-0.3.0", argentic_core::AGSDL_040));
+    let (host, system) = crashed_approval(&f).await;
+    let system = &system;
 
     // Broker attachment writes the clock after the owner transfer committed.
     sqlx::query("CREATE TRIGGER reject_clock BEFORE INSERT ON engine_flow030_clock BEGIN SELECT RAISE(ABORT, 'clock write refused'); END")
