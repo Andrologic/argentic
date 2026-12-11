@@ -25,7 +25,12 @@ struct Process {
 
 impl Process {
     async fn open(root: &Path, policy: &[u8], resume: bool) -> Self {
+        Self::open_with_env(root, policy, resume, &[]).await
+    }
+
+    async fn open_with_env(root: &Path, policy: &[u8], resume: bool, env: &[(&str, &str)]) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_argentic-host"));
+        command.envs(env.iter().copied());
         command.args([
             "--stop-on-exit",
             "--approve-policy",
@@ -406,6 +411,23 @@ fn agent_fixture(server: &mock_chat::Server, limit: u32) -> tempfile::TempDir {
     temp
 }
 
+fn multi_fixture(server: &mock_chat::Server, limit: u32, shared: bool) -> tempfile::TempDir {
+    let temp = agent_fixture(server, limit);
+    let path = temp.path().join("source.json");
+    let mut doc: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let steps = &mut doc["flow"]["steps"];
+    steps["first"]["next"] = json!("middle");
+    steps["middle"] = json!({"type":"agent","agent":"worker","instance":"alpha",
+        "prompt":"Middle mission","next":"review"});
+    if shared {
+        for step in steps.as_object_mut().unwrap().values_mut() {
+            step.as_object_mut().unwrap().remove("instance");
+        }
+    }
+    std::fs::write(path, doc.to_string()).unwrap();
+    temp
+}
+
 fn submit(request: mock_chat::Request, result: &str) {
     let stream = mock_chat::Request::tool_response(
         "agsdl_submit_result",
@@ -509,6 +531,215 @@ async fn restart_restores_argentic_conversation_once_and_preserves_wire_budget()
         )
         .await;
         assert!(replay.ok, "{replay:?}");
+    }
+}
+
+#[tokio::test]
+async fn restart_after_multiple_works_restores_only_the_latest_cumulative_checkpoint() {
+    for (shared, limit) in [(true, 5), (false, 4)] {
+        let mut server = mock_chat::Server::start().await;
+        let temp = multi_fixture(&server, limit, shared);
+        let root = temp.path();
+        std::fs::write(root.join("workspace/memo.txt"), "Memo from first work").unwrap();
+        let mut before = Process::open(root, POLICY, true).await;
+        let (identity, scope) = start(&mut before).await;
+        server.next().await.tool("read", json!({"path":"memo.txt"}));
+        submit(server.next().await, "First result");
+        submit(server.next_for("middle work").await, "Middle result");
+        let request = before.approval(&scope, None).await;
+        before.child.kill().await.unwrap();
+
+        let database = root.join("data/engine.sqlite");
+        let budget = checkpoint_budget(&database).await;
+        assert_eq!(budget["remaining"], limit - 3);
+        let mut after = Process::open(root, POLICY, true).await;
+        assert_eq!(after.approval(&scope, None).await["id"], request["id"]);
+        after.result(answer(&scope, &request, "resume")).await;
+        for index in 4..=limit {
+            let next = server.next_for("resumed work").await;
+            let messages = next.body["messages"].to_string();
+            for marker in [
+                "Review this",
+                "Memo from first work",
+                "Middle mission",
+                "Second mission",
+            ] {
+                assert_eq!(messages.matches(marker).count(), 1, "{messages}");
+            }
+            assert_eq!(
+                messages.matches("Result accepted.").count(),
+                (index - 2) as usize
+            );
+            submit(next, "Resumed result");
+        }
+        tokio::select! {
+            _ = server.receive() => panic!("request beyond the run limit"),
+            result = verdict(&mut after, &scope, &identity) => {
+                assert_eq!(result, if limit == 5 { "succeeded" } else { "failed" });
+            }
+        }
+        let final_budget = checkpoint_budget(&database).await;
+        assert_eq!(final_budget["remaining"], 0);
+        assert_eq!(
+            final_budget["chargedTokens"],
+            budget["chargedTokens"].as_u64().unwrap() + 17 * u64::from(limit - 3)
+        );
+        after.result(json!({"op":"quit","approved":[]})).await;
+        assert!(after.child.wait().await.unwrap().success());
+        let replay = verify_path030(
+            &database,
+            identity["systemStartId"].as_str().unwrap(),
+            identity["flowInvocationId"].as_str().unwrap(),
+        )
+        .await;
+        assert!(replay.ok, "{replay:?}");
+    }
+}
+
+#[tokio::test]
+async fn restart_accepts_successive_works_from_two_verified_owners() {
+    let mut server = mock_chat::Server::start().await;
+    let temp = agent_fixture(&server, 3);
+    let root = temp.path();
+    let path = root.join("source.json");
+    let mut doc: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let steps = &mut doc["flow"]["steps"];
+    steps["second"]["next"] = json!("reviewAgain");
+    steps["reviewAgain"] = steps["review"].clone();
+    steps["reviewAgain"]["next"]["yes"] = json!("third");
+    std::fs::write(path, doc.to_string()).unwrap();
+
+    let mut host = Process::open(root, POLICY, true).await;
+    let (identity, scope) = start(&mut host).await;
+    for answer_id in ["first", "second"] {
+        submit(server.next().await, answer_id);
+        let request = host.approval(&scope, None).await;
+        host.child.kill().await.unwrap();
+        if answer_id == "first" {
+            // The previous release could already resume one work with a budget.
+            let mut db = SqliteConnection::connect_with(
+                &SqliteConnectOptions::new().filename(root.join("data/engine.sqlite")),
+            )
+            .await
+            .unwrap();
+            let changed = sqlx::query(
+                "UPDATE engine_argentic_session_checkpoints SET history=CAST(json_remove(CAST(history AS TEXT),'$.restartDigest') AS BLOB)"
+            ).execute(&mut db).await.unwrap();
+            assert_eq!(changed.rows_affected(), 1);
+        }
+        host = Process::open(root, POLICY, true).await;
+        host.result(answer(&scope, &request, answer_id)).await;
+    }
+    let final_request = server.next().await;
+    let history = final_request.body["messages"].to_string();
+    for marker in ["Review this", "Second mission", "Third mission"] {
+        assert_eq!(history.matches(marker).count(), 1, "{history}");
+    }
+    submit(final_request, "last");
+    assert_eq!(verdict(&mut host, &scope, &identity).await, "succeeded");
+    let budget = checkpoint_budget(&root.join("data/engine.sqlite")).await;
+    assert_eq!(
+        budget,
+        json!({"limit":3, "remaining":0, "chargedTokens":51})
+    );
+}
+
+#[tokio::test]
+async fn restart_checks_the_effective_permissions_and_credential_before_transfer() {
+    const KEY: &str = "ARGENTIC_RESTART_TEST_CREDENTIAL";
+    for rotate_key in [true, false] {
+        let mut server = mock_chat::Server::start().await;
+        let temp = multi_fixture(&server, 4, false);
+        let root = temp.path();
+        let mut config = mock_chat::config(&server.base_url, Some(KEY));
+        config["maxRunProviderRequests"] = json!(4);
+        std::fs::write(root.join("argentic.json"), config.to_string()).unwrap();
+        let mut before = Process::open_with_env(root, POLICY, true, &[(KEY, "fixture")]).await;
+        let (identity, scope) = start(&mut before).await;
+        submit(server.next().await, "First result");
+        submit(server.next().await, "Middle result");
+        before.approval(&scope, None).await;
+        before.child.kill().await.unwrap();
+
+        let env = if rotate_key {
+            vec![(KEY, "rotated")]
+        } else {
+            vec![(KEY, "fixture"), ("HOME", root.to_str().unwrap())]
+        };
+        let mut after = Process::open_with_env(root, POLICY, true, &env).await;
+        assert_eq!(verdict(&mut after, &scope, &identity).await, "interrupted");
+        assert!(!server.has_pending_request());
+        let mut db = SqliteConnection::connect_with(
+            &SqliteConnectOptions::new().filename(root.join("data/engine.sqlite")),
+        )
+        .await
+        .unwrap();
+        let transfers: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM engine_flow030_previous_owners")
+                .fetch_one(&mut db)
+                .await
+                .unwrap();
+        assert_eq!(transfers, 0);
+    }
+}
+
+#[tokio::test]
+async fn incompatible_argentic_history_interrupts_before_owner_transfer() {
+    for (case, mutation) in [
+        ("other instance", None),
+        ("missing predecessor", Some(
+            "DELETE FROM engine_argentic_session_checkpoints WHERE length(history)=0")),
+        ("different owner", Some(
+            "UPDATE engine_argentic_session_checkpoints SET owner_epoch='other' WHERE length(history)=0")),
+        ("unjoined predecessor", Some(
+            "UPDATE engine_flow030_events SET event_json=json_set(event_json,'$.kind.WorkResult.physical.descendants_joined',0)
+             WHERE event_json ->> '$.kind.WorkResult.work.activationId' IN
+               (SELECT activation_id FROM engine_argentic_session_checkpoints WHERE length(history)=0)")),
+        ("overlapping starts", Some(
+            "UPDATE engine_flow030_outbox SET effect_json=json_set(effect_json,'$.revision','1')
+             WHERE effect_json ->> '$.kind.step[0]'='middle'")),
+        ("unconfirmed MCP effect", Some(
+            "INSERT INTO engine_flow030_agent_mcp_http_intents
+             SELECT system_id,invocation_id,activation_id,'pending' FROM engine_argentic_session_checkpoints WHERE length(history)=0")),
+        ("reset budget", Some(
+            "UPDATE engine_argentic_session_checkpoints SET history=CAST(json_set(CAST(history AS TEXT),'$.runBudget.remaining',4) AS BLOB)
+             WHERE length(history)>0")),
+        ("missing history", Some(
+            "UPDATE engine_argentic_session_checkpoints SET history=CAST(json_set(CAST(history AS TEXT),'$.messages',json('[]')) AS BLOB)
+             WHERE length(history)>0")),
+        ("legacy cumulative checkpoint", Some(
+            "UPDATE engine_argentic_session_checkpoints SET history=CAST(json_remove(CAST(history AS TEXT),'$.restartDigest') AS BLOB)
+             WHERE length(history)>0")),
+    ] {
+        let mut server = mock_chat::Server::start().await;
+        let temp = multi_fixture(&server, 4, false);
+        let root = temp.path();
+        if mutation.is_none() {
+            let path = root.join("source.json");
+            let mut doc: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            doc["flow"]["steps"]["middle"]["instance"] = json!("beta");
+            std::fs::write(path, doc.to_string()).unwrap();
+        }
+        let mut before = Process::open(root, POLICY, true).await;
+        let (identity, scope) = start(&mut before).await;
+        submit(server.next().await, "First result");
+        submit(server.next().await, "Middle result");
+        let request = before.approval(&scope, None).await;
+        before.child.kill().await.unwrap();
+
+        let mut db = SqliteConnection::connect_with(
+            &SqliteConnectOptions::new().filename(root.join("data/engine.sqlite")),
+        ).await.unwrap();
+        if let Some(sql) = mutation {
+            assert_eq!(sqlx::query(sql).execute(&mut db).await.unwrap().rows_affected(), 1, "{case}");
+        }
+        let mut after = Process::open(root, POLICY, true).await;
+        assert_eq!(verdict(&mut after, &scope, &identity).await, "interrupted", "{case}");
+        assert!(after.send(answer(&scope, &request, "refused")).await.get("error").is_some(), "{case}");
+        assert!(!server.has_pending_request(), "{case}");
+        let transfers: i64 = sqlx::query_scalar("SELECT count(*) FROM engine_flow030_previous_owners")
+            .fetch_one(&mut db).await.unwrap();
+        assert_eq!(transfers, 0, "{case}");
     }
 }
 
