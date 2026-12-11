@@ -1407,6 +1407,13 @@ approval keeps its request ID, revision, choices and original deadline. Time
 spent offline counts toward that deadline. The new owner restores the local
 waiter and evaluates any outstanding clock ticket.
 
+The host considers candidates in committed Start order. It loads a list of
+row IDs, then decodes one capture at a time until the active-run limit is
+reached. Runs beyond the limit are interrupted. The host computes the capture
+digest before taking the SQLite write lock and verifies both the digest and
+the exact capture inside the ownership transaction. The ID list and prepared
+executors still grow with the number of runs.
+
 Runs with uncertain outbox effects, reserved answers, live agents or Calls,
 or pending route work that needs its original owner still interrupt. The host
 can resume a native approval after one or more successful Argentic activations

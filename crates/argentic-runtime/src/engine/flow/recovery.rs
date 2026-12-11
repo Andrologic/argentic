@@ -1,6 +1,6 @@
 //! Owner transfer at exclusive standalone startup.
 
-use super::{digest, refused, unavailable, FlowControl030};
+use super::{refused, unavailable, FlowControl030};
 use crate::{
     engine::host::{HostStartLease, HostState},
     persistence::{
@@ -27,16 +27,26 @@ const CANDIDATES: &str = "FROM engine_flow030_owners o
         WHERE h.system_id=o.system_id AND h.invocation_id=o.invocation_id AND h.delivery!='acknowledged'
           AND (h.kind!='approval' OR h.delivery='reserved'))";
 
-pub(crate) async fn candidates(pool: &SqlitePool) -> Result<Vec<StartCapture030>> {
-    let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT c.capture_json {CANDIDATES} ORDER BY c.rowid"
+// Snapshot only the order of the immutable Starts. A stream of captures would
+// keep a read transaction open across the per-run ownership transfers.
+pub(crate) async fn candidate_rowids(pool: &SqlitePool) -> Result<Vec<i64>> {
+    let rows = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT c.rowid {CANDIDATES} ORDER BY c.rowid"
     )))
     .fetch_all(pool)
     .await?;
-    Ok(rows
-        .iter()
-        .filter_map(|raw| serde_json::from_str(raw).ok())
-        .collect())
+    Ok(rows)
+}
+
+pub(crate) async fn candidate(pool: &SqlitePool, rowid: i64) -> Result<Option<StartCapture030>> {
+    // The rowid is only a locator. adopt() rechecks eligibility, the exact
+    // capture and its digest in the transaction changing the owner.
+    let raw: Option<String> =
+        sqlx::query_scalar("SELECT capture_json FROM engine_start030_requests WHERE rowid=?")
+            .bind(rowid)
+            .fetch_optional(pool)
+            .await?;
+    Ok(raw.and_then(|json| serde_json::from_str(&json).ok()))
 }
 
 /// Keep immutable native receipts and clock tickets attributed to the owner
@@ -90,6 +100,10 @@ pub(crate) async fn adopt<T>(
     let admission = host.run_admission_lock(&id.system_start_id);
     let _gate = admission.lock().await;
     lease.ensure_live()?;
+    // Serialize the candidate once, before taking SQLite's writer lock.
+    // Both comparisons below use the same bytes and still run under the lock.
+    let capture_json = serde_json::to_string(capture)?;
+    let capture_sha256 = crate::source::sha256(capture_json.as_bytes());
     let mut db = pool.acquire().await?;
     sqlx::query("PRAGMA synchronous=FULL")
         .execute(&mut *db)
@@ -105,8 +119,8 @@ pub(crate) async fn adopt<T>(
     .bind(&id.snapshot_id)
     .bind(&id.epoch)
     .bind(lease.generation())
-    .bind(digest(capture)?)
-    .bind(serde_json::to_string(capture)?)
+    .bind(capture_sha256)
+    .bind(capture_json)
     .bind(&capture.compiled_plan_json)
     .fetch_optional(&mut *tx)
     .await?;

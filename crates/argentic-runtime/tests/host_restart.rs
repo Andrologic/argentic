@@ -329,6 +329,58 @@ async fn native_approval_survives_killing_the_host() {
 }
 
 #[tokio::test]
+async fn restart_fills_available_slots_in_start_order_and_interrupts_the_rest() {
+    let temp = fixture(wait_flow(86_400_000));
+    let root = temp.path();
+    let mut before = Process::open(root, POLICY, false).await;
+    let mut systems = Vec::new();
+    for key in ["z", "b", "a"] {
+        let start = before
+            .result(json!({
+                "op":"start","requestId":key,
+                "entry":{"deliveryId":key,"messageJson":"{}"},
+            }))
+            .await;
+        let system = start["receipt"]["identity"]["systemStartId"]
+            .as_str()
+            .unwrap();
+        let scope = json!({"systemStartId":system, "source":start["source"]});
+        before.approval(&scope, None).await;
+        systems.push(system.to_owned());
+    }
+    before.child.kill().await.unwrap();
+
+    let host = Host::open_resuming(
+        HostOptions::new(
+            &root.join("data"),
+            &root.join("workspace"),
+            &root.join("source.json"),
+            &root.join("policy.json"),
+            &format!("{:x}", Sha256::digest(POLICY)),
+        ),
+        &Default::default(),
+        |host| host.with_max_active_runs(std::num::NonZeroU32::new(2).unwrap()),
+    )
+    .await
+    .unwrap();
+    let mut active = host.active_runs().await.unwrap();
+    active.sort();
+    systems[..2].sort();
+    assert_eq!(active, systems[..2]);
+    let interrupted: Vec<_> = host
+        .runs()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|run| run.interrupted)
+        .map(|run| run.receipt.identity.system_start_id)
+        .collect();
+    assert_eq!(interrupted, systems[2..]);
+    host.shutdown(&active).await.unwrap();
+    host.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn immediate_shutdown_joins_an_adopted_approval() {
     let temp = fixture(wait_flow(86_400_000));
     let root = temp.path();
