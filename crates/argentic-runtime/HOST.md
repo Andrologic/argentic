@@ -1544,6 +1544,13 @@ ticket has no decision and contributes no transition. Missing rows required
 by the retained history produce a divergence, including the event ID for a
 ticket or decision error.
 
+When Stop closes the agent mailbox during a completion check, the supervisor
+waits for the owned check and its descendants. It records `joinedCheckId`
+on the Stop receipt and marks the claimed check `ended` in the same commit.
+This confirms cleanup only. It supplies no exit code or successful submission.
+The exhaustive verifier accepts this evidence once for the matching activation.
+Older receipts without that field can leave a cancelled check `uncertain`.
+
 The verifier uses the admitted options as recorded. Host policy approval,
 live ownership, provider provenance, physical joins and check execution still
 require external evidence. The verdict reports these limits in

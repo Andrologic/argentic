@@ -164,6 +164,15 @@ impl WorkEventSink030 {
                 (self.emitter.check)(self.attempt.clone(), check.clone(), shell, cancel.clone())
                     .await,
             )?;
+            // Stop fences ordinary events. The supervisor persists the joined
+            // check with the Stop receipt even when this future is dropped.
+            if cancel.is_cancelled() {
+                return Err(failure(
+                    "STOPPED",
+                    "completionCheck",
+                    "Work stopped during check",
+                ));
+            }
             return Box::pin(self.emit(completed, cancel)).await;
         }
         Ok(decision)

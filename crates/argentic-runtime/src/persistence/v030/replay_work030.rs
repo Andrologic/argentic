@@ -57,6 +57,35 @@ pub(super) async fn verify(
     }
     drop(rows);
 
+    // Flow replay has already correlated each joined Stop with the original
+    // handoff and PhysicalEnded event. A check can end there instead of in
+    // the agent mailbox, which is closed to provider events during Stop.
+    let mut joined_checks = BTreeMap::new();
+    for (effect, row) in effects.iter().zip(outbox) {
+        let FlowEffectKind030::StopWork { work, .. } = &effect.kind else {
+            continue;
+        };
+        let Some(raw) = row
+            .try_get::<Option<&str>, _>("settlement_json")
+            .map_err(storage)?
+        else {
+            continue;
+        };
+        let receipt: Value = parse("work.stop", raw)?;
+        if let Some(id) = receipt.get("joinedCheckId") {
+            let check = id
+                .as_str()
+                .ok_or_else(|| mismatch("work.stop.check", "check id", id))?;
+            if receipt["kind"] != "nativeJoinedGroupStop030"
+                || joined_checks
+                    .insert(&work.activation_id, check.to_owned())
+                    .is_some()
+            {
+                return Err(mismatch("work.stop.check", "single joined agent stop", id));
+            }
+        }
+    }
+
     let mut capture = None;
     let mut admissions = 0i64;
     let mut states = 0i64;
@@ -201,10 +230,20 @@ pub(super) async fn verify(
                 &effect.id,
             ));
         }
+        if let Some(check) = joined_checks.remove(&work.activation_id) {
+            let (_, ended) = history.checks.get_mut(&check).ok_or_else(|| {
+                mismatch("work.stop.check", "check of the stopped activation", &check)
+            })?;
+            equal("work.stop.ended", &false, ended)?;
+            *ended = true;
+        }
         history.finish(db, &binding, work, has_events).await?;
         checks += history.checks.len() as i64;
         states += i64::from(has_events);
         admissions += 1;
+    }
+    if let Some((_, check)) = joined_checks.first_key_value() {
+        return Err(mismatch("work.stop.check", "admitted agent", check));
     }
     if let Some((activation, _)) = keys.first_key_value() {
         return Err(mismatch(
