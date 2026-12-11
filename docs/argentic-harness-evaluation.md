@@ -87,6 +87,22 @@ indépendamment du statut de l’essai, ses diagnostics, le stderr du
 harnais et les arguments renvoyés dans les appels d’outils. La durée
 exclut la création du dépôt, le chargement du modèle et la vérification.
 
+Chaque tentative HTTP dans `requests` indique la taille du corps envoyé
+au fournisseur (`request_bytes`) et son départ en millisecondes depuis
+le début de l’essai (`started_ms`). Les temps suivants sont mesurés à
+partir de ce départ. `headers_ms` marque la réception des en-têtes,
+`first_data_ms` la première ligne SSE `data:` complète, qui peut précéder
+le premier jeton, et `elapsed_ms` la fin du relais. Les jalons qui n’ont
+pas été observés sont absents. Ces durées incluent les échanges réseau
+et le traitement du relais. Les intervalles entre deux tentatives peuvent
+inclure des appels d’outils, des écritures SQLite ou une attente avant
+relance.
+
+Le relais interrompt la lecture à l’échéance de l’essai, même si le
+fournisseur continue à envoyer des fragments de ligne. L’arrêt du processus
+et du relais peut prolonger la durée totale. Un HTTP 200 sans réponse
+complète ne suffit pas à valider l’essai.
+
 ### Lancer le banc
 
 Il faut Linux, Bubblewrap avec les namespaces utilisateur, Python 3.11
