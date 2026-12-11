@@ -1511,6 +1511,7 @@ async fn replay_after_restart(
                             &f.pool,
                             &serde_json::from_str(&capture)?,
                             None,
+                            |_, _| Ok(()),
                         )
                         .await?
                         .is_none(),
