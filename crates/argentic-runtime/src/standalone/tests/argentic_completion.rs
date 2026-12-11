@@ -174,7 +174,7 @@ async fn completion_check_refuses_an_insufficient_work_staging_budget_before_sta
 }
 
 #[tokio::test]
-async fn completion_check_stop_joins_the_running_shell_with_a_compressed_decision() {
+async fn completion_check_stop_joins_the_running_shell_with_a_referenced_decision() {
     if !shell_available() {
         return;
     }
@@ -214,7 +214,7 @@ async fn completion_check_stop_joins_the_running_shell_with_a_compressed_decisio
     .fetch_one(&host.pool)
     .await
     .unwrap();
-    assert!(stored_state.starts_with("@work-state/1:"));
+    assert!(stored_state.starts_with("@work-state/2:"));
     host.stop(EngineStopRequest {
         request_id: "stop-check".into(),
         system_start_id: run.receipt.identity.system_start_id.clone(),
@@ -229,7 +229,7 @@ async fn completion_check_stop_joins_the_running_shell_with_a_compressed_decisio
     assert_eq!(std::fs::read_dir(staging).unwrap().count(), 0);
     close(&host).await;
     let id = &run.receipt.identity;
-    let replay = persistence::replay_verify030::verify_path030(
+    let replay = persistence::replay_verify030::verify_path030_with_work(
         &f.data.join("engine.sqlite"),
         &id.system_start_id,
         &id.flow_invocation_id,

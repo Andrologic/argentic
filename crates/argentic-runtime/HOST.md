@@ -1494,28 +1494,44 @@ Run history and projections remain available for 0.3.0 databases.
 
 ### Retained work tickets and decisions
 
-In `engine_flow030_work_events`, the `stateJson` field of both `ticket_json`
-and `decision_json` can hold the original journal text or a string in the
-following format.
+The controller appends each event and its receipt to the journal in
+`engine_flow030_work_state.state_json`. A reservation records the journal
+before that event. A decision records it after the event. In
+`engine_flow030_work_events`, the `stateJson` field of `ticket_json` and
+`decision_json` can contain plain journal text or one of these strings.
 
 ```text
-@work-state/1:<uncompressed UTF-8 byte length>:<standard padded base64 of one zlib stream>
+@work-state/1:<UTF-8 byte length>:<standard padded base64 of one zlib stream>
+@work-state/2:<UTF-8 byte length>:<lowercase hexadecimal SHA-256 of the journal>
 ```
 
-The leading `@` distinguishes the frame from any valid legacy JSON text.
-The writer tries fast DEFLATE at 16 KiB through the 8,000,000-byte work
-transport limit and keeps the frame when it saves at least 25% of the
-journal bytes. The reader bounds the input and output, checks the zlib
-checksum, consumes the entire stream and requires the declared byte count
-and UTF-8. Decoding preserves whitespace, escapes, and number spellings.
+Version 2 refers to the live journal for the same system, invocation and
+activation. Read both rows in one transaction. Once the journal has an
+entry, each append replaces the closing `]}` with a comma, the new entry
+and `]}`. To recover a journal of length `N`, take the first `N - 2` bytes of
+the live journal and append `]}`. The reader checks the UTF-8 boundary, the
+comma or end of the array, the exact length and the digest, including the
+closing bytes. The writer keeps journals of at most 128 bytes inline,
+including the empty journal.
+Legacy text without the exact closing bytes stays inline as well.
+If a cold controller normalizes legacy text, the commit preserves the
+original bytes in every pending ticket that references the displaced prefix,
+including competing reservations.
 
-Reservations and retries decode the ticket for identity and revision checks.
-Committed duplicates return the full decision. Check claims compare its
-decoded state to the live journal. Commit reconciliation hashes the stored
-row bytes. Route verification, terminal settlement and clock retirement read
-the attribution, event and receipt fields directly. The live work-state
-table and the controller continue to use the original journal and its
-uncompressed transport limits.
+The reader still accepts independent plain and version 1 records. It bounds
+the zlib input and output, checks the checksum, consumes the entire stream
+and requires the declared byte count and UTF-8. All formats keep the
+8,000,000-byte uncompressed journal limit. No schema migration or additional
+table is needed. Keep the work-state row with its history. Older binaries
+cannot resolve version 2 references, so restore a pre-upgrade backup before
+downgrading.
+
+A retry checks the reserved bytes and revision against the live journal.
+A committed duplicate returns its original decision even after later commits.
+Check claims compare the full decision state to the current journal.
+Commit reconciliation hashes the stored row bytes. Route verification,
+terminal settlement and clock retirement still read the attribution, event
+and receipt fields directly.
 
 For the standard flow, human and clock checks, call
 `argentic_runtime::persistence::replay_verify030::verify_path030`.
@@ -1548,47 +1564,54 @@ The verifier uses the admitted options as recorded. Host policy approval,
 live ownership, provider provenance, physical joins and check execution still
 require external evidence. The verdict reports these limits in
 `outsideReplay`. Work replay stores integer row addresses for the selected
-invocation and reads one ticket and decision at a time. The controller
-dispatches each committed event once. Decoding and comparing every stored
-prefix still costs time proportional to the total uncompressed journal bytes.
+invocation and reads one ticket and decision at a time. It loads the live
+journal once per activation. The controller dispatches each committed event
+once. The verifier compares each restored prefix with the independently
+reproduced journal, including a losing reservation at the previous revision.
 
-Compression runs inside the work reservation or decision transaction.
-General admissions do not scan or inflate previous tickets. Each historical
-row can be read independently. Repeated snapshots still grow quadratically
-for histories with roughly constant event size and compression ratio.
-Incompressible histories incur compression CPU and keep their original size.
-The runtime reads a mix of old and new rows without migration. Tools that read
-`stateJson` directly need the version 1 decoder for framed rows. Restore a
-pre-upgrade backup to use an older binary with such a database.
+The retained prefixes now take constant space per row. Normal commits
+read no earlier tickets. The controller and the live-state compare-and-swap
+still pass the complete journal. Hashing, copying, SQLite writes and exhaustive
+replay still process a growing number of bytes per event. Total processing
+and cumulative WAL traffic can grow quadratically even when the final file
+grows linearly.
 
-On Linux arm64 with local NVMe storage, the release test
-`more_than_a_thousand_work_events_can_complete_and_replay` produced 1,003
-decisions from 1,001 visible-text events, one submission and physical end.
-The table reports medians of three interleaved runs per version, each in a
-new process on a fresh SQLite file. Both versions ran the same read-only
-replay check of every work ticket, state and receipt after flow replay.
-Times exclude compilation. CPU is user plus system time.
+The release test below runs one synthetic agent per fresh SQLite file on
+Linux arm64. Each visible-text event carries 1,024 bytes, either repeated
+`a` or Base64 of 24 distinct SHA-256 digests per event. A submission and
+physical end add two decisions. The table compares one run per case with
+the version 1 writer at `36bfb6a` and one with version 2. File sizes after
+a WAL checkpoint include the live journal, all other tables, indexes and
+free pages. Run times cover supervisor startup through inspection and pool
+close. Strict replay reopens that file after flow-only replay. Times exclude
+compilation and fixture setup.
 
-| Measurement | Raw snapshots (`9bae33a`) | Version 1 encoding |
-| --- | ---: | ---: |
-| Wall time | 84.71 s | 45.84 s |
-| CPU time | 47.83 s | 27.54 s |
-| Ticket and decision bytes | 1,188,285,834 | 35,333,247 |
-| SQLite file bytes after WAL checkpoint | 1,196,023,808 | 41,345,024 |
+| Text | Events | File bytes v1 | File bytes v2 | Run seconds v1 / v2 | Strict replay ms v1 / v2 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Repeated | 128 | 4,067,328 | 3,088,384 | 3.03 / 4.56 | 78 / 82 |
+| Repeated | 256 | 9,089,024 | 5,591,040 | 6.07 / 9.15 | 199 / 132 |
+| Repeated | 512 | 24,043,520 | 10,608,640 | 17.42 / 20.32 | 516 / 455 |
+| Varied | 128 | 23,126,016 | 3,088,384 | 4.08 / 4.11 | 100 / 62 |
+| Varied | 256 | 83,165,184 | 5,591,040 | 8.86 / 8.36 | 291 / 187 |
+| Varied | 512 | 316,469,248 | 10,608,640 | 32.77 / 23.48 | 1138 / 474 |
 
-Wall times ranged from 76.20 to 93.14 s before and from 35.72 to 46.65 s
-after. The row sizes sum the byte lengths of `ticket_json` and
-`decision_json`. The file sizes include all tables, indexes and free pages. The median
-allocated filesystem sizes were 1,196,023,808 and 41,349,120 bytes.
+With either input, ticket and decision bytes in version 2 rose from
+779,256 to 1,553,401 to 3,101,691 as the event count doubled. At 512
+events the live journal used another 2,017,804 bytes in both versions.
+The complete file shrank by 56% for repeated text and 97% for varied text.
+At that size version 2 saved 9.29 seconds of run time for varied text
+and took 2.90 seconds longer for repeated text. The six cases together,
+including both replay passes, used 52.27 seconds of process CPU in version 1
+and 44.94 seconds in version 2. These single runs include filesystem and
+scheduling variability. The test does not measure peak WAL size or
+cumulative disk writes.
 
-To measure the public verifier on a fresh 1,003-decision SQLite run, execute
-this command from the repository root. The test times the flow-only call first,
-then the exhaustive call on the same closed file. Both times exclude fixture
-creation and compilation. The second call can benefit from the filesystem cache.
-On one Linux arm64 run with 35,299,951 bytes of tickets and decisions, flow
-replay took 6.8 ms and replay including work took 885 ms.
+A separate run with 1,001 short visible texts produced 1,003 decisions.
+The version 2 file used 8,777,728 bytes. Strict replay took 797 ms.
 
 ```sh
+cargo test --release --locked --manifest-path crates/argentic-runtime/Cargo.toml \
+  --lib sqlite_work_journal_growth -- --ignored --nocapture
 cargo test --release --locked --manifest-path crates/argentic-runtime/Cargo.toml \
   --lib more_than_a_thousand_work_events_can_complete_and_replay -- --ignored --nocapture
 ```
