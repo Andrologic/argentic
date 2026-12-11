@@ -125,6 +125,50 @@ fn ticket_retains_exact_event_and_attribution_bytes() {
 }
 
 #[test]
+fn retained_decision_reads_legacy_and_compact_journals_and_rejects_damaged_frames() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let decision = ProtocolDecision030 {
+        state_json: format!(
+            r#"{{ "sample": "{}", "n": 9007199254740993 }}"#,
+            "é".repeat(12_000)
+        ),
+        receipt_json: r#"{"decision":{"kind":"waiting"}}"#.into(),
+        check: None,
+    };
+    let legacy = json(&decision).unwrap();
+    let compact = decision.storage_json().unwrap();
+    assert!(compact.len() < legacy.len() / 4);
+    for raw in [&legacy, &compact] {
+        assert_eq!(ProtocolDecision030::from_storage(raw).unwrap(), decision);
+    }
+    let mut row: serde_json::Value = serde_json::from_str(&compact).unwrap();
+    let frame = row["stateJson"].as_str().unwrap().to_owned();
+    let (header, payload) = frame.rsplit_once(':').unwrap();
+    let mut bytes = STANDARD.decode(payload).unwrap();
+    bytes.push(0);
+    let trailing = format!("{header}:{}", STANDARD.encode(&bytes));
+    bytes.pop();
+    *bytes.last_mut().unwrap() ^= 1;
+    let bad_checksum = format!("{header}:{}", STANDARD.encode(bytes));
+    for damaged in [
+        trailing,
+        bad_checksum,
+        frame.replace("@work-state/1:", "@work-state/2:"),
+        frame.replacen(&format!(":{}:", decision.state_json.len()), ":1:", 1),
+        frame.replacen(
+            &format!(":{}:", decision.state_json.len()),
+            ":999999999:",
+            1,
+        ),
+        frame[..frame.len() - 4].to_owned(),
+        frame.replace(':', "!"),
+    ] {
+        row["stateJson"] = damaged.into();
+        assert!(ProtocolDecision030::from_storage(&row.to_string()).is_err());
+    }
+}
+
+#[test]
 fn check_receipt_requires_the_original_native_work_owner() {
     let raw = r#"{"receiptId":"work:1","owner":{"systemStartId":"system","activationId":"work","agentInstanceId":"instance","ownerEpoch":"7"},"revision":"1","decision":{"kind":"checkRequested","check":{"checkId":"check","owner":{"systemStartId":"system","activationId":"work","agentInstanceId":"instance","ownerEpoch":"7"}}}}"#;
     let check = crate::agsdl_host_work::reserved_check030(&context(), raw)

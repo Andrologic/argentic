@@ -15,7 +15,9 @@ use crate::persistence::{
 use sha2::{Digest, Sha256};
 use sqlx::{query, query_scalar, SqlitePool};
 
-async fn fixture() -> (
+async fn fixture(
+    visible_text: &str,
+) -> (
     tempfile::TempDir,
     SqlitePool,
     FlowIdentity030,
@@ -120,7 +122,7 @@ async fn fixture() -> (
     .unwrap();
     let options =
         r#"{"checkTimeoutMs":"1000","maxCheckOutputBytes":1024,"enforcedPlanLock":false}"#;
-    let event_json = serde_json::json!({"owner":{"systemStartId":"system","activationId":"work","agentInstanceId":"instance","ownerEpoch":"owner"},"eventId":"event","event":{"kind":"visibleText","messageId":"message","textParts":["hello"]}}).to_string();
+    let event_json = serde_json::json!({"owner":{"systemStartId":"system","activationId":"work","agentInstanceId":"instance","ownerEpoch":"owner"},"eventId":"event","event":{"kind":"visibleText","messageId":"message","textParts":[visible_text]}}).to_string();
     let input = ProtocolEvent030 {
         context: context.clone(),
         event_id: "event".into(),
@@ -248,7 +250,7 @@ async fn fixture() -> (
 
 #[tokio::test(flavor = "current_thread")]
 async fn real_controller_commit_lost_ack_requires_exact_native_readback() {
-    let (_tmp, pool, id, input, host, _incarnation) = fixture().await;
+    let (_tmp, pool, id, input, host, _incarnation) = fixture(&"x".repeat(20_000)).await;
     let hook = host.flow030().install_work_commit_hook(&id, "event");
     let host_task = host.clone();
     let pool_task = pool.clone();
@@ -293,7 +295,25 @@ async fn real_controller_commit_lost_ack_requires_exact_native_readback() {
 #[tokio::test]
 async fn pending_native_reservation_retries_renews_and_replays_only_the_committed_decision() {
     for renew in [false, true] {
-        let (_tmp, pool, id, input, host, incarnation) = fixture().await;
+        let text = if renew {
+            "x".repeat(20_000)
+        } else {
+            "hello".to_owned()
+        };
+        let (_tmp, pool, id, input, host, incarnation) = fixture(&text).await;
+        if renew {
+            // An older writer can retain a valid, noncanonical journal. Renewal
+            // and the eventual CAS must preserve its exact whitespace.
+            query("INSERT INTO engine_flow030_work_state VALUES ('system','flow','work','0',?)")
+                .bind(format!(
+                    "{}{}",
+                    flow_work_protocol030::EMPTY_JOURNAL,
+                    " ".repeat(20_000)
+                ))
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
         let calls = Arc::new(AtomicUsize::new(0));
         let count = calls.clone();
         let reached = Arc::new(tokio::sync::Notify::new());
@@ -347,6 +367,13 @@ async fn pending_native_reservation_retries_renews_and_replays_only_the_committe
         .unwrap();
         let before: serde_json::Value = serde_json::from_str(&before).unwrap();
         let after: serde_json::Value = serde_json::from_str(&after).unwrap();
+        assert_eq!(
+            before["stateJson"]
+                .as_str()
+                .unwrap()
+                .starts_with("@work-state/1:"),
+            renew
+        );
         assert_eq!(before["ticketId"] == after["ticketId"], !renew);
         assert_eq!(after["flowRevision"], if renew { "2" } else { "1" });
         let replay = flow_work_protocol030::transition(
@@ -373,7 +400,7 @@ async fn pending_native_reservation_retries_renews_and_replays_only_the_committe
 #[tokio::test]
 async fn pending_native_reservation_rejects_foreign_generation_revision_contract_and_capture() {
     for change in ["generation", "revision", "contract", "capture"] {
-        let (_tmp, pool, id, input, host, incarnation) = fixture().await;
+        let (_tmp, pool, id, input, host, incarnation) = fixture("hello").await;
         let reached = Arc::new(tokio::sync::Notify::new());
         let notify = reached.clone();
         let calls = Arc::new(AtomicUsize::new(0));
@@ -424,7 +451,7 @@ async fn pending_native_reservation_rejects_foreign_generation_revision_contract
 
 #[tokio::test]
 async fn native_calculation_failure_is_local_but_explicit_retirement_fences_the_same_owner() {
-    let (_tmp, pool, id, input, host, incarnation) = fixture().await;
+    let (_tmp, pool, id, input, host, incarnation) = fixture("hello").await;
     *incarnation.work_protocol.native.probe.lock().unwrap() =
         Some(Arc::new(|_, _| panic!("synthetic calculation failure")));
     let error = flow_work_protocol030::transition(
