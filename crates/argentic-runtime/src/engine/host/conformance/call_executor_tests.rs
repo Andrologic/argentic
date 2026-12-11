@@ -3084,63 +3084,99 @@ impl AgentExecutor030 for EmittingAgent {
     }
 }
 
-/// Reopen the single-work fixture and reproduce each retained transition with a fresh
-/// controller. The live evaluator and its cache are unavailable to this connection.
 #[cfg(unix)]
-async fn replay_stored_work(path: &std::path::Path) -> usize {
-    use crate::persistence::{
-        flow_work_protocol030::{FlowWorkTicket030, EMPTY_JOURNAL},
-        work_dto030::ProtocolDecision030,
-    };
-    use argentic_core::calculation::{WorkJournalEvaluator, WorkJournalInput};
-    use futures::TryStreamExt;
-    use sqlx::Connection;
+#[tokio::test]
+async fn file_work_replay_checks_pending_and_committed_agent_journals() {
+    use crate::persistence::replay_verify030::{verify_path030, verify_path030_with_work};
 
-    let mut db = sqlx::SqliteConnection::connect_with(
-        &sqlx::sqlite::SqliteConnectOptions::new()
-            .filename(path)
-            .read_only(true),
+    let mut doc = document(json!({"type":"agent","agent":"worker","next":"second"}));
+    doc["agents"] = json!({"worker":{"harness":"codex","permissions":"read-only","results":{"data":{"required":true}}}});
+    doc["flow"]["steps"]["second"] = json!({"type":"agent","agent":"worker","instance":"new"});
+    let f = Fixture::new(&json!({"document":doc,"entry":{},"timeline":[]}).to_string()).await;
+    let gap = f
+        .host
+        .flow030()
+        .install_nth_operator_test_hook("work.join.reserved", 2);
+    let script = vec![
+        json!({"kind":"visibleText","messageId":"m","textParts":["a".repeat(18000)]}),
+        json!({"kind":"submit","callId":"result","argumentsJson":"{\"results\":{\"data\":true}}"}),
+    ];
+    let _tasks = start_calls_with_agents(
+        &f,
+        f.config.clone(),
+        Arc::new(ReturnedStdout(Some(String::new()).into())),
+        "codex",
+        Arc::new(EmittingAgent(script)),
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(30), gap.reached())
+        .await
+        .unwrap();
+    let path = f._temp.path().join("run.db");
+    let id = &f.identity;
+    let full = || verify_path030_with_work(&path, &id.system_start_id, &id.flow_invocation_id);
+    let baseline = full().await;
+    assert!(baseline.ok, "{baseline:?}");
+    let shape: (i64,i64,i64,i64) = sqlx::query_as("SELECT count(DISTINCT activation_id),sum(decision_json IS NULL),
+            sum(ticket_json ->> '$.stateJson' LIKE '@work-state/%'),sum(ticket_json ->> '$.stateJson' NOT LIKE '@work-state/%')
+            FROM engine_flow030_work_events").fetch_one(&f.pool).await.unwrap();
+    assert!(matches!(shape, (2, 1, 1.., 1..)), "{shape:?}");
+    // Keep an independent prefix at the reservation boundary.
+    let partial = f._temp.path().join("partial.db");
+    sqlx::query("VACUUM INTO ?")
+        .bind(partial.to_str().unwrap())
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    gap.release();
+    assert_eq!(finish(&f).await.state.verdict.as_deref(), Some("succeeded"));
+    let baseline = full().await;
+    assert!(baseline.ok, "{baseline:?}");
+
+    let pool = crate::sqlite::open_file(&path).await.unwrap();
+    let event_id: String = sqlx::query_scalar(
+        "SELECT event_id FROM engine_flow030_work_events ORDER BY rowid LIMIT 1",
     )
+    .fetch_one(&pool)
     .await
     .unwrap();
-    let mut controller = WorkJournalEvaluator::new(crate::native_numbers::normalize);
-    let mut state = EMPTY_JOURNAL.to_owned();
-    let mut count = 0;
-    let mut rows = sqlx::query(
-        "SELECT event_id,ticket_json,decision_json FROM engine_flow030_work_events ORDER BY rowid",
-    )
-    .fetch(&mut db);
-    while let Some(row) = rows.try_next().await.unwrap() {
-        let ticket = FlowWorkTicket030::from_storage(row.get("ticket_json")).unwrap();
-        let decision = ProtocolDecision030::from_storage(row.get("decision_json")).unwrap();
-        assert_eq!(ticket.input.event_id, row.get::<&str, _>("event_id"));
-        assert_eq!(ticket.input.expected_revision, count.to_string());
-        assert_eq!(ticket.state_json, state);
-        let (next, receipt) = controller
-            .evaluate(WorkJournalInput {
-                context_json: &serde_json::to_string(&ticket.input.context).unwrap(),
-                contract_json: &ticket.contract_json,
-                options_json: &ticket.options_json,
-                expected_revision: &ticket.input.expected_revision,
-                state_json: &state,
-                event_id: &ticket.input.event_id,
-                event_json: &ticket.input.event_json,
-            })
-            .unwrap();
-        assert_eq!(receipt, decision.receipt_json);
-        assert_eq!(next, decision.state_json);
-        state = next;
-        count += 1;
-    }
-    drop(rows);
-    let (revision, current): (String, String) =
-        sqlx::query_as("SELECT revision,state_json FROM engine_flow030_work_state")
-            .fetch_one(&mut db)
+    sqlx::raw_sql("DROP TRIGGER engine_flow030_work_decision_immutable")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE engine_flow030_work_events SET decision_json=json_set(decision_json,'$.receiptJson','{}') WHERE event_id=?")
+        .bind(&event_id).execute(&pool).await.unwrap();
+    pool.close().await;
+    assert!(
+        verify_path030(&path, &id.system_start_id, &id.flow_invocation_id)
             .await
-            .unwrap();
-    assert_eq!(revision, count.to_string());
-    assert_eq!(current, state);
-    count
+            .ok
+    );
+    let divergence = full().await.divergence.unwrap();
+    assert_eq!(divergence.event_id.as_ref(), Some(&event_id));
+    assert_eq!(divergence.field, "work.decision.receipt");
+
+    let partial_pool = crate::sqlite::open_file(&partial).await.unwrap();
+    let pending: String = sqlx::query_scalar(
+        "SELECT event_id FROM engine_flow030_work_events WHERE decision_json IS NULL",
+    )
+    .fetch_one(&partial_pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE engine_flow030_work_events SET ticket_json=json_set(ticket_json,'$.generation','another-owner') WHERE event_id=?")
+        .bind(&pending).execute(&partial_pool).await.unwrap();
+    let read_partial =
+        || verify_path030_with_work(&partial, &id.system_start_id, &id.flow_invocation_id);
+    let divergence = read_partial().await.divergence.unwrap();
+    assert_eq!(divergence.event_id.as_ref(), Some(&pending));
+    assert_eq!(divergence.field, "work.ticket.generation");
+
+    sqlx::raw_sql("DROP TRIGGER engine_flow030_work_event_retained; DELETE FROM engine_flow030_work_events WHERE decision_json IS NULL")
+        .execute(&partial_pool).await.unwrap();
+    partial_pool.close().await;
+    assert_eq!(
+        read_partial().await.divergence.unwrap().field,
+        "work.authorization.count"
+    );
 }
 
 /// Runs one agent step emitting `script`, with `onError: recover`, and
@@ -3167,14 +3203,32 @@ async fn run_emitting_agent(
     );
     let view = finish_within(&f, within).await;
     assert_eq!(view.state.verdict.as_deref(), Some("succeeded"));
+    let path = f._temp.path().join("run.db");
+    let start = std::time::Instant::now();
     let replay = crate::persistence::replay_verify030::verify_path030(
-        &f._temp.path().join("run.db"),
+        &path,
         &f.identity.system_start_id,
         &f.identity.flow_invocation_id,
     )
     .await;
     assert!(replay.ok, "{:?}", replay.divergence);
-    assert!(replay_stored_work(&f._temp.path().join("run.db")).await > 0);
+    let flow_time = start.elapsed();
+    let start = std::time::Instant::now();
+    let replay = crate::persistence::replay_verify030::verify_path030_with_work(
+        &path,
+        &f.identity.system_start_id,
+        &f.identity.flow_invocation_id,
+    )
+    .await;
+    let full_time = start.elapsed();
+    assert!(replay.ok, "{:?}", replay.divergence);
+    let pool = crate::sqlite::open_file(&path).await.unwrap();
+    let (decisions, bytes): (i64,i64) = sqlx::query_as(
+        "SELECT count(decision_json),sum(length(cast(ticket_json AS blob))+length(cast(decision_json AS blob))) FROM engine_flow030_work_events",
+    ).fetch_one(&pool).await.unwrap();
+    pool.close().await;
+    assert!(decisions > 0);
+    println!("work decisions={decisions}, stored ticket and decision bytes={bytes}, flow replay={flow_time:?}, flow and work replay={full_time:?}");
     view.state
         .activations
         .iter()

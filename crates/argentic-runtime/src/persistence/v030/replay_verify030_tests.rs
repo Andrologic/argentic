@@ -887,6 +887,12 @@ async fn reader_keeps_wal_events_and_never_writes_database() {
                 verify_path030(&copy, "system", "invocation").await.ok,
                 valid
             );
+            assert_eq!(
+                verify_path030_with_work(&copy, "system", "invocation")
+                    .await
+                    .ok,
+                valid
+            );
             assert_eq!(fingerprints(&copy), before, "valid={valid} shm={with_shm}");
         }
     }

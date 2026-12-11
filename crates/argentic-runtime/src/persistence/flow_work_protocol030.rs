@@ -903,7 +903,27 @@ fn accepted_terminal030(
         "Joined work attribution differs",
     )?;
     crate::agsdl_host_work::reserved_check030(&ticket.input.context, &decision.receipt_json)?;
-    let receipt = argentic_core::durable_json::value(&decision.receipt_json)?;
+    let Some(result) = terminal_result030(&decision.receipt_json)? else {
+        return Ok(None);
+    };
+    Ok(Some(AcceptedWorkTerminal030 {
+        attempt: attempt.clone(),
+        work: super::flow030::WorkRef030 {
+            activation_id: attempt.work().activation_id.clone(),
+            start_effect_id: attempt.start_effect_id().to_owned(),
+            agent_instance_id: attempt.work().agent_instance_id.clone(),
+        },
+        protocol_event_id: ticket.input.event_id.clone(),
+        result,
+    }))
+}
+
+/// Decode the flow result recorded by a finished work decision. The caller
+/// checks the native join before committing this result to a live flow.
+pub(crate) fn terminal_result030(
+    receipt_json: &str,
+) -> Result<Option<super::flow030::WorkResult030>> {
+    let receipt = argentic_core::durable_json::value(receipt_json)?;
     let verdict = receipt
         .get("decision")
         .ok_or_else(|| denied("Work decision is absent"))?;
@@ -953,16 +973,7 @@ fn accepted_terminal030(
         }
         _ => return Err(denied("Work outcome is not supported")),
     };
-    Ok(Some(AcceptedWorkTerminal030 {
-        attempt: attempt.clone(),
-        work: super::flow030::WorkRef030 {
-            activation_id: attempt.work().activation_id.clone(),
-            start_effect_id: attempt.start_effect_id().to_owned(),
-            agent_instance_id: attempt.work().agent_instance_id.clone(),
-        },
-        protocol_event_id: ticket.input.event_id.clone(),
-        result,
-    }))
+    Ok(Some(result))
 }
 
 #[allow(

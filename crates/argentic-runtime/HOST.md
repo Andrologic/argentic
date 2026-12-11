@@ -1515,10 +1515,42 @@ decoded state to the live journal. Commit reconciliation hashes the stored
 row bytes. Route verification, terminal settlement and clock retirement read
 the attribution, event and receipt fields directly. The live work-state
 table and the controller continue to use the original journal and its
-uncompressed transport limits. File-based flow replay checks Start settlement
-and provider-attempt correlation. The work replay check separately feeds
-each ticket to a fresh controller in revision order and compares its result
-with the stored receipt and journal.
+uncompressed transport limits.
+
+For the standard flow, human and clock checks, call
+`argentic_runtime::persistence::replay_verify030::verify_path030`.
+This mode checks Start settlement and provider-attempt correlation.
+
+For a work-journal audit, call the following Rust API on a quiesced database.
+
+```rust
+use argentic_runtime::persistence::replay_verify030::verify_path030_with_work;
+
+let verdict = verify_path030_with_work(path, system_id, invocation_id).await;
+```
+
+Both modes read one SQLite transaction. When the database has a nonempty
+WAL, keep its companion files alongside it. The verifier opens a private
+copy so SQLite can read the WAL without modifying the source.
+
+The exhaustive mode also compares each agent admission to the retained Start
+capture and handoff. For each ticket it checks the authorized input, provider
+or control attribution, reserved revision and journal prefix. A fresh
+controller per activation reproduces the committed receipts and resulting
+journal byte for byte. The verifier compares the final work-state row,
+completion-check reservations and recorded check ends, and the flow event
+for a terminal work decision. An admission may have no events yet. A pending
+ticket has no decision and contributes no transition. Missing rows required
+by the retained history produce a divergence, including the event ID for a
+ticket or decision error.
+
+The verifier uses the admitted options as recorded. Host policy approval,
+live ownership, provider provenance, physical joins and check execution still
+require external evidence. The verdict reports these limits in
+`outsideReplay`. Work replay stores integer row addresses for the selected
+invocation and reads one ticket and decision at a time. The controller
+dispatches each committed event once. Decoding and comparing every stored
+prefix still costs time proportional to the total uncompressed journal bytes.
 
 Compression runs inside the work reservation or decision transaction.
 General admissions do not scan or inflate previous tickets. Each historical
@@ -1548,6 +1580,18 @@ Wall times ranged from 76.20 to 93.14 s before and from 35.72 to 46.65 s
 after. The row sizes sum the byte lengths of `ticket_json` and
 `decision_json`. The file sizes include all tables, indexes and free pages. The median
 allocated filesystem sizes were 1,196,023,808 and 41,349,120 bytes.
+
+To measure the public verifier on a fresh 1,003-decision SQLite run, execute
+this command from the repository root. The test times the flow-only call first,
+then the exhaustive call on the same closed file. Both times exclude fixture
+creation and compilation. The second call can benefit from the filesystem cache.
+On one Linux arm64 run with 35,299,951 bytes of tickets and decisions, flow
+replay took 6.8 ms and replay including work took 885 ms.
+
+```sh
+cargo test --release --locked --manifest-path crates/argentic-runtime/Cargo.toml \
+  --lib more_than_a_thousand_work_events_can_complete_and_replay -- --ignored --nocapture
+```
 
 On a cold start, the work controller replays the journal and requires each
 recorded receipt to match the current engine. An owned attempt can reuse
