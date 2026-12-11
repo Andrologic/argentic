@@ -786,6 +786,7 @@ impl HostState {
     async fn evaluate_work030(
         &self,
         input: crate::engine::work::HostWorkInput030,
+        journal: crate::engine::work::WorkJournalCache,
         cancelled: &tokio_util::sync::CancellationToken,
     ) -> Result<(crate::engine::work::HostWorkOutput030, Arc<Incarnation>)> {
         let host = self
@@ -811,7 +812,7 @@ impl HostState {
         }
         let output = host
             .work_protocol
-            .evaluate_native(&host.generation, input, cancelled)
+            .evaluate_native(&host.generation, input, journal, cancelled)
             .await?;
         if !host.live.load(Ordering::SeqCst) {
             return Err(failure(
@@ -830,6 +831,7 @@ impl HostState {
         &self,
         input: crate::engine::work::HostWorkInput030,
         generation: &str,
+        journal: crate::engine::work::WorkJournalCache,
         cancelled: &tokio_util::sync::CancellationToken,
     ) -> Result<crate::engine::work::HostWorkOutput030> {
         let owner = input.context.owner.clone();
@@ -848,7 +850,7 @@ impl HostState {
                 "Work host generation differs",
             ));
         }
-        let (output, evaluated) = self.evaluate_work030(input, cancelled).await?;
+        let (output, evaluated) = self.evaluate_work030(input, journal, cancelled).await?;
         let current = self
             .inner
             .incarnation
@@ -1043,7 +1045,7 @@ mod tests {
         assert!(second.evaluate_flow_work030(crate::engine::work::HostWorkInput030 {
             context: serde_json::from_value(serde_json::json!({"owner":owner,"work":{"systemStartId":"process-incarnation-test","flowInvocationId":"flow","activationId":"work","agentInstanceId":"agent"},"permissionsJson":"{}","scopeJson":"{}","registryVersion":"registry"})).unwrap(),
             event_id:"event".into(), expected_revision:"0".into(), contract_json:"{}".into(), state_json:"{}".into(), event_json:"{}".into(), options_json:"{}".into()
-        }, "foreign-generation", &tokio_util::sync::CancellationToken::new()).await.is_err());
+        }, "foreign-generation", Default::default(), &tokio_util::sync::CancellationToken::new()).await.is_err());
         let calls = retained.call_data030().unwrap();
         let clocks = retained.clock_jobs030();
         let input = crate::engine::runtime::clock::HostClockInput030 {

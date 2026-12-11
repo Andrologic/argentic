@@ -201,6 +201,8 @@ impl FlowHost030 {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FlowWorkAttempt030 {
+    #[serde(skip)]
+    pub(crate) journal: crate::engine::work::WorkJournalCache,
     identity: FlowIdentity030,
     owner: EngineOwner,
     generation: String,
@@ -214,6 +216,7 @@ impl FlowWorkAttempt030 {
     #[cfg(any(test, feature = "dev-support"))]
     pub fn registry_fixture030(provider_attempt_id: &str) -> Self {
         Self {
+            journal: Default::default(),
             identity: FlowIdentity030 {
                 system_start_id: "registry-system".into(),
                 flow_invocation_id: "registry-flow".into(),

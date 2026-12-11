@@ -43,6 +43,20 @@ pub(crate) struct FlowWorkTicket030 {
     pub options_json: String,
 }
 
+impl FlowWorkTicket030 {
+    pub(crate) fn work_input(&self) -> HostWorkInput030 {
+        HostWorkInput030 {
+            context: self.input.context.clone(),
+            event_id: self.input.event_id.clone(),
+            expected_revision: self.input.expected_revision.clone(),
+            contract_json: self.contract_json.clone(),
+            state_json: self.state_json.clone(),
+            event_json: self.input.event_json.clone(),
+            options_json: self.options_json.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Reservation030 {
     Pending(Box<FlowWorkTicket030>),
@@ -1014,16 +1028,9 @@ async fn transition_inner(
     }
     let output = host
         .evaluate_flow_work030(
-            HostWorkInput030 {
-                context: ticket.input.context.clone(),
-                event_id: ticket.input.event_id.clone(),
-                expected_revision: ticket.input.expected_revision.clone(),
-                contract_json: ticket.contract_json.clone(),
-                state_json: ticket.state_json.clone(),
-                event_json: ticket.input.event_json.clone(),
-                options_json: ticket.options_json.clone(),
-            },
+            ticket.work_input(),
             &ticket.generation,
+            attempt.map(|a| a.journal.clone()).unwrap_or_default(),
             cancelled,
         )
         .await?;

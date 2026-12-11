@@ -105,6 +105,7 @@ impl Case {
             .find(|a| a.id == work.activation_id)
             .unwrap();
         FlowWorkAttempt030 {
+            journal: Default::default(),
             identity: self.state.identity.clone(),
             owner: EngineOwner {
                 system_start_id: "system".into(),

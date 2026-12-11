@@ -259,6 +259,11 @@ struct Queue {
     retired_order: VecDeque<String>,
 }
 
+/// Shared by clones of one owned attempt. Take the evaluator only while a
+/// bounded calculation runs. Concurrent or retried jobs can rebuild from SQL.
+pub(crate) type WorkJournalCache =
+    std::sync::Arc<std::sync::Mutex<Option<argentic_core::calculation::WorkJournalEvaluator>>>;
+
 #[derive(Default)]
 pub(crate) struct WorkBroker030 {
     #[cfg(test)]
@@ -371,6 +376,7 @@ impl WorkBroker030 {
         &self,
         generation: &str,
         input: HostWorkInput030,
+        journal: WorkJournalCache,
         cancelled: &CancellationToken,
     ) -> Result<HostWorkOutput030> {
         let bytes = validate_input(generation, &input)?;
@@ -389,7 +395,7 @@ impl WorkBroker030 {
             input,
         };
         let raw_job = serde_json::to_string(&job)?;
-        let raw_input = String::from_utf8(bytes).expect("serialized work input");
+        let input = job.input;
         let raw = self
             .native
             .run(
@@ -402,13 +408,36 @@ impl WorkBroker030 {
                 cancelled,
                 raw_job,
                 move || {
-                    crate::calculation::work(&raw_input).map_err(|_| {
-                        failure(
-                            "RUNTIME_UNAVAILABLE",
-                            "work",
-                            "Native calculation could not produce a result",
-                        )
-                    })
+                    use argentic_core::calculation::{WorkJournalEvaluator, WorkJournalInput};
+                    let mut evaluator = journal
+                        .lock()
+                        .expect("work journal")
+                        .take()
+                        .unwrap_or_else(|| {
+                            WorkJournalEvaluator::new(crate::native_numbers::normalize)
+                        });
+                    let (state_json, receipt_json) = evaluator
+                        .evaluate(WorkJournalInput {
+                            context_json: &serde_json::to_string(&input.context)?,
+                            contract_json: &input.contract_json,
+                            options_json: &input.options_json,
+                            expected_revision: &input.expected_revision,
+                            state_json: &input.state_json,
+                            event_id: &input.event_id,
+                            event_json: &input.event_json,
+                        })
+                        .map_err(|_| {
+                            failure(
+                                "RUNTIME_UNAVAILABLE",
+                                "work",
+                                "Native calculation could not produce a result",
+                            )
+                        })?;
+                    *journal.lock().expect("work journal") = Some(evaluator);
+                    Ok(serde_json::to_string(&HostWorkOutput030 {
+                        state_json,
+                        receipt_json,
+                    })?)
                 },
             )
             .await?;

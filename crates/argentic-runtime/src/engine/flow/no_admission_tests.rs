@@ -169,6 +169,7 @@ async fn exercise(mode: u8) {
             _ => panic!("agent fixture required"),
         };
         let attempt = FlowWorkAttempt030 {
+            journal: Default::default(),
             identity: identity.clone(),
             owner: EngineOwner {
                 system_start_id: "system".into(),
@@ -953,6 +954,7 @@ async fn claimed_group_stop_joins_exact_parent_and_replays_without_routing() {
     let capture_json = serde_json::to_string(&capture).unwrap();
     let capture_sha = format!("{:x}", Sha256::digest(capture_json.as_bytes()));
     let attempt = FlowWorkAttempt030 {
+        journal: Default::default(),
         identity: identity.clone(),
         owner: owner.clone(),
         generation: "generation".into(),
@@ -1220,6 +1222,7 @@ async fn dispatch_stop_waits_for_registered_cleanup_and_rejects_late_result() {
     let capture_json = serde_json::to_string(&capture).unwrap();
     let capture_sha = format!("{:x}", Sha256::digest(capture_json.as_bytes()));
     let attempt = FlowWorkAttempt030 {
+        journal: Default::default(),
         identity: identity.clone(),
         owner: owner.clone(),
         generation: "generation".into(),
@@ -1684,6 +1687,7 @@ async fn validated_work_result_diagnostic_retains_join_for_real_stop_cleanup() {
         agent_instance_id: activation.instance_id.clone(),
     };
     let attempt = FlowWorkAttempt030 {
+        journal: Default::default(),
         identity: identity.clone(),
         owner: owner.clone(),
         generation: "generation".into(),
@@ -2157,6 +2161,7 @@ async fn exercise_real_group_stop(revoke_during_join: bool) {
         .find(|a| a.id == work.activation_id)
         .unwrap();
     let attempt = FlowWorkAttempt030 {
+        journal: Default::default(),
         identity: identity.clone(),
         owner: owner.clone(),
         generation: "generation".into(),
