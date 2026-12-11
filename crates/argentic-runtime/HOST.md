@@ -1684,12 +1684,19 @@ Each entry has `v: 1`, a `kind`, and a `usage` object.
 
 The journal stores counts and status fields. The host retains its rows with
 the work admissions in the database, with no automatic expiry. It queues
-entries in order and flushes them alongside physical cleanup for up to one
-second at work end. On Stop, the remaining cleanup deadline also bounds
-the flush. The final work row records `cancelled` when Stop interrupts a
-provider stream. A full queue, storage error, or writer stopped with entries
-pending can leave gaps and emits `argentic.usageJournalUnavailable` on
-stderr. In-memory budgets are enforced independently of the journal.
+entries in order. Each write has a three-second timeout. At normal work end
+the entire queue gets up to three seconds to drain alongside physical
+cleanup. Stop limits drainage to the earlier of the remaining cleanup
+deadline and one second from the start of the flush. If Stop arrives after
+that second, the host stops waiting immediately.
+
+The final work row records `cancelled` when Stop interrupts a provider stream.
+Sequence numbers start at zero and are assigned before enqueue. Check for
+gaps and a missing final work row. A full queue, storage error, timeout or
+stopped writer emits `argentic.usageJournalUnavailable` on stderr with the
+attempt and sequence number. A timed-out insert may still commit in SQLite.
+Match diagnostics against retained rows before counting losses. In-memory
+budgets are enforced independently of the journal.
 
 ### Upgrade standalone storage
 

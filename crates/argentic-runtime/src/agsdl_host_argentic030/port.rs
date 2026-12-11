@@ -104,21 +104,41 @@ impl Port {
     }
 }
 
+// Keep telemetry bounded independently of SQLite's longer busy timeout.
+const USAGE_TIMEOUT: Duration = Duration::from_secs(3);
+const STOP_FLUSH_LIMIT: Duration = Duration::from_secs(1);
+
+struct UsageQueue {
+    sender: Option<mpsc::Sender<PendingUsage>>,
+    next_sequence: i64,
+}
+
 pub(super) struct UsageJournal {
-    entries: std::sync::Mutex<Option<mpsc::Sender<PendingUsage>>>,
+    entries: std::sync::Mutex<UsageQueue>,
     attempt: Arc<FlowWorkAttempt030>,
 }
 
 impl UsageJournal {
     pub(super) fn new(work: &AgentWork030) -> (Self, AbortOnDropHandle<()>) {
-        let (send, receive) = mpsc::channel(64);
-        let pool = work.operator.work_store();
+        let (journal, receive) = Self::channel(work.attempt.clone(), 64);
+        let writer = tokio::spawn(write_usage(work.operator.work_store(), receive));
+        (journal, AbortOnDropHandle::new(writer))
+    }
+
+    fn channel(
+        attempt: FlowWorkAttempt030,
+        capacity: usize,
+    ) -> (Self, mpsc::Receiver<PendingUsage>) {
+        let (send, receive) = mpsc::channel(capacity);
         (
             Self {
-                entries: std::sync::Mutex::new(Some(send)),
-                attempt: Arc::new(work.attempt.clone()),
+                entries: std::sync::Mutex::new(UsageQueue {
+                    sender: Some(send),
+                    next_sequence: 0,
+                }),
+                attempt: Arc::new(attempt),
             },
-            AbortOnDropHandle::new(tokio::spawn(write_usage(pool, receive))),
+            receive,
         )
     }
 
@@ -131,16 +151,19 @@ impl UsageJournal {
     }
 
     fn record(&self, entry: Value) {
-        let mut entry = PendingUsage {
-            entry,
-            attempt: self.attempt.clone(),
-            failure: Some("writerStopped"),
-        };
-        let entries = self
+        let mut entries = self
             .entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(send) = entries.as_ref() {
+        // Reserve the ordinal before enqueue so a full queue leaves a visible gap.
+        let mut entry = PendingUsage {
+            entry,
+            sequence: entries.next_sequence,
+            attempt: self.attempt.clone(),
+            failure: Some("writerStopped"),
+        };
+        entries.next_sequence += 1;
+        if let Some(send) = entries.sender.as_ref() {
             match send.try_send(entry) {
                 Ok(()) => {}
                 Err(mpsc::error::TrySendError::Full(mut entry)) => {
@@ -163,20 +186,24 @@ impl UsageJournal {
         self.entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sender
             .take();
+        let stop_limit = tokio::time::Instant::now() + STOP_FLUSH_LIMIT;
         let stop_timeout = async {
-            if let Some(deadline) = deadline {
-                tokio::time::sleep_until(deadline).await;
-            } else {
-                cancel.cancelled().await;
-                tokio::time::sleep(stop_cleanup).await;
-            }
+            let cleanup_end = match deadline {
+                Some(deadline) => deadline,
+                None => {
+                    cancel.cancelled().await;
+                    tokio::time::Instant::now() + stop_cleanup
+                }
+            };
+            tokio::time::sleep_until(cleanup_end.min(stop_limit)).await;
         };
         tokio::select! {
             biased;
             _ = &mut writer => return,
             _ = stop_timeout => {}
-            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+            _ = tokio::time::sleep(USAGE_TIMEOUT) => {}
         }
         writer.abort();
         let _ = writer.await;
@@ -185,6 +212,7 @@ impl UsageJournal {
 
 struct PendingUsage {
     entry: Value,
+    sequence: i64,
     attempt: Arc<FlowWorkAttempt030>,
     failure: Option<&'static str>,
 }
@@ -199,6 +227,7 @@ impl Drop for PendingUsage {
                 "identity": self.attempt.identity(),
                 "activationId": self.attempt.work().activation_id,
                 "attemptId": self.attempt.provider_attempt_id(),
+                "sequence": self.sequence,
                 "reason": reason,
                 "entry": self.entry,
             }));
@@ -207,7 +236,6 @@ impl Drop for PendingUsage {
 }
 
 async fn write_usage(pool: SqlitePool, mut entries: mpsc::Receiver<PendingUsage>) {
-    let mut sequence = 0i64;
     while let Some(mut pending) = entries.recv().await {
         let identity = pending.attempt.identity();
         let write = sqlx::query(
@@ -219,15 +247,14 @@ async fn write_usage(pool: SqlitePool, mut entries: mpsc::Receiver<PendingUsage>
         .bind(&identity.flow_invocation_id)
         .bind(&pending.attempt.work().activation_id)
         .bind(pending.attempt.provider_attempt_id())
-        .bind(sequence)
+        .bind(pending.sequence)
         .bind(pending.entry.to_string())
         .execute(&pool);
-        pending.failure = match tokio::time::timeout(Duration::from_secs(1), write).await {
+        pending.failure = match tokio::time::timeout(USAGE_TIMEOUT, write).await {
             Ok(Ok(_)) => None,
             Ok(Err(_)) => Some("writeFailed"),
             Err(_) => Some("writeTimeout"),
         };
-        sequence += 1;
     }
 }
 
@@ -685,4 +712,98 @@ pub(super) fn reference_text<'a>(
             Value::Object(reference)
         )
     })
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_caps_a_blocked_flush_even_when_requested_during_drain() {
+        for (delay, cleanup, expected) in [(0, 5000, 1000), (250, 100, 350), (1250, 5000, 1250)] {
+            let attempt = FlowWorkAttempt030::registry_fixture030("stop");
+            let (journal, _) = UsageJournal::channel(attempt, 1);
+            let writer = AbortOnDropHandle::new(tokio::spawn(std::future::pending::<()>()));
+            let cancel = CancellationToken::new();
+            let start = tokio::time::Instant::now();
+            let request = async {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                cancel.cancel();
+            };
+            tokio::join!(
+                request,
+                journal.finish(writer, &cancel, None, Duration::from_millis(cleanup))
+            );
+            assert!(
+                start.elapsed().abs_diff(Duration::from_millis(expected))
+                    < Duration::from_millis(5)
+            );
+        }
+    }
+
+    #[test]
+    fn a_full_queue_leaves_a_gap_in_the_retained_sequence() {
+        let attempt = FlowWorkAttempt030::registry_fixture030("full");
+        let (journal, mut receiver) = UsageJournal::channel(attempt, 1);
+        journal.record(json!("first"));
+        journal.record(json!("rejected"));
+        let mut first = receiver.try_recv().unwrap();
+        first.failure = None;
+        journal.record(json!("last"));
+        let mut last = receiver.try_recv().unwrap();
+        last.failure = None;
+        assert_eq!((first.sequence, last.sequence), (0, 2));
+    }
+
+    #[tokio::test]
+    async fn usage_survives_brief_pool_contention_at_work_end() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let mut held = pool.acquire().await.unwrap();
+        sqlx::query(
+            "CREATE TABLE engine_argentic_usage (
+            system_id, invocation_id, activation_id, attempt_id, sequence, entry_json)",
+        )
+        .execute(&mut *held)
+        .await
+        .unwrap();
+        let attempt = FlowWorkAttempt030::registry_fixture030("busy");
+        let (journal, receive) = UsageJournal::channel(attempt, 2);
+        let writer = AbortOnDropHandle::new(tokio::spawn(write_usage(pool.clone(), receive)));
+        tokio::time::pause();
+        journal.record(json!("provider"));
+        journal.record(json!("work"));
+        let drain = tokio::spawn(async move {
+            journal
+                .finish(
+                    writer,
+                    &CancellationToken::new(),
+                    None,
+                    Duration::from_secs(5),
+                )
+                .await;
+        });
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_millis(1250)).await;
+        tokio::task::yield_now().await;
+        tokio::time::resume();
+        drop(held);
+        drain.await.unwrap();
+        let rows: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT sequence,entry_json FROM engine_argentic_usage ORDER BY sequence",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            [
+                (0, json!("provider").to_string()),
+                (1, json!("work").to_string())
+            ]
+        );
+    }
 }
