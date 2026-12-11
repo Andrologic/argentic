@@ -376,6 +376,16 @@ impl RunRequestBudget {
         }))
     }
 
+    /// Capture the allowance after all works sharing it have joined.
+    pub fn idle_checkpoint(&self) -> Option<RunRequestCheckpoint> {
+        let attempts = self.0.attempts.lock().ok()?;
+        (attempts.reserved == 0).then(|| RunRequestCheckpoint {
+            limit: self.limit(),
+            remaining: attempts.available,
+            charged_tokens: self.charged_tokens(),
+        })
+    }
+
     pub fn limit(&self) -> u32 {
         self.0.limit
     }
@@ -407,6 +417,30 @@ impl RunRequestBudget {
 
     pub fn charged_tokens(&self) -> u64 {
         self.0.charged_tokens.load(Ordering::Relaxed)
+    }
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RunRequestCheckpoint {
+    limit: u32,
+    remaining: u32,
+    charged_tokens: u64,
+}
+
+impl RunRequestCheckpoint {
+    /// Restore a quiescent run under its original configured request limit.
+    pub fn restore(self, limit: u32) -> Option<RunRequestBudget> {
+        (limit != 0 && limit == self.limit && self.remaining <= limit).then(|| {
+            RunRequestBudget(Arc::new(RunBudget {
+                limit,
+                attempts: Mutex::new(RunAttempts {
+                    available: self.remaining,
+                    reserved: 0,
+                }),
+                charged_tokens: AtomicU64::new(self.charged_tokens),
+            }))
+        })
     }
 }
 
@@ -827,6 +861,7 @@ mod request_budget_tests {
             Err(ProviderError::RunRequestLimit)
         );
         assert_eq!(run.remaining(), 1);
+        assert!(run.idle_checkpoint().is_none());
         assert_eq!(delivery.fresh().charge_attempt(), Ok(()));
         assert_eq!(run.remaining(), 0);
     }
