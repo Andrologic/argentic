@@ -54,16 +54,35 @@ def main():
     args = parser.parse_args()
     models = defaultdict(lambda: defaultdict(dict))
     skipped = Counter()
+    settings = {}
+    binaries = {}
     for path in args.jsonl:
         with path.open(encoding="utf-8") as file:
+            header = {}
+            source = object()
             for line in file:
                 row = json.loads(line)
                 if "case" not in row:
+                    header = row
+                    source = object()
                     continue
                 if row.get("skipped"):
                     skipped[row["reason"]] += 1
                     continue
-                attempts = models[row["model"]][row["runner"]]
+                model, runner = row["model"], row["runner"]
+                if header.get("model", model) != model:
+                    parser.error(f"{path}: result model differs from campaign header")
+                # Legacy files can be summarized alone. Without provenance we
+                # cannot establish that two sets of repetitions are comparable.
+                shared = {k: v for k, v in header.items() if k not in ("binaries_sha256", "environment", "platform")}
+                if not all(shared.get(k) for k in ("revision", "protocol", "bench_sha256", "fixtures_sha256")):
+                    shared = source
+                binary = header.get("binaries_sha256", {}).get(runner) or source
+                if settings.setdefault(model, shared) != shared:
+                    parser.error(f"{path}: incompatible campaign settings for {model}")
+                if binaries.setdefault((model, runner), binary) != binary:
+                    parser.error(f"{path}: incompatible binary for {model} {runner}")
+                attempts = models[model][runner]
                 key = (row["case"], row["repetition"])
                 if key in attempts:
                     parser.error(f"duplicate result: {row['model']} {row['runner']} {key}")

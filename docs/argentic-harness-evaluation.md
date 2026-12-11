@@ -124,7 +124,11 @@ premier essai, pour reprendre une campagne par répétition complète.
 Lancer chaque campagne seule, sur un GPU au repos. Regrouper les JSONL
 avec `python3 scripts/summarize-real-models.py qwen.jsonl gpt-oss.jsonl`.
 Le script calcule les intervalles de Wilson à 95 % et apparie les essais
-par modèle, tâche et numéro de répétition.
+par modèle, tâche et numéro de répétition. Pour un même modèle, le script
+refuse de regrouper des campagnes dont la révision, le protocole, les
+réglages ou les empreintes des scripts diffèrent. Chaque harnais doit aussi
+conserver le même binaire. Analyser séparément les anciens fichiers sans
+ces métadonnées.
 
 Par défaut, le relais transmet le corps des requêtes Argentic et les
 requêtes Responses directes de Codex à l’identique. Chaque tentative

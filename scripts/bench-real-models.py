@@ -800,6 +800,28 @@ def check_fixtures(args, cases):
         print(f"{case.name}: {len(examples)} examples passed")
 
 
+def check_campaign_summary():
+    """Split repetitions may be combined only for the same campaign."""
+    header = {"model": "fixture", "revision": "rev1", "protocol": "chat-completions",
+              "binaries_sha256": {"argentic": "bin1"}, "fixtures_sha256": "cases1",
+              "bench_sha256": "bench1"}
+    row = {"model": "fixture", "runner": "argentic", "case": "sample", "success": True,
+           "checker_passed": True, "failure": None}
+    with tempfile.TemporaryDirectory() as temp:
+        paths = [Path(temp) / name for name in ("first.jsonl", "second.jsonl")]
+        for change in ({}, {"revision": "rev2"}, {"protocol": "openai-responses"},
+                       {"binaries_sha256": {"argentic": "bin2"}}, {"fixtures_sha256": "cases2"}):
+            for index, path in enumerate(paths):
+                records = [header if not index else header | change, row | {"repetition": index + 1}]
+                path.write_text("".join(json.dumps(record) + "\n" for record in records))
+            result = subprocess.run([sys.executable, SCRIPT.with_name("summarize-real-models.py"), *paths],
+                                    text=True, capture_output=True)
+            if change:
+                assert result.returncode == 2 and "incompatible" in result.stderr, change
+            else:
+                assert result.returncode == 0 and "2/2" in result.stdout, result.stderr
+
+
 def check_bench():
     """Exercise late SQLite publication, reconnects and the gateway with no model."""
     assert not rejected_tool_choice({"status": 400, "provider_error": {
@@ -1130,6 +1152,7 @@ def main():
     cases = [case for case in CASES if args.case is None or case.name in args.case]
     if args.check_fixtures:
         check_fixtures(args, cases)
+        check_campaign_summary()
         check_bench()
         if args.argentic_host is not None:
             check_host(args)
