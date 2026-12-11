@@ -100,7 +100,7 @@ def main():
     measure(runtime, "standalone::tests::run_capacity_is_returned_after_start_commit_rolls_back")
     for case in (
         "reads_and_submits_schema_valid_result",
-        "compaction_summarizes_old_turns_and_preserves_the_active_wire_prefix",
+        "h14_compaction_summarizes_old_turns_and_preserves_the_active_wire_prefix",
         "resumed_work_keeps_its_current_reference_during_compaction",
         "a_write_approval_is_one_shot_and_stop_cancels_the_next_ask",
         "stalled_argentic_streams_leave_other_runs_progressing",
@@ -112,12 +112,12 @@ def main():
         "long_mailbox_run_keeps_completed_journal_replayable",
         "unrelated_delivery_and_stop_survive_damaged_input_history",
         "provider_faults_preserve_only_confirmed_workspace_effects",
-        "argentic_run_request_limit_spans_activations_and_isolates_runs",
+        "h14_argentic_run_request_limit_spans_activations_and_isolates_runs",
         "run_request_limits_keep_concurrent_runs_isolated",
         "messages_faults_preserve_only_confirmed_workspace_effects",
         "responses_faults_preserve_only_confirmed_workspace_effects",
         "argentic_review_spends_the_same_http_request_allowance",
-        "argentic_compaction_spends_the_same_http_request_allowance",
+        "h14_argentic_compaction_reserves_the_last_http_request",
         "delegation_charges_parent_turns_and_tokens",
         "stop_delivers_partial_publication_to_the_host",
         "restart_fences_an_unconfirmed_workspace_publication",

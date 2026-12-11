@@ -301,7 +301,7 @@ jobs:
 
       - name: Test the benchmark relay with simulated providers
         if: runner.os == 'Linux' && inputs.suite != 'reader' && matrix.lane == 'support'
-        run: python3 scripts/bench-real-models.py --check-fixtures --case policy-refusal --argentic-host "$CARGO_TARGET_DIR/debug/argentic-host"
+        run: python3 scripts/bench-real-models.py --check-fixtures --case policy-refusal --case policy-ask-secret-store --case c-make-retry-delay --argentic-host "$CARGO_TARGET_DIR/debug/argentic-host"
 
       - name: Test approval boundary
         if: matrix.lane == 'support'

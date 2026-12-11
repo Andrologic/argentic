@@ -48,22 +48,52 @@ def display(models):
                 print(f"| {case} | {len(pairs)} | {counts[0]} | {counts[1]} |")
 
 
+def campaign_identity(header, runner, source):
+    settings = {key: value for key, value in header.items() if key != "binaries_sha256"}
+    binary = header.get("binaries_sha256", {}).get(runner)
+    required = ("revision", "model", "protocol", "bench_sha256", "fixtures_sha256",
+                "chat_bridge_sha256", "context", "turns", "timeout", "output_tokens",
+                "upstream_kind", "relay_mode")
+    # An explicit null records a disabled option. A missing key says nothing.
+    options = ("reasoning_effort", "reasoning_replay", "argentic_chat_options")
+    if (binary and (settings.get("environment") or settings.get("platform"))
+            and all(settings.get(key) for key in required)
+            and all(key in settings for key in options)):
+        return settings, binary
+    # Summarize legacy data within one section and runner only.
+    return (source, runner), binary
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("jsonl", nargs="+", type=Path)
     args = parser.parse_args()
     models = defaultdict(lambda: defaultdict(dict))
     skipped = Counter()
+    settings = {}
+    binaries = {}
     for path in args.jsonl:
         with path.open(encoding="utf-8") as file:
+            header = {}
+            source = object()
             for line in file:
                 row = json.loads(line)
                 if "case" not in row:
+                    header = row
+                    source = object()
                     continue
                 if row.get("skipped"):
                     skipped[row["reason"]] += 1
                     continue
-                attempts = models[row["model"]][row["runner"]]
+                model, runner = row["model"], row["runner"]
+                if header.get("model", model) != model:
+                    parser.error(f"{path}: result model differs from campaign header")
+                shared, binary = campaign_identity(header, runner, source)
+                if settings.setdefault(model, shared) != shared:
+                    parser.error(f"{path}: incompatible campaign settings for {model}")
+                if binaries.setdefault((model, runner), binary) != binary:
+                    parser.error(f"{path}: incompatible binary for {model} {runner}")
+                attempts = models[model][runner]
                 key = (row["case"], row["repetition"])
                 if key in attempts:
                     parser.error(f"duplicate result: {row['model']} {row['runner']} {key}")
