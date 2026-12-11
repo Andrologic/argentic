@@ -1,9 +1,11 @@
 //! Read-only replay of flow transitions and durable human/clock arbitration.
 //! This does not authenticate live host inputs or re-run the compiler, providers,
-//! preparation/content policies, work protocol, calls or protocol schema validators.
+//! preparation/content policies, calls or protocol schema validators.
 use crate::persistence::{flow030::*, flow_store030};
 #[path = "replay_human030.rs"]
 mod human;
+#[path = "replay_work030.rs"]
+mod work;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::{sqlite::SqliteConnectOptions, Connection, Row, SqliteConnection};
@@ -13,15 +15,20 @@ use std::{
 };
 
 /// Host evidence still requires its own verifier, even when replay succeeds.
-pub const OUTSIDE_REPLAY: &[&str] = &[
-    "031-032: Start delivery registry and UI intents",
-    "033/035: native owner fencing, generation lifecycle, handoff and no-admission authentication (only settlement correlation is checked)",
-    "034: engine_flow030_preparations, engine_flow030_occurrence_provenance",
-    "036: engine_flow030_work_admissions, engine_flow030_work_authorizations, engine_flow030_work_state, engine_flow030_work_events, engine_flow030_work_checks (only Start settlement and provider-attempt correlation are checked)",
-    "037: engine_flow030_route_source_attestations, engine_flow030_route_content_contexts, engine_flow030_route_content_receipts",
-    "038: engine_flow030_system_stop_requests",
-    "039: engine_flow030_calls, engine_flow030_call_causes, engine_flow030_call_diagnostics (only NotStarted proof, terminal clock retirement, and joined failure with a reserved human answer are checked)",
-];
+const fn limits(work: &'static str) -> [&'static str; 7] {
+    [
+        "031-032: Start delivery registry and UI intents",
+        "033/035: native owner fencing, generation lifecycle, handoff and no-admission authentication (only settlement correlation is checked)",
+        "034: engine_flow030_preparations, engine_flow030_occurrence_provenance",
+        work,
+        "037: engine_flow030_route_source_attestations, engine_flow030_route_content_contexts, engine_flow030_route_content_receipts",
+        "038: engine_flow030_system_stop_requests",
+        "039: engine_flow030_calls, engine_flow030_call_causes, engine_flow030_call_diagnostics (only NotStarted proof, terminal clock retirement, and joined failure with a reserved human answer are checked)",
+    ]
+}
+
+pub const OUTSIDE_REPLAY: &[&str] = &limits("036: engine_flow030_work_admissions, engine_flow030_work_authorizations, engine_flow030_work_state, engine_flow030_work_events, engine_flow030_work_checks (only Start settlement and provider-attempt correlation are checked)");
+const OUTSIDE_WORK_REPLAY: &[&str] = &limits("036: native admission policy and provenance, live owner fencing, physical execution and check claims (retained work attribution, journals, decisions and check reservations are compared)");
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -311,6 +318,26 @@ fn private_snapshot(path: &Path) -> std::io::Result<tempfile::TempDir> {
 /// even in read-only mode, so only a private temporary copy is opened by SQLite.
 /// The caller must quiesce a live writer before copying its database files.
 pub async fn verify_path030(path: &Path, system_id: &str, invocation_id: &str) -> ReplayVerdict030 {
+    verify_file(path, system_id, invocation_id, false).await
+}
+
+/// Includes exhaustive replay of retained work in the same read-only snapshot.
+/// Quiesce live writers as for [`verify_path030`]. Cost includes reading and
+/// decoding each ticket and decision, including their historical state prefixes.
+pub async fn verify_path030_with_work(
+    path: &Path,
+    system_id: &str,
+    invocation_id: &str,
+) -> ReplayVerdict030 {
+    verify_file(path, system_id, invocation_id, true).await
+}
+
+async fn verify_file(
+    path: &Path,
+    system_id: &str,
+    invocation_id: &str,
+    with_work: bool,
+) -> ReplayVerdict030 {
     let owned_path = path.to_owned();
     let prepare_snapshot = tokio::task::spawn_blocking(move || {
         let wal = companion(&owned_path, "-wal");
@@ -349,7 +376,7 @@ pub async fn verify_path030(path: &Path, system_id: &str, invocation_id: &str) -
             .await
             .map_err(storage)?;
         let mut tx = db.begin().await.map_err(storage)?;
-        let result = verify(&mut tx, system_id, invocation_id).await;
+        let result = verify(&mut tx, system_id, invocation_id, with_work).await;
         tx.rollback().await.map_err(storage)?;
         db.close().await.map_err(storage)?;
         result
@@ -359,7 +386,11 @@ pub async fn verify_path030(path: &Path, system_id: &str, invocation_id: &str) -
         ok: result.is_ok(),
         human_projection: result.as_ref().ok().cloned(),
         divergence: result.err(),
-        outside_replay: OUTSIDE_REPLAY,
+        outside_replay: if with_work {
+            OUTSIDE_WORK_REPLAY
+        } else {
+            OUTSIDE_REPLAY
+        },
     }
 }
 
@@ -397,6 +428,7 @@ async fn verify(
     db: &mut SqliteConnection,
     system: &str,
     invocation: &str,
+    with_work: bool,
 ) -> Result<human::HumanProjection030> {
     let run = sqlx::query("SELECT snapshot_id,epoch,source_json,plan_json,state_json FROM engine_flow030_runs WHERE system_id=? AND invocation_id=?")
         .bind(system).bind(invocation).fetch_optional(&mut *db).await.map_err(storage)?
@@ -740,6 +772,9 @@ async fn verify(
                 error.event_id = Some(event.event_id.clone());
                 error
             })?;
+    }
+    if with_work {
+        work::verify(db, &state, capture_json, &produced, &outbox, &work_results).await?;
     }
     human::verify(db, &state, &plan, capture_json)
         .await
