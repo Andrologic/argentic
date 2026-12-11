@@ -1119,11 +1119,15 @@ async fn verify_settlement(
     .fetch_optional(&mut *db)
     .await
     .map_err(storage)?;
-    equal(
-        "outbox.ownerEpoch",
-        &owner,
-        &Some(row.try_get::<String, _>("owner_epoch").map_err(storage)?),
-    )?;
+    let epoch: &str = row.try_get("owner_epoch").map_err(storage)?;
+    if owner.as_deref() != Some(epoch)
+        && (status != "settled"
+            || !crate::engine::flow::recovery::previous_owner(db, id, epoch, None)
+                .await
+                .map_err(storage)?)
+    {
+        return Err(mismatch("outbox.ownerEpoch", owner, epoch));
+    }
     let handoff = sqlx::query("SELECT owner_epoch,generation,receipt_json FROM engine_flow030_handoffs WHERE system_id=? AND invocation_id=? AND effect_id=?")
         .bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(&effect.id).fetch_optional(&mut *db).await.map_err(storage)?;
     let no_admission: Option<String> = sqlx::query_scalar("SELECT proof_json FROM engine_flow030_no_admissions WHERE system_id=? AND invocation_id=? AND start_effect_id=?")

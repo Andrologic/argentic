@@ -174,6 +174,6 @@ pub(crate) use receipt::{
 #[cfg(test)]
 pub(crate) use recovery::RECOVERY_TEST_HOST030;
 pub(crate) use recovery::{
-    flow040_contracts_json, interrupt_previous_runs030, interrupt_run030, recover_pending_stops030,
-    recover_stop030, revoke_generation,
+    flow040_contracts_json, interrupt_previous_runs030, interrupt_previous_runs_except030,
+    interrupt_run030, recover_pending_stops030, recover_stop030, revoke_generation,
 };

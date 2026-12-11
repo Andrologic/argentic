@@ -206,6 +206,7 @@ enum Scenario {
     DestinationDenied,
     Stopped,
     Restarted,
+    RestartAfterReservation,
     LostResult,
     InvalidResult,
     StopAfterDispatch,
@@ -294,6 +295,8 @@ async fn check_scenario(scenario: Scenario) {
             )]))
         }));
     }
+    let reserved = (scenario == Scenario::RestartAfterReservation)
+        .then(|| f.host.flow030().install_operator_test_hook("call.reserved"));
     let tasks = start_calls(
         &f,
         config.clone(),
@@ -302,6 +305,33 @@ async fn check_scenario(scenario: Scenario) {
             humans: None,
         }),
     );
+    if let Some(reserved) = reserved {
+        tokio::time::timeout(WAIT, reserved.reached())
+            .await
+            .unwrap();
+        let recovery = crate::Engine::new_wal();
+        let lease = recovery.start_lease().await.unwrap();
+        let captures = flow::recovery::candidates(&f.pool).await.unwrap();
+        assert_eq!(captures.len(), 1);
+        assert!(
+            flow::recovery::adopt(&recovery, &lease, &f.pool, &captures[0], None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        crate::api::interrupt_previous_runs(&f.pool).await.unwrap();
+        reserved.release();
+        let _ = tokio::time::timeout(
+            WAIT,
+            f.host.flow030().supervisors.wait(&f.owner.system_start_id),
+        )
+        .await
+        .unwrap();
+        assert!(prompts.try_recv().is_err());
+        assert!(state.requests.lock().unwrap().is_empty());
+        peer.abort();
+        return;
+    }
     let mut card_id = None;
     if scenario != Scenario::Vault {
         let response = tokio::time::timeout(WAIT, prompts.recv()).await.unwrap();
@@ -375,6 +405,16 @@ async fn check_scenario(scenario: Scenario) {
         tokio::time::timeout(WAIT, blocked.notified())
             .await
             .unwrap();
+        let recovery = crate::Engine::new_wal();
+        let lease = recovery.start_lease().await.unwrap();
+        for capture in flow::recovery::candidates(&f.pool).await.unwrap() {
+            assert!(
+                flow::recovery::adopt(&recovery, &lease, &f.pool, &capture, None)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
         // The peer is still waiting before sending its HTTP response headers.
         tokio::time::timeout(
             Duration::from_secs(3),
@@ -610,6 +650,11 @@ async fn private_mcp_confirmed_status_survives_deadline_before_settlement() {
 #[tokio::test]
 async fn private_mcp_malformed_result_remains_indeterminate() {
     check_scenario(Scenario::InvalidResult).await;
+}
+
+#[tokio::test]
+async fn private_mcp_restart_fences_a_call_reserved_before_outbox_claim() {
+    check_scenario(Scenario::RestartAfterReservation).await;
 }
 
 #[test]

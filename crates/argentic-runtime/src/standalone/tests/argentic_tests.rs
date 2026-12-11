@@ -1848,6 +1848,82 @@ async fn queues_works_on_one_named_instance_and_isolates_other_names() {
 }
 
 #[tokio::test]
+async fn resumed_argentic_work_compacts_an_old_mission_without_repository_guidance() {
+    let mut server = Server::start().await;
+    let mut doc = document();
+    doc["agents"]["worker"]["permissions"] = json!({"preset":"read-only","rules":[
+        {"action":"read","effect":"deny"}
+    ]});
+    let step = &mut doc["flow"]["steps"]["read"];
+    step["instance"] = json!("shared");
+    step["prompt"] = json!("Submit the current result.");
+    let fixture = Fixture::new(&doc.to_string());
+    let mut cfg = config(&server.base_url, None);
+    cfg["providers"]["local"]["contextWindowTokens"] = json!(4096);
+    let host = open(&fixture, false)
+        .await
+        .with_argentic(serde_json::from_value(cfg).unwrap())
+        .unwrap()
+        .with_argentic_session_checkpoints();
+    let prior = start(&host).await;
+    let first = server.next().await;
+    let messages = first.body["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2, "{messages:?}");
+    assert_eq!(messages[0]["role"], "system");
+    let mission = messages[1]["content"].as_str().unwrap().to_owned();
+    submit_done(first);
+    let state = finish(&host, &prior).await;
+    completed(&state);
+    let checkpoint = ArgenticSessionCheckpoint {
+        system_start_id: prior.receipt.identity.system_start_id.clone(),
+        activation_id: state["activations"][0]["id"].as_str().unwrap().into(),
+    };
+
+    // Simulate history recorded when the provider had a larger context window.
+    let seeded = sqlx::query(
+        "UPDATE engine_argentic_session_checkpoints
+         SET history = CAST(json_replace(CAST(history AS TEXT), '$.messages[0].User', ?) AS BLOB)
+         WHERE system_id = ? AND activation_id = ?
+           AND json_type(CAST(history AS TEXT), '$.messages[0].User') = 'text'",
+    )
+    .bind("Old mission ".repeat(1600))
+    .bind(&checkpoint.system_start_id)
+    .bind(&checkpoint.activation_id)
+    .execute(&host.pool)
+    .await
+    .unwrap();
+    assert_eq!(seeded.rows_affected(), 1);
+
+    let mut resume_entry = entry().unwrap();
+    resume_entry.delivery_id = "resumed-context".into();
+    let resumed = host
+        .start_with_argentic_session_checkpoint(
+            "resume-context".into(),
+            Some(resume_entry),
+            &opt_in(),
+            checkpoint,
+        )
+        .await
+        .unwrap();
+    let request = tokio::select! {
+        request = server.next() => request,
+        state = finish(&host, &resumed) => panic!(
+            "Resumed work exited before sending its mission: {}", state["activations"][0]["result"]
+        ),
+    };
+    let messages = request.body["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 3, "{messages:?}");
+    assert_eq!(messages[0]["role"], "system");
+    assert!(messages[1]["content"]
+        .as_str()
+        .is_some_and(|text| text.ends_with("earlier messages omitted")));
+    assert_eq!(messages[2]["content"], mission);
+    submit_done(request);
+    completed(&finish(&host, &resumed).await);
+    close(&host).await;
+}
+
+#[tokio::test]
 async fn remaining_stop_joins_a_work_and_keeps_its_shared_conversation() {
     let mut server = Server::start().await;
     let mut doc = document();

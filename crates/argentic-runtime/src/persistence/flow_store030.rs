@@ -59,7 +59,7 @@ pub trait Authority030 {
 }
 
 #[derive(Debug)]
-pub enum Apply030 {
+pub(crate) enum Apply030 {
     Applied(FlowReceipt030),
     Replayed(FlowReceipt030),
     Diagnostic(Value),
@@ -305,7 +305,7 @@ async fn load(
     Ok((state, row.try_get("plan_json")?))
 }
 
-pub async fn initialize_tx<A: Authority030>(
+pub(crate) async fn initialize_tx<A: Authority030>(
     db: &mut SqliteConnection,
     authority: &A,
     identity: &FlowIdentity030,
@@ -332,7 +332,7 @@ pub async fn initialize_tx<A: Authority030>(
     Ok(())
 }
 
-pub async fn apply_tx<A: Authority030>(
+pub(crate) async fn apply_tx<A: Authority030>(
     db: &mut SqliteConnection,
     authority: &A,
     event: &FlowEvent030,
@@ -553,7 +553,7 @@ pub(crate) async fn pending_effect_tx(
 /// its admission exclusion across all eligibility changes, this transaction's
 /// acknowledged commit, and synchronous transfer to a cancellable, joinable
 /// owner. A failed or unknown commit must not result in any external IO.
-pub async fn claim_tx<A: Authority030>(
+pub(crate) async fn claim_tx<A: Authority030>(
     db: &mut SqliteConnection,
     authority: &A,
     id: &FlowIdentity030,
@@ -581,7 +581,7 @@ pub async fn claim_tx<A: Authority030>(
     Ok(effect)
 }
 
-pub async fn settle_tx<A: Authority030>(
+pub(crate) async fn settle_tx<A: Authority030>(
     db: &mut SqliteConnection,
     authority: &A,
     id: &FlowIdentity030,

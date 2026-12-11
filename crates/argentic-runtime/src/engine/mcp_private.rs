@@ -370,6 +370,7 @@ pub(crate) async fn interrupt_cards(
     db: &mut SqliteConnection,
     generation: Option<&str>,
     system: Option<&str>,
+    adopted_generation: Option<&str>,
 ) -> Result<()> {
     if !journal_installed(db).await? {
         return Ok(());
@@ -379,8 +380,8 @@ pub(crate) async fn interrupt_cards(
          WHERE prompt_state IN ('checking','awaiting')
          AND call_id IN (SELECT c.call_id FROM engine_flow030_calls c
              JOIN engine_flow030_owners o USING(system_id,invocation_id)
-             WHERE o.status='live' AND (? IS NULL OR o.generation=?) AND (? IS NULL OR c.system_id=?))",
+             WHERE o.status='live' AND (? IS NULL OR o.generation=?) AND (? IS NULL OR c.system_id=?) AND (? IS NULL OR o.generation<>?))",
     )
-    .bind(generation).bind(generation).bind(system).bind(system).execute(db).await?;
+    .bind(generation).bind(generation).bind(system).bind(system).bind(adopted_generation).bind(adopted_generation).execute(db).await?;
     Ok(())
 }

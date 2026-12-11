@@ -31,12 +31,13 @@ impl HumanBroker030 {
         let event_id = uuid();
         let input = HostClockInput030 {
             identity: self.identity.clone(),
-            owner: self.owner.clone(),
+            owner: self.journal_owner.clone(),
             event_id: event_id.clone(),
             expected_revision: row.try_get("revision")?,
             state_json: row.try_get("state_json")?,
-            event_json: json!({"owner":self.owner,"eventId":event_id,"nowMs":now,"event":event})
-                .to_string(),
+            event_json:
+                json!({"owner":self.journal_owner,"eventId":event_id,"nowMs":now,"event":event})
+                    .to_string(),
             options_json: json!({"maxSliceMs":2147483647}).to_string(),
         };
         sqlx::query("INSERT INTO engine_flow030_clock_events(system_id,invocation_id,event_id,ticket_json) VALUES(?,?,?,?)")
@@ -287,7 +288,7 @@ impl HumanBroker030 {
                 .ok_or_else(|| failure("CORRELATION", "clock", "Stored journal invalid"))?;
             require(
                 journal["format"] == "macro-agsdl-human-clock-journal/1"
-                    && journal["owner"] == serde_json::to_value(&self.owner)?
+                    && journal["owner"] == serde_json::to_value(&self.journal_owner)?
                     && journal["options"]
                         == argentic_core::durable_json::value(&input.options_json)?
                     && entries.len() == previous.len() + 1
@@ -302,8 +303,8 @@ impl HumanBroker030 {
         let event: Value = argentic_core::durable_json::value(&input.event_json)?;
         require(
             input.identity == self.identity
-                && input.owner == self.owner
-                && event["owner"] == serde_json::to_value(&self.owner)?
+                && input.owner == self.journal_owner
+                && event["owner"] == serde_json::to_value(&self.journal_owner)?
                 && event["eventId"] == input.event_id
                 && input.options_json == r#"{"maxSliceMs":2147483647}"#,
             "Clock ticket differs from its native owner or options",
@@ -313,7 +314,7 @@ impl HumanBroker030 {
         let revision = crate::persistence::next(&input.expected_revision);
         let changed = sqlx::query("UPDATE engine_flow030_clock SET revision=?,state_json=?,receipt_json=?,observed_ms=? WHERE system_id=? AND invocation_id=? AND revision=? AND state_json=? AND owner_epoch=? AND generation=?")
             .bind(&revision).bind(&output.state_json).bind(&output.receipt_json).bind(event["nowMs"].as_str())
-            .bind(&self.identity.system_start_id).bind(&self.identity.flow_invocation_id).bind(&input.expected_revision).bind(&input.state_json).bind(&self.owner.owner_epoch).bind(&self.generation).execute(&mut *db).await?;
+            .bind(&self.identity.system_start_id).bind(&self.identity.flow_invocation_id).bind(&input.expected_revision).bind(&input.state_json).bind(&self.journal_owner.owner_epoch).bind(&self.journal_generation).execute(&mut *db).await?;
         require(changed.rows_affected() == 1, "Clock CAS conflict")?;
         for request in receipt["requests"]
             .as_array()

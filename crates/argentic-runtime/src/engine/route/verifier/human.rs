@@ -36,13 +36,32 @@ pub(crate) async fn received_prompt_tx(
         return Ok(json!({"kind":"none"}));
     }
     if let Some(occurrence) = &activation.occurrence {
+        let admission: (String, String) = sqlx::query_as(
+            "SELECT owner_epoch,generation FROM engine_flow030_clock_works
+             WHERE system_id=? AND invocation_id=? AND activation_id=? AND kind='approval'",
+        )
+        .bind(&id.system_start_id)
+        .bind(&id.flow_invocation_id)
+        .bind(&activation.id)
+        .fetch_one(&mut *db)
+        .await?;
+        require(
+            (admission.0 == owner.owner_epoch && admission.1 == generation)
+                || crate::engine::flow::recovery::previous_owner(
+                    db,
+                    id,
+                    &admission.0,
+                    Some(&admission.1),
+                )
+                .await?,
+        )?;
         let raw = crate::engine::flow::route_preparation::check_persisted_occurrence(
             db,
             id,
             occurrence,
             &activation.producer,
-            &owner.owner_epoch,
-            generation,
+            &admission.0,
+            &admission.1,
         )
         .await?;
         let provenance: Value = argentic_core::durable_json::value(&raw)?;
@@ -136,9 +155,17 @@ pub(crate) fn verify_human_compose_source_tx<'a>(
             .bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(&producer.activation_id).fetch_all(&mut *db).await?;
         require(rows.len() == 1)?;
         let row = &rows[0];
+        let epoch: &str = row.try_get("owner_epoch")?;
+        let admitted_generation: &str = row.try_get("generation")?;
         require(
-            row.try_get::<&str, _>("owner_epoch")? == owner.owner_epoch
-                && row.try_get::<&str, _>("generation")? == generation
+            ((epoch == owner.owner_epoch && admitted_generation == generation)
+                || crate::engine::flow::recovery::previous_owner(
+                    db,
+                    id,
+                    epoch,
+                    Some(admitted_generation),
+                )
+                .await?)
                 && row.try_get::<&str, _>("delivery")? == "acknowledged"
                 && row.try_get::<&str, _>("resolution_json")? == row.try_get::<&str, _>("proof")?,
         )?;
@@ -161,7 +188,14 @@ pub(crate) fn verify_human_compose_source_tx<'a>(
         let event: Value = argentic_core::durable_json::value(&event_raw)?;
         let work: Value = argentic_core::durable_json::value(row.try_get("work_json")?)?;
         require(
-            event["identity"] == serde_json::to_value(id)?
+            work["identity"] == serde_json::to_value(id)?
+                && work["owner"] == json!({"systemStartId":id.system_start_id,"ownerEpoch":epoch})
+                && work["generation"] == admitted_generation
+                && work["kind"] == "approval"
+                && work["reference"]["activationId"] == activation.id
+                && work["reference"]["startEffectId"].as_str()
+                    == activation.start_effect_id.as_deref()
+                && event["identity"] == serde_json::to_value(id)?
                 && event.pointer("/kind/WorkResult/work") == Some(&work["reference"])
                 && event.pointer("/kind/WorkResult/physical")
                     == Some(&json!({"native_receipt_id":request,"descendants_joined":true})),

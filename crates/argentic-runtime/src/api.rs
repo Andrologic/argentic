@@ -699,7 +699,35 @@ impl StartSession<'_> {
             ));
         }
         self.lease.ensure_live()?;
-        let capture = inspected.capture;
+        let executors = self.engine.prepare_executors030(
+            pool,
+            &context,
+            &tasks,
+            &owner,
+            &inspected.capture,
+            current_policy,
+        )?;
+        crate::agsdl_host_runtime030::spawn_supervisor030(
+            self.engine.clone(),
+            pool.clone(),
+            context,
+            tasks,
+            owner,
+            executors,
+        )
+    }
+}
+
+impl HostState {
+    pub(crate) fn prepare_executors030(
+        &self,
+        pool: &SqlitePool,
+        context: &HostContext,
+        tasks: &StreamTasks,
+        owner: &EngineOwner,
+        capture: &StartCapture030,
+        current_policy: Arc<dyn crate::host::ActionPolicySource>,
+    ) -> Result<crate::agsdl_host_runtime030::Executors030> {
         let plan: persistence::flow030::FlowPlan030 =
             serde_json::from_str(&capture.compiled_plan_json)?;
         let document: Value = argentic_core::durable_json::value(&plan.document_json)?;
@@ -713,7 +741,7 @@ impl StartSession<'_> {
                     .any(|agent| agent.get("answerTimeoutMs").is_some())
             });
         let approvals = Arc::new(crate::agsdl_host_action_approval030::AgentActionHumans030 {
-            host: self.engine.clone(),
+            host: self.clone(),
             pool: pool.clone(),
             policy: current_policy,
         });
@@ -729,7 +757,7 @@ impl StartSession<'_> {
                 .get(id)
                 .ok_or_else(|| crate::harness::missing_executor(name, id))?;
             let executor = adapter.executor(crate::harness::AgentExecutorContext030 {
-                host: &context,
+                host: context,
                 document: &document,
                 approvals: approvals.clone(),
             })?;
@@ -737,7 +765,6 @@ impl StartSession<'_> {
         }
         #[cfg(any(test, feature = "dev-support"))]
         if let Some(fixture) = self
-            .engine
             .flow030()
             .fixture_agents
             .lock()
@@ -746,7 +773,7 @@ impl StartSession<'_> {
         {
             agents.insert("codex".into(), fixture);
         }
-        let executors = crate::agsdl_host_runtime030::Executors030 {
+        Ok(crate::agsdl_host_runtime030::Executors030 {
             agents,
             calls: Some(Arc::new(
                 crate::agsdl_host_call_executor030::CallExecutor030 {
@@ -758,7 +785,7 @@ impl StartSession<'_> {
                             config: context.clone(),
                             humans: Some(Arc::new(
                                 crate::agsdl_host_human_executor030::CallHumans030 {
-                                    app: self.engine.clone(),
+                                    app: self.clone(),
                                     pool: pool.clone(),
                                     identity: capture.identity.clone(),
                                 },
@@ -776,21 +803,13 @@ impl StartSession<'_> {
             )),
             clock: needs_clock.then(|| {
                 Arc::new(crate::agsdl_host_human_executor030::HumanClockRuntime030 {
-                    app: self.engine.clone(),
+                    app: self.clone(),
                     pool: pool.clone(),
                     tasks: tasks.clone(),
                     identity: capture.identity.clone(),
                 }) as Arc<dyn crate::agsdl_host_runtime030::RuntimeClock030>
             }),
-        };
-        crate::agsdl_host_runtime030::spawn_supervisor030(
-            self.engine.clone(),
-            pool.clone(),
-            context,
-            tasks,
-            owner,
-            executors,
-        )
+        })
     }
 }
 

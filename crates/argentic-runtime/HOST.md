@@ -58,7 +58,7 @@ project and archive markers in the table have the prefix `agsdl-`.
   refuse `call` steps. Lower-level `Engine` integrations can admit qualified
   native calls with the appropriate host context.
 - The [0.4.0 scenario tests](src/engine/host/conformance/mod.rs) record the
-  scope of the native profile, including the omitted ordinary-resume cases
+  scope of the native profile, including the skipped live Call restart
   and adapted steer-message expectations.
 
 ## Integrating from Rust
@@ -1231,12 +1231,12 @@ Treat `interrupted` or a missing command response as an uncertain outcome. A
 Start past the commit boundary keeps its worker through commit and supervisor
 attachment. After reopening the same data directory, search `ready.runs` by
 `requestId` and follow `runsNextPage` through `runs` pages. A matching record
-contains the committed receipt. Replaying a retired Start can return
-`AUTHORITY`. If you need to re-send the Start, use the identical request with
-its original `requestId` to prevent a second run. For an answer, inspect the
-human request and its revision before submitting again. For a delivery or
-operator action, inspect the run and correlate the retained state with the
-original operation.
+contains the committed receipt. If you re-send the identical Start with its
+original `requestId` under the same source, workspace and permissions, the
+host returns the committed receipt without starting another run. For an
+answer, inspect the human request and its revision before submitting again.
+For a delivery or operator action, inspect the run and correlate the retained
+state with the original operation.
 
 Disconnect drainage records describe host shutdown. A standalone
 `{"drained":true}` confirms that the host drained and closed. All shutdown
@@ -1395,20 +1395,24 @@ with `scope`, `requestId` and `action`. The action takes one of these forms.
   history and produces no timeout result. Results committed before Stop keep
   their clock retirement in the same transaction.
 
-Operator transitions and clock changes are journaled. A new host cannot
-reattach to the held Codex work. On reopening an unfinished run, `inspect`
-reports `verdict: "interrupted"`. Each retained hold has `kind: "interrupted"`
+Operator transitions and clock changes are journaled. When the host restarts
+with Codex work on hold, `inspect` reports `verdict: "interrupted"` for that
+run. Each retained hold has `kind: "interrupted"`
 and `code: "INTERRUPTED"`. `interruptedWhilePaused` records a pause at
 the restart boundary. The work-level code is a host status. The whole-run
 AgSDL recovery outcome follows no normal or error route and creates no
 step failure. If a clock ticket was outstanding, fencing retains its exact
 identity and digest for replay without applying its output. A previously
-committed Stop keeps its existing recovery rules.
+committed Stop keeps its existing recovery rules. For pending native approvals,
+see [recovery after a host restart](#recovery-after-a-host-restart).
 
 ## Storage, API and limits
 
-`standalone::Host::open_with_options` owns an exclusive OS file lock for its lifetime. It
-opens a new engine-only database or validates and upgrades an existing
+`standalone::Host::open_with_options` acquires an exclusive OS file lock.
+If the caller drops the host while a supervisor is still running, the
+supervisor retains the lock until it finishes. Call `shutdown` and `close`
+to release ownership explicitly. The host opens a new engine-only database
+or validates and upgrades an existing
 standalone database before fencing earlier owners. `sqlite::memory()` uses
 the same migration sequence in an independent in-memory pool with
 database-level locks. The bundled SQLite `memdb` VFS defaults to a 1 GiB limit
@@ -1416,14 +1420,41 @@ per database. Writes that exceed it fail with `SQLITE_FULL`, reported by the
 runtime as `STORAGE`.
 Application-owned pools and Macro keep their own schema lifecycle.
 
-After a crash, an ordinary unfinished 0.4.0 run reports
-`verdict: "interrupted"` in `inspect`. The `runs` list also reports
-`interrupted: true`. The host fences the old owner and does not retry its work
-or adopt its session. `terminationUncertain` indicates that activity may have
+### Recovery after a host restart
+
+If a standalone client loses a Start reply, it can retry after reopening
+the host. Use the same request ID, source, entry and optional session
+checkpoint, with the original workspace and permissions. The host returns
+the committed receipt, including its original run ID. It creates no work
+on this path. Use `inspect` to read the current verdict.
+
+By default, an unfinished run reports `verdict: "interrupted"` in `inspect`
+after a crash. The `runs` list reports `interrupted: true`.
+`terminationUncertain` indicates that activity may have
 survived the interruption. A remote MCP question whose answer was sent without
 a confirmed response stays reserved; while its call's termination is uncertain,
 the human projection reports that request as `uncertain` with
 `phase: "afterResolution"` rather than `resolved`.
+
+Use `--resume-after-restart` with stdio or `Host::open_resuming` in Rust to
+resume eligible runs in editions with the 0.4 flow model. The source, workspace
+and exact approved policy must match the Start capture. A pending authored
+approval keeps its request ID, revision, choices and original deadline. Time
+spent offline counts toward that deadline. The new owner restores the local
+waiter and evaluates any outstanding clock ticket.
+
+Runs with uncertain outbox effects, reserved answers, live agents or Calls,
+or pending route work that needs its original owner still interrupt. The host
+also interrupts a run once an Argentic or Codex agent has taken work, even
+if that work finished before the crash. The Argentic executor keeps the
+conversation history and remaining provider budget in memory. The Codex
+executor keeps the mapping from agent instances to thread IDs in memory.
+A run with more pending native approvals than the new host's
+active-work limit is interrupted before ownership transfers. Starts
+captured before the approved policy digest was recorded also interrupt. The
+published `restart-resumes-run` scenario requires live Call resumption and is
+skipped. The [subprocess regression](tests/host_restart.rs) covers native flow
+approvals. A graceful shutdown still issues Stop.
 
 A durable whole-run Stop survives restart in editions with the 0.4 flow
 model. On open, the host rechecks Starts that never crossed the executor
@@ -1498,7 +1529,7 @@ work broker, which interrupts the run. No version in the journal proves which
 engine wrote it, so replay does not admit it. The previous engine could
 accept and close such results, for example about 1.8 MB of plain text, so a
 work in progress across the upgrade with such a result is interrupted. The
-standalone host already interrupts unfinished runs when it restarts.
+standalone host records interruption when it reopens a run with a live executor.
 
 Upgrade note for journals written by `629f525`. If the process crashed after
 committing a Call's terminal result and before reserving its clock retirement,
@@ -1549,12 +1580,16 @@ before opening it with a new binary. Opening `post-042` validates the complete
 DDL of the baseline and any previously installed optional groups. The host
 records recognized groups without rebuilding their data, installs missing
 groups in migration order, and backfills human request counts from retained
-requests. The DDL, the `standalone-015` revision and the records in
+requests. The DDL, the `standalone-017` revision and the records in
 `argentic_schema_migrations` commit together. Each record contains a migration
 ID, a UTC timestamp and a SHA-256 checksum of that migration's SQL. Opening a
 versioned file checks both the complete DDL and every ledger row before recovery.
 The host refuses unfamiliar revisions and missing, modified or extra schema
 objects. Macro databases have a separate opener.
+
+The private MCP preview also used revision `standalone-015`. Its complete
+schema and ledger are checked before upgrade. The host installs the owner
+history migrations and retains the existing MCP table and its data.
 
 A host from before the ledger refuses a versioned database as incompatible.
 Earlier CLI builds may report this as `STORAGE`. Use the newer binary or
@@ -1569,26 +1604,30 @@ The previous release stores revision `standalone-011`. It does not know the
 Every launched native Call records a row in `engine_flow030_call_recovery`,
 and replay verification reads those rows, so they cannot be pruned. A database
 that has run any Call can return to `standalone-011` only by restoring the
-pre-upgrade backup. Otherwise, close the current host, back up the data and
-check the three counts. The rollback discards the usage telemetry in
+pre-upgrade backup. The same applies once a run has transferred owners.
+Otherwise, close the current host, back up the data and check the counts.
+The rollback discards the usage telemetry in
 `engine_argentic_usage`; export it first if you need it.
 
 ```sql
 SELECT (SELECT COUNT(*) FROM engine_flow030_call_recovery),
        (SELECT COUNT(*) FROM engine_flow030_stop_resolutions),
-       (SELECT COUNT(*) FROM engine_flow030_private_mcp);
+       (SELECT COUNT(*) FROM engine_flow030_private_mcp),
+       (SELECT COUNT(*) FROM engine_flow030_previous_owners);
 ```
 
-Continue only if all three counts are zero.
+Continue only if all counts are zero.
 
 ```sql
 BEGIN IMMEDIATE;
 DROP TABLE engine_flow030_private_mcp;
+DROP TABLE engine_flow030_previous_owners;
 DROP TABLE engine_argentic_usage;
 DROP TABLE engine_flow030_stop_resolutions;
 DROP TABLE engine_flow030_call_recovery;
 DELETE FROM argentic_schema_migrations
- WHERE id IN ('012-call-recovery', '013-stop-resolutions', '014-argentic-usage', '015-private-mcp');
+ WHERE id IN ('012-call-recovery', '013-stop-resolutions', '014-argentic-usage', '015-previous-owners',
+              '016-retain-previous-owners', '017-private-mcp');
 UPDATE argentic_schema_revision SET revision='standalone-011';
 COMMIT;
 ```
@@ -1604,17 +1643,19 @@ SELECT (SELECT COUNT(*) FROM engine_human_answer_ids),
        (SELECT COUNT(*) FROM engine_stop_quarantine),
        (SELECT COUNT(*) FROM engine_flow030_call_recovery),
        (SELECT COUNT(*) FROM engine_flow030_stop_resolutions),
-       (SELECT COUNT(*) FROM engine_flow030_private_mcp);
+       (SELECT COUNT(*) FROM engine_flow030_private_mcp),
+       (SELECT COUNT(*) FROM engine_flow030_previous_owners);
 ```
 
-Continue only if all five counts are zero. Use the backup if any count is
+Continue only if all counts are zero. Use the backup if any count is
 nonzero so the downgrade preserves keyed receipts, quarantine, Call
-evidence and operator dispositions. Any database that has launched a native
+evidence, operator dispositions and transferred ownership. Any database that has launched a native
 Call has Call recovery rows, so in practice it needs the backup.
 
 ```sql
 BEGIN IMMEDIATE;
 DROP TABLE engine_flow030_private_mcp;
+DROP TABLE engine_flow030_previous_owners;
 DROP TABLE engine_argentic_usage;
 DROP TABLE engine_flow030_stop_resolutions;
 DROP TABLE engine_flow030_call_recovery;

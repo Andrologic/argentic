@@ -219,11 +219,19 @@ pub(super) async fn verify(
         && superseded.is_none();
     let mut observed_supersession = false;
     let mut superseded_retirement = None;
+    let clock_epoch: &str = clock.try_get("owner_epoch")?;
+    let clock_generation: &str = clock.try_get("generation")?;
+    let native_epoch: &str = native_owner.try_get("owner_epoch")?;
+    let native_generation: &str = native_owner.try_get("generation")?;
     require(
-        clock.try_get::<&str, _>("owner_epoch")?
-            == native_owner.try_get::<&str, _>("owner_epoch")?
-            && clock.try_get::<&str, _>("generation")?
-                == native_owner.try_get::<&str, _>("generation")?,
+        (clock_epoch == native_epoch && clock_generation == native_generation)
+            || crate::engine::flow::recovery::previous_owner(
+                db,
+                id,
+                clock_epoch,
+                Some(clock_generation),
+            )
+            .await?,
         "Clock owner differs",
     )?;
     let owner = json!({"systemStartId":id.system_start_id,"ownerEpoch":clock.try_get::<&str,_>("owner_epoch")?});
@@ -348,14 +356,21 @@ pub(super) async fn verify(
                     timeout = recorded_timeout.clone();
                     host_budget_calls.insert(work_id.to_owned());
                 }
+                let work_epoch: &str = r.try_get("owner_epoch")?;
+                let work_generation: &str = r.try_get("generation")?;
                 require(
-                    r.try_get::<&str, _>("owner_epoch")?
-                        == clock.try_get::<&str, _>("owner_epoch")?
-                        && r.try_get::<&str, _>("generation")?
-                            == clock.try_get::<&str, _>("generation")?
+                    ((work_epoch == native_epoch && work_generation == native_generation)
+                        || crate::engine::flow::recovery::previous_owner(
+                            db,
+                            id,
+                            work_epoch,
+                            Some(work_generation),
+                        )
+                        .await?)
                         && work["identity"] == serde_json::to_value(id)?
-                        && work["owner"] == owner
-                        && work["generation"] == clock.try_get::<&str, _>("generation")?
+                        && work["owner"]
+                            == json!({"systemStartId":id.system_start_id,"ownerEpoch":work_epoch})
+                        && work["generation"] == work_generation
                         && work["kind"] == work_kind,
                     "Clock work metadata",
                 )?;
@@ -368,7 +383,7 @@ pub(super) async fn verify(
                     "Clock work reference/duration",
                 )?;
                 let origin=sqlx::query("SELECT started_ms FROM engine_flow030_handoff_clock WHERE system_id=? AND invocation_id=? AND start_effect_id=? AND owner_epoch=? AND generation=?")
-                    .bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(start).bind(clock.try_get::<&str,_>("owner_epoch")?).bind(clock.try_get::<&str,_>("generation")?).fetch_one(&mut *db).await?;
+                    .bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(start).bind(work_epoch).bind(work_generation).fetch_one(&mut *db).await?;
                 let started = r.try_get::<&str, _>("admitted_ms")?;
                 require(
                     origin.try_get::<&str, _>("started_ms")? == started

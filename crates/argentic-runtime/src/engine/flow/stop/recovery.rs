@@ -73,19 +73,30 @@ pub(super) async fn mark_interrupted_tx(
     generation: Option<&str>,
     system: Option<&str>,
 ) -> Result<()> {
-    crate::engine::mcp_private::interrupt_cards(db, generation, system).await?;
+    mark_interrupted_except_tx(db, generation, system, None).await
+}
+
+async fn mark_interrupted_except_tx(
+    db: &mut SqliteConnection,
+    generation: Option<&str>,
+    system: Option<&str>,
+    adopted_generation: Option<&str>,
+) -> Result<()> {
+    crate::engine::mcp_private::interrupt_cards(db, generation, system, adopted_generation).await?;
     let interrupted = sqlx::query_scalar::<_, String>(
         "INSERT OR IGNORE INTO engine_flow030_interruptions(system_id)
          SELECT o.system_id FROM engine_flow030_owners o
          JOIN engine_flow030_runs r USING(system_id,invocation_id)
          WHERE (? IS NULL OR o.generation=?) AND (? IS NULL OR o.system_id=?)
+         AND (? IS NULL OR o.generation<>?)
          AND json_extract(r.state_json,'$.verdict') IS NULL
          AND NOT (json_extract(r.plan_json,'$.versions.contract') IN (SELECT value FROM json_each(?))
              AND json_extract(r.state_json,'$.stopping')
              AND EXISTS(SELECT 1 FROM engine_flow030_system_stop_requests s
                  WHERE s.system_id=r.system_id AND s.invocation_id=r.invocation_id AND s.event_id IS NOT NULL))
          RETURNING system_id"
-    ).bind(generation).bind(generation).bind(system).bind(system).bind(flow040_contracts_json()?).fetch_all(&mut *db).await?;
+    ).bind(generation).bind(generation).bind(system).bind(system).bind(adopted_generation).bind(adopted_generation)
+        .bind(flow040_contracts_json()?).fetch_all(&mut *db).await?;
     if !interrupted.is_empty() {
         sqlx::query(crate::sqlite::INTERRUPTION_CLOCK_SCHEMA)
             .execute(&mut *db)
@@ -142,14 +153,26 @@ tokio::task_local! {
 
 /// Fence unfinished runs left by an earlier application process.
 pub(crate) async fn interrupt_previous_runs030(pool: &SqlitePool) -> Result<()> {
+    interrupt_previous_runs_except030(pool, None).await
+}
+
+pub(crate) async fn interrupt_previous_runs_except030(
+    pool: &SqlitePool,
+    adopted_generation: Option<&str>,
+) -> Result<()> {
     #[cfg(test)]
     let host = RECOVERY_TEST_HOST030.try_with(HostState::clone).ok();
     let mut db = pool.acquire().await?;
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
-    mark_interrupted_tx(&mut tx, None, None).await?;
-    sqlx::query("UPDATE engine_flow030_owners SET status='revoked' WHERE status='live'")
-        .execute(&mut *tx)
-        .await?;
+    mark_interrupted_except_tx(&mut tx, None, None, adopted_generation).await?;
+    sqlx::query(
+        "UPDATE engine_flow030_owners SET status='revoked' WHERE status='live'
+                 AND (? IS NULL OR generation<>?)",
+    )
+    .bind(adopted_generation)
+    .bind(adopted_generation)
+    .execute(&mut *tx)
+    .await?;
     #[cfg(test)]
     if let Some(host) = &host {
         host.flow030().operator_test_yield("recovery.commit").await;
@@ -373,16 +396,30 @@ impl FlowControl030 {
         {
             return Ok(());
         }
-        let start: Option<String> = sqlx::query_scalar(
-            "SELECT receipt_json FROM engine_flow030_handoffs
-             WHERE system_id=? AND invocation_id=? AND effect_id=? AND owner_epoch=? AND generation=?",
+        let start: Option<(String, String, String)> = sqlx::query_as(
+            "SELECT receipt_json,owner_epoch,generation FROM engine_flow030_handoffs
+             WHERE system_id=? AND invocation_id=? AND effect_id=?",
         )
-        .bind(&self.identity.system_start_id).bind(&self.identity.flow_invocation_id)
-        .bind(&work.start_effect_id).bind(&self.owner.owner_epoch).bind(&self.generation)
-        .fetch_optional(&mut *tx).await?;
-        let Some(start) = start else {
+        .bind(&self.identity.system_start_id)
+        .bind(&self.identity.flow_invocation_id)
+        .bind(&work.start_effect_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((start, epoch, generation)) = start else {
             return Ok(());
         };
+        if (epoch != self.owner.owner_epoch || generation != self.generation)
+            && (is_call
+                || !super::super::recovery::previous_owner(
+                    &mut tx,
+                    &self.identity,
+                    &epoch,
+                    Some(&generation),
+                )
+                .await?)
+        {
+            return Ok(());
+        }
         let start: Value = serde_json::from_str(&start)?;
         let expected_start = format!(
             "flow030:{}:{}",
@@ -392,8 +429,8 @@ impl FlowControl030 {
             || start["requestId"] != expected_start
             || start["identity"] != serde_json::to_value(&self.identity)?
             || start["effectId"] != work.start_effect_id
-            || start["ownerEpoch"] != self.owner.owner_epoch
-            || start["generation"] != self.generation
+            || start["ownerEpoch"] != epoch
+            || start["generation"] != generation
             || start.get("workAttempt").is_some()
             || !state.stopping
         {
@@ -467,8 +504,8 @@ impl FlowControl030 {
             let receipt = json!({
                 "kind":kind, "eventId":event.event_id,
                 "startEffectId":work.start_effect_id, "stopEffectId":stop,
-                "requestId":start["requestId"], "ownerEpoch":self.owner.owner_epoch,
-                "generation":self.generation
+                "requestId":start["requestId"], "ownerEpoch":epoch,
+                "generation":generation
             });
             let changed = sqlx::query(
                 "UPDATE engine_flow030_outbox SET status='settled',settlement_json=?

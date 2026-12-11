@@ -169,6 +169,13 @@ impl RuntimeRegistry030 {
         }
     }
 
+    pub(crate) fn remove_unattached(&self, system: &str) -> Result<()> {
+        let mut handles = self.handles.lock().map_err(|_| registry_unavailable())?;
+        unattached_handle(handles.get_mut(system))?;
+        handles.remove(system);
+        Ok(())
+    }
+
     pub(crate) fn dispatcher(&self, system: &str) -> Option<SupervisorDispatch030> {
         let handles = self.handles.lock().ok()?;
         Some(match handles.get(system)? {
@@ -295,38 +302,110 @@ pub(crate) fn spawn_supervisor030(
     owner: EngineOwner,
     executors: Executors030,
 ) -> Result<()> {
-    let host = app.clone();
-    let mut handles = host
+    let mut handles = app
         .flow030()
         .supervisors
         .handles
         .lock()
         .map_err(|_| registry_unavailable())?;
-    let handle = handles.get_mut(&owner.system_start_id).ok_or_else(|| {
+    let handle = unattached_handle(handles.get_mut(&owner.system_start_id))?;
+    let supports_hold = executors
+        .agents
+        .values()
+        .all(|executor| executor.supports_operator_hold());
+    launch_supervisor(
+        handle,
+        app.clone(),
+        pool,
+        config,
+        tasks,
+        owner,
+        executors,
+        BTreeMap::new(),
+        supports_hold,
+    );
+    Ok(())
+}
+
+pub(crate) fn spawn_recovered_supervisors030(
+    app: &HostState,
+    pool: &SqlitePool,
+    config: &HostContext,
+    tasks: &StreamTasks,
+    recovered: Vec<(flow::recovery::Adoption, Executors030)>,
+) -> Result<()> {
+    let mut handles = app
+        .flow030()
+        .supervisors
+        .handles
+        .lock()
+        .map_err(|_| registry_unavailable())?;
+    // Check the whole batch under the attachment lock before launching any work.
+    let mut batch = Vec::with_capacity(recovered.len());
+    let mut available: BTreeMap<_, _> = handles
+        .iter_mut()
+        .map(|(id, handle)| (id.as_str(), handle))
+        .collect();
+    for (adoption, executors) in recovered {
+        let handle = unattached_handle(available.remove(adoption.owner.system_start_id.as_str()))?;
+        let supports_hold = executors
+            .agents
+            .values()
+            .all(|executor| executor.supports_operator_hold());
+        batch.push((handle, adoption, executors, supports_hold));
+    }
+    for (handle, adoption, executors, supports_hold) in batch {
+        launch_supervisor(
+            handle,
+            app.clone(),
+            pool.clone(),
+            config.clone(),
+            tasks.clone(),
+            adoption.owner,
+            executors,
+            adoption.approvals,
+            supports_hold,
+        );
+    }
+    Ok(())
+}
+
+fn unattached_handle(handle: Option<&mut SupervisorHandle030>) -> Result<&mut ActiveSupervisor030> {
+    let handle = handle.ok_or_else(|| {
         failure(
             "RUNTIME_UNAVAILABLE",
             "runtime",
             "Supervisor reservation is unavailable",
         )
     })?;
-    let already_attached = || failure("CORRELATION", "runtime", "Run already has a supervisor");
-    let SupervisorHandle030::Active(handle) = handle else {
-        return Err(already_attached());
-    };
-    if handle.task.is_some() || handle.reservation_error.is_some() {
-        return Err(already_attached());
+    if let SupervisorHandle030::Active(handle) = handle {
+        if handle.task.is_none() && handle.reservation_error.is_none() {
+            return Ok(handle);
+        }
     }
-    handle.supports_operator_hold = executors
-        .agents
-        .values()
-        .all(|executor| executor.supports_operator_hold());
+    Err(failure(
+        "CORRELATION",
+        "runtime",
+        "Run already has a supervisor",
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_supervisor(
+    handle: &mut ActiveSupervisor030,
+    app: HostState,
+    pool: SqlitePool,
+    config: HostContext,
+    tasks: StreamTasks,
+    owner: EngineOwner,
+    executors: Executors030,
+    approvals: BTreeMap<String, String>,
+    supports_operator_hold: bool,
+) {
+    handle.supports_operator_hold = supports_operator_hold;
     let receiver = handle.wake.subscribe();
-    let supports_operator_hold = handle.supports_operator_hold;
-    let (task_app, system, task_cancel) = (
-        app.clone(),
-        owner.system_start_id.clone(),
-        handle.cancel.clone(),
-    );
+    let (task_app, system, task_cancel) =
+        (app, owner.system_start_id.clone(), handle.cancel.clone());
     let task = tokio::spawn(async move {
         let host = task_app.clone();
         let outcome = supervise030(
@@ -339,6 +418,7 @@ pub(crate) fn spawn_supervisor030(
             &executors,
             receiver,
             &task_cancel,
+            approvals,
         )
         .await;
         if let Err(error) = &outcome {
@@ -372,7 +452,6 @@ pub(crate) fn spawn_supervisor030(
         };
     });
     handle.task = Some(task);
-    Ok(())
 }
 
 #[cfg(test)]

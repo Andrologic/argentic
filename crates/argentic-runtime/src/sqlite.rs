@@ -11,7 +11,7 @@ pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Initial engine-only schema equivalent to Macro after its migration 042.
 /// Macro keeps its migration ledger and must not replay this initializer.
 pub const INITIAL_SCHEMA: &str = include_str!("../assets/schema/post042.sql");
-pub const SCHEMA_REVISION: &str = "standalone-015";
+pub const SCHEMA_REVISION: &str = "standalone-017";
 const LEGACY_REVISION: &str = "post-042";
 const REVISION_SCHEMA: &str =
     "CREATE TABLE argentic_schema_revision (revision TEXT PRIMARY KEY NOT NULL)";
@@ -160,6 +160,9 @@ impl Migration {
     }
 }
 
+const PRIVATE_MCP_PREVIEW: Migration = Migration::new("015-private-mcp", PRIVATE_MCP_SCHEMA);
+const PRIVATE_MCP_PREVIEW_PREFIX: usize = 14;
+
 const MIGRATIONS: &[Migration] = &[
     Migration::new("001-post-042", INITIAL_SCHEMA),
     Migration::new("002-interruption-clock", INTERRUPTION_CLOCK_SCHEMA)
@@ -192,7 +195,15 @@ const MIGRATIONS: &[Migration] = &[
     Migration::new("013-stop-resolutions", STOP_RESOLUTIONS_SCHEMA)
         .legacy("engine_flow030_stop_resolutions"),
     Migration::new("014-argentic-usage", ARGENTIC_USAGE_SCHEMA).legacy("engine_argentic_usage"),
-    Migration::new("015-private-mcp", PRIVATE_MCP_SCHEMA),
+    Migration::new(
+        "015-previous-owners",
+        include_str!("../assets/schema/previous_owners.sql"),
+    ),
+    Migration::new(
+        "016-retain-previous-owners",
+        include_str!("../assets/schema/retain_previous_owners.sql"),
+    ),
+    Migration::new("017-private-mcp", PRIVATE_MCP_SCHEMA),
 ];
 
 #[cfg(test)]
@@ -447,6 +458,23 @@ pub async fn open_file(path: &Path) -> Result<SqlitePool, sqlx::Error> {
             }
             set_current_revision(&mut tx).await?;
         }
+        StandaloneSchema::PrivateMcpPreview => {
+            let owners = &MIGRATIONS[PRIVATE_MCP_PREVIEW_PREFIX..PRIVATE_MCP_PREVIEW_PREFIX + 2];
+            for migration in owners {
+                migration.apply(&mut tx).await?;
+                migration.record(&mut tx).await?;
+            }
+            // The preview already installed the identical MCP table.
+            sqlx::query("UPDATE argentic_schema_migrations SET id='017-private-mcp' WHERE id=?")
+                .bind(PRIVATE_MCP_PREVIEW.id)
+                .execute(&mut *tx)
+                .await?;
+            for migration in &MIGRATIONS[PRIVATE_MCP_PREVIEW_PREFIX + 3..] {
+                migration.apply(&mut tx).await?;
+                migration.record(&mut tx).await?;
+            }
+            set_current_revision(&mut tx).await?;
+        }
         StandaloneSchema::Versioned(applied) if applied < MIGRATIONS.len() => {
             for migration in &MIGRATIONS[applied..] {
                 migration.apply(&mut tx).await?;
@@ -472,6 +500,7 @@ async fn set_current_revision(db: &mut SqliteConnection) -> Result<(), sqlx::Err
 enum StandaloneSchema {
     Legacy(Vec<bool>),
     Versioned(usize),
+    PrivateMcpPreview,
 }
 
 type SchemaObject = (String, String, String, String);
@@ -511,6 +540,9 @@ async fn validate_existing(db: &mut SqliteConnection) -> Result<StandaloneSchema
                 .map(|(index, migration)| index == 0 || migration.legacy_marker.is_some_and(has))
                 .collect(),
         ),
+        [revision] if revision == "standalone-015" && has("engine_flow030_private_mcp") => {
+            StandaloneSchema::PrivateMcpPreview
+        }
         [revision] => StandaloneSchema::Versioned(
             revision
                 .strip_prefix("standalone-")
@@ -529,17 +561,23 @@ async fn validate_existing(db: &mut SqliteConnection) -> Result<StandaloneSchema
     };
     let mut expected = SqliteConnection::connect("sqlite::memory:").await?;
     sqlx::query(REVISION_SCHEMA).execute(&mut expected).await?;
-    if matches!(schema, StandaloneSchema::Versioned(_)) {
+    if !matches!(schema, StandaloneSchema::Legacy(_)) {
         sqlx::query(LEDGER_SCHEMA).execute(&mut expected).await?;
     }
-    for (index, migration) in MIGRATIONS.iter().enumerate() {
-        let present = match &schema {
-            StandaloneSchema::Legacy(installed) => installed[index],
-            StandaloneSchema::Versioned(applied) => index < *applied,
-        };
-        if present {
-            sqlx::raw_sql(migration.sql).execute(&mut expected).await?;
-        }
+    let installed: Vec<&Migration> = match &schema {
+        StandaloneSchema::Legacy(installed) => MIGRATIONS
+            .iter()
+            .zip(installed)
+            .filter_map(|(migration, present)| present.then_some(migration))
+            .collect(),
+        StandaloneSchema::Versioned(applied) => MIGRATIONS[..*applied].iter().collect(),
+        StandaloneSchema::PrivateMcpPreview => MIGRATIONS[..PRIVATE_MCP_PREVIEW_PREFIX]
+            .iter()
+            .chain(std::iter::once(&PRIVATE_MCP_PREVIEW))
+            .collect(),
+    };
+    for migration in &installed {
+        sqlx::raw_sql(migration.sql).execute(&mut expected).await?;
     }
     if actual != schema_objects(&mut expected).await? {
         return Err(sqlx::Error::Protocol(
@@ -547,9 +585,9 @@ async fn validate_existing(db: &mut SqliteConnection) -> Result<StandaloneSchema
         ));
     }
     expected.close().await?;
-    let StandaloneSchema::Versioned(applied) = schema else {
+    if matches!(schema, StandaloneSchema::Legacy(_)) {
         return Ok(schema);
-    };
+    }
 
     let ledger: Vec<(String, String, bool)> = sqlx::query_as(
         "SELECT id,checksum,datetime(applied_at) IS NOT NULL
@@ -557,10 +595,10 @@ async fn validate_existing(db: &mut SqliteConnection) -> Result<StandaloneSchema
     )
     .fetch_all(db)
     .await?;
-    if ledger.len() != applied
+    if ledger.len() != installed.len()
         || ledger
             .iter()
-            .zip(MIGRATIONS)
+            .zip(installed)
             .any(|((id, checksum, dated), migration)| {
                 id != migration.id || checksum != &migration.checksum() || !dated
             })
@@ -683,7 +721,15 @@ mod tests {
             "2f4f47fc6a13379afea9fdb7e4a82c9943bb9f401023ff623a33326bced5b396",
         ),
         (
-            "015-private-mcp",
+            "015-previous-owners",
+            "7c75685a09c41948e76dcfe4291b2bfccd02d23d2a3f20e4d1d6b2bc0a2bf6eb",
+        ),
+        (
+            "016-retain-previous-owners",
+            "73d0dab92104878e82738dcf8c198297382fea6b398f3ae2c03d70688194cb78",
+        ),
+        (
+            "017-private-mcp",
             "fa2024067d38c114ac964aafb979ccfec52aa27606dd0ed09215386715caa306",
         ),
     ];
@@ -925,6 +971,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn upgrades_the_published_private_mcp_preview_ledger() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("engine.sqlite");
+        let pool = create_file(&path).await.unwrap();
+        sqlx::raw_sql(
+            "DROP TABLE engine_flow030_previous_owners;
+             DELETE FROM argentic_schema_migrations
+                WHERE id IN ('015-previous-owners','016-retain-previous-owners');
+             UPDATE argentic_schema_migrations SET id='015-private-mcp',applied_at='2026-12-09'
+                WHERE id='017-private-mcp';
+             UPDATE argentic_schema_revision SET revision='standalone-015';",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+
+        let pool = open_file(&path).await.unwrap();
+        assert_current_ledger(&pool).await;
+        let applied_at: String = sqlx::query_scalar(
+            "SELECT applied_at FROM argentic_schema_migrations WHERE id='017-private-mcp'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(applied_at, "2026-12-09");
+    }
+
+    #[tokio::test]
     async fn previous_release_rollback_leaves_standalone_011_and_reupgrades() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("engine.sqlite");
@@ -975,7 +1050,9 @@ mod tests {
                 "012-call-recovery",
                 "013-stop-resolutions",
                 "014-argentic-usage",
-                "015-private-mcp",
+                "015-previous-owners",
+                "016-retain-previous-owners",
+                "017-private-mcp",
             ]
         );
         drop(connection);
