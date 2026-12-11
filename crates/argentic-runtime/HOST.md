@@ -1416,6 +1416,11 @@ private session checkpoints. Rust hosts can also retain them in advance with
 
 Before transferring ownership, the host checks each activation's admission,
 permissions, settled handoff and accepted result with joined descendants.
+In the same transaction, it replays the flow and all retained work decisions,
+including earlier activations whose conversation payloads have been retired.
+A missing journal or a divergent receipt prevents adoption. Replaying a long
+history can extend the time the host holds the SQLite write lock. Pending
+human clock tickets are reconciled separately after the transfer.
 Each work must have ended before the next started. Only native approval waiters
 may still be active. The host checks the Argentic configuration and provider
 credential, then restores the latest conversation, remaining wire requests

@@ -689,6 +689,13 @@ async fn incompatible_argentic_history_interrupts_before_owner_transfer() {
         ("other instance", None),
         ("missing predecessor", Some(
             "DELETE FROM engine_argentic_session_checkpoints WHERE length(history)=0")),
+        ("missing predecessor journal", Some(
+            "DELETE FROM engine_flow030_work_state WHERE activation_id IN
+             (SELECT activation_id FROM engine_argentic_session_checkpoints WHERE length(history)=0)")),
+        ("changed predecessor journal", Some(
+            "UPDATE engine_flow030_work_state SET state_json=replace(state_json,'First result','Other result')
+             WHERE instr(state_json,'First result')>0 AND activation_id IN
+             (SELECT activation_id FROM engine_argentic_session_checkpoints WHERE length(history)=0)")),
         ("different owner", Some(
             "UPDATE engine_argentic_session_checkpoints SET owner_epoch='other' WHERE length(history)=0")),
         ("unjoined predecessor", Some(

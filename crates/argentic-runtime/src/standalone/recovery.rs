@@ -175,6 +175,9 @@ async fn approval_checkpoint(
         )
         .await?;
     }
+    if !crate::persistence::replay_verify030::restart_history_matches(db, id).await? {
+        return Err(unavailable());
+    }
     restart_checkpoint(db, capture, latest, attempt, works.len() > 1)
         .await
         .map(Some)
