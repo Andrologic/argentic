@@ -590,7 +590,15 @@ impl WorkPort for Port {
             .events
             .emit_with_shell(event, cancel, self.1.clone())
             .await
-            .map_err(port_error)?;
+            .map_err(|error| {
+                // A joined check can return during the harness grace period.
+                // Preserve genuine port failures even if Stop raced with them.
+                if error.code == "STOPPED" && cancel.is_cancelled() {
+                    Failure::Cancelled
+                } else {
+                    port_error(error)
+                }
+            })?;
         let receipt: Value = argentic_core::durable_json::value(&receipt.receipt_json)
             .map_err(|_| port_error(missing("receipt")))?;
         let decision = &receipt["decision"];
