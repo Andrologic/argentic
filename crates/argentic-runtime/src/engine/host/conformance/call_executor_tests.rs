@@ -3142,6 +3142,7 @@ fn work_failed_with_output_limit() -> Vec<(String, String)> {
 #[cfg(unix)]
 struct ReleaseCheckingAgent {
     events: usize,
+    number_probe: Option<argentic_core::calculation::NativeNumber>,
     attached: Arc<std::sync::Mutex<Vec<usize>>>,
 }
 
@@ -3157,11 +3158,16 @@ impl AgentExecutor030 for ReleaseCheckingAgent {
         cancel: CancellationToken,
     ) -> BoxFuture<'static, Result<()>> {
         let (count, attached) = (self.events, self.attached.clone());
+        if let Some(number) = self.number_probe {
+            *work.attempt.journal.lock().unwrap() = Some(
+                argentic_core::calculation::WorkJournalEvaluator::new(number),
+            );
+        }
         Box::pin(async move {
             for event in 0..count {
                 events
                     .emit(
-                        json!({"kind":"visibleText","messageId":event.to_string(),"textParts":["Working"]}),
+                        json!({"kind":"visibleText","messageId":event.to_string(),"textParts":["Working"],"marker":777}),
                         &cancel,
                     )
                     .await?;
@@ -3191,6 +3197,7 @@ impl AgentExecutor030 for ReleaseCheckingAgent {
 #[cfg(unix)]
 #[tokio::test]
 async fn committed_work_events_release_their_owned_operations() {
+    static DECODES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let mut doc = document(json!({"type":"agent","agent":"worker"}));
     doc["agents"] = json!({"worker":{"harness":"codex","permissions":"read-only",
         "results":{"data":{"required":true}}}});
@@ -3206,12 +3213,19 @@ async fn committed_work_events_release_their_owned_operations() {
         "codex",
         Arc::new(ReleaseCheckingAgent {
             events: 5,
+            number_probe: Some(|raw| {
+                if raw == "777" {
+                    DECODES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                crate::native_numbers::normalize(raw)
+            }),
             attached: attached.clone(),
         }),
     );
     let view = finish(&f).await;
     assert_eq!(view.state.verdict.as_deref(), Some("succeeded"));
     assert_eq!(*attached.lock().unwrap(), [0; 6]);
+    assert_eq!(DECODES.load(std::sync::atomic::Ordering::Relaxed), 5);
     assert!(view.state.activations.iter().any(|activation| {
         matches!(&activation.result, Some(WorkResultRecord030::Completed { output_json, .. })
             if output_json.contains("$serde_json::private::RawValue"))
@@ -3223,6 +3237,31 @@ async fn committed_work_events_release_their_owned_operations() {
     )
     .await;
     assert!(replay.ok, "{:?}", replay.divergence);
+
+    // Flow replay checks settlement. Independently reopen the stored final
+    // ticket and reproduce every work receipt and the final journal with a cold controller.
+    use crate::persistence::{
+        flow_work_protocol030::FlowWorkTicket030, work_dto030::ProtocolDecision030,
+    };
+    use sqlx::Connection;
+    let mut db = sqlx::SqliteConnection::connect_with(
+        &sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(f._temp.path().join("run.db"))
+            .read_only(true),
+    )
+    .await
+    .unwrap();
+    let (ticket, decision): (String, String) = sqlx::query_as(
+        "SELECT ticket_json,decision_json FROM engine_flow030_work_events ORDER BY rowid DESC LIMIT 1"
+    ).fetch_one(&mut db).await.unwrap();
+    let ticket: FlowWorkTicket030 = serde_json::from_str(&ticket).unwrap();
+    let decision: ProtocolDecision030 = serde_json::from_str(&decision).unwrap();
+    assert_eq!(ticket.input.expected_revision, "6");
+    let cold =
+        crate::calculation::work(&serde_json::to_string(&ticket.work_input()).unwrap()).unwrap();
+    let cold: crate::engine::work::HostWorkOutput030 = serde_json::from_str(&cold).unwrap();
+    assert_eq!(cold.receipt_json, decision.receipt_json);
+    assert_eq!(cold.state_json, decision.state_json);
 }
 
 #[cfg(unix)]
@@ -3242,6 +3281,7 @@ async fn stop_preserves_an_owned_return_or_joins_it_if_the_supervisor_is_gone() 
             "codex",
             Arc::new(ReleaseCheckingAgent {
                 events: 0,
+                number_probe: None,
                 attached: Default::default(),
             }),
         );
@@ -3310,7 +3350,7 @@ async fn stop_preserves_an_owned_return_or_joins_it_if_the_supervisor_is_gone() 
 
 #[cfg(unix)]
 #[tokio::test]
-#[ignore = "the work controller rereads the entire journal for each of 1,001 events"]
+#[ignore = "full-size SQLite run retains every ticket and decision with its complete journal"]
 async fn more_than_a_thousand_work_events_can_complete_and_replay() {
     let mut script = (0..1_001)
         .map(|event| {

@@ -92,6 +92,10 @@ pub(crate) fn assemble_visible_text(messages: &[Vec<Text>]) -> Text {
     out
 }
 impl Controller {
+    pub(super) fn owner(&self) -> &Value {
+        &self.owner
+    }
+
     pub(crate) fn new(owner: &Value, input_contract: &Value, options: &Value) -> Result<Self> {
         if let Some(fields) = owner.object() {
             for (_, v) in fields {

@@ -2,25 +2,52 @@ use super::*;
 use crate::argentic_core::{
     contract,
     exact::BigInteger,
-    native::{a, JsonDecoder},
+    native::JsonDecoder,
     resource::{encoded_len, work_envelope_bytes},
 };
-/// `envelope_bytes` is the work envelope every transition input carries
-/// (`work_envelope_bytes`).
-#[allow(
-    clippy::too_many_arguments,
-    reason = "A transition binds its journal, event, owner and the work's fixed inputs"
-)]
-pub(crate) fn evaluate_journal(
+const EMPTY_JOURNAL: &str = r#"{"format":"macro-agsdl-work-journal/1","events":[]}"#;
+
+struct Journal {
+    controller: Controller,
+    // Always canonical, even when the persisted input had different whitespace or field order.
+    state_json: String,
+    entries: usize,
+}
+
+impl Journal {
+    fn append(&mut self, event: &Value, receipt: &Value) {
+        let entry = o([
+            ("eventJson", event.clone()),
+            ("receiptJson", receipt.clone()),
+        ])
+        .stringify();
+        // Keep the historical per-entry accounting used for submission limits.
+        self.controller.journal_bytes += encoded_len(&entry, 1);
+        self.state_json.truncate(self.state_json.len() - 2);
+        if self.entries > 0 {
+            self.state_json.push(',');
+        }
+        self.state_json.push_str(&entry);
+        self.state_json.push_str("]}");
+        self.entries += 1;
+    }
+
+    fn dispatch(&mut self, raw: &Value, event: &Value) -> Result<String> {
+        let receipt = self.controller.dispatch(event)?.stringify();
+        self.append(raw, &s(receipt.as_str()));
+        Ok(receipt)
+    }
+}
+
+fn replay(
     state_json: &Value,
     expected_revision: &Value,
-    event_json: &Value,
     owner: &Value,
     contract: &Value,
     options: &Value,
     envelope_bytes: usize,
     decoder: &impl JsonDecoder,
-) -> Result<Value> {
+) -> Result<Journal> {
     let revision = native_string(expected_revision);
     let revision = revision.utf8().unwrap_or_default();
     let digits = revision.as_str();
@@ -46,13 +73,14 @@ pub(crate) fn evaluate_journal(
     {
         return plain("Work journal and native revision differ.");
     }
-    let mut entries = vec![];
     let mut controller = Controller::new(owner, contract, options)?;
     controller.envelope_bytes = envelope_bytes;
-    // What the journal so far takes in a work-broker completion, where it is
-    // a JSON string. The controller bounds an accepted result by it.
-    controller.journal_bytes =
-        encoded_len(r#"{"format":"macro-agsdl-work-journal/1","events":[]}"#, 1);
+    controller.journal_bytes = encoded_len(EMPTY_JOURNAL, 1);
+    let mut journal = Journal {
+        controller,
+        state_json: EMPTY_JOURNAL.into(),
+        entries: 0,
+    };
     for raw in events.unwrap() {
         let Some(fields) = raw.object() else {
             return plain("Invalid work journal entry.");
@@ -69,53 +97,61 @@ pub(crate) fn evaluate_journal(
         // Replay is strict: every receipt must be the one this engine gives.
         // A journal that accepted a result past a bound added since (for
         // example `MAX_WORK_OUTPUT_DEPTH`) no longer verifies.
-        let receipt = controller.dispatch(&event)?;
+        let receipt = journal.controller.dispatch(&event)?;
         if !raw.get("receiptJson").eq_str(&receipt.stringify()) {
             return plain("Work journal receipt cannot be reproduced.");
         }
-        let entry = o([
-            ("eventJson", raw.get("eventJson").clone()),
-            ("receiptJson", raw.get("receiptJson").clone()),
-        ]);
-        // Each entry also adds a comma; its own delimiters cover it.
-        controller.journal_bytes += encoded_len(&entry.stringify(), 1);
-        entries.push(entry);
+        journal.append(raw.get("eventJson"), raw.get("receiptJson"));
     }
-    let event = parse(decoder, event_json)?;
-    let receipt = controller.dispatch(&event)?.stringify();
-    entries.push(o([
-        ("eventJson", event_json.clone()),
-        ("receiptJson", s(receipt.clone())),
-    ]));
-    let journal = o([
-        ("format", s("macro-agsdl-work-journal/1")),
-        ("events", a(entries)),
-    ]);
+    Ok(journal)
+}
+
+/// `envelope_bytes` is the work envelope every transition input carries
+/// (`work_envelope_bytes`).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "A transition binds its journal, event, owner and the work's fixed inputs"
+)]
+pub(crate) fn evaluate_journal(
+    state_json: &Value,
+    expected_revision: &Value,
+    event_json: &Value,
+    owner: &Value,
+    contract: &Value,
+    options: &Value,
+    envelope_bytes: usize,
+    decoder: &impl JsonDecoder,
+) -> Result<Value> {
+    let mut journal = replay(
+        state_json,
+        expected_revision,
+        owner,
+        contract,
+        options,
+        envelope_bytes,
+        decoder,
+    )?;
+    let receipt = journal.dispatch(event_json, &parse(decoder, event_json)?)?;
     Ok(o([
-        ("stateJson", s(journal.stringify())),
+        ("stateJson", s(journal.state_json)),
         ("receiptJson", s(receipt)),
     ]))
 }
 
-/// The context is explicit native data, never an application-generated type.
-/// This evaluator checks correlation only; the caller supplies native authority.
-pub(crate) fn evaluate_host(input: &Value, decoder: &impl JsonDecoder) -> Result<Value> {
-    let context = input.get("context");
+fn work_owner(context: &Value) -> Result<Value> {
     access(context, "context.work")?;
     access(context.get("work"), "context.work.agentInstanceId")?;
     if !context.get("work").get("agentInstanceId").truthy() {
         return plain("Work context has no attributed agent instance.");
     }
     access(context.get("owner"), "context.owner.systemStartId")?;
-    if !context.get("work").get("agentInstanceId").truthy()
-        || !same(
-            context.get("owner").get("systemStartId"),
-            context.get("work").get("systemStartId"),
-        )
-    {
+    if !same(
+        context.get("owner").get("systemStartId"),
+        context.get("work").get("systemStartId"),
+    ) {
         return plain("Work context has no attributed agent instance.");
     }
-    let owner = o([
+    Ok(o([
         (
             "systemStartId",
             context.get("owner").get("systemStartId").clone(),
@@ -129,13 +165,21 @@ pub(crate) fn evaluate_host(input: &Value, decoder: &impl JsonDecoder) -> Result
             context.get("work").get("agentInstanceId").clone(),
         ),
         ("ownerEpoch", context.get("owner").get("ownerEpoch").clone()),
-    ]);
-    let event = parse(decoder, input.get("eventJson"))?;
+    ]))
+}
+
+fn attributed_event(
+    owner: &Value,
+    event_json: &Value,
+    event_id: &Value,
+    decoder: &impl JsonDecoder,
+) -> Result<Value> {
+    let event = parse(decoder, event_json)?;
     if event.object().is_none() || !event.has("owner") || !event.has("eventId") {
         return plain("Invalid work event envelope.");
     }
     let event_owner = event.get("owner");
-    if !same(event.get("eventId"), input.get("eventId"))
+    if !same(event.get("eventId"), event_id)
         || event_owner.object().is_none()
         || owner.object().unwrap().iter().any(|(k, v)| {
             !same(v, event_owner.get_text(k)) || matches!(event_owner.get_text(k), Value::Undefined)
@@ -143,6 +187,20 @@ pub(crate) fn evaluate_host(input: &Value, decoder: &impl JsonDecoder) -> Result
     {
         return plain("Work event attribution differs from the native job.");
     }
+    Ok(event)
+}
+
+/// The context is explicit native data, never an application-generated type.
+/// This evaluator checks correlation only; the caller supplies native authority.
+pub(crate) fn evaluate_host(input: &Value, decoder: &impl JsonDecoder) -> Result<Value> {
+    let context = input.get("context");
+    let owner = work_owner(context)?;
+    attributed_event(
+        &owner,
+        input.get("eventJson"),
+        input.get("eventId"),
+        decoder,
+    )?;
     let contract = contract::copy(&parse(decoder, input.get("contractJson"))?)?;
     let options = parse(decoder, input.get("optionsJson"))?;
     let envelope = work_envelope_bytes(
@@ -162,10 +220,213 @@ pub(crate) fn evaluate_host(input: &Value, decoder: &impl JsonDecoder) -> Result
     )
 }
 
+/// A native transition, with the exact journal reserved by the storage host.
+pub struct WorkJournalInput<'a> {
+    pub context_json: &'a str,
+    pub contract_json: &'a str,
+    pub options_json: &'a str,
+    pub expected_revision: &'a str,
+    pub state_json: &'a str,
+    pub event_id: &'a str,
+    pub event_json: &'a str,
+}
+
+struct VerifiedJournal {
+    context: String,
+    contract: String,
+    options: String,
+    journal: Journal,
+}
+
+impl VerifiedJournal {
+    fn matches(&self, input: &WorkJournalInput<'_>) -> bool {
+        self.context == input.context_json
+            && self.contract == input.contract_json
+            && self.options == input.options_json
+            && self.journal.entries.to_string() == input.expected_revision
+            && self.journal.state_json == input.state_json
+    }
+}
+
+/// Keeps one verified prefix in memory. Losing it only requires replaying the
+/// supplied journal. A receipt is never authority to commit an effect.
+pub struct WorkJournalEvaluator {
+    number: crate::calculation::NativeNumber,
+    verified: Option<VerifiedJournal>,
+}
+
+impl std::fmt::Debug for WorkJournalEvaluator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkJournalEvaluator")
+            .finish_non_exhaustive()
+    }
+}
+
+impl WorkJournalEvaluator {
+    pub fn new(number: crate::calculation::NativeNumber) -> Self {
+        Self {
+            number,
+            verified: None,
+        }
+    }
+
+    /// Returns the canonical journal and the receipt for the new event.
+    pub fn evaluate(
+        &mut self,
+        input: WorkJournalInput<'_>,
+    ) -> std::result::Result<(String, String), crate::calculation::Failure> {
+        self.advance(input)
+            .map_err(crate::calculation::work_failure)
+    }
+
+    fn advance(&mut self, input: WorkJournalInput<'_>) -> Result<(String, String)> {
+        let decoder = crate::native_json::Decoder(self.number);
+        let mut verified = match self.verified.take().filter(|v| v.matches(&input)) {
+            Some(verified) => verified,
+            None => {
+                let context = decoder.parse(&Text::from(input.context_json))?;
+                let owner = work_owner(&context)?;
+                let contract = decoder.parse(&Text::from(input.contract_json))?;
+                let options = decoder.parse(&Text::from(input.options_json))?;
+                let envelope = work_envelope_bytes(
+                    &context.stringify(),
+                    input.contract_json,
+                    input.options_json,
+                );
+                let journal = replay(
+                    &s(input.state_json),
+                    &s(input.expected_revision),
+                    &owner,
+                    &contract,
+                    &options,
+                    envelope,
+                    &decoder,
+                )?;
+                VerifiedJournal {
+                    context: input.context_json.into(),
+                    contract: input.contract_json.into(),
+                    options: input.options_json.into(),
+                    journal,
+                }
+            }
+        };
+        let raw = s(input.event_json);
+        let event = attributed_event(
+            verified.journal.controller.owner(),
+            &raw,
+            &s(input.event_id),
+            &decoder,
+        )?;
+        let receipt = verified.journal.dispatch(&raw, &event)?;
+        let state = verified.journal.state_json.clone();
+        self.verified = Some(verified);
+        Ok((state, receipt))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::argentic_core::{native_json::Decoder, resource::MAX_WORK_OUTPUT_DEPTH};
+    use crate::native::a;
+
+    const CONTEXT: &str = r#"{"owner":{"systemStartId":"test","ownerEpoch":"epoch"},"work":{"systemStartId":"test","activationId":"work","agentInstanceId":"instance"}}"#;
+    const CONTRACT: &str = r#"{"version":"macro-agsdl-agent-work/030","agentJson":"{}","choices":null,"instructionsByChoice":{},"defaultInstructions":"none","maxCorrections":"2","completionCheck":null,"timeoutMs":null,"answerTimeoutMs":null,"planFirst":null}"#;
+    const OPTIONS: &str =
+        r#"{"checkTimeoutMs":"1000","maxCheckOutputBytes":4096,"enforcedPlanLock":false}"#;
+
+    fn visible_event(id: &str) -> String {
+        serde_json::json!({
+            "owner":{"systemStartId":"test","ownerEpoch":"epoch","activationId":"work","agentInstanceId":"instance"},
+            "eventId":id, "event":{"kind":"visibleText","messageId":id,"textParts":["Working"],"marker":777}
+        }).to_string()
+    }
+
+    fn input<'a>(
+        state: &'a str,
+        revision: &'a str,
+        id: &'a str,
+        event: &'a str,
+    ) -> WorkJournalInput<'a> {
+        WorkJournalInput {
+            context_json: CONTEXT,
+            contract_json: CONTRACT,
+            options_json: OPTIONS,
+            expected_revision: revision,
+            state_json: state,
+            event_id: id,
+            event_json: event,
+        }
+    }
+
+    #[test]
+    fn a_thousand_work_events_decode_once_then_replay_from_a_cold_journal() {
+        use std::cell::Cell;
+        thread_local! { static DECODED: Cell<usize> = const { Cell::new(0) }; }
+        let mut evaluator = WorkJournalEvaluator::new(|raw| {
+            if raw == "777" {
+                DECODED.set(DECODED.get() + 1);
+            }
+            Ok(raw.to_owned())
+        });
+        let mut state = EMPTY_JOURNAL.to_owned();
+        for index in 0..1_001 {
+            let id = index.to_string();
+            (state, _) = evaluator
+                .evaluate(input(&state, &id, &id, &visible_event(&id)))
+                .unwrap();
+        }
+        assert_eq!(DECODED.get(), 1_001);
+        let last = visible_event("1000");
+        let next = || input(&state, "1001", "1000", &last);
+        let mut cold = WorkJournalEvaluator::new(|raw| Ok(raw.to_owned()));
+        // A duplicate provider event adds a journal entry but retains its original receipt revision.
+        let warm = evaluator.evaluate(next()).unwrap();
+        assert_eq!(warm, cold.evaluate(next()).unwrap());
+        assert_eq!(DECODED.get(), 1_002);
+        let receipt: serde_json::Value = serde_json::from_str(&warm.1).unwrap();
+        assert_eq!(receipt["revision"], "1001");
+        assert_eq!(
+            evaluator
+                .evaluate(input(&warm.0, "1002", "1000", &last))
+                .unwrap()
+                .1,
+            warm.1
+        );
+        assert_eq!(DECODED.get(), 1_003);
+    }
+
+    #[test]
+    fn a_verified_prefix_cannot_mask_changed_receipts_revision_or_admission() {
+        let first = visible_event("one");
+        let second = visible_event("two");
+        for change in [
+            "receipt", "revision", "context", "contract", "options", "eventId",
+        ] {
+            let mut evaluator = WorkJournalEvaluator::new(|raw| Ok(raw.to_owned()));
+            let (state, _) = evaluator
+                .evaluate(input(EMPTY_JOURNAL, "0", "one", &first))
+                .unwrap();
+            let corrupted = state.replace("work:1", "work:9");
+            assert_ne!(corrupted, state);
+            let mut next = input(&state, "1", "two", &second);
+            let foreign = CONTEXT.replace("epoch", "other");
+            match change {
+                "receipt" => next.state_json = &corrupted,
+                "revision" => next.expected_revision = "01",
+                "context" => next.context_json = &foreign,
+                "contract" => next.contract_json = "{}",
+                "options" => next.options_json = "{}",
+                "eventId" => next.event_id = "foreign",
+                _ => unreachable!(),
+            }
+            assert!(evaluator.evaluate(next).is_err(), "{change}");
+            // An error or lost acknowledgement cannot poison the next retry.
+            assert!(evaluator
+                .evaluate(input(&state, "1", "two", &second))
+                .is_ok());
+        }
+    }
 
     #[test]
     fn replays_a_stored_work_event_with_literal_private_keys() {
@@ -183,10 +444,9 @@ mod tests {
                 "$serde_json::private::RawValue":[{"$serde_json::private::RawValue":null}]}
         });
         let input = json!({
-            "context":{"owner":{"systemStartId":"test","ownerEpoch":"epoch"},
-                       "work":{"systemStartId":"test","activationId":"work","agentInstanceId":"instance"}},
-            "contractJson":r#"{"version":"macro-agsdl-agent-work/030","agentJson":"{}","choices":null,"instructionsByChoice":{},"defaultInstructions":"none","maxCorrections":"2","completionCheck":null,"timeoutMs":null,"answerTimeoutMs":null,"planFirst":null}"#,
-            "optionsJson":r#"{"checkTimeoutMs":"1000","maxCheckOutputBytes":4096,"enforcedPlanLock":false}"#,
+            "context":serde_json::from_str::<serde_json::Value>(CONTEXT).unwrap(),
+            "contractJson":CONTRACT,
+            "optionsJson":OPTIONS,
             "stateJson":r#"{"format":"macro-agsdl-work-journal/1","events":[]}"#,
             "expectedRevision":"0","eventId":"first","eventJson":first.to_string()
         });

@@ -377,6 +377,7 @@ impl DispatchLease030<'_> {
             return Err(refused());
         }
         let attempt = FlowWorkAttempt030 {
+            journal: Default::default(),
             identity: self.effect.identity.clone(),
             owner: self.owner.clone(),
             generation: self.lease.generation().into(),

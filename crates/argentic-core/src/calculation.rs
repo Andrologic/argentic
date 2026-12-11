@@ -123,6 +123,8 @@ pub fn compile_with_harnesses(
     )?)
 }
 
+pub use crate::work::{WorkJournalEvaluator, WorkJournalInput};
+
 /// Evaluate the existing work journal protocol without executing an effect.
 pub fn work(input_json: &str, number: NativeNumber) -> Result<String, Failure> {
     let decoder = Decoder(number);
@@ -140,7 +142,7 @@ pub fn work_requires_submission(contract_json: &str) -> Result<bool, Failure> {
     crate::argentic_core::work::requires_submission(&contract).map_err(work_failure)
 }
 
-fn work_failure(error: crate::argentic_core::work::Error) -> Failure {
+pub(crate) fn work_failure(error: crate::argentic_core::work::Error) -> Failure {
     match error {
         crate::argentic_core::work::Error::Failure(e) => e.into(),
         crate::argentic_core::work::Error::Exception { name, message } => Failure {

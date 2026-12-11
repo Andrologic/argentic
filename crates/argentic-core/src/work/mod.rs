@@ -10,6 +10,7 @@ use crate::argentic_core::{
 };
 pub(crate) use controller::Controller;
 pub(crate) use journal::evaluate_host;
+pub use journal::{WorkJournalEvaluator, WorkJournalInput};
 pub(crate) use submission::{requires_submission, validate_submission};
 
 #[derive(Clone, Debug)]
