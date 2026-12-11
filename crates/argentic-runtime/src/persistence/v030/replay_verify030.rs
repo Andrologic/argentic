@@ -424,12 +424,48 @@ pub(crate) async fn verify_human_path030(
     result
 }
 
+// The adoption transaction must validate all retained work before changing
+// owners. Pending human clock tickets are reconciled by the new owner, so
+// the offline human projection cannot be required at this point.
+pub(crate) async fn restart_history_matches(
+    db: &mut SqliteConnection,
+    id: &FlowIdentity030,
+) -> crate::persistence::Result<bool> {
+    match verify_flow(db, &id.system_start_id, &id.flow_invocation_id, true).await {
+        Ok(_) => Ok(true),
+        Err(error) if error.field == "database" => Err(crate::persistence::failure(
+            "STORAGE",
+            "recovery",
+            "Cannot read the retained work journal",
+        )),
+        Err(_) => Ok(false),
+    }
+}
+
 async fn verify(
     db: &mut SqliteConnection,
     system: &str,
     invocation: &str,
     with_work: bool,
 ) -> Result<human::HumanProjection030> {
+    let (state, plan, capture) = verify_flow(db, system, invocation, with_work).await?;
+    human::verify(db, &state, &plan, &capture)
+        .await
+        .map_err(|error| {
+            mismatch(
+                "human.readback",
+                "valid native clock and human proofs",
+                error.to_string(),
+            )
+        })
+}
+
+async fn verify_flow(
+    db: &mut SqliteConnection,
+    system: &str,
+    invocation: &str,
+    with_work: bool,
+) -> Result<(FlowState030, FlowPlan030, String)> {
     let run = sqlx::query("SELECT snapshot_id,epoch,source_json,plan_json,state_json FROM engine_flow030_runs WHERE system_id=? AND invocation_id=?")
         .bind(system).bind(invocation).fetch_optional(&mut *db).await.map_err(storage)?
         .ok_or_else(|| mismatch("run", "existing run", Value::Null))?;
@@ -447,18 +483,19 @@ async fn verify(
     equal("run.identity", &identity, &stored.identity)?;
     flow_store030::hydrate_event_records(db, &mut stored)
         .await
-        .map_err(|e| {
-            mismatch(
+        .map_err(|e| match e {
+            flow_store030::StoreError030::Sql(error) => storage(error),
+            _ => mismatch(
                 "state.events",
                 "matching retained event records",
                 format!("{e:?}"),
-            )
+            ),
         })?;
     let start = sqlx::query("SELECT snapshot_id,capture_epoch,capture_json,request_json,receipt_json FROM engine_start030_requests WHERE system_id=? AND invocation_id=?")
         .bind(system).bind(invocation).fetch_optional(&mut *db).await.map_err(storage)?
         .ok_or_else(|| mismatch("start.capture", "stored capture", Value::Null))?;
-    let capture_json = start.try_get("capture_json").map_err(storage)?;
-    let capture: CaptureRead = parse("start.capture", capture_json)?;
+    let capture_json: String = start.try_get("capture_json").map_err(storage)?;
+    let capture: CaptureRead = parse("start.capture", &capture_json)?;
     let request: StartRead = parse(
         "start.request",
         start.try_get("request_json").map_err(storage)?,
@@ -774,17 +811,9 @@ async fn verify(
             })?;
     }
     if with_work {
-        work::verify(db, &state, capture_json, &produced, &outbox, &work_results).await?;
+        work::verify(db, &state, &capture_json, &produced, &outbox, &work_results).await?;
     }
-    human::verify(db, &state, &plan, capture_json)
-        .await
-        .map_err(|error| {
-            mismatch(
-                "human.readback",
-                "valid native clock and human proofs",
-                error.to_string(),
-            )
-        })
+    Ok((state, plan, capture_json))
 }
 
 async fn verify_physical_end(

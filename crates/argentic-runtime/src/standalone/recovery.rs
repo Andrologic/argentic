@@ -1,10 +1,23 @@
 use super::Host;
 use crate::{
-    agsdl_host_argentic030::session::restart_checkpoint,
-    engine::runtime::Executors030,
-    persistence::{dto::EngineOwner, flow030::FlowState030, start030::StartCapture030, Result},
+    agsdl_host_argentic030::session::{
+        restart_checkpoint, unavailable, RestartCheckpoint, SessionResume,
+    },
+    engine::{flow::work_terminal_event_id030, runtime::Executors030},
+    permissions::{normalize_requested, EffectivePolicy, PathContext},
+    persistence::{
+        dto::{EngineContext, EngineOwner, EngineWork},
+        flow030::{
+            number, Activation030, FlowEffect030, FlowEffectKind030, FlowPlan030, FlowReceipt030,
+            FlowState030, Instance030, WorkRef030, WorkResultRecord030,
+        },
+        flow_store030::{event_record_tx, retained_event_matches, StoreError030},
+        start030::StartCapture030,
+        Result,
+    },
 };
-use sqlx::SqliteConnection;
+use serde_json::{json, Value};
+use sqlx::{Row, SqliteConnection};
 use std::{collections::BTreeMap, sync::Arc};
 
 impl Host {
@@ -16,42 +29,10 @@ impl Host {
         state: &FlowState030,
         approvals: &BTreeMap<String, String>,
     ) -> Result<Option<Executors030>> {
-        let id = &capture.identity;
-        let handoffs: Vec<(String, String, String, String)> = sqlx::query_as(
-            "SELECT a.value ->> '$.harness', h.effect_id, a.key, h.receipt_json ->> '$.workAttempt.work.activationId'
-             FROM engine_flow030_handoffs h
-             JOIN json_each(?, '$.agents') a ON a.key=h.receipt_json ->> '$.workAttempt.agent'
-             WHERE h.system_id=? AND h.invocation_id=? AND a.value ->> '$.harness' IN ('argentic', 'codex')
-             LIMIT 2",
-        )
-        .bind(&capture.authored_source)
-        .bind(&id.system_start_id)
-        .bind(&id.flow_invocation_id)
-        .fetch_all(&mut *db)
-        .await?;
-        let checkpoint = match handoffs.as_slice() {
-            [] => None,
-            [(harness, effect, agent, activation)]
-                if harness == "argentic" && !approvals.is_empty() =>
-            {
-                // The run budget in this one checkpoint accounts for every Argentic
-                // request only when this was the sole agent handoff. All remaining
-                // physical work must already be waiting for native approval.
-                if state
-                    .activations
-                    .iter()
-                    .any(|a| a.physical && !approvals.contains_key(&a.id))
-                {
-                    return Ok(None);
-                }
-                let checkpoint =
-                    restart_checkpoint(db, capture, state, effect, agent, activation).await?;
-                let Some(checkpoint) = checkpoint else {
-                    return Ok(None);
-                };
-                Some(checkpoint)
-            }
-            _ => return Ok(None),
+        let checkpoint = match approval_checkpoint(db, capture, state, approvals).await {
+            Ok(checkpoint) => checkpoint,
+            Err(error) if error.code == "STORAGE" => return Err(error),
+            Err(_) => return Ok(None),
         };
         let prepared = self
             .engine
@@ -69,7 +50,7 @@ impl Host {
                         .agents
                         .get_mut("argentic")
                         .and_then(Arc::get_mut)
-                        .ok_or_else(crate::agsdl_host_argentic030::session::unavailable)?;
+                        .ok_or_else(unavailable)?;
                     checkpoint.restore(executor, capture)?;
                 }
                 Ok(executors)
@@ -80,4 +61,366 @@ impl Host {
             Err(_) => Ok(None),
         }
     }
+}
+
+// Called inside the same immediate transaction that will transfer ownership.
+// Every Argentic handoff shares the run allowance. Only a single serial instance
+// can prove that its last idle snapshot covers every request.
+async fn approval_checkpoint(
+    db: &mut SqliteConnection,
+    capture: &StartCapture030,
+    state: &FlowState030,
+    approvals: &BTreeMap<String, String>,
+) -> Result<Option<RestartCheckpoint>> {
+    let id = &state.identity;
+    let handoffs: Vec<Option<String>> = sqlx::query_scalar(
+        "SELECT h.receipt_json ->> '$.workAttempt.agent' FROM engine_flow030_handoffs h
+         LEFT JOIN engine_flow030_outbox o USING(system_id,invocation_id,effect_id)
+         WHERE h.system_id=? AND h.invocation_id=? AND
+           (json_type(h.receipt_json,'$.workAttempt') IS NOT NULL OR o.effect_json ->> '$.kind.agent' IS NOT NULL)",
+    )
+    .bind(&id.system_start_id)
+    .bind(&id.flow_invocation_id)
+    .fetch_all(&mut *db)
+    .await?;
+    // A missing handoff must not turn a previously admitted run into a fresh one.
+    let admissions: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM engine_flow030_work_admissions WHERE system_id=? AND invocation_id=?",
+    )
+    .bind(&id.system_start_id)
+    .bind(&id.flow_invocation_id)
+    .fetch_one(&mut *db)
+    .await?;
+    if admissions != handoffs.len() as i64 {
+        return Err(unavailable());
+    }
+    if handoffs.is_empty() {
+        return Ok(None);
+    }
+    let document = argentic_core::durable_json::value(&capture.authored_source)?;
+    let mut agent = None;
+    for name in &handoffs {
+        let name = name.as_ref().ok_or_else(unavailable)?;
+        match document["agents"][name]["harness"].as_str() {
+            Some("codex") | None => return Err(unavailable()),
+            Some("argentic") => agent = Some(name),
+            _ => (),
+        }
+    }
+    let Some(agent) = agent else {
+        return Ok(None);
+    };
+    let private: Value = serde_json::from_str(&capture.private_capture_json)?;
+    if approvals.is_empty()
+        || state
+            .activations
+            .iter()
+            .any(|a| a.physical && !approvals.contains_key(&a.id))
+        || private.get(SessionResume::CAPTURE_KEY).is_some()
+        || !number::canonical(&state.revision)
+    {
+        return Err(unavailable());
+    }
+    let works: Vec<_> = state
+        .activations
+        .iter()
+        .filter(|a| a.agent.is_some() && a.start_effect_id.is_some())
+        .collect();
+    let latest = *works.last().ok_or_else(unavailable)?;
+    let instance = latest.instance_id.as_deref().ok_or_else(unavailable)?;
+    let consistent: bool = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM engine_argentic_session_checkpoints WHERE system_id=?1 AND invocation_id=?2)=?3
+          AND NOT EXISTS(SELECT 1 FROM engine_flow030_work_checks WHERE system_id=?1 AND invocation_id=?2 AND status!='ended')
+          AND NOT EXISTS(SELECT 1 FROM engine_flow030_work_events WHERE system_id=?1 AND invocation_id=?2 AND decision_json IS NULL)
+          AND NOT EXISTS(SELECT 1 FROM engine_flow030_clock_controls WHERE system_id=?1 AND invocation_id=?2 AND joined=0)
+          AND NOT EXISTS(SELECT 1 FROM engine_argentic_publication_intents WHERE system_id=?1 AND invocation_id=?2)
+          AND NOT EXISTS(SELECT 1 FROM engine_flow030_agent_mcp_http_intents WHERE system_id=?1 AND invocation_id=?2)",
+    )
+    .bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(works.len() as i64)
+    .fetch_one(&mut *db).await?;
+    let [session] = state.instances.as_slice() else {
+        return Err(unavailable());
+    };
+    if !consistent
+        || works.len() != handoffs.len()
+        || session.id != instance
+        || session.agent != *agent
+        || session.selector == Instance030::New
+        || session.current.is_some()
+        || !session.queue.is_empty()
+        || session.discarded
+    {
+        return Err(unavailable());
+    }
+    let admission = expected_admission(capture, &private, &document["agents"][agent])?;
+    let mut previous_end = String::from("0");
+    let mut attempt = String::new();
+    for work in &works {
+        if work.agent.as_ref() != Some(agent)
+            || work.instance_id != latest.instance_id
+            || work.selector.as_ref() != Some(&session.selector)
+            || work.phase != "done"
+            || work.physical
+            || work.stop_effect_id.is_some()
+        {
+            return Err(unavailable());
+        }
+        (previous_end, attempt) = completed_work(
+            db,
+            state,
+            work,
+            &admission,
+            &previous_end,
+            work.id == latest.id,
+        )
+        .await?;
+    }
+    if !crate::persistence::replay_verify030::restart_history_matches(db, id).await? {
+        return Err(unavailable());
+    }
+    restart_checkpoint(db, capture, latest, attempt, works.len() > 1)
+        .await
+        .map(Some)
+}
+
+struct Admission<'a> {
+    plan: FlowPlan030,
+    permissions: &'a str,
+    scope: &'a str,
+    evidence: Value,
+}
+
+// Rebuild the same effective policy as standalone admission, including resolved
+// paths. A different home or a changed directory grant must not inherit history.
+fn expected_admission<'a>(
+    capture: &StartCapture030,
+    private: &'a Value,
+    agent: &Value,
+) -> Result<Admission<'a>> {
+    let scope = private["callScopeJson"].as_str().ok_or_else(unavailable)?;
+    let permissions = private["callPermissionsJson"]
+        .as_str()
+        .ok_or_else(unavailable)?;
+    let workspace: Value = serde_json::from_str(scope)?;
+    let approved: Value = serde_json::from_str(permissions)?;
+    let paths = PathContext {
+        workspace: workspace["root"].as_str().ok_or_else(unavailable)?.into(),
+        home: std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .ok_or_else(unavailable)?
+            .into(),
+    };
+    let requested = normalize_requested(
+        serde_json::from_value(agent["permissions"].clone())?,
+        paths.clone(),
+    )
+    .map_err(|_| unavailable())?;
+    let host = normalize_requested(
+        serde_json::from_value(approved["agsdlHostPermissions"].clone())?,
+        paths,
+    )
+    .map_err(|_| unavailable())?;
+    let policy = EffectivePolicy::new(requested, host.clone(), host);
+    Ok(Admission {
+        plan: serde_json::from_str(&capture.compiled_plan_json)?,
+        permissions,
+        scope,
+        evidence: json!({
+            "effectivePolicy":policy, "policyDigest":policy.fingerprint(),
+            "hostCeilingDigest":private["hostPolicySha256"]
+        }),
+    })
+}
+
+async fn completed_work(
+    db: &mut SqliteConnection,
+    state: &FlowState030,
+    activation: &Activation030,
+    admission: &Admission<'_>,
+    previous_end: &str,
+    latest: bool,
+) -> Result<(String, String)> {
+    let id = &state.identity;
+    let effect = activation
+        .start_effect_id
+        .as_deref()
+        .ok_or_else(unavailable)?;
+    let row = sqlx::query(
+        "SELECT o.effect_json,o.event_id,h.receipt_json,h.generation,h.owner_epoch,
+                a.context_json,a.policy_evidence_json,a.contract_json
+         FROM engine_flow030_outbox o
+         JOIN engine_flow030_handoffs h USING(system_id,invocation_id,effect_id,owner_epoch)
+         JOIN engine_flow030_work_admissions a ON a.system_id=h.system_id AND a.invocation_id=h.invocation_id
+              AND a.start_effect_id=h.effect_id AND a.owner_epoch=h.owner_epoch AND a.generation=h.generation
+         JOIN engine_flow030_work_events w ON w.system_id=a.system_id AND w.invocation_id=a.invocation_id
+              AND w.activation_id=a.activation_id AND w.decision_json IS NOT NULL
+              AND w.event_id='physical:' || (h.receipt_json ->> '$.workAttempt.providerAttemptId')
+         JOIN engine_flow030_owners r ON r.system_id=a.system_id AND r.invocation_id=a.invocation_id AND r.capture_sha256=a.capture_sha256
+         JOIN engine_argentic_session_checkpoints c ON c.system_id=a.system_id AND c.invocation_id=a.invocation_id
+              AND c.activation_id=a.activation_id AND c.owner_epoch=a.owner_epoch
+         WHERE o.system_id=? AND o.invocation_id=? AND o.effect_id=? AND a.activation_id=? AND c.instance_id=?
+           AND (length(c.history)>0)=? AND o.status='settled' AND o.settlement_json=h.receipt_json
+           AND ((h.owner_epoch=r.owner_epoch AND h.generation=r.generation) OR EXISTS(
+             SELECT 1 FROM engine_flow030_previous_owners p WHERE p.system_id=h.system_id AND p.invocation_id=h.invocation_id
+               AND p.owner_epoch=h.owner_epoch AND p.generation=h.generation))",
+    )
+    .bind(&id.system_start_id)
+    .bind(&id.flow_invocation_id)
+    .bind(effect)
+    .bind(&activation.id)
+    .bind(&activation.instance_id)
+    .bind(latest)
+    .fetch_optional(&mut *db)
+    .await?
+    .ok_or_else(unavailable)?;
+    let start: FlowEffect030 = serde_json::from_str(row.try_get("effect_json")?)?;
+    let FlowEffectKind030::Start {
+        work, step, agent, ..
+    } = &start.kind
+    else {
+        return Err(unavailable());
+    };
+    let (origin, _) = accepted_event(db, state, row.try_get("event_id")?).await?;
+    let context: EngineContext = serde_json::from_str(row.try_get("context_json")?)?;
+    let evidence: Value = serde_json::from_str(row.try_get("policy_evidence_json")?)?;
+    let receipt: Value = serde_json::from_str(row.try_get("receipt_json")?)?;
+    let generation: &str = row.try_get("generation")?;
+    let epoch: &str = row.try_get("owner_epoch")?;
+    let attempt = receipt["workAttempt"]["providerAttemptId"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(unavailable)?;
+    // A queued activation can start in the transition that joins its predecessor.
+    if start.id != effect
+        || start.identity != *id
+        || start.revision != origin.revision
+        || !origin.effect_ids.contains(&start.id)
+        || number::cmp(&start.revision, previous_end).is_lt()
+        || work.activation_id != activation.id
+        || work.start_effect_id != effect
+        || work.agent_instance_id != activation.instance_id
+        || *agent != activation.agent
+        || *step != activation.step
+    {
+        return Err(unavailable());
+    }
+    let owner = EngineOwner {
+        system_start_id: id.system_start_id.clone(),
+        owner_epoch: epoch.into(),
+    };
+    let admitted = EngineWork {
+        system_start_id: id.system_start_id.clone(),
+        flow_invocation_id: id.flow_invocation_id.clone(),
+        activation_id: activation.id.clone(),
+        step: step.clone(),
+        agent_instance_id: work.agent_instance_id.clone(),
+    };
+    let contract = match step {
+        Some(address) => admission
+            .plan
+            .steps
+            .iter()
+            .find(|step| {
+                step.address == *address
+                    && step.agent == *agent
+                    && step.instance == activation.selector
+            })
+            .and_then(|step| step.submission_contract_json.as_ref()),
+        None => admission
+            .plan
+            .graphless_submission_contracts
+            .get(agent.as_ref().ok_or_else(unavailable)?),
+    };
+    if contract.map(String::as_str) != Some(row.try_get("contract_json")?)
+        || context.owner != owner
+        || context.work != admitted
+        || context.scope_json != admission.scope
+        || context.permissions_json != admission.permissions
+        || context.registry_version != admission.plan.versions.registry
+        || evidence != admission.evidence
+        || receipt
+            != json!({
+                "kind":"nativeOwnedHandoff030", "identity":id, "effectId":effect,
+                "ownerEpoch":epoch,"generation":generation,"requestId":format!("flow030:{}:{effect}",id.system_start_id),
+                "workAttempt":{"identity":id,"owner":owner,"generation":generation,"work":admitted,
+                    "startEffectId":effect,"agent":agent,"providerAttemptId":attempt}
+            })
+    {
+        return Err(unavailable());
+    }
+    let end = physical_end(db, state, activation, work, attempt, &start.revision).await?;
+    Ok((end, attempt.to_owned()))
+}
+
+async fn physical_end(
+    db: &mut SqliteConnection,
+    state: &FlowState030,
+    activation: &Activation030,
+    work: &WorkRef030,
+    attempt: &str,
+    start_revision: &str,
+) -> Result<String> {
+    let id = &state.identity;
+    let Some(WorkResultRecord030::Completed {
+        output_json,
+        route_key,
+    }) = &activation.result
+    else {
+        return Err(unavailable());
+    };
+    let physical = format!("physical:{attempt}");
+    let terminal = work_terminal_event_id030(id, &physical)?;
+    let (end, event) = accepted_event(db, state, &terminal).await?;
+    if number::cmp(start_revision, &end.revision).is_ge()
+        || event["kind"]
+            != json!({"WorkResult":{
+                "work":work, "result":{"Completed":{"output_json":output_json,"route_key":route_key}},
+                "physical":{"native_receipt_id":physical,"descendants_joined":true}
+            }})
+    {
+        return Err(unavailable());
+    }
+    Ok(end.revision)
+}
+
+async fn accepted_event(
+    db: &mut SqliteConnection,
+    state: &FlowState030,
+    event: &str,
+) -> Result<(FlowReceipt030, Value)> {
+    let id = &state.identity;
+    let (raw, receipt): (String, String) = sqlx::query_as(
+        "SELECT event_json,receipt_json FROM engine_flow030_events
+         WHERE system_id=? AND invocation_id=? AND event_id=? AND receipt_json IS NOT NULL
+           AND json_type(event_json,'$.kind')='object'",
+    )
+    .bind(&id.system_start_id)
+    .bind(&id.flow_invocation_id)
+    .bind(event)
+    .fetch_optional(&mut *db)
+    .await?
+    .ok_or_else(unavailable)?;
+    let record = event_record_tx(db, state, event)
+        .await
+        .map_err(|error| match error {
+            StoreError030::Sql(error) => crate::persistence::dto::EngineFailure::from(error),
+            _ => unavailable(),
+        })?
+        .ok_or_else(unavailable)?;
+    let receipt: FlowReceipt030 = serde_json::from_str(&receipt)?;
+    let body: Value = serde_json::from_str(&raw)?;
+    let expected = body["expectedRevision"]
+        .as_str()
+        .filter(|r| number::canonical(r))
+        .ok_or_else(unavailable)?;
+    if !retained_event_matches(&record, &raw, &receipt).map_err(|_| unavailable())?
+        || body["identity"] != json!(id)
+        || body["eventId"] != event
+        || receipt.event_id != event
+        || number::increment(expected) != receipt.revision
+        || number::cmp(&receipt.revision, &state.revision).is_gt()
+    {
+        return Err(unavailable());
+    }
+    Ok((receipt, body))
 }

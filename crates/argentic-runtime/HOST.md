@@ -1409,19 +1409,30 @@ waiter and evaluates any outstanding clock ticket.
 
 Runs with uncertain outbox effects, reserved answers, live agents or Calls,
 or pending route work that needs its original owner still interrupt. The host
-can resume an approval after one Argentic agent activation on a shared or named
-instance. Opening with restart enabled retains that instance's conversation
-and run request budget in the private database. Rust hosts can also retain
-these checkpoints in advance with `Host::with_argentic_session_checkpoints`.
+can resume a native approval after one or more successful Argentic activations
+on the same shared or named instance. Opening with restart enabled retains
+private session checkpoints. Rust hosts can also retain them in advance with
+`Host::with_argentic_session_checkpoints`.
 
-Recovery requires a settled handoff, an accepted result with joined descendants,
-and a checkpoint for the same work. Only native approval waiters may still be
-active. The host checks the Argentic configuration and provider credential,
-restores the conversation to its original instance, and carries forward the
-remaining wire requests and charged tokens. An older checkpoint without a
-budget, a new instance, a cross-run checkpoint import followed by agent work,
-or a second Argentic handoff makes the run ineligible. A Codex handoff also
-interrupts the run because its instance-to-thread mapping lived in memory.
+Before transferring ownership, the host checks each activation's admission,
+permissions, settled handoff and accepted result with joined descendants.
+In the same transaction, it replays the flow and all retained work decisions,
+including earlier activations whose conversation payloads have been retired.
+A missing journal or a divergent receipt prevents adoption. Replaying a long
+history can extend the time the host holds the SQLite write lock. Pending
+human clock tickets are reconciled separately after the transfer.
+Each work must have ended before the next started. Only native approval waiters
+may still be active. The host checks the Argentic configuration and provider
+credential, then restores the latest conversation, remaining wire requests
+and cumulative charged tokens once. Older rows retain only evidence of continuity.
+
+Recovery interrupts the run if a checkpoint is missing, the latest budget is
+absent, or a run with several activations lacks the digest binding the latest
+conversation and budget to the final attempt. Older single-work checkpoints
+with a budget remain eligible. A new instance, work on different instances,
+or agent work after a cross-run checkpoint import also prevents recovery.
+A Codex handoff interrupts the run because its instance-to-thread mapping
+lived in memory.
 A run with more pending native approvals than the new host's
 active-work limit is interrupted before ownership transfers. Starts
 captured before the approved policy digest was recorded also interrupt. The
