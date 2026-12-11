@@ -80,6 +80,7 @@ pub struct AgentMcpHttpIntent {
     pub attempt_id: String,
 }
 
+mod recovery;
 #[cfg(windows)]
 pub(crate) mod windows_storage;
 
@@ -1017,19 +1018,9 @@ impl Host {
                 &self.pool,
                 &capture,
                 self.context.max_active_work_per_run,
-                |owner, checkpoint| {
-                    let mut executors = self.engine.prepare_executors030(
-                        &self.pool,
-                        &self.context,
-                        &self.tasks,
-                        owner,
-                        &capture,
-                        Arc::new(self.policies.clone()),
-                    )?;
-                    if let Some(checkpoint) = checkpoint {
-                        checkpoint.restore(&mut executors.agents, &capture)?;
-                    }
-                    Ok(executors)
+                async |db, owner, state, approvals| {
+                    self.prepare_restart_executors(db, &capture, owner, state, approvals)
+                        .await
                 },
             )
             .await

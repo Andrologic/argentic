@@ -109,7 +109,7 @@ impl SessionResume {
     }
 }
 
-fn unavailable() -> EngineFailure {
+pub(crate) fn unavailable() -> EngineFailure {
     failure(
         "ARGENTIC_SESSION_CHECKPOINT_UNAVAILABLE",
         "work",
@@ -290,13 +290,10 @@ pub(crate) async fn restart_checkpoint(
 impl RestartCheckpoint {
     pub(crate) fn restore(
         self,
-        agents: &mut BTreeMap<String, std::sync::Arc<dyn crate::harness::AgentExecutor030>>,
+        executor: &mut dyn crate::harness::AgentExecutor030,
         capture: &StartCapture030,
     ) -> Result<()> {
-        let executor = agents
-            .get_mut("argentic")
-            .and_then(std::sync::Arc::get_mut)
-            .ok_or_else(unavailable)?;
+        // A registered adapter can forward this hook to its wrapped native executor.
         let executor = executor
             .as_any_mut()
             .and_then(|executor| executor.downcast_mut::<super::Executor>())

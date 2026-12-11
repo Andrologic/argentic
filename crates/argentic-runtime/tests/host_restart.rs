@@ -550,6 +550,72 @@ async fn restart_interrupts_an_accepted_legacy_checkpoint_without_a_budget() {
 }
 
 #[tokio::test]
+async fn checkpoint_storage_failure_leaves_the_previous_owner_for_retry() {
+    let mut server = mock_chat::Server::start().await;
+    let temp = agent_fixture(&server, 3);
+    let root = temp.path();
+    let mut before = Process::open(root, POLICY, true).await;
+    let (_, scope) = start(&mut before).await;
+    submit(server.next().await, "First result");
+    let request = before.approval(&scope, None).await;
+    before.child.kill().await.unwrap();
+
+    let mut db = SqliteConnection::connect_with(
+        &SqliteConnectOptions::new().filename(root.join("data/engine.sqlite")),
+    )
+    .await
+    .unwrap();
+    let (row, event): (i64, String) = sqlx::query_as(
+        "SELECT rowid, event_json FROM engine_flow030_events
+         WHERE json_type(event_json, '$.kind.WorkResult.result.Completed')='object'",
+    )
+    .fetch_one(&mut db)
+    .await
+    .unwrap();
+    // Simulate an unreadable accepted result during the checkpoint eligibility query.
+    sqlx::query("PRAGMA ignore_check_constraints=ON")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE engine_flow030_events SET event_json='{' WHERE rowid=?")
+        .bind(row)
+        .execute(&mut db)
+        .await
+        .unwrap();
+    let config =
+        serde_json::from_slice(&std::fs::read(root.join("argentic.json")).unwrap()).unwrap();
+    let error = Host::open_resuming(
+        HostOptions::new(
+            &root.join("data"),
+            &root.join("workspace"),
+            &root.join("source.json"),
+            &root.join("policy.json"),
+            &format!("{:x}", Sha256::digest(POLICY)),
+        ),
+        &["argentic".to_owned()].into(),
+        |host| host.with_argentic(config),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert_eq!(error.code, "STORAGE");
+    let transfers: i64 = sqlx::query_scalar("SELECT count(*) FROM engine_flow030_previous_owners")
+        .fetch_one(&mut db)
+        .await
+        .unwrap();
+    assert_eq!(transfers, 0);
+
+    sqlx::query("UPDATE engine_flow030_events SET event_json=? WHERE rowid=?")
+        .bind(event)
+        .bind(row)
+        .execute(&mut db)
+        .await
+        .unwrap();
+    let mut after = Process::open(root, POLICY, true).await;
+    assert_eq!(after.approval(&scope, None).await["id"], request["id"]);
+}
+
+#[tokio::test]
 async fn restart_interrupts_when_the_checkpoint_provider_changes() {
     let mut original = mock_chat::Server::start().await;
     let replacement = mock_chat::Server::start().await;
