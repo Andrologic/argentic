@@ -1159,11 +1159,21 @@ impl Host {
             adapter
                 .validate_document(&doc, location.as_ref())
                 .map_err(|error| inputs.opened.locate_error(error))?;
-            let observation = adapter
+            let mut observation = adapter
                 .observe(&self.context, &inputs.scope, inputs.policy.read_only)
                 .await?;
             adapter
                 .validate_observation(&doc, &inputs.scope, &observation)
+                .map_err(|error| inputs.opened.locate_error(error))?;
+            adapter
+                .qualify_workspace(
+                    &doc,
+                    &inputs.workspace,
+                    self.context.root(),
+                    &inputs.policy.permissions,
+                    inputs.policy.read_only,
+                    &mut observation,
+                )
                 .map_err(|error| inputs.opened.locate_error(error))?;
             let (entry, entries) = crate::capture::observed_registry(
                 &doc,

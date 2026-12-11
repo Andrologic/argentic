@@ -15,6 +15,9 @@ use tokio::sync::oneshot;
 #[path = "argentic_mcp_stdio_linux.rs"]
 mod linux_mcp_stdio;
 
+#[path = "argentic_completion.rs"]
+mod completion;
+
 fn opt_in() -> BTreeSet<String> {
     BTreeSet::from(["argentic".into()])
 }

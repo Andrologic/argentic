@@ -77,6 +77,7 @@ pub(crate) type CompletionPort030 = Arc<
     dyn Fn(
             FlowWorkAttempt030,
             crate::persistence::work_dto030::CheckRequest030,
+            Option<Arc<crate::agsdl_host_argentic030::CompletionShell>>,
             CancellationToken,
         ) -> BoxFuture<'static, Result<Value>>
         + Send
@@ -115,6 +116,15 @@ impl WorkEventSink030 {
         body: Value,
         cancel: &CancellationToken,
     ) -> Result<ProtocolDecision030> {
+        self.emit_with_shell(body, cancel, None).await
+    }
+
+    pub(crate) async fn emit_with_shell(
+        &self,
+        body: Value,
+        cancel: &CancellationToken,
+        shell: Option<Arc<crate::agsdl_host_argentic030::CompletionShell>>,
+    ) -> Result<ProtocolDecision030> {
         let stage = if body.get("kind").and_then(Value::as_str) == Some("submit") {
             Stage::WorkSubmit
         } else {
@@ -146,7 +156,8 @@ impl WorkEventSink030 {
             let completed = diagnostics::at(
                 &self.attempt,
                 Stage::WorkCheck,
-                (self.emitter.check)(self.attempt.clone(), check.clone(), cancel.clone()).await,
+                (self.emitter.check)(self.attempt.clone(), check.clone(), shell, cancel.clone())
+                    .await,
             )?;
             return Box::pin(self.emit(completed, cancel)).await;
         }
@@ -185,7 +196,7 @@ pub(crate) fn native_event_emitter030(
                 .await
             })
         }),
-        check: Arc::new(move |attempt, check, cancel| {
+        check: Arc::new(move |attempt, check, shell, cancel| {
             let (app, pool, config, tasks, project) = (
                 check_app.clone(),
                 check_pool.clone(),
@@ -196,7 +207,7 @@ pub(crate) fn native_event_emitter030(
             Box::pin(async move {
                 let host = app.clone();
                 crate::engine::work::completion::execute(
-                    &host, &pool, &config, &tasks, &attempt, &project, &check, &cancel,
+                    &host, &pool, &config, &tasks, &attempt, &project, &check, shell, &cancel,
                 )
                 .await
             })
@@ -551,7 +562,7 @@ mod tests {
                             }
                         })
                     }),
-                    check: Arc::new(|_, _, _| {
+                    check: Arc::new(|_, _, _, _| {
                         Box::pin(async { Err(sqlx::Error::RowNotFound.into()) })
                     }),
                 },

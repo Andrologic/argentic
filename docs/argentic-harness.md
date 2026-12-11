@@ -85,7 +85,10 @@ sélectionnent à l’exécution ?
 Les exigences hors module s’appliquent aussi (`spec/agents.md`, `spec/flow.md`) :
 
 - outil `agsdl_submit_result` avec correction dans la même instance ;
-- `completionCheck` confiné aux permissions de l’agent ;
+- `completionCheck` dans le shell confiné du travail. La commande et ses
+  sous-commandes doivent être autorisées par les politiques de l’agent et de
+  l’hôte. Après un échec, la même instance reçoit le code de sortie et les
+  sorties standard et d’erreur dans la limite de 65 536 octets au total ;
 - `answerTimeoutMs` et horloge machine suspendue pendant les demandes à une
   personne ;
 - instances `new`, partagées et nommées ;

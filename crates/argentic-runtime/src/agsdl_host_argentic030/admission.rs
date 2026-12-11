@@ -25,16 +25,17 @@ pub(super) fn unsupported(pointer: &str, feature: &str) -> crate::persistence::d
 }
 
 pub(super) fn qualify(agent: &Value, pointer: &str, mode: ShellNetwork) -> Result<()> {
-    if !agent["completionCheck"].is_null() {
-        return Err(unsupported(
-            &format!("{pointer}/completionCheck"),
-            "completionCheck",
-        ));
-    }
     let at = format!("{pointer}/permissions");
     let permissions: RequestedPermissions = serde_json::from_value(agent["permissions"].clone())
         .map_err(|_| unsupported(&at, "these permissions"))?;
     let shell = shell_requested(&permissions);
+    if !agent["completionCheck"].is_null() && !shell {
+        return Err(failure(
+            "HARNESS_CAPABILITY",
+            &format!("{pointer}/completionCheck/command"),
+            "Completion check requires shell permission",
+        ));
+    }
     if let RequestedPermissions::Object(permissions) = &permissions {
         if permissions.directories.len() > 8 {
             return Err(failure(

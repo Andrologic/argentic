@@ -15,6 +15,7 @@ use sqlx::{Connection, SqlitePool};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 use tokio_util::sync::CancellationToken;
@@ -167,6 +168,7 @@ pub(crate) async fn execute(
     attempt: &FlowWorkAttempt030,
     project: &str,
     check: &CheckRequest030,
+    argentic: Option<Arc<crate::agsdl_host_argentic030::CompletionShell>>,
     cancelled: &CancellationToken,
 ) -> Result<Value> {
     let policies = PolicyLeases030::acquire(config, project).await?;
@@ -216,7 +218,23 @@ pub(crate) async fn execute(
     let captured_permissions: Value = serde_json::from_str(&context.permissions_json)?;
     let project_read_only = crate::tool_policy::agsdl_native_read_only(&captured_permissions)
         || policies.project_tools().read_only;
-    let grant = grant_scoped(&policy, command, project_read_only)?;
+    enum Launcher {
+        Native(CommandGrant),
+        Argentic(Arc<crate::agsdl_host_argentic030::CompletionShell>),
+    }
+    let launcher = match argentic {
+        Some(shell) if shell.attempt_id == attempt.provider_attempt_id() => {
+            Launcher::Argentic(shell)
+        }
+        Some(_) => {
+            return Err(failure(
+                "CORRELATION",
+                "completionCheck",
+                "Check shell belongs to another work attempt",
+            ))
+        }
+        None => Launcher::Native(grant_scoped(&policy, command, project_read_only)?),
+    };
     let limit_ms = request["timeoutMs"]
         .as_str()
         .and_then(|s| s.parse::<u64>().ok())
@@ -243,6 +261,27 @@ pub(crate) async fn execute(
     let owner = tasks
         .cleanup_owner030(&parent)
         .map_err(|detail| failure("UNCERTAIN", "completionCheck", &detail))?;
+    let grant = match launcher {
+        Launcher::Native(grant) => grant,
+        Launcher::Argentic(shell) => {
+            // The owned worker revalidates the live ceiling at shell dispatch and publication.
+            drop(db);
+            drop(gate);
+            drop(lease);
+            drop(policies);
+            return shell
+                .run_owned(
+                    owner,
+                    check.check_id.clone(),
+                    command.to_owned(),
+                    limit_ms,
+                    output_limit,
+                    project_read_only,
+                    cancelled,
+                )
+                .await;
+        }
+    };
     let child = grant
         .sandbox
         .spawn(

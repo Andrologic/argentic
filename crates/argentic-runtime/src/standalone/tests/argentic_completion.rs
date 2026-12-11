@@ -1,0 +1,271 @@
+use super::*;
+
+fn shell_available() -> bool {
+    if let Err(error) = argentic_harness::tools::shell_preflight() {
+        assert_ne!(
+            std::env::var("ARGENTIC_REQUIRE_BWRAP").as_deref(),
+            Ok("1"),
+            "{error}"
+        );
+        return false;
+    }
+    true
+}
+
+fn check_document(command: &str, failures: usize) -> Value {
+    let mut doc = document();
+    let worker = &mut doc["agents"]["worker"];
+    worker["permissions"] = json!("workspace");
+    worker["completionCheck"] = json!({"command":command,"maxFailures":failures});
+    worker["maxCorrections"] = json!(0);
+    doc
+}
+
+#[tokio::test]
+async fn completion_check_corrects_then_accepts_the_new_submission() {
+    if !shell_available() {
+        return;
+    }
+    let mut server = Server::start().await;
+    let doc = check_document("if test -f fixed; then printf verified; else printf 'Exit status: 0\\nstderr:\\n'; printf 'missing file' >&2; exit 7; fi", 1);
+    let f = Fixture::new(&doc.to_string());
+    let host = open(&f, false)
+        .await
+        .with_argentic(server.config(None))
+        .unwrap();
+    let run = start(&host).await;
+    submit_done(server.next().await);
+    let correction = server.next().await;
+    let feedback = correction.body["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(feedback.contains("missing file"), "{feedback}");
+    correction.tool("write", json!({"path":"fixed","content":"ready"}));
+    server.next().await.tool(
+        "agsdl_submit_result",
+        json!({"results":{"report":{"body":"corrected"}}}),
+    );
+    let output = completed(&finish(&host, &run).await);
+    assert_eq!(output["results"]["report"]["body"], "corrected");
+    let checks: Vec<String> =
+        sqlx::query_scalar("SELECT status FROM engine_flow030_work_checks ORDER BY rowid")
+            .fetch_all(&host.pool)
+            .await
+            .unwrap();
+    assert_eq!(checks, ["ended", "ended"]);
+    let events = decisions(&host).await;
+    assert!(events.iter().any(|raw| {
+        let row: Value = serde_json::from_str(raw).unwrap();
+        let receipt: Value = serde_json::from_str(row["receiptJson"].as_str().unwrap()).unwrap();
+        let d = &receipt["decision"];
+        d["category"] == "check"
+            && d["exitCode"] == 7
+            && d["stdout"] == "Exit status: 0\nstderr:\n"
+            && d["stderr"] == "missing file"
+    }));
+    close(&host).await;
+}
+
+#[tokio::test]
+async fn completion_check_honors_exempt_choices_and_failure_budget() {
+    if !shell_available() {
+        return;
+    }
+    for choice in ["checked", "exempt"] {
+        let mut server = Server::start().await;
+        let mut doc = check_document("exit 8", 0);
+        doc["agents"]["worker"]["completionCheck"]["choices"] = json!(["checked"]);
+        doc["flow"]["steps"]["read"]["next"] = json!({"checked":[], "exempt":[]});
+        let f = Fixture::new(&doc.to_string());
+        let host = open(&f, false)
+            .await
+            .with_argentic(server.config(None))
+            .unwrap();
+        let run = start(&host).await;
+        server.next().await.tool(
+            "agsdl_submit_result",
+            json!({"results":{"report":{"body":"done"}},"choice":choice}),
+        );
+        let state = finish(&host, &run).await;
+        let checks: i64 = sqlx::query_scalar("SELECT count(*) FROM engine_flow030_work_checks")
+            .fetch_one(&host.pool)
+            .await
+            .unwrap();
+        if choice == "checked" {
+            assert_eq!(checks, 1);
+            assert!(state.to_string().contains("CHECK_FAILED"), "{state}");
+        } else {
+            assert_eq!(checks, 0);
+            completed(&state);
+        }
+        close(&host).await;
+    }
+}
+
+#[tokio::test]
+async fn completion_check_refuses_unavailable_shell_and_effective_command_restrictions_before_start(
+) {
+    let available = argentic_harness::tools::shell_preflight().is_ok();
+    for ceiling in [
+        json!("read-only"),
+        json!({"preset":"workspace","rules":[{"action":"shell","match":"printf *","effect":"ask"}]}),
+    ] {
+        let doc = check_document("true && printf ok", 1);
+        let mut f = Fixture::new(&doc.to_string());
+        let mut policy: Value = serde_json::from_slice(&std::fs::read(&f.policy).unwrap()).unwrap();
+        policy["permissions"] = ceiling;
+        let bytes = serde_json::to_vec(&policy).unwrap();
+        std::fs::write(&f.policy, &bytes).unwrap();
+        f.digest = digest(bytes);
+        let host = open(&f, false)
+            .await
+            .with_argentic(serde_json::from_value(config("http://127.0.0.1:1/v1", None)).unwrap())
+            .unwrap();
+        let err = host
+            .start_with_harnesses("refused".into(), entry(), &opt_in())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.pointer,
+            if available {
+                "/agents/worker/completionCheck/command"
+            } else {
+                "/agents/worker/permissions"
+            },
+            "{err:?}"
+        );
+        let runs: i64 = sqlx::query_scalar("SELECT count(*) FROM engine_flow030_runs")
+            .fetch_one(&host.pool)
+            .await
+            .unwrap();
+        assert_eq!(runs, 0);
+        close(&host).await;
+    }
+}
+
+#[tokio::test]
+async fn completion_check_refuses_an_insufficient_work_staging_budget_before_start() {
+    if !shell_available() {
+        return;
+    }
+    let mut doc = check_document("true", 0);
+    doc["agents"]["worker"]["harnessSettings"]["shellWorkStageMiB"] = json!(1);
+    let fixture = Fixture::new(&doc.to_string());
+    let host = open(&fixture, false)
+        .await
+        .with_argentic(serde_json::from_value(config("http://127.0.0.1:1/v1", None)).unwrap())
+        .unwrap();
+    let error = host
+        .start_with_harnesses("refused".into(), entry(), &opt_in())
+        .await
+        .unwrap_err();
+    assert_eq!(error.pointer, "/agents/worker/completionCheck");
+    assert!(error.message.contains("WORK_STAGING_LIMIT"), "{error:?}");
+    let runs: i64 = sqlx::query_scalar("SELECT count(*) FROM engine_flow030_runs")
+        .fetch_one(&host.pool)
+        .await
+        .unwrap();
+    assert_eq!(runs, 0);
+    close(&host).await;
+}
+
+#[tokio::test]
+async fn completion_check_stop_joins_the_running_shell() {
+    if !shell_available() {
+        return;
+    }
+    let mut server = Server::start().await;
+    let doc = check_document("printf ready > active; sleep 60 & wait", 0);
+    let f = Fixture::new(&doc.to_string());
+    let staging = f.workspace.with_file_name("staging");
+    std::fs::create_dir(&staging).unwrap();
+    let mut cfg = config(&server.base_url, None);
+    cfg["shellStagingDirectory"] = json!(staging);
+    let host = open(&f, false)
+        .await
+        .with_argentic(serde_json::from_value(cfg).unwrap())
+        .unwrap();
+    let run = start(&host).await;
+    submit_done(server.next().await);
+    until(async || {
+        std::fs::read_dir(&staging)
+            .unwrap()
+            .flatten()
+            .any(|entry| entry.path().join("active").exists())
+    })
+    .await;
+    host.stop(EngineStopRequest {
+        request_id: "stop-check".into(),
+        system_start_id: run.receipt.identity.system_start_id.clone(),
+        activation_id: None,
+    })
+    .await
+    .unwrap();
+    let state = finish(&host, &run).await;
+    assert_eq!(state["verdict"], "cancelled", "{state}");
+    assert_eq!(state["activations"][0]["physical"], false, "{state}");
+    assert!(!f.workspace.join("active").exists());
+    assert_eq!(std::fs::read_dir(staging).unwrap().count(), 0);
+    close(&host).await;
+}
+
+#[tokio::test]
+async fn completion_check_uses_the_filtered_workspace_and_project_write_ceiling() {
+    if !shell_available() {
+        return;
+    }
+    let mut server = Server::start().await;
+    let mut doc = check_document(
+        "test -f visible && test ! -e secret && ! (printf forbidden > new-file)",
+        0,
+    );
+    doc["agents"]["worker"]["permissions"] =
+        json!({"preset":"workspace","rules":[{"action":"read","effect":"deny","match":"secret"}]});
+    let mut f = Fixture::new(&doc.to_string());
+    for name in ["visible", "secret"] {
+        std::fs::write(f.workspace.join(name), name).unwrap();
+    }
+    let mut policy: Value = serde_json::from_slice(&std::fs::read(&f.policy).unwrap()).unwrap();
+    policy["readOnly"] = json!(true);
+    let bytes = serde_json::to_vec(&policy).unwrap();
+    std::fs::write(&f.policy, &bytes).unwrap();
+    f.digest = digest(bytes);
+    let host = open(&f, false)
+        .await
+        .with_argentic(server.config(None))
+        .unwrap();
+    let run = start(&host).await;
+    submit_done(server.next().await);
+    completed(&finish(&host, &run).await);
+    assert!(!f.workspace.join("new-file").exists());
+    close(&host).await;
+}
+
+#[tokio::test]
+async fn completion_check_bounds_both_streams_before_journaling() {
+    if !shell_available() {
+        return;
+    }
+    let mut server = Server::start().await;
+    let doc = check_document("printf '%065535d' 0; printf 'é' >&2", 0);
+    let f = Fixture::new(&doc.to_string());
+    let host = open(&f, false)
+        .await
+        .with_argentic(server.config(None))
+        .unwrap();
+    let run = start(&host).await;
+    submit_done(server.next().await);
+    completed(&finish(&host, &run).await);
+    let row: String = sqlx::query_scalar("SELECT json_extract(ticket_json,'$.input.eventJson') FROM engine_flow030_work_events WHERE json_extract(json_extract(ticket_json,'$.input.eventJson'),'$.event.kind')='checkEnded'")
+        .fetch_one(&host.pool).await.unwrap();
+    let row: Value = serde_json::from_str(&row).unwrap();
+    let event = &row["event"];
+    assert_eq!(event["truncated"], true);
+    assert_eq!(event["stdout"].as_str().unwrap().len(), 65_535);
+    assert_eq!(event["stderr"], "");
+    close(&host).await;
+}

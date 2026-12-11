@@ -61,6 +61,7 @@ pub(super) fn preflight() -> Result<(), String> {
     let workspace = tempfile::tempdir().map_err(|e| e.to_string())?;
     let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
     let filesystem = Filesystem {
+        check: false,
         mounts: &[super::Mount {
             path: workspace.path(),
             write: false,
@@ -82,10 +83,10 @@ pub(super) fn preflight() -> Result<(), String> {
         &CancellationToken::new(),
     )
     .and_then(|output| {
-        if output.starts_with("Exit status: 0\n") {
+        if output.exit_code() == Some(0) {
             Ok(())
         } else {
-            Err(io::Error::other(output))
+            Err(io::Error::other(output.tool_text()))
         }
     })
     .map_err(|error| format!("Argentic Seatbelt sandbox is unavailable: {error}"))
@@ -165,7 +166,7 @@ pub(super) fn run(
     proxy: Option<&Proxy>,
     timeout_ms: u64,
     cancel: &CancellationToken,
-) -> Result<String, String> {
+) -> Result<super::ShellOutcome, String> {
     let dir = tempfile::tempdir_in(
         filesystem.mounts[0]
             .path
@@ -200,7 +201,7 @@ fn execute(
     profile: &str,
     timeout_ms: u64,
     cancel: &CancellationToken,
-) -> io::Result<String> {
+) -> io::Result<super::ShellOutcome> {
     super::super::check_cancel(cancel)?;
     let mut budgets = filesystem.budgets()?;
     budgets.push(Budget::open(
@@ -288,46 +289,77 @@ fn execute(
     nonblocking(stderr.as_raw_fd())?;
     let (mut out, mut err) = (Capture::default(), Capture::default());
     let base = Instant::now() + Duration::from_millis(timeout_ms);
-    let deadline = || proxy.map_or(base, |proxy| proxy.clock.deadline(base));
+    let deadline = || {
+        if filesystem.check {
+            base
+        } else {
+            proxy.map_or(base, |proxy| proxy.clock.deadline(base))
+        }
+    };
     let mut next_budget_check = Instant::now();
-    let result = loop {
+    let check_interrupted =
+        || filesystem.check && (cancel.is_cancelled() || Instant::now() >= deadline());
+    let mut interrupted = 'running: loop {
         out.pump(&mut stdout)?;
         err.pump(&mut stderr)?;
         if sandbox.exited()? {
-            break Ok(());
+            break false;
         }
-        if let Err(error) = super::super::check_cancel(cancel) {
-            break Err(error);
+        if cancel.is_cancelled() {
+            break true;
         }
         if Instant::now() >= deadline() {
-            break Err(io::Error::other("Shell command timed out"));
+            break true;
         }
         if Instant::now() >= next_budget_check {
             for budget in &budgets {
-                budget.check(cancel, &deadline)?;
+                if let Err(error) = budget.check(cancel, &deadline) {
+                    if check_interrupted() {
+                        break 'running true;
+                    }
+                    return Err(error);
+                }
             }
             next_budget_check = Instant::now() + CHECK_INTERVAL;
         }
         thread::sleep(Duration::from_millis(5));
     };
     let status = sandbox.terminate()?;
-    result?;
-    for budget in &budgets {
-        budget.check(cancel, &deadline)?;
+    if interrupted && !filesystem.check {
+        super::super::check_cancel(cancel)?;
+        return Err(io::Error::other("Shell command timed out"));
     }
-    out.pump(&mut stdout)?;
-    err.pump(&mut stderr)?;
+    if !interrupted {
+        for budget in &budgets {
+            if let Err(error) = budget.check(cancel, &deadline) {
+                if check_interrupted() {
+                    interrupted = true;
+                    break;
+                }
+                return Err(error);
+            }
+        }
+    }
+    if filesystem.check {
+        out.finish(&mut stdout)?;
+        err.finish(&mut stderr)?;
+    } else {
+        out.pump(&mut stdout)?;
+        err.pump(&mut stderr)?;
+    }
+    let truncated = out.truncated || err.truncated;
     let stderr = err.into_text();
     let stdout = out.into_text();
     let stdout = stdout
         .strip_prefix(ATTESTATION)
         .ok_or_else(|| io::Error::other(format!("Seatbelt startup failed ({status}): {stderr}")))?;
-    let code = status
-        .code()
-        .map_or_else(|| status.to_string(), |code| code.to_string());
-    Ok(format!(
-        "Exit status: {code}\nstdout:\n{stdout}\nstderr:\n{stderr}"
-    ))
+    Ok(super::ShellOutcome {
+        status: (!interrupted).then_some(status),
+        notices: String::new(),
+        stdout: stdout.into(),
+        stderr,
+        truncated,
+    })
 }
 
 struct Sandbox {

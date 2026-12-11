@@ -45,6 +45,7 @@ fn run_with(root: &Path, settings: &Settings, command: &str) -> String {
     let output = run(
         command,
         &Filesystem {
+            check: false,
             mounts: &[Mount {
                 path: root,
                 write: true,
@@ -61,6 +62,7 @@ fn run_with(root: &Path, settings: &Settings, command: &str) -> String {
         || (),
     )
     .unwrap();
+    let output = output.tool_text();
     assert!(output.starts_with("Exit status: 0\n"), "{output}");
     output
 }
