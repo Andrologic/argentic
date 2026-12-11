@@ -140,10 +140,12 @@ python3 scripts/bench-real-models.py \
 ```
 
 La commande `--check-fixtures` vérifie les cas et le relais. Avec
-`--argentic-host`, elle lance aussi le harnais contre des serveurs HTTP
-factices locaux en Chat Completions et en Anthropic Messages. Le test Messages
-exécute la commande de campagne et vérifie aussi le dépassement du plafond
-et l’absence du compteur final. Elle peut s’exécuter avant le démarrage de LM Studio.
+`--argentic-host`, elle lance aussi le vrai binaire contre des serveurs HTTP
+locaux simulant Chat Completions, Anthropic Messages et OpenAI Responses.
+Pour Messages et Responses, le test passe par la commande de campagne. Il
+vérifie la soumission par fragments, les compteurs d’entrée et de sortie,
+l’arrêt à 129 jetons de sortie pour une limite de 128 et l’arrêt en cas de
+compteur de sortie manquant. Ces essais fonctionnent sans modèle chargé.
 
 Le banc tourne cinq fois par défaut et fait varier l’ordre des harnais
 entre les tâches et les répétitions. Passer `--argentic-fixed-host` pour
