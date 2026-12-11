@@ -2,7 +2,6 @@
 
 use super::{digest, refused, unavailable, FlowControl030};
 use crate::{
-    agsdl_host_argentic030::session::{restart_checkpoint, RestartCheckpoint},
     engine::host::{HostStartLease, HostState},
     persistence::{
         dto::EngineOwner,
@@ -80,7 +79,12 @@ pub(crate) async fn adopt<T>(
     pool: &SqlitePool,
     capture: &StartCapture030,
     max_active_work: Option<NonZeroU32>,
-    prepare: impl FnOnce(&EngineOwner, Option<RestartCheckpoint>) -> Result<T>,
+    prepare: impl AsyncFnOnce(
+        &mut SqliteConnection,
+        &EngineOwner,
+        &FlowState030,
+        &BTreeMap<String, String>,
+    ) -> Result<Option<T>>,
 ) -> Result<Option<(Adoption, T)>> {
     let id = &capture.identity;
     let admission = host.run_admission_lock(&id.system_start_id);
@@ -122,52 +126,13 @@ pub(crate) async fn adopt<T>(
     {
         return Ok(None);
     }
-    let handoffs: Vec<(String, String, String, String)> = sqlx::query_as(
-        "SELECT a.value ->> '$.harness', h.effect_id, a.key, h.receipt_json ->> '$.workAttempt.work.activationId'
-         FROM engine_flow030_handoffs h
-         JOIN json_each(?, '$.agents') a ON a.key=h.receipt_json ->> '$.workAttempt.agent'
-         WHERE h.system_id=? AND h.invocation_id=? AND a.value ->> '$.harness' IN ('argentic', 'codex')
-         LIMIT 2",
-    )
-    .bind(&capture.authored_source)
-    .bind(&id.system_start_id)
-    .bind(&id.flow_invocation_id)
-    .fetch_all(&mut *tx)
-    .await?;
-    let argentic = match handoffs.as_slice() {
-        [] => None,
-        [(harness, effect, agent, activation)]
-            if harness == "argentic" && !approvals.is_empty() =>
-        {
-            // The run budget in this one checkpoint accounts for every Argentic
-            // request only when this was the sole agent handoff. All remaining
-            // physical work must already be waiting for native approval.
-            if state
-                .activations
-                .iter()
-                .any(|a| a.physical && !approvals.contains_key(&a.id))
-            {
-                return Ok(None);
-            }
-            let checkpoint =
-                restart_checkpoint(&mut tx, capture, &state, effect, agent, activation).await?;
-            let Some(checkpoint) = checkpoint else {
-                return Ok(None);
-            };
-            Some(checkpoint)
-        }
-        _ => return Ok(None),
-    };
     let owner = EngineOwner {
         system_start_id: id.system_start_id.clone(),
         owner_epoch: uuid::Uuid::new_v4().to_string(),
     };
-    // Build the executors, including their provider-bound history and exact
-    // budget, before granting this incarnation authority over the run.
-    let executors = match prepare(&owner, argentic) {
-        Ok(executors) => executors,
-        Err(error) if error.code == "STORAGE" => return Err(error),
-        Err(_) => return Ok(None),
+    // The host must prepare the run against this same transaction before transfer.
+    let Some(executors) = prepare(&mut tx, &owner, &state, &approvals).await? else {
+        return Ok(None);
     };
     sqlx::query("INSERT INTO engine_flow030_previous_owners VALUES(?,?,?,?)")
         .bind(&id.system_start_id)
