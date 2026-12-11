@@ -136,10 +136,15 @@ fn retained_decision_reads_legacy_and_compact_journals_and_rejects_damaged_frame
         check: None,
     };
     let legacy = json(&decision).unwrap();
-    let compact = decision.storage_json().unwrap();
+    let mut old = decision.clone();
+    old.state_json = legacy_work_frame(&decision.state_json);
+    let compact = json(&old).unwrap();
     assert!(compact.len() < legacy.len() / 4);
     for raw in [&legacy, &compact] {
-        assert_eq!(ProtocolDecision030::from_storage(raw).unwrap(), decision);
+        assert_eq!(
+            ProtocolDecision030::from_storage(raw, "").unwrap(),
+            decision
+        );
     }
     let mut row: serde_json::Value = serde_json::from_str(&compact).unwrap();
     let frame = row["stateJson"].as_str().unwrap().to_owned();
@@ -164,7 +169,7 @@ fn retained_decision_reads_legacy_and_compact_journals_and_rejects_damaged_frame
         frame.replace(':', "!"),
     ] {
         row["stateJson"] = damaged.into();
-        assert!(ProtocolDecision030::from_storage(&row.to_string()).is_err());
+        assert!(ProtocolDecision030::from_storage(&row.to_string(), "").is_err());
     }
 }
 
@@ -178,4 +183,46 @@ fn check_receipt_requires_the_original_native_work_owner() {
     let mut foreign = context();
     foreign.owner.owner_epoch = "8".into();
     assert!(crate::agsdl_host_work::reserved_check030(&foreign, raw).is_err());
+}
+
+#[test]
+fn retained_prefix_requires_the_exact_bounded_bytes_and_entry_boundary() {
+    let entry = serde_json::json!({"eventJson":"é".repeat(10000),"receiptJson":"{ \"n\":9007199254740993 }"});
+    let prefix = EMPTY_JOURNAL.replace("[]", &format!("[{entry}]"));
+    let live = prefix.replace("]}", &format!(",{entry}]}}"));
+    let decision = ProtocolDecision030 {
+        state_json: prefix.clone(),
+        receipt_json: "{}".into(),
+        check: None,
+    };
+    let raw = decision.storage_json().unwrap();
+    assert!(raw.len() < 200);
+    assert_eq!(
+        ProtocolDecision030::from_storage(&raw, &live).unwrap(),
+        decision
+    );
+    for changed in [
+        live.replace('é', "è"),
+        live.replace("},{", "} {"),
+        live[..live.len() - 1].to_owned(),
+        " ".repeat(argentic_core::MAX_WORK_TRANSITION_BYTES + 1),
+    ] {
+        assert!(ProtocolDecision030::from_storage(&raw, &changed).is_err());
+    }
+    let frame = format!(
+        "@work-state/2:{}:{:x}",
+        prefix.len(),
+        Sha256::digest(prefix.as_bytes())
+    );
+    assert!(raw.contains(&frame));
+    for damaged in [
+        frame.replace("/2:", "/3:"),
+        frame.replace("/2:", "/2:0"),
+        frame.replace(&prefix.len().to_string(), "8000001"),
+        frame.replace(&prefix.len().to_string(), "0"),
+        frame[..frame.len() - 1].to_owned(),
+        format!("{frame}:"),
+    ] {
+        assert!(ProtocolDecision030::from_storage(&raw.replace(&frame, &damaged), &live).is_err());
+    }
 }

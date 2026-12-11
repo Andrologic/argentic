@@ -208,6 +208,10 @@ pub(super) async fn verify(
         let mut history = History::new();
         let rowids = keys.remove(&work.activation_id).unwrap_or_default();
         let has_events = !rowids.is_empty();
+        let live: Option<(String, String)> = sqlx::query_as("SELECT revision,state_json FROM engine_flow030_work_state WHERE system_id=? AND invocation_id=? AND activation_id=?")
+            .bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(&work.activation_id).fetch_optional(&mut *db).await.map_err(storage)?;
+        equal("work.state.present", &has_events, &live.is_some())?;
+        let journal = live.as_ref().map_or("", |(_, state)| state.as_str());
         authorizations += rowids.len() as i64;
         for rowid in rowids {
             let row = sqlx::query("SELECT e.event_id,e.ticket_json,e.decision_json,a.input_json,a.provider_attempt_id,a.native_call_id,
@@ -218,10 +222,12 @@ pub(super) async fn verify(
                 WHERE e.rowid=?")
                 .bind(rowid).fetch_one(&mut *db).await.map_err(storage)?;
             let event_id = text(&row, "event_id")?;
-            history.visit(&binding, &row, event_id).map_err(|mut err| {
-                err.event_id = Some(event_id.into());
-                err
-            })?;
+            history
+                .visit(&binding, &row, event_id, journal)
+                .map_err(|mut err| {
+                    err.event_id = Some(event_id.into());
+                    err
+                })?;
         }
         if work_results.contains(&effect.id) && history.terminal.is_none() {
             return Err(mismatch(
@@ -237,7 +243,15 @@ pub(super) async fn verify(
             equal("work.stop.ended", &false, ended)?;
             *ended = true;
         }
-        history.finish(db, &binding, work, has_events).await?;
+        if let Some((revision, state)) = live {
+            equal(
+                "work.state.revision",
+                &history.revision.to_string(),
+                &revision,
+            )?;
+            exact("work.state.journal", &history.state, &state)?;
+        }
+        history.finish(db, &binding, work).await?;
         checks += history.checks.len() as i64;
         states += i64::from(has_events);
         admissions += 1;
@@ -401,10 +415,16 @@ impl History {
         }
     }
 
-    fn visit(&mut self, b: &Binding<'_>, row: &SqliteRow, event_id: &str) -> Result<()> {
+    fn visit(
+        &mut self,
+        b: &Binding<'_>,
+        row: &SqliteRow,
+        event_id: &str,
+        journal: &str,
+    ) -> Result<()> {
         let ticket = decoded(
             "work.ticket",
-            FlowWorkTicket030::from_storage(text(row, "ticket_json")?),
+            FlowWorkTicket030::from_storage(text(row, "ticket_json")?, journal),
         )?;
         let event = b.verify_ticket(&ticket, row, event_id)?;
         let input = &ticket.input;
@@ -440,7 +460,10 @@ impl History {
         let Some(raw) = decision else {
             return equal("work.pending.check", &None, &check_id);
         };
-        let stored = decoded("work.decision", ProtocolDecision030::from_storage(raw))?;
+        let stored = decoded(
+            "work.decision",
+            ProtocolDecision030::from_storage(raw, journal),
+        )?;
         let (next, receipt) = self
             .controller
             .evaluate(WorkJournalInput {
@@ -508,7 +531,6 @@ impl History {
         db: &mut SqliteConnection,
         b: &Binding<'_>,
         work: &WorkRef030,
-        has_events: bool,
     ) -> Result<()> {
         for (id, (status, ended)) in &self.checks {
             if !matches!(
@@ -525,13 +547,6 @@ impl History {
                     json!({"id":id,"status":status}),
                 ));
             }
-        }
-        let live: Option<(String, String)> = sqlx::query_as("SELECT revision,state_json FROM engine_flow030_work_state WHERE system_id=? AND invocation_id=? AND activation_id=?")
-            .bind(&b.id.system_start_id).bind(&b.id.flow_invocation_id).bind(&work.activation_id).fetch_optional(&mut *db).await.map_err(storage)?;
-        equal("work.state.present", &has_events, &live.is_some())?;
-        if let Some((revision, state)) = live {
-            equal("work.state.revision", &self.revision.to_string(), &revision)?;
-            exact("work.state.journal", &self.state, &state)?;
         }
         let physical_id = format!("physical:{}", b.attempt);
         let id = decoded(

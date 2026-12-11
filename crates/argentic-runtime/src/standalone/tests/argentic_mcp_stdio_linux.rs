@@ -687,14 +687,16 @@ async fn linux_mcp_stdio_supplies_declared_secrets_without_publishing_them() {
     assert_eq!(tool_result(&reply)["isError"], true);
     submit_done(reply);
     completed(&finish(&host, &run).await);
-    let tickets: Vec<String> =
-        sqlx::query_scalar("SELECT ticket_json FROM engine_flow030_work_events")
-            .fetch_all(&host.pool)
-            .await
-            .unwrap();
-    for raw in tickets {
+    let tickets: Vec<(String, String)> = sqlx::query_as(
+        "SELECT ticket_json,state_json FROM engine_flow030_work_events
+            JOIN engine_flow030_work_state USING(system_id,invocation_id,activation_id)",
+    )
+    .fetch_all(&host.pool)
+    .await
+    .unwrap();
+    for (raw, live) in tickets {
         let ticket =
-            crate::persistence::flow_work_protocol030::FlowWorkTicket030::from_storage(&raw)
+            crate::persistence::flow_work_protocol030::FlowWorkTicket030::from_storage(&raw, &live)
                 .unwrap();
         assert!(!serde_json::to_string(&ticket).unwrap().contains(SECRET));
     }

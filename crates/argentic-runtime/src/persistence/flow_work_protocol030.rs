@@ -30,6 +30,9 @@ use tokio_util::sync::CancellationToken;
 
 mod storage;
 
+#[cfg(test)]
+pub(crate) use storage::legacy_work_frame;
+
 pub(crate) const EMPTY_JOURNAL: &str = r#"{"format":"macro-agsdl-work-journal/1","events":[]}"#;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,9 +107,9 @@ pub(crate) async fn claim_check030(
     let decision: String = sqlx::query_scalar("SELECT decision_json FROM engine_flow030_work_events WHERE system_id=? AND invocation_id=? AND event_id=?")
         .bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(row.try_get::<&str,_>("event_id")?)
         .fetch_one(&mut *db).await?;
-    let decision = ProtocolDecision030::from_storage(&decision)?;
     let current: String = sqlx::query_scalar("SELECT state_json FROM engine_flow030_work_state WHERE system_id=? AND invocation_id=? AND activation_id=?")
         .bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(&attempt.work().activation_id).fetch_one(&mut *db).await?;
+    let decision = ProtocolDecision030::from_storage(&decision, &current)?;
     require(
         decision.state_json == current && decision.check.as_ref() == Some(check),
         "Check revision differs",
@@ -551,6 +554,14 @@ async fn authorize_owned_event_tx(
     Ok(())
 }
 
+// Plain and version 1 records remain independently readable. The empty
+// fallback cannot satisfy a version 2 reference or a pending revision.
+const RETAINED_EVENT: &str =
+    "SELECT ticket_json,decision_json,revision,coalesce(state_json,'') AS journal
+    FROM engine_flow030_work_events LEFT JOIN engine_flow030_work_state
+    USING(system_id,invocation_id,activation_id)
+    WHERE system_id=? AND invocation_id=? AND event_id=?";
+
 async fn reserve_tx(
     db: &mut SqliteConnection,
     lease: &HostStartLease,
@@ -598,11 +609,16 @@ async fn reserve_tx(
             && authorized.try_get::<Option<&str>, _>("native_call_id")? == native_call,
         "Native event provenance differs",
     )?;
-    let existing = sqlx::query("SELECT ticket_json,decision_json FROM engine_flow030_work_events WHERE system_id=? AND invocation_id=? AND event_id=?")
-        .bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(&input.event_id).fetch_optional(&mut *db).await?;
+    let existing = sqlx::query(RETAINED_EVENT)
+        .bind(&id.system_start_id)
+        .bind(&id.flow_invocation_id)
+        .bind(&input.event_id)
+        .fetch_optional(&mut *db)
+        .await?;
     if let Some(row) = existing {
         let raw_ticket: &str = row.try_get("ticket_json")?;
-        let mut ticket = FlowWorkTicket030::from_storage(raw_ticket)?;
+        let live: &str = row.try_get("journal")?;
+        let mut ticket = FlowWorkTicket030::from_storage(raw_ticket, live)?;
         require(
             ticket.identity == *id
                 && ticket.input == *input
@@ -613,15 +629,12 @@ async fn reserve_tx(
         )?;
         if let Some(raw) = row.try_get::<Option<&str>, _>("decision_json")? {
             return Ok(Reservation030::Committed(
-                ProtocolDecision030::from_storage(raw)?,
+                ProtocolDecision030::from_storage(raw, live)?,
             ));
         }
-        let current = sqlx::query("SELECT revision,state_json FROM engine_flow030_work_state WHERE system_id=? AND invocation_id=? AND activation_id=?")
-            .bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(&input.context.work.activation_id)
-            .fetch_optional(&mut *db).await?.ok_or_else(|| denied("Pending work state missing"))?;
         require(
-            current.try_get::<&str, _>("revision")? == input.expected_revision
-                && current.try_get::<&str, _>("state_json")? == ticket.state_json,
+            row.try_get::<Option<&str>, _>("revision")? == Some(input.expected_revision.as_str())
+                && live == ticket.state_json,
             "Pending work revision changed",
         )?;
         if !bound.contract_040 && ticket.flow_revision != bound.flow_revision {
@@ -706,12 +719,13 @@ async fn commit_tx(
         .bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(&ticket.input.event_id).fetch_optional(&mut *db).await?
         .ok_or_else(|| denied("Work ticket missing"))?;
     require(
-        FlowWorkTicket030::from_storage(row.try_get("ticket_json")?)? == *ticket,
+        FlowWorkTicket030::from_storage(row.try_get("ticket_json")?, &ticket.state_json)?
+            == *ticket,
         "Work ticket differs",
     )?;
     if let Some(raw) = row.try_get::<Option<&str>, _>("decision_json")? {
         require(
-            ProtocolDecision030::from_storage(raw)? == *decision,
+            ProtocolDecision030::from_storage(raw, &decision.state_json)? == *decision,
             "Work decision differs",
         )?;
         return Ok(());
@@ -753,6 +767,17 @@ async fn commit_tx(
         .bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(&ticket.input.context.work.activation_id)
         .bind(&ticket.input.expected_revision).bind(&ticket.state_json).execute(&mut *db).await?.rows_affected();
     require(changed == 1, "Work CAS failed")?;
+    if let Some(displaced) = storage::displaced_reference(&ticket.state_json, &decision.state_json)
+    {
+        // Canonicalization would strand both this ticket and any losers of
+        // the CAS. Materialize only references to the displaced prefix.
+        sqlx::query("UPDATE engine_flow030_work_events SET ticket_json=json_set(ticket_json,'$.stateJson',?)
+                     WHERE system_id=? AND invocation_id=? AND activation_id=? AND decision_json IS NULL
+                     AND ticket_json ->> '$.stateJson'=?")
+            .bind(&ticket.state_json)
+            .bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(&ticket.input.context.work.activation_id)
+            .bind(displaced).execute(&mut *db).await?;
+    }
     sqlx::query("UPDATE engine_flow030_work_events SET decision_json=? WHERE system_id=? AND invocation_id=? AND event_id=? AND decision_json IS NULL")
         .bind(decision.storage_json()?).bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(&ticket.input.event_id).execute(&mut *db).await?;
     Ok(())
@@ -1225,9 +1250,12 @@ pub(crate) async fn inspect_work_commit(
                 == format!("{:x}", Sha256::digest(serde_json::to_vec(&capture)?)),
         "Work owner or capture differs",
     )?;
-    let row = sqlx::query("SELECT ticket_json,decision_json FROM engine_flow030_work_events WHERE system_id=? AND invocation_id=? AND event_id=?")
-        .bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(event_id)
-        .fetch_optional(&mut *tx).await?;
+    let row = sqlx::query(RETAINED_EVENT)
+        .bind(&id.system_start_id)
+        .bind(&id.flow_invocation_id)
+        .bind(event_id)
+        .fetch_optional(&mut *tx)
+        .await?;
     let Some(row) = row else { return Ok(None) };
     let ticket_raw: &str = row.try_get("ticket_json")?;
     let Some(decision_raw) = row.try_get::<Option<&str>, _>("decision_json")? else {
@@ -1238,8 +1266,9 @@ pub(crate) async fn inspect_work_commit(
             && format!("{:x}", Sha256::digest(decision_raw.as_bytes())) == marker.decision_sha256(),
         "Work marker differs",
     )?;
-    let ticket = FlowWorkTicket030::from_storage(ticket_raw)?;
-    let decision = ProtocolDecision030::from_storage(decision_raw)?;
+    let live: &str = row.try_get("journal")?;
+    let ticket = FlowWorkTicket030::from_storage(ticket_raw, live)?;
+    let decision = ProtocolDecision030::from_storage(decision_raw, live)?;
     require(
         ticket.identity == *marker.identity()
             && ticket.input.event_id == marker.event_id()

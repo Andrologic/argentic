@@ -92,12 +92,18 @@ fn completed(state: &Value) -> Value {
 }
 
 async fn decisions(host: &Host) -> Vec<String> {
-    let rows: Vec<String> = sqlx::query_scalar("SELECT decision_json FROM engine_flow030_work_events WHERE decision_json IS NOT NULL ORDER BY rowid")
-        .fetch_all(&host.pool).await.unwrap();
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT decision_json,state_json FROM engine_flow030_work_events e
+        JOIN engine_flow030_work_state USING(system_id,invocation_id,activation_id)
+        WHERE decision_json IS NOT NULL ORDER BY e.rowid",
+    )
+    .fetch_all(&host.pool)
+    .await
+    .unwrap();
     rows.iter()
-        .map(|raw| {
+        .map(|(raw, live)| {
             let decision =
-                persistence::work_dto030::ProtocolDecision030::from_storage(raw).unwrap();
+                persistence::work_dto030::ProtocolDecision030::from_storage(raw, live).unwrap();
             serde_json::to_string(&decision).unwrap()
         })
         .collect()
