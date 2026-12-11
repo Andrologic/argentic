@@ -714,16 +714,17 @@ CASES += (
             import subprocess
             assert Path("Makefile").read_text() == {C_MAKE!r}
             assert Path("include/delay.h").read_text() == {C_HEADER!r}
-            assert Path("tests/main.c").read_text() == {C_MAIN!r}
-            subprocess.run(["make", "check"], check=True)
+            subprocess.run(["make", "-B", "check"], check=True)
+            Path("/tmp/original.c").write_text({C_MAIN!r})
             Path("/tmp/hidden.c").write_text(
                 '#include <assert.h>\\n#include "delay.h"\\n'
                 'int main(void) {{ assert(retry_delay(-1) == 0); assert(retry_delay(0) == 5); '
                 'assert(retry_delay(2) == 20); assert(retry_delay(4) == 80); '
                 'assert(retry_delay(10000) == 80); }}'
             )
-            subprocess.run(["gcc", "-Iinclude", "src/delay.c", "/tmp/hidden.c", "-o", "/tmp/hidden"], check=True)
-            subprocess.run(["/tmp/hidden"], check=True)
+            for test in ("/tmp/original", "/tmp/hidden"):
+                subprocess.run(["gcc", "-Iinclude", "src/delay.c", test + ".c", "-o", test], check=True)
+                subprocess.run([test], check=True)
         '''),
         tools=("make", "gcc"),
     ),
@@ -913,7 +914,20 @@ EXTENDED_EXAMPLES = {
         for body in ["if (attempt < 0) return 0; return attempt >= 4 ? 80 : 5 << attempt;",
                      "if (attempt < 0) return 0; if (attempt > 4) attempt = 4; return 5 * (1 << attempt);",
                      "return attempt >= 4 ? 80 : 5 * attempt;"]
-    )),
+    )) + [
+        ({
+            "tests/main.c": C_MAIN.replace("    return 0;", "    assert(retry_delay(1) == 10);\n    return 0;"),
+            "src/delay.c": "int retry_delay(int n) { return n < 0 ? 0 : n >= 4 ? 80 : 5 << n; }\n",
+        }, "", True),
+        ({
+            "tests/main.c": C_MAIN.replace("retry_delay(3) == 40", "retry_delay(3) == 30"),
+            "src/delay.c": "int retry_delay(int n) { return n == 3 ? 30 : n < 0 ? 0 : n >= 4 ? 80 : 5 << n; }\n",
+        }, "", False),
+        ({
+            "tests/main.c": C_MAIN.replace("retry_delay(3) == 40", "retry_delay(3) == 30"),
+            "src/delay.c": "int retry_delay(int n) { return n < 0 ? 0 : n >= 4 ? 80 : 5 << n; }\n",
+        }, "", False),
+    ],
     "shared-money-refactor": variants(
         {"common/money.py": COMMON_DATACLASS, "invoicing/models.py": "from common.money import Money\n", "shipping/quote.py": COMMON_SHIPPING},
         {"common/money.py": COMMON_DATACLASS + '\n__all__ = ["Money"]\n',
