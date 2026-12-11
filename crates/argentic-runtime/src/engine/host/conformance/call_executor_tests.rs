@@ -3117,9 +3117,9 @@ async fn file_work_replay_checks_pending_and_committed_agent_journals() {
     let baseline = full().await;
     assert!(baseline.ok, "{baseline:?}");
     let shape: (i64,i64,i64,i64) = sqlx::query_as("SELECT count(DISTINCT activation_id),sum(decision_json IS NULL),
-            sum(ticket_json ->> '$.stateJson' LIKE '@work-state/%'),sum(ticket_json ->> '$.stateJson' NOT LIKE '@work-state/%')
+            sum(ticket_json ->> '$.stateJson' LIKE '@work-state/2:%'),sum(ticket_json ->> '$.stateJson' NOT LIKE '@work-state/%')
             FROM engine_flow030_work_events").fetch_one(&f.pool).await.unwrap();
-    assert!(matches!(shape, (2, 1, 1.., 1..)), "{shape:?}");
+    assert_eq!(shape, (2, 1, 4, 2));
     // Keep an independent prefix at the reservation boundary.
     let partial = f._temp.path().join("partial.db");
     sqlx::query("VACUUM INTO ?")
@@ -3133,6 +3133,66 @@ async fn file_work_replay_checks_pending_and_committed_agent_journals() {
     assert!(baseline.ok, "{baseline:?}");
 
     let pool = crate::sqlite::open_file(&path).await.unwrap();
+    // A provider operation reserved at the same revision as physical end
+    // can lose the CAS and follow the winner in insertion order.
+    let (raw, provider): (String, String) = sqlx::query_as(
+        "SELECT e.ticket_json,a.provider_attempt_id FROM engine_flow030_work_events e
+         JOIN engine_flow030_work_authorizations a USING(system_id,invocation_id,activation_id)
+         WHERE a.provider_attempt_id IS NOT NULL ORDER BY e.rowid DESC LIMIT 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let mut ticket: crate::persistence::flow_work_protocol030::FlowWorkTicket030 =
+        serde_json::from_str(&raw).unwrap();
+    ticket.ticket_id = "other-ticket".into();
+    let input = &mut ticket.input;
+    input.event_id = "lost".into();
+    input.control = false;
+    input.native_call = Some(crate::persistence::work_dto030::NativeCall030 {
+        provider_attempt_id: provider.clone(),
+        native_call_id: "lost-call".into(),
+    });
+    let mut envelope: Value = serde_json::from_str(&input.event_json).unwrap();
+    envelope["eventId"] = json!("lost");
+    envelope["event"] = json!({"kind":"visibleText","messageId":"lost","textParts":["lost"]});
+    input.event_json = envelope.to_string();
+    let activation = &input.context.work.activation_id;
+    sqlx::query(
+        "INSERT INTO engine_flow030_work_authorizations VALUES (?,?,'lost',?,?,?,'lost-call')",
+    )
+    .bind(&id.system_start_id)
+    .bind(&id.flow_invocation_id)
+    .bind(activation)
+    .bind(serde_json::to_string(input).unwrap())
+    .bind(provider)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let loser = serde_json::to_string(&ticket).unwrap();
+    sqlx::query("INSERT INTO engine_flow030_work_events VALUES (?,?,'lost',?,?,NULL)")
+        .bind(&id.system_start_id)
+        .bind(&id.flow_invocation_id)
+        .bind(&ticket.input.context.work.activation_id)
+        .bind(&loser)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let replay = full().await;
+    assert!(replay.ok, "{replay:?}");
+    // A valid digest for the current state cannot replace the reserved prefix.
+    sqlx::query("UPDATE engine_flow030_work_events SET ticket_json=json_set(ticket_json,'$.stateJson',
+        (SELECT decision_json ->> '$.stateJson' FROM engine_flow030_work_events WHERE decision_json IS NOT NULL ORDER BY rowid DESC LIMIT 1))
+        WHERE event_id='lost'").execute(&pool).await.unwrap();
+    let error = full().await.divergence.unwrap();
+    assert_eq!(error.event_id.as_deref(), Some("lost"));
+    assert_eq!(error.field, "work.ticket.state");
+    sqlx::query("UPDATE engine_flow030_work_events SET ticket_json=? WHERE event_id='lost'")
+        .bind(loser)
+        .execute(&pool)
+        .await
+        .unwrap();
+
     let event_id: String = sqlx::query_scalar(
         "SELECT event_id FROM engine_flow030_work_events ORDER BY rowid LIMIT 1",
     )
@@ -3143,6 +3203,34 @@ async fn file_work_replay_checks_pending_and_committed_agent_journals() {
         .execute(&pool)
         .await
         .unwrap();
+    let (raw, live): (String, String) = sqlx::query_as(
+        "SELECT decision_json,state_json FROM engine_flow030_work_events
+         JOIN engine_flow030_work_state USING(system_id,invocation_id,activation_id) WHERE event_id=?",
+    ).bind(&event_id).fetch_one(&pool).await.unwrap();
+    sqlx::query(
+        "UPDATE engine_flow030_work_events SET decision_json=json_set(decision_json,'$.stateJson',
+        (decision_json ->> '$.stateJson') || '0') WHERE event_id=?",
+    )
+    .bind(&event_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let error = full().await.divergence.unwrap();
+    assert_eq!(error.event_id.as_ref(), Some(&event_id));
+    assert_eq!(error.field, "work.decision");
+
+    // Exercise a file containing plain, zlib and prefix records together.
+    let mut old =
+        crate::persistence::work_dto030::ProtocolDecision030::from_storage(&raw, &live).unwrap();
+    old.state_json = crate::persistence::flow_work_protocol030::legacy_work_frame(&old.state_json);
+    sqlx::query("UPDATE engine_flow030_work_events SET decision_json=? WHERE event_id=?")
+        .bind(serde_json::to_string(&old).unwrap())
+        .bind(&event_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let replay = full().await;
+    assert!(replay.ok, "{replay:?}");
     sqlx::query("UPDATE engine_flow030_work_events SET decision_json=json_set(decision_json,'$.receiptJson','{}') WHERE event_id=?")
         .bind(&event_id).execute(&pool).await.unwrap();
     pool.close().await;
@@ -3194,6 +3282,7 @@ async fn run_emitting_agent(
         &json!({"document":doc,"entry":{},"timeline":[],"nativeCalls":true}).to_string(),
     )
     .await;
+    let start = std::time::Instant::now();
     let _tasks = start_calls_with_agents(
         &f,
         f.config.clone(),
@@ -3202,6 +3291,7 @@ async fn run_emitting_agent(
         Arc::new(EmittingAgent(script)),
     );
     let view = finish_within(&f, within).await;
+    let run_time = start.elapsed();
     assert_eq!(view.state.verdict.as_deref(), Some("succeeded"));
     let path = f._temp.path().join("run.db");
     let start = std::time::Instant::now();
@@ -3226,9 +3316,21 @@ async fn run_emitting_agent(
     let (decisions, bytes): (i64,i64) = sqlx::query_as(
         "SELECT count(decision_json),sum(length(cast(ticket_json AS blob))+length(cast(decision_json AS blob))) FROM engine_flow030_work_events",
     ).fetch_one(&pool).await.unwrap();
+    let live: i64 = sqlx::query_scalar(
+        "SELECT sum(length(cast(state_json AS blob))) FROM engine_flow030_work_state",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let busy: i64 = sqlx::query_scalar("PRAGMA wal_checkpoint(TRUNCATE)")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(busy, 0);
     pool.close().await;
+    let file = std::fs::metadata(&path).unwrap().len();
     assert!(decisions > 0);
-    println!("work decisions={decisions}, stored ticket and decision bytes={bytes}, flow replay={flow_time:?}, flow and work replay={full_time:?}");
+    println!("work decisions={decisions}, stored ticket and decision bytes={bytes}, live bytes={live}, SQLite bytes={file}, run={run_time:?}, flow replay={flow_time:?}, flow and work replay={full_time:?}");
     view.state
         .activations
         .iter()
@@ -3365,11 +3467,12 @@ async fn committed_work_events_release_their_owned_operations() {
     )
     .await
     .unwrap();
-    let (ticket, decision): (String, String) = sqlx::query_as(
-        "SELECT ticket_json,decision_json FROM engine_flow030_work_events ORDER BY rowid DESC LIMIT 1"
+    let (ticket, decision, live): (String, String, String) = sqlx::query_as(
+        "SELECT ticket_json,decision_json,state_json FROM engine_flow030_work_events e
+         JOIN engine_flow030_work_state USING(system_id,invocation_id,activation_id) ORDER BY e.rowid DESC LIMIT 1"
     ).fetch_one(&mut db).await.unwrap();
-    let ticket = FlowWorkTicket030::from_storage(&ticket).unwrap();
-    let decision = ProtocolDecision030::from_storage(&decision).unwrap();
+    let ticket = FlowWorkTicket030::from_storage(&ticket, &live).unwrap();
+    let decision = ProtocolDecision030::from_storage(&decision, &live).unwrap();
     assert_eq!(ticket.input.expected_revision, "6");
     let cold =
         crate::calculation::work(&serde_json::to_string(&ticket.work_input()).unwrap()).unwrap();
@@ -3464,7 +3567,41 @@ async fn stop_preserves_an_owned_return_or_joins_it_if_the_supervisor_is_gone() 
 
 #[cfg(unix)]
 #[tokio::test]
-#[ignore = "full-size SQLite run retains every ticket and decision with its complete journal"]
+#[ignore = "six file-backed SQLite runs with strict replay"]
+async fn sqlite_work_journal_growth() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use sha2::{Digest, Sha256};
+
+    for varied in [false, true] {
+        for count in [128, 256, 512] {
+            let mut script = Vec::new();
+            for event in 0..count {
+                // Both inputs carry 1,024 printable bytes per visible text.
+                let text = if varied {
+                    let bytes: Vec<u8> = (0..24)
+                        .flat_map(|block| Sha256::digest(format!("{event}/{block}")))
+                        .collect();
+                    STANDARD.encode(bytes)
+                } else {
+                    "a".repeat(1024)
+                };
+                script.push(
+                    json!({"kind":"visibleText","messageId":event.to_string(),"textParts":[text]}),
+                );
+            }
+            script.push(json!({"kind":"submit","callId":"result","argumentsJson":r#"{"results":{"data":true}}"#}));
+            println!("varied={varied} events={count}");
+            assert_eq!(
+                run_emitting_agent(script, std::time::Duration::from_secs(900)).await,
+                [("check".to_owned(), "completed".to_owned())]
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "full-size SQLite run with strict replay"]
 async fn more_than_a_thousand_work_events_can_complete_and_replay() {
     let mut script = (0..1_001)
         .map(|event| {

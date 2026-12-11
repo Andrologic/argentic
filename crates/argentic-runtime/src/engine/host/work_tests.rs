@@ -294,22 +294,23 @@ async fn real_controller_commit_lost_ack_requires_exact_native_readback() {
 
 #[tokio::test]
 async fn pending_native_reservation_retries_renews_and_replays_only_the_committed_decision() {
-    for renew in [false, true] {
+    for (renew, legacy) in [(false, false), (true, false), (true, true)] {
         let text = if renew {
             "x".repeat(20_000)
         } else {
             "hello".to_owned()
         };
         let (_tmp, pool, id, input, host, incarnation) = fixture(&text).await;
+        let spaces = " ".repeat(20_000);
+        let noncanonical = if legacy {
+            format!("{}{spaces}", flow_work_protocol030::EMPTY_JOURNAL)
+        } else {
+            flow_work_protocol030::EMPTY_JOURNAL.replace("[]", &format!("[{spaces}]"))
+        };
         if renew {
-            // An older writer can retain a valid, noncanonical journal. Renewal
-            // and the eventual CAS must preserve its exact whitespace.
+            // Renewal and the eventual CAS must preserve exact whitespace.
             query("INSERT INTO engine_flow030_work_state VALUES ('system','flow','work','0',?)")
-                .bind(format!(
-                    "{}{}",
-                    flow_work_protocol030::EMPTY_JOURNAL,
-                    " ".repeat(20_000)
-                ))
+                .bind(&noncanonical)
                 .execute(&pool)
                 .await
                 .unwrap();
@@ -334,6 +335,11 @@ async fn pending_native_reservation_retries_renews_and_replays_only_the_committe
         };
         let (result, ()) = tokio::join!(first, exercise);
         assert_eq!(result.unwrap_err().code, "INTERRUPTED");
+        if legacy {
+            query("UPDATE engine_flow030_work_events SET ticket_json=json_set(ticket_json,'$.stateJson',?)")
+                .bind(flow_work_protocol030::legacy_work_frame(&noncanonical))
+                .execute(&pool).await.unwrap();
+        }
         let before: String = query_scalar(
             "SELECT ticket_json FROM engine_flow030_work_events WHERE event_id='event'",
         )
@@ -367,13 +373,17 @@ async fn pending_native_reservation_retries_renews_and_replays_only_the_committe
         .unwrap();
         let before: serde_json::Value = serde_json::from_str(&before).unwrap();
         let after: serde_json::Value = serde_json::from_str(&after).unwrap();
-        assert_eq!(
-            before["stateJson"]
-                .as_str()
-                .unwrap()
-                .starts_with("@work-state/1:"),
-            renew
-        );
+        if renew {
+            let frame = if legacy {
+                "@work-state/1:"
+            } else {
+                "@work-state/2:"
+            };
+            assert!(before["stateJson"].as_str().unwrap().starts_with(frame));
+            assert_eq!(after["stateJson"], noncanonical);
+        } else {
+            assert_eq!(before["stateJson"], flow_work_protocol030::EMPTY_JOURNAL);
+        }
         assert_eq!(before["ticketId"] == after["ticketId"], !renew);
         assert_eq!(after["flowRevision"], if renew { "2" } else { "1" });
         let replay = flow_work_protocol030::transition(
@@ -502,4 +512,88 @@ async fn native_calculation_failure_is_local_but_explicit_retirement_fences_the_
     )
     .await
     .is_err());
+}
+
+#[tokio::test]
+async fn competing_work_reservations_keep_the_original_prefix_and_duplicate_result() {
+    use flow_work_protocol030::transition;
+    use serde_json::json;
+    let (dir, pool, id, first, host, _) = fixture(&"é".repeat(12_000)).await;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let original = transition(&host, &pool, &id, &first, &cancel)
+        .await
+        .unwrap();
+    let authorize = |key: &'static str, event: serde_json::Value| {
+        let mut input = first.clone();
+        let db = &pool;
+        async move {
+            let mut envelope: serde_json::Value = serde_json::from_str(&input.event_json).unwrap();
+            envelope["eventId"] = json!(key);
+            envelope["event"] = event;
+            input.event_id = key.into();
+            input.expected_revision = "1".into();
+            input.event_json = envelope.to_string();
+            query("INSERT INTO engine_flow030_work_authorizations VALUES ('system','flow',?,'work',?,NULL,NULL)")
+                .bind(key).bind(serde_json::to_string(&input).unwrap()).execute(db).await.unwrap();
+            input
+        }
+    };
+    let plan = authorize(
+        "plan",
+        json!({"kind":"planPresented","planId":"p","text":"plan"}),
+    )
+    .await;
+    let winner = authorize(
+        "winner",
+        json!({"kind":"visibleText","messageId":"next","textParts":["next"]}),
+    )
+    .await;
+    let gap = host
+        .flow030()
+        .install_operator_test_hook("work.plan.reserved");
+    let (lost, committed) = tokio::join!(transition(&host, &pool, &id, &plan, &cancel), async {
+        tokio::time::timeout(std::time::Duration::from_secs(10), gap.reached())
+            .await
+            .unwrap();
+        let result = transition(&host, &pool, &id, &winner, &cancel)
+            .await
+            .unwrap();
+        gap.release();
+        result
+    });
+    assert_eq!(lost.unwrap_err().message, "Work CAS failed");
+    pool.close().await;
+    let pool = crate::sqlite::open_file(&dir.path().join("work.db"))
+        .await
+        .unwrap();
+    assert_eq!(
+        transition(&host, &pool, &id, &first, &cancel)
+            .await
+            .unwrap(),
+        original
+    );
+    assert_eq!(
+        transition(&host, &pool, &id, &winner, &cancel)
+            .await
+            .unwrap(),
+        committed
+    );
+    assert_eq!(
+        transition(&host, &pool, &id, &plan, &cancel)
+            .await
+            .unwrap_err()
+            .message,
+        "Pending work revision changed"
+    );
+    query("UPDATE engine_flow030_work_state SET state_json=replace(state_json,'é','e')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        transition(&host, &pool, &id, &first, &cancel)
+            .await
+            .unwrap_err()
+            .code,
+        "CORRELATION"
+    );
 }
