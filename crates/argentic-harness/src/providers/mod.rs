@@ -11,7 +11,7 @@ mod openai_responses;
 mod reasoning;
 pub use anthropic_messages::AnthropicMessages;
 pub use chat_completions::{ChatCompletions, ChatOptions, ChatOutputTokenField, ReasoningReplay};
-pub use http::HttpClient;
+pub use http::{validate_credential_endpoint, HttpClient};
 pub use openai_responses::OpenAiResponses;
 pub use reasoning::{reasoning_capability, ReasoningCapability};
 

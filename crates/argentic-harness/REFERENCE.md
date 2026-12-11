@@ -88,7 +88,7 @@ network request occurs when the work starts.
 | `protocol` | Required | `chat-completions`, `anthropic-messages` or `openai-responses` |
 | `baseUrl` | Required | HTTP(S) base URL. Chat Completions appends `/chat/completions`. |
 | `models` | Required | Nonempty list of unique model IDs with optional `#variant` |
-| `apiKeyEnv` | Unset | Host environment variable with the provider credential |
+| `apiKeyEnv` | Unset | Host environment variable with the provider credential. Remote providers require HTTPS. Local HTTP credentials are sent directly to `localhost` or a literal loopback IP. |
 | `reasoningCatalog` | Provider ID for Chat Completions, `anthropic` for Messages, `openai` for Responses | Select model and effort capabilities |
 | `contextWindowTokens` | Unknown | Default context size for this provider |
 | `modelContextWindowTokens` | `{}` | Override the context size for exact entries in `models` |

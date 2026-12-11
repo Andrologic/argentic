@@ -179,6 +179,10 @@ impl ProviderConfig {
                 "Expected an HTTP(S) base URL without credentials, query or fragment",
             ));
         }
+        if self.api_key_env.is_some() {
+            argentic_harness::providers::validate_credential_endpoint(&endpoint)
+                .map_err(|error| config_error(&error.to_string()))?;
+        }
         let mut path = endpoint
             .path_segments_mut()
             .map_err(|_| config_error("Invalid provider base URL"))?;
@@ -593,6 +597,30 @@ fn validate_responses_limits(settings: &Settings, pointer: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_credentials_require_encrypted_or_loopback_transport() {
+        for protocol in ["chat-completions", "anthropic-messages", "openai-responses"] {
+            for (url, accepted) in [
+                ("https://provider.test", true),
+                ("http://127.0.0.2:8042", true),
+                ("http://[::1]:8042", true),
+                ("http://localhost:8042", true),
+                ("http://provider.test", false),
+                ("http://localhost.provider.test", false),
+                ("http://192.0.2.1:8042", false),
+            ] {
+                let mut value = json!({"providers":{"upstream":{
+                    "protocol":protocol, "baseUrl":url, "models":["model"]
+                }}});
+                let public: ArgenticConfig030 = serde_json::from_value(value.clone()).unwrap();
+                public.validate().unwrap();
+                value["providers"]["upstream"]["apiKeyEnv"] = json!("TEST_PROVIDER_KEY");
+                let private: ArgenticConfig030 = serde_json::from_value(value).unwrap();
+                assert_eq!(private.validate().is_ok(), accepted, "{protocol} at {url}");
+            }
+        }
+    }
 
     #[test]
     fn chat_options_merge_exact_model_overrides_and_validate_configuration() {
