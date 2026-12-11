@@ -773,7 +773,10 @@ fn work_providers_share_connections_only_within_one_runtime() {
         .unwrap();
     let endpoint = server.block_on(async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("http://{}/chat", listener.local_addr().unwrap());
+        let endpoint = format!(
+            "http://localhost:{}/chat",
+            listener.local_addr().unwrap().port()
+        );
         tokio::spawn(async move {
             axum::serve(
                 listener,
