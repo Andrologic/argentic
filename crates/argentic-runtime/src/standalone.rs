@@ -986,7 +986,16 @@ impl Host {
         let permissions = inputs.permissions().to_string();
         let lease = self.engine.start_lease().await?;
         let mut prepared = Vec::new();
-        for capture in recovery::candidates(&self.pool).await? {
+        let supervisors = &self.engine.flow030().supervisors;
+        for rowid in recovery::candidate_rowids(&self.pool).await? {
+            // No supervisor starts until this batch is complete. Once full,
+            // the remaining runs will be interrupted by the final sweep.
+            if supervisors.check_active_capacity().is_err() {
+                break;
+            }
+            let Some(capture) = recovery::candidate(&self.pool, rowid).await? else {
+                continue;
+            };
             let Ok(private) = serde_json::from_str::<Value>(&capture.private_capture_json) else {
                 continue;
             };

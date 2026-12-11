@@ -347,8 +347,8 @@ fn execute(
         }
     }
     if filesystem.check_ended.is_some() {
-        out.finish(&mut stdout)?;
-        err.finish(&mut stderr)?;
+        out.finish(&mut stdout, check_interrupted)?;
+        err.finish(&mut stderr, check_interrupted)?;
     } else {
         out.pump(&mut stdout)?;
         err.pump(&mut stderr)?;

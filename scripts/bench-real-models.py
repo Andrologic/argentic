@@ -1153,40 +1153,59 @@ def check_host(args):
     print("Argentic native binary, relay, fake provider and checker passed")
 
 
-def check_messages_host(args):
-    """Run the campaign CLI and its checker against a local Messages stream."""
-    report = {"results": {"report": "Policy blocks the write. The target is unchanged."}}
-    arguments = json.dumps(report)
+def check_streaming_host(args, protocol):
+    """Run the campaign CLI and checker over each native streaming route."""
+    messages = protocol == "anthropic-messages"
+    route = MESSAGES if messages else RESPONSES
+    arguments = json.dumps({"results": {"report": "Policy blocks the write. The target is unchanged."}})
 
-    class MessagesFixture(BaseHTTPRequestHandler):
+    def message_events(usage):
+        return [
+            {"type": "message_start", "message": {"usage": {"input_tokens": 25, "output_tokens": 1,
+                     "cache_read_input_tokens": 5, "cache_creation_input_tokens": 2}}},
+            {"type": "content_block_start", "index": 0, "content_block": {
+                "type": "tool_use", "id": "submit", "name": "agsdl_submit_result", "input": {}}},
+            *({"type": "content_block_delta", "index": 0,
+               "delta": {"type": "input_json_delta", "partial_json": part}}
+              for part in (arguments[:10], arguments[10:])),
+            {"type": "content_block_stop", "index": 0},
+            {"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": usage},
+            {"type": "message_stop"},
+        ]
+
+    def response_events(usage):
+        item = {"type": "function_call", "id": "fc_0", "call_id": "submit", "name": "agsdl_submit_result"}
+        completed = {**item, "arguments": arguments, "status": "completed"}
+        return [
+            {"type": "response.output_item.added", "output_index": 0,
+             "item": {**item, "arguments": "", "status": "in_progress"}},
+            *({"type": "response.function_call_arguments.delta", "output_index": 0, "delta": part}
+              for part in (arguments[:10], arguments[10:])),
+            {"type": "response.function_call_arguments.done", "output_index": 0,
+             "name": item["name"], "arguments": arguments},
+            {"type": "response.output_item.done", "output_index": 0, "item": completed},
+            {"type": "response.completed", "response": {"id": "resp_1", "status": "completed",
+             "output": [completed], "usage": {"input_tokens": 32, **usage}}},
+        ]
+
+    class StreamFixture(BaseHTTPRequestHandler):
         def log_message(self, *_):
             pass
 
         def do_POST(self):
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             self.server.requests.append((self.path, self.headers["anthropic-version"], request))
-            events = [
-                {"type": "message_start", "message": {"usage": {"input_tokens": 25, "output_tokens": 1,
-                         "cache_read_input_tokens": 5, "cache_creation_input_tokens": 2}}},
-                {"type": "content_block_start", "index": 0, "content_block": {
-                    "type": "tool_use", "id": "submit", "name": "agsdl_submit_result", "input": {}}},
-                *({"type": "content_block_delta", "index": 0,
-                   "delta": {"type": "input_json_delta", "partial_json": part}}
-                  for part in (arguments[:10], arguments[10:])),
-                {"type": "content_block_stop", "index": 0},
-                {"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": self.server.usage},
-                {"type": "message_stop"},
-            ]
+            events = (message_events if messages else response_events)(self.server.usage)
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
             self.wfile.write("".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n"
                                      for event in events).encode())
 
-    with serving(ThreadingHTTPServer(("127.0.0.1", 0), MessagesFixture)) as server:
+    with serving(ThreadingHTTPServer(("127.0.0.1", 0), StreamFixture)) as server:
         server.requests = []
         command = [sys.executable, str(SCRIPT), "--argentic-host", str(args.argentic_hosts["argentic"]),
-                   "--argentic-protocol", "anthropic-messages", "--upstream-kind", "native", "--model", "bench-fixture",
+                   "--argentic-protocol", protocol, "--upstream-kind", "native", "--model", "bench-fixture",
                    "--runner", "argentic", "--case", "policy-refusal", "--repeat", "1",
                    "--turns", "1", "--timeout", "15", "--output-tokens", "128", "--port", str(server.server_port)]
         for usage, failure in [({"output_tokens": 12}, None), ({"output_tokens": 129}, "output_limit"),
@@ -1194,21 +1213,25 @@ def check_messages_host(args):
             server.usage = usage
             output = subprocess.check_output(command, env=ENV, text=True, timeout=60)
             header, row = map(json.loads, output.splitlines())
-            assert header["protocol"] == "anthropic-messages" and header["upstream_kind"] == "native"
+            assert header["protocol"] == protocol and header["upstream_kind"] == "native"
             assert row["turns"] == 1 and row["failure"] == failure, row
             if failure is None:
                 assert row["success"] and row["checker_passed"], row
                 assert row["tokens"] == {"input": 32, "output": 12}
                 turn, = row["requests"]
-                assert turn["path"] == turn["client_path"] == MESSAGES and turn["relay_mode"] == "passthrough"
+                assert turn["path"] == turn["client_path"] == route and turn["relay_mode"] == "passthrough"
                 assert turn["tool_calls"]["0"]["arguments"] == arguments
-                assert turn["finish"] == "tool_use"
+                if messages:
+                    assert turn["finish"] == "tool_use"
+                else:
+                    assert turn["response_terminal"]
         assert len(server.requests) == 3
         for path, version, request in server.requests:
-            assert path == MESSAGES and version == "2023-06-01"
-            assert request["max_tokens"] == 128 and request["stream"] is True
+            assert path == route
+            assert version == ("2023-06-01" if messages else None)
+            assert request["max_tokens" if messages else "max_output_tokens"] == 128 and request["stream"] is True
             assert any(tool["name"] == "agsdl_submit_result" for tool in request["tools"])
-    print("Messages campaign CLI, native host, tool arguments, token limits and checker passed")
+    print(f"{protocol} campaign CLI, native host, tool arguments, token limits and checker passed")
 
 
 def main():
@@ -1262,7 +1285,8 @@ def main():
         check_bench()
         if args.argentic_host is not None:
             check_host(args)
-            check_messages_host(args)
+            for protocol in ("anthropic-messages", "openai-responses"):
+                check_streaming_host(args, protocol)
         return
     if not args.model:
         parser.error("--model is required to run a campaign")
