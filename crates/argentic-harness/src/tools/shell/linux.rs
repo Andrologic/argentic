@@ -53,7 +53,7 @@ pub(super) fn preflight_mode(network: bool, mcp: bool) -> Result<(), String> {
         binary()?,
         ":",
         &Filesystem {
-            check: false,
+            check_ended: None,
             mounts: &[super::Mount {
                 path: dir.path(),
                 write: false,
@@ -128,7 +128,7 @@ fn run_inner<Guard>(
     let timeout = Duration::from_millis(timeout_ms);
     let base = start + timeout;
     let deadline = || {
-        if filesystem.check {
+        if filesystem.check_ended.is_some() {
             base
         } else {
             proxy.map_or(base, |proxy| proxy.clock.deadline(base))
@@ -181,13 +181,11 @@ fn run_inner<Guard>(
     let mut status = 'running: loop {
         out.pump(&mut stdout)?;
         err.pump(&mut stderr)?;
-        if let Some(status) = sandbox.supervisor.try_wait()? {
-            if sandbox.namespace_dead()? {
-                break Some(status);
-            }
+        if let Some(status) = sandbox.exited_status()? {
+            break Some(status);
         }
         if cancel.is_cancelled() {
-            if !filesystem.check {
+            if filesystem.check_ended.is_none() {
                 super::super::check_cancel(cancel)?;
             }
             sandbox.close()?;
@@ -195,7 +193,7 @@ fn run_inner<Guard>(
         }
         if Instant::now() >= deadline() {
             sandbox.check_resources(filesystem.resources)?;
-            if !filesystem.check {
+            if filesystem.check_ended.is_none() {
                 return Err(io::Error::other("Shell command timed out"));
             }
             sandbox.close()?;
@@ -205,7 +203,7 @@ fn run_inner<Guard>(
             // Returning here drops Sandbox, which kills PID 1 and waits.
             for budget in &budgets {
                 if let Err(error) = budget.check(cancel, &deadline) {
-                    if filesystem.check && interrupted() {
+                    if filesystem.check_ended.is_some() && interrupted() {
                         sandbox.close()?;
                         break 'running None;
                     }
@@ -234,7 +232,7 @@ fn run_inner<Guard>(
     if status.is_some() {
         for budget in &budgets {
             if let Err(error) = budget.check(cancel, &deadline) {
-                if filesystem.check && interrupted() {
+                if filesystem.check_ended.is_some() && interrupted() {
                     status = None;
                     break;
                 }
@@ -242,7 +240,7 @@ fn run_inner<Guard>(
             }
         }
     }
-    if filesystem.check {
+    if filesystem.check_ended.is_some() {
         out.finish(&mut stdout)?;
         err.finish(&mut stderr)?;
     } else {
@@ -412,7 +410,7 @@ with open("marker", "w") as marker:
         let error = run(
             "python3 -c 'pages = bytearray(96 * 1024 * 1024); print(len(pages))'",
             &Filesystem {
-                check: false,
+                check_ended: None,
                 mounts: &[super::super::Mount {
                     path: workspace.path(),
                     write: false,
@@ -471,7 +469,7 @@ with open("marker", "w") as marker:
                 program,
                 command,
                 &Filesystem {
-                    check: false,
+                    check_ended: None,
                     mounts: &[super::super::Mount {
                         path: dir.path(),
                         write: false,

@@ -289,7 +289,7 @@ impl Registry {
         let process = linux::launcher::launch(
             linux::binary().map_err(io::Error::other)?,
             &Filesystem {
-                check: false,
+                check_ended: None,
                 mounts: &mounts,
                 scratch: None,
                 limits: &limits,

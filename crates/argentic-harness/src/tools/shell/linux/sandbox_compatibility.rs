@@ -45,7 +45,7 @@ fn run_with(root: &Path, settings: &Settings, command: &str) -> String {
     let output = run(
         command,
         &Filesystem {
-            check: false,
+            check_ended: None,
             mounts: &[Mount {
                 path: root,
                 write: true,

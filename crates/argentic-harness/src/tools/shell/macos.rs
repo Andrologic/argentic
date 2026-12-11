@@ -11,6 +11,10 @@ use std::{
     os::{fd::AsRawFd, unix::process::CommandExt},
     path::Path,
     process::{Child, Command, ExitStatus, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -61,7 +65,7 @@ pub(super) fn preflight() -> Result<(), String> {
     let workspace = tempfile::tempdir().map_err(|e| e.to_string())?;
     let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
     let filesystem = Filesystem {
-        check: false,
+        check_ended: None,
         mounts: &[super::Mount {
             path: workspace.path(),
             write: false,
@@ -274,6 +278,7 @@ fn execute(
             .spawn()
             .map_err(|error| io::Error::other(format!("Launching sandbox-exec: {error}")))?,
         reaped: false,
+        check_ended: filesystem.check_ended.clone(),
     };
     let mut stdout = sandbox
         .process
@@ -290,15 +295,16 @@ fn execute(
     let (mut out, mut err) = (Capture::default(), Capture::default());
     let base = Instant::now() + Duration::from_millis(timeout_ms);
     let deadline = || {
-        if filesystem.check {
+        if filesystem.check_ended.is_some() {
             base
         } else {
             proxy.map_or(base, |proxy| proxy.clock.deadline(base))
         }
     };
     let mut next_budget_check = Instant::now();
-    let check_interrupted =
-        || filesystem.check && (cancel.is_cancelled() || Instant::now() >= deadline());
+    let check_interrupted = || {
+        filesystem.check_ended.is_some() && (cancel.is_cancelled() || Instant::now() >= deadline())
+    };
     let mut interrupted = 'running: loop {
         out.pump(&mut stdout)?;
         err.pump(&mut stderr)?;
@@ -325,7 +331,7 @@ fn execute(
         thread::sleep(Duration::from_millis(5));
     };
     let status = sandbox.terminate()?;
-    if interrupted && !filesystem.check {
+    if interrupted && filesystem.check_ended.is_none() {
         super::super::check_cancel(cancel)?;
         return Err(io::Error::other("Shell command timed out"));
     }
@@ -340,7 +346,7 @@ fn execute(
             }
         }
     }
-    if filesystem.check {
+    if filesystem.check_ended.is_some() {
         out.finish(&mut stdout)?;
         err.finish(&mut stderr)?;
     } else {
@@ -365,6 +371,7 @@ fn execute(
 struct Sandbox {
     process: Child,
     reaped: bool,
+    check_ended: Option<Arc<AtomicBool>>,
 }
 
 impl Sandbox {
@@ -417,7 +424,11 @@ impl Sandbox {
             }
             self.reaped = true;
         }
-        self.process.wait()
+        let status = self.process.wait()?;
+        if let Some(ended) = &self.check_ended {
+            ended.store(true, Ordering::Release);
+        }
+        Ok(status)
     }
 }
 

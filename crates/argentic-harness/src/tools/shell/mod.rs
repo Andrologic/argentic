@@ -555,7 +555,7 @@ struct Mount<'a> {
     all(target_os = "macos", target_arch = "aarch64")
 ))]
 struct Filesystem<'a> {
-    check: bool,
+    check_ended: Option<Arc<AtomicBool>>,
     mounts: &'a [Mount<'a>],
     scratch: Option<&'a std::path::Path>,
     limits: &'a ShellSettings,
@@ -916,7 +916,8 @@ fn run(
             })
             .collect::<Vec<_>>();
         let filesystem = Filesystem {
-            check: matches!(purpose, Purpose::CompletionCheck { .. }),
+            check_ended: matches!(purpose, Purpose::CompletionCheck { .. })
+                .then(|| Arc::new(AtomicBool::new(false))),
             mounts: &mounts,
             scratch: scratch.as_ref().and_then(Scratch::path),
             limits,
@@ -967,7 +968,11 @@ fn run(
             if let Some(proxy) = proxy.as_mut() {
                 proxy.join().map_err(|error| error.to_string())?;
             }
-            if outcome.is_ok() {
+            if filesystem
+                .check_ended
+                .as_ref()
+                .is_some_and(|ended| ended.load(Ordering::Acquire))
+            {
                 process_pending.store(false, Ordering::Release);
             }
         }
