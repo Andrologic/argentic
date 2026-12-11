@@ -228,12 +228,12 @@ class Gateway(BaseHTTPRequestHandler):
                 if finished >= self.server.deadline and self.server.failure in (None, "unmetered_output"):
                     self.stop_run("timeout")
 
-    @staticmethod
-    def end_response(sock):
-        # A socket timeout bounds inactivity only. An unfinished SSE line can
-        # otherwise hold turn_lock indefinitely while bytes keep arriving.
-        with suppress(OSError):
-            sock.shutdown(socket.SHUT_RDWR)
+    def end_response(self, upstream):
+        # A socket timeout bounds inactivity only. An unfinished upstream
+        # line or a stalled client write can otherwise hold turn_lock.
+        for peer in (upstream, self.connection):
+            with suppress(OSError):
+                peer.shutdown(socket.SHUT_RDWR)
 
     def forward(self, body=None, turn_config=None, custom=None):
         path = turn_config["path"] if turn_config else self.path
@@ -278,6 +278,8 @@ class Gateway(BaseHTTPRequestHandler):
                     response = upstream.getresponse()
                     cleanup.callback(response.close)
                 except (OSError, HTTPException) as error:
+                    if time.monotonic() >= self.server.deadline:
+                        return  # The timer may have closed both sides.
                     if turn is not None:
                         detail = self.redact(str(error).encode(), key).decode()
                         turn.update(status=502, provider_error=detail)
@@ -316,6 +318,7 @@ class Gateway(BaseHTTPRequestHandler):
                     self.send_header("Content-Type", mime)
                     self.end_headers()
                     if "text/event-stream" in mime:
+                        terminal = False
                         for line in response:
                             if time.monotonic() >= self.server.deadline:
                                 return
@@ -331,8 +334,13 @@ class Gateway(BaseHTTPRequestHandler):
                                     self.check_usage(turn)
                                     if self.server.stopped.is_set():
                                         return
+                                    terminal = True
                             if custom is None:
                                 self.wfile.write(line)
+                            # Finish the SSE frame, even when the HTTP connection
+                            # stays open. Chat usage can follow finish_reason.
+                            if terminal and line in (b"\n", b"\r\n"):
+                                break
                         if turn is not None:
                             self.check_usage(turn)
                             if self.server.stopped.is_set():
@@ -1039,7 +1047,7 @@ def check_bench():
             gateway.stopped.clear()
             body = b'{"model":"mock","input":[],"max_output_tokens":31}'
             terminal = b'data: {"type":"response.completed","response":{"usage":{"input_tokens":7,"output_tokens":31}}}\n\n'
-            model.replies = iter([(200, terminal), (200, b"data: [DONE]\n\n")])
+            model.replies = iter([(200, terminal + b": keepalive\n\n"), (200, b"data: [DONE]\n\n")])
             for output in (terminal, b""):
                 with closing(HTTPConnection("127.0.0.1", gateway.server_port, timeout=3)) as client:
                     client.request("POST", RESPONSES, body)
@@ -1050,6 +1058,20 @@ def check_bench():
             for turn in gateway.turns[-2:]:
                 assert turn["request_bytes"] == len(body)
                 assert 0 <= turn["headers_ms"] <= turn["first_data_ms"] <= turn["elapsed_ms"]
+
+            # A finish reason can precede the final counters. Include the
+            # terminating blank line and ignore anything after the last event.
+            chat = (b'data: {"choices":[{"finish_reason":"stop"}]}\r\n\r\n'
+                    b'data: {"usage":{"prompt_tokens":7,"completion_tokens":12}}\r\n\r\n'
+                    b'data: [DONE]\r\n\r\n')
+            model.replies = iter([(200, chat + b": keepalive\r\n\r\n")])
+            gateway.failure = None
+            gateway.stopped.clear()
+            with closing(HTTPConnection("127.0.0.1", gateway.server_port, timeout=3)) as client:
+                client.request("POST", CHAT, json.dumps({"model": "mock"}))
+                reply = client.getresponse()
+                assert reply.status == 200 and reply.read() == chat
+            assert gateway.failure is None and gateway.turns[-1]["usage"]["output"] == 12
 
             model.sent_all = threading.Event()
             model.replies = iter([(200, None)])
