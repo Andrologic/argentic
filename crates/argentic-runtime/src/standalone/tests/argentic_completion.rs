@@ -174,12 +174,13 @@ async fn completion_check_refuses_an_insufficient_work_staging_budget_before_sta
 }
 
 #[tokio::test]
-async fn completion_check_stop_joins_the_running_shell() {
+async fn completion_check_stop_joins_the_running_shell_with_a_compressed_decision() {
     if !shell_available() {
         return;
     }
     let mut server = Server::start().await;
-    let doc = check_document("printf ready > active; sleep 60 & wait", 0);
+    let mut doc = check_document("printf ready > active; sleep 60 & wait", 0);
+    doc["agents"]["worker"]["harnessSettings"]["maxOutputTokens"] = json!(8192);
     let f = Fixture::new(&doc.to_string());
     let staging = f.workspace.with_file_name("staging");
     std::fs::create_dir(&staging).unwrap();
@@ -190,7 +191,10 @@ async fn completion_check_stop_joins_the_running_shell() {
         .with_argentic(serde_json::from_value(cfg).unwrap())
         .unwrap();
     let run = start(&host).await;
-    submit_done(server.next().await);
+    server.next().await.tool(
+        "agsdl_submit_result",
+        json!({"results":{"report":{"body":"work result ".repeat(2048)}}}),
+    );
     until(async || {
         std::fs::read_dir(&staging)
             .unwrap()
@@ -198,6 +202,19 @@ async fn completion_check_stop_joins_the_running_shell() {
             .any(|entry| entry.path().join("active").exists())
     })
     .await;
+    // Check admission must have decoded this decision before it could launch the shell.
+    let stored_state: String = sqlx::query_scalar(
+        "SELECT e.decision_json ->> '$.stateJson'
+         FROM engine_flow030_work_checks c JOIN engine_flow030_work_events e
+           USING (system_id, invocation_id, event_id)
+         WHERE c.system_id=? AND c.invocation_id=?",
+    )
+    .bind(&run.receipt.identity.system_start_id)
+    .bind(&run.receipt.identity.flow_invocation_id)
+    .fetch_one(&host.pool)
+    .await
+    .unwrap();
+    assert!(stored_state.starts_with("@work-state/1:"));
     host.stop(EngineStopRequest {
         request_id: "stop-check".into(),
         system_start_id: run.receipt.identity.system_start_id.clone(),
@@ -211,6 +228,14 @@ async fn completion_check_stop_joins_the_running_shell() {
     assert!(!f.workspace.join("active").exists());
     assert_eq!(std::fs::read_dir(staging).unwrap().count(), 0);
     close(&host).await;
+    let id = &run.receipt.identity;
+    let replay = persistence::replay_verify030::verify_path030(
+        &f.data.join("engine.sqlite"),
+        &id.system_start_id,
+        &id.flow_invocation_id,
+    )
+    .await;
+    assert!(replay.ok, "{:?}", replay.divergence);
 }
 
 #[tokio::test]
