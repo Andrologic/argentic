@@ -157,7 +157,7 @@ async fn coding_prompt_prefers_agents_over_claude_at_workspace_root() {
         .with_argentic(serde_json::from_value(cfg).unwrap())
         .unwrap();
     let run = start(&host).await;
-    let request = server.next().await;
+    let request = server.next_for("repository guidance").await;
     let system = request.body["messages"][0]["content"].as_str().unwrap();
     assert!(system.contains("Host prompt marker."));
     assert!(system.contains("(read Allow, write Deny)"));
@@ -175,7 +175,13 @@ async fn coding_prompt_prefers_agents_over_claude_at_workspace_root() {
         .contains("Secondary workspace note."));
     assert!(system.contains("agsdl_submit_result"));
     request.tool("read", json!({"path":".env"}));
-    let refused = server.next().await;
+    let scope = persistence::public030::HumanScope030 {
+        system_start_id: run.receipt.identity.system_start_id.clone(),
+        source: run.capture.source.clone(),
+    };
+    let ask = pending_ask(&host, &scope).await;
+    answer_person(&host, &scope, ask, "no", "").await;
+    let refused = server.next_for("denied sensitive read").await;
     assert!(refused.body["messages"]
         .to_string()
         .contains("Read permission denied"));
@@ -7299,11 +7305,7 @@ async fn implicitly_allowed_file_call_rechecks_live_policy_without_a_reviewer() 
 #[tokio::test]
 async fn live_read_ask_reaches_the_person_reviewer() {
     let mut server = Server::start().await;
-    let mut doc = document();
-    doc["agents"]["worker"]["permissions"] = json!({
-        "preset":"read-only", "reviewer":"person"
-    });
-    let f = Fixture::new(&doc.to_string());
+    let f = Fixture::new(&document().to_string());
     std::fs::write(f.workspace.join("notes.txt"), "reviewed note").unwrap();
     let host = open(&f, false)
         .await
