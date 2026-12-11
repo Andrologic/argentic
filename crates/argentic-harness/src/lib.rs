@@ -1,4 +1,4 @@
-//! In-process agent execution for AgSDL 0.4.0.
+//! In-process agent execution for AgSDL.
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
 pub mod config;
@@ -8,6 +8,8 @@ pub mod policy;
 pub mod providers;
 pub mod tools;
 
+/// Standalone harness settings and capabilities. The AgSDL host adapter has its own
+/// module in the `argentic-core` harness registry.
 pub const MODULE_JSON: &str = include_str!("../module.json");
 
 #[doc(hidden)]

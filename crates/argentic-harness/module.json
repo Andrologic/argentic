@@ -11,7 +11,7 @@
     },
     "model.name": {
       "support": "approximate",
-      "note": "The standalone loop accepts a configured provider and model name. The engine does not resolve or observe the model."
+      "note": "The caller supplies the provider and model to the standalone loop. The AgSDL host adapter resolves the model from its provider catalog."
     },
     "model.effort": {
       "support": "approximate",
@@ -48,7 +48,7 @@
     },
     "instance.new": {
       "support": "approximate",
-      "note": "The standalone loop starts fresh. AgSDL work and instance lifecycle integration is pending."
+      "note": "The caller supplies the initial conversation. The AgSDL host adapter manages the conversation for each agent instance."
     },
     "delivery.steer": {
       "support": "absent"
@@ -60,7 +60,7 @@
       "ask": "absent",
       "deny": "absent",
       "outside": "absent",
-      "note": "The harness implements local read decisions, but enforcement for AgSDL work is pending."
+      "note": "Standalone tools use the roots and authorization supplied by the caller. The AgSDL host adapter supplies these from the work permissions."
     },
     "write": {
       "allow": "absent",

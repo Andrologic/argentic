@@ -22,8 +22,8 @@ AgSDL 0.5.0 projects use `agsdl-project-2` and portable archives use
 resource of the entry message before creating the run. The compiled plan
 retains the validated value and the authored contract. The crate version
 and the version suffixes in persisted types are independent of that marker.
-See the published [project format](https://github.com/Andrologic/AgSDL/blob/v0.5.0/spec/project.md)
-and [archive format](https://github.com/Andrologic/AgSDL/blob/v0.5.0/spec/archive.md).
+See the published [project format](https://github.com/Andrologic/AgSDL/blob/v0.6.0/spec/project.md)
+and [archive format](https://github.com/Andrologic/AgSDL/blob/v0.6.0/spec/archive.md).
 
 ## Support matrix
 
