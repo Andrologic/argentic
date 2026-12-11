@@ -432,15 +432,39 @@ impl FlowControl030 {
         let effect: FlowEffect030 = serde_json::from_str(row.try_get::<&str, _>("effect_json")?)?;
         if effect.identity != self.identity
             || effect.id != work.start_effect_id
-            || row.try_get::<String, _>("owner_epoch")? != self.owner.owner_epoch
             || !matches!(&effect.kind, FlowEffectKind030::Start { work: started, .. } if started == work)
         {
             return Err(refused());
         }
-        let handoff: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM engine_flow030_handoffs WHERE system_id=? AND invocation_id=? AND effect_id=?)")
-            .bind(&self.identity.system_start_id).bind(&self.identity.flow_invocation_id).bind(&work.start_effect_id).fetch_one(&mut *tx).await?;
-        if handoff != 0 {
-            return Ok(None);
+        let epoch: &str = row.try_get("owner_epoch")?;
+        let handoff: Option<(String, String)> = sqlx::query_as(
+            "SELECT owner_epoch,generation FROM engine_flow030_handoffs WHERE system_id=? AND invocation_id=? AND effect_id=?",
+        )
+        .bind(&self.identity.system_start_id)
+        .bind(&self.identity.flow_invocation_id)
+        .bind(&work.start_effect_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some((handoff_epoch, generation)) = handoff {
+            // An adopted approval already crossed its original Start handoff.
+            // Its restored waiter must be joined by the supervisor.
+            if handoff_epoch == epoch
+                && ((epoch == self.owner.owner_epoch && generation == self.generation)
+                    || (row.try_get::<&str, _>("status")? == "settled"
+                        && super::recovery::previous_owner(
+                            &mut tx,
+                            &self.identity,
+                            epoch,
+                            Some(&generation),
+                        )
+                        .await?))
+            {
+                return Ok(None);
+            }
+            return Err(refused());
+        }
+        if epoch != self.owner.owner_epoch {
+            return Err(refused());
         }
         let stored = sqlx::query("SELECT owner_epoch,generation,proof_json FROM engine_flow030_no_admissions WHERE system_id=? AND invocation_id=? AND start_effect_id=?")
             .bind(&self.identity.system_start_id).bind(&self.identity.flow_invocation_id).bind(&work.start_effect_id).fetch_optional(&mut *tx).await?;

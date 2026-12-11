@@ -324,6 +324,29 @@ async fn native_approval_survives_killing_the_host() {
 }
 
 #[tokio::test]
+async fn immediate_shutdown_joins_an_adopted_approval() {
+    let temp = fixture(wait_flow(86_400_000));
+    let root = temp.path();
+    let mut before = Process::open(root, POLICY, false).await;
+    let (identity, scope) = start(&mut before).await;
+    before.approval(&scope, None).await;
+    before.child.kill().await.unwrap();
+
+    let mut after = Process::open(root, POLICY, true).await;
+    after
+        .result(json!({"op":"quit","approved":[identity["systemStartId"]]}))
+        .await;
+    assert!(after.child.wait().await.unwrap().success());
+    let replay = verify_path030(
+        &root.join("data/engine.sqlite"),
+        identity["systemStartId"].as_str().unwrap(),
+        identity["flowInvocationId"].as_str().unwrap(),
+    )
+    .await;
+    assert!(replay.ok, "{replay:?}");
+}
+
+#[tokio::test]
 async fn an_approval_can_expire_while_the_host_is_down() {
     let deadline_ms = 2_000;
     let temp = fixture(wait_flow(deadline_ms));
