@@ -303,9 +303,35 @@ impl FlowControl030 {
         } else {
             "nativeJoinedDiagnosticStop030"
         };
-        let settlement = serde_json::to_string(
-            &json!({"kind":settlement_kind, "eventId":event.event_id, "startEffectId":attempt.start_effect_id(),"stopEffectId":stop_effect_id,"requestId":joined.request_id(),"ownerEpoch":self.owner.owner_epoch,"generation":self.generation,"workAttempt":attempt}),
-        )?;
+        let mut receipt = json!({"kind":settlement_kind, "eventId":event.event_id, "startEffectId":attempt.start_effect_id(),"stopEffectId":stop_effect_id,"requestId":joined.request_id(),"ownerEpoch":self.owner.owner_epoch,"generation":self.generation,"workAttempt":attempt});
+        // Stop fences the agent mailbox before the check can report its exit.
+        // The sealed parent join covers the owned check too. Record only its
+        // physical end, never an exit code or a new controller decision.
+        if claim.is_some() {
+            if stored.is_some() {
+                let old: Value = serde_json::from_str(row.try_get("settlement_json")?)?;
+                if let Some(id) = old.get("joinedCheckId") {
+                    let ended: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM engine_flow030_work_checks WHERE system_id=? AND invocation_id=? AND activation_id=? AND check_id=? AND status='ended')")
+                        .bind(&self.identity.system_start_id).bind(&self.identity.flow_invocation_id)
+                        .bind(&activation.id).bind(id.as_str().ok_or_else(refused)?)
+                        .fetch_one(&mut *tx).await?;
+                    if !ended {
+                        return Err(refused());
+                    }
+                    receipt["joinedCheckId"] = id.clone();
+                }
+            } else {
+                let ids: Vec<String> = sqlx::query_scalar("UPDATE engine_flow030_work_checks SET status='ended' WHERE system_id=? AND invocation_id=? AND activation_id=? AND status='uncertain' RETURNING check_id")
+                    .bind(&self.identity.system_start_id).bind(&self.identity.flow_invocation_id)
+                    .bind(&activation.id).fetch_all(&mut *tx).await?;
+                match ids.as_slice() {
+                    [] => {}
+                    [id] => receipt["joinedCheckId"] = json!(id),
+                    _ => return Err(refused()),
+                }
+            }
+        }
+        let settlement = serde_json::to_string(&receipt)?;
         if stored.is_some() {
             if row.try_get::<&str, _>("status")? != "settled"
                 || row.try_get::<Option<&str>, _>("settlement_json")? != Some(settlement.as_str())

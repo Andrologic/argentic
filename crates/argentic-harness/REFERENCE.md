@@ -226,8 +226,9 @@ remains unverified.
 The native runtime's top-level `stopCleanupMs` option defaults to 5,000.
 When the engine cancels a running harness, the deadline covers the harness
 grace period and the remaining physical cleanup. The runtime caps
-`cancelGraceMs` at half that budget. It also bounds cleanup when a harness
-returns on its own. If the deadline expires, the engine revokes the run's
+`cancelGraceMs` at half that budget. Normal completion waits for cleanup
+without a deadline. If Stop arrives during that wait, the deadline starts
+at cancellation. If it expires, the engine revokes the run's
 admission, quarantines it in the journal and reports
 `ARGENTIC_STOP_CLEANUP_UNCERTAIN`. A tracked reaper keeps joining workers and
 MCP sessions. Host shutdown gives reapers five seconds to drain and reports

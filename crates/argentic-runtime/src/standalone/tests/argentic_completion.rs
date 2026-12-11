@@ -178,8 +178,15 @@ async fn completion_check_stop_joins_the_running_shell_with_a_referenced_decisio
     if !shell_available() {
         return;
     }
+    for grace in [250, 0] {
+        stop_running_check(grace).await;
+    }
+}
+
+async fn stop_running_check(grace: u32) {
     let mut server = Server::start().await;
     let mut doc = check_document("printf ready > active; sleep 60 & wait", 0);
+    doc["agents"]["worker"]["harnessSettings"]["cancelGraceMs"] = json!(grace);
     doc["agents"]["worker"]["harnessSettings"]["maxOutputTokens"] = json!(8192);
     let f = Fixture::new(&doc.to_string());
     let staging = f.workspace.with_file_name("staging");
@@ -227,8 +234,32 @@ async fn completion_check_stop_joins_the_running_shell_with_a_referenced_decisio
     assert_eq!(state["activations"][0]["physical"], false, "{state}");
     assert!(!f.workspace.join("active").exists());
     assert_eq!(std::fs::read_dir(staging).unwrap().count(), 0);
+    let rows = usage_journal(&host, &run).await;
+    let summary = rows.last().unwrap();
+    assert_eq!(summary["kind"], "argentic.workUsage");
+    assert_eq!(summary["usage"]["failure"], "cancelled", "grace={grace}");
+    assert_eq!(summary["usage"]["wireAttempts"], 1);
+    let check: (String, String) = sqlx::query_as(
+        "SELECT c.status, o.settlement_json ->> '$.joinedCheckId'
+         FROM engine_flow030_work_checks c JOIN engine_flow030_outbox o
+         USING (system_id,invocation_id)
+         WHERE o.settlement_json ->> '$.kind'='nativeJoinedGroupStop030'
+           AND c.check_id=o.settlement_json ->> '$.joinedCheckId'",
+    )
+    .fetch_one(&host.pool)
+    .await
+    .unwrap();
+    assert_eq!(check.0, "ended");
+    assert!(!check.1.is_empty());
     close(&host).await;
     let id = &run.receipt.identity;
+    let replay = persistence::replay_verify030::verify_path030(
+        &f.data.join("engine.sqlite"),
+        &id.system_start_id,
+        &id.flow_invocation_id,
+    )
+    .await;
+    assert!(replay.ok, "{:?}", replay.divergence);
     let replay = persistence::replay_verify030::verify_path030_with_work(
         &f.data.join("engine.sqlite"),
         &id.system_start_id,
@@ -236,6 +267,28 @@ async fn completion_check_stop_joins_the_running_shell_with_a_referenced_decisio
     )
     .await;
     assert!(replay.ok, "{:?}", replay.divergence);
+
+    // The work verifier must require agreement with the Stop receipt.
+    use sqlx::Connection;
+    let path = f.data.join("engine.sqlite");
+    let mut db = sqlx::SqliteConnection::connect_with(
+        &sqlx::sqlite::SqliteConnectOptions::new().filename(&path),
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE engine_flow030_work_checks SET status='uncertain' WHERE check_id=?")
+        .bind(check.1)
+        .execute(&mut db)
+        .await
+        .unwrap();
+    db.close().await.unwrap();
+    let replay = persistence::replay_verify030::verify_path030_with_work(
+        &path,
+        &id.system_start_id,
+        &id.flow_invocation_id,
+    )
+    .await;
+    assert_eq!(replay.divergence.unwrap().field, "work.check.status");
 }
 
 #[tokio::test]
