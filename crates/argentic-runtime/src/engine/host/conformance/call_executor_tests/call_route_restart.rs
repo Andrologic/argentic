@@ -142,6 +142,7 @@ async fn entry_call_routes_once_across_process_restart() {
         StoppedBeforeCrash,
         RestartAgain,
         PolicyUnavailable,
+        ReceiptUnavailable,
         ClockUnavailable,
         RawOnly,
         PolicyDenied,
@@ -155,6 +156,7 @@ async fn entry_call_routes_once_across_process_restart() {
         StoppedBeforeCrash,
         RestartAgain,
         PolicyUnavailable,
+        ReceiptUnavailable,
         ClockUnavailable,
         RawOnly,
         PolicyDenied,
@@ -224,12 +226,20 @@ async fn entry_call_routes_once_across_process_restart() {
                 .install_operator_test_hook("supervisor.pass")
         });
         let tasks = StreamTasks::default();
-        if matches!(case, PolicyUnavailable | ClockUnavailable) {
+        if matches!(
+            case,
+            PolicyUnavailable | ReceiptUnavailable | ClockUnavailable
+        ) {
             let unavailable = if case == PolicyUnavailable {
                 HostContext::new(
                     path.parent().unwrap().join("config"),
                     Arc::new(UnavailablePolicy),
                 )
+            } else if case == ReceiptUnavailable {
+                // Make the sealed reader's SELECT fail without changing the receipt.
+                sqlx::query("ALTER TABLE engine_flow030_calls RENAME COLUMN attempt_json TO unavailable_attempt")
+                    .execute(&pool).await.unwrap();
+                config.clone()
             } else {
                 sqlx::query("CREATE TRIGGER reject_clock BEFORE INSERT ON engine_flow030_clock BEGIN SELECT RAISE(ABORT, 'clock unavailable'); END")
                     .execute(&pool).await.unwrap();
@@ -255,6 +265,10 @@ async fn entry_call_routes_once_across_process_restart() {
             .unwrap();
             assert_eq!(counts, (i64::from(case == ClockUnavailable), 0));
             assert_eq!(*calls.lock().unwrap(), ["build"]);
+            if case == ReceiptUnavailable {
+                sqlx::query("ALTER TABLE engine_flow030_calls RENAME COLUMN unavailable_attempt TO attempt_json")
+                    .execute(&pool).await.unwrap();
+            }
             if case == ClockUnavailable {
                 sqlx::query("DROP TRIGGER reject_clock")
                     .execute(&pool)
@@ -299,7 +313,12 @@ async fn entry_call_routes_once_across_process_restart() {
         }
         if !matches!(
             case,
-            Resume | Stop | RestartAgain | PolicyUnavailable | ClockUnavailable
+            Resume
+                | Stop
+                | RestartAgain
+                | PolicyUnavailable
+                | ReceiptUnavailable
+                | ClockUnavailable
         ) {
             assert!(recovered.is_empty(), "{case:?}");
             let interrupted: i64 =
