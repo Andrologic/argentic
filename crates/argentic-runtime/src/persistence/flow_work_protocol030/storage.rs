@@ -6,19 +6,22 @@ use super::{denied, json, require, FlowWorkTicket030, ProtocolDecision030, Resul
 use base64::{engine::general_purpose::STANDARD, Engine};
 use flate2::{Decompress, FlushDecompress, Status};
 use serde::Serialize;
-use sha2::{Digest, Sha256};
+use std::fmt::Write;
 
 const PREFIX: &str = "@work-state/";
 const REFERENCE: &str = "@work-state/2:";
 const END: &str = "]}";
 const MAX_BYTES: usize = argentic_core::MAX_WORK_TRANSITION_BYTES;
 
-pub(super) fn reference(state: &str) -> String {
-    format!(
-        "{REFERENCE}{}:{:x}",
-        state.len(),
-        Sha256::digest(state.as_bytes())
-    )
+fn reference(state: &str) -> String {
+    // Use ring's accelerated SHA-256 on ARM as well as x86. Every transition
+    // hashes the full prefix, even when the new event is small.
+    let hash = ring::digest::digest(&ring::digest::SHA256, state.as_bytes());
+    let mut frame = format!("{REFERENCE}{}:", state.len());
+    for byte in hash.as_ref() {
+        write!(frame, "{byte:02x}").expect("write to string");
+    }
+    frame
 }
 
 // A reference can take up to 86 bytes. Keep small records (in particular

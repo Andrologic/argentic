@@ -209,7 +209,12 @@ fn retained_prefix_requires_the_exact_bounded_bytes_and_entry_boundary() {
     ] {
         assert!(ProtocolDecision030::from_storage(&raw, &changed).is_err());
     }
-    let frame = storage::reference(&prefix);
+    let frame = format!(
+        "@work-state/2:{}:{:x}",
+        prefix.len(),
+        Sha256::digest(prefix.as_bytes())
+    );
+    assert!(raw.contains(&frame));
     for damaged in [
         frame.replace("/2:", "/3:"),
         frame.replace("/2:", "/2:0"),
