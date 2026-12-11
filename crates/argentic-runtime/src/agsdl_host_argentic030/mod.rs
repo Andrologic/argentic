@@ -1099,7 +1099,6 @@ impl Executor {
         if let Some(usage) = report.usage {
             journal.work(usage);
         }
-        journal.finish(usage_writer, &cancel).await;
         let attempt = port.attempt().clone();
         let context = self.host.clone();
         let cleanup_attempt = attempt.clone();
@@ -1138,17 +1137,25 @@ impl Executor {
             }
             (report, outcome)
         });
-        // A normally completed run can take as long as it needs to reap.
-        // Keep listening for Stop during that wait.
-        let (joined, stopping) = if let Some(deadline) = deadline {
-            (tokio::time::timeout_at(deadline, &mut cleanup).await, true)
-        } else {
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => (tokio::time::timeout(stop_cleanup, &mut cleanup).await, true),
-                result = &mut cleanup => (Ok(result), false),
+        // A delayed usage record must not prevent the supervisor from observing
+        // physical cleanup within its Stop budget.
+        let join_workers = async {
+            // A normally completed run can take as long as it needs to reap.
+            // Keep listening for Stop during that wait.
+            if let Some(deadline) = deadline {
+                (tokio::time::timeout_at(deadline, &mut cleanup).await, true)
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => (tokio::time::timeout(stop_cleanup, &mut cleanup).await, true),
+                    result = &mut cleanup => (Ok(result), false),
+                }
             }
         };
+        let ((joined, stopping), ()) = tokio::join!(
+            join_workers,
+            journal.finish(usage_writer, &cancel, deadline, stop_cleanup),
+        );
         let (report, cleanup) = match joined {
             Ok(result) => result.map_err(|error| {
                 if stopping {

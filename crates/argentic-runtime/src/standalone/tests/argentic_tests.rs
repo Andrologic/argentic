@@ -612,6 +612,11 @@ async fn stop_joins_the_stream_and_records_replayable_physical_end() {
             .await
             .unwrap()
             .is_err());
+        let rows = usage_journal(&host, &run).await;
+        let summary = rows.last().expect("Stop must flush final work usage");
+        assert_eq!(summary["kind"], "argentic.workUsage");
+        assert_eq!(summary["usage"]["failure"], "cancelled");
+        assert_eq!(summary["usage"]["wireAttempts"], 1);
         close(&host).await;
         if !memory {
             let replay = persistence::replay_verify030::verify_path030(

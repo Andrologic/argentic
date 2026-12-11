@@ -157,15 +157,25 @@ impl UsageJournal {
         &self,
         mut writer: AbortOnDropHandle<()>,
         cancel: &CancellationToken,
+        deadline: Option<tokio::time::Instant>,
+        stop_cleanup: Duration,
     ) {
         self.entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
+        let stop_timeout = async {
+            if let Some(deadline) = deadline {
+                tokio::time::sleep_until(deadline).await;
+            } else {
+                cancel.cancelled().await;
+                tokio::time::sleep(stop_cleanup).await;
+            }
+        };
         tokio::select! {
             biased;
             _ = &mut writer => return,
-            _ = cancel.cancelled() => {}
+            _ = stop_timeout => {}
             _ = tokio::time::sleep(Duration::from_secs(1)) => {}
         }
         writer.abort();
