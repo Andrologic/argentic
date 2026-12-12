@@ -166,16 +166,19 @@ impl HostExecutor030 for CallExecutor030 {
                                 host.flow030()
                                     .operator_test_yield("call.before_transport_end_record")
                                     .await;
-                                let admission = host
-                                    .run_admission_lock(&owned_attempt.identity().system_start_id);
+                                let joined =
+                                    JoinedCall030::from_native(owned_attempt, end, control);
+                                let admission = host.run_admission_lock(
+                                    &joined.attempt().identity().system_start_id,
+                                );
                                 let guard = admission.lock().await;
-                                record_transport_end(&pool, &owned_attempt).await?;
+                                record_transport_end(&pool, &joined, &prepared).await?;
                                 drop(guard);
                                 #[cfg(test)]
                                 host.flow030()
                                     .operator_test_yield("call.transport_joined")
                                     .await;
-                                end
+                                return Ok(Some(joined));
                             }
                             Ok(None) => crate::persistence::call_protocol030::CallEnd030::TimedOut,
                             Ok(Some(Err(_))) => {
@@ -651,7 +654,19 @@ impl CallRecovery {
     }
 }
 
-async fn record_transport_end(pool: &SqlitePool, attempt: &CallAttempt030) -> Result<()> {
+async fn record_transport_end(
+    pool: &SqlitePool,
+    joined: &JoinedCall030,
+    prepared: &PreparedCall030,
+) -> Result<()> {
+    // Bind the later raw receipt to the native join before handing it to the
+    // supervisor. A join alone still carries no recoverable result.
+    let digest = match joined.end() {
+        calls::protocol::CallEnd030::Returned {
+            event: CallEvent030::ToolReturned { .. },
+        } => Some(calls::protocol::joined_digest(joined, prepared)?),
+        _ => None,
+    };
     let mut db = pool.acquire().await?;
     sqlx::query("PRAGMA synchronous=FULL")
         .execute(&mut *db)
@@ -660,11 +675,14 @@ async fn record_transport_end(pool: &SqlitePool, attempt: &CallAttempt030) -> Re
     let executor: Option<Option<String>> = sqlx::query_scalar(
         "INSERT INTO engine_flow030_call_recovery(call_id,physical_end) VALUES(?,'transportJoined')
          ON CONFLICT(call_id) DO UPDATE SET physical_end=excluded.physical_end,
-             executor_json=json_remove(executor_json,'$.identity.sessionId')
+             executor_json=CASE WHEN executor_json ->> '$.kind'='mcpHttp' AND ?2 IS NOT NULL
+                 THEN json_set(json_remove(executor_json,'$.identity.sessionId'),'$.receivedSha256',?2)
+                 ELSE json_remove(executor_json,'$.identity.sessionId') END
          WHERE physical_end IS NULL
          RETURNING executor_json",
     )
-    .bind(attempt.call_id())
+    .bind(joined.attempt().call_id())
+    .bind(digest)
     .fetch_optional(&mut *tx)
     .await?;
     tx.commit().await?;

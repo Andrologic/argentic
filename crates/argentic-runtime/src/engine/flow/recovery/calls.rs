@@ -2,16 +2,19 @@
 use super::{digest, refused, CallRoute};
 use crate::{
     engine::{
-        flow::{route_preparation::route_input, store_error},
+        flow::{route_preparation::route_input, store_error, FlowControl030},
+        host::{HostStartLease, HostState},
+        human::HumanBroker030,
         route::{attestations::call_material, verifier::verify_call_source_tx, HostRouteOutput030},
     },
     persistence::{
+        call_protocol030,
         dto::EngineOwner,
         flow030::{
             Activation030, FlowEffect030, FlowEffectKind030, FlowEventKind030, FlowIdentity030,
-            FlowPlan030, FlowState030, Preparation030, PreparedResult030, Target030,
+            FlowPlan030, FlowState030, Preparation030, PreparedResult030, Target030, WorkRef030,
         },
-        replay_verify030::restart_history_matches,
+        replay_verify030::{restart_history_matches, verify_recovered_call},
         start030::StartCapture030,
         Result,
     },
@@ -19,6 +22,43 @@ use crate::{
 use serde_json::Value;
 use sqlx::{Row, SqliteConnection};
 use std::collections::BTreeSet;
+
+pub(super) async fn complete_received(
+    db: &mut SqliteConnection,
+    host: &HostState,
+    lease: &HostStartLease,
+    control: &FlowControl030,
+    capture: &StartCapture030,
+    state: &FlowState030,
+) -> Result<FlowState030> {
+    let id = &state.identity;
+    let last = state.activations.last().ok_or_else(refused)?;
+    let n = state.activations.len();
+    if state.preparations.len() != n - 1
+        || state.preparation_receipts.len() != n - 1
+        || last.result.is_some()
+        || !last.context.is_empty()
+        || !closed_prefix(db, id, n, true).await?
+    {
+        return Err(refused());
+    }
+    let work = WorkRef030 {
+        activation_id: last.id.clone(),
+        start_effect_id: last.start_effect_id.clone().ok_or_else(refused)?,
+        agent_instance_id: None,
+    };
+    verify_recovered_call(db, id).await?;
+    let after =
+        call_protocol030::apply_received_tx(db, lease, control, capture, state, &work).await?;
+    HumanBroker030::reserve_recovered_call_tx(
+        db,
+        id,
+        &last.id,
+        host.flow030().humans.clock().now_ms(),
+    )
+    .await?;
+    Ok(after)
+}
 
 pub(super) async fn restartable_route(
     db: &mut SqliteConnection,
@@ -36,7 +76,7 @@ pub(super) async fn restartable_route(
         || state.activations[0].step != plan.entry
         || state.activations[0].occurrence.is_some()
         || state.activations[0].producer.is_some()
-        || !closed_prefix(db, id, n).await?
+        || !closed_prefix(db, id, n, false).await?
         || !restart_history_matches(db, id).await?
     {
         return Ok(None);
@@ -144,7 +184,13 @@ pub(super) async fn restartable_route(
 // Every accepted event emits exactly one effect: Enter or Prepared emits
 // Start, WorkResult emits PrepareRoute. Count both sides of the native joins
 // so orphan rows, extra work and an already attested final route fail closed.
-async fn closed_prefix(db: &mut SqliteConnection, id: &FlowIdentity030, n: usize) -> Result<bool> {
+// At received, the last WorkResult and its PrepareRoute are both absent.
+async fn closed_prefix(
+    db: &mut SqliteConnection,
+    id: &FlowIdentity030,
+    n: usize,
+    received: bool,
+) -> Result<bool> {
     Ok(sqlx::query_scalar(
         "SELECT NOT EXISTS(SELECT 1 FROM engine_flow030_system_stop_requests WHERE system_id=?1)
          AND NOT EXISTS(SELECT 1 FROM engine_flow030_clock_controls WHERE system_id=?1 AND invocation_id=?2)
@@ -154,11 +200,12 @@ async fn closed_prefix(db: &mut SqliteConnection, id: &FlowIdentity030, n: usize
          AND NOT EXISTS(SELECT 1 FROM engine_flow030_route_content_contexts WHERE system_id=?1 AND invocation_id=?2)
          AND NOT EXISTS(SELECT 1 FROM engine_flow030_route_content_receipts WHERE system_id=?1 AND invocation_id=?2)
          AND (SELECT count(*) FROM engine_flow030_calls WHERE system_id=?1 AND invocation_id=?2)=?3
+         AND (SELECT count(*) FROM engine_flow030_calls WHERE system_id=?1 AND invocation_id=?2 AND status='received')=?4
          AND (SELECT count(*) FROM engine_flow030_clock_works WHERE system_id=?1 AND invocation_id=?2)=?3
          AND (SELECT count(*) FROM engine_flow030_handoff_clock WHERE system_id=?1 AND invocation_id=?2)=?3
          AND (SELECT count(*) FROM engine_flow030_handoffs WHERE system_id=?1 AND invocation_id=?2)=?3
-         AND (SELECT count(*) FROM engine_flow030_events WHERE system_id=?1 AND invocation_id=?2)=2*?3
-         AND (SELECT count(*) FROM engine_flow030_outbox WHERE system_id=?1 AND invocation_id=?2)=2*?3
+         AND (SELECT count(*) FROM engine_flow030_events WHERE system_id=?1 AND invocation_id=?2)=2*?3-?4
+         AND (SELECT count(*) FROM engine_flow030_outbox WHERE system_id=?1 AND invocation_id=?2)=2*?3-?4
          AND (SELECT count(*) FROM engine_flow030_route_source_attestations WHERE system_id=?1 AND invocation_id=?2)=?3-1
          AND (SELECT count(*) FROM engine_flow030_preparations WHERE system_id=?1 AND invocation_id=?2)=?3-1
          AND (SELECT count(*) FROM engine_flow030_occurrence_provenance WHERE system_id=?1 AND invocation_id=?2)=?3-1",
@@ -166,6 +213,7 @@ async fn closed_prefix(db: &mut SqliteConnection, id: &FlowIdentity030, n: usize
     .bind(&id.system_start_id)
     .bind(&id.flow_invocation_id)
     .bind(i64::try_from(n).map_err(|_| refused())?)
+    .bind(received)
     .fetch_one(db)
     .await?)
 }

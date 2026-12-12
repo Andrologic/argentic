@@ -1,6 +1,6 @@
 //! Durable human clock tickets, evaluation, and deadline reconciliation.
 
-use super::{require, uuid, validation, HumanBroker030};
+use super::{require, uuid, validation, EngineOwner, FlowIdentity030, HumanBroker030};
 use crate::{
     engine::{
         host::HostState,
@@ -24,24 +24,80 @@ impl HumanBroker030 {
         now: &str,
     ) -> Result<()> {
         let row = self.clock_row(db).await?;
+        Self::reserve_ticket(db, &self.identity, &self.journal_owner, &row, event, now).await
+    }
+
+    // Exclusive restart has replayed the clock, with no pending ticket, holds
+    // or human pauses. Downtime counts against the original machine budget.
+    pub(crate) async fn reserve_recovered_call_tx(
+        db: &mut SqliteConnection,
+        identity: &FlowIdentity030,
+        activation: &str,
+        now: u64,
+    ) -> Result<()> {
+        let row = sqlx::query(
+            "SELECT c.*,w.admitted_ms,w.timeout_json FROM engine_flow030_clock c
+             JOIN engine_flow030_clock_works w USING(system_id,invocation_id)
+             WHERE c.system_id=? AND c.invocation_id=? AND w.activation_id=?
+               AND w.kind='call' AND w.retired=0 AND w.timeout_json IS NOT NULL
+               AND NOT EXISTS(SELECT 1 FROM engine_flow030_clock_events e
+                 WHERE e.system_id=c.system_id AND e.invocation_id=c.invocation_id AND e.output_json IS NULL)"
+        )
+        .bind(&identity.system_start_id)
+        .bind(&identity.flow_invocation_id)
+        .bind(activation)
+        .fetch_optional(&mut *db)
+        .await?
+        .ok_or_else(|| failure("CORRELATION", "clock", "Missing active Call clock"))?;
+        let started = validation::ms(row.try_get("admitted_ms")?)?;
+        let elapsed = now
+            .checked_sub(started)
+            .ok_or_else(|| failure("CORRELATION", "clock", "Call clock origin is in the future"))?;
+        let remaining = validation::machine_remaining_ms030(row.try_get("timeout_json")?, elapsed)?;
+        require(
+            remaining.as_deref() != Some("0"),
+            "Recovered Call outside its machine budget",
+        )?;
+        let owner = EngineOwner {
+            system_start_id: identity.system_start_id.clone(),
+            owner_epoch: row.try_get("owner_epoch")?,
+        };
+        Self::reserve_ticket(
+            db,
+            identity,
+            &owner,
+            &row,
+            json!({"kind":"retire","workId":activation}),
+            &now.to_string(),
+        )
+        .await
+    }
+
+    async fn reserve_ticket(
+        db: &mut SqliteConnection,
+        identity: &FlowIdentity030,
+        owner: &EngineOwner,
+        row: &sqlx::sqlite::SqliteRow,
+        event: Value,
+        now: &str,
+    ) -> Result<()> {
         require(
             now.parse::<u64>().ok() >= row.try_get::<&str, _>("observed_ms")?.parse::<u64>().ok(),
             "Native time moved backwards",
         )?;
         let event_id = uuid();
         let input = HostClockInput030 {
-            identity: self.identity.clone(),
-            owner: self.journal_owner.clone(),
+            identity: identity.clone(),
+            owner: owner.clone(),
             event_id: event_id.clone(),
             expected_revision: row.try_get("revision")?,
             state_json: row.try_get("state_json")?,
-            event_json:
-                json!({"owner":self.journal_owner,"eventId":event_id,"nowMs":now,"event":event})
-                    .to_string(),
+            event_json: json!({"owner":owner,"eventId":event_id,"nowMs":now,"event":event})
+                .to_string(),
             options_json: json!({"maxSliceMs":2147483647}).to_string(),
         };
         sqlx::query("INSERT INTO engine_flow030_clock_events(system_id,invocation_id,event_id,ticket_json) VALUES(?,?,?,?)")
-            .bind(&self.identity.system_start_id).bind(&self.identity.flow_invocation_id).bind(event_id).bind(serde_json::to_string(&input)?).execute(db).await?;
+            .bind(&identity.system_start_id).bind(&identity.flow_invocation_id).bind(event_id).bind(serde_json::to_string(&input)?).execute(db).await?;
         Ok(())
     }
     pub(crate) async fn reserve_operator_clock(

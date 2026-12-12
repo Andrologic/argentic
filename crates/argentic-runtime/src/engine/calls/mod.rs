@@ -300,8 +300,31 @@ impl CallDataBroker030 {
         }
     }
 
+    // A restart uses the new lease for pure calculation only. The original
+    // attempt, including its launch generation, remains part of the input.
+    pub(crate) async fn normalize_recovered(
+        lease: &crate::engine::host::HostStartLease,
+        attempt: &CallAttempt030,
+        prepared: &PreparedCall030,
+        event: &CallEvent030,
+    ) -> Result<protocol::CallResult030> {
+        let broker = lease.call_data030()?;
+        let normalized = broker
+            .normalize(
+                lease.generation(),
+                attempt,
+                prepared,
+                event,
+                &CancellationToken::new(),
+            )
+            .await?;
+        lease.ensure_live()?;
+        Ok(normalized.0)
+    }
+
     async fn normalize(
         &self,
+        generation: &str,
         attempt: &CallAttempt030,
         prepared: &PreparedCall030,
         event: &CallEvent030,
@@ -334,7 +357,7 @@ impl CallDataBroker030 {
                 "OUTPUT_INVALID",
             )));
         }
-        let raw = self.evaluate(attempt.generation(), input, cancel).await?;
+        let raw = self.evaluate(generation, input, cancel).await?;
         #[derive(Deserialize)]
         #[serde(
             tag = "kind",
@@ -699,7 +722,7 @@ pub(crate) async fn finish_joined_call030<A: CallAuthority030>(
         protocol::CallEnd030::Returned { event } => tokio::select! { biased;
             _ = joined.stopped() => Err(protocol::denied("Native call stop signalled")),
             _ = joined.timed_out() => Err(protocol::denied("Native call timeout signalled")),
-            result = broker.normalize(joined.attempt(), &prepared, event, cancel) => result.map(|result| result.0),
+            result = broker.normalize(joined.attempt().generation(), joined.attempt(), &prepared, event, cancel) => result.map(|result| result.0),
         },
         protocol::CallEnd030::Stopped => Ok(protocol::CallResult030::Stopped),
         protocol::CallEnd030::TimedOut => Ok(protocol::CallResult030::failure("TIMEOUT")),

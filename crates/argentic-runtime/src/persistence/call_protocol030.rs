@@ -343,6 +343,18 @@ struct ReceivedRecord030(#[serde(with = "StoredReceived030")] ReceivedCall030);
 fn decode_received(raw: &str) -> Result<ReceivedCall030> {
     Ok(serde_json::from_str::<ReceivedRecord030>(raw)?.0)
 }
+pub(crate) fn joined_digest(joined: &JoinedCall030, prepared: &PreparedCall030) -> Result<String> {
+    received_digest(joined.attempt(), prepared, &received_from_join(joined)?)
+}
+
+fn received_digest(
+    attempt: &CallAttempt030,
+    prepared: &PreparedCall030,
+    received: &ReceivedCall030,
+) -> Result<String> {
+    Ok(sha(&serde_json::to_vec(&(attempt, prepared, received))?))
+}
+
 // Data read from SQL never becomes a join capability. Only the opaque witness
 // returned after the executor joins can authorize receive/finish for launched IO.
 fn received_from_join(joined: &JoinedCall030) -> Result<ReceivedCall030> {
@@ -1692,7 +1704,7 @@ pub(crate) async fn receive_tx<A: CallAuthority030>(
     Ok(prepared)
 }
 
-async fn apply_terminal_tx<A: CallAuthority030>(
+async fn apply_terminal_tx<A: flow_store030::Authority030>(
     db: &mut SqliteConnection,
     authority: &A,
     state: &FlowState030,
@@ -1874,17 +1886,10 @@ pub(crate) async fn finish_tx<A: CallAuthority030>(
         validate_prepared(attempt, &prepared)?;
         validate_result_tx(db, attempt, &prepared, &received, &result).await?;
     }
-    let receipt = CallReceipt030 {
-        attempt: attempt.clone(),
-        received: received.clone(),
-        result,
-        event_id: format!("call:{}:terminal", attempt.call_id),
-    };
-    if let Some(diagnostic) = apply_terminal_tx(db, authority, &state, &receipt).await? {
-        return Ok(CallSettlement030::Diagnostic { diagnostic });
+    let settlement = publish_received_tx(db, authority, &state, attempt, received, result).await?;
+    if matches!(settlement, CallSettlement030::Diagnostic { .. }) {
+        return Ok(settlement);
     }
-    sqlx::query("UPDATE engine_flow030_calls SET status='terminal',receipt_json=? WHERE call_id=? AND status='received'")
-        .bind(serde_json::to_string(&receipt)?).bind(&attempt.call_id).execute(&mut *db).await?;
     if let Some(clock) = clock.filter(|_| !state.stopping) {
         // Clock admission and terminal publication share the native writer gate.
         // Reserve retirement here so a crash or later Stop has the exact ticket.
@@ -1892,6 +1897,31 @@ pub(crate) async fn finish_tx<A: CallAuthority030>(
             .reserve_call_retirement_tx(db, &attempt.work().activation_id)
             .await?;
     }
+    Ok(settlement)
+}
+
+// Both live completion and exclusive adoption publish the very same event
+// and receipt. The caller must reserve retirement in the same transaction.
+async fn publish_received_tx<A: flow_store030::Authority030>(
+    db: &mut SqliteConnection,
+    authority: &A,
+    state: &FlowState030,
+    attempt: &CallAttempt030,
+    received: ReceivedCall030,
+    result: CallResult030,
+) -> Result<CallSettlement030> {
+    let receipt = CallReceipt030 {
+        attempt: attempt.clone(),
+        received,
+        result,
+        event_id: format!("call:{}:terminal", attempt.call_id),
+    };
+    if let Some(diagnostic) = apply_terminal_tx(db, authority, state, &receipt).await? {
+        return Ok(CallSettlement030::Diagnostic { diagnostic });
+    }
+    let changed = sqlx::query("UPDATE engine_flow030_calls SET status='terminal',receipt_json=? WHERE call_id=? AND status='received'")
+        .bind(serde_json::to_string(&receipt)?).bind(&attempt.call_id).execute(&mut *db).await?;
+    require(changed.rows_affected() == 1, "Received Call changed")?;
     Ok(CallSettlement030::Terminal { receipt })
 }
 
@@ -2343,33 +2373,46 @@ impl CallReceipt030 {
                 && matches!(&self.received.physical, CallPhysical030::Joined { receipt_id } if !receipt_id.is_empty()),
             "Call has no joined result",
         )?;
-        verify_launch_handoff_tx(db, attempt).await?;
-        let executor: Option<String> = sqlx::query_scalar(
-            "SELECT executor_json FROM engine_flow030_call_recovery r
-             WHERE call_id=? AND physical_end='transportJoined' AND executor_json IS NOT NULL
-             AND NOT EXISTS(SELECT 1 FROM engine_flow030_call_causes WHERE call_id=r.call_id)
-             AND NOT EXISTS(SELECT 1 FROM engine_flow030_call_diagnostics WHERE call_id=r.call_id)",
-        )
-        .bind(attempt.call_id())
-        .fetch_optional(db)
-        .await?;
-        let executor: Value =
-            serde_json::from_str(&executor.ok_or_else(|| denied("Missing clean Call end"))?)?;
-        let step = durable_json::value(attempt.declaration_json())?;
-        let document = durable_json::value(&capture.authored_source)?;
-        let identity = &executor["identity"];
-        let correlated = if is_remote_mcp_call(&document, &step) {
-            executor["kind"] == "mcpHttp"
-                && identity["server"] == step["mcp"]["server"]
-                // A direct HTTP Call creates its own Legacy session. The
-                // initialize request consumes ID 1, tools/call consumes ID 2.
-                && identity["requestId"] == format!("{}:2", attempt.call_id())
-        } else {
-            executor["kind"] == "localProcess" && identity["containmentId"] == attempt.call_id()
-        };
-        require(correlated, "Call transport identity differs")
+        restart_executor_tx(db, attempt, capture).await?;
+        Ok(())
     }
 }
+
+async fn restart_executor_tx(
+    db: &mut SqliteConnection,
+    attempt: &CallAttempt030,
+    capture: &StartCapture030,
+) -> Result<Value> {
+    verify_launch_handoff_tx(db, attempt).await?;
+    let executor: Option<String> = sqlx::query_scalar(
+        "SELECT executor_json FROM engine_flow030_call_recovery r
+         WHERE call_id=? AND physical_end='transportJoined' AND executor_json IS NOT NULL
+         AND NOT EXISTS(SELECT 1 FROM engine_flow030_call_causes WHERE call_id=r.call_id)
+         AND NOT EXISTS(SELECT 1 FROM engine_flow030_call_diagnostics WHERE call_id=r.call_id)",
+    )
+    .bind(attempt.call_id())
+    .fetch_optional(db)
+    .await?;
+    let executor: Value =
+        durable_json::value(&executor.ok_or_else(|| denied("Missing clean Call end"))?)?;
+    let step = durable_json::value(attempt.declaration_json())?;
+    let document = durable_json::value(&capture.authored_source)?;
+    let identity = &executor["identity"];
+    let correlated = if is_remote_mcp_call(&document, &step) {
+        // Each direct HTTP Call has its own Legacy session. Initialize
+        // consumes ID 1 and tools/call consumes ID 2.
+        executor["kind"] == "mcpHttp"
+            && identity["server"] == step["mcp"]["server"]
+            && identity["requestId"] == format!("{}:2", attempt.call_id())
+    } else {
+        executor["kind"] == "localProcess" && identity["containmentId"] == attempt.call_id()
+    };
+    require(correlated, "Call transport identity differs")?;
+    Ok(executor)
+}
+
+mod restart;
+pub(crate) use restart::apply_received_tx;
 
 /// N-HUMAN must use this in its own admission transaction before opening or
 /// changing an MCP association. This does not implement a human broker.

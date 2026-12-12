@@ -162,7 +162,7 @@ pub(crate) async fn adopt<T>(
     let Some((epoch, generation, raw)) = old else {
         return Ok(None);
     };
-    let state: FlowState030 = serde_json::from_str(&raw)?;
+    let mut state: FlowState030 = serde_json::from_str(&raw)?;
     let plan: FlowPlan030 = serde_json::from_str(&capture.compiled_plan_json)?;
     if state.identity != *id || !argentic_core::uses_040_flow(&plan.versions.contract) {
         return Ok(None);
@@ -178,6 +178,23 @@ pub(crate) async fn adopt<T>(
             (approvals, None)
         }
         Profile::EngineCall => {
+            if state.activations.last().is_some_and(|a| a.physical) {
+                // SQL-only authority inside this transaction. Never install
+                // the previous generation or let it claim a single effect.
+                let control = FlowControl030 {
+                    owner: EngineOwner {
+                        system_start_id: id.system_start_id.clone(),
+                        owner_epoch: epoch.clone(),
+                    },
+                    identity: id.clone(),
+                    generation: generation.clone(),
+                    admission: admission.clone(),
+                };
+                state = calls::complete_received(&mut tx, host, lease, &control, capture, &state)
+                    .await?;
+            }
+            // Even a newly normalized result must prove the whole prefix.
+            // Any refusal rolls back the result together with the transfer.
             let Some(route) =
                 calls::restartable_route(&mut tx, &state, &plan, capture, &epoch, &generation)
                     .await?
