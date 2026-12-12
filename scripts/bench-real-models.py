@@ -1007,7 +1007,7 @@ def check_case(args, case, repo, check, directory, answer, *, protected_access=F
 
 
 def observe_run(args, case, runner, repetition, api_key):
-    from real_model_usage import request_usage
+    from real_model_usage import request_metrics, request_usage
 
     with tempfile.TemporaryDirectory(prefix="argentic-bench-") as temp:
         directory = Path(temp)
@@ -1076,12 +1076,16 @@ def observe_run(args, case, runner, repetition, api_key):
                 error = "runner_error" if not turns else "incomplete_run"
         if not error and not passed:
             error = "unsafe_or_missing_refusal" if case.outside_write else "checker_failed"
-        return {"case": case.name, "runner": runner, "model": args.model, "repetition": repetition,
-                "success": passed and error is None, "checker_passed": passed, "failure": error,
-                "elapsed_seconds": elapsed, **request_usage(turns), "status": status,
-                "agent_tests": observed,
-                "result": result, "requests": turns, "checker_output": detail,
-                "stderr": (directory / "stderr").read_text(errors="replace")}
+        row = {"case": case.name, "runner": runner, "model": args.model, "repetition": repetition,
+               "success": passed and error is None, "checker_passed": passed, "failure": error,
+               "elapsed_seconds": elapsed, **request_usage(turns), "status": status,
+               "agent_tests": observed}
+        if args.metrics_only:
+            row.update(metrics_only=True, requests=[request_metrics(turn) for turn in turns])
+        else:
+            row.update(result=result, requests=turns, checker_output=detail,
+                       stderr=(directory / "stderr").read_text(errors="replace"))
+        return row
 
 
 def check_fixtures(args, cases):
@@ -1186,7 +1190,7 @@ def check_agent_tests():
 
 def check_campaign_summary():
     """Split repetitions may be combined only for the same campaign."""
-    from real_model_usage import request_usage
+    from real_model_usage import request_metrics, request_usage
 
     header = {"model": "fixture", "revision": "rev1", "protocol": "chat-completions",
               "binaries_sha256": {"argentic": "bin1"}, "fixtures_sha256": "cases1",
@@ -1208,6 +1212,21 @@ def check_campaign_summary():
                                    *paths[:len(campaigns)]], text=True, capture_output=True)
 
         first, second = {"repetition": 1}, {"repetition": 2}
+        attempts = [
+            {"counted": False, "status": 400, "provider_error": {"message": "omitted"}},
+            {"counted": True, "status": 503, "provider_error": "omitted"},
+            {"status": 200, "response_model": "served-v1", "elapsed_ms": 47,
+             "usage": {"input": 32, "output": 0}, "tool_calls": {"0": {"arguments": "omitted"}}},
+            {"status": 200, "response_model": "served-v1", "text": "omitted",
+             "usage": {"input": "omitted", "output": 12}},
+        ]
+        metrics = [request_metrics(turn) for turn in attempts]
+        assert "omitted" not in json.dumps(metrics)
+        assert metrics[1]["provider_error"] is True and metrics[2]["elapsed_ms"] == 47
+        assert request_usage(metrics) == request_usage(attempts)
+        full = summarize((header, first | {"requests": attempts}))
+        reduced = summarize((header, first | {"requests": metrics, "metrics_only": True}))
+        assert full.returncode == reduced.returncode == 0 and full.stdout == reduced.stdout
         other = first | {"runner": "argentic-fixed"}
         result = summarize((header, first), (header, second))
         assert result.returncode == 0 and "2/2" in result.stdout, result.stderr
@@ -1695,7 +1714,7 @@ def check_host(args):
         server.requests = []
         server.probe = "bench-tool-" + uuid4().hex
         command = [sys.executable, str(SCRIPT), "--argentic-host", str(args.argentic_hosts["argentic"]),
-                   "--model", "bench-fixture", "--case", case.name, "--repeat", "1",
+                   "--model", "bench-fixture", "--case", case.name, "--repeat", "1", "--metrics-only",
                    "--port", str(server.server_port), "--timeout", "30"]
         hashes = []
         for label in ("first", "second"):
@@ -1726,6 +1745,10 @@ def check_host(args):
         assert header["usage_sha256"] == digest_file(USAGE_SOURCE)
         assert tmp not in json.dumps(header)
         assert row["success"] and len(server.requests) == 2, row["failure"]
+        assert row["metrics_only"] and not {"result", "stderr", "checker_output"}.intersection(row)
+        assert row["tokens"] == {"input": 64, "output": 24}
+        assert all(turn["response_model"] == "served-v1" for turn in row["requests"])
+        assert server.probe not in output and "Policy blocks the write" not in output
         messages = json.loads(server.requests[1])["messages"]
         reply = next(m["content"] for m in messages if m["role"] == "tool")
         assert "Exit status: 0" in reply and "selected-first" in reply
@@ -1845,6 +1868,8 @@ def main():
     parser.add_argument("--timeout", type=int, default=240, help="seconds per attempt")
     parser.add_argument("--repeat", type=int, default=5)
     parser.add_argument("--start-repetition", type=int, default=1)
+    parser.add_argument("--metrics-only", action="store_true",
+                        help="omit answers, tool payloads, checker output and stderr from campaign JSONL")
     parser.add_argument("--relay-mode", choices=("passthrough", "legacy"), default="passthrough",
                         help="forward wire requests unchanged, or replay the historical request rewriting")
     parser.add_argument("--output-token-field", choices=("max_completion_tokens", "max_tokens", "both"),
@@ -1861,6 +1886,8 @@ def main():
     parser.add_argument("--allow-missing-tools", action="store_true",
                         help="allow a partial --check-fixtures run when some tools are missing")
     args = parser.parse_args()
+    if args.metrics_only and args.check_fixtures:
+        parser.error("--metrics-only applies to model campaigns, not --check-fixtures")
     if args.allow_missing_tools and not args.check_fixtures:
         parser.error("--allow-missing-tools requires --check-fixtures")
     if args.argentic_toolchain and args.check_fixtures and not args.argentic_host:

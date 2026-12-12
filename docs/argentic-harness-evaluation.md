@@ -201,6 +201,20 @@ une vérification partielle, choisir les cas avec `--case` ou ajouter
 Cette option est réservée à `--check-fixtures`. Les campagnes réelles
 continuent de consigner chaque essai ignoré dans le JSONL.
 
+Pour conserver les mesures sans les échanges, ajouter `--metrics-only`
+à une commande de campagne. Les lignes d’essai gardent le verdict, le
+résultat du vérificateur, les observations de tests et, pour chaque
+requête, les durées, le statut HTTP et les compteurs disponibles. Une
+erreur fournisseur est indiquée par un booléen. La réponse finale,
+les arguments d’outils, les sorties des vérificateurs et le journal stderr
+sont exclus du JSONL. Les identifiants de modèles, y compris le nom
+déclaré par le serveur, et les métadonnées d’environnement restent visibles.
+Vérifier ces informations avant de diffuser un relevé.
+
+Le format détaillé reste celui par défaut. Il permet d’examiner les
+réponses en cas de désaccord avec le vérificateur. Les deux formats
+utilisent le même calcul de réussite et la même commande de synthèse.
+
 Avec `--argentic-host`, le banc lance aussi le vrai binaire contre des serveurs HTTP
 locaux simulant Chat Completions, Anthropic Messages et OpenAI Responses.
 Pour Messages et Responses, le test passe par la commande de campagne. Il
@@ -265,7 +279,7 @@ fournit pas pytest, le vérificateur peut utiliser la version du système.
 
 Le banc calcule les empreintes au démarrage. Avant et après chaque essai,
 il contrôle les métadonnées des installations déclarées, des binaires et des
-trois scripts mesurés. Une modification détectée ou un fichier devenu
+quatre scripts mesurés. Une modification détectée ou un fichier devenu
 inaccessible arrête la campagne avant l’écriture du résultat concerné.
 Les lignes précédentes restent disponibles. Conserver ce fichier et relancer
 la campagne dans un nouveau fichier après stabilisation des installations.
