@@ -1729,6 +1729,66 @@ async fn h14_final_textual_call_uses_normal_completion_when_a_reminder_cannot_ru
 }
 
 #[tokio::test]
+async fn cancelling_delegation_releases_the_parent_attempt_for_the_next_work() {
+    struct StopOnChild(RunRequestBudget);
+    #[async_trait]
+    impl WorkPort for StopOnChild {
+        async fn event(&self, event: Event<'_>, cancel: &CancellationToken) -> Result<(), Failure> {
+            if matches!(
+                event,
+                Event::ProviderUsage(ProviderUsage {
+                    request: RequestKind::Delegate,
+                    ..
+                })
+            ) {
+                assert!(self.0.idle_checkpoint().is_none());
+                cancel.cancel();
+            }
+            Ok(())
+        }
+    }
+
+    let (_dir, _, harness) = fixture(
+        [
+            vec![
+                call("lookup", "delegate", r#"{"task":"Review the changelog"}"#),
+                finish(Finish::ToolCalls),
+            ],
+            vec![Ok(Chunk::Text("Child result".into())), finish(Finish::Stop)],
+            vec![finish(Finish::Stop)],
+        ],
+        json!({}),
+    );
+    let run = RunRequestBudget::new(std::num::NonZeroU32::MIN.saturating_add(2));
+    let harness = harness
+        .with_delegation()
+        .with_run_request_budget(Some(run.clone()));
+    let (_, inbox) = mpsc::channel(1);
+    let report = harness
+        .run(
+            work(true),
+            &StopOnChild(run.clone()),
+            inbox,
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(
+        matches!(report.outcome, Err(Failure::Cancelled)),
+        "{:?}",
+        report.outcome
+    );
+    assert_eq!(report.usage.unwrap().wire_attempts, 2);
+    assert!(run.idle_checkpoint().is_some());
+    assert_eq!(run.remaining(), 1);
+    let (_, inbox) = mpsc::channel(1);
+    let later = harness
+        .run(work(false), &(), inbox, CancellationToken::new())
+        .await;
+    assert!(later.outcome.is_ok(), "{:?}", later.outcome);
+    assert_eq!(run.remaining(), 0);
+}
+
+#[tokio::test]
 async fn h14_default_run_request_budget_is_fresh_and_explicit_budget_is_shared() {
     for explicitly_shared in [false, true] {
         let (_, _, mut harness) = fixture(

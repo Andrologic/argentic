@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- When a result is required, Argentic keeps a turn and a provider request
+  for the parent while a read-only child works. They share the token budget.
 - Under context pressure Argentic shortens tool results inside their JSON
   envelopes and preserves pagination cursors when they fit. Parallel reads
   can share the remaining context without losing the entire batch.

@@ -118,7 +118,7 @@ def main():
         "responses_faults_preserve_only_confirmed_workspace_effects",
         "argentic_review_spends_the_same_http_request_allowance",
         "h14_argentic_compaction_reserves_the_last_http_request",
-        "delegation_charges_parent_turns_and_tokens",
+        "delegation::delegation_charges_parent_turns_and_tokens",
         "stop_delivers_partial_publication_to_the_host",
         "restart_fences_an_unconfirmed_workspace_publication",
         "publication_journal_errors_fence_workspace_writes",

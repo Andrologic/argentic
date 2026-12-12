@@ -17,6 +17,7 @@ mod linux_mcp_stdio;
 
 #[path = "argentic_completion.rs"]
 mod completion;
+mod delegation;
 
 fn opt_in() -> BTreeSet<String> {
     BTreeSet::from(["argentic".into()])
@@ -7691,78 +7692,6 @@ async fn delegate_enforces_deny_and_one_shot_person_approval() {
         );
         submit_done(parent);
         completed(&finish(&host, &run).await);
-        close(&host).await;
-    }
-}
-
-#[tokio::test]
-async fn delegation_charges_parent_turns_and_tokens() {
-    for (max_turns, requests) in [(2, None), (3, None), (3, Some(2))] {
-        let mut server = Server::start().await;
-        let mut doc = delegate_document("allow");
-        doc["agents"]["worker"]["harnessSettings"]["maxTurns"] = json!(max_turns);
-        if let Some(requests) = requests {
-            doc["agents"]["worker"]["harnessSettings"]["maxProviderRequests"] = json!(requests);
-        }
-        doc["agents"]["worker"]["harnessSettings"]["maxTotalTokens"] = json!(4096);
-        doc["agents"]["worker"]["harnessSettings"]["maxOutputTokens"] = json!(4096);
-        let f = Fixture::new(&doc.to_string());
-        let host = open(&f, true)
-            .await
-            .with_argentic(server.config(None))
-            .unwrap();
-        let run = start(&host).await;
-        let parent = server.next().await;
-        assert_eq!(
-            parent.body["max_completion_tokens"],
-            4096 - estimated_chat_input(&parent.body)
-        );
-        let task = Request::tool_response("delegate", json!({"task":"Report success"}));
-        let parent_usage = json!({"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5}});
-        parent.send(
-            StatusCode::OK,
-            task.replace(
-                "data: [DONE]",
-                &format!("data: {parent_usage}\n\ndata: [DONE]"),
-            ),
-            "text/event-stream",
-        );
-        let child = server.next().await;
-        assert_eq!(
-            child.body["max_completion_tokens"],
-            4081 - estimated_chat_input(&child.body)
-        );
-        let child_reply = json!({"choices":[{"index":0,"delta":{"content":"Child done"},"finish_reason":"stop"}],
-            "usage":{"prompt_tokens":20,"completion_tokens":5}});
-        child.send(
-            StatusCode::OK,
-            format!("data: {child_reply}\n\ndata: [DONE]\n\n"),
-            "text/event-stream",
-        );
-        if max_turns == 3 && requests.is_none() {
-            let next = server.next().await;
-            assert_eq!(
-                next.body["max_completion_tokens"],
-                4056 - estimated_chat_input(&next.body)
-            );
-            let result = Request::tool_response(
-                "agsdl_submit_result",
-                json!({"results":{"report":{"body":"done"}}}),
-            );
-            let usage = json!({"choices":[],"usage":{"prompt_tokens":15,"completion_tokens":5}});
-            next.send(
-                StatusCode::OK,
-                result.replace("data: [DONE]", &format!("data: {usage}\n\ndata: [DONE]")),
-                "text/event-stream",
-            );
-            completed(&finish(&host, &run).await);
-        } else {
-            let state = tokio::select! {
-                _ = server.next() => panic!("the parent and child must share the work's budget"),
-                state = finish(&host, &run) => state,
-            };
-            assert_eq!(state["verdict"], "failed", "{state}");
-        }
         close(&host).await;
     }
 }

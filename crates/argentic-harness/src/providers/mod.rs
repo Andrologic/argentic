@@ -337,8 +337,8 @@ struct RunAttempts {
     reserved: u32,
 }
 
-// A summary can spend a shared wire attempt only if it can also hold one
-// for the main request. Other works cannot spend that reserved attempt.
+// Optional work can hold a shared wire attempt for the main request.
+// Other works cannot spend that reserved attempt.
 struct MainAttempt {
     run: RunRequestBudget,
     reserved: AtomicBool,
@@ -450,6 +450,7 @@ impl RunRequestCheckpoint {
 pub struct DeliveryProgress {
     status: tokio::sync::watch::Sender<DeliveryStatus>,
     remaining_attempts: Option<Arc<AtomicU32>>,
+    pub(crate) preserve_parent_attempt: bool,
     main_attempt: Option<Arc<MainAttempt>>,
     summary_allowance: Option<Arc<AtomicU32>>,
     stats: Arc<DeliveryStats>,
@@ -485,6 +486,7 @@ impl DeliveryProgress {
     pub(crate) fn fresh(&self) -> Self {
         Self {
             remaining_attempts: self.remaining_attempts.clone(),
+            preserve_parent_attempt: self.preserve_parent_attempt,
             main_attempt: self.main_attempt.clone(),
             work_wire_attempts: self.work_wire_attempts.clone(),
             ..Self::default()
@@ -526,7 +528,34 @@ impl DeliveryProgress {
 
     pub(crate) fn remaining_attempts(&self) -> u32 {
         self.remaining_work_attempts()
+            .saturating_sub(u32::from(self.preserve_parent_attempt))
             .min(self.remaining_run_attempts())
+    }
+
+    // Keep the reservation across fresh deliveries, including compaction.
+    // The main request spends it, or MainAttempt releases it on drop.
+    pub(crate) fn reserve_main_attempt(&self) -> Result<(), ProviderError> {
+        if self.remaining_work_attempts() == 0 {
+            return Err(ProviderError::RequestLimit);
+        }
+        let Some(main) = &self.main_attempt else {
+            return Ok(());
+        };
+        let mut attempts = main
+            .run
+            .0
+            .attempts
+            .lock()
+            .map_err(|_| ProviderError::RunRequestLimit)?;
+        if !main.reserved.load(Ordering::Relaxed) {
+            attempts.available = attempts
+                .available
+                .checked_sub(1)
+                .ok_or(ProviderError::RunRequestLimit)?;
+            attempts.reserved += 1;
+            main.reserved.store(true, Ordering::Relaxed);
+        }
+        Ok(())
     }
 
     pub(crate) fn remaining_work_attempts(&self) -> u32 {
@@ -566,7 +595,7 @@ impl DeliveryProgress {
         {
             return Err(ProviderError::RunRequestLimit);
         }
-        let floor = u32::from(optional);
+        let floor = u32::from(optional) + u32::from(self.preserve_parent_attempt);
         if let Some(allowance) = &self.summary_allowance {
             allowance
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
@@ -846,6 +875,59 @@ fn emit_items(
 #[cfg(test)]
 mod request_budget_tests {
     use super::*;
+
+    #[test]
+    fn delegation_and_child_compaction_hold_distinct_attempts_against_other_works() {
+        let run = RunRequestBudget::new(std::num::NonZeroU32::MIN.saturating_add(3));
+        let work = Arc::new(AtomicU32::new(3));
+        let delivery = || {
+            DeliveryProgress::with_attempts(Some(work.clone()), Some(run.clone()), Arc::default())
+        };
+        let parent = delivery();
+        assert_eq!(parent.reserve_main_attempt(), Ok(()));
+        assert_eq!(parent.reserve_main_attempt(), Ok(()));
+        let mut child = delivery();
+        child.preserve_parent_attempt = true;
+        let summary = child.summary(Arc::new(AtomicU32::new(1)));
+        assert_eq!(summary.charge_attempt(), Ok(()));
+        let concurrent = DeliveryProgress::with_attempts(None, Some(run.clone()), Arc::default());
+        assert_eq!(concurrent.charge_attempt(), Ok(()));
+        assert_eq!(
+            concurrent.charge_attempt(),
+            Err(ProviderError::RunRequestLimit)
+        );
+        assert_eq!(run.remaining(), 2);
+        assert!(run.idle_checkpoint().is_none());
+        assert_eq!(child.fresh().charge_attempt(), Ok(()));
+        assert_eq!(parent.fresh().charge_attempt(), Ok(()));
+        assert_eq!(work.load(Ordering::Relaxed), 0);
+        assert_eq!(run.remaining(), 0);
+        assert!(run.idle_checkpoint().is_some());
+    }
+
+    #[test]
+    fn delegation_keeps_one_work_attempt_across_retries_even_without_a_run_limit() {
+        let work = Arc::new(AtomicU32::new(2));
+        let parent = DeliveryProgress::with_attempts(Some(work), None, Arc::default());
+        let mut child = parent.fresh();
+        child.preserve_parent_attempt = true;
+        let allowance = Arc::new(AtomicU32::new(1));
+        assert_eq!(
+            child.summary(allowance.clone()).charge_attempt(),
+            Err(ProviderError::RequestLimit)
+        );
+        assert_eq!(allowance.load(Ordering::Relaxed), 1);
+        assert_eq!(child.charge_attempt(), Ok(()));
+        assert_eq!(child.charge_attempt(), Err(ProviderError::RequestLimit));
+        assert_eq!(child.fresh().remaining_attempts(), 0);
+        assert_eq!(child.wire_attempts(), 1);
+        assert_eq!(parent.charge_attempt(), Ok(()));
+        assert_eq!(parent.remaining_attempts(), 0);
+        assert_eq!(
+            parent.reserve_main_attempt(),
+            Err(ProviderError::RequestLimit)
+        );
+    }
 
     #[test]
     fn h14_summary_reserves_a_main_request_against_concurrent_works() {

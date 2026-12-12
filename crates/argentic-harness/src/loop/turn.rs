@@ -271,13 +271,29 @@ impl Instance<'_> {
 
     fn start_turn(&self) -> Result<(Option<u64>, u32), Failure> {
         self.active()?;
+        self.check_child_attempts()?;
         let mut budget = self.budget()?;
+        if matches!(self.request_kind, super::RequestKind::Turn) {
+            budget.submission_reserved = false;
+        }
         budget.turns = budget.turns.checked_sub(1).ok_or(Failure::TurnLimit)?;
         let max_output = self.output_limit(budget.tokens);
         if max_output < self.harness.provider.min_output_tokens() {
             return Err(Failure::TokenLimit);
         }
         Ok((budget.tokens, max_output))
+    }
+
+    fn check_child_attempts(&self) -> Result<(), Failure> {
+        if self.delivery.preserve_parent_attempt {
+            if self.delivery.remaining_run_attempts() == 0 {
+                return Err(ProviderError::RunRequestLimit.into());
+            }
+            if self.delivery.remaining_work_attempts() <= 1 {
+                return Err(ProviderError::RequestLimit.into());
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn output_limit(&self, remaining: Option<u64>) -> u32 {
@@ -308,8 +324,12 @@ impl Instance<'_> {
         max_output: u32,
     ) -> Result<Response, Failure> {
         let (definitions, tool_bytes) = tools;
-        let compaction_bytes =
+        let mut compaction_bytes =
             tool_bytes.saturating_add(self.plan_context.as_ref().map_or(0, String::len));
+        if self.delivery.preserve_parent_attempt {
+            // A summary or a retry can make the next attempt the last one.
+            compaction_bytes = compaction_bytes.saturating_add(delegate::FINAL_TURN.len() + 32);
+        }
         self.compact(turn, work, compaction_bytes, remaining, max_output, None)
             .instrument(tracing::info_span!(
                 "argentic.compaction",
@@ -335,6 +355,7 @@ impl Instance<'_> {
             let min_output = self.harness.provider.min_output_tokens().max(1);
             loop {
                 self.active()?;
+                self.check_child_attempts()?;
                 if Instant::now() >= deadline {
                     return Err(ProviderError::TurnTimeout.into());
                 }
@@ -465,7 +486,19 @@ impl Instance<'_> {
         }
         .await;
         self.persist_steer(&mut work.messages);
-        if response.is_err() && matches!(self.request_kind, super::RequestKind::Delegate) {
+        // A denied attempt leaves the parent's reservation intact. Use the
+        // denial itself: other works can release run capacity at any time.
+        let reserved = self.delivery.preserve_parent_attempt
+            && matches!(
+                response,
+                Err(Failure::Provider(
+                    ProviderError::RequestLimit | ProviderError::RunRequestLimit
+                ))
+            );
+        if response.is_err()
+            && matches!(self.request_kind, super::RequestKind::Delegate)
+            && !reserved
+        {
             // A failed delegate cannot hand a submission back to its parent
             // on the same budget. Report the measured charge independently.
             self.budget()?.exhaust();

@@ -1,6 +1,6 @@
 use super::{Event, Failure, Harness, Hook, Instance, ProviderUsage, RunResources, Work, WorkPort};
 use crate::{
-    providers::{Message, ToolCall, ToolDefinition},
+    providers::{Message, ProviderError, ToolCall, ToolDefinition},
     tools::Page,
 };
 use serde::Deserialize;
@@ -22,7 +22,9 @@ impl WorkPort for ChildUsage {
 }
 
 pub(super) const TOOL: &str = "delegate";
+pub(super) const FINAL_TURN: &str = "This is your last turn. Reply to the parent now with verified findings and any gaps. Do not call more tools.";
 const MAX_CHILD_TURNS: u32 = 8;
+const SUBMISSION_RESERVED: &str = "No sub-agent result. The last turn or request is reserved for your required submission. Call agsdl_submit_result now with verified findings and any gaps.";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -58,7 +60,7 @@ impl Instance<'_> {
         work: &Work,
         call: &ToolCall,
     ) -> Result<Page, DelegateError> {
-        if !self.harness.delegation {
+        if !self.harness.delegation || !self.harness.registry.may_delegate() {
             return Err(DelegateError::Tool("Delegation permission denied".into()));
         }
         let args: Arguments = serde_json::from_str(&call.arguments)
@@ -68,8 +70,24 @@ impl Instance<'_> {
                 "Supply a task between 1 and 8192 bytes".into(),
             ));
         }
-        self.check_delegate_budget()
+        let turns = self
+            .check_delegate_budget()
             .map_err(DelegateError::Budget)?;
+        // Delegation is synchronous. Only the child can spend turns here,
+        // but an approval, a retry or another work can also spend requests.
+        let mut child_turns = MAX_CHILD_TURNS;
+        if work.submission_required {
+            self.delivery
+                .reserve_main_attempt()
+                .map_err(|error| DelegateError::Budget(error.into()))?;
+            self.budget()
+                .map_err(DelegateError::Budget)?
+                .submission_reserved = true;
+            child_turns = child_turns.min(turns - 1);
+            if child_turns == 0 || self.delivery.remaining_attempts() <= 1 {
+                return Err(DelegateError::Tool(SUBMISSION_RESERVED.into()));
+            }
+        }
         let authorized = self
             .harness
             .registry
@@ -77,6 +95,9 @@ impl Instance<'_> {
             .await;
         self.check_review_budget().map_err(DelegateError::Budget)?;
         authorized?;
+        if work.submission_required && self.delivery.remaining_attempts() <= 1 {
+            return Err(DelegateError::Tool(SUBMISSION_RESERVED.into()));
+        }
         let registry = self.harness.registry.read_only_child()?;
         // Child tools still consult the same host ceiling. Request hooks and
         // the parent's port would mix the child and parent conversations.
@@ -119,7 +140,7 @@ impl Instance<'_> {
                     inbox,
                     cancel,
                     resources,
-                    MAX_CHILD_TURNS,
+                    child_turns,
                 )
                 .await
         });
@@ -143,6 +164,12 @@ impl Instance<'_> {
         result.outcome.map_err(|error| {
             match error {
                 Failure::Cancelled => "Sub-agent cancelled",
+                Failure::TurnLimit if child_turns < MAX_CHILD_TURNS => SUBMISSION_RESERVED,
+                Failure::Provider(ProviderError::RequestLimit | ProviderError::RunRequestLimit)
+                    if work.submission_required =>
+                {
+                    SUBMISSION_RESERVED
+                }
                 _ => "Sub-agent failed",
             }
             .to_owned()
@@ -161,7 +188,7 @@ impl Instance<'_> {
             .map_err(|error| error.to_string().into())
     }
 
-    fn check_delegate_budget(&self) -> Result<(), Failure> {
+    fn check_delegate_budget(&self) -> Result<u32, Failure> {
         let min_output = self.harness.provider.min_output_tokens();
         let budget = self.budget()?;
         if budget.review_overrun
@@ -174,7 +201,7 @@ impl Instance<'_> {
         if budget.turns == 0 {
             return Err(Failure::TurnLimit);
         }
-        Ok(())
+        Ok(budget.turns)
     }
 }
 

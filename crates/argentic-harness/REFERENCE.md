@@ -571,11 +571,21 @@ An effective `delegate` grant exposes `delegate({ "task": "…" })`. An `ask`
 goes through the configured reviewer. Each call starts one child conversation
 with the parent's provider and model, the supplied task and read-only access
 under the parent's effective policy. The child has no shell or network tools.
-It has up to eight turns within the parent's remaining turn and token budgets.
-The parent receives the child's final text or a tool error. If the child
-exhausts its budget, the parent stops before executing another call in the
-batch, including a submission. Stop cancels the child and the engine waits for
-its provider stream and tool workers before recording physical termination.
+The child has up to eight turns within the parent's remaining budget. The
+parent receives the child's final text or a tool error.
+
+When a submission is required, delegation leaves one turn and one provider
+attempt for the parent. The reservation counts against both the work and
+the shared run request limit. Reviews, retries and summaries respect it.
+If only the reservation remains, the child stops or the delegation is
+skipped before approval. The parent receives a reminder to submit. A parent
+that spends its final attempt on another tool gets no additional attempt.
+Unused reservations are released without a charge.
+
+Tokens are still shared. Exhausting them or failing a required usage check
+can stop the work before the parent submits. Stop cancels the child and the
+engine waits for its provider stream and tool workers before recording
+physical termination.
 
 ## Shell sandbox
 

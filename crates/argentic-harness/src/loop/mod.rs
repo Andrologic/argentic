@@ -697,6 +697,9 @@ struct Budget {
     tokens: Option<u64>,
     require_reported_usage: bool,
     requests: Option<Arc<AtomicU32>>,
+    // The parent already owns its delivery. New deliveries for reviews and
+    // delegates must leave one work request until the parent's next turn.
+    submission_reserved: bool,
     wire_attempts: Arc<AtomicU32>,
     summary_allowance: Arc<AtomicU32>,
     charged_tokens: u64,
@@ -711,11 +714,13 @@ struct Budget {
 
 impl Budget {
     fn delivery(&self) -> DeliveryProgress {
-        DeliveryProgress::with_attempts(
+        let mut delivery = DeliveryProgress::with_attempts(
             self.requests.clone(),
             self.run_requests.clone(),
             self.wire_attempts.clone(),
-        )
+        );
+        delivery.preserve_parent_attempt = self.submission_reserved;
+        delivery
     }
 
     fn has_turn(&self) -> bool {
@@ -1003,6 +1008,15 @@ impl Instance<'_> {
         let messages = RequestMessages::new(owned.as_mut().unwrap_or(&mut work.messages));
         if let Some(plan) = &self.plan_context {
             messages.messages.push(Message::User(plan.clone()));
+        }
+        // Check at dispatch because retries and summaries spend requests
+        // within a single turn. Keep the reminder out of stored history.
+        if self.delivery.preserve_parent_attempt
+            && (turn == self.turn_limit || self.delivery.remaining_attempts() == 1)
+        {
+            messages
+                .messages
+                .push(Message::User(delegate::FINAL_TURN.into()));
         }
         self.active()?;
         let mut guard = None;
