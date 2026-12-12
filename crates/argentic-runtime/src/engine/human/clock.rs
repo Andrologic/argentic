@@ -96,8 +96,11 @@ impl HumanBroker030 {
                 .to_string(),
             options_json: json!({"maxSliceMs":2147483647}).to_string(),
         };
-        sqlx::query("INSERT INTO engine_flow030_clock_events(system_id,invocation_id,event_id,ticket_json) VALUES(?,?,?,?)")
+        let inserted = sqlx::query("INSERT INTO engine_flow030_clock_events(system_id,invocation_id,event_id,ticket_json) VALUES(?,?,?,?)")
             .bind(&identity.system_start_id).bind(&identity.flow_invocation_id).bind(event_id).bind(serde_json::to_string(&input)?).execute(db).await?;
+        if inserted.rows_affected() != 1 {
+            return Err(failure("STORAGE", "clock", "Clock ticket was not reserved"));
+        }
         Ok(())
     }
     pub(crate) async fn reserve_operator_clock(

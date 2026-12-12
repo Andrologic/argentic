@@ -98,7 +98,7 @@ impl HostExecutor030 for CallExecutor030 {
                 .handoff_host(&tasks, async move {
                     let host = worker_app.clone();
                     let result = async {
-                        wait_clock.await.map_err(|_| {
+                        let remote_mcp = wait_clock.await.map_err(|_| {
                             failure("INTERRUPTED", "clock", "Clock admission failed")
                         })?;
                         let authority = NativeCallAuthority030::capture(&host, &owner)
@@ -168,11 +168,21 @@ impl HostExecutor030 for CallExecutor030 {
                                     .await;
                                 let joined =
                                     JoinedCall030::from_native(owned_attempt, end, control);
+                                // Only HTTP tools can resume from a raw receipt.
+                                // Hash it before contending with Stop for admission.
+                                let digest = match joined.end() {
+                                    calls::protocol::CallEnd030::Returned {
+                                        event: CallEvent030::ToolReturned { .. },
+                                    } if remote_mcp => {
+                                        Some(calls::protocol::joined_digest(&joined, &prepared)?)
+                                    }
+                                    _ => None,
+                                };
                                 let admission = host.run_admission_lock(
                                     &joined.attempt().identity().system_start_id,
                                 );
                                 let guard = admission.lock().await;
-                                record_transport_end(&pool, &joined, &prepared).await?;
+                                record_transport_end(&pool, &joined, digest).await?;
                                 drop(guard);
                                 #[cfg(test)]
                                 host.flow030()
@@ -255,46 +265,51 @@ impl HostExecutor030 for CallExecutor030 {
                     .broker(&host, &clock_pool, &effect.identity)
                     .await?;
                 let _operation = human.operation.lock().await;
-                human
+                let remote_mcp = human
                     .admit_call(&host, &effect.id, remote_mcp_budget_ms)
                     .await?;
                 human.pump(&host, &CancellationToken::new()).await?;
-                Ok::<_, crate::persistence::dto::EngineFailure>(())
+                Ok::<_, crate::persistence::dto::EngineFailure>(remote_mcp)
             }
             .await;
-            if let Err(error) = admitted {
-                // The handoff is durable but the worker never had permission to launch.
-                drop(clock_ready);
-                if !matches!(tasks.cancel_owned(&request_id).await, Ok(true)) {
-                    return Err(failure(
-                        "UNCERTAIN",
-                        "call",
-                        "Call ownership cleanup did not complete",
-                    ));
+            match admitted {
+                Ok(remote_mcp) => {
+                    let _ = clock_ready.send(remote_mcp);
                 }
-                if flow::inspect_run(host.flow030(), &host, &clock_pool, &clock_owner)
-                    .await?
-                    .flow
-                    .state
-                    .stopping
-                {
-                    let authority = NativeCallAuthority030::capture(&host, &clock_owner).await?;
-                    match calls::stop_before_launch030(&clock_pool, &authority, &attempt, None)
+                Err(error) => {
+                    // The handoff is durable but the worker never had permission to launch.
+                    drop(clock_ready);
+                    if !matches!(tasks.cancel_owned(&request_id).await, Ok(true)) {
+                        return Err(failure(
+                            "UNCERTAIN",
+                            "call",
+                            "Call ownership cleanup did not complete",
+                        ));
+                    }
+                    if flow::inspect_run(host.flow030(), &host, &clock_pool, &clock_owner)
                         .await?
+                        .flow
+                        .state
+                        .stopping
                     {
-                        calls::CallSettlement030::Terminal { .. } => return Ok(None),
-                        _ => {
-                            return Err(failure(
-                                "UNCERTAIN",
-                                "call",
-                                "Call completion has a diagnostic",
-                            ))
+                        let authority =
+                            NativeCallAuthority030::capture(&host, &clock_owner).await?;
+                        match calls::stop_before_launch030(&clock_pool, &authority, &attempt, None)
+                            .await?
+                        {
+                            calls::CallSettlement030::Terminal { .. } => return Ok(None),
+                            _ => {
+                                return Err(failure(
+                                    "UNCERTAIN",
+                                    "call",
+                                    "Call completion has a diagnostic",
+                                ))
+                            }
                         }
                     }
+                    return Err(error);
                 }
-                return Err(error);
             }
-            let _ = clock_ready.send(());
             Ok(Some(StartedCall030 {
                 attempt,
                 cancel,
@@ -657,16 +672,10 @@ impl CallRecovery {
 async fn record_transport_end(
     pool: &SqlitePool,
     joined: &JoinedCall030,
-    prepared: &PreparedCall030,
+    digest: Option<String>,
 ) -> Result<()> {
     // Bind the later raw receipt to the native join before handing it to the
     // supervisor. A join alone still carries no recoverable result.
-    let digest = match joined.end() {
-        calls::protocol::CallEnd030::Returned {
-            event: CallEvent030::ToolReturned { .. },
-        } => Some(calls::protocol::joined_digest(joined, prepared)?),
-        _ => None,
-    };
     let mut db = pool.acquire().await?;
     sqlx::query("PRAGMA synchronous=FULL")
         .execute(&mut *db)

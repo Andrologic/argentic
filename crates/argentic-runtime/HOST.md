@@ -1613,7 +1613,9 @@ timeout cause or a diagnostic.
 
 One transaction publishes the terminal receipt and flow event, reserves
 clock retirement, verifies the resulting route sequence and transfers
-ownership. A refusal rolls back those changes. A crash after commit leaves
+ownership. A refusal rolls back those changes. If SQLite skips a required
+write to the receipt, flow journal, clock or ownership records, startup
+returns `STORAGE` and rolls back the transaction. A crash after commit leaves
 the ordinary terminal route and its retirement ticket for the next startup.
 These guarantees cover engine dispatch. They do not establish exactly-once
 execution inside a remote server.
@@ -1630,15 +1632,17 @@ policy source stop startup and preserve the original error code. If the
 source fails to decode its configuration, repair it and retry with a fresh
 Engine. A policy storage error, a failed clock write or a database error
 reading the human journal after transfer stops startup with `STORAGE`.
-The application can repair storage
-and retry with a fresh Engine. A transfer that already committed stays in
+The application can repair storage and retry with a fresh Engine.
+A transfer that already committed stays in
 the ownership history. The embedded path uses `BEGIN IMMEDIATE` because
 the application supplies its own pool and journal mode.
 
 The [subprocess regression](src/engine/host/conformance/call_executor_tests/call_route_restart.rs)
 exits three processes in succession at each supported boundary and checks
 that a loopback HTTP MCP peer receives each of four Calls exactly once.
-It also exits during recovery with retirement pending. The published
+The received-response sequence includes a tool error whose `failed` route
+is the only path to the next Call. The test also exits during recovery
+with retirement pending. The published
 `restart-resumes-run` scenario interrupts a still-running command before its
 result exists. That case remains unsupported. Standalone Host and stdio
 continue to refuse direct Calls.

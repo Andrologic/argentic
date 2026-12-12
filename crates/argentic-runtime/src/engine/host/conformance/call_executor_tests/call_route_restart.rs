@@ -116,6 +116,12 @@ async fn crash_before_route(root: &Path) -> ! {
         steps["check"] =
             json!({"type":"call","mcp":{"server":"peer","tool":"check"},"next":"pack"});
         steps["pack"] = json!({"type":"call","mcp":{"server":"peer","tool":"pack"},"next":"ship"});
+        if cut == "received-chain" {
+            // Only a normalized tool failure may reach pack. The next restart
+            // must also accept that consumed route in the historical prefix.
+            steps["check"]["mcp"]["tool"] = json!("reject");
+            steps["check"]["next"] = json!({"passed":[],"failed":"pack"});
+        }
         if cut == "fork" {
             steps["check"]["next"] = json!(["pack", "ship"]);
             steps["pack"].as_object_mut().unwrap().remove("next");
@@ -226,6 +232,8 @@ async fn peer() -> (
                             .push(message["params"]["name"].as_str().unwrap().to_owned());
                         if message["params"]["name"] == "build" {
                             json!({"structuredContent":{"n":9007199254740993_u64},"content":[{"type":"text","text":"unused"}]})
+                        } else if message["params"]["name"] == "reject" {
+                            json!({"isError":true,"content":[{"type":"text","text":"check failed"}]})
                         } else {
                             json!({"content":[{"type":"text","text":"done"}]})
                         }
@@ -350,7 +358,12 @@ async fn entry_call_routes_once_across_process_restart() {
             "::entry_call_routes_once_across_process_restart"
         );
         let path = run_crashed_host(directory.path(), test, Some(addr), Some(boundary)).await;
-        let chain = ["build", "check", "pack", "ship"];
+        let check = if case == ReceivedChain {
+            "reject"
+        } else {
+            "check"
+        };
+        let chain = ["build", check, "pack", "ship"];
         let mut completed = if matches!(boundary, "second" | "fork") {
             2
         } else {
@@ -839,17 +852,37 @@ async fn received_call_requires_an_intact_join_and_an_unexpired_clock() {
     // Policy read errors and failures between result application and transfer
     // are retryable on the very same database.
     let mut faults = pool.acquire().await.unwrap();
-    for fault in ["policy", "retirement", "transfer"] {
+    for fault in [
+        "policy",
+        "retirement",
+        "transfer",
+        "ignored-retirement",
+        "ignored-history",
+        "ignored-owner",
+        "ignored-outbox",
+        "ignored-terminal",
+        "ignored-event",
+        "ignored-effect",
+        "ignored-state",
+    ] {
         let context = match fault {
             "policy" => HostContext::new(
                 root.join("config"),
                 Arc::new(UnavailablePolicy { malformed: true }),
             ),
             _ => {
-                let trigger = if fault == "retirement" {
-                    "CREATE TRIGGER reject_write BEFORE INSERT ON engine_flow030_clock_events BEGIN SELECT RAISE(ABORT,'clock'); END"
-                } else {
-                    "CREATE TRIGGER reject_write BEFORE INSERT ON engine_flow030_previous_owners BEGIN SELECT RAISE(ABORT,'transfer'); END"
+                let trigger = match fault {
+                    "retirement" => "CREATE TRIGGER reject_write BEFORE INSERT ON engine_flow030_clock_events BEGIN SELECT RAISE(ABORT,'clock'); END",
+                    "transfer" => "CREATE TRIGGER reject_write BEFORE INSERT ON engine_flow030_previous_owners BEGIN SELECT RAISE(ABORT,'transfer'); END",
+                    "ignored-retirement" => "CREATE TRIGGER reject_write BEFORE INSERT ON engine_flow030_clock_events BEGIN SELECT RAISE(IGNORE); END",
+                    "ignored-history" => "CREATE TRIGGER reject_write BEFORE INSERT ON engine_flow030_previous_owners BEGIN SELECT RAISE(IGNORE); END",
+                    "ignored-owner" => "CREATE TRIGGER reject_write BEFORE UPDATE OF owner_epoch ON engine_flow030_owners BEGIN SELECT RAISE(IGNORE); END",
+                    "ignored-outbox" => "CREATE TRIGGER reject_write BEFORE UPDATE OF owner_epoch ON engine_flow030_outbox BEGIN SELECT RAISE(IGNORE); END",
+                    "ignored-terminal" => "CREATE TRIGGER reject_write BEFORE UPDATE OF receipt_json ON engine_flow030_calls BEGIN SELECT RAISE(IGNORE); END",
+                    "ignored-event" => "CREATE TRIGGER reject_write BEFORE INSERT ON engine_flow030_events BEGIN SELECT RAISE(IGNORE); END",
+                    "ignored-effect" => "CREATE TRIGGER reject_write BEFORE INSERT ON engine_flow030_outbox BEGIN SELECT RAISE(IGNORE); END",
+                    "ignored-state" => "CREATE TRIGGER reject_write BEFORE UPDATE OF state_json ON engine_flow030_runs BEGIN SELECT RAISE(IGNORE); END",
+                    _ => unreachable!(),
                 };
                 sqlx::query(trigger).execute(&mut *faults).await.unwrap();
                 config.clone()
@@ -864,14 +897,15 @@ async fn received_call_requires_an_intact_join_and_an_unexpired_clock() {
                 Arc::new(NoAgentActions),
             )
             .await
-            .unwrap_err();
+            .expect_err(fault);
         assert_eq!(
             error.code,
             if fault == "policy" {
                 "CORRELATION"
             } else {
                 "STORAGE"
-            }
+            },
+            "{fault}"
         );
         let unchanged: bool = sqlx::query_scalar(
             "SELECT status='received' AND received_json=? AND receipt_json IS NULL

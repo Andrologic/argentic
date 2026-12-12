@@ -1921,7 +1921,13 @@ async fn publish_received_tx<A: flow_store030::Authority030>(
     }
     let changed = sqlx::query("UPDATE engine_flow030_calls SET status='terminal',receipt_json=? WHERE call_id=? AND status='received'")
         .bind(serde_json::to_string(&receipt)?).bind(&attempt.call_id).execute(&mut *db).await?;
-    require(changed.rows_affected() == 1, "Received Call changed")?;
+    if changed.rows_affected() != 1 {
+        return Err(failure(
+            "STORAGE",
+            "call",
+            "Terminal Call receipt was not stored",
+        ));
+    }
     Ok(CallSettlement030::Terminal { receipt })
 }
 

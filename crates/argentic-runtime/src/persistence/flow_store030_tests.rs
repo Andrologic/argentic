@@ -184,6 +184,21 @@ async fn compact_event_records_commit_with_state_receipt_and_outbox() {
         expected_revision: INLINE_EVENT_RECORDS.to_string(),
         kind: FlowEventKind030::Stop,
     };
+    // Dropping just one row during conversion must not discard the inline
+    // journal. Retry the same transition after rolling back the partial batch.
+    begin(&mut db).await;
+    sqlx::query(
+        "CREATE TRIGGER skip_record BEFORE INSERT ON engine_flow030_event_records_v1
+         WHEN NEW.event_id='operator-1' BEGIN SELECT RAISE(IGNORE); END",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+    assert!(matches!(
+        apply_tx(&mut db, &owner(), &stop).await,
+        Err(StoreError030::Sql(_))
+    ));
+    sqlx::query("ROLLBACK").execute(&mut db).await.unwrap();
     for commit_attempt in [false, true] {
         begin(&mut db).await;
         let Apply030::Applied(receipt) = apply_tx(&mut db, &owner(), &stop).await.unwrap() else {
