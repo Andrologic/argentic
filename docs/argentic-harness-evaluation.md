@@ -204,10 +204,20 @@ Le champ `argentic_toolchains_sha256` contient les empreintes des installations
 dans l’ordre de recherche, ou une liste vide par défaut. Le calcul inclut le
 chemin de la racine, les chemins relatifs, les modes, les cibles des liens et
 les contenus des fichiers. Les chemins locaux ne figurent pas en clair dans
-l’en-tête. Le résumé refuse de regrouper des profils différents. Garder les
-installations inchangées pendant la campagne, car le banc les mesure au
-démarrage. Avec `--check-fixtures --argentic-host`, deux installations
-témoins permettent de vérifier l’ordre de recherche sans fournisseur réel.
+l’en-tête. Les commandes exécutées dans le shell peuvent en revanche afficher
+ces chemins dans les sorties transmises au modèle. Le résumé refuse de
+regrouper des profils différents.
+
+Le banc calcule les empreintes au démarrage. Avant et après chaque essai,
+il contrôle les métadonnées des installations déclarées, des binaires et des
+trois scripts mesurés. Une modification détectée ou un fichier devenu
+inaccessible arrête la campagne avant l’écriture du résultat concerné.
+Les lignes précédentes restent disponibles. Conserver ce fichier et relancer
+la campagne dans un nouveau fichier après stabilisation des installations.
+Ce contrôle dépend des métadonnées du système de fichiers, notamment du
+`ctime`. Il ne garantit pas une vue immuable des fichiers pendant la tâche.
+Avec `--check-fixtures --argentic-host`, le banc vérifie l’ordre de recherche
+et simule une modification d’outil en cours d’essai sans fournisseur réel.
 
 #### Répéter et comparer les campagnes
 

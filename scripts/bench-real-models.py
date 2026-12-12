@@ -43,7 +43,22 @@ def digest_file(path):
         return file_digest(file, "sha256").hexdigest()
 
 
-def toolchain_digest(root):
+def input_stamp(info):
+    # Ignore access times. Include ctime to catch in-place edits with restored mtime.
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def verify_inputs(stamps):
+    """Keep earlier rows usable, but never publish a trial with detected input drift."""
+    try:
+        for path, stamp in stamps.items():
+            if input_stamp(path.lstat()) != stamp:
+                raise SystemExit("campaign input changed, start a new campaign")
+    except OSError:
+        raise SystemExit("campaign input unavailable, start a new campaign") from None
+
+
+def toolchain_digest(root, stamps=None):
     """Fingerprint a dedicated installation without publishing its host path."""
     if (not root.is_absolute() or root.resolve(strict=True) != root
             or root in (Path("/"), Path("/usr"), Path.home()) or root.is_relative_to("/tmp")
@@ -54,6 +69,9 @@ def toolchain_digest(root):
     while pending:
         path = pending.pop()
         info = path.lstat()
+        if stamps is not None:
+            # Directory changes cover additions, including new executables in bin/.
+            stamps.setdefault(path, input_stamp(info))
         if stat.S_ISDIR(info.st_mode):
             pending.extend(sorted(path.iterdir()))
             value = None
@@ -1151,6 +1169,12 @@ def check_host(args):
 
         def do_POST(self):
             self.server.requests.append(self.rfile.read(int(self.headers["Content-Length"])))
+            if getattr(self.server, "change_tool", None) and len(self.server.requests) == 2:
+                # Simulate a host update after the tool ran. Keep the size and mtime.
+                tool = self.server.change_tool
+                old = tool.stat()
+                tool.write_bytes(tool.read_bytes().replace(b"selected", b"modified"))
+                os.utime(tool, ns=(old.st_atime_ns, old.st_mtime_ns))
             if self.server.probe and len(self.server.requests) == 1:
                 tool, arguments = "shell", {"command": self.server.probe}
             else:
@@ -1218,6 +1242,11 @@ def check_host(args):
         messages = json.loads(server.requests[1])["messages"]
         reply = next(m["content"] for m in messages if m["role"] == "tool")
         assert "Exit status: 0" in reply and "selected-first" in reply
+        server.requests.clear()
+        server.change_tool = Path(tmp) / "first" / "bin" / server.probe
+        changed = subprocess.run(command, env=ENV, capture_output=True, text=True, timeout=90)
+        assert len(server.requests) == 2 and "campaign input changed" in changed.stderr, changed.returncode
+        assert changed.returncode != 0 and list(map(json.loads, changed.stdout.splitlines())) == [header]
     print("Argentic toolchain mounts, PATH order and campaign fingerprints passed")
 
 
@@ -1303,6 +1332,8 @@ def check_streaming_host(args, protocol):
 
 
 def main():
+    stamps = {path: input_stamp(path.lstat())
+              for path in (SCRIPT, CASE_SOURCE, SCRIPT.with_name("real_model_chat_bridge.py"))}
     from real_model_cases import CASES
 
     parser = argparse.ArgumentParser(description=__doc__)
@@ -1343,7 +1374,7 @@ def main():
     ):
         parser.error("--argentic-toolchain requires an Argentic-only campaign")
     try:
-        args.toolchain_hashes = [toolchain_digest(root) for root in args.argentic_toolchain]
+        args.toolchain_hashes = [toolchain_digest(root, stamps) for root in args.argentic_toolchain]
     except (OSError, RuntimeError, ValueError) as error:
         parser.error(f"--argentic-toolchain: {error}")
     for name in ("rust_sysroot", "pytest_dir"):
@@ -1410,6 +1441,7 @@ def main():
         if paths[runner] is None:
             parser.error(f"provide the binary for --runner {runner}")
         paths[runner] = paths[runner].resolve(strict=True)
+        stamps.setdefault(paths[runner], input_stamp(paths[runner].lstat()))
     args.argentic_hosts = paths
     args.codex = paths["codex"]
     with (Path(tempfile.gettempdir()) / f"argentic-local-bench-{os.getuid()}-{args.port}.lock").open("a") as lock:
@@ -1417,10 +1449,10 @@ def main():
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise SystemExit("Another bench campaign is using this local server port") from None
-        run_campaign(args, cases, runners, paths)
+        run_campaign(args, cases, runners, paths, stamps)
 
 
-def run_campaign(args, cases, runners, paths):
+def run_campaign(args, cases, runners, paths, stamps):
     api_key = Gateway.load_key(args.api_key_file)
     print(json.dumps({"environment": platform.platform(),
                       "argentic_toolchains_sha256": args.toolchain_hashes,
@@ -1439,12 +1471,14 @@ def run_campaign(args, cases, runners, paths):
         for index, case in enumerate(cases):
             offset = (repetition - 1 + index) % len(runners)
             for runner in runners[offset:] + runners[:offset]:
+                verify_inputs(stamps)
                 if missing[case.name]:
                     print(json.dumps({"case": case.name, "runner": runner, "model": args.model,
                                       "repetition": repetition, "skipped": True,
                                       "reason": f"missing {', '.join(missing[case.name])}"}), flush=True)
                     continue
                 result = json.dumps(observe_run(args, case, runner, repetition, api_key))
+                verify_inputs(stamps)
                 print(Gateway.redact(result.encode(), api_key).decode(), flush=True)
 
 
