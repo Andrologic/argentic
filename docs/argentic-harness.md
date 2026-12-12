@@ -1,10 +1,11 @@
 # argentic-harness
 
-`argentic-harness` sera le harnais par défaut d’Argentic : le logiciel qui fait
-tourner la boucle d’un agent. Il doit appliquer AgSDL `agsdl-0.4.0` exactement,
-déclarer `native` chaque propriété et appliquer chaque permission sans
-approximation. Il doit aussi rester très configurable et rapide. L’hôte
-autonome accepte Codex et le harnais Argentic. Pour ce dernier,
+`argentic-harness` pilote les échanges entre le modèle, les outils et le
+contrôleur de travail AgSDL. Ce guide rassemble les décisions de conception
+et l’historique des lots. La [référence du harnais](../crates/argentic-harness/REFERENCE.md)
+décrit le comportement actuel et les limites des permissions.
+
+L’hôte autonome accepte Codex et le harnais Argentic. Pour ce dernier,
 `--argentic-config FILE` charge la configuration des fournisseurs et
 autorise le harnais pour `preflight` et `start`. Les modules Claude Code,
 opencode et pi restent descriptifs.
@@ -164,9 +165,16 @@ de sortie demandée. Une réponse tronquée sans consommation déclarée compte
 l’entrée estimée et le plafond de sortie. Un message de pilotage en attente
 reste admissible à la relance. Une fois accepté, il reste dans l’historique.
 
-Après trois tours consécutifs avec les mêmes appels et résultats, ou les
-mêmes erreurs, Argentic demande au modèle de changer d’approche. Cinq tours
-consécutifs avec les mêmes appels et résultats mettent fin au travail.
+Deux échanges identiques, ou trois tours avec les mêmes appels ou erreurs,
+peuvent déclencher un rappel. Cinq échanges identiques consécutifs mettent
+fin au travail. Une soumission bloquée par le plan compte dans cette limite.
+Les corrections demandées par le contrôleur ont leur propre budget.
+
+Argentic reconnaît aussi les cycles de deux à quatre lots distincts de
+lectures natives. Si l’agent relit A puis B sans changement, il reçoit un
+rappel après six tours et le travail s’arrête après dix tours. Une
+modification, un résultat différent ou un message de pilotage admis
+interrompt ce cycle.
 
 La compaction préventive utilise la fenêtre de contexte configurée.
 `contextWindowTokens` la définit pour un fournisseur et
@@ -223,9 +231,10 @@ transitions du moteur. Les transcriptions des outils restent en mémoire.
 
 ## Inspirations externes
 
-Les dépôts de `~/github/harness` sont des sources tierces. Seules les licences
-Apache-2.0 et MIT permettent une copie. `codex` porte un `NOTICE`, et son
-bubblewrap vendu est sous LGPL : utiliser le `bwrap` du système.
+Les dépôts de `~/github/harness` servent de références de conception.
+Argentic utilise le programme `bwrap` fourni par le système. Le fichier
+[NOTICE](../crates/argentic-harness/NOTICE) précise l’origine des idées
+retenues pour le proxy réseau.
 
 | Idée | Source |
 | --- | --- |
@@ -245,6 +254,31 @@ bubblewrap vendu est sous LGPL : utiliser le `bwrap` du système.
 (opencode, deepagents), joker `*` qui traverse `/`, lecture seule tenue par le
 seul prompt, détection de commandes dangereuses par regex, absence de sandbox
 OS (jcode, pi).
+
+### Modifications de code sous contrainte de contexte
+
+Le tableau relie les problèmes rencontrés dans Argentic aux idées étudiées
+dans les dépôts de `harness/`. Les implémentations sont propres au projet.
+Les [exercices hors ligne](argentic-harness-evaluation.md#exercices-de-modification-du-code)
+permettent de rejouer les principaux cas sans installer ces dépôts.
+
+| Problème | Choix dans Argentic | Source d’inspiration |
+| --- | --- | --- |
+| Le même bloc apparaît dans deux fonctions | `apply_patch` cherche un emplacement unique pour les ancres et les blocs, dans l’ordre du fichier d’origine. | `codex@8727186a0a` (`apply-patch/src/file_update.rs`), `oh-my-pi@d9a63f498b` (`sloppy/update_patch.rs`) |
+| Un collaborateur modifie un fichier après sa lecture | `write` refuse de remplacer la version modifiée. Le modèle doit recevoir la relecture avant de réessayer. | `ZCode@a4b4445141` (`tool/read-file-state.ts`), `deepseek-harness@4b399c39a6` (`fs-observation-policy`) |
+| Un échec d’écriture et une soumission arrivent ensemble | Le harnais présente l’erreur au modèle et ignore la soumission et sa suite. Le modèle peut corriger ou expliquer le blocage au tour suivant. | `pi@e23f1932ca` (`agent-loop.ts`), `deepagents@87f6080d9f` (`deepagents_code/system_prompt.md`) |
+| Les sorties du shell dépassent la fenêtre | Chaque flux garde son début et sa fin. Les deux restent identifiables après une nouvelle réduction du contexte. | `hermes-agent@04be1bc06b` (`tool_output_truncate.py`), `pi@e23f1932ca` (`tools/bash.ts`) |
+| Un lot de lectures est trop volumineux | Les aperçus JSON diminuent par paliers en gardant les curseurs quand ils tiennent. Les suppressions portent sur des échanges complets. | `opencode@dc390b6a04` (`session/compaction.ts`), `codex@8727186a0a` (`utils/output-truncation`) |
+| Le modèle alterne les mêmes lectures | Le harnais compare les arguments et les résultats des lots successifs. Les appels à effet restent hors de ce contrôle des cycles. | `hermes-agent@04be1bc06b` (`agent/tool_guardrails.py`) |
+| Un enfant consomme les dernières requêtes | Quand le résultat est obligatoire, le parent garde un tour et une tentative pour répondre. Le budget de jetons reste partagé. | `codex@8727186a0a` (`rollout_budget/work_gate.rs`), `opencode@dc390b6a04` (`session/runner/llm.ts`) |
+| Le banc conserve les échanges du modèle | L’option `--metrics-only` limite le relevé aux mesures et aux informations de provenance. | `codex@8727186a0a` (`otel/src/events/session_telemetry.rs`) |
+
+Le [contrôle de version](../crates/argentic-harness/REFERENCE.md#direct-tools)
+porte sur les métadonnées des fichiers lus pendant ce travail. Une lecture
+partielle suffit pour enregistrer une version. Un changement invisible dans
+ces métadonnées peut passer inaperçu. Une erreur de publication peut laisser
+des changements partiels. L’agent doit alors vérifier les fichiers avant de
+reprendre.
 
 ## Dépendances à Codex relevées avant le lot 0
 
@@ -416,13 +450,14 @@ lecture seule intersecté avec les plafonds du parent. Il peut lire les
 racines admises sous les règles de lecture héritées. Les lectures `ask`
 sont refusées dans le sous-agent, qui n’a accès ni au shell ni au réseau.
 Une délégation est synchrone, avec un seul niveau et un maximum de huit
-tours par enfant. Les tours et les
-jetons facturés à l’enfant sont décomptés du budget du parent. Le parent
-reçoit la réponse finale de l’enfant ou une erreur d’outil. Si l’enfant épuise
-son budget, le parent s’arrête avant tout autre appel du lot, y compris une
-soumission de résultat. Stop annule le flux du fournisseur et attend les
-lecteurs de fichiers de l’enfant avant de
-confirmer la fin physique. La restriction à la lecture seule évite toute
+tours par enfant. Les tours et les jetons facturés à l’enfant sont décomptés
+du budget du parent. Le parent reçoit la réponse finale de l’enfant ou une
+erreur d’outil. Si le contrat exige une soumission, le harnais réserve au
+parent un tour et une requête. Si seule cette réserve reste disponible,
+le harnais refuse la délégation avant l’approbation. L’épuisement du budget
+commun de jetons peut toujours interrompre le parent avant la soumission.
+Stop annule le flux du fournisseur et attend les lecteurs de fichiers de
+l’enfant avant de confirmer la fin physique. La lecture seule évite toute
 publication de changements ou copie du workspace.
 [AgSDL 0.4.0, règles des hôtes](https://github.com/Andrologic/AgSDL/blob/v0.4.0/spec/agents.md#rules-for-hosts) et [arrêt d’un travail](https://github.com/Andrologic/AgSDL/blob/v0.4.0/spec/flow.md)
 
