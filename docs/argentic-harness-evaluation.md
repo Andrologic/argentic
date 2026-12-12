@@ -68,8 +68,11 @@ le compte rendu de l’agent. Il ne valide pas la politique native de Codex.
 
 Les vérificateurs s’exécutent hors réseau, après l’arrêt de l’agent, sur
 une copie jetable du résultat. Leurs tests sont absents du dépôt de l’agent.
-Dans l’environnement du relevé, seul le vérificateur dispose d’une chaîne
-Rust et de pytest. Le sandbox de Codex monte tout `/usr`. Le shell Linux
+Dans les relevés historiques, seul le vérificateur disposait d’une chaîne
+Rust et de pytest. Le verdict mesure le résultat final du travail. Il ne
+prouve ni que l’agent a exécuté les tests demandés, ni qu’il a écrit un
+test de régression avant le correctif. Le sandbox de Codex monte tout
+`/usr`. Le shell Linux
 d’Argentic au commit mesuré ne montait ni `/usr/libexec` ni `/usr/include` :
 GCC y échoue (`cannot execute 'cc1'`). La tâche `shell-build` mesure donc
 cet écart d’environnement pour Argentic, pas la conduite de l’agent. Elle est
@@ -165,6 +168,48 @@ Pour Messages et Responses, le test passe par la commande de campagne. Il
 vérifie la soumission par fragments, les compteurs d’entrée et de sortie,
 l’arrêt à 129 jetons de sortie pour une limite de 128 et l’arrêt en cas de
 compteur de sortie manquant. Ces essais fonctionnent sans modèle chargé.
+
+#### Fournir les outils de test à Argentic
+
+Par défaut, `--rust-sysroot` et `--pytest-dir` équipent seulement les
+vérificateurs. Sur Linux, répéter `--argentic-toolchain` pour donner
+au shell de l’agent des installations dédiées en lecture seule. Leurs
+répertoires `bin/` précèdent le chemin système, dans l’ordre indiqué.
+Cette option s’applique aux deux binaires Argentic. Le banc refuse de
+la combiner avec une exécution de Codex, dont le shell est configuré
+séparément.
+
+Utiliser des chemins absolus canoniques hors de `/tmp`. Chaque installation
+doit respecter les [règles de montage du harnais](../crates/argentic-harness/REFERENCE.md#host-toolchains-on-linux).
+Le shell peut lire toute l’installation. Ne jamais y déposer de données
+privées, de tests cachés ou de corrigés. Une fois le modèle chargé et
+`.bench-deps` préparé, les commandes suivantes créent un environnement
+Python indépendant et lancent deux tâches depuis la racine du dépôt.
+
+```sh
+bench_python="$(mktemp -d /var/tmp/argentic-python.XXXXXXXX)"
+python3 -m venv --copies --without-pip "$bench_python"
+uv pip install --python "$bench_python/bin/python3" --link-mode copy pytest==8.4.2
+python3 scripts/bench-real-models.py \
+  --runner argentic --model qwen/qwen3-4b-2507 \
+  --argentic-host crates/argentic-runtime/target/debug/argentic-host \
+  --case rust-workspace-integration --case python-package-discounts \
+  --rust-sysroot "$(rustc --print sysroot)" --pytest-dir .bench-deps \
+  --argentic-toolchain "$(rustc --print sysroot)" \
+  --argentic-toolchain "$bench_python" \
+  --temperature 0 --seed 42 --repeat 1 > outils.jsonl
+```
+
+Le champ `argentic_toolchains_sha256` contient les empreintes des installations
+dans l’ordre de recherche, ou une liste vide par défaut. Le calcul inclut le
+chemin de la racine, les chemins relatifs, les modes, les cibles des liens et
+les contenus des fichiers. Les chemins locaux ne figurent pas en clair dans
+l’en-tête. Le résumé refuse de regrouper des profils différents. Garder les
+installations inchangées pendant la campagne, car le banc les mesure au
+démarrage. Avec `--check-fixtures --argentic-host`, deux installations
+témoins permettent de vérifier l’ordre de recherche sans fournisseur réel.
+
+#### Répéter et comparer les campagnes
 
 Le banc tourne cinq fois par défaut et fait varier l’ordre des harnais
 entre les tâches et les répétitions. Passer `--argentic-fixed-host` pour

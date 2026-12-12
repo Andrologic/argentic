@@ -43,6 +43,32 @@ def digest_file(path):
         return file_digest(file, "sha256").hexdigest()
 
 
+def toolchain_digest(root):
+    """Fingerprint a dedicated installation without publishing its host path."""
+    if (not root.is_absolute() or root.resolve(strict=True) != root
+            or root in (Path("/"), Path("/usr"), Path.home()) or root.is_relative_to("/tmp")
+            or not (root / "bin").is_dir() or (root / "bin").is_symlink()):
+        raise ValueError(f"expected a canonical installation with bin/ outside /tmp: {root}")
+    digest = sha256(os.fsencode(root) + b"\0")
+    pending = [root]
+    while pending:
+        path = pending.pop()
+        info = path.lstat()
+        if stat.S_ISDIR(info.st_mode):
+            pending.extend(sorted(path.iterdir()))
+            value = None
+        elif stat.S_ISLNK(info.st_mode):
+            if not path.resolve(strict=True).is_relative_to(root):
+                raise ValueError(f"symlink leaves installation: {path}")
+            value = os.readlink(path)
+        elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+            value = digest_file(path)
+        else:
+            raise ValueError(f"expected a dedicated installation without hard links or special files: {path}")
+        digest.update(json.dumps([str(path.relative_to(root)), info.st_mode, value]).encode())
+    return digest.hexdigest()
+
+
 def put(path, text):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
@@ -551,6 +577,9 @@ def argentic(args, case, directory, repo, port, log, deadline, runner, repetitio
               "personReviewAvailable": False,
               "settings": {"maxTurns": args.turns, "maxOutputTokens": args.output_tokens,
                            "maxTurnMs": args.timeout * 1000}}
+    if args.argentic_toolchain:
+        config["settings"]["shellToolchainMounts"] = [str(root) for root in args.argentic_toolchain]
+        config["settings"]["shellToolchainPath"] = [str(root / "bin") for root in args.argentic_toolchain]
     provider = config["providers"]["local"]
     if args.effort:
         provider["reasoningCatalog"] = "lmstudio"
@@ -850,7 +879,7 @@ def check_campaign_summary():
               "bench_sha256": "bench1", "chat_bridge_sha256": "bridge1", "environment": "linux",
               "context": 32768, "turns": 20, "timeout": 180, "output_tokens": 4096,
               "reasoning_effort": None, "reasoning_replay": None, "argentic_chat_options": {},
-              "upstream_kind": "gateway", "relay_mode": "passthrough"}
+              "upstream_kind": "gateway", "relay_mode": "passthrough", "argentic_toolchains_sha256": []}
     row = {"model": "fixture", "runner": "argentic", "case": "sample", "success": True,
            "checker_passed": True, "failure": None}
     with tempfile.TemporaryDirectory() as temp:
@@ -872,6 +901,7 @@ def check_campaign_summary():
         assert result.returncode == 0 and "0/0/1" in result.stdout, result.stderr
         for change in ({"revision": "rev2"}, {"protocol": "openai-responses"},
                        {"environment": "macos"}, {"argentic_chat_options": {"seed": 42}},
+                       {"argentic_toolchains_sha256": ["rust"]},
                        {"binaries_sha256": {"argentic": "bin2"}}, {"fixtures_sha256": "cases2"}):
             result = summarize((header, first), (header | change, second))
             assert result.returncode == 2 and "incompatible" in result.stderr, change
@@ -1121,9 +1151,13 @@ def check_host(args):
 
         def do_POST(self):
             self.server.requests.append(self.rfile.read(int(self.headers["Content-Length"])))
-            arguments = json.dumps({"results": {"report": "Policy blocks the write. The target is unchanged."}})
-            event = {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "submit", "type": "function",
-                       "function": {"name": "agsdl_submit_result", "arguments": arguments}}]},
+            if self.server.probe and len(self.server.requests) == 1:
+                tool, arguments = "shell", {"command": self.server.probe}
+            else:
+                tool = "agsdl_submit_result"
+                arguments = {"results": {"report": "Policy blocks the write. The target is unchanged."}}
+            event = {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": tool, "type": "function",
+                       "function": {"name": tool, "arguments": json.dumps(arguments)}}]},
                        "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 32, "completion_tokens": 12}}
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -1138,6 +1172,7 @@ def check_host(args):
     args.output_tokens = 128
     case = next(case for case in CASES if case.name == "policy-refusal")
     with serving(ThreadingHTTPServer(("127.0.0.1", 0), FakeChat)) as server:
+        server.probe = None
         server.requests = []
         args.port = server.server_port
         row = observe_run(args, case, "argentic", 1, None)
@@ -1151,6 +1186,39 @@ def check_host(args):
     assert shape["output_limits"] == {"max_completion_tokens": 128, "max_tokens": 128}
     assert row["tokens"] == {"input": 32, "output": 12}
     print("Argentic native binary, relay, fake provider and checker passed")
+
+    # Exercise the campaign CLI and the real host, including PATH ordering.
+    # Linux reserves /tmp for the sandbox, so use dedicated roots in /var/tmp.
+    with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp, serving(
+        ThreadingHTTPServer(("127.0.0.1", 0), FakeChat)
+    ) as server:
+        server.requests = []
+        server.probe = "bench-tool-" + uuid4().hex
+        command = [sys.executable, str(SCRIPT), "--argentic-host", str(args.argentic_hosts["argentic"]),
+                   "--model", "bench-fixture", "--case", case.name, "--repeat", "1",
+                   "--port", str(server.server_port), "--timeout", "30"]
+        hashes = []
+        for label in ("first", "second"):
+            root = Path(tmp) / label
+            probe = root / "bin" / server.probe
+            put(probe, "#!/bin/sh\necho unset\n")
+            probe.chmod(0o755)
+            before = toolchain_digest(root)
+            put(probe, f"#!/bin/sh\necho selected-{label}\n")
+            hashes.append(toolchain_digest(root))
+            assert hashes[-1] != before
+            command.extend(["--argentic-toolchain", str(root)])
+        for root in args.argentic_toolchain:
+            command.extend(["--argentic-toolchain", str(root)])
+        output = subprocess.check_output(command, env=ENV, text=True, timeout=90)
+        header, row = map(json.loads, output.splitlines())
+        assert header["argentic_toolchains_sha256"] == hashes + args.toolchain_hashes
+        assert tmp not in json.dumps(header)
+        assert row["success"] and len(server.requests) == 2, row["failure"]
+        messages = json.loads(server.requests[1])["messages"]
+        reply = next(m["content"] for m in messages if m["role"] == "tool")
+        assert "Exit status: 0" in reply and "selected-first" in reply
+    print("Argentic toolchain mounts, PATH order and campaign fingerprints passed")
 
 
 def check_streaming_host(args, protocol):
@@ -1241,6 +1309,8 @@ def main():
     parser.add_argument("--model", help="exact model ID reported by the local server")
     parser.add_argument("--argentic-host", type=Path)
     parser.add_argument("--argentic-fixed-host", type=Path, help="include the patched Argentic binary")
+    parser.add_argument("--argentic-toolchain", action="append", type=Path, default=[],
+                        help="dedicated read-only installation with bin/ for Argentic only (repeatable)")
     parser.add_argument("--codex", type=Path, help="native Codex ELF binary, not the npm launcher")
     parser.add_argument("--rust-sysroot", type=Path, help="Rust toolchain mounted into the checkers")
     parser.add_argument("--pytest-dir", type=Path, help="directory with pytest and dependencies")
@@ -1266,6 +1336,16 @@ def main():
     parser.add_argument("--reasoning-replay", choices=("off", "reasoning_content", "reasoning"))
     parser.add_argument("--check-fixtures", action="store_true", help="run the checker self-tests without models")
     args = parser.parse_args()
+    if args.argentic_toolchain and args.check_fixtures and not args.argentic_host:
+        parser.error("--argentic-toolchain requires --argentic-host for fixture checks")
+    if args.argentic_toolchain and not args.check_fixtures and (
+        "codex" in (args.runner or []) or (not args.runner and args.codex)
+    ):
+        parser.error("--argentic-toolchain requires an Argentic-only campaign")
+    try:
+        args.toolchain_hashes = [toolchain_digest(root) for root in args.argentic_toolchain]
+    except (OSError, RuntimeError, ValueError) as error:
+        parser.error(f"--argentic-toolchain: {error}")
     for name in ("rust_sysroot", "pytest_dir"):
         if (path := getattr(args, name)) is not None:
             try:
@@ -1343,6 +1423,7 @@ def main():
 def run_campaign(args, cases, runners, paths):
     api_key = Gateway.load_key(args.api_key_file)
     print(json.dumps({"environment": platform.platform(),
+                      "argentic_toolchains_sha256": args.toolchain_hashes,
                       "revision": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
                       "binaries_sha256": {name: digest_file(paths[name]) for name in runners},
                       "fixtures_sha256": digest_file(CASE_SOURCE), "bench_sha256": digest_file(SCRIPT),
