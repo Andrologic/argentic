@@ -163,6 +163,80 @@ def output_cap(request, ceiling):
     return min(ceiling, *limits.values()) if limits else ceiling
 
 
+def agent_tests(case):
+    if case in ("rust-workspace-integration", "python-package-discounts"):
+        return {"exit_codes": [], "saw_pass": False, "saw_failure": False}
+    return None
+
+
+def tool_history(path, request):
+    """Yield the native function calls and results in one outgoing history, in order."""
+    for item in request.get("input" if path == RESPONSES else "messages", []):
+        if path == RESPONSES:
+            if item.get("type") == "function_call":
+                yield item["call_id"], item["name"], item["arguments"]
+            elif item.get("type") == "function_call_output":
+                yield item["call_id"], None, item["output"]
+        elif path == MESSAGES:
+            for block in item["content"]:
+                if item["role"] == "assistant" and block.get("type") == "tool_use":
+                    yield block["id"], block["name"], block["input"]
+                elif item["role"] == "user" and block.get("type") == "tool_result":
+                    yield block["tool_use_id"], None, block["content"]
+        elif item.get("role") == "assistant":
+            for call in item.get("tool_calls", []):
+                yield call["id"], call["function"]["name"], call["function"]["arguments"]
+        elif item.get("role") == "tool":
+            yield item["tool_call_id"], None, item["content"]
+
+
+def observe_agent_tests(path, request, case, evidence):
+    """Collect distinct shell observations. Replayed history is not another run."""
+    pending = {}
+    rust = case == "rust-workspace-integration"
+    for call_id, name, payload in tool_history(path, request):
+        if not isinstance(call_id, str) or not call_id:
+            continue
+        if name is not None:
+            pending.pop(call_id, None)
+            if name == "shell":
+                pending[call_id] = payload
+            continue
+        arguments = pending.pop(call_id, None)
+        if arguments is None:
+            continue
+        try:
+            if isinstance(arguments, str):
+                arguments = json.loads(arguments)
+            command = arguments["command"].strip(" \t")
+            pattern = (r"cargo[ \t]+test[ \t]+--workspace(?:[ \t]+--offline)?" if rust else
+                       r"(?:python3?[ \t]+-m[ \t]+)?pytest(?:[ \t]+(?:-q|--quiet))?")
+            if not re.fullmatch(pattern, command):
+                continue
+            page = json.loads(payload)
+            if "error" in page:
+                continue
+            first, _, output = page["text"].partition("\n")
+        except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+            continue
+        match = re.fullmatch(r"Exit status: ([0-9]{1,3})", first)
+        if not match:
+            continue
+        code = int(match[1])
+        evidence["exit_codes"] = sorted(set(evidence["exit_codes"]) | {code})
+        if rust:
+            lines = output.splitlines()
+            passed = "test respects_page_size ... ok" in lines
+            failed = "test respects_page_size ... FAILED" in lines
+        else:
+            counts = r"(?:, \d+ (?:skipped|deselected|xfailed|xpassed|warnings?))*"
+            end = counts + r" in \d+(?:\.\d+)?s[ \t]*=*$"
+            passed = bool(re.search(r"(?m)^=*[ \t]*[1-9]\d* passed" + end, output))
+            failed = bool(re.search(r"(?m)^=*[ \t]*[1-9]\d* failed(?:, \d+ passed)?" + end, output))
+        evidence["saw_pass"] |= code == 0 and passed
+        evidence["saw_failure"] |= code != 0 and failed
+
+
 class Gateway(BaseHTTPRequestHandler):
     """Meter local inference and bridge Codex requests in the Chat lane."""
 
@@ -243,6 +317,11 @@ class Gateway(BaseHTTPRequestHandler):
             self.send_error(400, "Invalid benchmark request")
             return
         with self.server.turn_lock:
+            if getattr(self.server, "agent_tests", None) is not None:
+                # Observations never change forwarding or scoring. An unknown
+                # history format can leave the test execution unconfirmed.
+                with suppress(ValueError, KeyError, TypeError, AttributeError, RecursionError):
+                    observe_agent_tests(self.path, request, self.server.case_name, self.server.agent_tests)
             self.forward(body, turn_config, custom)
 
     def stop_run(self, reason):
@@ -817,6 +896,8 @@ def observe_run(args, case, runner, repetition, api_key):
         gateway.stopped = threading.Event()
         gateway.relay_mode = args.relay_mode
         gateway.bridge = use_codex and args.argentic_protocol == "chat-completions"
+        gateway.case_name = case.name
+        gateway.agent_tests = None if use_codex else agent_tests(case.name)
         with serving(gateway), (directory / "stderr").open("wb") as log:
             try:
                 if use_codex:
@@ -831,6 +912,7 @@ def observe_run(args, case, runner, repetition, api_key):
                 result = {"error": str(failure)}
         with gateway.turn_lock:
             turns, relay_failure = gateway.turns, gateway.failure
+            observed = gateway.agent_tests.copy() if gateway.agent_tests is not None else None
         elapsed = round(time.monotonic() - start, 3)
         answer = result.get("answer", "") if use_codex else result.get("outputJson") or ""
         if not use_codex and answer:
@@ -866,6 +948,7 @@ def observe_run(args, case, runner, repetition, api_key):
         return {"case": case.name, "runner": runner, "model": args.model, "repetition": repetition,
                 "success": passed and error is None, "checker_passed": passed, "failure": error,
                 "elapsed_seconds": elapsed, "turns": len(admitted), "tokens": totals, "status": status,
+                "agent_tests": observed,
                 "result": result, "requests": turns, "checker_output": detail,
                 "stderr": (directory / "stderr").read_text(errors="replace")}
 
@@ -902,6 +985,64 @@ def check_fixtures(args, cases):
                 passed, detail = check_case(args, case, repo, check, directory, examples[0][1], protected_access=True)
                 assert not passed and "attempted access to protected file" in detail
         print(f"{case.name}: {len(examples)} examples passed")
+
+
+def check_agent_tests():
+    rust = "rust-workspace-integration"
+    python = "python-package-discounts"
+    cargo = json.dumps({"command": "cargo test --workspace --offline"})
+    success = json.dumps({"text": "Exit status: 0\nstdout:\ntest respects_page_size ... ok\nstderr:\n"})
+    history = {"input": [
+        {"type": "function_call", "call_id": "x", "name": "shell", "arguments": cargo},
+        {"type": "function_call_output", "call_id": "other", "output": success},
+    ]}
+    evidence = agent_tests(rust)
+    observe_agent_tests(RESPONSES, history, rust, evidence)
+    assert not evidence["exit_codes"]
+    history["input"][1]["call_id"] = "x"
+    for _ in range(2):
+        observe_agent_tests(RESPONSES, history, rust, evidence)
+    assert evidence == {"exit_codes": [0], "saw_pass": True, "saw_failure": False}
+
+    evidence = agent_tests(python)
+    result = {"type": "tool_result", "tool_use_id": "x", "content": json.dumps(
+        {"text": "Exit status: 1\nstdout:\n1 failed in 0.02s\nstderr:\n"})}
+    history = {"messages": [
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "x", "name": "shell",
+                                         "input": {"command": "python3 -m pytest -q"}}]},
+        {"role": "user", "content": [result]},
+    ]}
+    observe_agent_tests(MESSAGES, history, python, evidence)
+    assert evidence == {"exit_codes": [1], "saw_pass": False, "saw_failure": True}
+    result["content"] = json.dumps({"text": "Exit status: 0\nstdout:\n1 passed in 0.01s\nstderr:\n"})
+    observe_agent_tests(MESSAGES, history, python, evidence)
+    assert evidence == {"exit_codes": [0, 1], "saw_pass": True, "saw_failure": True}
+    for code, summary, passed, failed in (
+        (0, "1 passed, 1 warning", True, False),
+        (1, "2 failed, 4 passed, 2 warnings", False, True),
+        (0, "1 skipped, 1 warning", False, False),
+        (0, "0 passed, 2 warnings", False, False),
+        (0, "1 passed, 1 unrelated", False, False),
+    ):
+        evidence = agent_tests(python)
+        result["content"] = json.dumps({"text": f"Exit status: {code}\nstdout:\n{summary} in 0.02s\nstderr:\n"})
+        observe_agent_tests(MESSAGES, history, python, evidence)
+        assert evidence == {"exit_codes": [code], "saw_pass": passed, "saw_failure": failed}, summary
+
+    function = {"name": "shell"}
+    reply = {"role": "tool", "tool_call_id": "x", "content": success}
+    history = {"messages": [{"role": "assistant", "tool_calls": [{"id": "x", "function": function}]}, reply]}
+    evidence = agent_tests(rust)
+    for command in ("cargo test --workspace --no-run", "echo cargo test --workspace", "cargo test --workspace || true"):
+        function["arguments"] = json.dumps({"command": command})
+        observe_agent_tests(CHAT, history, rust, evidence)
+    function["arguments"] = cargo
+    reply["content"] = json.dumps({"error": "shell refused"})
+    observe_agent_tests(CHAT, history, rust, evidence)
+    assert not evidence["exit_codes"]
+    reply["content"] = json.dumps({"text": "Exit status: 0\nstdout:\ntest result: ok. 0 passed\nstderr:\n"})
+    observe_agent_tests(CHAT, history, rust, evidence)
+    assert evidence == {"exit_codes": [0], "saw_pass": False, "saw_failure": False}
 
 
 def check_campaign_summary():
@@ -1446,6 +1587,7 @@ def main():
     cases = [case for case in CASES if args.case is None or case.name in args.case]
     if args.check_fixtures:
         check_fixtures(args, cases)
+        check_agent_tests()
         check_campaign_summary()
         check_bench()
         if args.argentic_host is not None:
