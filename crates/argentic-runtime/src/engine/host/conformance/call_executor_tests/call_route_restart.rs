@@ -144,6 +144,7 @@ async fn entry_call_routes_once_across_process_restart() {
         PolicyUnavailable,
         ReceiptUnavailable,
         ClockUnavailable,
+        HumanReadUnavailable,
         RawOnly,
         PolicyDenied,
         ForeignCapture,
@@ -158,6 +159,7 @@ async fn entry_call_routes_once_across_process_restart() {
         PolicyUnavailable,
         ReceiptUnavailable,
         ClockUnavailable,
+        HumanReadUnavailable,
         RawOnly,
         PolicyDenied,
         ForeignCapture,
@@ -228,7 +230,7 @@ async fn entry_call_routes_once_across_process_restart() {
         let tasks = StreamTasks::default();
         if matches!(
             case,
-            PolicyUnavailable | ReceiptUnavailable | ClockUnavailable
+            PolicyUnavailable | ReceiptUnavailable | ClockUnavailable | HumanReadUnavailable
         ) {
             let unavailable = if case == PolicyUnavailable {
                 HostContext::new(
@@ -238,6 +240,11 @@ async fn entry_call_routes_once_across_process_restart() {
             } else if case == ReceiptUnavailable {
                 // Make the sealed reader's SELECT fail without changing the receipt.
                 sqlx::query("ALTER TABLE engine_flow030_calls RENAME COLUMN attempt_json TO unavailable_attempt")
+                    .execute(&pool).await.unwrap();
+                config.clone()
+            } else if case == HumanReadUnavailable {
+                // Only the post-transfer human replay reads this column.
+                sqlx::query("ALTER TABLE engine_flow030_human_submissions RENAME COLUMN accepted TO unavailable_accepted")
                     .execute(&pool).await.unwrap();
                 config.clone()
             } else {
@@ -263,7 +270,8 @@ async fn entry_call_routes_once_across_process_restart() {
             .fetch_one(&pool)
             .await
             .unwrap();
-            assert_eq!(counts, (i64::from(case == ClockUnavailable), 0));
+            let transferred = matches!(case, ClockUnavailable | HumanReadUnavailable);
+            assert_eq!(counts, (i64::from(transferred), 0), "{case:?}");
             assert_eq!(*calls.lock().unwrap(), ["build"]);
             if case == ReceiptUnavailable {
                 sqlx::query("ALTER TABLE engine_flow030_calls RENAME COLUMN unavailable_attempt TO attempt_json")
@@ -274,6 +282,10 @@ async fn entry_call_routes_once_across_process_restart() {
                     .execute(&pool)
                     .await
                     .unwrap();
+            }
+            if case == HumanReadUnavailable {
+                sqlx::query("ALTER TABLE engine_flow030_human_submissions RENAME COLUMN unavailable_accepted TO accepted")
+                    .execute(&pool).await.unwrap();
             }
             engine = crate::Engine::new();
         }
@@ -319,6 +331,7 @@ async fn entry_call_routes_once_across_process_restart() {
                 | PolicyUnavailable
                 | ReceiptUnavailable
                 | ClockUnavailable
+                | HumanReadUnavailable
         ) {
             assert!(recovered.is_empty(), "{case:?}");
             let interrupted: i64 =

@@ -427,6 +427,42 @@ async fn an_approval_can_expire_while_the_host_is_down() {
 }
 
 #[tokio::test]
+async fn native_approval_rejects_divergent_entry_before_owner_transfer() {
+    let temp = fixture(wait_flow(86_400_000));
+    let root = temp.path();
+    let mut before = Process::open(root, POLICY, false).await;
+    let (identity, scope) = start(&mut before).await;
+    let request = before.approval(&scope, None).await;
+    before.child.kill().await.unwrap();
+
+    let mut db = SqliteConnection::connect_with(
+        &SqliteConnectOptions::new().filename(root.join("data/engine.sqlite")),
+    )
+    .await
+    .unwrap();
+    let changed = sqlx::query(
+        "UPDATE engine_flow030_events SET event_json=replace(event_json,'Review this','Old version')
+         WHERE event_id='start:enter' AND instr(event_json,'Review this')>0",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(changed.rows_affected(), 1);
+    let mut after = Process::open(root, POLICY, true).await;
+    let transfers: i64 = sqlx::query_scalar("SELECT count(*) FROM engine_flow030_previous_owners")
+        .fetch_one(&mut db)
+        .await
+        .unwrap();
+    assert_eq!(transfers, 0);
+    assert_eq!(verdict(&mut after, &scope, &identity).await, "interrupted");
+    assert!(after
+        .send(answer(&scope, &request, "divergent"))
+        .await
+        .get("error")
+        .is_some());
+}
+
+#[tokio::test]
 async fn a_changed_approved_policy_fences_the_previous_run() {
     let temp = fixture(wait_flow(86_400_000));
     let mut before = Process::open(temp.path(), POLICY, false).await;

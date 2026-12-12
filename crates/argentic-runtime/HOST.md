@@ -1424,9 +1424,11 @@ private session checkpoints. Rust hosts can also retain them in advance with
 
 Before transferring ownership, the host checks each activation's admission,
 permissions, settled handoff and accepted result with joined descendants.
-In the same transaction, it replays the flow and all retained work decisions,
-including earlier activations whose conversation payloads have been retired.
-A missing journal or a divergent receipt prevents adoption. A long history
+In the same transaction, it replays the flow even when the approval precedes
+all agent work. Replay checks the entry message against the Start capture
+and verifies all retained work decisions, including earlier activations whose
+conversation payloads have been retired. A missing journal or a divergent
+receipt prevents adoption. A long history
 can delay readiness. The host holds the exclusive host lock throughout
 startup, but defers acquiring the SQLite writer until the first ownership
 change. If another connection commits during replay, SQLite refuses to
@@ -1575,8 +1577,9 @@ Stop takes priority. Other unfinished runs are interrupted, including runs
 omitted from the approved list, Calls with only a raw response or reap witness,
 and runs with earlier routing, human requests or uncertain deliveries.
 
-An explicit permission denial rules out recovery. A policy storage error or
-a failed clock write stops startup so the application can repair storage
+An explicit permission denial rules out recovery. A policy storage error,
+a failed clock write or a database error reading the human journal after
+transfer stops startup with `STORAGE`. The application can repair storage
 and retry with a fresh Engine. A transfer that already committed stays in
 the ownership history. The embedded path uses `BEGIN IMMEDIATE` because
 the application supplies its own pool and journal mode.

@@ -273,9 +273,7 @@ pub(super) async fn verify(
     };
     let mut segment = clock_journal030::Segment::default();
     let index_rows = if compact {
-        clock_journal030::index_tx(db, id)
-            .await
-            .map_err(|e| e.message)?
+        clock_journal030::index_tx(db, id).await?
     } else {
         Vec::new()
     };
@@ -770,9 +768,7 @@ pub(super) async fn verify(
         if let Some(mut ticket) = last_ticket {
             ticket.expected_revision = committed.to_string();
             ticket.state_json = previous.clone();
-            let retained = clock_journal030::load_segment_tx(db, &ticket)
-                .await
-                .map_err(|e| e.message)?;
+            let retained = clock_journal030::load_segment_tx(db, &ticket).await?;
             require(retained == segment, "Clock checkpoint differs from replay")?;
         }
     }
@@ -885,8 +881,7 @@ pub(super) async fn verify(
                     native_owner.try_get("owner_epoch")?,
                     native_owner.try_get("generation")?,
                 )
-                .await
-                .map_err(|error| error.message)?
+                .await?
             } else {
                 false
             };

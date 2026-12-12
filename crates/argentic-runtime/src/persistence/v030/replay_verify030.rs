@@ -77,7 +77,7 @@ fn mismatch(field: &str, expected: impl Serialize, stored: impl Serialize) -> Di
     }
 }
 
-fn storage(error: sqlx::Error) -> Divergence030 {
+fn storage(error: impl std::fmt::Display) -> Divergence030 {
     mismatch("database", "readable 030 journal", error.to_string())
 }
 
@@ -450,15 +450,19 @@ pub(crate) async fn verify_recovered_call(
         .await
         .map(|_| ())
         .map_err(|error| {
-            crate::persistence::failure(
-                if error.field == "database" {
-                    "STORAGE"
-                } else {
-                    "CORRELATION"
-                },
-                "recovery",
-                "The recovered Call journal diverged",
-            )
+            if error.field == "database" {
+                crate::persistence::failure(
+                    "STORAGE",
+                    "recovery",
+                    "Cannot read the recovered Call journal",
+                )
+            } else {
+                crate::persistence::failure(
+                    "CORRELATION",
+                    "recovery",
+                    "The recovered Call journal diverged",
+                )
+            }
         })
 }
 
@@ -472,6 +476,22 @@ async fn verify(
     human::verify(db, &state, &plan, &capture)
         .await
         .map_err(|error| {
+            // A failed query cannot establish divergence. A successful query
+            // returning a missing or malformed proof still does.
+            let unreadable = match error.downcast_ref::<sqlx::Error>() {
+                Some(
+                    sqlx::Error::RowNotFound
+                    | sqlx::Error::ColumnDecode { .. }
+                    | sqlx::Error::Decode(_),
+                ) => false,
+                Some(_) => true,
+                None => error
+                    .downcast_ref::<crate::persistence::dto::EngineFailure>()
+                    .is_some_and(|failure| failure.code == "STORAGE"),
+            };
+            if unreadable {
+                return storage(error);
+            }
             mismatch(
                 "human.readback",
                 "valid native clock and human proofs",
