@@ -70,6 +70,7 @@ impl Page {
             available: None,
             publication_failures: None,
             work_resources: None,
+            read_versions: None,
         }
         .one_shot(text, scope)
     }
@@ -119,6 +120,7 @@ impl From<NamedTempFile> for OverflowFile {
 #[derive(Clone, Default)]
 pub struct ToolOutput {
     pub(super) work_resources: Option<Arc<super::WorkResources>>,
+    pub(super) read_versions: Option<Arc<super::mutation::ReadVersions>>,
     credential: Option<Arc<str>>,
     available: Option<Arc<AtomicUsize>>,
     publication_failures: Option<Arc<PublicationReportStore>>,
@@ -172,6 +174,13 @@ impl ToolOutput {
             available: Some(Arc::new(AtomicUsize::new(MAX_ARTIFACT_BYTES_PER_WORK))),
             publication_failures: Some(Arc::default()),
             work_resources: None,
+            read_versions: Some(Arc::default()),
+        }
+    }
+
+    pub(crate) fn begin_tool_batch(&self) {
+        if let Some(versions) = &self.read_versions {
+            versions.begin_batch();
         }
     }
 

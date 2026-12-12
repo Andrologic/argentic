@@ -483,6 +483,27 @@ unique block of whole lines can match despite differences in edge spaces
 and tabs. Supply the intended indentation in `new_text`. Edits keep the
 file's line endings.
 
+After a successful text `read` in a work, `write` checks the version of
+that file before replacing it. If the file changed or disappeared, read it
+again and merge the new content in a later model turn. To intentionally
+recreate a removed file, use a patch with Add File. A re-read in the same
+model response as the overwrite cannot clear a conflict. Neither can a
+read-only child, a rejected cursor or an offset past the end of the file.
+Two different revisions read in one batch require a fresh read.
+
+The check is optimistic. It uses file identity, length, modification time
+and, on Unix, the change time. A change invisible to those fields can go
+undetected. A page establishes a version even if it shows only part of the
+file. Searches, shell commands and earlier works do not establish a version.
+Targeted edits and patches still match the current contents. After a move,
+the destination inherits the source's conflict, if any.
+
+Each work retains metadata for 1,024 recently tracked paths, plus up to
+16,384 fingerprints of evicted paths. Writing an evicted path requires a
+fresh read. A fingerprint collision can also require a read. If that set
+fills, the guard treats every untracked path as evicted. Until then, a
+write-only workflow can still replace files it has never read.
+
 An `apply_patch` update uses `@@` to separate hunks. To locate a hunk
 after a particular source line, write `@@ ` followed by that exact line,
 including its indentation. Consecutive anchors match in order. The anchors

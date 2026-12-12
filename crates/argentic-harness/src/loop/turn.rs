@@ -525,6 +525,9 @@ impl Instance<'_> {
             ..
         } = response;
         if !calls.is_empty() {
+            if matches!(self.request_kind, super::RequestKind::Turn) {
+                self.output.begin_tool_batch();
+            }
             let budget = ReviewBudget {
                 shared: self.budget.clone(),
                 turn,

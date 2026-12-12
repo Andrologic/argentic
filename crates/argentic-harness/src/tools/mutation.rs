@@ -30,6 +30,10 @@ use std::{
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use tokio_util::sync::CancellationToken;
 
+mod read_versions;
+pub(super) use read_versions::ReadVersions;
+use read_versions::{ReadUpdate, Version};
+
 pub(super) enum Mutation {
     Write {
         path: PathBuf,
@@ -197,15 +201,15 @@ impl Mutation {
 
     pub(super) fn run(
         self,
-        root: &Root,
-        index: usize,
+        (index, root): (usize, &Root),
         directories: Directories,
         cancel: &CancellationToken,
+        read_versions: Option<&Arc<ReadVersions>>,
         journal: Option<&dyn PublicationJournal>,
         on_failure: impl FnOnce(FailedPublication) -> String,
     ) -> Result<String, String> {
         let changes = self
-            .plan(root, directories, cancel)
+            .plan(root, directories, cancel, read_versions)
             .map_err(|e| e.to_string())?;
         let applied = publish(
             changes.iter().map(|change| (index, root, change)),
@@ -226,12 +230,21 @@ impl Mutation {
         root: &Root,
         directories: Directories,
         cancel: &CancellationToken,
+        read_versions: Option<&Arc<ReadVersions>>,
     ) -> io::Result<Vec<Change>> {
         check_cancel(cancel)?;
         let mut changes = Vec::new();
+        let overwrite = matches!(self, Self::Write { .. });
+        let mut add = |mut change: Change, source: Option<&Target>| -> io::Result<()> {
+            if let Some(versions) = read_versions {
+                versions.track(root, &mut change, overwrite, source)?;
+            }
+            changes.push(change);
+            Ok(())
+        };
         match self {
             Self::Write { path, content } => {
-                changes.push(directories.target(root, path)?.change(Some(content)));
+                add(directories.target(root, path)?.change(Some(content)), None)?;
             }
             Self::Edit {
                 path,
@@ -242,7 +255,7 @@ impl Mutation {
                 let target = Target::open(root, path)?;
                 let text = target.read(root, cancel)?;
                 let updated = super::edit::replace(&text, &old, &new, all, cancel)?;
-                changes.push(target.change(Some(updated)));
+                add(target.change(Some(updated)), None)?;
             }
             Self::Patch(ops) => {
                 let mut total = 0usize;
@@ -258,13 +271,14 @@ impl Mutation {
                     match op {
                         ParsedPatchOperation::Add { lines, .. } => {
                             target.require_absent()?;
-                            changes.push(
+                            add(
                                 target.change(Some(join_text_lines(&lines, !lines.is_empty()))),
-                            );
+                                None,
+                            )?;
                         }
                         ParsedPatchOperation::Delete { .. } => {
                             target.require_existing()?;
-                            changes.push(target.change(None));
+                            add(target.change(None), None)?;
                         }
                         ParsedPatchOperation::Update {
                             path,
@@ -290,10 +304,10 @@ impl Mutation {
                                 destination.require_absent()?;
                                 let mut change = destination.change(Some(updated));
                                 change.mode = target.before.as_ref().map(Metadata::permissions);
-                                changes.push(change);
-                                changes.push(target.change(None));
+                                add(change, Some(&target))?;
+                                add(target.change(None), None)?;
                             } else {
-                                changes.push(target.change(Some(updated)));
+                                add(target.change(Some(updated)), None)?;
                             }
                         }
                     }
@@ -608,6 +622,7 @@ impl Target {
             content,
             mode,
             directory: false,
+            read_update: None,
             #[cfg(any(
                 all(
                     target_os = "linux",
@@ -695,7 +710,7 @@ fn same_inode(a: &Metadata, b: &Metadata) -> bool {
     a.dev() == b.dev() && a.ino() == b.ino()
 }
 
-fn same_file(a: &Metadata, b: &Metadata) -> io::Result<bool> {
+pub(super) fn same_file(a: &Metadata, b: &Metadata) -> io::Result<bool> {
     #[cfg(unix)]
     {
         use cap_fs_ext::OsMetadataExt;
@@ -704,6 +719,10 @@ fn same_file(a: &Metadata, b: &Metadata) -> io::Result<bool> {
             return Ok(false);
         }
     }
+    same_data_version(a, b)
+}
+
+fn same_data_version(a: &Metadata, b: &Metadata) -> io::Result<bool> {
     Ok(same_inode(a, b) && a.len() == b.len() && a.modified()? == b.modified()?)
 }
 
@@ -722,6 +741,7 @@ fn metadata(parent: &Dir, name: &Path) -> io::Result<Option<Metadata>> {
 pub(super) struct Change {
     target: Target,
     content: Option<Vec<u8>>,
+    read_update: Option<ReadUpdate>,
     pub(super) mode: Option<cap_std::fs::Permissions>,
     directory: bool,
     #[cfg(any(
@@ -972,6 +992,11 @@ impl Change {
             // Revalidation can hash the target; honour a Stop that arrived meanwhile.
             check_cancel(cancel)?;
             parent.remove_file(name)?;
+            if let Some(update) = &self.read_update {
+                update
+                    .versions
+                    .update(root.absolute(&target.relative), Version::Absent);
+            }
             return sync_parent().map(|()| None).map_err(|reason| {
                 PublicationError::DirectorySync {
                     reason,
@@ -999,7 +1024,7 @@ impl Change {
                 Err(error) => return Err(error.into()),
             }
         };
-        let result = (|| {
+        let result: io::Result<_> = (|| {
             let temp_path = parent_path.join(&temp);
             root.verify_location(&temp_path, confined::location(&file)?)?;
             file.write_all(content)?;
@@ -1013,18 +1038,52 @@ impl Change {
                 file.set_permissions(mode)?;
             }
             file.sync_all()?;
+            let prepared = if self
+                .read_update
+                .as_ref()
+                .is_some_and(|update| !update.stale)
+            {
+                #[cfg(windows)]
+                {
+                    use cap_fs_ext::Reopen;
+                    use cap_std::fs::OpenOptionsExt;
+                    use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+
+                    // Closing the writer can finalize mtime. Retain only a metadata
+                    // handle to the same temporary file before sampling its version.
+                    file = file.reopen(OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES))?;
+                }
+                Some(file.metadata()?)
+            } else {
+                None
+            };
             target.check_parent(&parent, expected_parent)?;
             check_cancel(cancel)?;
             root.verify_location(&temp_path, confined::location(&file)?)?;
             root.verify_location(parent_path, confined::location(&parent)?)?;
             if target.before.is_none() {
-                parent.hard_link(&temp, &parent, name)
+                parent.hard_link(&temp, &parent, name)?;
             } else {
-                parent.rename(&temp, &parent, name)
+                parent.rename(&temp, &parent, name)?;
             }
+            Ok(prepared.map(|before| (before, file)))
         })();
-        drop(file);
         let cleanup = parent.remove_file(&temp);
+        if let (Some(update), Ok(published)) = (&self.read_update, &result) {
+            // Both rename and removing the temporary hard link can change ctime.
+            // Only trust the published handle, never reopen a possibly replaced path.
+            let version = published
+                .as_ref()
+                .and_then(|(before, file)| {
+                    file.metadata()
+                        .ok()
+                        .filter(|after| same_data_version(before, after).unwrap_or(false))
+                })
+                .map_or(Version::Stale, Version::File);
+            update
+                .versions
+                .update(root.absolute(&target.relative), version);
+        }
         sync_parent().map_err(|reason| PublicationError::DirectorySync {
             reason,
             applied: result.is_ok(),

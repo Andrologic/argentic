@@ -23,6 +23,8 @@ mod confined;
 mod edit;
 pub(crate) mod ignore;
 mod output;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
+mod read_versions_tests;
 mod resource;
 mod submission;
 pub(crate) use output::PublicationReportStore;
@@ -194,7 +196,7 @@ impl Toolbox {
         Arc::make_mut(&mut self.definitions).extend([
             file_tool(
                 "write",
-                "Create or atomically replace a workspace file. Creates missing parent directories when permitted.",
+                "Create or atomically replace a file. Creates parents. If changed since read, reread then merge.",
                 &["path", "content"],
                 json!({
                     "path": {"type":"string"},
@@ -1025,10 +1027,10 @@ impl Registry {
             .spawn_blocking(move || {
                 let (_guards, _workspace, _policy) = (guards, workspace, policy);
                 let text = mutation.run(
-                    &registry.roots[index],
-                    index,
+                    (index, &registry.roots[index]),
                     directories,
                     &cancel,
+                    output.read_versions.as_ref(),
                     registry.publication_journal.as_deref(),
                     |error| output.publication_error(&call.id, error),
                 )?;
@@ -1065,6 +1067,7 @@ impl Registry {
         ])
         .to_string();
         let mut grep_lines = None;
+        let mut observation = None;
         let (text, numbers, notice) = if call.name == "read" {
             if args.path.is_none() {
                 return Err("read requires path".into());
@@ -1074,7 +1077,7 @@ impl Registry {
                 return Err("read offset starts at 1".into());
             }
             let file = confined::file(&root.directory, path);
-            let (resolved, file) = match file {
+            let (resolved, mut file) = match file {
                 Ok(file) => (path.to_path_buf(), file),
                 Err(_) => {
                     let (resolved, _) = self.resolve_read(root, path, policy)?;
@@ -1083,8 +1086,17 @@ impl Registry {
                     (resolved, file)
                 }
             };
+            // Read-only delegates share output budgets, but cannot refresh a parent's view.
+            let tracked = output
+                .read_versions
+                .as_ref()
+                .filter(|_| self.toolbox.writes);
+            let before = tracked
+                .map(|versions| file.metadata().map(|metadata| (versions, metadata)))
+                .transpose()
+                .map_err(|error| error.to_string())?;
             match self
-                .read_open_file(root, &resolved, file, cancel, &mut 0, usize::MAX)
+                .read_open_file(root, &resolved, &mut file, cancel, &mut 0, usize::MAX)
                 .map_err(|error| error.to_string())?
             {
                 TextFile::Text(text, capped) => {
@@ -1095,11 +1107,21 @@ impl Registry {
                             .nth(offset - 2)
                             .map_or(text.len(), |(index, _)| index + 1)
                     };
-                    let notice = if capped && start == text.len() && offset > 1 {
+                    let past_end = offset > 1 && start == text.len();
+                    if let Some((versions, before)) = before.filter(|_| !past_end) {
+                        let after = file.metadata().map_err(|error| error.to_string())?;
+                        if !mutation::same_file(&before, &after)
+                            .map_err(|error| error.to_string())?
+                        {
+                            return Err("File changed during read. Read it again.".into());
+                        }
+                        observation = Some((versions, root.absolute(&resolved), before));
+                    }
+                    let notice = if capped && past_end {
                         "[Read offset is past the 8 MiB file limit.]"
                     } else if capped {
                         "[Read truncated at the 8 MiB file limit.]"
-                    } else if start == text.len() && offset > 1 {
+                    } else if past_end {
                         "[Read offset is past the end of the file.]"
                     } else {
                         ""
@@ -1141,23 +1163,30 @@ impl Registry {
             )
         };
         check_cancel(cancel).map_err(|error| error.to_string())?;
-        output
+        let page = output
             .paginate_file(&text, &scope, &args, numbers, grep_lines, &notice)
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        // A rejected cursor must not make an unseen revision current.
+        if let Some((versions, path, metadata)) = observation {
+            versions
+                .record(path, metadata, args.cursor.is_some())
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(page)
     }
 
     fn read_open_file(
         &self,
         root: &Root,
         path: &Path,
-        mut file: File,
+        file: &mut File,
         cancel: &CancellationToken,
         bytes_read: &mut usize,
         limit: usize,
     ) -> io::Result<TextFile> {
-        root.verify_location(path, confined::location(&file)?)?;
-        let text = probe_text(&mut file, cancel, bytes_read, limit)?;
-        root.verify_location(path, confined::location(&file)?)?;
+        root.verify_location(path, confined::location(file)?)?;
+        let text = probe_text(file, cancel, bytes_read, limit)?;
+        root.verify_location(path, confined::location(file)?)?;
         Ok(text)
     }
 
@@ -1280,13 +1309,13 @@ impl Registry {
                     results.push(&display, 0, "", false)
                 }
                 Search::Grep(grep) if !is_dir && grep.includes(&relative, name) => {
-                    let Ok(file) = confined::file(&root.directory, &target) else {
+                    let Ok(mut file) = confined::file(&root.directory, &target) else {
                         continue;
                     };
                     match self.read_open_file(
                         root,
                         &target,
-                        file,
+                        &mut file,
                         cancel,
                         &mut bytes_read,
                         MAX_SCAN_BYTES,
@@ -1975,7 +2004,7 @@ mod tests {
             ReadPolicy::compile(&workspace, None, Some(Preset::ReadOnly), None, &[]).unwrap();
         let registry = Registry::new(std::slice::from_ref(&workspace), policy, json!({})).unwrap();
         let root = &registry.roots[0];
-        let file = confined::file(&root.directory, &relative).unwrap();
+        let mut file = confined::file(&root.directory, &relative).unwrap();
         #[cfg(unix)]
         std::fs::rename(workspace.join("allowed"), temp.path().join("moved")).unwrap();
         // Windows directory capabilities can prevent renaming. Exercise the
@@ -1986,7 +2015,7 @@ mod tests {
             .read_open_file(
                 root,
                 &relative,
-                file,
+                &mut file,
                 &CancellationToken::new(),
                 &mut 0,
                 usize::MAX,
