@@ -130,6 +130,10 @@ Le relais réunit les champs `data` de chaque événement SSE avec un saut
 de ligne avant de décoder le JSON et de vérifier le plafond de sortie.
 En mode `passthrough`, il transmet ensuite les octets de l’événement avec
 leurs fins de ligne d’origine, après masquage de l’éventuel jeton d’accès.
+Une ligne vide terminée par un retour chariot (`CR`) suffit à clore un
+événement. Si ce caractère termine le dernier événement et tombe à la
+frontière entre deux fragments HTTP, le relais conserve le saut de ligne
+(`LF`) suivant s’il est déjà disponible. Il n’attend pas cet octet facultatif.
 Pour borner la mémoire du relais, un événement dépassant 8 Mio sur le fil,
 fins de ligne comprises, arrête l’essai avec le motif `sse_event_limit`.
 

@@ -242,7 +242,7 @@ class OversizedEvent(HTTPException):
     pass
 
 
-def sse_lines(response, event_limit=8 * 1024 * 1024):
+def sse_lines(response, event_limit=8 * 1024 * 1024, *, terminal_cr=None):
     """Keep the original LF, CRLF or CR, independent of HTTP chunk boundaries."""
     line = bytearray()
     pending_cr = b""
@@ -250,9 +250,8 @@ def sse_lines(response, event_limit=8 * 1024 * 1024):
     while chunk := response.read1(65536):
         chunk = pending_cr + chunk
         pending_cr = b""
-        # A CR can start a split CRLF. Two CRs already end a CR-only
-        # event, so don't wait for another read on an open connection.
-        if chunk.endswith(b"\r") and not chunk.endswith(b"\r\r"):
+        # Even the second CR in CR CR LF may start a split CRLF.
+        if chunk.endswith(b"\r"):
             chunk, pending_cr = chunk[:-1], b"\r"
         for part in chunk.splitlines(keepends=True):
             event_size += len(part)
@@ -264,6 +263,15 @@ def sse_lines(response, event_limit=8 * 1024 * 1024):
                     event_size = 0
                 yield bytes(line)
                 line.clear()
+        if pending_cr and event_size == event_limit:
+            raise OversizedEvent
+        if pending_cr and not line and terminal_cr is not None:
+            ending = terminal_cr()
+            if ending is not None:
+                if event_size + len(ending) > event_limit:
+                    raise OversizedEvent
+                yield ending
+                return
     if event_size + len(pending_cr) > event_limit:
         raise OversizedEvent
     if line or pending_cr:
@@ -401,12 +409,42 @@ class Gateway(BaseHTTPRequestHandler):
             with suppress(OSError):
                 peer.shutdown(socket.SHUT_RDWR)
 
-    def sse_events(self, response, turn, started):
+    @staticmethod
+    def terminal_event(path, event):
+        kind = event.get("type")
+        if path == MESSAGES:
+            return kind in ("message_stop", "error")
+        return (kind in ("response.completed", "response.incomplete", "response.failed", "error")
+                or (path == CHAT and event.get("error") is not None))
+
+    def sse_events(self, response, turn, started, peer=None):
         # Hold the wire frame until its combined payload has passed metering.
         frame = bytearray()
         data = []
         first = True
-        for raw in sse_lines(response):
+
+        def terminal_cr():
+            # A bare CR already ends the event. Only on the final event may
+            # we stop reading immediately. Preserve a queued LF from a split
+            # CRLF without waiting for another chunk or an upstream close.
+            if turn is None or not data:
+                return None
+            payload = b"\n".join(data)
+            if payload.strip() != b"[DONE]":
+                try:
+                    event = json.loads(payload)
+                except ValueError:
+                    return None
+                if not isinstance(event, dict) or not self.terminal_event(turn.get("path"), event):
+                    return None
+            with suppress(OSError, HTTPException):
+                if peer is not None:
+                    peer.setblocking(False)
+                if response.read1(1) == b"\n":
+                    return b"\r\n"
+            return b"\r"
+
+        for raw in sse_lines(response, terminal_cr=terminal_cr):
             if time.monotonic() >= self.server.deadline:
                 raise TimeoutError
             raw = self.redact(raw, self.server.api_key)
@@ -459,8 +497,9 @@ class Gateway(BaseHTTPRequestHandler):
                 try:
                     upstream.request(self.command, path, body, headers)
                     # getresponse() can detach the socket from HTTPConnection.
+                    peer = upstream.sock
                     timer = threading.Timer(max(0, self.server.deadline - time.monotonic()),
-                                            self.end_response, (upstream.sock,))
+                                            self.end_response, (peer,))
                     timer.start()
                     cleanup.callback(timer.cancel)
                     response = upstream.getresponse()
@@ -506,7 +545,7 @@ class Gateway(BaseHTTPRequestHandler):
                     self.send_header("Content-Type", mime)
                     self.end_headers()
                     if "text/event-stream" in mime:
-                        for frame, data in self.sse_events(response, turn, started):
+                        for frame, data in self.sse_events(response, turn, started, peer):
                             terminal = False
                             if turn is not None and data is not None:
                                 self.observe(turn, data, collect_text=custom is not None)
@@ -577,6 +616,8 @@ class Gateway(BaseHTTPRequestHandler):
         if not isinstance(event, dict):
             return
         Gateway.observe_model(turn, event)
+        if Gateway.terminal_event(turn.get("path"), event):
+            turn["response_terminal"] = True
         if turn.get("path") == MESSAGES:
             Gateway.observe_messages(turn, event)
             return
@@ -606,7 +647,6 @@ class Gateway(BaseHTTPRequestHandler):
                         entry[key] += value
         kind = event.get("type")
         if kind in ("response.completed", "response.incomplete"):
-            turn["response_terminal"] = True
             snapshot = response.get("output")
             for index, item in enumerate(snapshot if isinstance(snapshot, list) else []):
                 if isinstance(item, dict) and item.get("type") in ("function_call", "custom_tool_call"):
@@ -629,7 +669,6 @@ class Gateway(BaseHTTPRequestHandler):
         if kind in ("response.failed", "error") or (
             turn.get("path") == CHAT and event.get("error") is not None
         ):
-            turn["response_terminal"] = True
             turn["provider_error"] = response.get("error") or (event if kind == "error" else {"type": kind})
         elif error := response.get("error"):
             turn["provider_error"] = error
@@ -671,10 +710,7 @@ class Gateway(BaseHTTPRequestHandler):
             call = turn.get("tool_calls", {}).get(event.get("index"))
             if call is not None and not call["arguments"]:
                 call["arguments"] = "{}"
-        elif kind == "message_stop":
-            turn["response_terminal"] = True
         elif kind == "error":
-            turn["response_terminal"] = True
             turn["provider_error"] = event.get("error") or event
         elif "error" in event:
             turn["provider_error"] = event["error"]
@@ -1196,8 +1232,28 @@ def multiline_event(event):
     return f"data: {payload}\n\n".encode()
 
 
-def check_bench():
-    """Exercise late SQLite publication, reconnects and the gateway with no model."""
+def check_sse_framing():
+    """Splitting a CRLF must preserve the frame and its exact wire budget."""
+    class Pieces:
+        def __init__(self, chunks):
+            self.chunks = iter(chunks)
+
+        def read1(self, _):
+            return next(self.chunks, b"")
+
+    for ending in (b"\r\r\n", b"\n\r", b"\r\n\r", b"\r\n\r\n", b"\r\r", b"\n\n"):
+        frame = b"data: 1" + ending
+        sample = frame * 2
+        expected = sample.splitlines(keepends=True) + [b""]
+        for i in range(len(sample) + 1):
+            for j in range(i, len(sample) + 1):
+                chunks = list(filter(None, (sample[:i], sample[i:j], sample[j:])))
+                assert list(sse_lines(Pieces(chunks), len(frame))) == expected, (ending, i, j)
+                try:
+                    list(sse_lines(Pieces(chunks), len(frame) - 1))
+                except OversizedEvent:
+                    continue
+                raise AssertionError(("accepted over-limit frame", ending, i, j))
     frame = b"data: 1\r\ndata: 2\r\n\r\n"
     assert b"".join(sse_lines(BytesIO(frame * 2), len(frame))) == frame * 2
     for oversized in (frame, b"data:" + b"x" * 65536, b"data: 1\n" + b": keepalive\r"):
@@ -1207,6 +1263,10 @@ def check_bench():
             continue
         raise AssertionError("oversized SSE event was accepted")
 
+
+def check_bench():
+    """Exercise late SQLite publication, reconnects and the gateway with no model."""
+    check_sse_framing()
     for path, event in (
         (CHAT, {"model": "fixture-v1"}),
         (RESPONSES, {"type": "response.created", "response": {"model": "fixture-v1"}}),
@@ -1422,6 +1482,18 @@ def check_bench():
             assert gateway.failure is None and gateway.turns[-1]["usage"]["output"] == 12
             assert gateway.turns[-1]["response_model"] == "chat-v1" and gateway.turns[-1]["finish"] == "stop"
 
+            # A bare CR already completes a blank line. The server sends no
+            # further bytes and leaves the chunked response open.
+            for ending in (b"\n\r", b"\r\n\r", b"\r\r"):
+                gateway.admitted = 0
+                gateway.deadline = time.monotonic() + 2
+                mixed = chat.removesuffix(b"\r\n\r\n") + ending
+                model.replies = iter([(200, mixed)])
+                with closing(HTTPConnection("127.0.0.1", gateway.server_port, timeout=3)) as client:
+                    client.request("POST", CHAT, json.dumps({"model": "mock"}))
+                    reply = client.getresponse()
+                    assert reply.read() == mixed and gateway.failure is None, ending
+
             # A terminal error ends the stream at its blank line, even when
             # the upstream keeps sending heartbeats instead of closing HTTP.
             gateway.api_key = model.authorization = None
@@ -1435,8 +1507,10 @@ def check_bench():
                 gateway.deadline = time.monotonic() + 3
                 frame = multiline_event(event)
                 if path == MESSAGES:
-                    frame = frame.replace(b"\n", b"\r")
-                model.replies = iter([(200, frame + b": keepalive\n\n")])
+                    frame = frame.removesuffix(b"\n\n").replace(b"\n", b"\r") + b"\r\n\r"
+                elif path == RESPONSES and event["type"] == "response.failed":
+                    frame = frame.removesuffix(b"\n") + b"\r"
+                model.replies = iter([(200, frame if frame.endswith(b"\r") else frame + b": keepalive\n\n")])
                 with closing(HTTPConnection("127.0.0.1", gateway.server_port, timeout=3)) as client:
                     client.request("POST", path, json.dumps({"model": "mock"}),
                                    headers={"anthropic-version": "2023-06-01"} if path == MESSAGES else {})
