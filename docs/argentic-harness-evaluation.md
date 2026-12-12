@@ -126,6 +126,11 @@ et le traitement du relais. Les intervalles entre deux tentatives peuvent
 inclure des appels d’outils, des écritures SQLite ou une attente avant
 relance.
 
+Le relais réunit les champs `data` de chaque événement SSE avec un saut
+de ligne avant de décoder le JSON et de vérifier le plafond de sortie.
+En mode `passthrough`, il transmet ensuite les octets de l’événement avec
+leurs fins de ligne d’origine, après masquage de l’éventuel jeton d’accès.
+
 Le relais interrompt la lecture à l’échéance de l’essai, même si le
 fournisseur continue à envoyer des fragments de ligne. Il cesse de lire
 après la ligne vide qui termine le dernier événement SSE, sans attendre
