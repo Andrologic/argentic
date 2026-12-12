@@ -269,8 +269,8 @@ provider requests remain. On the final turn or work request, Argentic requests
 steer, a pending plan, or `forceSubmissionOnCorrection: false` can leave tool
 choice automatic. The final request under a shared run cap also keeps automatic
 choice so a provider rejection cannot spend that last wire attempt on negotiation.
-Two identical tool exchanges trigger a reminder. A stand-alone textual call
-to a known tool triggers one reminder to use the provider's tool interface.
+A stand-alone textual call to a known tool triggers one reminder to use
+the provider's tool interface.
 Only structured provider tool calls go through dispatch.
 
 A response that ends at its output limit is dropped, including its tool
@@ -347,10 +347,18 @@ generated text and provider replay. The filter removes leading blocks and
 closed inline blocks, including nested tags and mixed case. A leading tag
 or a closed block used as literal text can be removed along with its contents.
 
-Three consecutive tool turns with identical calls and results, or identical
-error batches, prompt the model to change its approach. Five identical
-call-and-result batches end the work with a tool-loop error. Submission
-corrections have their own budget.
+Two identical tool exchanges trigger a reminder to change approach.
+Three consecutive batches of identical calls or identical errors can also
+trigger a reminder. Five identical call-and-result batches end the work
+with `toolLoop`. Submission corrections have their own budget.
+
+The harness also recognizes cycles of two to four distinct batches of
+`read`, `list`, `glob`, `grep` and `skill`. The calls, normalized JSON
+arguments and results must repeat in order. For example, alternating
+unchanged reads of files A and B trigger one reminder after six turns and
+`toolLoop` after ten. An earlier error reminder counts toward that cycle.
+A changed result, a different kind of tool, a submission or an admitted
+steer breaks the cycle.
 
 ## Direct tools
 

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Argentic detects short cycles of unchanged file and skill reads. The
+  model gets a reminder after three cycles and the work ends with
+  `toolLoop` if it completes five.
 - Argentic `apply_patch` now honors exact `@@` source anchors. It rejects
   missing or ambiguous locations before publishing any part of the patch.
   Add context to patches that relied on the first of several matches.

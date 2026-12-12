@@ -8,6 +8,8 @@ use crate::{
 
 use super::*;
 
+mod read_cycle;
+
 struct RecordedRequest {
     messages: Vec<Message>,
     max_output: u32,
