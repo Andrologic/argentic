@@ -519,6 +519,10 @@ last anchor or previous hunk, or at the start of the file. If a location
 is ambiguous, the error names the hunk and two candidate line numbers.
 Include more original context and retry the whole patch.
 
+An empty file has no lines to anchor on. To populate it, insert lines
+under a bare `@@` for a final newline. The legacy form with one bare
+`-` before the additions replaces the empty string without a final newline.
+
 Patch moves also require permission on the destination. Writes use per-file queues
 and atomic replacement. The Host revalidates every requested file action
 against the current policy after the tool acquires its locks, including

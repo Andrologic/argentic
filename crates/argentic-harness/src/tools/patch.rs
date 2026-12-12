@@ -322,7 +322,19 @@ pub(crate) fn apply_patch_hunks_to_content(
     remaining: &mut usize,
     cancel: &CancellationToken,
 ) -> Result<String, String> {
-    let lines = split_text_lines(current_content, cancel)?;
+    let mut lines = split_text_lines(current_content, cancel)?;
+    // Older clients replace the empty string with a bare '-' deletion.
+    // In that form only, preserve one unterminated line. It must never
+    // satisfy an anchor or a context line on a zero-byte file.
+    if lines.is_empty()
+        && hunks.iter().all(|hunk| hunk.anchors.is_empty())
+        && hunks
+            .iter()
+            .flat_map(|hunk| &hunk.lines)
+            .any(|line| line.kind == '-' && line.content.is_empty())
+    {
+        lines.push(("", ""));
+    }
     let ranges = locate_hunks(path, &lines, hunks, remaining, cancel)?;
     let newline = lines
         .iter()
@@ -370,7 +382,7 @@ pub(crate) fn apply_patch_hunks_to_content(
         push_line(line);
     }
     // With no source lines to match, an insertion uses Add File's convention.
-    if current_content.is_empty() || current_content.ends_with('\n') {
+    if lines.is_empty() || current_content.ends_with('\n') {
         output.push_str(previous_ending);
     }
     Ok(output)
@@ -385,7 +397,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn empty_files_have_no_blank_line_to_match() -> Result<(), String> {
+    fn empty_files_allow_explicit_replacement_but_have_no_blank_anchor() -> Result<(), String> {
         let apply = |source: &str, body: &str| {
             let patch = format!("*** Begin Patch\n*** Update File: memo\n{body}\n*** End Patch");
             let operations = parse_apply_patch(&patch)?;
@@ -404,9 +416,10 @@ mod tests {
         assert!(apply("", "@@ \n+new")
             .unwrap_err()
             .contains("no matching anchor"));
-        assert!(apply("", "@@\n-\n+new")
+        assert!(apply("", "@@\n \n+new")
             .unwrap_err()
             .contains("no matching context"));
+        assert_eq!(apply("", "@@\n-\n+new")?, "new");
         assert_eq!(apply("", "@@\n+new")?, "new\n");
         assert_eq!(apply("\n", "@@ \n+new")?, "\nnew\n");
         assert_eq!(apply("\r\n", "@@\n-\n+new")?, "new\r\n");
