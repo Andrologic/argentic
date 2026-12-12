@@ -394,6 +394,24 @@ async fn start_linked_with_outcome<A: StartAuthority030, H: StartIntentHook + ?S
         .owner(&mut tx, &capture.identity)
         .await
         .map_err(store_error)?;
+    // Both request lookups and native admission take precedence. BEGIN IMMEDIATE
+    // keeps this check and the entry-recording trigger under the same writer
+    // lock, even if another Start committed while we prepared the capture.
+    if let Some(entry) = &request.entry {
+        let taken: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM engine_start030_entries WHERE delivery_id=?)",
+        )
+        .bind(&entry.delivery_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if taken {
+            return Err(failure(
+                "CONFLICT",
+                "/entry/deliveryId",
+                "Entry delivery ID belongs to another Start request",
+            ));
+        }
+    }
     let source_json = serde_json::to_string(&capture.source)?;
     flow_store030::initialize_tx(
         &mut tx,

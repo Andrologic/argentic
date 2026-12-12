@@ -242,6 +242,44 @@ async fn stage_pending_tick(database: &Path, identity: &Value) -> String {
 }
 
 #[tokio::test]
+async fn start_delivery_conflicts_and_exact_retries_survive_restart() {
+    let temp = fixture(wait_flow(86_400_000));
+    let root = temp.path();
+    let command = |request: &str, delivery: &str, message: &str| {
+        json!({"op":"start","requestId":request,
+            "entry":{"deliveryId":delivery,"messageJson":message}})
+    };
+    let mut host = Process::open(root, POLICY, false).await;
+    let original = host.result(command("s1", "e1", "{}")).await;
+    for restart in [false, true] {
+        if restart {
+            host.child.kill().await.unwrap();
+            host = Process::open(root, POLICY, false).await;
+        }
+        for message in ["{}", r#"{"prompt":"Changed"}"#] {
+            let reply = host.send(command("s2", "e1", message)).await;
+            assert_eq!(reply["error"]["code"], "CONFLICT", "{reply}");
+            assert_eq!(reply["error"]["pointer"], "/entry/deliveryId");
+        }
+        for changed in [command("s1", "e2", "{}"), command("s1", "e1", "{} ")] {
+            let reply = host.send(changed).await;
+            assert_eq!(reply["error"]["code"], "CORRELATION", "{reply}");
+            assert_eq!(reply["error"]["pointer"], "requestId");
+        }
+        assert_eq!(host.result(command("s1", "e1", "{}")).await, original);
+        let runs = host.result(json!({"op":"runs"})).await;
+        assert_eq!(runs.as_array().unwrap().len(), 1);
+        assert_eq!(runs[0]["receipt"], original["receipt"]);
+    }
+    // Neither rejected request reserved the other key.
+    let second = host.result(command("s2", "e2", "{}")).await;
+    let id = &second["receipt"]["identity"]["systemStartId"];
+    assert_ne!(*id, original["receipt"]["identity"]["systemStartId"]);
+    host.result(json!({"op":"quit","approved":[id]})).await;
+    assert!(host.child.wait().await.unwrap().success());
+}
+
+#[tokio::test]
 async fn resuming_host_reports_interrupted_030_approval_across_views() {
     let temp = fixture_for_contract("agsdl-0.3.0", wait_flow(86_400_000));
     let root = temp.path();

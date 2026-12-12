@@ -43,7 +43,7 @@ host_codes! {
     CaptureChanged => "CAPTURE_CHANGED",
     /// Codex requires explicit opt-in.
     CodexOptInRequired => "CODEX_OPT_IN_REQUIRED",
-    /// A continuation or revision no longer describes the current state.
+    /// A continuation or revision is stale, or an idempotency key is already in use.
     Conflict => "CONFLICT",
     /// The request and retained identities or evidence disagree.
     Correlation => "CORRELATION",

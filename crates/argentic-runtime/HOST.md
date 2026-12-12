@@ -1137,6 +1137,17 @@ Invalid commands leave the process available for another one.
 {"op":"runs","page":{"afterRequestId":"CURSOR"}}
 ```
 
+Use a fresh `requestId` for each new Start and a fresh `entry.deliveryId`
+when supplying an entry. Each ID is unique across Starts in the same database,
+including after a restart. To retry, repeat the original request exactly,
+including the text of `messageJson`. The host returns the original receipt.
+
+The host checks `requestId` first. For compatibility, changing the entry
+under a retained request ID still returns `CORRELATION` at `requestId`.
+A new request ID with an already committed Start delivery ID returns
+`CONFLICT` at `/entry/deliveryId`, even when the message is identical.
+Neither rejection reserves the unused ID.
+
 `runs` without `page` still returns the complete inventory array. With `page`,
 the result is `{"runs":[...],"nextPage":...}`. Records in `ready.runs` and
 paged `runs` include the Start `requestId`. Put the previous `nextPage` or
