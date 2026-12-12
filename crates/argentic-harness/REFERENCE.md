@@ -362,7 +362,9 @@ or a closed block used as literal text can be removed along with its contents.
 Two identical tool exchanges trigger a reminder to change approach.
 Three consecutive batches of identical calls or identical errors can also
 trigger a reminder. Five identical call-and-result batches end the work
-with `toolLoop`. Submission corrections have their own budget.
+with `toolLoop`. Corrections returned by the submission controller have
+their own budget. A submission blocked by a pending plan still counts
+toward repetition because it never reaches that controller.
 
 The harness also recognizes cycles of two to four distinct batches of
 `read`, `list`, `glob`, `grep` and `skill`. The calls, normalized JSON

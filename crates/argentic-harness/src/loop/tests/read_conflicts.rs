@@ -145,6 +145,76 @@ async fn repeated_early_submissions_cannot_bypass_turn_or_loop_limits() {
 }
 
 #[tokio::test]
+async fn a_plan_blocked_submission_does_not_reset_the_failed_change_streak() {
+    let (dir, script, harness) = fixture(
+        (0..12).map(|i| {
+            vec![
+                call(&format!("first-{i}"), SUBMIT_RESULT, r#"{"results":{}}"#),
+                call(
+                    &format!("write-{i}"),
+                    "write",
+                    r#"{"path":"notes","content":"new"}"#,
+                ),
+                call(&format!("last-{i}"), SUBMIT_RESULT, r#"{"results":{}}"#),
+                finish(Finish::ToolCalls),
+            ]
+        }),
+        json!({"maxTurns":12}),
+    );
+    let (_, inbox) = mpsc::channel(1);
+    let report = harness
+        .with_plan(PlanMode::Auto)
+        .run(work(true), &(), inbox, CancellationToken::new())
+        .await;
+    assert!(
+        matches!(report.outcome, Err(Failure::ToolLoop)),
+        "{:?}",
+        report.outcome
+    );
+    assert_eq!(script.requests.lock().unwrap().len(), 5);
+    assert!(!dir.path().join("notes").exists());
+}
+
+#[tokio::test]
+async fn repeated_controller_corrections_still_use_the_work_contract() {
+    struct Check;
+    #[async_trait]
+    impl WorkPort for Check {
+        async fn decide(
+            &self,
+            proposal: Proposal<'_>,
+            _: Option<&str>,
+            _: &CancellationToken,
+        ) -> Result<Decision, Failure> {
+            let Proposal::Submit { turn, .. } = proposal else {
+                panic!("expected a submission")
+            };
+            Ok(if turn < 6 {
+                Decision::CorrectCheck("try again".into())
+            } else {
+                Decision::Accept
+            })
+        }
+    }
+
+    let (_dir, script, harness) = fixture(
+        (0..6).map(|i| {
+            vec![
+                call(&format!("submit-{i}"), SUBMIT_RESULT, r#"{"results":{}}"#),
+                finish(Finish::ToolCalls),
+            ]
+        }),
+        json!({"maxTurns":6}),
+    );
+    let (_, inbox) = mpsc::channel(1);
+    let report = harness
+        .run(work(true), &Check, inbox, CancellationToken::new())
+        .await;
+    assert!(report.outcome.unwrap().submission.is_some());
+    assert_eq!(script.requests.lock().unwrap().len(), 6);
+}
+
+#[tokio::test]
 async fn rereading_and_overwriting_in_one_reply_cannot_adopt_an_external_edit() {
     let read = r#"{"path":"notes"}"#;
     let (dir, _, harness) = fixture(

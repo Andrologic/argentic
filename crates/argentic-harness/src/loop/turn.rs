@@ -235,13 +235,17 @@ impl Instance<'_> {
                 continue;
             }
             let attempted = dispatched.attempted_calls;
-            if attempted > 0 {
+            if self.correction_start.is_some() {
+                // Only a controller correction has its own retry budget.
+                // A submission blocked by the plan never reached it.
+                self.repetition = Default::default();
+            } else if attempted > 0 {
                 let [Message::Assistant { calls, .. }, results @ ..] =
                     &work.messages[dispatched.response_index..]
                 else {
                     return Err(Failure::Port("Missing recorded tool exchange".into()));
                 };
-                // A skipped submission must not reset the repetition guard.
+                // Compare only calls attempted before a skipped suffix.
                 if self
                     .repetition
                     .observe(&calls[..attempted], &results[..attempted])?

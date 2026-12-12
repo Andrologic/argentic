@@ -2,7 +2,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 
 use serde_json::Value;
 
-use super::{Failure, Message, ToolCall, SUBMIT_RESULT};
+use super::{Failure, Message, ToolCall};
 
 const WARN_AT: u32 = 3;
 const WARN_EXCHANGE_AT: u32 = 2;
@@ -84,13 +84,6 @@ impl Repetition {
         calls: &[ToolCall],
         results: &[Message],
     ) -> Result<bool, Failure> {
-        // The submission controller has its own correction budget and can
-        // accept a later submission even if the arguments have not changed.
-        if calls.iter().any(|call| call.name == SUBMIT_RESULT) {
-            *self = Self::default();
-            return Ok(false);
-        }
-
         let mut batch = DefaultHasher::new();
         for call in calls {
             call.name.hash(&mut batch);
