@@ -291,6 +291,22 @@ diffèrent. Chaque harnais doit conserver la même empreinte de binaire.
 Si ces informations sont incomplètes, le script accepte un seul harnais
 par modèle dans un même relevé et refuse tout appariement pour ce modèle.
 
+Le tableau de consommation distingue les requêtes comptées (`turns`) des
+réponses HTTP 2xx et des requêtes dont les deux compteurs sont disponibles.
+Un essai réussi après un HTTP 503 conserve la tentative en échec. La
+colonne « Sans statut » compte les tentatives sans statut HTTP enregistré.
+Elle ne permet pas à elle seule d’attribuer un délai dépassé à la passerelle.
+
+Pour chaque sens, entrée ou sortie, `tokens` reste à `null` si une requête
+comptée n’a pas fourni son compteur. Dans ce cas, `observed_tokens` donne
+les sommes disponibles, avec `null` si aucune valeur n’a été observée.
+`incomplete_requests` indique les positions dans `requests` à partir de 1.
+Les requêtes avec `counted: false` ne contribuent ni aux sommes ni aux
+manques. Le résumé recalcule ces valeurs à partir des requêtes quand le
+relevé les conserve toutes. Pour les anciens relevés expurgés, il utilise
+les totaux disponibles par essai. Le signe ≥ indique un minimum observé.
+L’empreinte `usage_sha256` identifie le code de calcul du nouveau relevé.
+
 Le relais enregistre dans `requests[].response_model` le premier nom de
 modèle déclaré par une réponse HTTP 2xx hors trames d’erreur. Le résumé
 refuse deux noms distincts pour le même alias, même dans un seul flux

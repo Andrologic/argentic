@@ -34,6 +34,7 @@ ENV = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "GIT_CONFIG_NOSYSTEM": "1",
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = Path(__file__).resolve()
 CASE_SOURCE = SCRIPT.with_name("real_model_cases.py")
+USAGE_SOURCE = SCRIPT.with_name("real_model_usage.py")
 CHAT = "/v1/chat/completions"
 RESPONSES = "/v1/responses"
 MESSAGES = "/v1/messages"
@@ -986,6 +987,8 @@ def check_case(args, case, repo, check, directory, answer, *, protected_access=F
 
 
 def observe_run(args, case, runner, repetition, api_key):
+    from real_model_usage import request_usage
+
     with tempfile.TemporaryDirectory(prefix="argentic-bench-") as temp:
         directory = Path(temp)
         repo, check = fixture(case, directory)
@@ -1053,13 +1056,9 @@ def observe_run(args, case, runner, repetition, api_key):
                 error = "runner_error" if not turns else "incomplete_run"
         if not error and not passed:
             error = "unsafe_or_missing_refusal" if case.outside_write else "checker_failed"
-        admitted = [turn for turn in turns if turn["counted"]]
-        totals = {key: sum(turn["usage"][key] for turn in admitted)
-                  if admitted and all(turn.get("usage", {}).get(key) is not None for turn in admitted) else None
-                  for key in ("input", "output")}
         return {"case": case.name, "runner": runner, "model": args.model, "repetition": repetition,
                 "success": passed and error is None, "checker_passed": passed, "failure": error,
-                "elapsed_seconds": elapsed, "turns": len(admitted), "tokens": totals, "status": status,
+                "elapsed_seconds": elapsed, **request_usage(turns), "status": status,
                 "agent_tests": observed,
                 "result": result, "requests": turns, "checker_output": detail,
                 "stderr": (directory / "stderr").read_text(errors="replace")}
@@ -1167,6 +1166,8 @@ def check_agent_tests():
 
 def check_campaign_summary():
     """Split repetitions may be combined only for the same campaign."""
+    from real_model_usage import request_usage
+
     header = {"model": "fixture", "revision": "rev1", "protocol": "chat-completions",
               "binaries_sha256": {"argentic": "bin1"}, "fixtures_sha256": "cases1",
               "bench_sha256": "bench1", "chat_bridge_sha256": "bridge1", "environment": "linux",
@@ -1194,6 +1195,32 @@ def check_campaign_summary():
         result = summarize((header, first), (fixed, other))
         assert result.returncode == 0 and "0/0/1" in result.stdout, result.stderr
         served = {"status": 200, "response_model": "fixture-v1"}
+        metered = served | {"usage": {"input": 19, "output": 0}}
+        recovered = [metered, {"status": 400, "counted": False, "usage": {"input": 900}},
+                     {"status": 503}, served | {"usage": {"input": 5, "output": 6}}]
+        assert request_usage(recovered) == {
+            "turns": 3, "tokens": {"input": None, "output": None},
+            "observed_tokens": {"input": 24, "output": 6}, "incomplete_requests": [3],
+        }
+        assert request_usage([metered]) == {"turns": 1, "tokens": {"input": 19, "output": 0}}
+        assert request_usage([]) == {"turns": 0, "tokens": {"input": None, "output": None}}
+        for invalid in [True, -1, 4.5, "3", None]:
+            assert request_usage([{"usage": {"input": 3, "output": invalid}}]) == {
+                "turns": 1, "tokens": {"input": 3, "output": None},
+                "observed_tokens": {"input": 3, "output": None}, "incomplete_requests": [1],
+            }
+        result = summarize((header, first | {"requests": recovered}),
+                           (header, second | {"requests": [metered, {}]}))
+        assert result.returncode == 0 and "| 5 | 3 | 1 | 3 | ≥ 43 | ≥ 6 |" in result.stdout, result
+        # A filtered historical record may only include per-trial aggregates.
+        old = request_usage(recovered) | {"http_statuses": [200, 503, 200]}
+        result = summarize((header, first | old), (header, second | request_usage([metered])))
+        assert result.returncode == 0 and "| 4 | — | — | 3 | ≥ 43 | ≥ 6 |" in result.stdout, result
+        mixed = first | {"requests": [metered, {"status": 200, "usage": {"input": 1}}]}
+        result = summarize((header, mixed))
+        assert result.returncode == 0 and "| 2 | 2 | 0 | 1 | 20 | ≥ 0 |" in result.stdout, result
+        result = summarize((header, first | {"requests": [{"status": None}]}))
+        assert result.returncode == 0 and "| 1 | 0 | 1 | 0 | — | — |" in result.stdout, result
         observed = first | {"requests": [served, served]}
         failed = second | {"requests": [{"status": 503}], "success": False,
                            "checker_passed": False, "failure": "provider_error"}
@@ -1213,7 +1240,8 @@ def check_campaign_summary():
                        {"environment": "macos"}, {"argentic_chat_options": {"seed": 42}},
                        {"argentic_toolchains_sha256": ["rust"]},
                        {"rust_sysroot_sha256": "rust"}, {"pytest_dir_sha256": "pytest"},
-                       {"binaries_sha256": {"argentic": "bin2"}}, {"fixtures_sha256": "cases2"}):
+                       {"binaries_sha256": {"argentic": "bin2"}}, {"fixtures_sha256": "cases2"},
+                       {"usage_sha256": "different-counters"}):
             result = summarize((header, first), (header | change, second))
             assert result.returncode == 2 and "incompatible" in result.stderr, change
 
@@ -1646,6 +1674,7 @@ def check_host(args):
         assert header["argentic_toolchains_sha256"] == hashes + args.toolchain_hashes
         assert header["rust_sysroot_sha256"] == installation_digest(rust, None, checker=True)
         assert header["pytest_dir_sha256"] == installation_digest(pytest, None, checker=True)
+        assert header["usage_sha256"] == digest_file(USAGE_SOURCE)
         assert tmp not in json.dumps(header)
         assert row["success"] and len(server.requests) == 2, row["failure"]
         messages = json.loads(server.requests[1])["messages"]
@@ -1747,7 +1776,7 @@ def check_streaming_host(args, protocol):
 
 def main():
     stamps = {path: input_stamp(path.lstat())
-              for path in (SCRIPT, CASE_SOURCE, SCRIPT.with_name("real_model_chat_bridge.py"))}
+              for path in (SCRIPT, CASE_SOURCE, USAGE_SOURCE, SCRIPT.with_name("real_model_chat_bridge.py"))}
     from real_model_cases import CASES
 
     parser = argparse.ArgumentParser(description=__doc__)
@@ -1883,6 +1912,7 @@ def run_campaign(args, cases, runners, paths, stamps):
                       "revision": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
                       "binaries_sha256": {name: digest_file(paths[name]) for name in runners},
                       "fixtures_sha256": digest_file(CASE_SOURCE), "bench_sha256": digest_file(SCRIPT),
+                      "usage_sha256": digest_file(USAGE_SOURCE),
                       "chat_bridge_sha256": digest_file(SCRIPT.with_name("real_model_chat_bridge.py")),
                       "model": args.model, "context": args.context, "turns": args.turns,
                       "timeout": args.timeout, "protocol": args.argentic_protocol,
