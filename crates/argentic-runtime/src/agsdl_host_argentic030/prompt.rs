@@ -169,7 +169,7 @@ impl SystemPrompt<'_> {
         if self.shell {
             prompt.push_str("The shell runs Bash in a staged workspace. Use it for targeted repository commands and tests. Output is capped and only authorized changes can be published.\n");
             if self.config.system_prompt.is_none() {
-                prompt.push_str("Run requested checks after the last relevant edit. Read the results before submitting in a later turn. Report any check you could not run.\n");
+                prompt.push_str("Run requested checks after the last relevant edit. Prefer a direct command. Pipes can mask failures and the shell already keeps both ends of long logs. Inspect the result before submitting on a later turn. Report blocked checks.\n");
             }
             prompt.push_str("Use python3 for Python when installed.\n");
             if cfg!(target_os = "linux") {

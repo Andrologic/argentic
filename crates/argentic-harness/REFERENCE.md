@@ -482,8 +482,10 @@ failed change still counts toward `toolLoop`. A successful change can
 share a reply with a submission.
 
 When the shell is available, the built-in coding prompt asks the model to
-run requested checks after the last relevant edit and read the results before
-submitting in a later turn. This advice does not enforce a test result.
+run requested checks after the last relevant edit, then read the results
+before submitting in a later turn. The prompt recommends running a test
+command on its own. Piping it to an output filter can mask a test failure
+behind the filter's exit status. This advice does not enforce a test result.
 To require a successful command, use a qualified `completionCheck` in the
 work contract.
 
