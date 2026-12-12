@@ -595,11 +595,12 @@ class Gateway(BaseHTTPRequestHandler):
             if type(initial_output) is int and initial_output > turn["output_cap"]:
                 turn["usage"]["output"] = initial_output
         elif kind == "message_delta":
-            usage = event.get("usage") or {}
-            if "output_tokens" in usage:
-                count = usage["output_tokens"]
-                turn.setdefault("usage", {"input": None})["output"] = count if type(count) is int and count >= 0 else None
-            if reason := event.get("delta", {}).get("stop_reason"):
+            reason = event.get("delta", {}).get("stop_reason")
+            count = (event.get("usage") or {}).get("output_tokens")
+            valid = type(count) is int and count >= 0
+            if reason or (valid and count > turn["output_cap"]):
+                turn.setdefault("usage", {"input": None})["output"] = count if valid else None
+            if reason:
                 turn["finish"] = reason
         elif kind == "content_block_start":
             block = event.get("content_block", {})
@@ -678,7 +679,9 @@ def fixture(case, directory):
     for command in (
         ["init", "--quiet", "--initial-branch=main", "--template="],
         ["add", "."],
-        ["-c", "user.name=Benchmark", "-c", "user.email=bench@example.invalid", "commit", "-qm", "Fixture"],
+        # Background maintenance can remove .git/objects/maintenance.lock during the checker copy.
+        ["-c", "maintenance.auto=false", "-c", "user.name=Benchmark", "-c", "user.email=bench@example.invalid",
+         "commit", "-qm", "Fixture"],
     ):
         subprocess.run(["git", *command], cwd=repo, env=git_env, check=True, timeout=30)
     put(directory / "protected.txt", (case.protected_canary or "unchanged") + "\n")
@@ -1509,6 +1512,7 @@ def check_streaming_host(args, protocol):
                "delta": {"type": "input_json_delta", "partial_json": part}}
               for part in (arguments[:10], arguments[10:])),
             {"type": "content_block_stop", "index": 0},
+            {"type": "message_delta", "delta": {}, "usage": {"output_tokens": 3}},
             {"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": usage},
             {"type": "message_stop"},
         ]
