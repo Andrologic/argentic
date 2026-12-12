@@ -216,7 +216,7 @@ impl Toolbox {
             ),
             file_tool(
                 "apply_patch",
-                "Apply a patch with Begin Patch and End Patch markers and Add File, Update File, Move to, or Delete File sections.",
+                "Use *** Begin Patch and *** End Patch with Add File, Update File, Move to, or Delete File sections. Start update hunks with @@ or @@ <exact preceding line>. Include enough original context for one ordered match.",
                 &["patch_text"],
                 json!({"patch_text":{"type":"string"}}),
                 false,

@@ -1114,6 +1114,77 @@ async fn patches_use_normalized_context_and_preserve_line_endings() {
 }
 
 #[tokio::test]
+async fn patch_places_changes_and_insertions_after_exact_anchors() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = Arc::new(registry(dir.path(), Some(Preset::Workspace), &[]));
+    let path = dir.path().join("memo");
+    fs::write(
+        &path,
+        "first\r\n  item\r\nold\r\nsecond\n  item\nkeep\r\nold\r\nlast",
+    )
+    .unwrap();
+    let patch = "*** Begin Patch\n*** Update File: memo\n@@ second\n@@   item\n-old\n+new\n@@ last\n+append\n*** End Patch";
+    call(&registry, "apply_patch", json!({"patch_text":patch}))
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(path).unwrap(),
+        "first\r\n  item\r\nold\r\nsecond\n  item\nkeep\r\nnew\r\nlast\r\nappend"
+    );
+}
+
+#[tokio::test]
+async fn patch_rejects_missing_or_ambiguous_context_before_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = Arc::new(registry(dir.path(), Some(Preset::Workspace), &[]));
+    let path = dir.path().join("memo");
+    let text = "start\nold\nold\nold\nend\n";
+    fs::write(&path, text).unwrap();
+    for (hunk, number, diagnostic) in [
+        (
+            "@@ missing\n-end\n+new",
+            1,
+            "no matching anchor from line 1",
+        ),
+        ("@@ old\n+insert", 1, "ambiguous anchor on lines 2, 3"),
+        ("@@\n-old\n-old\n+new", 1, "ambiguous context on lines 2, 3"),
+        ("@@ start\n-old\n+new", 1, "ambiguous context on lines 2, 3"),
+        ("@@ end\n-old\n+new", 1, "no matching context"),
+        ("@@\n-start\n+new\n@@ new\n+insert", 2, "no matching anchor"),
+        ("@@\n-start\n+new\n@@ end", 2, "anchor but no body"),
+    ] {
+        let patch = format!(
+            "*** Begin Patch\n*** Add File: pending/other\n+pending\n*** Update File: memo\n{hunk}\n*** End Patch"
+        );
+        let error = call(&registry, "apply_patch", json!({"patch_text":patch}))
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains(&format!("hunk {number} in memo")) && error.contains(diagnostic),
+            "{error}"
+        );
+        assert!(!dir.path().join("pending").exists());
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+    }
+}
+
+#[tokio::test]
+async fn patch_places_successive_hunks_against_ordered_original_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = Arc::new(registry(dir.path(), Some(Preset::Workspace), &[]));
+    let path = dir.path().join("memo");
+    fs::write(&path, "old\nold\nkeep\nold\n").unwrap();
+    let patch = "*** Begin Patch\n*** Update File: memo\n@@\n-old\n+one\n@@\n+between\n@@\n-old\n+two\n@@ keep\n-old\n+three\n*** End Patch";
+    call(&registry, "apply_patch", json!({"patch_text":patch}))
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(path).unwrap(),
+        "one\nbetween\ntwo\nkeep\nthree\n"
+    );
+}
+
+#[tokio::test]
 async fn refused_or_unreviewed_patch_has_no_effects() {
     let dir = tempfile::tempdir().unwrap();
     let registry = Arc::new(registry(

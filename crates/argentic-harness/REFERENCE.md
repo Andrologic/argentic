@@ -465,6 +465,16 @@ match reports its line numbers. When exact matching finds nothing, a
 unique block of whole lines can match despite differences in edge spaces
 and tabs. Supply the intended indentation in `new_text`. Edits keep the
 file's line endings.
+
+An `apply_patch` update uses `@@` to separate hunks. To locate a hunk
+after a particular source line, write `@@ ` followed by that exact line,
+including its indentation. Consecutive anchors match in order. The anchors
+and the unchanged and removed lines of all hunks must have a single ordered
+placement in the original file. A pure insertion goes immediately after the
+last anchor or previous hunk, or at the start of the file. If a location
+is ambiguous, the error names the hunk and two candidate line numbers.
+Include more original context and retry the whole patch.
+
 Patch moves also require permission on the destination. Writes use per-file queues
 and atomic replacement. The Host revalidates every requested file action
 against the current policy after the tool acquires its locks, including

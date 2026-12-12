@@ -1,4 +1,48 @@
-use super::{parse_apply_patch, ParsedPatchOperation};
+use super::{
+    locate_hunks, parse_apply_patch, CancellationToken, ParsedPatchOperation, MAX_CONTEXT_SEARCH,
+};
+
+#[test]
+fn ordered_placements_agree_with_exhaustive_search() -> Result<(), String> {
+    let cancel = CancellationToken::new();
+    let patch = "*** Begin Patch\n*** Update File: memo\n@@ a\n-b\n-b\n@@\n-a\n*** End Patch";
+    let operations = parse_apply_patch(patch)?;
+    let [ParsedPatchOperation::Update { hunks, .. }] = operations.as_slice() else {
+        return Err("expected one update".into());
+    };
+    // Enumerate all anchors and non-overlapping hunks independently of
+    // the forward/reverse search. Include overlapping occurrences of b,b.
+    for bits in 0..256 {
+        let lines = std::array::from_fn::<_, 8, _>(|i| {
+            (if bits & (1 << i) == 0 { "a" } else { "b" }, "\n")
+        });
+        let mut placements = Vec::new();
+        for anchor in 0..lines.len() {
+            for first in anchor + 1..lines.len() - 1 {
+                for last in first + 2..lines.len() {
+                    if lines[anchor].0 == "a"
+                        && lines[first].0 == "b"
+                        && lines[first + 1].0 == "b"
+                        && lines[last].0 == "a"
+                    {
+                        placements.push(vec![first..first + 2, last..last + 1]);
+                    }
+                }
+            }
+        }
+        let mut budget = MAX_CONTEXT_SEARCH;
+        let result = locate_hunks("memo", &lines, hunks, &mut budget, &cancel);
+        match placements.as_slice() {
+            [] => assert!(
+                result.is_err_and(|e| e.contains("no matching")),
+                "{bits:08b}"
+            ),
+            [only] => assert_eq!(&result?, only, "{bits:08b}"),
+            _ => assert!(result.is_err_and(|e| e.contains("ambiguous")), "{bits:08b}"),
+        }
+    }
+    Ok(())
+}
 
 #[test]
 fn patch_round_trips_payload_lines_and_renames() -> Result<(), String> {

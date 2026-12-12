@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Argentic `apply_patch` now honors exact `@@` source anchors. It rejects
+  missing or ambiguous locations before publishing any part of the patch.
+  Add context to patches that relied on the first of several matches.
 - Embedded hosts can opt into [`Engine::recover_call_routes`](crates/argentic-runtime/HOST.md#recovering-an-entry-call-route-in-an-embedded-engine)
   at exclusive startup. A linear sequence of direct Calls can continue its
   normal route without repeating any Call. The final Call may have a
