@@ -637,6 +637,7 @@ async fn context_pressure_keeps_the_latest_parallel_reads_and_their_cursors() {
     };
     assert_eq!(calls.len(), 6);
     let events = trace.0.lock().unwrap();
+    let (mut original_bytes, mut preview_bytes) = (0, 0);
     for (index, message) in history[2..].iter().enumerate() {
         let Message::Tool { call_id, content } = message else {
             panic!("lost a result");
@@ -648,14 +649,20 @@ async fn context_pressure_keeps_the_latest_parallel_reads_and_their_cursors() {
         assert!(text.contains(&format!("start-{index}")));
         assert!(text.contains("[truncated]"));
         assert!(text.contains(&format!("end-{index}")));
-        let original: Value =
-            serde_json::from_str(events[index].split_once(' ').unwrap().1).unwrap();
+        let transmitted = events[index].split_once(' ').unwrap().1;
+        original_bytes += transmitted.len();
+        preview_bytes += content.len();
+        let original: Value = serde_json::from_str(transmitted).unwrap();
         assert!(original["next_cursor"].is_string());
         assert_eq!(page["next_cursor"], original["next_cursor"]);
     }
     assert_eq!(
         events[6],
         "compacted 0 messages and truncated 6 tool results"
+    );
+    println!(
+        "coding context: {} read cursors preserved, {original_bytes} tool JSON bytes, {preview_bytes} in history",
+        calls.len()
     );
 }
 

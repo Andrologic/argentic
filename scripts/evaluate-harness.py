@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run Argentic's local harness corpus and print one JSON record per case."""
 
+import argparse
 import json
 import os
 from pathlib import Path
@@ -32,7 +33,8 @@ def build(crate, target, flag):
 
 
 def measure(binary, case, *, ignored=False):
-    env = {**os.environ, "ARGENTIC_PERF_REPORT_ONLY": "1", "LC_ALL": "C"}
+    # A missing sandbox must not turn a skipped shell exercise into a pass.
+    env = {**os.environ, "ARGENTIC_PERF_REPORT_ONLY": "1", "ARGENTIC_REQUIRE_BWRAP": "1", "LC_ALL": "C"}
     with tempfile.TemporaryDirectory(prefix="argentic-evaluation-") as directory:
         metrics = Path(directory) / "metrics"
         command = [
@@ -69,12 +71,42 @@ def measure(binary, case, *, ignored=False):
                 "registry stop selection:",
                 "retired task receipts:",
                 "concurrent process launch:",
+                "coding context:",
             ))
         ],
     }), flush=True)
 
 
+def measure_coding(runtime, engine, harness, workspace):
+    """Run the same named checks in isolation and in the full local corpus."""
+    for case in (
+        "delegation_stops_consecutive_reads_before_the_last_parent_request",
+        "delegation_recognizes_the_last_child_attempt_after_a_retry",
+    ):
+        measure(runtime, RUNTIME_TESTS + "delegation::" + case)
+    measure(engine, "context_pressure_keeps_the_latest_parallel_reads_and_their_cursors")
+    for case in (
+        "r#loop::tests::cancelling_delegation_releases_the_parent_attempt_for_the_next_work",
+        "r#loop::tests::read_cycle::alternating_read_cycle_warns_once_and_stops_before_the_turn_limit",
+        "r#loop::tests::read_cycle::model_can_submit_immediately_after_the_warning",
+        "r#loop::tests::rereading_and_overwriting_in_one_reply_cannot_adopt_an_external_edit",
+        "tools::read_versions_tests::a_move_carries_the_source_version_and_tracks_the_vacated_path",
+    ):
+        measure(harness, case)
+    for case in (
+        "patch_places_changes_and_insertions_after_exact_anchors",
+        "patch_rejects_missing_or_ambiguous_context_before_publication",
+        "large_build_logs_keep_both_final_diagnostics_without_changing_check_capture",
+        "context_pressure_keeps_the_first_and_last_diagnostics_of_each_shell_stream",
+    ):
+        measure(workspace, case)
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--coding-only", action="store_true",
+                        help="Measure file edits, tool context, repeated reads and delegation only")
+    args = parser.parse_args()
     if platform.system() != "Linux":
         raise SystemExit("Local measurements require Linux and GNU time at /usr/bin/time.")
     print(json.dumps({
@@ -86,11 +118,18 @@ def main():
             ["git", "status", "--porcelain"], cwd=ROOT, text=True,
         ).strip()),
         "provider": "synthetic loopback",
+        "suite": "coding" if args.coding_only else "full",
         "model_token_measurements": None,
         "staging_files": int(os.environ.get("ARGENTIC_BENCH_FILES", 20_000)),
         "staging_bytes_per_file": int(os.environ.get("ARGENTIC_BENCH_FILE_SIZE", 10_000)),
     }), flush=True)
     runtime = build("argentic-runtime", "argentic_runtime", ["--lib"])
+    engine = build("argentic-harness", "engine", ["--test", "engine"])
+    harness = build("argentic-harness", "argentic_harness", ["--lib"])
+    workspace = build("argentic-harness", "workspace_tools", ["--test", "workspace_tools"])
+    measure_coding(runtime, engine, harness, workspace)
+    if args.coding_only:
+        return
     measure(runtime, "tasks::recovery_tests::cleanup_attachment_closes_before_parent_join_completes")
     measure(runtime, "tasks::recovery_tests::stop_selection_after_retiring_many_streams")
     measure(runtime, "tasks::recovery_tests::retired_request_receipts_scale_without_reopening_ids")
@@ -138,11 +177,9 @@ def main():
         "agent_mcp_stops_discovery_when_the_combined_catalogue_is_too_large",
     ):
         measure(runtime, RUNTIME_TESTS + case)
-    engine = build("argentic-harness", "engine", ["--test", "engine"])
     measure(engine, "starting_work_rejects_an_oversized_current_reference")
     measure(engine, "history_limit_includes_admitted_steering_before_delivery")
     measure(engine, "scripted_turn_overhead", ignored=True)
-    harness = build("argentic-harness", "argentic_harness", ["--lib"])
     measure(harness, "providers::http::tests::initial_pool_matches_the_requests_and_the_other_pool_is_lazy")
     measure(harness, "providers::request_budget_tests::simultaneous_works_share_the_run_limit_without_spending_rejected_attempts")
     measure(harness, "tools::mutation::tests::directory_sync_failure_keeps_publication_intent_open")

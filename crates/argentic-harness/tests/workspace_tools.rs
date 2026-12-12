@@ -1361,6 +1361,10 @@ exit 7"#;
     assert!(text.contains("stdout:\nbuild-start\n"));
     assert!(text.contains("build-end\nstderr:\ntest-start\n"));
     assert!(text.ends_with("test-end"));
+    println!(
+        "coding context: all four stream endpoints in {} tool JSON bytes, 8192-token window",
+        content.len()
+    );
 }
 
 #[cfg(any(

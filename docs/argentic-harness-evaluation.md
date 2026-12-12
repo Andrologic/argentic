@@ -7,6 +7,25 @@ processus de test hors compilation et son pic de mémoire résidente. Les
 serveurs HTTP et MCP de ces scénarios écoutent uniquement sur la boucle
 locale. Les réponses et identifiants sont synthétiques.
 
+### Exercices de modification du code
+
+Avec Bubblewrap installé, la commande suivante isole les exercices de
+lecture, de modification et de délégation du corpus complet.
+
+```bash
+RUSTUP_TOOLCHAIN=1.97.1 python3 scripts/evaluate-harness.py --coding-only
+```
+
+Le relevé JSONL identifie la révision, l’état du dépôt et la suite choisie.
+Un filtre de test périmé ou l’absence de Bubblewrap provoque un échec.
+Les exercices vérifient les emplacements de patch, les modifications
+concurrentes, les cycles de lecture, la réservation d’une requête pour le
+parent et les deux flux d’une commande. Les lignes `coding context` donnent
+la taille du JSON conservé dans l’historique après compactage. Le scénario
+de lecture compare aussi cette taille à celle des six résultats initiaux
+et exige que chaque curseur reste identique. Ces octets excluent le reste
+de la requête et ne mesurent pas la consommation en jetons d’un modèle.
+
 ## Relevé de référence
 
 Le relevé porte sur le moteur au commit `e10bf9c` et les fixtures de ce
