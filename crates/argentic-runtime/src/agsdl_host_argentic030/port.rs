@@ -113,6 +113,11 @@ struct UsageQueue {
     next_sequence: i64,
 }
 
+enum UsageEntry {
+    Provider(ProviderUsage),
+    Work(WorkUsage),
+}
+
 pub(super) struct UsageJournal {
     entries: std::sync::Mutex<UsageQueue>,
     attempt: Arc<FlowWorkAttempt030>,
@@ -127,9 +132,10 @@ impl UsageJournal {
 
     fn channel(
         attempt: FlowWorkAttempt030,
-        capacity: usize,
+        provider_capacity: usize,
     ) -> (Self, mpsc::Receiver<PendingUsage>) {
-        let (send, receive) = mpsc::channel(capacity);
+        // Keep one extra slot for the final work total, even if the writer is blocked.
+        let (send, receive) = mpsc::channel(provider_capacity + 1);
         (
             Self {
                 entries: std::sync::Mutex::new(UsageQueue {
@@ -143,36 +149,52 @@ impl UsageJournal {
     }
 
     pub(super) fn provider(&self, usage: ProviderUsage) {
-        self.record(json!({"v": 1, "kind": "argentic.providerUsage", "usage": usage}));
+        self.record(UsageEntry::Provider(usage));
     }
 
     pub(super) fn work(&self, usage: WorkUsage) {
-        self.record(json!({"v": 1, "kind": "argentic.workUsage", "usage": usage}));
+        self.record(UsageEntry::Work(usage));
     }
 
-    fn record(&self, entry: Value) {
+    fn record(&self, event: UsageEntry) {
+        let final_row = matches!(event, UsageEntry::Work(_));
+        let entry = match event {
+            UsageEntry::Provider(usage) => {
+                json!({"v":1, "kind":"argentic.providerUsage", "usage":usage})
+            }
+            UsageEntry::Work(usage) => json!({"v":1, "kind":"argentic.workUsage", "usage":usage}),
+        };
         let mut entries = self
             .entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Reserve the ordinal before enqueue so a full queue leaves a visible gap.
-        let mut entry = PendingUsage {
+        let entry = PendingUsage {
             entry,
             sequence: entries.next_sequence,
             attempt: self.attempt.clone(),
             failure: Some("writerStopped"),
         };
         entries.next_sequence += 1;
-        if let Some(send) = entries.sender.as_ref() {
-            match send.try_send(entry) {
-                Ok(()) => {}
-                Err(mpsc::error::TrySendError::Full(mut entry)) => {
-                    entry.failure = Some("queueFull");
-                }
-                Err(mpsc::error::TrySendError::Closed(_)) => {}
+        // All producers share this lock. Only the receiver can increase capacity
+        // between this check and the nonblocking send.
+        let rejected = match entries.sender.as_ref() {
+            None => Some((entry, "queueClosed")),
+            Some(send) if !final_row && send.capacity() <= 1 && !send.is_closed() => {
+                Some((entry, "queueFull"))
             }
-        } else {
-            entry.failure = Some("queueClosed");
+            Some(send) => send.try_send(entry).err().map(|error| match error {
+                mpsc::error::TrySendError::Full(entry) => (entry, "queueFull"),
+                mpsc::error::TrySendError::Closed(entry) => (entry, "writerStopped"),
+            }),
+        };
+        if final_row {
+            entries.sender.take();
+        }
+        // A dropped entry reports to stderr. Keep that I/O outside the queue lock.
+        drop(entries);
+        if let Some((mut entry, reason)) = rejected {
+            entry.failure = Some(reason);
         }
     }
 
@@ -717,6 +739,27 @@ pub(super) fn reference_text<'a>(
 #[cfg(test)]
 mod usage_tests {
     use super::*;
+    use argentic_harness::r#loop::{RequestKind, RequestMeasurement};
+
+    fn provider_usage() -> ProviderUsage {
+        RequestMeasurement::new(1, RequestKind::Turn, 128).complete(&Default::default(), 17, None)
+    }
+
+    fn work_usage() -> WorkUsage {
+        WorkUsage {
+            charged_tokens: 34,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            remaining_tokens: 66,
+            wire_attempts: 2,
+            remaining_requests: 0,
+            remaining_turns: 1,
+            run_charged_tokens: Some(34),
+            run_wire_attempts: Some(2),
+            run_remaining_requests: Some(10),
+            failure: Some("cancelled"),
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn stop_caps_a_blocked_flush_even_when_requested_during_drain() {
@@ -745,18 +788,18 @@ mod usage_tests {
     fn a_full_queue_leaves_a_gap_in_the_retained_sequence() {
         let attempt = FlowWorkAttempt030::registry_fixture030("full");
         let (journal, mut receiver) = UsageJournal::channel(attempt, 1);
-        journal.record(json!("first"));
-        journal.record(json!("rejected"));
+        journal.provider(provider_usage());
+        journal.provider(provider_usage());
         let mut first = receiver.try_recv().unwrap();
         first.failure = None;
-        journal.record(json!("last"));
+        journal.provider(provider_usage());
         let mut last = receiver.try_recv().unwrap();
         last.failure = None;
         assert_eq!((first.sequence, last.sequence), (0, 2));
     }
 
     #[tokio::test]
-    async fn usage_survives_brief_pool_contention_at_work_end() {
+    async fn work_usage_survives_a_full_queue_and_brief_pool_contention() {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(1)
             .connect("sqlite::memory:")
@@ -764,18 +807,32 @@ mod usage_tests {
             .unwrap();
         let mut held = pool.acquire().await.unwrap();
         sqlx::query(
-            "CREATE TABLE engine_argentic_usage (
-            system_id, invocation_id, activation_id, attempt_id, sequence, entry_json)",
+            "CREATE TABLE engine_flow030_work_admissions (
+                system_id TEXT, invocation_id TEXT, activation_id TEXT,
+                PRIMARY KEY(system_id, invocation_id, activation_id))",
         )
         .execute(&mut *held)
         .await
         .unwrap();
         let attempt = FlowWorkAttempt030::registry_fixture030("busy");
-        let (journal, receive) = UsageJournal::channel(attempt, 2);
+        sqlx::query("INSERT INTO engine_flow030_work_admissions VALUES(?,?,?)")
+            .bind(&attempt.identity().system_start_id)
+            .bind(&attempt.identity().flow_invocation_id)
+            .bind(&attempt.work().activation_id)
+            .execute(&mut *held)
+            .await
+            .unwrap();
+        sqlx::query(crate::sqlite::ARGENTIC_USAGE_SCHEMA)
+            .execute(&mut *held)
+            .await
+            .unwrap();
+        let (journal, receive) = UsageJournal::channel(attempt, 1);
+        let provider = provider_usage();
+        journal.provider(provider);
+        journal.provider(provider);
+        journal.work(work_usage());
         let writer = AbortOnDropHandle::new(tokio::spawn(write_usage(pool.clone(), receive)));
         tokio::time::pause();
-        journal.record(json!("provider"));
-        journal.record(json!("work"));
         let drain = tokio::spawn(async move {
             journal
                 .finish(
@@ -801,8 +858,14 @@ mod usage_tests {
         assert_eq!(
             rows,
             [
-                (0, json!("provider").to_string()),
-                (1, json!("work").to_string())
+                (
+                    0,
+                    json!({"v":1,"kind":"argentic.providerUsage","usage":provider}).to_string()
+                ),
+                (
+                    2,
+                    json!({"v":1,"kind":"argentic.workUsage","usage":work_usage()}).to_string()
+                )
             ]
         );
     }
