@@ -244,6 +244,13 @@ impl Instance<'_> {
             // batches if they can fit, then give surviving pages as much
             // space as possible after any older exchanges have been dropped.
             let mut bytes = preview::bytes(&work.messages, &eligible, preview::MIN);
+            let savings = if estimated_input_tokens(bytes, fixed_bytes) as u64 > target {
+                let savings = preview::minimum_savings(&work.messages, &eligible);
+                bytes = history_bytes(&work.messages) - savings.values().sum::<usize>();
+                savings
+            } else {
+                Default::default()
+            };
             let mut shifted = 0;
             for range in &eligible {
                 if estimated_input_tokens(bytes, fixed_bytes) as u64 <= target {
@@ -255,7 +262,8 @@ impl Instance<'_> {
                 let mut cut = range.end;
                 for index in range.clone() {
                     let message = &work.messages[index];
-                    bytes -= message_bytes(message) - preview::saving(message, preview::MIN);
+                    bytes -= message_bytes(message)
+                        - savings.get(&(index + shifted)).copied().unwrap_or_default();
                     let boundary = index + 1 == range.end
                         || (matches!(message, Message::Assistant { .. } | Message::Tool { .. })
                             && !matches!(work.messages[index + 1], Message::Tool { .. }));
@@ -686,12 +694,17 @@ fn paired(messages: &[Message]) -> bool {
     true
 }
 
+const OMITTED: &str = "\n[truncated]";
+
+fn retained_prefix(text: &str, budget: usize) -> usize {
+    text.floor_char_boundary(budget - OMITTED.len())
+}
+
 fn truncate(text: &mut String, budget: usize) -> bool {
-    const OMITTED: &str = "\n[truncated]";
     if text.len() <= budget {
         return false;
     }
-    text.truncate(text.floor_char_boundary(budget - OMITTED.len()));
+    text.truncate(retained_prefix(text, budget));
     text.push_str(OMITTED);
     text.shrink_to_fit();
     true

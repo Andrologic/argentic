@@ -3,15 +3,38 @@
 
 use super::{estimated_input_tokens, history_bytes, truncate, Message, Range};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 
 pub(super) const DEFAULT: usize = 4096;
 pub(super) const MIN: usize = 512;
 
-pub(super) fn saving(message: &Message, limit: usize) -> usize {
+fn saving(message: &Message, limit: usize) -> usize {
     match message {
         Message::Tool { content, .. } => content.len().saturating_sub(limit),
         _ => 0,
     }
+}
+
+// Only needed when the cheap upper bound would force an omission. Index
+// savings by the original position, so a cut never needs another JSON parse.
+pub(super) fn minimum_savings(
+    messages: &[Message],
+    ranges: &[Range<usize>],
+) -> HashMap<usize, usize> {
+    let mut savings = HashMap::new();
+    for index in ranges.iter().cloned().flatten() {
+        let Message::Tool { content, .. } = &messages[index] else {
+            continue;
+        };
+        if content.len() > MIN {
+            let size = envelope(content, MIN).map_or_else(
+                || super::retained_prefix(content, MIN) + super::OMITTED.len(),
+                |preview| preview.len(),
+            );
+            savings.insert(index, content.len() - size);
+        }
+    }
+    savings
 }
 
 pub(super) fn bytes(messages: &[Message], ranges: &[Range<usize>], limit: usize) -> usize {

@@ -909,6 +909,34 @@ async fn midstream_context_recovery_charges_reported_usage() {
 }
 
 #[tokio::test]
+async fn context_pressure_measures_escaped_pages_before_omitting_an_exchange() {
+    let (_dir, script, harness) = fixture([vec![finish(Finish::Stop)]], json!({}));
+    let mut work = work(false);
+    let page = json!({"text":"123456789\t".repeat(1000), "next_cursor":null}).to_string();
+    add_tool_result(&mut work, "page", page.clone());
+    // The preview fits in the remaining 400 bytes once the escaped text
+    // is serialized, even though its upper bound is 512.
+    let fixed = Harness::base_tool_bytes(&harness.registry, PlanMode::Off, false);
+    let input =
+        compaction::estimated_input_tokens(history_bytes(&work.messages) - page.len() + 400, fixed);
+    let (_, inbox) = mpsc::channel(1);
+    let report = harness
+        .with_context_window(Some(input as u32 + 1))
+        .run(work, &(), inbox, CancellationToken::new())
+        .await;
+    assert!(report.outcome.is_ok(), "{:?}", report.outcome);
+    let requests = script.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let Some(Message::Tool { call_id, content }) = requests[0].messages.last() else {
+        panic!("lost a page that fits in the context");
+    };
+    assert_eq!(call_id, "page");
+    assert!(content.len() <= 400 && content.contains("[truncated]"));
+    let page = serde_json::from_str::<Value>(content).unwrap();
+    assert!(page["text"].as_str().unwrap().ends_with("789\t"));
+}
+
+#[tokio::test]
 async fn context_pressure_preserves_a_recent_page_after_dropping_an_oversized_turn() {
     let (_, script, harness) = fixture([vec![finish(Finish::Stop)]], json!({}));
     let mut work = work(false);
