@@ -211,6 +211,16 @@ l’en-tête. Les commandes exécutées dans le shell peuvent en revanche affich
 ces chemins dans les sorties transmises au modèle. Le résumé refuse de
 regrouper des profils différents.
 
+Les champs `rust_sysroot_sha256` et `pytest_dir_sha256` identifient les
+répertoires fournis aux vérificateurs, avec `null` en l’absence de montage.
+Le calcul inclut les contenus, les modes et les liens internes relatifs.
+Il exclut le chemin de la racine sur l’hôte, car les vérificateurs voient
+toujours `/rust` et `/pytest`. Utiliser des répertoires dédiés sans liens
+symboliques absolus ou externes. Les liens physiques sont acceptés.
+Ces empreintes ne couvrent pas les paquets système. Sans installation
+Rust, le banc ignore les cas qui en dépendent. Si le montage Python ne
+fournit pas pytest, le vérificateur peut utiliser la version du système.
+
 Le banc calcule les empreintes au démarrage. Avant et après chaque essai,
 il contrôle les métadonnées des installations déclarées, des binaires et des
 trois scripts mesurés. Une modification détectée ou un fichier devenu

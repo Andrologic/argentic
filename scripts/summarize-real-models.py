@@ -55,7 +55,8 @@ def campaign_identity(header, runner, source):
                 "chat_bridge_sha256", "context", "turns", "timeout", "output_tokens",
                 "upstream_kind", "relay_mode")
     # An explicit null records a disabled option. A missing key says nothing.
-    options = ("reasoning_effort", "reasoning_replay", "argentic_chat_options")
+    options = ("reasoning_effort", "reasoning_replay", "argentic_chat_options",
+               "rust_sysroot_sha256", "pytest_dir_sha256")
     if (binary and (settings.get("environment") or settings.get("platform"))
             and all(settings.get(key) for key in required)
             and all(key in settings for key in options)):
