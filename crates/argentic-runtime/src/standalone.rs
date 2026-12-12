@@ -3111,7 +3111,7 @@ mod tests {
                     &api::synthetic_codex_observation(),
                 );
                 if self.id == "argentic" {
-                    observed.version = "0.1.0".into();
+                    observed.version = argentic_harness::VERSION.into();
                     observed.evidence = json!({"kind":"routing-test"});
                     for capability in &mut observed.capabilities {
                         capability["evidenceJson"] = json!(observed.evidence.to_string());

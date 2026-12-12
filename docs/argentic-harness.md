@@ -120,7 +120,7 @@ crates/argentic-runtime/src/
   engine/agent_mcp.rs      Sessions MCP stdio et Streamable HTTP, inventaire et appels.
   standalone/              Hôte autonome et protocole JSON sur stdio.
 crates/argentic-core/assets/harnesses/argentic/module.json
-                            Module Argentic 1.2.0 pour AgSDL 0.4.0.
+                            Module Argentic 1.3.0 pour AgSDL 0.4.0.
 ```
 
 La boucle fournit `plan` et `delegate`. L’adaptateur fournit `skill` et, en
@@ -461,7 +461,7 @@ l’enfant avant de confirmer la fin physique. La lecture seule évite toute
 publication de changements ou copie du workspace.
 [AgSDL 0.4.0, règles des hôtes](https://github.com/Andrologic/AgSDL/blob/v0.4.0/spec/agents.md#rules-for-hosts) et [arrêt d’un travail](https://github.com/Andrologic/AgSDL/blob/v0.4.0/spec/flow.md)
 
-Le module 1.2.0 du Host déclare `plan`, `planFirst.auto`, `planFirst.ask` et
+Lors de ce lot, le module 1.2.0 de l’hôte a déclaré `plan`, `planFirst.auto`, `planFirst.ask` et
 `reviewer.model` comme `native`. Les trois effets de `delegate` sont
 appliqués par le harnais. Le lot reprend le principe des trois verdicts de
 Hermes Agent et l’objectif d’isolation d’oh-my-pi en Rust, sans reprendre

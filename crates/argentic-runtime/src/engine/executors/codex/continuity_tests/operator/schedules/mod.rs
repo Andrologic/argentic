@@ -275,12 +275,14 @@ async fn operator_schedule_stop_between_start_selection_and_claim() {
         ),
     ];
     // Compose and join run inside the reducer and never emit a Start. Check
-    // both editions so new step types and call variants require a schedule.
-    for schema in [
-        include_str!("../../../../../../../../argentic-core/assets/schema/agsdl-030.schema.json"),
-        include_str!("../../../../../../../../argentic-core/assets/schema/agsdl.schema.json"),
-    ] {
+    // all published editions so new step types and call variants require a schedule.
+    for contract in argentic_core::SUPPORTED_CONTRACTS {
+        if *contract == argentic_core::RUN_INPUT_PROTOTYPE {
+            continue;
+        }
+        let schema = argentic_core::document_schema_json(contract).unwrap();
         let schema: Value = serde_json::from_str(schema).unwrap();
+        assert_eq!(schema["properties"]["contract"]["const"], *contract);
         let defs = &schema["$defs"];
         let mut kinds = std::collections::BTreeSet::new();
         for kind in defs["step"]["properties"]["type"]["enum"]

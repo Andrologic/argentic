@@ -4,6 +4,11 @@ Pure AgSDL 0.3.0 through 0.5.0 calculations and flow types. This crate has no st
 process execution, application or Tauri dependency. It embeds the descriptive
 harness modules and preserves the integrated exact JSON codec.
 
+`VERSION` reports the linked crate version. Use `document_schema_json` for
+the embedded schema bytes of a published document edition, or
+`harness_module` for a bundled adapter manifest. The experimental input
+contract derives its schema in memory and has no separate schema file.
+
 `calculation::{compile, work, route}` take encoded JSON and return encoded results
 or `calculation::Failure`. Their numeric conversion argument belongs to the
 native boundary; authored number lexemes bypass that conversion. Native hosts

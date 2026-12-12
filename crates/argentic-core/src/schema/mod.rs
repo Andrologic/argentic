@@ -64,6 +64,8 @@ fn refuse<T>(message: impl Into<String>) -> Result<T, SchemaError> {
 
 pub(crate) const DOCUMENT_SCHEMA_JSON: &str =
     include_str!("../../assets/schema/agsdl-030.schema.json");
+pub(crate) const DOCUMENT_040_SCHEMA_JSON: &str =
+    include_str!("../../assets/schema/agsdl.schema.json");
 pub(crate) const MODULE_SCHEMA_JSON: &str =
     include_str!("../../assets/schema/harness-module-030.schema.json");
 
@@ -750,10 +752,7 @@ fn edition_schema(
         (true, false) => {
             static CELL: OnceLock<Result<SchemaChecker, SchemaError>> = OnceLock::new();
             pinned(&CELL, || {
-                parse_pinned(
-                    "agsdl-040.schema.json",
-                    include_str!("../../assets/schema/agsdl.schema.json"),
-                )
+                parse_pinned("agsdl-040.schema.json", DOCUMENT_040_SCHEMA_JSON)
             })
         }
         (true, true) => {
@@ -768,7 +767,8 @@ fn edition_schema(
     }
 }
 
-const RUN_INPUT_SCHEMA_JSON: &str = include_str!("../../assets/schema/agsdl-050.schema.json");
+pub(crate) const RUN_INPUT_SCHEMA_JSON: &str =
+    include_str!("../../assets/schema/agsdl-050.schema.json");
 
 fn run_input_prototype_schema() -> Result<Value, SchemaError> {
     let mut schema: serde_json::Value =

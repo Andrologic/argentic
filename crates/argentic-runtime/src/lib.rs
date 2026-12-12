@@ -1,5 +1,8 @@
 //! Owned AgSDL runtime.
 #![deny(clippy::undocumented_unsafe_blocks)]
+/// Version of the linked `argentic-runtime` crate.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 mod native_numbers;
 
 /// Native calculations preserve the integrated codec's scalar conversions.

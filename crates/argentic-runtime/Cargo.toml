@@ -1,7 +1,8 @@
 [package]
 name = "argentic-runtime"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
+repository = "https://github.com/Andrologic/argentic"
 license = "AGPL-3.0-or-later"
 description = "Owned AgSDL execution with embedded SQLite"
 
@@ -14,8 +15,8 @@ agsdl-content-qa = []
 [dependencies]
 axum = "0.8"
 tempfile = "3"
-argentic-harness = { version = "0.1.0", path = "../argentic-harness" }
-argentic-core = { version = "0.1.0", path = "../argentic-core", features = ["schema"] }
+argentic-harness = { version = "0.2.0", path = "../argentic-harness" }
+argentic-core = { version = "0.2.0", path = "../argentic-core", features = ["schema"] }
 serde_json = { version = "1", features = ["raw_value", "arbitrary_precision"] }
 schemars = "0.8"
 jsonschema = { version = "0.46", default-features = false, features = ["arbitrary-precision"] }
