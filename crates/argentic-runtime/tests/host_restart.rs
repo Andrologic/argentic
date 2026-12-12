@@ -94,13 +94,15 @@ impl Process {
     }
 
     async fn approval(&mut self, scope: &Value, previous: Option<&Value>) -> Value {
+        let mut pages = 0;
+        let mut last_count = 0;
         timeout(Duration::from_secs(10), async {
             loop {
                 let page = self.result(json!({"op":"humans", "scope":scope})).await;
-                if let Some(request) = page["requests"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
+                let requests = page["requests"].as_array().unwrap();
+                pages += 1;
+                last_count = requests.len();
+                if let Some(request) = requests.iter()
                     .find(|r| r["status"] == "open" && previous != Some(&r["id"]))
                 {
                     return request.clone();
@@ -109,7 +111,9 @@ impl Process {
             }
         })
         .await
-        .expect("Native approval did not open")
+        .unwrap_or_else(|_| {
+            panic!("Native approval did not open after {pages} replies, {last_count} requests on the last page")
+        })
     }
 }
 
@@ -191,6 +195,7 @@ async fn stage_pending_tick(database: &Path, identity: &Value) -> String {
     .await
     .unwrap();
     if let Some(ticket) = pending {
+        db.close().await.unwrap();
         return ticket;
     }
     let (epoch, revision, head, now): (String, String, String, String) =
@@ -820,8 +825,13 @@ async fn incompatible_argentic_history_interrupts_before_owner_transfer() {
         let mut before = Process::open(root, POLICY, true).await;
         let (identity, scope) = start(&mut before).await;
         submit(server.next().await, "First result");
-        submit(server.next().await, "Middle result");
-        let request = before.approval(&scope, None).await;
+        let middle = server.next_for("middle work").await;
+        assert!(middle.body["messages"].to_string().contains("Middle mission"), "{case}");
+        submit(middle, "Middle result");
+        let request = tokio::select! {
+            _ = server.receive() => panic!("{case}: unexpected provider request before approval"),
+            request = before.approval(&scope, None) => request,
+        };
         before.child.kill().await.unwrap();
 
         if let Some(sql) = mutation {
