@@ -129,8 +129,11 @@ relance.
 Le relais interrompt la lecture à l’échéance de l’essai, même si le
 fournisseur continue à envoyer des fragments de ligne. Il cesse de lire
 après la ligne vide qui termine le dernier événement SSE, sans attendre
-la fermeture de la connexion. En Chat Completions, il attend `[DONE]`
-car le compteur d’usage peut arriver après `finish_reason`. L’arrêt du processus
+la fermeture de la connexion. Une erreur terminale du fournisseur, y
+compris `response.failed` en Responses, clôt le flux même si le serveur
+maintient la connexion ouverte. Pour une réponse Chat Completions normale,
+le relais attend `[DONE]` car le compteur d’usage peut arriver après
+`finish_reason`. L’arrêt du processus
 et du relais peut prolonger la durée totale. Un HTTP 200 sans réponse
 complète ne suffit pas à valider l’essai.
 
