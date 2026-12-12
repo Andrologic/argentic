@@ -2,7 +2,7 @@
 """Compare Argentic and Codex against one loaded local model. Emit JSONL."""
 
 import argparse
-from contextlib import contextmanager, closing
+from contextlib import ExitStack, contextmanager, closing, suppress
 from hashlib import file_digest, sha256
 from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -212,6 +212,29 @@ class Gateway(BaseHTTPRequestHandler):
                 turn["unmetered_output"] = True
                 self.stop_run("unmetered_output")
 
+    @contextmanager
+    def upstream_attempt(self, turn, body, remaining):
+        started = time.monotonic()
+        if turn is not None:
+            turn["request_bytes"] = len(body)
+            turn["started_ms"] = round((started - self.server.started) * 1000)
+        try:
+            with closing(HTTPConnection("127.0.0.1", self.server.port, timeout=remaining)) as upstream:
+                yield upstream, started
+        finally:
+            finished = time.monotonic()
+            if turn is not None:
+                turn["elapsed_ms"] = round((finished - started) * 1000)
+                if finished >= self.server.deadline and self.server.failure in (None, "unmetered_output"):
+                    self.stop_run("timeout")
+
+    def end_response(self, upstream):
+        # A socket timeout bounds inactivity only. An unfinished upstream
+        # line or a stalled client write can otherwise hold turn_lock.
+        for peer in (upstream, self.connection):
+            with suppress(OSError):
+                peer.shutdown(socket.SHUT_RDWR)
+
     def forward(self, body=None, turn_config=None, custom=None):
         path = turn_config["path"] if turn_config else self.path
         key = self.server.api_key
@@ -226,6 +249,11 @@ class Gateway(BaseHTTPRequestHandler):
         # Keep the retry policy of translated runs. In pass-through, each
         # incoming request makes one upstream attempt.
         for retry in range(2 if translated else 1):
+            remaining = self.server.deadline - time.monotonic()
+            if remaining <= 0:
+                if turn_config is not None and not self.server.stopped.is_set():
+                    self.stop_run("timeout")
+                return
             if turn_config is not None:
                 if self.server.stopped.is_set():
                     self.send_error(400, "Benchmark run stopped")
@@ -239,14 +267,19 @@ class Gateway(BaseHTTPRequestHandler):
                 self.server.admitted += 1
             else:
                 turn = None
-            remaining = self.server.deadline - time.monotonic()
-            if remaining <= 0:
-                return
-            with closing(HTTPConnection("127.0.0.1", self.server.port, timeout=remaining)) as upstream:
+            with self.upstream_attempt(turn, body, remaining) as (upstream, started), ExitStack() as cleanup:
                 try:
                     upstream.request(self.command, path, body, headers)
+                    # getresponse() can detach the socket from HTTPConnection.
+                    timer = threading.Timer(max(0, self.server.deadline - time.monotonic()),
+                                            self.end_response, (upstream.sock,))
+                    timer.start()
+                    cleanup.callback(timer.cancel)
                     response = upstream.getresponse()
+                    cleanup.callback(response.close)
                 except (OSError, HTTPException) as error:
+                    if time.monotonic() >= self.server.deadline:
+                        return  # The timer may have closed both sides.
                     if turn is not None:
                         detail = self.redact(str(error).encode(), key).decode()
                         turn.update(status=502, provider_error=detail)
@@ -259,6 +292,7 @@ class Gateway(BaseHTTPRequestHandler):
                     mime = self.redact(mime.encode("latin-1"), key).decode("latin-1")
                 if turn is not None:
                     turn["status"] = response.status
+                    turn["headers_ms"] = round((time.monotonic() - started) * 1000)
                 try:
                     if response.status >= 400:
                         payload = self.redact(response.read(8 * 1024 * 1024), key)
@@ -284,11 +318,14 @@ class Gateway(BaseHTTPRequestHandler):
                     self.send_header("Content-Type", mime)
                     self.end_headers()
                     if "text/event-stream" in mime:
+                        terminal = False
                         for line in response:
                             if time.monotonic() >= self.server.deadline:
                                 return
                             line = self.redact(line, key)
                             if turn is not None and line.startswith(b"data:"):
+                                if "first_data_ms" not in turn:
+                                    turn["first_data_ms"] = round((time.monotonic() - started) * 1000)
                                 data = line[5:].strip()
                                 self.observe(turn, data, collect_text=custom is not None)
                                 if self.exceeded(turn):
@@ -297,8 +334,13 @@ class Gateway(BaseHTTPRequestHandler):
                                     self.check_usage(turn)
                                     if self.server.stopped.is_set():
                                         return
+                                    terminal = True
                             if custom is None:
                                 self.wfile.write(line)
+                            # Finish the SSE frame, even when the HTTP connection
+                            # stays open. Chat usage can follow finish_reason.
+                            if terminal and line in (b"\n", b"\r\n"):
+                                break
                         if turn is not None:
                             self.check_usage(turn)
                             if self.server.stopped.is_set():
@@ -702,6 +744,7 @@ def observe_run(args, case, runner, repetition, api_key):
                    else ThreadingHTTPServer(("127.0.0.1", 0), Gateway))
         gateway.model, gateway.port = args.model, args.port
         gateway.api_key = api_key
+        gateway.started = start
         deadline = gateway.deadline = start + args.timeout
         gateway.sampling = {"temperature": args.chat_options.get("temperature", 0),
                             "seed": args.chat_options.get("seed", 42) + repetition}
@@ -890,9 +933,18 @@ def check_bench():
             assert self.headers.get("Authorization") == self.server.authorization
             code, payload = next(self.server.replies)
             self.send_response(code)
-            stream = isinstance(payload, bytes)
+            stream = isinstance(payload, bytes) or payload is None
             self.send_header("Content-Type", "text/event-stream" if stream else "application/json")
             self.end_headers()
+            if payload is None:
+                # Keep the socket active without ever finishing a data line.
+                with suppress(OSError):
+                    self.wfile.write(b'data: {"choices":[]}')
+                    for _ in range(60):
+                        time.sleep(.05)
+                        self.wfile.write(b" ")
+                    self.server.sent_all.set()
+                return
             self.wfile.write(payload if stream else json.dumps(payload).encode())
 
     with serving(ThreadingHTTPServer(("127.0.0.1", 0), Mock)) as model:
@@ -904,7 +956,8 @@ def check_bench():
         with serving(ThreadingHTTPServer(("127.0.0.1", 0), Gateway)) as gateway:
             gateway.model, gateway.port = "mock", model.server_port
             gateway.api_key = None
-            gateway.deadline = time.monotonic() + 3
+            gateway.started = time.monotonic()
+            gateway.deadline = gateway.started + 3
             gateway.sampling, gateway.output_tokens = {"temperature": 0, "seed": 42}, 256
             gateway.turns, gateway.turn_lock, gateway.max_turns = [], threading.Lock(), 4
             gateway.failure, gateway.admitted, gateway.bridge = None, 0, False
@@ -994,7 +1047,7 @@ def check_bench():
             gateway.stopped.clear()
             body = b'{"model":"mock","input":[],"max_output_tokens":31}'
             terminal = b'data: {"type":"response.completed","response":{"usage":{"input_tokens":7,"output_tokens":31}}}\n\n'
-            model.replies = iter([(200, terminal), (200, b"data: [DONE]\n\n")])
+            model.replies = iter([(200, terminal + b": keepalive\n\n"), (200, b"data: [DONE]\n\n")])
             for output in (terminal, b""):
                 with closing(HTTPConnection("127.0.0.1", gateway.server_port, timeout=3)) as client:
                     client.request("POST", RESPONSES, body)
@@ -1002,6 +1055,40 @@ def check_bench():
                     assert reply.status == 200 and reply.read() == output
             assert model.requests[-2:] == [(RESPONSES, body), (RESPONSES, body)]
             assert gateway.failure == "unmetered_output"
+            for turn in gateway.turns[-2:]:
+                assert turn["request_bytes"] == len(body)
+                assert 0 <= turn["headers_ms"] <= turn["first_data_ms"] <= turn["elapsed_ms"]
+
+            # A finish reason can precede the final counters. Include the
+            # terminating blank line and ignore anything after the last event.
+            chat = (b'data: {"choices":[{"finish_reason":"stop"}]}\r\n\r\n'
+                    b'data: {"usage":{"prompt_tokens":7,"completion_tokens":12}}\r\n\r\n'
+                    b'data: [DONE]\r\n\r\n')
+            model.replies = iter([(200, chat + b": keepalive\r\n\r\n")])
+            gateway.failure = None
+            gateway.stopped.clear()
+            with closing(HTTPConnection("127.0.0.1", gateway.server_port, timeout=3)) as client:
+                client.request("POST", CHAT, json.dumps({"model": "mock"}))
+                reply = client.getresponse()
+                assert reply.status == 200 and reply.read() == chat
+            assert gateway.failure is None and gateway.turns[-1]["usage"]["output"] == 12
+
+            model.sent_all = threading.Event()
+            model.replies = iter([(200, None)])
+            gateway.admitted, gateway.failure = 0, None
+            gateway.stopped.clear()
+            gateway.started = time.monotonic()
+            gateway.deadline = gateway.started + 1
+            with closing(HTTPConnection("127.0.0.1", gateway.server_port, timeout=5)) as client:
+                client.request("POST", RESPONSES, body)
+                reply = client.getresponse()
+                assert reply.status == 200 and not reply.read()
+            with gateway.turn_lock:
+                assert gateway.failure == "timeout" and not model.sent_all.is_set()
+                turn = gateway.turns[-1]
+                assert 0 <= turn["headers_ms"] <= turn["elapsed_ms"]
+                assert turn["started_ms"] + turn["elapsed_ms"] >= 999  # rounded separately
+                assert "first_data_ms" not in turn and "usage" not in turn
 
     from real_model_chat_bridge import chat_request, response_events
 
