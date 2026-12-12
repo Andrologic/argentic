@@ -169,9 +169,6 @@ fn split_text_lines<'a>(
     content: &'a str,
     cancel: &CancellationToken,
 ) -> Result<Vec<(&'a str, &'static str)>, String> {
-    if content.is_empty() {
-        return Ok(vec![("", "")]);
-    }
     content
         .split_inclusive('\n')
         .map(|line| {
@@ -372,7 +369,8 @@ pub(crate) fn apply_patch_hunks_to_content(
         super::check_cancel(cancel).map_err(|error| error.to_string())?;
         push_line(line);
     }
-    if current_content.ends_with('\n') {
+    // With no source lines to match, an insertion uses Add File's convention.
+    if current_content.is_empty() || current_content.ends_with('\n') {
         output.push_str(previous_ending);
     }
     Ok(output)
@@ -385,6 +383,35 @@ mod properties;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_files_have_no_blank_line_to_match() -> Result<(), String> {
+        let apply = |source: &str, body: &str| {
+            let patch = format!("*** Begin Patch\n*** Update File: memo\n{body}\n*** End Patch");
+            let operations = parse_apply_patch(&patch)?;
+            let [ParsedPatchOperation::Update { path, hunks, .. }] = operations.as_slice() else {
+                return Err("expected one update".to_owned());
+            };
+            let mut remaining = MAX_CONTEXT_SEARCH;
+            apply_patch_hunks_to_content(
+                path,
+                source,
+                hunks,
+                &mut remaining,
+                &CancellationToken::new(),
+            )
+        };
+        assert!(apply("", "@@ \n+new")
+            .unwrap_err()
+            .contains("no matching anchor"));
+        assert!(apply("", "@@\n-\n+new")
+            .unwrap_err()
+            .contains("no matching context"));
+        assert_eq!(apply("", "@@\n+new")?, "new\n");
+        assert_eq!(apply("\n", "@@ \n+new")?, "\nnew\n");
+        assert_eq!(apply("\r\n", "@@\n-\n+new")?, "new\r\n");
+        Ok(())
+    }
 
     #[test]
     fn insertion_only_patch_respects_cancellation() {
