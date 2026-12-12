@@ -413,12 +413,8 @@ mod tests {
                 &CancellationToken::new(),
             )
         };
-        assert!(apply("", "@@ \n+new")
-            .unwrap_err()
-            .contains("no matching anchor"));
-        assert!(apply("", "@@\n \n+new")
-            .unwrap_err()
-            .contains("no matching context"));
+        assert!(apply("", "@@ \n+new").is_err_and(|e| e.contains("no matching anchor")));
+        assert!(apply("", "@@\n \n+new").is_err_and(|e| e.contains("no matching context")));
         assert_eq!(apply("", "@@\n-\n+new")?, "new");
         assert_eq!(apply("", "@@\n+new")?, "new\n");
         assert_eq!(apply("\n", "@@ \n+new")?, "\nnew\n");
