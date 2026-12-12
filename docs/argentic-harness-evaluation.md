@@ -126,6 +126,13 @@ et le traitement du relais. Les intervalles entre deux tentatives peuvent
 inclure des appels d’outils, des écritures SQLite ou une attente avant
 relance.
 
+Le relais réunit les champs `data` de chaque événement SSE avec un saut
+de ligne avant de décoder le JSON et de vérifier le plafond de sortie.
+En mode `passthrough`, il transmet ensuite les octets de l’événement avec
+leurs fins de ligne d’origine, après masquage de l’éventuel jeton d’accès.
+Pour borner la mémoire du relais, un événement dépassant 8 Mio sur le fil,
+fins de ligne comprises, arrête l’essai avec le motif `sse_event_limit`.
+
 Le relais interrompt la lecture à l’échéance de l’essai, même si le
 fournisseur continue à envoyer des fragments de ligne. Il cesse de lire
 après la ligne vide qui termine le dernier événement SSE, sans attendre
@@ -164,8 +171,14 @@ python3 scripts/bench-real-models.py \
   --temperature 0 --seed 42 > qwen.jsonl
 ```
 
-La commande `--check-fixtures` vérifie les cas et le relais. Avec
-`--argentic-host`, elle lance aussi le vrai binaire contre des serveurs HTTP
+La commande `--check-fixtures` vérifie les cas et le relais. Si un outil
+manque, elle indique les cas concernés et échoue avant les essais. Pour
+une vérification partielle, choisir les cas avec `--case` ou ajouter
+`--allow-missing-tools`. Au moins un cas doit pouvoir s’exécuter.
+Cette option est réservée à `--check-fixtures`. Les campagnes réelles
+continuent de consigner chaque essai ignoré dans le JSONL.
+
+Avec `--argentic-host`, le banc lance aussi le vrai binaire contre des serveurs HTTP
 locaux simulant Chat Completions, Anthropic Messages et OpenAI Responses.
 Pour Messages et Responses, le test passe par la commande de campagne. Il
 vérifie la soumission par fragments, les compteurs d’entrée et de sortie,
@@ -224,7 +237,7 @@ Il exclut le chemin de la racine sur l’hôte, car les vérificateurs voient
 toujours `/rust` et `/pytest`. Utiliser des répertoires dédiés sans liens
 symboliques absolus ou externes. Les liens physiques sont acceptés.
 Ces empreintes ne couvrent pas les paquets système. Sans installation
-Rust, le banc ignore les cas qui en dépendent. Si le montage Python ne
+Rust, les campagnes réelles ignorent les cas qui en dépendent. Si le montage Python ne
 fournit pas pytest, le vérificateur peut utiliser la version du système.
 
 Le banc calcule les empreintes au démarrage. Avant et après chaque essai,

@@ -930,11 +930,52 @@ impl Instance<'_> {
         Ok(())
     }
 
-    fn charge_tokens(&self, tokens: u64, usage: Option<Usage>) -> Result<(), Failure> {
-        let mut budget = self.budget()?;
-        budget.charge(tokens);
-        budget.record_cache_usage(usage);
-        Ok(())
+    // Settle before publishing usage. A budget violation is fatal even when
+    // the caller can otherwise recover from a failed provider request.
+    async fn record_request(
+        &self,
+        measurement: RequestMeasurement,
+        delivery: &DeliveryProgress,
+        estimate: u64,
+        limit: Option<u64>,
+        error: Option<&Failure>,
+    ) -> Result<(), Failure> {
+        let usage = measurement.usage();
+        let charged = match usage {
+            Some(usage) => usage.prompt_tokens.saturating_add(usage.completion_tokens),
+            None if delivery.status() != DeliveryStatus::NotDelivered => estimate,
+            None => 0,
+        };
+        let token_error = {
+            let mut budget = self.budget()?;
+            budget.charge(charged);
+            budget.record_cache_usage(usage);
+            let violation = match usage {
+                Some(usage)
+                    if limit.is_some_and(|limit| charged > limit)
+                        || usage.completion_tokens
+                            > u64::from(measurement.requested_output_cap()) =>
+                {
+                    Some(Failure::TokenLimit)
+                }
+                None if error.is_none()
+                    && measurement.finish_reason() != Some(Finish::Length)
+                    && budget.require_reported_usage =>
+                {
+                    Some(Failure::MissingUsage)
+                }
+                _ => None,
+            };
+            if violation.is_some() {
+                budget.exhaust();
+            }
+            violation
+        };
+        let event = measurement.complete(delivery, charged, token_error.as_ref().or(error));
+        self.port
+            .event(Event::ProviderUsage(event), self.cancel)
+            .await?;
+        token_error.map_or(Ok(()), Err)
     }
 
     async fn request(
@@ -1214,9 +1255,7 @@ impl Instance<'_> {
             _ = cancel.cancelled() => Err(Failure::Cancelled),
             response = stream => response.unwrap_or(Err(ProviderError::TurnTimeout.into())),
         };
-        let usage = measurement.usage();
-        let finish = measurement.finish_reason();
-        let estimate = if finish == Some(Finish::ContextWindowExceeded)
+        let estimate = if measurement.finish_reason() == Some(Finish::ContextWindowExceeded)
             || matches!(
                 response,
                 Err(Failure::Provider(
@@ -1227,40 +1266,14 @@ impl Instance<'_> {
         } else {
             u64::from(max_output_tokens)
         };
-        let charged = match usage {
-            Some(usage) => usage.prompt_tokens.saturating_add(usage.completion_tokens),
-            None if delivery.status() != DeliveryStatus::NotDelivered => {
-                input.saturating_add(estimate)
-            }
-            None => 0,
-        };
-        self.charge_tokens(charged, usage)?;
-        let token_error = match usage {
-            Some(usage)
-                if remaining.is_some_and(|limit| charged > limit)
-                    || usage.completion_tokens > u64::from(max_output_tokens) =>
-            {
-                Some(Failure::TokenLimit)
-            }
-            None if response.is_ok()
-                && finish != Some(Finish::Length)
-                && self.harness.settings.requires_reported_usage() =>
-            {
-                Some(Failure::MissingUsage)
-            }
-            _ => None,
-        };
-        if token_error.is_some() {
-            self.budget()?.exhaust();
-        }
-        let response = match token_error {
-            Some(error) => Err(error),
-            None => response,
-        };
-        let event = measurement.complete(&delivery, charged, response.as_ref().err());
-        self.port
-            .event(Event::ProviderUsage(event), self.cancel)
-            .await?;
+        self.record_request(
+            measurement,
+            &delivery,
+            input.saturating_add(estimate),
+            remaining,
+            response.as_ref().err(),
+        )
+        .await?;
         response
     }
 

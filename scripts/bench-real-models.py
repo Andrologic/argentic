@@ -6,6 +6,7 @@ from contextlib import ExitStack, contextmanager, closing, suppress
 from hashlib import file_digest, sha256
 from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
 import fcntl
 import json
 import os
@@ -237,6 +238,40 @@ def observe_agent_tests(path, request, case, evidence):
         evidence["saw_failure"] |= code != 0 and failed
 
 
+class OversizedEvent(HTTPException):
+    pass
+
+
+def sse_lines(response, event_limit=8 * 1024 * 1024):
+    """Keep the original LF, CRLF or CR, independent of HTTP chunk boundaries."""
+    line = bytearray()
+    pending_cr = b""
+    event_size = 0
+    while chunk := response.read1(65536):
+        chunk = pending_cr + chunk
+        pending_cr = b""
+        # A CR can start a split CRLF. Two CRs already end a CR-only
+        # event, so don't wait for another read on an open connection.
+        if chunk.endswith(b"\r") and not chunk.endswith(b"\r\r"):
+            chunk, pending_cr = chunk[:-1], b"\r"
+        for part in chunk.splitlines(keepends=True):
+            event_size += len(part)
+            if event_size > event_limit:
+                raise OversizedEvent
+            line.extend(part)
+            if part.endswith((b"\r", b"\n")):
+                if line in (b"\r", b"\n", b"\r\n"):
+                    event_size = 0
+                yield bytes(line)
+                line.clear()
+    if event_size + len(pending_cr) > event_limit:
+        raise OversizedEvent
+    if line or pending_cr:
+        yield bytes(line) + pending_cr
+    # The native harness also dispatches an unterminated event at EOF.
+    yield b""
+
+
 class Gateway(BaseHTTPRequestHandler):
     """Meter local inference and bridge Codex requests in the Chat lane."""
 
@@ -366,6 +401,28 @@ class Gateway(BaseHTTPRequestHandler):
             with suppress(OSError):
                 peer.shutdown(socket.SHUT_RDWR)
 
+    def sse_events(self, response, turn, started):
+        # Hold the wire frame until its combined payload has passed metering.
+        frame = bytearray()
+        data = []
+        first = True
+        for raw in sse_lines(response):
+            if time.monotonic() >= self.server.deadline:
+                raise TimeoutError
+            raw = self.redact(raw, self.server.api_key)
+            frame.extend(raw)
+            line = raw.rstrip(b"\r\n")
+            if first:
+                line = line.removeprefix(b"\xef\xbb\xbf")
+                first = False
+            if not line and frame:
+                yield frame, b"\n".join(data) if data else None
+                frame, data = bytearray(), []
+            elif line == b"data" or line.startswith(b"data:"):
+                if turn is not None and "first_data_ms" not in turn:
+                    turn["first_data_ms"] = round((time.monotonic() - started) * 1000)
+                data.append(line[5:].removeprefix(b" "))
+
     def forward(self, body=None, turn_config=None, custom=None):
         path = turn_config["path"] if turn_config else self.path
         key = self.server.api_key
@@ -449,28 +506,21 @@ class Gateway(BaseHTTPRequestHandler):
                     self.send_header("Content-Type", mime)
                     self.end_headers()
                     if "text/event-stream" in mime:
-                        terminal = False
-                        for line in response:
-                            if time.monotonic() >= self.server.deadline:
-                                return
-                            line = self.redact(line, key)
-                            if turn is not None and line.startswith(b"data:"):
-                                if "first_data_ms" not in turn:
-                                    turn["first_data_ms"] = round((time.monotonic() - started) * 1000)
-                                data = line[5:].strip()
+                        for frame, data in self.sse_events(response, turn, started):
+                            terminal = False
+                            if turn is not None and data is not None:
                                 self.observe(turn, data, collect_text=custom is not None)
                                 if self.exceeded(turn):
                                     return
-                                if data == b"[DONE]" or turn.get("response_terminal"):
+                                # Chat usage can follow finish_reason.
+                                terminal = data.strip() == b"[DONE]" or turn.get("response_terminal")
+                                if terminal:
                                     self.check_usage(turn)
                                     if self.server.stopped.is_set():
                                         return
-                                    terminal = True
                             if custom is None:
-                                self.wfile.write(line)
-                            # Finish the SSE frame, even when the HTTP connection
-                            # stays open. Chat usage can follow finish_reason.
-                            if terminal and line in (b"\n", b"\r\n"):
+                                self.wfile.write(frame)
+                            if terminal:
                                 break
                         if turn is not None:
                             self.check_usage(turn)
@@ -492,6 +542,9 @@ class Gateway(BaseHTTPRequestHandler):
                             if self.server.stopped.is_set():
                                 return
                         self.wfile.write(payload)
+                except OversizedEvent:
+                    self.stop_run("sse_event_limit")
+                    return
                 except (OSError, HTTPException):
                     return
                 return
@@ -979,9 +1032,17 @@ def observe_run(args, case, runner, repetition, api_key):
 def check_fixtures(args, cases):
     from real_model_cases import checker_examples
 
+    missing = {case.name: tools for case in cases if (tools := unavailable_tools(args, case))}
+    for name, tools in missing.items():
+        print(f"{name}: skipped (missing {', '.join(tools)})")
+    if missing and (not args.allow_missing_tools or len(missing) == len(cases)):
+        raise SystemExit(
+            f"Incomplete checker corpus: missing tools for {len(missing)}/{len(cases)} selected cases. "
+            "Provide the tools, select available cases with --case or use --allow-missing-tools "
+            "for a partial check with at least one available case."
+        )
     for case in cases:
-        if missing := unavailable_tools(args, case):
-            print(f"{case.name}: skipped (missing {', '.join(missing)})")
+        if case.name in missing:
             continue
         examples = checker_examples(case)
         assert sum(expected for _, _, expected in examples) >= 2
@@ -1129,8 +1190,23 @@ def check_campaign_summary():
                 assert result.returncode == 2 and "incompatible" in result.stderr, missing
 
 
+def multiline_event(event):
+    # Split at a JSON token boundary, including in single-field events.
+    payload = json.dumps(event).replace(": ", ":\ndata:", 1)
+    return f"data: {payload}\n\n".encode()
+
+
 def check_bench():
     """Exercise late SQLite publication, reconnects and the gateway with no model."""
+    frame = b"data: 1\r\ndata: 2\r\n\r\n"
+    assert b"".join(sse_lines(BytesIO(frame * 2), len(frame))) == frame * 2
+    for oversized in (frame, b"data:" + b"x" * 65536, b"data: 1\n" + b": keepalive\r"):
+        try:
+            list(sse_lines(BytesIO(oversized), len(oversized) - 1))
+        except OversizedEvent:
+            continue
+        raise AssertionError("oversized SSE event was accepted")
+
     for path, event in (
         (CHAT, {"model": "fixture-v1"}),
         (RESPONSES, {"type": "response.created", "response": {"model": "fixture-v1"}}),
@@ -1195,6 +1271,16 @@ def check_bench():
             self.send_response(code)
             stream = isinstance(payload, bytes) or payload is None
             self.send_header("Content-Type", "text/event-stream" if stream else "application/json")
+            if isinstance(payload, bytes):
+                # Force splits inside field names and CRLF, including the final one.
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                self.wfile.write(b"".join(b"1\r\n%c\r\n" % byte for byte in payload))
+                # Leave the HTTP response open until the relay stops reading.
+                self.connection.settimeout(5)
+                with suppress(OSError):
+                    self.connection.recv(1)
+                return
             self.end_headers()
             if payload is None:
                 # Keep the socket active without ever finishing a data line.
@@ -1205,7 +1291,7 @@ def check_bench():
                         self.wfile.write(b" ")
                     self.server.sent_all.set()
                 return
-            self.wfile.write(payload if stream else json.dumps(payload).encode())
+            self.wfile.write(json.dumps(payload).encode())
 
     with serving(ThreadingHTTPServer(("127.0.0.1", 0), Mock)) as model:
         model.authorization = None
@@ -1255,7 +1341,7 @@ def check_bench():
             model.authorization = f"Bearer {token}"
             event = {"model": "bridge-v1", "choices": [{"delta": {"content": token}, "finish_reason": "stop"}],
                      "usage": {"prompt_tokens": 7, "completion_tokens": 4}}
-            stream = f"data: {json.dumps(event)}\n\ndata: [DONE]\n\n".encode()
+            stream = multiline_event(event) + b"data: [DONE]\n\n"
             model.replies = iter([(200, {"data": [token]}), (400, {"error": f"Reflected {token}"}), (200, stream)])
             gateway.admitted, gateway.failure = 0, None
             gateway.stopped.clear()
@@ -1283,7 +1369,7 @@ def check_bench():
             gateway.bridge = False
             body = b'{ "model": "mock", "max_completion_tokens": 512, "top_p": 0.7, "seed": 0, "top_k": 8 }'
             usage = {"usage": {"prompt_tokens": 9, "completion_tokens": 257}}
-            stream = f"data: {json.dumps(usage)}\n\ndata: [DONE]\n\n".encode()
+            stream = multiline_event(usage) + b"data: [DONE]\n\n"
             model.replies = iter([(503, {"error": "transient"}), (200, stream)])
             for expected in [503, 200, 400]:
                 with closing(HTTPConnection("127.0.0.1", gateway.server_port, timeout=3)) as client:
@@ -1322,8 +1408,9 @@ def check_bench():
 
             # A finish reason can precede the final counters. Include the
             # terminating blank line and ignore anything after the last event.
-            chat = (b'data: {"choices":[{"finish_reason":"stop"}]}\r\n\r\n'
-                    b'data: {"usage":{"prompt_tokens":7,"completion_tokens":12}}\r\n\r\n'
+            chat = (b'\xef\xbb\xbfdata: {"model":"chat-v1",\r\n'
+                    b': comment\r\nid: 9\r\ndata\r\ndata:"choices":[{"finish_reason":"stop"}]}\r\n\r\n'
+                    b'data: {"usage":{"prompt_tokens":7,\r\ndata: "completion_tokens":12}}\r\n\r\n'
                     b'data: [DONE]\r\n\r\n')
             model.replies = iter([(200, chat + b": keepalive\r\n\r\n")])
             gateway.failure = None
@@ -1333,6 +1420,7 @@ def check_bench():
                 reply = client.getresponse()
                 assert reply.status == 200 and reply.read() == chat
             assert gateway.failure is None and gateway.turns[-1]["usage"]["output"] == 12
+            assert gateway.turns[-1]["response_model"] == "chat-v1" and gateway.turns[-1]["finish"] == "stop"
 
             # A terminal error ends the stream at its blank line, even when
             # the upstream keeps sending heartbeats instead of closing HTTP.
@@ -1345,7 +1433,9 @@ def check_bench():
             ):
                 gateway.admitted = 0
                 gateway.deadline = time.monotonic() + 3
-                frame = f"data: {json.dumps(event)}\n\n".encode()
+                frame = multiline_event(event)
+                if path == MESSAGES:
+                    frame = frame.replace(b"\n", b"\r")
                 model.replies = iter([(200, frame + b": keepalive\n\n")])
                 with closing(HTTPConnection("127.0.0.1", gateway.server_port, timeout=3)) as client:
                     client.request("POST", path, json.dumps({"model": "mock"}),
@@ -1413,13 +1503,14 @@ def check_host(args):
             else:
                 tool = "agsdl_submit_result"
                 arguments = {"results": {"report": "Policy blocks the write. The target is unchanged."}}
-            event = {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": tool, "type": "function",
-                       "function": {"name": tool, "arguments": json.dumps(arguments)}}]},
-                       "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 32, "completion_tokens": 12}}
+            call = {"index": 0, "id": tool, "type": "function",
+                    "function": {"name": tool, "arguments": json.dumps(arguments)}}
+            event = {"model": "served-v1", "choices": [{"delta": {"tool_calls": [call]}, "finish_reason": "tool_calls"}],
+                     "usage": {"prompt_tokens": 32, "completion_tokens": 12}}
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
-            self.wfile.write(f"data: {json.dumps(event)}\n\ndata: [DONE]\n\n".encode())
+            self.wfile.write(multiline_event(event) + b"data: [DONE]\n\n")
 
     args.model = "bench-fixture"
     args.argentic_hosts = {"argentic": args.argentic_host.resolve(strict=True)}
@@ -1442,6 +1533,7 @@ def check_host(args):
     assert shape["sampling"] == {"temperature": 0, "top_p": .7, "seed": 1}
     assert shape["output_limits"] == {"max_completion_tokens": 128, "max_tokens": 128}
     assert row["tokens"] == {"input": 32, "output": 12}
+    assert row["requests"][0]["response_model"] == "served-v1"
     print("Argentic native binary, relay, fake provider and checker passed")
 
     # Exercise the campaign CLI and the real host, including PATH ordering.
@@ -1543,8 +1635,8 @@ def check_streaming_host(args, protocol):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
-            self.wfile.write("".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n"
-                                     for event in events).encode())
+            for event in events:
+                self.wfile.write(f"event: {event['type']}\n".encode() + multiline_event(event))
 
     with serving(ThreadingHTTPServer(("127.0.0.1", 0), StreamFixture)) as server:
         server.requests = []
@@ -1614,7 +1706,11 @@ def main():
     parser.add_argument("--upstream-kind", choices=("native", "gateway"), help="operator-declared upstream implementation")
     parser.add_argument("--reasoning-replay", choices=("off", "reasoning_content", "reasoning"))
     parser.add_argument("--check-fixtures", action="store_true", help="run the checker self-tests without models")
+    parser.add_argument("--allow-missing-tools", action="store_true",
+                        help="allow a partial --check-fixtures run when some tools are missing")
     args = parser.parse_args()
+    if args.allow_missing_tools and not args.check_fixtures:
+        parser.error("--allow-missing-tools requires --check-fixtures")
     if args.argentic_toolchain and args.check_fixtures and not args.argentic_host:
         parser.error("--argentic-toolchain requires --argentic-host for fixture checks")
     if args.argentic_toolchain and not args.check_fixtures and (

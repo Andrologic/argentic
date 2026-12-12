@@ -2373,6 +2373,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn concurrent_start_delivery_conflict_keeps_only_the_winner() {
+        let fixture = Fixture::new(WAIT);
+        let host = fixture.open().await.unwrap();
+        let hook = host
+            .engine
+            .flow030()
+            .install_operator_test_hook("start.captured");
+        let mut pending = Box::pin(host.start("s2".into(), entry(), false));
+        tokio::select! {
+            _ = hook.reached() => (),
+            result = &mut pending => panic!("Start returned before capture barrier: {result:?}"),
+        }
+        let winner = host.start("s1".into(), entry(), false).await.unwrap();
+        hook.release();
+        let error = pending.await.unwrap_err();
+        assert_eq!(error.kind(), api::HostErrorCode::Conflict);
+        assert_eq!(error.pointer, "/entry/deliveryId");
+        let id = winner.receipt.identity.system_start_id;
+        assert_eq!(host.active_runs().await.unwrap(), std::slice::from_ref(&id));
+        let counts: (i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM engine_start030_requests),
+                    (SELECT count(*) FROM engine_start030_entries),
+                    (SELECT count(*) FROM engine_flow030_owners),
+                    (SELECT count(*) FROM engine_flow030_runs)",
+        )
+        .fetch_one(&host.pool)
+        .await
+        .unwrap();
+        assert_eq!(counts, (1, 1, 1, 1));
+        host.shutdown(&[id]).await.unwrap();
+        host.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn start_delivery_preserves_unrelated_unique_constraint_errors() {
+        let fixture = Fixture::new(WAIT);
+        let host = fixture.open().await.unwrap();
+        sqlx::raw_sql(
+            "CREATE TABLE other_keys(id TEXT UNIQUE);
+             INSERT INTO other_keys VALUES ('key');
+             CREATE TRIGGER break_entry AFTER INSERT ON engine_start030_entries
+             BEGIN INSERT INTO other_keys VALUES ('key'); END;",
+        )
+        .execute(&host.pool)
+        .await
+        .unwrap();
+        let error = host.start("s1".into(), entry(), false).await.unwrap_err();
+        assert_eq!(error.kind(), api::HostErrorCode::Storage);
+        assert!(host.runs().await.unwrap().is_empty());
+        sqlx::query("DROP TRIGGER break_entry")
+            .execute(&host.pool)
+            .await
+            .unwrap();
+        let retry = host.start("s1".into(), entry(), false).await.unwrap();
+        host.shutdown(&[retry.receipt.identity.system_start_id])
+            .await
+            .unwrap();
+        host.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn start_burst_is_bounded_until_a_detached_start_attaches() {
         let f = Fixture::new(WAIT);
         let host = f

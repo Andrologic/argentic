@@ -78,6 +78,10 @@ impl RequestMeasurement {
         self.usage.usage
     }
 
+    pub(super) fn requested_output_cap(&self) -> u32 {
+        self.usage.requested_output_cap
+    }
+
     pub(super) fn finish_reason(&self) -> Option<Finish> {
         self.usage.finish_reason
     }
