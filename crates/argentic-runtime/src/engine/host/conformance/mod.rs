@@ -296,6 +296,12 @@ impl Fixture {
         if fixture.get("nativeCalls") == Some(&json!(true)) {
             registry["hostCapabilities"] = native_capabilities;
         }
+        if fixture["mcpOnly"] == true {
+            registry["hostCapabilities"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|cap| cap["name"] == "call.mcp");
+        }
         if let Some(models) = fixture.get("modelOverrides") {
             crate::capture::apply_model_overrides(
                 &mut registry,

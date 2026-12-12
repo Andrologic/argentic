@@ -3,13 +3,13 @@ use super::*;
 use crate::engine::{calls::executor, runtime::spawn_recovered_supervisors030};
 
 impl HostState {
-    /// Recover pending normal routes of completed entry Calls at exclusive startup.
+    /// Recover the pending normal route after a linear sequence of completed direct Calls.
     ///
     /// Call once on a fresh Engine after migrations, instead of
     /// [interrupt_previous_runs] and [Self::recover_pending_stops]. The embedding
     /// must exclude other owners and reauthorize the exact source, workspace,
-    /// policy and harness registry of each supplied Start capture. An empty list
-    /// authorizes no resumption. Other open runs are interrupted or continue Stop.
+    /// policy and harness registry of each supplied Start capture. Only systems
+    /// approved exactly once may resume. Other runs are interrupted or continue Stop.
     /// Returns the identities attached to supervisors, not their final verdicts.
     /// On storage or startup error, discard the Engine before reopening.
     pub async fn recover_call_routes(
@@ -27,12 +27,32 @@ impl HostState {
         crate::sqlite::prepare_argentic_journals(pool).await?;
         let mut recovered = Vec::new();
         let mut identities = Vec::new();
+        let mut approvals = std::collections::BTreeMap::new();
         for capture in approved {
-            let _policy = match executor::restart_policy(context, capture).await {
+            *approvals
+                .entry(&capture.identity.system_start_id)
+                .or_insert(0usize) += 1;
+        }
+        for capture in approved {
+            if approvals[&capture.identity.system_start_id] != 1 {
+                continue;
+            }
+            // Policy sources can also return CORRELATION when they fail to
+            // decode their own input. Only an explicit denial is definitive.
+            let policy = match context
+                .lock_ceiling_and_project(&capture.source.owner.project_id)
+                .await
+            {
                 Ok(lease) => lease,
                 Err(error) if error.code == "PERMISSION" => continue,
                 Err(error) => return Err(error),
             };
+            if let Err(error) = executor::qualify_restart(context, capture, &policy) {
+                if matches!(error.code.as_str(), "PERMISSION" | "CORRELATION") {
+                    continue;
+                }
+                return Err(error);
+            }
             let candidate = flow::recovery::adopt(
                 self,
                 &lease,

@@ -133,7 +133,7 @@ receipt IDs, revisions and cursors as opaque.
 | --- | --- | --- |
 | `Engine::compile_document*` | Source revision, exact authored text and typed or encoded registry. The harness-aware entry points also take the native harness registry. | `Compilation` with the engine generation and `CompileReport` |
 | `Engine::request_stop`, `ensure_stop` | Host pool and stream tasks with a Stop request or run ID | Public Stop state |
-| [`Engine::recover_call_routes`](#recovering-an-entry-call-route-in-an-embedded-engine) | Exclusively owned pool, host context, stream tasks, reauthorized Start captures and current action policy | Identities attached to new supervisors |
+| [`Engine::recover_call_routes`](#recovering-a-direct-call-route-in-an-embedded-engine) | Exclusively owned pool, host context, stream tasks, reauthorized Start captures and current action policy | Identities attached to new supervisors |
 | `Engine::recover_pending_stops`, `resolve_stop` | Fenced, exclusively owned pool and a `StopResolution` for the operator action | Automated recovery or durable operator attestation |
 | `Engine::runtime_projection`, `human_page`, `submit_person`, `control_run`, `deliver_message` | Host pool with the same operation inputs as the standalone methods | The corresponding read page or receipt |
 | `Engine::begin_start`, `inspect_start_session` | Current native engine | `StartSession` with a generation lease |
@@ -1548,14 +1548,19 @@ on open. Application-owned pools must apply the DDL for
 [Stop resolutions](assets/schema/stop_resolutions.sql) before using these APIs.
 Run history and projections remain available for 0.3.0 databases.
 
-### Recovering an entry Call route in an embedded Engine
+<a id="recovering-an-entry-call-route-in-an-embedded-engine"></a>
+
+### Recovering a direct Call route in an embedded Engine
 
 An embedding can opt into `Engine::recover_call_routes` when a crash occurs
-after the flow has committed the entry Call's result and before the supervisor
-has attested its normal route. This covers one completed Call and one pending
-route in editions using the 0.4 flow model. The Call keeps its original ID,
-owner, generation, result and physical receipt. The new owner prepares the
-route and admits subsequent work under its own generation.
+after the flow has committed a direct Call's result and before the supervisor
+has attested its normal route. In editions using the 0.4 flow model, the run
+must start with one or more physically completed Calls linked by single-target
+routes. Exactly one normal route must still be pending, from the last Call to
+one fixed step. Each Call keeps its original ID, owner, generation, result and
+physical receipt. The new owner prepares only the pending route and admits
+subsequent work under its own generation. Another crash at the same boundary
+can be recovered again, including after further Calls have finished.
 
 1. Acquire exclusive ownership of the database and exclude the previous
    process. Apply the startup migrations above plus
@@ -1570,22 +1575,33 @@ route and admits subsequent work under its own generation.
    records supervisor attachment. Runs can still fail or be stopped. If startup
    returns an error, discard that Engine and reopen under exclusive ownership.
 
-The engine checks current workspace grants, the exact capture and handoff,
-the native transport join, the terminal receipt and the flow journal. It
-reconciles clock retirement and verifies replay before dispatch. A retained
-Stop takes priority. Other unfinished runs are interrupted, including runs
-omitted from the approved list, Calls with only a raw response or reap witness,
-and runs with earlier routing, human requests or uncertain deliveries.
+The engine checks current workspace grants, the exact capture and the native
+capabilities required by the compiled plan. Unused compositions impose no
+additional transport requirements. For every Call it verifies the handoff,
+transport join, terminal receipt and owner history. For each consumed route
+it recomputes the preparation and checks the source attestation, settlement, occurrence and
+next Start. No completed Call is launched again. The engine reconciles clock
+retirement and verifies flow, work and clock replay before dispatch. HTTP MCP
+still requires the embedding's authorizer for each new connection.
 
-An explicit permission denial rules out recovery. A policy storage error,
-a failed clock write or a database error reading the human journal after
-transfer stops startup with `STORAGE`. The application can repair storage
+A retained Stop takes priority. Other unfinished runs are interrupted,
+including systems missing or repeated in the approved list, Calls with only
+a raw response or reap witness, and runs with fan-out, joins, prior agent
+or human work, uncertain deliveries or a partially attested pending route.
+
+An explicit permission denial rules out recovery. Other errors from the
+policy source stop startup and preserve the original error code. If the
+source fails to decode its configuration, repair it and retry with a fresh
+Engine. A policy storage error, a failed clock write or a database error
+reading the human journal after transfer stops startup with `STORAGE`.
+The application can repair storage
 and retry with a fresh Engine. A transfer that already committed stays in
 the ownership history. The embedded path uses `BEGIN IMMEDIATE` because
 the application supplies its own pool and journal mode.
 
 The [subprocess regression](src/engine/host/conformance/call_executor_tests/call_route_restart.rs)
-uses two native HTTP MCP Calls and a loopback peer. The published
+exits three processes in succession and checks that a loopback HTTP MCP peer
+receives each of four Calls exactly once. The published
 `restart-resumes-run` scenario interrupts a still-running command before its
 result exists. That case remains unsupported. Standalone Host and stdio
 continue to refuse direct Calls.
