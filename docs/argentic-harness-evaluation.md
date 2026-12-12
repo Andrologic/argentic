@@ -1,5 +1,7 @@
 # Évaluation locale du harnais Argentic
 
+[Version 0.2.0 — essais hors ligne et campagne Qwen 4](#qualification-de-la-version-020)
+
 Sur Linux, avec Rust 1.97.1, GNU time et les dépendances Cargo en cache, lancer
 `RUSTUP_TOOLCHAIN=1.97.1 python3 scripts/evaluate-harness.py`. Le script
 compile hors ligne puis lance chaque scénario seul. Il mesure le temps du
@@ -1120,3 +1122,82 @@ cette révision ne mesurait pas encore les délais par requête.
 
 Pour recalculer les résultats, exécuter
 `python3 scripts/summarize-real-models.py docs/24f3e2d-chat.jsonl`.
+
+## Qualification de la version 0.2.0
+
+Le binaire testé est celui extrait de la distribution Linux ARM64, compilé
+en mode `release` à partir des trois paquets Cargo de la révision
+`a72a92217653ea6e96753d170fb08ac9437b7497`. L’arbre Git est
+`bf084b43bed34e068dc3b26a0091cf8fe858b05f`. Le SHA-256 de l’exécutable
+est `4c0cdc756e0d921c0e64494356b3804733f68ffc39f81686f48e06c8f7a1d0c9`.
+
+### Vérifications sans modèle réel
+
+Les [65 scénarios hors ligne](a72a922-hors-ligne.jsonl) ont réussi. Sur
+le cas de six lectures simultanées, le harnais a conservé les six curseurs
+de pagination en ramenant de 82 050 à 9 132 octets le JSON des résultats
+gardé dans l’historique. Dans une fenêtre de 8 192 jetons, l’aperçu du shell
+a conservé le début et la fin des deux flux dans 2 112 octets de JSON.
+Ces tailles concernent la représentation des outils. Le relevé retient
+les durées, les pics de mémoire et ces deux mesures de contexte.
+
+Les 203 exemples des 20 vérificateurs et les 64 rapports de politique
+étiquetés ont passé leurs contrôles. Le binaire livré a aussi été testé
+avec les relais HTTP simulés en Chat Completions, Anthropic Messages et
+OpenAI Responses.
+
+### Qwen 4 sur la passerelle locale
+
+Chaque série a utilisé les mêmes vingt tâches. La commande de démarrage du
+service local désignait `Qwen4-35B-A3B-NVFP4.basalt` avec DFlash2.
+Les réponses HTTP indiquaient l’alias `andrologic-chat` en Chat Completions.
+Les 63 contrôles effectués avant chaque série et après chaque essai ont
+retrouvé le même processus avec ces paramètres. L’identité du modèle
+repose sur cette observation locale. Les poids n’ont pas été hachés.
+
+Le contexte était de 32 768 jetons. Chaque essai disposait de 20 requêtes,
+de 4 096 jetons de sortie par réponse et de 180 secondes. La température
+demandée était nulle. Le banc a ajouté le numéro de série à la graine de
+base de 42, soit 43, 44 et 45. Les installations Rust et Python avec
+pytest étaient accessibles au harnais. Le relevé distingue leurs empreintes
+de celles des outils utilisés par les vérificateurs indépendants.
+
+**57 réussites complètes sur 60 essais, soit 95 %**. Les trois séries
+comptent respectivement 17, 20 et 20 réussites. Dix-sept tâches ont réussi
+trois fois et les trois autres deux fois. L’hôte a rendu 57 verdicts
+`succeeded`. Les vérificateurs indépendants ont accepté les 60 résultats.
+
+Au premier passage, `readme-from-code`, `large-tree` et
+`c-make-retry-delay` ont atteint leur délai de 180 secondes sans verdict
+final. Dans chaque cas, le dernier flux avait déjà transmis des données et
+les modifications constatées à l’expiration satisfaisaient le vérificateur.
+Les trois essais restent comptés en échec.
+
+Les 368 requêtes comptées ont reçu un HTTP 200. Le compteur final manque
+pour la dernière requête de chaque essai expiré. Les 365 autres donnent
+un minimum de 1 220 174 jetons d’entrée et 55 248 de sortie. Sur les
+60 essais, les médianes sont de 20,60 secondes et de 5,5 requêtes.
+
+Sur les six essais de `rust-workspace-integration` et de
+`python-package-discounts`, le banc n’a retrouvé aucun code de sortie
+associé à une commande de test reconnue dans l’historique transmis au
+modèle. Le succès des vérifications indépendantes ne permet donc pas
+d’affirmer que l’agent a lui-même exécuté les tests.
+
+Les tâches sont répétées sur une machine partagée. Les temps dépendent
+de sa charge et les essais ne constituent pas soixante tâches indépendantes.
+Les résultats s’appliquent à ce modèle et à ce protocole. Les campagnes
+antérieures conservent leurs verdicts.
+
+Le [relevé par essai](a72a922-chat.jsonl) a été produit avec `--metrics-only`.
+Il conserve les mesures et les verdicts, sans les réponses du modèle ni
+les arguments des outils. Le nom de la plateforme remplace le détail du
+système local. Le texte des soumissions ne peut donc pas être réévalué
+à partir de ce fichier.
+
+Pour recalculer le bilan depuis la racine du dépôt, lancez la commande
+suivante.
+
+```sh
+python3 scripts/summarize-real-models.py docs/a72a922-chat.jsonl
+```
