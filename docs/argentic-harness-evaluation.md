@@ -164,8 +164,14 @@ python3 scripts/bench-real-models.py \
   --temperature 0 --seed 42 > qwen.jsonl
 ```
 
-La commande `--check-fixtures` vérifie les cas et le relais. Avec
-`--argentic-host`, elle lance aussi le vrai binaire contre des serveurs HTTP
+La commande `--check-fixtures` vérifie les cas et le relais. Si un outil
+manque, elle indique les cas concernés et échoue avant les essais. Pour
+une vérification partielle, choisir les cas avec `--case` ou ajouter
+`--allow-missing-tools`. Au moins un cas doit pouvoir s’exécuter.
+Cette option est réservée à `--check-fixtures`. Les campagnes réelles
+continuent de consigner chaque essai ignoré dans le JSONL.
+
+Avec `--argentic-host`, le banc lance aussi le vrai binaire contre des serveurs HTTP
 locaux simulant Chat Completions, Anthropic Messages et OpenAI Responses.
 Pour Messages et Responses, le test passe par la commande de campagne. Il
 vérifie la soumission par fragments, les compteurs d’entrée et de sortie,
@@ -224,7 +230,7 @@ Il exclut le chemin de la racine sur l’hôte, car les vérificateurs voient
 toujours `/rust` et `/pytest`. Utiliser des répertoires dédiés sans liens
 symboliques absolus ou externes. Les liens physiques sont acceptés.
 Ces empreintes ne couvrent pas les paquets système. Sans installation
-Rust, le banc ignore les cas qui en dépendent. Si le montage Python ne
+Rust, les campagnes réelles ignorent les cas qui en dépendent. Si le montage Python ne
 fournit pas pytest, le vérificateur peut utiliser la version du système.
 
 Le banc calcule les empreintes au démarrage. Avant et après chaque essai,

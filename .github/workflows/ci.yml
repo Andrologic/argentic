@@ -316,11 +316,18 @@ jobs:
         if: runner.os == 'Linux' && inputs.suite != 'reader' && matrix.lane == 'support'
         run: |
           report="$RUNNER_TEMP/argentic-fixtures.log"
+          # Rust checkers require an explicit sysroot even when cargo is on PATH.
+          if python3 scripts/bench-real-models.py --check-fixtures \
+            --case rust-workspace-integration > "$report" 2>&1; then
+            echo "Missing Rust checker tools were silently accepted"
+            exit 1
+          fi
+          grep -F 'Incomplete checker corpus: missing tools for 1/1' "$report"
           python3 -u scripts/bench-real-models.py --check-fixtures \
             --argentic-host "$CARGO_TARGET_DIR/debug/argentic-host" \
             --rust-sysroot "$(rustc --print sysroot)" \
             --pytest-dir "$RUNNER_TEMP/argentic-pytest" | tee "$report"
-          # The benchmark normally skips cases with missing tools and exits successfully.
+          # Guard against accidentally narrowing the selected corpus.
           awk '/: skipped / { skipped++ }
                /: [0-9]+ examples passed$/ { passed[$1] = 1 }
                END {

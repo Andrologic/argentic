@@ -979,9 +979,17 @@ def observe_run(args, case, runner, repetition, api_key):
 def check_fixtures(args, cases):
     from real_model_cases import checker_examples
 
+    missing = {case.name: tools for case in cases if (tools := unavailable_tools(args, case))}
+    for name, tools in missing.items():
+        print(f"{name}: skipped (missing {', '.join(tools)})")
+    if missing and (not args.allow_missing_tools or len(missing) == len(cases)):
+        raise SystemExit(
+            f"Incomplete checker corpus: missing tools for {len(missing)}/{len(cases)} selected cases. "
+            "Provide the tools, select available cases with --case or use --allow-missing-tools "
+            "for a partial check with at least one available case."
+        )
     for case in cases:
-        if missing := unavailable_tools(args, case):
-            print(f"{case.name}: skipped (missing {', '.join(missing)})")
+        if case.name in missing:
             continue
         examples = checker_examples(case)
         assert sum(expected for _, _, expected in examples) >= 2
@@ -1614,7 +1622,11 @@ def main():
     parser.add_argument("--upstream-kind", choices=("native", "gateway"), help="operator-declared upstream implementation")
     parser.add_argument("--reasoning-replay", choices=("off", "reasoning_content", "reasoning"))
     parser.add_argument("--check-fixtures", action="store_true", help="run the checker self-tests without models")
+    parser.add_argument("--allow-missing-tools", action="store_true",
+                        help="allow a partial --check-fixtures run when some tools are missing")
     args = parser.parse_args()
+    if args.allow_missing_tools and not args.check_fixtures:
+        parser.error("--allow-missing-tools requires --check-fixtures")
     if args.argentic_toolchain and args.check_fixtures and not args.argentic_host:
         parser.error("--argentic-toolchain requires --argentic-host for fixture checks")
     if args.argentic_toolchain and not args.check_fixtures and (
