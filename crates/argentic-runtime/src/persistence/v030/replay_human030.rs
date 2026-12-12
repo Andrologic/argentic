@@ -12,6 +12,17 @@ use crate::persistence::{
 
 type NativeError = Box<dyn std::error::Error + Send + Sync>;
 type Result<T> = std::result::Result<T, NativeError>;
+
+// Keep storage failures typed for recovery. A divergent proof must retain
+// the original readback message without the EngineFailure display prefix.
+fn readback_error(error: crate::persistence::dto::EngineFailure) -> NativeError {
+    if error.code == "STORAGE" {
+        error.into()
+    } else {
+        error.message.into()
+    }
+}
+
 fn failure(_: &str, _: &str, message: &str) -> NativeError {
     message.to_owned().into()
 }
@@ -275,7 +286,7 @@ pub(super) async fn verify(
     let index_rows = if compact {
         clock_journal030::index_tx(db, id)
             .await
-            .map_err(|e| e.message)?
+            .map_err(readback_error)?
     } else {
         Vec::new()
     };
@@ -772,7 +783,7 @@ pub(super) async fn verify(
             ticket.state_json = previous.clone();
             let retained = clock_journal030::load_segment_tx(db, &ticket)
                 .await
-                .map_err(|e| e.message)?;
+                .map_err(readback_error)?;
             require(retained == segment, "Clock checkpoint differs from replay")?;
         }
     }
@@ -886,7 +897,7 @@ pub(super) async fn verify(
                     native_owner.try_get("generation")?,
                 )
                 .await
-                .map_err(|error| error.message)?
+                .map_err(readback_error)?
             } else {
                 false
             };

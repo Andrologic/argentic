@@ -426,6 +426,55 @@ async fn an_approval_can_expire_while_the_host_is_down() {
         .is_some());
 }
 
+// Host startup requires exclusive access. Await close on fixture connections
+// before reopening the host so the SQLite worker has released its handles.
+async fn fixture_connection(root: &Path) -> SqliteConnection {
+    SqliteConnection::connect_with(
+        &SqliteConnectOptions::new().filename(root.join("data/engine.sqlite")),
+    )
+    .await
+    .unwrap()
+}
+
+async fn owner_transfers(root: &Path) -> i64 {
+    let mut db = fixture_connection(root).await;
+    let count = sqlx::query_scalar("SELECT count(*) FROM engine_flow030_previous_owners")
+        .fetch_one(&mut db)
+        .await
+        .unwrap();
+    db.close().await.unwrap();
+    count
+}
+
+#[tokio::test]
+async fn native_approval_rejects_divergent_entry_before_owner_transfer() {
+    let temp = fixture(wait_flow(86_400_000));
+    let root = temp.path();
+    let mut before = Process::open(root, POLICY, false).await;
+    let (identity, scope) = start(&mut before).await;
+    let request = before.approval(&scope, None).await;
+    before.child.kill().await.unwrap();
+
+    let mut db = fixture_connection(root).await;
+    let changed = sqlx::query(
+        "UPDATE engine_flow030_events SET event_json=replace(event_json,'Review this','Old version')
+         WHERE event_id='start:enter' AND instr(event_json,'Review this')>0",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(changed.rows_affected(), 1);
+    db.close().await.unwrap();
+    let mut after = Process::open(root, POLICY, true).await;
+    assert_eq!(owner_transfers(root).await, 0);
+    assert_eq!(verdict(&mut after, &scope, &identity).await, "interrupted");
+    assert!(after
+        .send(answer(&scope, &request, "divergent"))
+        .await
+        .get("error")
+        .is_some());
+}
+
 #[tokio::test]
 async fn a_changed_approved_policy_fences_the_previous_run() {
     let temp = fixture(wait_flow(86_400_000));
@@ -501,6 +550,7 @@ async fn checkpoint_budget(database: &Path) -> Value {
     let budget: String = sqlx::query_scalar(
         "SELECT CAST(history AS TEXT) -> '$.runBudget' FROM engine_argentic_session_checkpoints WHERE length(history)>0",
     ).fetch_one(&mut db).await.unwrap();
+    db.close().await.unwrap();
     serde_json::from_str(&budget).unwrap()
 }
 
@@ -669,15 +719,12 @@ async fn restart_accepts_successive_works_from_two_verified_owners() {
         host.child.kill().await.unwrap();
         if answer_id == "first" {
             // The previous release could already resume one work with a budget.
-            let mut db = SqliteConnection::connect_with(
-                &SqliteConnectOptions::new().filename(root.join("data/engine.sqlite")),
-            )
-            .await
-            .unwrap();
+            let mut db = fixture_connection(root).await;
             let changed = sqlx::query(
                 "UPDATE engine_argentic_session_checkpoints SET history=CAST(json_remove(CAST(history AS TEXT),'$.restartDigest') AS BLOB)"
             ).execute(&mut db).await.unwrap();
             assert_eq!(changed.rows_affected(), 1);
+            db.close().await.unwrap();
         }
         host = Process::open(root, POLICY, true).await;
         host.result(answer(&scope, &request, answer_id)).await;
@@ -721,17 +768,7 @@ async fn restart_checks_the_effective_permissions_and_credential_before_transfer
         let mut after = Process::open_with_env(root, POLICY, true, &env).await;
         assert_eq!(verdict(&mut after, &scope, &identity).await, "interrupted");
         assert!(!server.has_pending_request());
-        let mut db = SqliteConnection::connect_with(
-            &SqliteConnectOptions::new().filename(root.join("data/engine.sqlite")),
-        )
-        .await
-        .unwrap();
-        let transfers: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM engine_flow030_previous_owners")
-                .fetch_one(&mut db)
-                .await
-                .unwrap();
-        assert_eq!(transfers, 0);
+        assert_eq!(owner_transfers(root).await, 0);
     }
 }
 
@@ -779,6 +816,7 @@ async fn incompatible_argentic_history_interrupts_before_owner_transfer() {
             doc["flow"]["steps"]["middle"]["instance"] = json!("beta");
             std::fs::write(path, doc.to_string()).unwrap();
         }
+        eprintln!("{case} — starting host");
         let mut before = Process::open(root, POLICY, true).await;
         let (identity, scope) = start(&mut before).await;
         submit(server.next().await, "First result");
@@ -786,19 +824,19 @@ async fn incompatible_argentic_history_interrupts_before_owner_transfer() {
         let request = before.approval(&scope, None).await;
         before.child.kill().await.unwrap();
 
-        let mut db = SqliteConnection::connect_with(
-            &SqliteConnectOptions::new().filename(root.join("data/engine.sqlite")),
-        ).await.unwrap();
         if let Some(sql) = mutation {
+            let mut db = fixture_connection(root).await;
             assert_eq!(sqlx::query(sql).execute(&mut db).await.unwrap().rows_affected(), 1, "{case}");
+            db.close().await.unwrap();
         }
+        eprintln!("{case} — reopening host");
         let mut after = Process::open(root, POLICY, true).await;
         assert_eq!(verdict(&mut after, &scope, &identity).await, "interrupted", "{case}");
         assert!(after.send(answer(&scope, &request, "refused")).await.get("error").is_some(), "{case}");
         assert!(!server.has_pending_request(), "{case}");
-        let transfers: i64 = sqlx::query_scalar("SELECT count(*) FROM engine_flow030_previous_owners")
-            .fetch_one(&mut db).await.unwrap();
-        assert_eq!(transfers, 0, "{case}");
+        assert_eq!(owner_transfers(root).await, 0, "{case}");
+        after.result(json!({"op":"quit","approved":[]})).await;
+        assert!(after.child.wait().await.unwrap().success(), "{case}");
     }
 }
 
@@ -837,16 +875,13 @@ async fn restart_interrupts_an_accepted_legacy_checkpoint_without_a_budget() {
     let request = before.approval(&scope, None).await;
     before.child.kill().await.unwrap();
 
-    let mut db = SqliteConnection::connect_with(
-        &SqliteConnectOptions::new().filename(root.join("data/engine.sqlite")),
-    )
-    .await
-    .unwrap();
+    let mut db = fixture_connection(root).await;
     let changed = sqlx::query(
         "UPDATE engine_argentic_session_checkpoints SET history=CAST(json_remove(CAST(history AS TEXT),'$.runBudget') AS BLOB)
          WHERE json_type(CAST(history AS TEXT),'$.runBudget')='object'"
     ).execute(&mut db).await.unwrap();
     assert_eq!(changed.rows_affected(), 1);
+    db.close().await.unwrap();
     let mut after = Process::open(root, POLICY, true).await;
     assert_eq!(verdict(&mut after, &scope, &identity).await, "interrupted");
     assert!(after
@@ -855,11 +890,7 @@ async fn restart_interrupts_an_accepted_legacy_checkpoint_without_a_budget() {
         .get("error")
         .is_some());
     assert!(!server.has_pending_request());
-    let transfers: i64 = sqlx::query_scalar("SELECT count(*) FROM engine_flow030_previous_owners")
-        .fetch_one(&mut db)
-        .await
-        .unwrap();
-    assert_eq!(transfers, 0);
+    assert_eq!(owner_transfers(root).await, 0);
 }
 
 #[tokio::test]
@@ -873,11 +904,7 @@ async fn checkpoint_storage_failure_leaves_the_previous_owner_for_retry() {
     let request = before.approval(&scope, None).await;
     before.child.kill().await.unwrap();
 
-    let mut db = SqliteConnection::connect_with(
-        &SqliteConnectOptions::new().filename(root.join("data/engine.sqlite")),
-    )
-    .await
-    .unwrap();
+    let mut db = fixture_connection(root).await;
     let (row, event): (i64, String) = sqlx::query_as(
         "SELECT rowid, event_json FROM engine_flow030_events
          WHERE json_type(event_json, '$.kind.WorkResult.result.Completed')='object'",
@@ -895,6 +922,7 @@ async fn checkpoint_storage_failure_leaves_the_previous_owner_for_retry() {
         .execute(&mut db)
         .await
         .unwrap();
+    db.close().await.unwrap();
     let config =
         serde_json::from_slice(&std::fs::read(root.join("argentic.json")).unwrap()).unwrap();
     let error = Host::open_resuming(
@@ -912,18 +940,16 @@ async fn checkpoint_storage_failure_leaves_the_previous_owner_for_retry() {
     .err()
     .unwrap();
     assert_eq!(error.code, "STORAGE");
-    let transfers: i64 = sqlx::query_scalar("SELECT count(*) FROM engine_flow030_previous_owners")
-        .fetch_one(&mut db)
-        .await
-        .unwrap();
-    assert_eq!(transfers, 0);
+    assert_eq!(owner_transfers(root).await, 0);
 
+    let mut db = fixture_connection(root).await;
     sqlx::query("UPDATE engine_flow030_events SET event_json=? WHERE rowid=?")
         .bind(event)
         .bind(row)
         .execute(&mut db)
         .await
         .unwrap();
+    db.close().await.unwrap();
     let mut after = Process::open(root, POLICY, true).await;
     assert_eq!(after.approval(&scope, None).await["id"], request["id"]);
 }

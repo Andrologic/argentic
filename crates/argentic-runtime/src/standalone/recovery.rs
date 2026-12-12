@@ -34,6 +34,13 @@ impl Host {
             Err(error) if error.code == "STORAGE" => return Err(error),
             Err(_) => return Ok(None),
         };
+        // Even an approval before the first handoff depends on the captured entry.
+        // Preserve storage errors from the eligibility queries before replay.
+        if !crate::persistence::replay_verify030::restart_history_matches(db, &state.identity)
+            .await?
+        {
+            return Ok(None);
+        }
         let prepared = self
             .engine
             .prepare_executors030(
@@ -174,9 +181,6 @@ async fn approval_checkpoint(
             work.id == latest.id,
         )
         .await?;
-    }
-    if !crate::persistence::replay_verify030::restart_history_matches(db, id).await? {
-        return Err(unavailable());
     }
     restart_checkpoint(db, capture, latest, attempt, works.len() > 1)
         .await
