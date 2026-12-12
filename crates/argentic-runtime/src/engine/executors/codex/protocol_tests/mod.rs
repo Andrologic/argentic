@@ -270,7 +270,13 @@ for line in sys.stdin:
   f=sys.argv[4]
   params={'threadId':thread,'turnId':'turn1','kind':'command','environmentId':'local','itemId':'native-command','command':'synthetic command' if mode!='approval-missing' else None,'cwd':bootstrap,'additionalPermissions':{'network':None,'fileSystem':{'read':None,'write':[f],'entries':[{'path':{'type':'path','path':f},'access':'write'}]}}}
   print(json.dumps({'id':'native-approval','method':'item/commandExecution/requestApproval','params':params}),flush=True)
-  if external_auth: rotate_auth()
+  if external_auth:
+   # Sending the request does not mean the approval handler is waiting yet.
+   deadline=time.monotonic()+5
+   while not os.path.exists(sys.argv[5]+'.waiting'):
+    if time.monotonic()>=deadline: raise TimeoutError('approval handler did not start')
+    time.sleep(0.005)
+   rotate_auth()
   continue
  if method=='turn/start' and mode=='cancel-auth': rotate_auth()
  if method=='turn/start' and mode.startswith('diagnostic-'):
@@ -662,6 +668,7 @@ impl CommandApprovals030 for TestCommandApprovals {
     ) -> BoxFuture<'a, HostResult<()>> {
         Box::pin(async move {
             if let Some(path) = &self.wait_auth {
+                std::fs::write(path.with_extension("waiting"), b"").unwrap();
                 tokio::time::timeout(std::time::Duration::from_secs(5), async {
                     while !path.exists() {
                         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
