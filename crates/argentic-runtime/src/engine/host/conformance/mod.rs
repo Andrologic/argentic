@@ -1621,6 +1621,7 @@ fn agsdl040_published_runs() {
 async fn check_agsdl040_published_runs() {
     let only = std::env::var("ARGENTIC_SCENARIO").ok();
     let mut failures = Vec::new();
+    let (mut exact, mut adapted, mut skipped) = (0, 0, 0);
     for &(name, raw) in scenarios::SCENARIOS_040 {
         if only.as_deref().is_some_and(|filter| !name.contains(filter)) {
             continue;
@@ -1636,6 +1637,7 @@ async fn check_agsdl040_published_runs() {
             .position(|e| matches!(e, TimelineEvent030::HostRestart(_)))
             .map(|i| scenario.timeline[i..].to_vec());
         if name == "restart-resumes-run" {
+            skipped += 1;
             eprintln!("{name}: SKIP resumption of a live Call across host restart");
             continue;
         }
@@ -1667,9 +1669,10 @@ async fn check_agsdl040_published_runs() {
                 );
                 // AgSDL v0.4.0 spec/flow.md, Default messages: an agent's
                 // text travels as resources.text. Only instructions become
-                // the prompt. Adapt the three pinned fixtures accordingly.
+                // the prompt. Projection represents an absent prompt with
+                // null. Omitting the key would allow any additional prompt.
                 let message = expected["messages"][0].as_object_mut().unwrap();
-                let text = message.remove("prompt").unwrap();
+                let text = message.insert("prompt".into(), Value::Null).unwrap();
                 message.insert("resources".into(), json!({"text":text}));
                 let remaining = projection::compare(&expected, &observed);
                 assert!(remaining.is_empty(), "{remaining:?}");
@@ -1684,14 +1687,26 @@ async fn check_agsdl040_published_runs() {
         .catch_unwind()
         .await;
         match result {
-            Ok(None) => eprintln!("{name}: PASS"),
+            Ok(None) => {
+                exact += 1;
+                eprintln!("{name}: PASS");
+            }
             Ok(Some(differences)) => {
+                adapted += 1;
                 eprintln!("{name}: PUBLISHED MESSAGE MISMATCH {differences:?}")
             }
             Err(panic) => failures.push(format!("{name}: {}", panic_message(panic))),
         }
     }
+    eprintln!("AgSDL 0.4.0: {exact} exact, {adapted} adapted, {skipped} skipped");
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+    assert!(
+        exact + adapted > 0,
+        "No runnable AgSDL 0.4.0 scenario matched ARGENTIC_SCENARIO={only:?}"
+    );
+    if only.is_none() {
+        assert_eq!((exact, adapted, skipped), (46, 3, 1));
+    }
 }
 
 #[tokio::test]
