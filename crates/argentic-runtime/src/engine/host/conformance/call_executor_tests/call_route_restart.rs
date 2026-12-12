@@ -58,7 +58,7 @@ async fn capture_from(pool: &sqlx::SqlitePool) -> StartCapture030 {
 
 async fn crash_before_route(root: &Path) -> ! {
     let cut = std::env::var(CRASH_BOUNDARY).unwrap();
-    if cut == "resume" {
+    if matches!(cut.as_str(), "resume" | "resume-received" | "retirement") {
         let path =
             std::path::PathBuf::from(std::fs::read_to_string(root.join("database")).unwrap());
         let pool = crate::sqlite::open_file(&path).await.unwrap();
@@ -67,12 +67,26 @@ async fn crash_before_route(root: &Path) -> ! {
             crate::test_context::context_with_policy(path.parent().unwrap().join("config"));
         policy.workspace().await;
         let engine = crate::Engine::new();
-        let hook = engine.flow030().install_operator_test_hook("call.terminal");
+        let hook = engine
+            .flow030()
+            .install_operator_test_hook(match cut.as_str() {
+                "resume-received" => "call.received",
+                "retirement" => "clock.reserved",
+                _ => "call.terminal",
+            });
         let tasks = StreamTasks::default();
+        let config = authorize_peer(config);
+        if cut == "retirement" {
+            tokio::select! {
+                _ = hook.reached() => std::process::exit(0),
+                result = engine.recover_call_routes(&pool, &config, &tasks, std::slice::from_ref(&capture), Arc::new(NoAgentActions)) =>
+                    panic!("retirement not reserved: {result:?}"),
+            }
+        }
         let recovered = engine
             .recover_call_routes(
                 &pool,
-                &authorize_peer(config),
+                &config,
                 &tasks,
                 std::slice::from_ref(&capture),
                 Arc::new(NoAgentActions),
@@ -97,15 +111,28 @@ async fn crash_before_route(root: &Path) -> ! {
         }}
     });
     let steps = &mut document["flow"]["steps"];
-    if matches!(cut.as_str(), "chain" | "second" | "fork") {
+    if matches!(cut.as_str(), "chain" | "received-chain" | "second" | "fork") {
         steps["build"]["next"] = json!("check");
         steps["check"] =
             json!({"type":"call","mcp":{"server":"peer","tool":"check"},"next":"pack"});
         steps["pack"] = json!({"type":"call","mcp":{"server":"peer","tool":"pack"},"next":"ship"});
+        if cut == "received-chain" {
+            // Only a normalized tool failure may reach pack. The next restart
+            // must also accept that consumed route in the historical prefix.
+            steps["check"]["mcp"]["tool"] = json!("reject");
+            steps["check"]["next"] = json!({"passed":[],"failed":"pack"});
+        }
         if cut == "fork" {
             steps["check"]["next"] = json!(["pack", "ship"]);
             steps["pack"].as_object_mut().unwrap().remove("next");
         }
+    }
+    if cut == "received-fork" {
+        steps["build"]["next"] = json!(["check", "ship"]);
+        steps["check"] = json!({"type":"call","mcp":{"server":"peer","tool":"check"}});
+    }
+    if cut == "timed" {
+        steps["build"]["timeoutMs"] = json!(30000);
     }
     if cut == "unused" {
         document["compositions"] = json!({
@@ -127,7 +154,10 @@ async fn crash_before_route(root: &Path) -> ! {
     )
     .await;
     let boundary = match cut.as_str() {
-        "call.received" => "call.received",
+        "call.received" | "received-chain" | "received-stop" | "received-fork" | "timed" => {
+            "call.received"
+        }
+        AFTER_END_RECORD => AFTER_END_RECORD,
         "call.terminal" | "stopped" | "chain" | "second" | "fork" | "unused" => "call.terminal",
         _ => unreachable!(),
     };
@@ -157,7 +187,7 @@ async fn crash_before_route(root: &Path) -> ! {
     tokio::time::timeout(Duration::from_secs(seconds), hook.reached())
         .await
         .unwrap_or_else(|_| panic!("missing crash boundary {cut}"));
-    if cut == "stopped" {
+    if matches!(cut.as_str(), "stopped" | "received-stop") {
         flow::request_system_stop030(
             f.host.flow030(),
             &f.pool,
@@ -178,11 +208,11 @@ async fn crash_before_route(root: &Path) -> ! {
     std::process::exit(0);
 }
 
-#[tokio::test]
-async fn entry_call_routes_once_across_process_restart() {
-    if let Some(root) = std::env::var_os(CRASH_ROOT) {
-        crash_before_route(Path::new(&root)).await;
-    }
+async fn peer() -> (
+    Arc<Mutex<Vec<String>>>,
+    std::net::SocketAddr,
+    tokio::task::JoinHandle<()>,
+) {
     let calls = Arc::new(Mutex::new(Vec::new()));
     let recorded = calls.clone();
     let app = Router::new().route(
@@ -200,7 +230,13 @@ async fn entry_call_routes_once_across_process_restart() {
                             .lock()
                             .unwrap()
                             .push(message["params"]["name"].as_str().unwrap().to_owned());
-                        json!({"content":[{"type":"text","text":"done"}]})
+                        if message["params"]["name"] == "build" {
+                            json!({"structuredContent":{"n":9007199254740993_u64},"content":[{"type":"text","text":"unused"}]})
+                        } else if message["params"]["name"] == "reject" {
+                            json!({"isError":true,"content":[{"type":"text","text":"check failed"}]})
+                        } else {
+                            json!({"content":[{"type":"text","text":"done"}]})
+                        }
                     }
                     method => panic!("unexpected MCP method {method}"),
                 };
@@ -211,11 +247,25 @@ async fn entry_call_routes_once_across_process_restart() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (calls, addr, server)
+}
+
+#[tokio::test]
+async fn entry_call_routes_once_across_process_restart() {
+    if let Some(root) = std::env::var_os(CRASH_ROOT) {
+        crash_before_route(Path::new(&root)).await;
+    }
+    let (calls, addr, server) = peer().await;
     #[derive(Debug, PartialEq)]
     enum Case {
         Resume,
         SameGeneration,
         ThreeRestarts,
+        ReceivedChain,
+        PendingRetirement,
+        ReceivedStop,
+        AuthoredExpiry,
+        ReceivedFork,
         Fork,
         NoHttp,
         DuplicateApproval,
@@ -232,7 +282,7 @@ async fn entry_call_routes_once_across_process_restart() {
         ReceiptUnavailable,
         ClockUnavailable,
         HumanReadUnavailable,
-        RawOnly,
+        JoinOnly,
         PolicyDenied,
         ForeignCapture,
         Corrupt(&'static str),
@@ -243,6 +293,11 @@ async fn entry_call_routes_once_across_process_restart() {
         UnusedComposition,
         SameGeneration,
         ThreeRestarts,
+        ReceivedChain,
+        PendingRetirement,
+        ReceivedStop,
+        AuthoredExpiry,
+        ReceivedFork,
         Fork,
         NoHttp,
         DuplicateApproval,
@@ -270,7 +325,7 @@ async fn entry_call_routes_once_across_process_restart() {
         ReceiptUnavailable,
         ClockUnavailable,
         HumanReadUnavailable,
-        RawOnly,
+        JoinOnly,
         PolicyDenied,
         ForeignCapture,
         Corrupt("UPDATE engine_flow030_call_recovery SET physical_end=NULL"),
@@ -282,12 +337,17 @@ async fn entry_call_routes_once_across_process_restart() {
     ];
     for case in cases {
         let boundary = match case {
+            ReceivedChain => "received-chain",
+            PendingRetirement => "call.received",
+            ReceivedStop => "received-stop",
+            AuthoredExpiry => "timed",
+            ReceivedFork => "received-fork",
             ThreeRestarts | LostGeneration => "chain",
             SameGeneration | DamagedHistory(_) | DuplicateApproval | NoHttp | RouteUnavailable
             | ReplayUnavailable | Stop | PolicyDenied => "second",
             Fork => "fork",
             UnusedComposition => "unused",
-            RawOnly => "call.received",
+            JoinOnly => AFTER_END_RECORD,
             StoppedBeforeCrash => "stopped",
             _ => "call.terminal",
         };
@@ -298,12 +358,27 @@ async fn entry_call_routes_once_across_process_restart() {
             "::entry_call_routes_once_across_process_restart"
         );
         let path = run_crashed_host(directory.path(), test, Some(addr), Some(boundary)).await;
-        let chain = ["build", "check", "pack", "ship"];
+        let check = if case == ReceivedChain {
+            "reject"
+        } else {
+            "check"
+        };
+        let chain = ["build", check, "pack", "ship"];
         let mut completed = if matches!(boundary, "second" | "fork") {
             2
         } else {
             1
         };
+        if case == PendingRetirement {
+            run_crashed_host(directory.path(), test, Some(addr), Some("retirement")).await;
+        }
+        if case == ReceivedChain {
+            for _ in 0..2 {
+                assert_eq!(*calls.lock().unwrap(), chain[..completed]);
+                run_crashed_host(directory.path(), test, Some(addr), Some("resume-received")).await;
+                completed += 1;
+            }
+        }
         if boundary == "chain" {
             let cuts = if case == ThreeRestarts { 3 } else { 2 };
             while completed < cuts {
@@ -372,6 +447,21 @@ async fn entry_call_routes_once_across_process_restart() {
             );
         }
         let mut engine = crate::Engine::new();
+        if case == AuthoredExpiry {
+            let start: String =
+                sqlx::query_scalar("SELECT admitted_ms FROM engine_flow030_clock_works")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            engine
+                .flow030()
+                .humans
+                .virtual_clock()
+                .await
+                .unwrap()
+                .advance_to(start.parse::<u64>().unwrap() + 30_000)
+                .unwrap();
+        }
         let gap = matches!(case, Stop | RestartAgain).then(|| {
             engine
                 .flow030()
@@ -480,7 +570,7 @@ async fn entry_call_routes_once_across_process_restart() {
             .recover_call_routes(&pool, &config, &tasks, &approved, Arc::new(NoAgentActions))
             .await
             .unwrap();
-        if case == StoppedBeforeCrash {
+        if matches!(case, StoppedBeforeCrash | ReceivedStop) {
             assert!(recovered.is_empty());
             let state = engine
                 .request_stop(
@@ -509,6 +599,8 @@ async fn entry_call_routes_once_across_process_restart() {
             Resume
                 | SameGeneration
                 | ThreeRestarts
+                | ReceivedChain
+                | PendingRetirement
                 | RouteUnavailable
                 | ReplayUnavailable
                 | Stop
@@ -527,6 +619,15 @@ async fn entry_call_routes_once_across_process_restart() {
                     .await
                     .unwrap();
             assert_eq!(interrupted, 1);
+            if matches!(case, ReceivedFork | AuthoredExpiry) {
+                let raw: bool = sqlx::query_scalar(
+                    "SELECT status='received' AND receipt_json IS NULL FROM engine_flow030_calls",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                assert!(raw);
+            }
             assert_eq!(*calls.lock().unwrap(), prefix, "{case:?}");
             pool.close().await;
             continue;
@@ -606,7 +707,7 @@ async fn entry_call_routes_once_across_process_restart() {
             assert_eq!(starts.len(), expected.len());
             assert_eq!(starts[0], ("owner".into(), "generation".into()));
             for (i, pair) in starts.windows(2).enumerate() {
-                let transfer = case == ThreeRestarts || i + 1 == completed;
+                let transfer = matches!(case, ThreeRestarts | ReceivedChain) || i + 1 == completed;
                 assert_eq!(pair[0].0 != pair[1].0, transfer);
                 assert_eq!(pair[0].1 != pair[1].1, transfer);
             }
@@ -617,5 +718,248 @@ async fn entry_call_routes_once_across_process_restart() {
                 .await;
         assert!(replay.ok, "{:?}", replay.divergence);
     }
+    server.abort();
+}
+
+#[tokio::test]
+async fn received_call_requires_an_intact_join_and_an_unexpired_clock() {
+    if let Some(root) = std::env::var_os(CRASH_ROOT) {
+        crash_before_route(Path::new(&root)).await;
+    }
+    let (calls, addr, server) = peer().await;
+    let test = concat!(
+        module_path!(),
+        "::received_call_requires_an_intact_join_and_an_unexpired_clock"
+    );
+    let directory = tempfile::tempdir().unwrap();
+    let path = run_crashed_host(directory.path(), test, Some(addr), Some("call.received")).await;
+    let pool = crate::sqlite::open_file(&path).await.unwrap();
+    let capture = capture_from(&pool).await;
+    let root = path.parent().unwrap();
+    let (config, policy) = crate::test_context::context_with_policy(root.join("config"));
+    let config = authorize_peer(config);
+    let tasks = StreamTasks::default();
+    let (raw, started, budget): (String, String, String) = sqlx::query_as(
+        "SELECT received_json, admitted_ms, timeout_json FROM engine_flow030_calls
+         JOIN engine_flow030_call_recovery USING(call_id)
+         JOIN engine_flow030_clock_works USING(system_id,invocation_id,activation_id)
+         WHERE status='received' AND receipt_json IS NULL AND physical_end='transportJoined'
+           AND length(executor_json ->> '$.receivedSha256')=64 AND retired=0",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let started: u64 = started.parse().unwrap();
+    let budget: u64 = budget.parse().unwrap();
+    assert_eq!(*calls.lock().unwrap(), ["build"]);
+
+    // Take independent copies of the real crash, including the WAL. Each
+    // rejection must leave the raw receipt unpublished and fence that copy.
+    policy.workspace().await;
+    let mutations = [
+        "denied",
+        "expired",
+        "backwards",
+        "UPDATE engine_flow030_call_recovery SET physical_end=NULL",
+        "UPDATE engine_flow030_call_recovery SET physical_end='linuxReaper'",
+        "UPDATE engine_flow030_call_recovery SET executor_json=json_remove(executor_json,'$.receivedSha256')",
+        "UPDATE engine_flow030_call_recovery SET executor_json=json_set(executor_json,'$.identity.requestId',call_id || ':3')",
+        "UPDATE engine_flow030_call_recovery SET executor_json=json_set(executor_json,'$.identity.server','other')",
+        "UPDATE engine_flow030_calls SET received_json=json_set(received_json,'$.end.event.text','changed')",
+        "UPDATE engine_flow030_calls SET received_json=json_set(received_json,'$.physical.receiptId','other')",
+        "UPDATE engine_flow030_calls SET prepared_json=json_set(prepared_json,'$.tool','ship')",
+        "UPDATE engine_flow030_owners SET generation='other'",
+        "UPDATE engine_flow030_outbox SET settlement_json='{}'",
+        "UPDATE engine_flow030_clock_works SET retired=1",
+        "UPDATE engine_flow030_clock_works SET snapshot_json='{}'",
+        "INSERT INTO engine_flow030_call_causes SELECT call_id,'{}' FROM engine_flow030_calls",
+        "INSERT INTO engine_flow030_clock_controls SELECT system_id,invocation_id,activation_id,'timeout','TIMEOUT',admitted_ms,0 FROM engine_flow030_clock_works",
+        "INSERT INTO engine_flow030_clock_events SELECT system_id,invocation_id,'pending','{}',NULL FROM engine_flow030_clock",
+    ];
+    for (i, mutation) in mutations.into_iter().enumerate() {
+        let copy = root.join(format!("case-{i}.db"));
+        sqlx::query("VACUUM INTO ?")
+            .bind(copy.to_str().unwrap())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let db = crate::sqlite::open_file(&copy).await.unwrap();
+        let engine = crate::Engine::new();
+        let context = match mutation {
+            "denied" => {
+                authorize_peer(crate::test_context::context_with_policy(root.join("config")).0)
+            }
+            "expired" | "backwards" => {
+                let now = if mutation == "expired" {
+                    started + budget
+                } else {
+                    started - 1
+                };
+                engine
+                    .flow030()
+                    .humans
+                    .virtual_clock()
+                    .await
+                    .unwrap()
+                    .advance_to(now)
+                    .unwrap();
+                config.clone()
+            }
+            sql => {
+                if sql.starts_with("UPDATE engine_flow030_calls ") {
+                    sqlx::query("DROP TRIGGER engine_flow030_call_progress")
+                        .execute(&db)
+                        .await
+                        .unwrap();
+                }
+                assert_eq!(
+                    sqlx::query(sqlx::AssertSqlSafe(sql))
+                        .execute(&db)
+                        .await
+                        .unwrap()
+                        .rows_affected(),
+                    1
+                );
+                config.clone()
+            }
+        };
+        let recovered = engine
+            .recover_call_routes(
+                &db,
+                &context,
+                &tasks,
+                std::slice::from_ref(&capture),
+                Arc::new(NoAgentActions),
+            )
+            .await
+            .unwrap();
+        assert!(recovered.is_empty(), "{mutation}");
+        let fenced: bool = sqlx::query_scalar(
+            "SELECT status='received' AND receipt_json IS NULL
+             AND NOT EXISTS(SELECT 1 FROM engine_flow030_previous_owners)
+             AND EXISTS(SELECT 1 FROM engine_flow030_interruptions)
+             AND NOT EXISTS(SELECT 1 FROM engine_flow030_events WHERE event_id LIKE 'call:%')
+             FROM engine_flow030_calls",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert!(fenced, "{mutation}");
+        assert_eq!(*calls.lock().unwrap(), ["build"], "{mutation}");
+        db.close().await;
+    }
+
+    // Policy read errors and failures between result application and transfer
+    // are retryable on the very same database.
+    let mut faults = pool.acquire().await.unwrap();
+    for fault in [
+        "policy",
+        "retirement",
+        "transfer",
+        "ignored-retirement",
+        "ignored-history",
+        "ignored-owner",
+        "ignored-outbox",
+        "ignored-terminal",
+        "ignored-event",
+        "ignored-effect",
+        "ignored-state",
+    ] {
+        let context = match fault {
+            "policy" => HostContext::new(
+                root.join("config"),
+                Arc::new(UnavailablePolicy { malformed: true }),
+            ),
+            _ => {
+                let trigger = match fault {
+                    "retirement" => "CREATE TRIGGER reject_write BEFORE INSERT ON engine_flow030_clock_events BEGIN SELECT RAISE(ABORT,'clock'); END",
+                    "transfer" => "CREATE TRIGGER reject_write BEFORE INSERT ON engine_flow030_previous_owners BEGIN SELECT RAISE(ABORT,'transfer'); END",
+                    "ignored-retirement" => "CREATE TRIGGER reject_write BEFORE INSERT ON engine_flow030_clock_events BEGIN SELECT RAISE(IGNORE); END",
+                    "ignored-history" => "CREATE TRIGGER reject_write BEFORE INSERT ON engine_flow030_previous_owners BEGIN SELECT RAISE(IGNORE); END",
+                    "ignored-owner" => "CREATE TRIGGER reject_write BEFORE UPDATE OF owner_epoch ON engine_flow030_owners BEGIN SELECT RAISE(IGNORE); END",
+                    "ignored-outbox" => "CREATE TRIGGER reject_write BEFORE UPDATE OF owner_epoch ON engine_flow030_outbox BEGIN SELECT RAISE(IGNORE); END",
+                    "ignored-terminal" => "CREATE TRIGGER reject_write BEFORE UPDATE OF receipt_json ON engine_flow030_calls BEGIN SELECT RAISE(IGNORE); END",
+                    "ignored-event" => "CREATE TRIGGER reject_write BEFORE INSERT ON engine_flow030_events BEGIN SELECT RAISE(IGNORE); END",
+                    "ignored-effect" => "CREATE TRIGGER reject_write BEFORE INSERT ON engine_flow030_outbox BEGIN SELECT RAISE(IGNORE); END",
+                    "ignored-state" => "CREATE TRIGGER reject_write BEFORE UPDATE OF state_json ON engine_flow030_runs BEGIN SELECT RAISE(IGNORE); END",
+                    _ => unreachable!(),
+                };
+                sqlx::query(trigger).execute(&mut *faults).await.unwrap();
+                config.clone()
+            }
+        };
+        let error = crate::Engine::new()
+            .recover_call_routes(
+                &pool,
+                &context,
+                &tasks,
+                std::slice::from_ref(&capture),
+                Arc::new(NoAgentActions),
+            )
+            .await
+            .expect_err(fault);
+        assert_eq!(
+            error.code,
+            if fault == "policy" {
+                "CORRELATION"
+            } else {
+                "STORAGE"
+            },
+            "{fault}"
+        );
+        let unchanged: bool = sqlx::query_scalar(
+            "SELECT status='received' AND received_json=? AND receipt_json IS NULL
+             AND NOT EXISTS(SELECT 1 FROM engine_flow030_interruptions)
+             AND NOT EXISTS(SELECT 1 FROM engine_flow030_previous_owners)
+             AND NOT EXISTS(SELECT 1 FROM engine_flow030_clock_events WHERE output_json IS NULL)
+             AND NOT EXISTS(SELECT 1 FROM engine_flow030_events WHERE event_id LIKE 'call:%')
+             FROM engine_flow030_calls",
+        )
+        .bind(&raw)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(unchanged, "{fault}");
+        assert_eq!(*calls.lock().unwrap(), ["build"]);
+        if fault != "policy" {
+            sqlx::query("DROP TRIGGER reject_write")
+                .execute(&mut *faults)
+                .await
+                .unwrap();
+        }
+    }
+    drop(faults);
+    let engine = crate::Engine::new();
+    let recovered = engine
+        .recover_call_routes(
+            &pool,
+            &config,
+            &tasks,
+            std::slice::from_ref(&capture),
+            Arc::new(NoAgentActions),
+        )
+        .await
+        .unwrap();
+    assert_eq!(recovered, [capture.identity]);
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        engine.flow030().supervisors.wait("system"),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(*calls.lock().unwrap(), ["build", "ship"]);
+    let published: bool = sqlx::query_scalar(
+        "SELECT status='terminal' AND received_json=? AND receipt_json ->> '$.received' = received_json
+         AND receipt_json ->> '$.result.outputJson' = '{\"outcome\":\"passed\",\"data\":{\"n\":9007199254740993}}'
+         AND (SELECT count(*) FROM engine_flow030_events WHERE event_id='call:' || call_id || ':terminal')=1
+         AND (SELECT count(*) FROM engine_flow030_preparations)=1 FROM engine_flow030_calls ORDER BY rowid LIMIT 1"
+    ).bind(raw).fetch_one(&pool).await.unwrap();
+    assert!(published);
+    pool.close().await;
+    let replay =
+        crate::persistence::replay_verify030::verify_path030_with_work(&path, "system", "flow")
+            .await;
+    assert!(replay.ok, "{:?}", replay.divergence);
     server.abort();
 }

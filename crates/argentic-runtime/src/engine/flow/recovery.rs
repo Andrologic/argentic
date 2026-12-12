@@ -5,6 +5,7 @@ use crate::{
     engine::host::{HostStartLease, HostState},
     persistence::{
         dto::EngineOwner,
+        failure,
         flow030::{
             FlowEffect030, FlowEffectKind030, FlowIdentity030, FlowPlan030, FlowState030,
             PrepareRef030,
@@ -162,7 +163,7 @@ pub(crate) async fn adopt<T>(
     let Some((epoch, generation, raw)) = old else {
         return Ok(None);
     };
-    let state: FlowState030 = serde_json::from_str(&raw)?;
+    let mut state: FlowState030 = serde_json::from_str(&raw)?;
     let plan: FlowPlan030 = serde_json::from_str(&capture.compiled_plan_json)?;
     if state.identity != *id || !argentic_core::uses_040_flow(&plan.versions.contract) {
         return Ok(None);
@@ -178,6 +179,23 @@ pub(crate) async fn adopt<T>(
             (approvals, None)
         }
         Profile::EngineCall => {
+            if state.activations.last().is_some_and(|a| a.physical) {
+                // SQL-only authority inside this transaction. Never install
+                // the previous generation or let it claim a single effect.
+                let control = FlowControl030 {
+                    owner: EngineOwner {
+                        system_start_id: id.system_start_id.clone(),
+                        owner_epoch: epoch.clone(),
+                    },
+                    identity: id.clone(),
+                    generation: generation.clone(),
+                    admission: admission.clone(),
+                };
+                state = calls::complete_received(&mut tx, host, lease, &control, capture, &state)
+                    .await?;
+            }
+            // Even a newly normalized result must prove the whole prefix.
+            // Any refusal rolls back the result together with the transfer.
             let Some(route) =
                 calls::restartable_route(&mut tx, &state, &plan, capture, &epoch, &generation)
                     .await?
@@ -198,22 +216,40 @@ pub(crate) async fn adopt<T>(
     let Some(executors) = prepare(&mut tx, &owner, &state, &approvals).await? else {
         return Ok(None);
     };
-    sqlx::query("INSERT INTO engine_flow030_previous_owners VALUES(?,?,?,?)")
+    let history = sqlx::query("INSERT INTO engine_flow030_previous_owners VALUES(?,?,?,?)")
         .bind(&id.system_start_id)
         .bind(&id.flow_invocation_id)
         .bind(&epoch)
         .bind(&generation)
         .execute(&mut *tx)
         .await?;
+    if history.rows_affected() != 1 {
+        return Err(failure(
+            "STORAGE",
+            "owner",
+            "Previous owner was not recorded",
+        ));
+    }
     sqlx::query("UPDATE engine_flow030_outbox SET owner_epoch=? WHERE system_id=? AND invocation_id=? AND status='pending'")
         .bind(&owner.owner_epoch).bind(&id.system_start_id).bind(&id.flow_invocation_id)
         .execute(&mut *tx).await?;
-    sqlx::query("UPDATE engine_flow030_owners SET owner_epoch=?,generation=? WHERE system_id=?")
-        .bind(&owner.owner_epoch)
-        .bind(lease.generation())
-        .bind(&id.system_start_id)
-        .execute(&mut *tx)
-        .await?;
+    // There may be no pending effects. Require all that do exist to have
+    // moved before committing the new owner, even if a trigger skipped a write.
+    let transfer = sqlx::query(
+        "UPDATE engine_flow030_owners SET owner_epoch=?1,generation=?2
+         WHERE system_id=?3 AND invocation_id=?4 AND NOT EXISTS (
+           SELECT 1 FROM engine_flow030_outbox WHERE system_id=?3 AND invocation_id=?4
+             AND status='pending' AND owner_epoch IS NOT ?1)",
+    )
+    .bind(&owner.owner_epoch)
+    .bind(lease.generation())
+    .bind(&id.system_start_id)
+    .bind(&id.flow_invocation_id)
+    .execute(&mut *tx)
+    .await?;
+    if transfer.rows_affected() != 1 {
+        return Err(failure("STORAGE", "owner", "Owner transfer was incomplete"));
+    }
     tx.commit().await?;
     host.flow030()
         .supervisors

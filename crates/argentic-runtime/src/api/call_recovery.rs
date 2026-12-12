@@ -3,7 +3,11 @@ use super::*;
 use crate::engine::{calls::executor, runtime::spawn_recovered_supervisors030};
 
 impl HostState {
-    /// Recover the pending normal route after a linear sequence of completed direct Calls.
+    /// Recover a normal route after a linear sequence of physically completed direct Calls.
+    ///
+    /// The last Call may have a committed terminal result or a bound HTTP MCP
+    /// tool response awaiting normalization. In the latter case the original
+    /// machine budget must still be active. Neither path resends the Call.
     ///
     /// Call once on a fresh Engine after migrations, instead of
     /// [interrupt_previous_runs] and [Self::recover_pending_stops]. The embedding

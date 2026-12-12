@@ -345,6 +345,7 @@ impl HumanBroker030 {
         )?;
         self.admit(host, attempt.start_effect_id(), Some(attempt), None)
             .await
+            .map(|(work, _)| work)
     }
     /// For Call/Approval this authenticates the owned host handoff and capture.
     /// Call must additionally keep its native protocol call-id in request payload.
@@ -360,15 +361,19 @@ impl HumanBroker030 {
             Some(crate::host::HostContext::DEFAULT_REMOTE_MCP_TOOL_BUDGET_MS),
         )
         .await
+        .map(|(work, _)| work)
     }
+    /// Return the transport classification from the authenticated declaration
+    /// even if the Call has its own timeout instead of the remote default.
     pub(crate) async fn admit_call(
         &self,
         host: &HostState,
         start_effect_id: &str,
         remote_mcp_budget_ms: std::num::NonZeroU64,
-    ) -> Result<OwnedHumanWork030> {
+    ) -> Result<bool> {
         self.admit(host, start_effect_id, None, Some(remote_mcp_budget_ms))
             .await
+            .map(|(_, remote_mcp)| remote_mcp)
     }
     async fn admit(
         &self,
@@ -376,7 +381,7 @@ impl HumanBroker030 {
         effect_id: &str,
         attempt: Option<&FlowWorkAttempt030>,
         remote_mcp_budget_ms: Option<std::num::NonZeroU64>,
-    ) -> Result<OwnedHumanWork030> {
+    ) -> Result<(OwnedHumanWork030, bool)> {
         self.settle_pending_flow_clock(host).await?;
         let lease = host.start_lease().await?;
         let _gate = host
@@ -477,14 +482,11 @@ impl HumanBroker030 {
             .map(|s| argentic_core::durable_json::value(&s.declaration_json))
             .transpose()?
             .unwrap_or(Value::Null);
+        let remote_mcp =
+            crate::persistence::call_protocol030::is_remote_mcp_call(&document, &declaration);
         let timeout = timeout.or_else(|| {
             remote_mcp_budget_ms
-                .filter(|_| {
-                    crate::persistence::call_protocol030::is_remote_mcp_call(
-                        &document,
-                        &declaration,
-                    )
-                })
+                .filter(|_| remote_mcp)
                 .map(|budget| budget.to_string())
         });
         let answer_timeout = if let Some(agent) = agent {
@@ -509,7 +511,7 @@ impl HumanBroker030 {
         if let Some(previous) = previous {
             require(previous == raw_owned, "Conflicting clock admission")?;
             tx.commit().await?;
-            return Ok(owned);
+            return Ok((owned, remote_mcp));
         }
         sqlx::query("INSERT INTO engine_flow030_clock_works(system_id,invocation_id,activation_id,start_effect_id,owner_epoch,generation,kind,work_json,admitted_ms,timeout_json,answer_timeout_json) VALUES(?,?,?,?,?,?,?,?,?,?,?)")
             .bind(&self.identity.system_start_id).bind(&self.identity.flow_invocation_id).bind(owned.work_id()).bind(effect_id)
@@ -546,7 +548,7 @@ impl HumanBroker030 {
         host.flow030()
             .operator_test_yield("approval.clock.ack")
             .await;
-        Ok(owned)
+        Ok((owned, remote_mcp))
     }
     async fn verify_work(&self, db: &mut SqliteConnection, work: &OwnedHumanWork030) -> Result<()> {
         require(

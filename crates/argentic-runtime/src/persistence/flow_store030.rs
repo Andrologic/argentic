@@ -202,6 +202,18 @@ fn verified_delta(row: &SqliteRow) -> StoreResult<EventRecord030> {
     })
 }
 
+// Each write here follows a successful read or a fresh reduction under
+// the same writer transaction. A skipped row is an incomplete write,
+// not a disagreement with a previously committed event.
+fn require_written(result: sqlx::sqlite::SqliteQueryResult, expected: u64) -> StoreResult<()> {
+    if result.rows_affected() != expected {
+        return Err(StoreError030::Sql(sqlx::Error::Protocol(
+            "Incomplete flow journal write".into(),
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) async fn externalize_records(
     db: &mut SqliteConnection,
     state: &FlowState030,
@@ -229,7 +241,7 @@ pub(crate) async fn externalize_records(
         }
         records.push((event_id.to_owned(), event_digest(raw), receipt.to_owned()));
     }
-    sqlx::query(
+    let inserted = sqlx::query(
         "INSERT INTO engine_flow030_event_records_v1
          SELECT ?,?,value ->> 0,value ->> 1,value ->> 2 FROM json_each(?)",
     )
@@ -238,7 +250,7 @@ pub(crate) async fn externalize_records(
     .bind(serde_json::to_string(&records)?)
     .execute(db)
     .await?;
-    Ok(())
+    require_written(inserted, records.len() as u64)
 }
 
 pub(crate) fn retained_event_matches(
@@ -401,12 +413,14 @@ pub(crate) async fn apply_tx<A: Authority030>(
     };
     transition.state.plan_sha256 = Some(plan_sha256);
     let receipt = serde_json::to_string(&transition.receipt)?;
-    sqlx::query("INSERT INTO engine_flow030_events(system_id,invocation_id,event_id,event_json,receipt_json) VALUES(?,?,?,?,?)")
+    let inserted = sqlx::query("INSERT INTO engine_flow030_events(system_id,invocation_id,event_id,event_json,receipt_json) VALUES(?,?,?,?,?)")
         .bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(&event.event_id).bind(&encoded).bind(&receipt).execute(&mut *db).await?;
+    require_written(inserted, 1)?;
     for effect in &transition.effects {
-        sqlx::query("INSERT INTO engine_flow030_outbox(system_id,invocation_id,effect_id,event_id,effect_json,status,owner_epoch) VALUES(?,?,?,?,?,'pending',?)")
+        let inserted = sqlx::query("INSERT INTO engine_flow030_outbox(system_id,invocation_id,effect_id,event_id,effect_json,status,owner_epoch) VALUES(?,?,?,?,?,'pending',?)")
             .bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(&effect.id).bind(&event.event_id)
             .bind(serde_json::to_string(effect)?).bind(authority.owner_epoch()).execute(&mut *db).await?;
+        require_written(inserted, 1)?;
     }
     for delivery in &transition.state.steer_deliveries {
         if delivery.resolved_event_id.as_deref() != Some(event.event_id.as_str())
@@ -450,14 +464,16 @@ pub(crate) async fn apply_tx<A: Authority030>(
     }
     if compact {
         if !was_inline {
-            sqlx::query("INSERT INTO engine_flow030_event_records_v1 VALUES(?,?,?,?,?)")
-                .bind(&id.system_start_id)
-                .bind(&id.flow_invocation_id)
-                .bind(&event.event_id)
-                .bind(event_digest(&encoded))
-                .bind(&receipt)
-                .execute(&mut *db)
-                .await?;
+            let inserted =
+                sqlx::query("INSERT INTO engine_flow030_event_records_v1 VALUES(?,?,?,?,?)")
+                    .bind(&id.system_start_id)
+                    .bind(&id.flow_invocation_id)
+                    .bind(&event.event_id)
+                    .bind(event_digest(&encoded))
+                    .bind(&receipt)
+                    .execute(&mut *db)
+                    .await?;
+            require_written(inserted, 1)?;
         } else {
             externalize_records(db, &transition.state).await?;
         }
@@ -471,11 +487,8 @@ pub(crate) async fn apply_tx<A: Authority030>(
     .bind(&id.system_start_id)
     .bind(&id.flow_invocation_id)
     .execute(&mut *db)
-    .await?
-    .rows_affected();
-    if changed != 1 {
-        return Err(StoreError030::Conflict);
-    }
+    .await?;
+    require_written(changed, 1)?;
     Ok(Apply030::Applied(transition.receipt))
 }
 
