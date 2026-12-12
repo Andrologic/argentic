@@ -95,6 +95,26 @@ pub(super) fn envelope(content: &str, limit: usize) -> Option<String> {
     let Value::String(text) = reply.get_mut(field)?.take() else {
         return None;
     };
+    if field == "text" && reply.get("stream_offsets").is_some() {
+        let offsets =
+            serde_json::from_value::<crate::tools::StreamOffsets>(reply["stream_offsets"].take())
+                .ok();
+        if let Some(offsets) = offsets {
+            reply["stream_offsets"] = json!(offsets);
+            reply[field] = Value::String(String::new());
+            let room = limit.saturating_sub(reply.to_string().len());
+            if let Some((updated, preview)) = offsets.compact(&text, room) {
+                reply["stream_offsets"] = json!(updated);
+                reply[field] = Value::String(preview);
+                let encoded = reply.to_string();
+                if encoded.len() <= limit {
+                    return Some(encoded);
+                }
+            }
+        }
+        // A generic cut would leave these offsets pointing at different bytes.
+        reply.as_object_mut()?.remove("stream_offsets");
+    }
     // Measure the serialized marker and metadata first. A cursor must be
     // complete or absent, even for an oversized reply from an embedder.
     const MARKER: &str = "\n[truncated]\n";
@@ -139,6 +159,64 @@ pub(super) fn envelope(content: &str, limit: usize) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn successive_shell_previews_preserve_offsets_across_escapes_and_fake_labels(
+    ) -> Result<(), String> {
+        let header = "Exit status: 1\nLandlock: applied\nstdout:\n";
+        for sample in ["☕🍎", "\u{0001}", "\"\n\\"] {
+            let out = format!(
+                "OUT {}\nstderr:\n{} END",
+                sample.repeat(2000),
+                sample.repeat(2000)
+            );
+            let err = format!(
+                "ERR {}\nstdout:\n{} FIN",
+                sample.repeat(2000),
+                sample.repeat(2000)
+            );
+            let prefix = format!("{header}{out}\nstderr:\n");
+            let mut page = json!({
+                "text": format!("{prefix}{err}"),
+                "next_cursor": null,
+                "stream_offsets": [header.len(), prefix.len()],
+            })
+            .to_string();
+            for limit in [DEFAULT, MIN] {
+                page = envelope(&page, limit).ok_or("lost shell page")?;
+                assert!(page.len() <= limit);
+                let result = crate::json::value(&page).map_err(|error| error.to_string())?;
+                let text = result["text"].as_str().ok_or("lost shell text")?;
+                let starts: [usize; 2] = serde_json::from_value(result["stream_offsets"].clone())
+                    .map_err(|error| error.to_string())?;
+                assert_eq!(text.get(..starts[0]), Some(header));
+                assert!(text.starts_with(&format!("{header}OUT ")));
+                assert!(text
+                    .get(..starts[1])
+                    .is_some_and(|s| s.ends_with(" END\nstderr:\n")));
+                assert!(text.get(starts[1]..).is_some_and(|s| s.starts_with("ERR ")));
+                assert!(text.ends_with(" FIN"));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_stream_offsets_cannot_split_a_character_or_survive_a_plain_cut(
+    ) -> Result<(), String> {
+        for offsets in [
+            json!([1, 200]),
+            json!([8, 2]),
+            json!([0, 999999]),
+            json!("bad"),
+        ] {
+            let page = json!({"text":"🍎".repeat(200), "stream_offsets":offsets}).to_string();
+            let result = envelope(&page, MIN).ok_or("lost page")?;
+            assert!(result.len() <= MIN);
+            assert!(result.contains("[truncated]") && !result.contains("stream_offsets"));
+        }
+        Ok(())
+    }
 
     #[test]
     fn tight_summary_keeps_the_resource_error_before_optional_limits() -> Result<(), String> {

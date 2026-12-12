@@ -1068,9 +1068,14 @@ The `shell` tool captures up to 256 KiB per stream. Beyond that limit it
 keeps the first and last 128 KiB and marks the gap. A long build log can
 therefore retain the final compiler diagnostic. The smaller model preview
 keeps the exit status and notices, then shares space between stdout and
-stderr. Each shortened stream shows its start and end. The artifact holds
-the screened capture, including any gap markers. A `completionCheck` keeps
-its separate prefix and combined-output rules.
+stderr. Each shortened stream shows its start and end. For shell previews
+over 256 bytes the model's JSON includes `stream_offsets`, the two UTF-8
+byte positions where stdout and stderr start in the screened `text`.
+Context compaction updates these positions, even when the command prints
+the same labels as the renderer. Older pages without offsets and very
+short summary inputs use one preview for the whole result. The artifact
+holds the screened capture, including any gap markers. A `completionCheck`
+keeps its separate prefix and combined-output rules.
 
 ## Mapping to AgentExecutor030
 

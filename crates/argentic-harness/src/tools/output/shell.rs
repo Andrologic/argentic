@@ -1,7 +1,8 @@
 use std::borrow::Cow;
 
 use super::{
-    preview_end, Page, ToolOutput, ARTIFACT_BUDGET_NOTE, ARTIFACT_IO_NOTE, MAX_BYTES, MAX_LINES,
+    preview_end, ModelPage, Page, ToolOutput, ARTIFACT_BUDGET_NOTE, ARTIFACT_IO_NOTE, MAX_BYTES,
+    MAX_LINES,
 };
 
 const STDOUT: &str = "stdout:\n";
@@ -12,18 +13,75 @@ pub(in crate::tools) fn shell_text(header: &str, stdout: &str, stderr: &str) -> 
     format!("{header}{STDOUT}{stdout}{STDERR}{stderr}")
 }
 
+/// Byte starts in screened, rendered UTF-8. Either stream may itself print
+/// one or both delimiters. Never recover these positions by searching.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct StreamOffsets(usize, usize);
+
+impl StreamOffsets {
+    fn new(header: &str, stdout: &str) -> Self {
+        let out = header.len() + STDOUT.len();
+        Self(out, out + stdout.len() + STDERR.len())
+    }
+
+    fn page(self, page: Page) -> ModelPage {
+        ModelPage {
+            stream_offsets: (page.text.len() > 256).then_some(self),
+            page,
+        }
+    }
+
+    /// `room` counts bytes inside the JSON string, excluding the quotes.
+    pub(crate) fn compact(self, text: &str, room: usize) -> Option<(Self, String)> {
+        let (prefix, err) = text.split_at_checked(self.1)?;
+        let (header, out) = prefix.split_at_checked(self.0)?;
+        let parts = [header.strip_suffix(STDOUT)?, out.strip_suffix(STDERR)?, err];
+        let encoded = |s: &str| serde_json::to_string(s).ok().map(|json| json.len() - 2);
+        let room = room.checked_sub(encoded(STDOUT)? + encoded(STDERR)?)?;
+        // Below this size (short summary inputs), prefer the generic preview.
+        const MIN_PART: usize = 80;
+        if room < MIN_PART * 3 {
+            return None;
+        }
+        let [header, out, err] = parts.map(encoded);
+        let budgets = allocate(room, MIN_PART, [header?, out?, err?]);
+        let shorten = |i: usize| {
+            let mut raw = budgets[i];
+            loop {
+                let part = preview(parts[i], usize::MAX, raw);
+                if encoded(&part)? <= budgets[i] {
+                    return Some(part);
+                }
+                if raw == OMITTED.len() {
+                    return Some(Cow::Borrowed(OMITTED));
+                }
+                // Escaped control characters can take six bytes apiece.
+                // Every nonempty part has room for the omission marker.
+                raw = OMITTED.len() + (raw - OMITTED.len()) / 2;
+            }
+        };
+        let (header, out, err) = (shorten(0)?, shorten(1)?, shorten(2)?);
+        Some((Self::new(&header, &out), shell_text(&header, &out, &err)))
+    }
+}
+
 impl ToolOutput {
-    pub(in crate::tools) fn shell_page(&self, header: &str, stdout: &str, stderr: &str) -> Page {
+    pub(in crate::tools) fn shell_page(
+        &self,
+        header: &str,
+        stdout: &str,
+        stderr: &str,
+    ) -> ModelPage {
         // Screen each complete section before selecting the ends. Stream labels
         // can also occur in command output, so never parse the rendered result.
         let parts = [header, stdout, stderr].map(|text| self.screen_text(text));
         let full = shell_text(&parts[0], &parts[1], &parts[2]);
         if preview_end(&full, MAX_LINES, MAX_BYTES) == full.len() {
-            return Page {
+            return StreamOffsets::new(&parts[0], &parts[1]).page(Page {
                 text: full,
                 next_cursor: None,
                 overflow: None,
-            };
+            });
         }
 
         // Leave room for an artifact failure even if it happens at acceptance.
@@ -48,7 +106,7 @@ impl ToolOutput {
             Ok(file) => page.overflow = Some(file),
             Err(error) => page.note_artifact_loss(&error),
         }
-        page
+        StreamOffsets::new(&header, &out).page(page)
     }
 }
 
@@ -95,7 +153,7 @@ mod tests {
             "x".repeat(MAX_BYTES - frame.len()),
             "\n".repeat(MAX_LINES - frame.lines().count()),
         ] {
-            let page = ToolOutput::default().shell_page(HEADER, &out, "error");
+            let page = ToolOutput::default().shell_page(HEADER, &out, "error").page;
             assert_eq!(page.text, shell_text(HEADER, &out, "error"));
             assert!(page.overflow.is_none() && page.next_cursor.is_none());
         }
@@ -113,7 +171,7 @@ mod tests {
         );
         let full = shell_text(&header, &out, &err).replace(KEY, "[redacted]");
         let old = &full[..preview_end(&full, MAX_LINES, MAX_BYTES)];
-        let page = output.shell_page(&header, &out, &err);
+        let page = output.shell_page(&header, &out, &err).page;
         let count = |text: &str| {
             ["first stdout", "last stdout", "first stderr", "last stderr"]
                 .iter()
@@ -163,7 +221,7 @@ mod tests {
                 "failure".to_string(),
             ),
         ] {
-            let page = output.shell_page(&header, &out, &err);
+            let page = output.shell_page(&header, &out, &err).page;
             assert!(page.text.starts_with(HEADER));
             assert!(page.text.contains(OMITTED));
             assert!(page

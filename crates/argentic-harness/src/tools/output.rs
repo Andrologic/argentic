@@ -51,6 +51,25 @@ pub struct Page {
     pub overflow: Option<OverflowFile>,
 }
 
+/// Carry native stream boundaries through history and checkpoints without
+/// changing the Page constructor used by extensions and standalone callers.
+#[derive(Debug, Serialize)]
+pub(crate) struct ModelPage {
+    #[serde(flatten)]
+    pub(crate) page: Page,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream_offsets: Option<shell::StreamOffsets>,
+}
+
+impl From<Page> for ModelPage {
+    fn from(page: Page) -> Self {
+        Self {
+            page,
+            stream_offsets: None,
+        }
+    }
+}
+
 impl Page {
     /// Bound a tool response without a cursor that would repeat the action.
     /// Extensions should prefer the supplied `ToolOutput`, which reserves

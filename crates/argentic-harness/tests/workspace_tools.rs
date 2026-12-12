@@ -1297,6 +1297,80 @@ fn sandbox_present() -> bool {
     all(target_os = "macos", target_arch = "aarch64")
 ))]
 #[tokio::test]
+async fn context_pressure_keeps_the_first_and_last_diagnostics_of_each_shell_stream() {
+    use argentic_harness::{
+        config::Settings,
+        providers::{Chunk, Finish, Message, ScriptedProvider},
+        r#loop::{Harness, Work},
+    };
+    if !sandbox_present() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let tools = Arc::new(registry(root.path(), Some(Preset::Workspace), &[]).with_shell());
+    // Both streams contain text identical to the rendering delimiters.
+    let command = r#"printf 'build-start\n%6144s\nstderr:\n%6144sbuild-end' x x
+printf 'test-start\n%6144s\nstdout:\n%6144stest-end' x x >&2
+exit 7"#;
+    let provider = ScriptedProvider::new(vec![
+        vec![
+            Ok(Chunk::ToolCall(ToolCall {
+                id: "build".into(),
+                name: "shell".into(),
+                arguments: json!({"command":command}).to_string(),
+            })),
+            Ok(Chunk::End {
+                finish: Finish::ToolCalls,
+                usage: None,
+            }),
+        ],
+        vec![
+            Ok(Chunk::Text("Build failed".into())),
+            Ok(Chunk::End {
+                finish: Finish::Stop,
+                usage: None,
+            }),
+        ],
+    ]);
+    let work = Work {
+        model: "script/test".parse().unwrap(),
+        reasoning_effort: None,
+        messages: vec![Message::User(
+            "Run the build and check both streams.".into(),
+        )],
+        submission_required: false,
+        max_corrections: 0,
+    };
+    let report = Harness::new(Arc::new(provider), tools, Settings::default())
+        .with_context_window(Some(8192))
+        .run(
+            work,
+            &(),
+            tokio::sync::mpsc::channel(1).1,
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(report.outcome.is_ok(), "{:?}", report.outcome);
+    let Some(Message::Tool { content, .. }) = report.messages.get(2) else {
+        panic!("lost the most recent shell result");
+    };
+    assert!(content.len() <= 4096);
+    let page: Value = serde_json::from_str(content).unwrap();
+    let text = page["text"].as_str().unwrap();
+    assert!(text.starts_with("Exit status: 7\n"));
+    assert!(text.contains("stdout:\nbuild-start\n"));
+    assert!(text.contains("build-end\nstderr:\ntest-start\n"));
+    assert!(text.ends_with("test-end"));
+}
+
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+#[tokio::test]
 async fn large_build_logs_keep_both_final_diagnostics_without_changing_check_capture() {
     if !sandbox_present() {
         return;

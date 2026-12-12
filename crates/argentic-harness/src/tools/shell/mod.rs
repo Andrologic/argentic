@@ -49,7 +49,7 @@ mod proxy;
 mod workspace;
 
 use super::{
-    Approval, ApprovalSource, DispatchAction, DispatchPolicy, Page, Registry, WorkResources,
+    Approval, ApprovalSource, DispatchAction, DispatchPolicy, ModelPage, Registry, WorkResources,
 };
 #[cfg(any(
     all(
@@ -299,7 +299,7 @@ impl Registry {
         tracker: &TaskTracker,
         output: &super::ToolOutput,
         settings: &crate::config::Settings,
-    ) -> Result<Page, String> {
+    ) -> Result<ModelPage, String> {
         let args: Arguments = serde_json::from_str(&call.arguments).map_err(|e| e.to_string())?;
         self.run_shell(
             call,
@@ -1296,7 +1296,10 @@ mod dispatch_tests {
         assert!(!root.path().join("marker").exists());
     }
 
-    async fn shell_call(registry: Arc<Registry>, command: String) -> Result<Page, String> {
+    async fn shell_call(
+        registry: Arc<Registry>,
+        command: String,
+    ) -> Result<crate::tools::Page, String> {
         registry
             .read_tool(
                 ToolCall {

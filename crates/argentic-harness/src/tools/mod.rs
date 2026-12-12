@@ -27,7 +27,7 @@ mod output;
 mod read_versions_tests;
 mod resource;
 mod submission;
-pub(crate) use output::PublicationReportStore;
+pub(crate) use output::{shell::StreamOffsets, ModelPage, PublicationReportStore};
 pub use output::{
     OverflowFile, Page, PublicationFailure, PublicationFailures, PublicationSummary, ToolOutput,
 };
@@ -873,20 +873,38 @@ impl Registry {
         output: &ToolOutput,
         settings: &crate::config::Settings,
     ) -> Result<Page, String> {
+        self.execute_for_turn(call, cancel, tracker, output, settings)
+            .await
+            .map(|result| result.page)
+    }
+
+    pub(crate) async fn execute_for_turn(
+        self: &Arc<Self>,
+        call: ToolCall,
+        cancel: CancellationToken,
+        tracker: &TaskTracker,
+        output: &ToolOutput,
+        settings: &crate::config::Settings,
+    ) -> Result<ModelPage, String> {
         if call.name == "shell" {
             return self.shell(call, cancel, tracker, output, settings).await;
         }
         if matches!(call.name.as_str(), "write" | "edit" | "apply_patch") {
-            return self.mutate(call, cancel, tracker, output).await;
+            return self
+                .mutate(call, cancel, tracker, output)
+                .await
+                .map(Into::into);
         }
         if !matches!(call.name.as_str(), "read" | "list" | "glob" | "grep") {
             check_cancel(&cancel).map_err(|error| error.to_string())?;
             if let Some(tools) = &self.extensions {
-                return tools.execute(&call, &cancel, output).await;
+                return tools.execute(&call, &cancel, output).await.map(Into::into);
             }
             return Err("Unknown tool".into());
         }
-        self.execute_read(call, cancel, tracker, output, true).await
+        self.execute_read(call, cancel, tracker, output, true)
+            .await
+            .map(Into::into)
     }
 
     pub(crate) async fn execute_read(

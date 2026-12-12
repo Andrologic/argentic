@@ -1374,7 +1374,7 @@ impl Instance<'_> {
                     .instrument(tracing::info_span!("argentic.tool.delegate", turn))
                     .await
                 {
-                    Ok(page) => Ok(page),
+                    Ok(page) => Ok(page.into()),
                     Err(delegate::DelegateError::Tool(error)) => Err(error),
                     Err(delegate::DelegateError::Budget(error)) => return Err(error),
                 }]
@@ -1393,6 +1393,7 @@ impl Instance<'_> {
                             .instrument(tracing::info_span!("argentic.tool", turn))
                     })
                     .buffered(batch.len())
+                    .map(|result| result.map(Into::into))
                     .collect::<Vec<_>>()
                     .await
             } else {
@@ -1407,15 +1408,19 @@ impl Instance<'_> {
                 {
                     output = self.execute_tool(call).await;
                 }
-                let content = match output.and_then(|mut page| {
-                    if let Some(file) = self.output.accept(&mut page).map_err(|e| e.to_string())? {
+                let content = match output.and_then(|mut result| {
+                    if let Some(file) = self
+                        .output
+                        .accept(&mut result.page)
+                        .map_err(|e| e.to_string())?
+                    {
                         self.artifacts.push(Artifact {
                             turn,
                             call_id: call.id.clone(),
                             file,
                         });
                     }
-                    Ok(page)
+                    Ok(result)
                 }) {
                     Ok(page) => {
                         serde_json::to_string(&page).map_err(|e| Failure::Port(e.to_string()))?
@@ -1438,10 +1443,10 @@ impl Instance<'_> {
         Ok(None)
     }
 
-    async fn execute_tool(&self, call: &ToolCall) -> Result<crate::tools::Page, String> {
+    async fn execute_tool(&self, call: &ToolCall) -> Result<crate::tools::ModelPage, String> {
         self.harness
             .registry
-            .execute(
+            .execute_for_turn(
                 call.clone(),
                 self.cancel.child_token(),
                 self.tracker,
