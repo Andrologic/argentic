@@ -160,7 +160,7 @@ impl Toolbox {
             ),
             file_tool(
                 "grep",
-                "Find UTF-8 lines by regex. Returns path:line:text.",
+                "Find UTF-8 lines by regex. Returns path:line:text. Compact pages by default. Set limit for more lines.",
                 &["pattern"],
                 with_properties(
                     directory_properties(),
@@ -1064,6 +1064,7 @@ impl Registry {
             args.line_numbers
         ])
         .to_string();
+        let mut grep_lines = None;
         let (text, numbers, notice) = if call.name == "read" {
             if args.path.is_none() {
                 return Err("read requires path".into());
@@ -1128,6 +1129,9 @@ impl Registry {
             let scan = self
                 .scan(root, path, &search, args.include_ignored, cancel, policy)
                 .map_err(|error| error.to_string())?;
+            if matches!(search, Search::Grep(_)) {
+                grep_lines = Some(scan.results.records.len());
+            }
             (
                 scan.results
                     .render(cancel)
@@ -1138,7 +1142,7 @@ impl Registry {
         };
         check_cancel(cancel).map_err(|error| error.to_string())?;
         output
-            .paginate_file(&text, &scope, &args, numbers, &notice)
+            .paginate_file(&text, &scope, &args, numbers, grep_lines, &notice)
             .map_err(|error| error.to_string())
     }
 

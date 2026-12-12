@@ -181,6 +181,68 @@ async fn scan_does_not_expose_denied_names_or_content() {
 }
 
 #[tokio::test]
+async fn grep_compacts_large_results_and_resumes_with_a_larger_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(".data"), "matching row\n".repeat(5000)).unwrap();
+    let registry = registry(dir.path(), &[]);
+    let mut args = json!({"pattern":"matching", "include_ignored":true});
+    let first = tool(&registry, "grep", args.clone()).await.unwrap();
+    let (body, notice) = first.text.split_once("[Page truncated.").unwrap();
+    assert_eq!(body.lines().count(), 64);
+    assert!(notice.contains("5000 result lines"));
+    assert!(notice.contains("next_cursor as cursor"));
+    let expected: String = (1..=5000)
+        .map(|n| format!(".data:{n}:matching row\n"))
+        .collect();
+    assert_eq!(
+        std::fs::read_to_string(first.overflow.unwrap().path()).unwrap(),
+        expected
+    );
+
+    let mut collected = body.to_owned();
+    let mut next = first.next_cursor;
+    args["limit"] = json!(1000);
+    while let Some(cursor) = next {
+        args["cursor"] = json!(cursor);
+        let page = tool(&registry, "grep", args.clone()).await.unwrap();
+        assert!(page.overflow.is_none());
+        if page.next_cursor.is_some() {
+            let (body, _) = page.text.split_once("[Page truncated.").unwrap();
+            assert_eq!(body.lines().count(), 1000);
+            collected.push_str(body);
+        } else {
+            collected.push_str(&page.text);
+        }
+        assert!(expected.starts_with(&collected));
+        next = page.next_cursor;
+    }
+    assert_eq!(collected, expected);
+}
+
+#[tokio::test]
+async fn grep_keeps_long_context_lines_whole_across_compact_pages() {
+    let dir = tempfile::tempdir().unwrap();
+    let long = "é".repeat(900);
+    let content = format!("{long}\nmatch\n{long}\n{long}\nmatch\n{long}\n");
+    std::fs::write(dir.path().join("data"), content).unwrap();
+    let registry = registry(dir.path(), &[]);
+    let mut args = json!({"pattern":"match", "context":1});
+    let first = tool(&registry, "grep", args.clone()).await.unwrap();
+    let (body, _) = first.text.split_once("[Page truncated.").unwrap();
+    assert_eq!(
+        body,
+        format!("data:1-{long}\ndata:2:match\ndata:3-{long}\n")
+    );
+    args["cursor"] = json!(first.next_cursor.unwrap());
+    let second = tool(&registry, "grep", args).await.unwrap();
+    assert_eq!(
+        second.text,
+        format!("data:4-{long}\ndata:5:match\ndata:6-{long}\n")
+    );
+    assert!(second.next_cursor.is_none());
+}
+
+#[tokio::test]
 async fn output_caps_spill_and_paginate_with_utf8_progress() {
     let dir = tempfile::tempdir().unwrap();
     let content = format!("{}\n{}", "€".repeat(20_000), "x\n".repeat(3000));
