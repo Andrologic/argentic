@@ -21,7 +21,8 @@ use super::exact::{
 use crate::{
     calculation::Failure,
     resource::{
-        excerpt, quoted_bytes, DIAGNOSTIC_LIMIT_MESSAGE, MAX_DIAGNOSTICS, MAX_DIAGNOSTIC_BYTES,
+        excerpt, quoted_bytes, value_excerpt, DIAGNOSTIC_LIMIT_MESSAGE, MAX_DIAGNOSTICS,
+        MAX_DIAGNOSTIC_BYTES,
     },
     SourceBudget,
 };
@@ -699,14 +700,39 @@ fn pinned(
         .map_err(Clone::clone)
 }
 
-pub(crate) fn edition_schema(
+pub(crate) fn check_edition_shape(
     value: &Value,
     module: bool,
+    budget: &SourceBudget,
+) -> Result<Vec<Problem>, SchemaError> {
+    let contract = value.as_object().and_then(|object| object.get("contract"));
+    let schema = edition_schema(contract.and_then(Value::as_str), module)?;
+    let mut problems = schema.check_with_budget(value, budget)?;
+    // The fallback schema knows only its own marker. Keep its diagnostic
+    // order and paths, but list the editions the reader can actually select.
+    if let (Some(requested), Some((_, message))) = (
+        contract,
+        problems.iter_mut().find(|(at, _)| at == "/contract"),
+    ) {
+        let (kind, supported) = if module {
+            ("harness module", &[crate::AGSDL_030, crate::AGSDL_040][..])
+        } else {
+            ("document", crate::SUPPORTED_CONTRACTS)
+        };
+        *message = format!(
+            "Unsupported AgSDL {kind} contract {}. Expected one of \"{}\".",
+            value_excerpt(requested),
+            supported.join("\", \"")
+        );
+        budget.bytes(message.len(), "/contract")?;
+    }
+    Ok(problems)
+}
+
+fn edition_schema(
+    contract: Option<&str>,
+    module: bool,
 ) -> Result<&'static SchemaChecker, SchemaError> {
-    let contract = value
-        .as_object()
-        .and_then(|object| object.get("contract"))
-        .and_then(Value::as_str);
     if !module && contract == Some(crate::AGSDL_050) {
         static CELL: OnceLock<Result<SchemaChecker, SchemaError>> = OnceLock::new();
         return pinned(&CELL, || {
