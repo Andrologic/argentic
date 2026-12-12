@@ -207,7 +207,7 @@ impl Instance<'_> {
             summarized += range.len();
             work.messages.splice(range.clone(), [replacement]);
             let removed = range.len() - 1;
-            self.adjust_history_ranges(range.end, removed);
+            self.replaced_history(range.clone());
             for (_, later) in &mut candidates[candidate + 1..] {
                 if later.start >= range.end {
                     later.start -= removed;
@@ -281,7 +281,7 @@ impl Instance<'_> {
                 let marker = omission_marker(removed);
                 bytes += message_bytes(&marker);
                 work.messages.splice(range.start..cut, [marker]);
-                self.adjust_history_ranges(cut, removed - 1);
+                self.replaced_history(range.start..cut);
                 shifted += removed - 1;
                 dropped += removed;
             }
@@ -323,7 +323,18 @@ impl Instance<'_> {
         Ok(())
     }
 
-    fn adjust_history_ranges(&mut self, end: usize, removed: usize) {
+    // Both summaries and omission markers replace whole exchanges with
+    // one message. A summary cannot establish that the agent saw a page.
+    fn replaced_history(&mut self, range: Range<usize>) {
+        let end = range.end;
+        let removed = range.len() - 1;
+        if let Some(index) = self.pending_read_exchange {
+            if range.contains(&index) {
+                self.pending_read_exchange = None;
+            } else if index >= end {
+                self.pending_read_exchange = Some(index - removed);
+            }
+        }
         if let Some(mission) = self.mission.as_mut().filter(|mission| mission.start >= end) {
             mission.start -= removed;
             mission.end -= removed;

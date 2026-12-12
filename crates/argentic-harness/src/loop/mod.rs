@@ -555,6 +555,7 @@ impl Harness {
                     .min(mission_end),
                 mission: (mission_count > 0).then_some((mission_end - mission_count)..mission_end),
                 correction_start: None,
+                pending_read_exchange: None,
                 response_text_start: None,
                 pending_steer: VecDeque::new(),
                 host_steer_pending: false,
@@ -895,6 +896,9 @@ struct Instance<'a> {
     protected_prefix: usize,
     mission: Option<std::ops::Range<usize>>,
     correction_start: Option<usize>,
+    // Assistant position of the batch whose reads are awaiting delivery.
+    // A provider can reuse the same tool call ID in a later turn.
+    pending_read_exchange: Option<usize>,
     response_text_start: Option<usize>,
     pending_steer: VecDeque<Steer>,
     host_steer_pending: bool,

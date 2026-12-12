@@ -524,10 +524,15 @@ impl Instance<'_> {
             refused,
             ..
         } = response;
+        if matches!(self.request_kind, super::RequestKind::Turn) {
+            self.output
+                .begin_tool_batch(self.pending_read_exchange.is_some());
+            self.pending_read_exchange = calls
+                .iter()
+                .any(|call| call.name == "read")
+                .then_some(work.messages.len());
+        }
         if !calls.is_empty() {
-            if matches!(self.request_kind, super::RequestKind::Turn) {
-                self.output.begin_tool_batch();
-            }
             let budget = ReviewBudget {
                 shared: self.budget.clone(),
                 turn,

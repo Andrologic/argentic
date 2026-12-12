@@ -492,7 +492,10 @@ again and merge the new content in a later model turn. To intentionally
 recreate a removed file, use a patch with Add File. A re-read in the same
 model response as the overwrite cannot clear a conflict. Neither can a
 read-only child, a rejected cursor or an offset past the end of the file.
-Two different revisions read in one batch require a fresh read.
+If compaction replaces the read exchange with a summary or an omission
+notice before the next request, the read does not establish a new version.
+Retry it alone or in a smaller batch. Two different revisions read in one
+batch require a fresh read.
 
 The check is optimistic. It uses file identity, length, modification time
 and, on Unix, the change time. A change invisible to those fields can go

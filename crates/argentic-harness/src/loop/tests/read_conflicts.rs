@@ -1,0 +1,153 @@
+use super::*;
+
+struct Editor(std::path::PathBuf);
+#[async_trait]
+impl WorkPort for Editor {
+    async fn event(&self, event: Event<'_>, _: &CancellationToken) -> Result<(), Failure> {
+        if let Event::ToolResult { call, content, .. } = event {
+            match call.id.as_str() {
+                "first" => std::fs::write(&self.0, "external change").unwrap(),
+                "again" | "visible" | "hidden" => assert!(content.contains("external change")),
+                "premature" | "stale" | "blind" => {
+                    assert!(content.contains("changed since the last read"), "{content}");
+                    assert_eq!(std::fs::read_to_string(&self.0).unwrap(), "external change");
+                }
+                "blind-first" => {
+                    assert!(content.contains("changed since the last read"), "{content}")
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn rereading_and_overwriting_in_one_reply_cannot_adopt_an_external_edit() {
+    let read = r#"{"path":"notes"}"#;
+    let (dir, _, harness) = fixture(
+        [
+            vec![call("first", "read", read), finish(Finish::ToolCalls)],
+            vec![
+                call("again", "read", read),
+                call(
+                    "premature",
+                    "write",
+                    r#"{"path":"notes","content":"overwrite"}"#,
+                ),
+                finish(Finish::ToolCalls),
+            ],
+            vec![
+                call(
+                    "merged",
+                    "write",
+                    r#"{"path":"notes","content":"external change + edit"}"#,
+                ),
+                finish(Finish::ToolCalls),
+            ],
+            vec![finish(Finish::Stop)],
+        ],
+        json!({}),
+    );
+    let path = dir.path().join("notes");
+    std::fs::write(&path, "original").unwrap();
+    let (_, inbox) = mpsc::channel(1);
+    let report = harness
+        .run(
+            work(false),
+            &Editor(path.clone()),
+            inbox,
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(report.outcome.is_ok(), "{:?}", report.outcome);
+    assert_eq!(
+        std::fs::read_to_string(path).unwrap(),
+        "external change + edit"
+    );
+}
+
+#[tokio::test]
+async fn omitted_reread_does_not_clear_a_conflict_until_the_model_sees_a_fresh_page() {
+    let read = r#"{"path":"notes"}"#;
+    let write = r#"{"path":"notes","content":"overwrite"}"#;
+    let mut batch = vec![call("hidden", "read", read)];
+    for i in 0..22 {
+        batch.push(call(
+            &format!("other-{i}"),
+            "read",
+            &format!(r#"{{"path":"other-{i}"}}"#),
+        ));
+    }
+    batch.push(finish(Finish::ToolCalls));
+    let (dir, script, harness) = fixture(
+        [
+            vec![call("first", "read", read), finish(Finish::ToolCalls)],
+            vec![call("stale", "write", write), finish(Finish::ToolCalls)],
+            batch,
+            vec![
+                call("blind", "write", write),
+                call(
+                    "blind-first",
+                    "write",
+                    r#"{"path":"other-0","content":"overwrite"}"#,
+                ),
+                finish(Finish::ToolCalls),
+            ],
+            vec![call("visible", "read", read), finish(Finish::ToolCalls)],
+            vec![
+                call(
+                    "merged",
+                    "write",
+                    r#"{"path":"notes","content":"external change + edit"}"#,
+                ),
+                finish(Finish::ToolCalls),
+            ],
+            vec![finish(Finish::Stop)],
+        ],
+        json!({"maxTurns":16,"maxOutputTokens":2048,"compaction":{"keepRecentTurns":8}}),
+    );
+    let path = dir.path().join("notes");
+    std::fs::write(&path, "original\n".repeat(3000)).unwrap();
+    for i in 0..22 {
+        std::fs::write(
+            dir.path().join(format!("other-{i}")),
+            "unrelated\n".repeat(1000),
+        )
+        .unwrap();
+    }
+    let (_, inbox) = mpsc::channel(1);
+    let report = harness
+        .with_context_window(Some(4096))
+        .run(
+            work(false),
+            &Editor(path.clone()),
+            inbox,
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(report.outcome.is_ok(), "{:?}", report.outcome);
+    let requests = script.requests.lock().unwrap();
+    assert_eq!(requests.len(), 7);
+    assert!(requests[3]
+        .messages
+        .iter()
+        .any(|m| matches!(m, Message::User(text) if text.contains("omitted"))));
+    assert!(!requests[3]
+        .messages
+        .iter()
+        .any(|m| matches!(m, Message::Tool { .. })));
+    assert!(requests[5]
+        .messages
+        .iter()
+        .any(|m| matches!(m, Message::Tool { call_id, content }
+        if call_id == "visible" && content.contains("external change"))));
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("other-0")).unwrap(),
+        "unrelated\n".repeat(1000)
+    );
+    assert_eq!(
+        std::fs::read_to_string(path).unwrap(),
+        "external change + edit"
+    );
+}

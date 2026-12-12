@@ -41,7 +41,7 @@ async fn two_revisions_in_one_read_batch_need_an_unambiguous_follow_up_read() {
     let output = ToolOutput::for_work(None);
     let read = json!({"path":"notes"});
     let write = json!({"path":"notes","content":"merged"});
-    output.begin_tool_batch();
+    output.begin_tool_batch(false);
     fs::write(&file, "first").unwrap();
     invoke(&registry, &output, "read", read.clone())
         .await
@@ -50,13 +50,13 @@ async fn two_revisions_in_one_read_batch_need_an_unambiguous_follow_up_read() {
     invoke(&registry, &output, "read", read.clone())
         .await
         .unwrap();
-    output.begin_tool_batch();
+    output.begin_tool_batch(true);
     assert!(invoke(&registry, &output, "write", write.clone())
         .await
         .is_err());
     assert_eq!(fs::read_to_string(&file).unwrap(), "second version");
     invoke(&registry, &output, "read", read).await.unwrap();
-    output.begin_tool_batch();
+    output.begin_tool_batch(true);
     invoke(&registry, &output, "write", write).await.unwrap();
     assert_eq!(fs::read_to_string(file).unwrap(), "merged");
 }

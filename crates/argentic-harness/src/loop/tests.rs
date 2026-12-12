@@ -8,6 +8,7 @@ use crate::{
 
 use super::*;
 
+mod read_conflicts;
 mod read_cycle;
 
 struct RecordedRequest {
@@ -1754,70 +1755,6 @@ async fn h14_final_textual_call_uses_normal_completion_when_a_reminder_cannot_ru
                 .any(|entry| entry.0 == "textual call on turn 1"));
         }
     }
-}
-
-#[tokio::test]
-async fn rereading_and_overwriting_in_one_reply_cannot_adopt_an_external_edit() {
-    struct Editor(std::path::PathBuf);
-    #[async_trait]
-    impl WorkPort for Editor {
-        async fn event(&self, event: Event<'_>, _: &CancellationToken) -> Result<(), Failure> {
-            if let Event::ToolResult { call, content, .. } = event {
-                match call.id.as_str() {
-                    "first" => std::fs::write(&self.0, "external change").unwrap(),
-                    "again" => assert!(content.contains("external change")),
-                    "premature" => {
-                        assert!(content.contains("changed since the last read"), "{content}");
-                        assert_eq!(std::fs::read_to_string(&self.0).unwrap(), "external change");
-                    }
-                    _ => {}
-                }
-            }
-            Ok(())
-        }
-    }
-
-    let read = r#"{"path":"notes"}"#;
-    let (dir, _, harness) = fixture(
-        [
-            vec![call("first", "read", read), finish(Finish::ToolCalls)],
-            vec![
-                call("again", "read", read),
-                call(
-                    "premature",
-                    "write",
-                    r#"{"path":"notes","content":"overwrite"}"#,
-                ),
-                finish(Finish::ToolCalls),
-            ],
-            vec![
-                call(
-                    "merged",
-                    "write",
-                    r#"{"path":"notes","content":"external change + edit"}"#,
-                ),
-                finish(Finish::ToolCalls),
-            ],
-            vec![finish(Finish::Stop)],
-        ],
-        json!({}),
-    );
-    let path = dir.path().join("notes");
-    std::fs::write(&path, "original").unwrap();
-    let (_, inbox) = mpsc::channel(1);
-    let report = harness
-        .run(
-            work(false),
-            &Editor(path.clone()),
-            inbox,
-            CancellationToken::new(),
-        )
-        .await;
-    assert!(report.outcome.is_ok(), "{:?}", report.outcome);
-    assert_eq!(
-        std::fs::read_to_string(path).unwrap(),
-        "external change + edit"
-    );
 }
 
 #[tokio::test]

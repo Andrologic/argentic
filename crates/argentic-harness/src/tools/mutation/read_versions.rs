@@ -86,10 +86,16 @@ impl ReadVersions {
         self.0.lock().unwrap_or_else(|error| error.into_inner())
     }
 
-    pub(in crate::tools) fn begin_batch(&self) {
+    pub(in crate::tools) fn begin_batch(&self, previous_reads_visible: bool) {
         let mut state = self.lock();
         for (path, version) in state.pending.replace(BTreeMap::new()).unwrap_or_default() {
-            state.remember(path, version);
+            if previous_reads_visible {
+                state.remember(path, version);
+            } else if !state.recent.iter().any(|(file, _)| file == &path) {
+                // Preserve the last visible version. A first read omitted
+                // before delivery must not enable an unguarded overwrite.
+                state.remember(path, Version::Stale);
+            }
         }
     }
 

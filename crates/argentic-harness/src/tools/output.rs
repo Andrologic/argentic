@@ -197,9 +197,9 @@ impl ToolOutput {
         }
     }
 
-    pub(crate) fn begin_tool_batch(&self) {
+    pub(crate) fn begin_tool_batch(&self, previous_reads_visible: bool) {
         if let Some(versions) = &self.read_versions {
-            versions.begin_batch();
+            versions.begin_batch(previous_reads_visible);
         }
     }
 

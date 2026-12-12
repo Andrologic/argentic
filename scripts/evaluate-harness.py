@@ -89,7 +89,8 @@ def measure_coding(runtime, engine, harness, workspace):
         "r#loop::tests::cancelling_delegation_releases_the_parent_attempt_for_the_next_work",
         "r#loop::tests::read_cycle::alternating_read_cycle_warns_once_and_stops_before_the_turn_limit",
         "r#loop::tests::read_cycle::model_can_submit_immediately_after_the_warning",
-        "r#loop::tests::rereading_and_overwriting_in_one_reply_cannot_adopt_an_external_edit",
+        "r#loop::tests::read_conflicts::rereading_and_overwriting_in_one_reply_cannot_adopt_an_external_edit",
+        "r#loop::tests::read_conflicts::omitted_reread_does_not_clear_a_conflict_until_the_model_sees_a_fresh_page",
         "tools::read_versions_tests::a_move_carries_the_source_version_and_tracks_the_vacated_path",
     ):
         measure(harness, case)
