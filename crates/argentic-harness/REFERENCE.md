@@ -314,8 +314,11 @@ the harness keeps the conversation when it fits.
 When a context window is tight, Argentic can replace tool results in
 history with previews of up to 4 KiB each. Native pages and errors keep
 valid JSON, a marked gap between the beginning and end, and their metadata
-when it fits. A retained `next_cursor` continues after the original page.
-Reread the page with a smaller limit or a new offset to recover the gap.
+when it fits. For resource errors, a short summary keeps the diagnostic
+and code ahead of the optional resource settings. A retained `next_cursor`
+continues after the original page. To revisit omitted lines, request a
+smaller range with `offset` and `limit`. Both count lines, so neither
+can select the middle of a single oversized line.
 For a batch of parallel reads, Argentic tries successively smaller previews
 down to 512 bytes before removing a complete exchange. It drops the oldest
 eligible exchanges first and inserts an omission notice. The original tool

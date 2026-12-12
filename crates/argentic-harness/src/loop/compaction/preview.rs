@@ -99,7 +99,26 @@ pub(super) fn envelope(content: &str, limit: usize) -> Option<String> {
     // complete or absent, even for an oversized reply from an embedder.
     const MARKER: &str = "\n[truncated]\n";
     reply[field] = Value::String(MARKER.into());
-    let overhead = reply.to_string().len();
+    let mut overhead = reply.to_string().len();
+    if field == "error" && overhead.saturating_add(text.len().min(64)) > limit {
+        // A summary may have only a few dozen bytes per tool. Preserve
+        // the actionable cause before describing every configured limit.
+        reply
+            .as_object_mut()?
+            .retain(|key, _| matches!(key.as_str(), "error" | "code"));
+        overhead = reply.to_string().len();
+        if overhead > limit {
+            reply.as_object_mut()?.remove("code");
+            overhead = reply.to_string().len();
+        }
+        if text.len() <= limit {
+            reply[field] = Value::String(text.clone());
+            let complete = reply.to_string();
+            if complete.len() <= limit {
+                return Some(complete);
+            }
+        }
+    }
     if overhead > limit {
         return Some(json!({(field): "[truncated]"}).to_string());
     }
@@ -120,6 +139,40 @@ pub(super) fn envelope(content: &str, limit: usize) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tight_summary_keeps_the_resource_error_before_optional_limits() -> Result<(), String> {
+        use crate::tools::{ResourceError, ResourceEvent, ResourceLimits};
+        let error = ResourceError::WorkPidLimit;
+        let limits = ResourceEvent::Applied {
+            limits: ResourceLimits {
+                memory_bytes: 2 << 30,
+                pids: 128,
+                cpu_percent: 200,
+                staging_bytes: 8 << 30,
+            },
+            cgroup: true,
+            hard_staging: true,
+        };
+        let original =
+            json!({"error":error.to_string(),"code":error.code(),"workResources":limits});
+        for limit in [181, 96, 32] {
+            let result = envelope(&original.to_string(), limit).ok_or("missing preview")?;
+            assert!(result.len() <= limit);
+            let parsed = crate::json::value(&result).map_err(|error| error.to_string())?;
+            if limit >= 96 {
+                assert_eq!(parsed["code"], error.code());
+            }
+            if limit == 181 {
+                assert_eq!(parsed["error"], error.to_string());
+            } else {
+                assert!(parsed["error"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("[truncated]")));
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn error_previews_keep_metadata_and_diagnostics_within_the_limit() -> Result<(), String> {
