@@ -20,7 +20,7 @@ engine module. Missing values inherit the previous layer.
 | `budgetProfile` | `local` | Default work ceilings. `hosted` sets 32 turns, 4,096 output tokens, 4,000,000 total tokens and 48 provider attempts. |
 | `maxTurns` | 96 | Provider turns in one work |
 | `maxOutputTokens` | 16,384 | Output per response, also subject to model, context and remaining token budgets |
-| `maxTotalTokens` | 8,000,000 | Tokens per work, including reviews and delegation |
+| `maxTotalTokens` | 8,000,000 | Tokens per work, including summaries, reviews and delegation |
 | `maxProviderRequests` | 128 | HTTP attempts per work, including retries, summaries, reviews and delegation |
 | `cancelGraceMs` | 250 ms | Time to join callbacks and tool workers after Stop. May be zero. |
 | `maxParallelReads` | 4 | Concurrent read tools when no reviewer is attached |
@@ -291,8 +291,10 @@ the requested output allowance. A response that reaches its output limit
 without usage incurs the estimated prompt and full requested output allowance.
 A completed response without usage incurs the same estimate under the default
 token ceiling. An explicitly configured work token ceiling requires reported
-usage for completed responses. A provider can charge more than the estimate
-for a request it has already taken.
+usage for completed responses, including compaction summaries. If usage is
+missing, the harness charges the estimate once, sets the remaining budget to
+zero and ends the work with `missingUsage` before using the response. A
+provider can charge more than the estimate for a request it has already taken.
 
 `maxProviderRequests` limits native HTTP attempts per work. Retries,
 summaries, model reviews and delegated agents share that limit. A recognized
@@ -304,9 +306,11 @@ attempt across activations. Summary calls share both ceilings. Compaction
 leaves a main wire attempt available and may spend at most eight summary
 attempts per work. Summary timeouts scale at one second per 1,024 estimated
 input tokens with a floor of 60 seconds for local and 15 seconds for hosted,
-subject to `maxTurnMs` and any remaining recovery deadline. If a summary
-cannot be used, the harness keeps the conversation when it fits. To fit the
-context window, it can trim complete exchanges and insert an omission notice.
+subject to `maxTurnMs` and any remaining recovery deadline. A summary that
+exceeds its token allowance or output cap ends the work with `tokenLimit`
+and incurs the reported usage. If a summary is interrupted or truncated,
+the harness keeps the conversation when it fits. To fit the context window,
+it can trim complete exchanges and insert an omission notice.
 If the remaining spend would require discarding more context, the work ends
 with `TokenLimit`.
 

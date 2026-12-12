@@ -145,7 +145,6 @@ impl Instance<'_> {
         } else {
             0
         };
-        let mut charged: u64 = 0;
         let mut summarized = 0;
         let mut dropped = 0;
         let mut next_input = estimate(&work.messages);
@@ -161,7 +160,13 @@ impl Instance<'_> {
         let summary_output = max_output.min(1024).min(summary_window / 4);
         let mut attempts = 0;
         for candidate in 0..candidates.len() {
-            let summary_allowance = self.budget()?.summary_allowance.clone();
+            let (available, summary_allowance) = {
+                let budget = self.budget()?;
+                (
+                    budget.tokens.unwrap_or(u64::MAX),
+                    budget.summary_allowance.clone(),
+                )
+            };
             if next_input <= threshold
                 || attempts == MAX_SUMMARIES_PER_TURN
                 || self.delivery.remaining_attempts() <= 1
@@ -177,7 +182,6 @@ impl Instance<'_> {
                     super::turn::useful_output(max_output).min(summary_window / 4),
                 ))
                 .min(window.map_or(u64::MAX, u64::from));
-            let available = remaining.unwrap_or(u64::MAX).saturating_sub(charged);
             let allowed = (available / 2).min(available.saturating_sub(reserved));
             let input_bytes = (summary_window
                 .saturating_sub(summary_output + super::turn::CONTEXT_MARGIN_TOKENS)
@@ -185,7 +189,7 @@ impl Instance<'_> {
                 .saturating_mul(BYTES_PER_TOKEN)
                 .min(MAX_HISTORY_BYTES);
             let delivery = self.delivery.summary(summary_allowance);
-            let Some((summary, usage)) = self
+            let Some(summary) = self
                 .summarize(
                     turn,
                     work,
@@ -203,7 +207,6 @@ impl Instance<'_> {
                 continue;
             };
             attempts += 1;
-            charged = charged.saturating_add(usage);
             let replacement = Message::User(format!("{SUMMARY_PREFIX}{summary}"));
             if summary.is_empty() || message_bytes(&replacement) >= old_bytes {
                 break;
@@ -220,7 +223,11 @@ impl Instance<'_> {
             }
             next_input = estimate(&work.messages);
         }
-        let spend_fit = token_fit.saturating_sub(charged);
+        let spend_fit = self
+            .budget()?
+            .tokens
+            .unwrap_or(u64::MAX)
+            .saturating_sub(min_output);
         let context_fit = window
             .map_or(u64::MAX, u64::from)
             .saturating_sub(min_output);
@@ -327,7 +334,7 @@ impl Instance<'_> {
             deadline,
         }: SummaryBudget,
         delivery: &crate::providers::DeliveryProgress,
-    ) -> Result<Option<(String, u64)>, Failure> {
+    ) -> Result<Option<String>, Failure> {
         if deadline.is_some_and(|deadline| deadline <= Instant::now()) {
             return Ok(None);
         }
@@ -354,7 +361,8 @@ impl Instance<'_> {
         }
         let prompt_tokens =
             (transcript.len() + SUMMARY_PROMPT.len() + 64).div_ceil(BYTES_PER_TOKEN) as u64;
-        if prompt_tokens.saturating_add(u64::from(output_tokens)) > tokens {
+        let estimate = prompt_tokens.saturating_add(u64::from(output_tokens));
+        if estimate > tokens {
             return Ok(None);
         }
         let messages = [
@@ -397,6 +405,7 @@ impl Instance<'_> {
             let mut valid = true;
             let mut think = super::output::InlineThink::new(self.harness.strip_inline_think);
             while let Some(chunk) = stream.next().await {
+                self.active()?;
                 match chunk? {
                     Chunk::Text(part) if valid => {
                         bytes = bytes.saturating_add(part.len());
@@ -439,38 +448,28 @@ impl Instance<'_> {
             turn,
             output_tokens
         ));
-        let mut result = tokio::select! {
+        let result = tokio::select! {
             biased;
             _ = self.cancel.cancelled() => Err(Failure::Cancelled),
             result = tokio::time::timeout(summary_timeout, summarize) =>
                 result.unwrap_or(Err(ProviderError::TurnTimeout.into())),
         };
-        let charged = match measurement.usage() {
-            Some(usage) => usage.prompt_tokens.saturating_add(usage.completion_tokens),
-            None if delivery.status() != DeliveryStatus::NotDelivered => {
-                prompt_tokens.saturating_add(u64::from(output_tokens))
-            }
-            None => 0,
-        };
-        self.charge_tokens(charged, measurement.usage())?;
-        if charged > tokens
-            || measurement
-                .usage()
-                .is_some_and(|usage| usage.completion_tokens > u64::from(output_tokens))
-        {
-            result = Err(Failure::TokenLimit);
+        self.record_request(
+            measurement,
+            delivery,
+            estimate,
+            Some(tokens),
+            result.as_ref().err(),
+        )
+        .await?;
+        self.active()?;
+        match result {
+            Ok(text) => Ok(Some(text.trim().to_owned())),
+            Err(Failure::Provider(ProviderError::Cancelled)) => Err(Failure::Cancelled),
+            // An attempted but unusable summary ends the optional attempts.
+            Err(Failure::Provider(_)) => Ok(Some(String::new())),
+            Err(error) => Err(error),
         }
-        let usage = measurement.complete(delivery, charged, result.as_ref().err());
-        self.port
-            .event(Event::ProviderUsage(usage), self.cancel)
-            .await?;
-        if matches!(result, Err(Failure::Cancelled)) {
-            return Err(Failure::Cancelled);
-        }
-        Ok(Some((
-            result.unwrap_or_default().trim().to_owned(),
-            charged,
-        )))
     }
 }
 

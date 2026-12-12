@@ -1002,6 +1002,258 @@ fn history_with_old_text(bytes: usize) -> Work {
     work
 }
 
+fn summary_estimate(request: &RecordedRequest) -> u64 {
+    let [Message::System(prompt), Message::User(transcript)] = request.messages.as_slice() else {
+        panic!("expected a summary request");
+    };
+    (prompt.len() + transcript.len() + 64).div_ceil(3) as u64 + u64::from(request.max_output)
+}
+
+fn summary_fixture(
+    end: Result<Chunk, ProviderError>,
+    explicit: bool,
+) -> (tempfile::TempDir, Arc<Script>, Harness) {
+    let mut settings = json!({"maxOutputTokens":512,
+        "compaction":{"threshold":0.6,"keepRecentTurns":1}});
+    if explicit {
+        settings["maxTotalTokens"] = json!(12_000);
+    }
+    let (dir, script, harness) = fixture(
+        [
+            vec![Ok(Chunk::Text("Prior findings".into())), end],
+            vec![finish(Finish::Stop)],
+        ],
+        settings,
+    );
+    (dir, script, harness.with_context_window(Some(6000)))
+}
+
+#[tokio::test]
+async fn completed_summary_without_usage_requires_the_default_token_ceiling() {
+    for explicit in [true, false] {
+        let (_, script, harness) = summary_fixture(
+            Ok(Chunk::End {
+                finish: Finish::Stop,
+                usage: None,
+            }),
+            explicit,
+        );
+        let limit = harness.settings.limit("maxTotalTokens");
+        let work = history_with_old_text(10_800);
+        let original = work.messages.clone();
+        let port = H14Events::default();
+        let (_, inbox) = mpsc::channel(1);
+        let report = harness
+            .run(work, &port, inbox, CancellationToken::new())
+            .await;
+        let requests = script.requests.lock().unwrap();
+        let events = port.0.lock().unwrap();
+        let summary = events[0].1.unwrap();
+        assert!(matches!(summary.request, RequestKind::Summary));
+        assert_eq!(summary.finish_reason, Some(Finish::Stop));
+        assert_eq!(summary.delivery, DeliveryStatus::Accepted);
+        assert!(summary.usage.is_none());
+        let estimate = summary_estimate(&requests[0]);
+        assert_eq!(summary.charged_tokens, estimate);
+        let usage = report.usage.unwrap();
+        assert_eq!(usage.run_charged_tokens, Some(usage.charged_tokens));
+        assert_eq!(usage.wire_attempts as usize, requests.len());
+        assert_eq!(usage.run_wire_attempts, Some(usage.wire_attempts));
+        if explicit {
+            assert!(matches!(report.outcome, Err(Failure::MissingUsage)));
+            assert_eq!(summary.failure, Some("missingUsage"));
+            assert_eq!(usage.failure, summary.failure);
+            assert_eq!(usage.charged_tokens, estimate);
+            assert_eq!(usage.remaining_tokens, 0);
+            assert_eq!(requests.len(), 1);
+            assert_eq!(events.len(), 1);
+            assert_eq!(report.messages, original);
+        } else {
+            assert!(report.outcome.is_ok(), "{:?}", report.outcome);
+            assert_eq!(summary.failure, None);
+            assert_eq!(usage.failure, None);
+            assert_eq!(usage.charged_tokens, estimate + 110);
+            assert_eq!(usage.remaining_tokens, u64::from(limit) - estimate - 110);
+            assert_eq!(requests.len(), 2);
+            assert_eq!(events.len(), 3);
+            assert_eq!(events[1].0, "compaction");
+            assert!(matches!(events[2].1.unwrap().request, RequestKind::Turn));
+            assert!(matches!(&requests[1].messages[2], Message::User(text)
+                if text.ends_with("Prior findings")));
+        }
+    }
+}
+
+#[tokio::test]
+async fn missing_summary_usage_stops_context_recovery_after_charging_each_request_once() {
+    let (_, script, harness) = fixture(
+        [
+            vec![finish(Finish::ContextWindowExceeded)],
+            vec![
+                Ok(Chunk::Text("Prior findings".into())),
+                Ok(Chunk::End {
+                    finish: Finish::Stop,
+                    usage: None,
+                }),
+            ],
+        ],
+        json!({"maxTotalTokens":12_000,"maxOutputTokens":512}),
+    );
+    let work = history_with_old_text(10_800);
+    let original = work.messages.clone();
+    let port = H14Events::default();
+    let (_, inbox) = mpsc::channel(1);
+    let report = harness
+        .run(work, &port, inbox, CancellationToken::new())
+        .await;
+    assert!(matches!(report.outcome, Err(Failure::MissingUsage)));
+    assert_eq!(report.messages, original);
+    let requests = script.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let events = port.0.lock().unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].1.unwrap().failure, Some("contextWindowLimit"));
+    let summary = events[1].1.unwrap();
+    assert!(matches!(summary.request, RequestKind::Summary));
+    assert_eq!(summary.failure, Some("missingUsage"));
+    let usage = report.usage.unwrap();
+    assert_eq!(usage.charged_tokens, 110 + summary_estimate(&requests[1]));
+    assert_eq!(usage.run_charged_tokens, Some(usage.charged_tokens));
+    assert_eq!(usage.failure, summary.failure);
+    assert_eq!(usage.remaining_tokens, 0);
+}
+
+#[tokio::test]
+async fn truncated_or_interrupted_summary_without_usage_keeps_the_original_history() {
+    for (end, failure) in [
+        (Err(interruption()), "interrupted"),
+        (
+            Ok(Chunk::End {
+                finish: Finish::Length,
+                usage: None,
+            }),
+            "provider",
+        ),
+    ] {
+        let (_, script, harness) = summary_fixture(end, true);
+        let work = history_with_old_text(10_800);
+        let original = work.messages.clone();
+        let port = H14Events::default();
+        let (_, inbox) = mpsc::channel(1);
+        let report = harness
+            .run(work, &port, inbox, CancellationToken::new())
+            .await;
+        assert!(report.outcome.is_ok(), "{:?}", report.outcome);
+        let requests = script.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].messages, original);
+        let events = port.0.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        let summary = events[0].1.unwrap();
+        assert_eq!(summary.failure, Some(failure));
+        assert_eq!(summary.charged_tokens, summary_estimate(&requests[0]));
+        let usage = report.usage.unwrap();
+        assert_eq!(usage.charged_tokens, summary.charged_tokens + 110);
+        assert_eq!(usage.remaining_tokens, 12_000 - usage.charged_tokens);
+        assert_eq!(usage.run_charged_tokens, Some(usage.charged_tokens));
+    }
+}
+
+#[tokio::test]
+async fn summary_overrun_charges_reported_usage_once_and_stops_before_fallback() {
+    for (prompt_tokens, completion_tokens) in [(100, 513), (6000, 10)] {
+        let end = Chunk::End {
+            finish: Finish::Stop,
+            usage: Some(Usage {
+                prompt_tokens,
+                completion_tokens,
+                cache_read_tokens: 40,
+                cache_creation_tokens: 5,
+                reasoning_tokens: None,
+            }),
+        };
+        let (_, script, harness) = summary_fixture(Ok(end), true);
+        let port = H14Events::default();
+        let (_, inbox) = mpsc::channel(1);
+        let report = harness
+            .run(
+                history_with_old_text(10_800),
+                &port,
+                inbox,
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(matches!(report.outcome, Err(Failure::TokenLimit)));
+        assert_eq!(script.requests.lock().unwrap().len(), 1);
+        let events = port.0.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        let summary = events[0].1.unwrap();
+        assert_eq!(summary.failure, Some("tokenLimit"));
+        assert_eq!(summary.charged_tokens, prompt_tokens + completion_tokens);
+        let usage = report.usage.unwrap();
+        assert_eq!(usage.failure, summary.failure);
+        assert_eq!(usage.charged_tokens, summary.charged_tokens);
+        assert_eq!(usage.run_charged_tokens, Some(summary.charged_tokens));
+        assert_eq!(usage.remaining_tokens, 0);
+        assert_eq!(usage.cache_read_tokens, 40);
+        assert_eq!(usage.cache_creation_tokens, 5);
+    }
+}
+
+#[tokio::test]
+async fn cancelled_summary_stops_before_replacing_history_or_retrying() {
+    struct StopOnUsage;
+    #[async_trait]
+    impl WorkPort for StopOnUsage {
+        async fn event(&self, event: Event<'_>, cancel: &CancellationToken) -> Result<(), Failure> {
+            assert!(matches!(
+                event,
+                Event::ProviderUsage(ProviderUsage {
+                    request: RequestKind::Summary,
+                    ..
+                })
+            ));
+            cancel.cancel();
+            Ok(())
+        }
+    }
+
+    for end in [finish(Finish::Stop), Err(ProviderError::Cancelled)] {
+        let provider_cancelled = end.is_err();
+        let (_, script, harness) = summary_fixture(end, true);
+        let work = history_with_old_text(10_800);
+        let original = work.messages.clone();
+        let events = H14Events::default();
+        let port: &dyn WorkPort = if provider_cancelled {
+            &events
+        } else {
+            &StopOnUsage
+        };
+        let (_, inbox) = mpsc::channel(1);
+        let report = harness
+            .run(work, port, inbox, CancellationToken::new())
+            .await;
+        assert!(matches!(report.outcome, Err(Failure::Cancelled)));
+        assert!(!report.physical_end.forced());
+        assert_eq!(report.messages, original);
+        let requests = script.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let usage = report.usage.unwrap();
+        assert_eq!(usage.failure, Some("cancelled"));
+        let charged = if provider_cancelled {
+            assert_eq!(
+                events.0.lock().unwrap()[0].1.unwrap().failure,
+                usage.failure
+            );
+            summary_estimate(&requests[0])
+        } else {
+            110
+        };
+        assert_eq!(usage.charged_tokens, charged);
+        assert_eq!(usage.remaining_tokens, 12_000 - charged);
+    }
+}
+
 #[tokio::test]
 async fn h14_failed_summary_accounts_for_delivery_and_keeps_fitting_history() {
     for status in [
