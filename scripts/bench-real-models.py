@@ -64,7 +64,13 @@ def toolchain_digest(root, stamps=None):
             or root in (Path("/"), Path("/usr"), Path.home()) or root.is_relative_to("/tmp")
             or not (root / "bin").is_dir() or (root / "bin").is_symlink()):
         raise ValueError(f"expected a canonical installation with bin/ outside /tmp: {root}")
-    digest = sha256(os.fsencode(root) + b"\0")
+    return installation_digest(root, stamps, checker=False)
+
+
+def installation_digest(root, stamps, *, checker):
+    # Checker mounts always have the same guest path. Only the agent sees
+    # the installation at its original host path.
+    digest = sha256(b"checker-v1\0" if checker else os.fsencode(root) + b"\0")
     pending = [root]
     while pending:
         path = pending.pop()
@@ -76,13 +82,15 @@ def toolchain_digest(root, stamps=None):
             pending.extend(sorted(path.iterdir()))
             value = None
         elif stat.S_ISLNK(info.st_mode):
+            value = os.readlink(path)
+            if checker and os.path.isabs(value):
+                raise ValueError(f"absolute symlink in relocated checker mount: {path}")
             if not path.resolve(strict=True).is_relative_to(root):
                 raise ValueError(f"symlink leaves installation: {path}")
-            value = os.readlink(path)
-        elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+        elif stat.S_ISREG(info.st_mode) and (checker or info.st_nlink == 1):
             value = digest_file(path)
         else:
-            raise ValueError(f"expected a dedicated installation without hard links or special files: {path}")
+            raise ValueError(f"unsupported installation entry: {path}")
         digest.update(json.dumps([str(path.relative_to(root)), info.st_mode, value]).encode())
     return digest.hexdigest()
 
@@ -897,7 +905,8 @@ def check_campaign_summary():
               "bench_sha256": "bench1", "chat_bridge_sha256": "bridge1", "environment": "linux",
               "context": 32768, "turns": 20, "timeout": 180, "output_tokens": 4096,
               "reasoning_effort": None, "reasoning_replay": None, "argentic_chat_options": {},
-              "upstream_kind": "gateway", "relay_mode": "passthrough", "argentic_toolchains_sha256": []}
+              "upstream_kind": "gateway", "relay_mode": "passthrough", "argentic_toolchains_sha256": [],
+              "rust_sysroot_sha256": None, "pytest_dir_sha256": None}
     row = {"model": "fixture", "runner": "argentic", "case": "sample", "success": True,
            "checker_passed": True, "failure": None}
     with tempfile.TemporaryDirectory() as temp:
@@ -920,11 +929,13 @@ def check_campaign_summary():
         for change in ({"revision": "rev2"}, {"protocol": "openai-responses"},
                        {"environment": "macos"}, {"argentic_chat_options": {"seed": 42}},
                        {"argentic_toolchains_sha256": ["rust"]},
+                       {"rust_sysroot_sha256": "rust"}, {"pytest_dir_sha256": "pytest"},
                        {"binaries_sha256": {"argentic": "bin2"}}, {"fixtures_sha256": "cases2"}):
             result = summarize((header, first), (header | change, second))
             assert result.returncode == 2 and "incompatible" in result.stderr, change
 
-        for missing in ("context", "reasoning_effort", "binaries_sha256", "environment"):
+        for missing in ("context", "reasoning_effort", "binaries_sha256", "environment",
+                        "rust_sysroot_sha256", "pytest_dir_sha256"):
             legacy = {key: value for key, value in header.items() if key != missing}
             assert summarize((legacy, first)).returncode == 0
             for attempt in (second, other):
@@ -1234,19 +1245,32 @@ def check_host(args):
             command.extend(["--argentic-toolchain", str(root)])
         for root in args.argentic_toolchain:
             command.extend(["--argentic-toolchain", str(root)])
+        rust, pytest = Path(tmp) / "rust", Path(tmp) / "deps"
+        put(rust / "bin" / "version", "rust fixture")
+        # uv can install pytest with hard links to its cache.
+        put(Path(tmp) / "cached", "selected fixture")
+        pytest.mkdir()
+        dependency = pytest / "dependency"
+        dependency.hardlink_to(Path(tmp) / "cached")
+        command.extend(["--rust-sysroot", str(rust), "--pytest-dir", str(pytest)])
         output = subprocess.check_output(command, env=ENV, text=True, timeout=90)
         header, row = map(json.loads, output.splitlines())
         assert header["argentic_toolchains_sha256"] == hashes + args.toolchain_hashes
+        assert header["rust_sysroot_sha256"] == installation_digest(rust, None, checker=True)
+        assert header["pytest_dir_sha256"] == installation_digest(pytest, None, checker=True)
         assert tmp not in json.dumps(header)
         assert row["success"] and len(server.requests) == 2, row["failure"]
         messages = json.loads(server.requests[1])["messages"]
         reply = next(m["content"] for m in messages if m["role"] == "tool")
         assert "Exit status: 0" in reply and "selected-first" in reply
-        server.requests.clear()
-        server.change_tool = Path(tmp) / "first" / "bin" / server.probe
-        changed = subprocess.run(command, env=ENV, capture_output=True, text=True, timeout=90)
-        assert len(server.requests) == 2 and "campaign input changed" in changed.stderr, changed.returncode
-        assert changed.returncode != 0 and list(map(json.loads, changed.stdout.splitlines())) == [header]
+        for path in (dependency, Path(tmp) / "first" / "bin" / server.probe):
+            server.requests.clear()
+            server.change_tool = path
+            original = path.read_bytes()
+            changed = subprocess.run(command, env=ENV, capture_output=True, text=True, timeout=90)
+            assert len(server.requests) == 2 and "campaign input changed" in changed.stderr, changed.returncode
+            assert changed.returncode != 0 and list(map(json.loads, changed.stdout.splitlines())) == [header]
+            path.write_bytes(original)
     print("Argentic toolchain mounts, PATH order and campaign fingerprints passed")
 
 
@@ -1377,14 +1401,18 @@ def main():
         args.toolchain_hashes = [toolchain_digest(root, stamps) for root in args.argentic_toolchain]
     except (OSError, RuntimeError, ValueError) as error:
         parser.error(f"--argentic-toolchain: {error}")
+    args.checker_hashes = {}
     for name in ("rust_sysroot", "pytest_dir"):
+        key = name + "_sha256"
+        args.checker_hashes[key] = None
         if (path := getattr(args, name)) is not None:
             try:
                 path = path.resolve(strict=True)
-            except OSError as error:
+                if not path.is_dir() or path in (Path("/"), Path("/usr"), Path.home(), Path("/tmp")):
+                    raise ValueError(f"expected a dedicated checker directory: {path}")
+                args.checker_hashes[key] = installation_digest(path, stamps, checker=True)
+            except (OSError, RuntimeError, ValueError) as error:
                 parser.error(f"--{name.replace('_', '-')}: {error}")
-            if not path.is_dir():
-                parser.error(f"--{name.replace('_', '-')} must be a directory: {path}")
             setattr(args, name, path)
     for name in ("port", "context", "output_tokens", "turns", "timeout", "repeat", "start_repetition"):
         if getattr(args, name) <= 0:
@@ -1455,6 +1483,7 @@ def main():
 def run_campaign(args, cases, runners, paths, stamps):
     api_key = Gateway.load_key(args.api_key_file)
     print(json.dumps({"environment": platform.platform(),
+                      **args.checker_hashes,
                       "argentic_toolchains_sha256": args.toolchain_hashes,
                       "revision": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
                       "binaries_sha256": {name: digest_file(paths[name]) for name in runners},
