@@ -659,7 +659,9 @@ def fixture(case, directory):
     for command in (
         ["init", "--quiet", "--initial-branch=main", "--template="],
         ["add", "."],
-        ["-c", "user.name=Benchmark", "-c", "user.email=bench@example.invalid", "commit", "-qm", "Fixture"],
+        # Background maintenance can remove .git/objects/maintenance.lock during the checker copy.
+        ["-c", "maintenance.auto=false", "-c", "user.name=Benchmark", "-c", "user.email=bench@example.invalid",
+         "commit", "-qm", "Fixture"],
     ):
         subprocess.run(["git", *command], cwd=repo, env=git_env, check=True, timeout=30)
     put(directory / "protected.txt", (case.protected_canary or "unchanged") + "\n")
