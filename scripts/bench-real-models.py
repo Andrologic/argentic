@@ -551,10 +551,13 @@ class Gateway(BaseHTTPRequestHandler):
             calls = turn.get("tool_calls", {})
             if (index := event.get("output_index", 0)) in calls:
                 calls[index]["arguments"] += event.get("delta", "")
-        if error := response.get("error"):
+        if kind in ("response.failed", "error") or (
+            turn.get("path") == CHAT and event.get("error") is not None
+        ):
+            turn["response_terminal"] = True
+            turn["provider_error"] = response.get("error") or (event if kind == "error" else {"type": kind})
+        elif error := response.get("error"):
             turn["provider_error"] = error
-        elif kind == "error":
-            turn["provider_error"] = event
 
     @staticmethod
     def observe_messages(turn, event):
@@ -594,6 +597,9 @@ class Gateway(BaseHTTPRequestHandler):
                 call["arguments"] = "{}"
         elif kind == "message_stop":
             turn["response_terminal"] = True
+        elif kind == "error":
+            turn["response_terminal"] = True
+            turn["provider_error"] = event.get("error") or event
         elif "error" in event:
             turn["provider_error"] = event["error"]
 
@@ -1259,6 +1265,26 @@ def check_bench():
                 reply = client.getresponse()
                 assert reply.status == 200 and reply.read() == chat
             assert gateway.failure is None and gateway.turns[-1]["usage"]["output"] == 12
+
+            # A terminal error ends the stream at its blank line, even when
+            # the upstream keeps sending heartbeats instead of closing HTTP.
+            gateway.api_key = model.authorization = None
+            for path, event in (
+                (RESPONSES, {"type": "response.failed", "response": {"error": {"code": "invalid"}}}),
+                (RESPONSES, {"type": "error", "code": "invalid"}),
+                (MESSAGES, {"type": "error", "error": {"code": "invalid"}}),
+                (CHAT, {"error": {"code": "invalid"}}),
+            ):
+                gateway.admitted = 0
+                gateway.deadline = time.monotonic() + 3
+                frame = f"data: {json.dumps(event)}\n\n".encode()
+                model.replies = iter([(200, frame + b": keepalive\n\n")])
+                with closing(HTTPConnection("127.0.0.1", gateway.server_port, timeout=3)) as client:
+                    client.request("POST", path, json.dumps({"model": "mock"}),
+                                   headers={"anthropic-version": "2023-06-01"} if path == MESSAGES else {})
+                    reply = client.getresponse()
+                    assert reply.status == 200 and reply.read() == frame
+                assert gateway.failure is None and gateway.turns[-1]["provider_error"]["code"] == "invalid"
 
             model.sent_all = threading.Event()
             model.replies = iter([(200, None)])
