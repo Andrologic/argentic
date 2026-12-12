@@ -229,6 +229,25 @@ Ce contrôle dépend des métadonnées du système de fichiers, notamment du
 Avec `--check-fixtures --argentic-host`, le banc vérifie l’ordre de recherche
 et simule une modification d’outil en cours d’essai sans fournisseur réel.
 
+#### Observer les tests lancés par Argentic
+
+Pour `rust-workspace-integration` et `python-package-discounts`, le champ
+`agent_tests` consigne les codes de sortie distincts des commandes directes
+reconnues. Le relais associe chaque appel shell à son résultat par identifiant
+dans l’historique envoyé au modèle. Il reconnaît `cargo test --workspace`
+avec ou sans `--offline`, et `pytest`, `python -m pytest` ou `python3 -m pytest`
+avec ou sans `-q` ou `--quiet`. Pour les autres tâches et pour Codex, la
+valeur est `null`.
+
+`saw_pass` exige un code zéro et un bilan positif pour `respects_page_size`
+ou au moins un test pytest réussi. `saw_failure` exige un code non nul et
+un bilan d’échec. Ces deux observations peuvent coexister après correction.
+Elles restent indépendantes de `checker_passed` et de `success`.
+Un essai sans bilan reconnu reste non confirmé, notamment si la commande
+est composée, la sortie tronquée ou le dernier résultat absent de
+l’historique transmis. Ces observations ne garantissent ni l’ordre des
+modifications ni un passage des tests sur la version finale.
+
 #### Répéter et comparer les campagnes
 
 Le banc tourne cinq fois par défaut et fait varier l’ordre des harnais
