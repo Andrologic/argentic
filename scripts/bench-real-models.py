@@ -244,11 +244,19 @@ class OversizedEvent(HTTPException):
 
 
 def sse_lines(response, event_limit=8 * 1024 * 1024, *, terminal_cr=None):
-    """Keep the original LF, CRLF or CR, independent of HTTP chunk boundaries."""
+    """Keep LF, CRLF or CR. None extends an already dispatched CR with LF."""
     line = bytearray()
     pending_cr = b""
+    dispatched_size = 0
     event_size = 0
     while chunk := response.read1(65536):
+        if dispatched_size:
+            if chunk.startswith(b"\n"):
+                if dispatched_size == event_limit:
+                    raise OversizedEvent
+                chunk = chunk[1:]
+                yield None
+            dispatched_size = 0
         chunk = pending_cr + chunk
         pending_cr = b""
         # Even the second CR in CR CR LF may start a split CRLF.
@@ -273,6 +281,11 @@ def sse_lines(response, event_limit=8 * 1024 * 1024, *, terminal_cr=None):
                     raise OversizedEvent
                 yield ending
                 return
+            # A blank CR is conclusive even before a nonterminal pause.
+            # Retain only the size for a possible LF in the next chunk.
+            dispatched_size, event_size = event_size + 1, 0
+            pending_cr = b""
+            yield b"\r"
     if event_size + len(pending_cr) > event_limit:
         raise OversizedEvent
     if line or pending_cr:
@@ -438,7 +451,10 @@ class Gateway(BaseHTTPRequestHandler):
                     return None
                 if not isinstance(event, dict) or not self.terminal_event(turn.get("path"), event):
                     return None
-            with suppress(OSError, HTTPException):
+            # HTTPResponse._safe_read can get None from the nonblocking
+            # reader when the HTTP chunk's trailing CRLF is still in flight
+            # (TypeError on Python 3.12). Only the optional LF is at stake.
+            with suppress(OSError, HTTPException, TypeError):
                 if peer is not None:
                     peer.setblocking(False)
                 if response.read1(1) == b"\n":
@@ -448,6 +464,10 @@ class Gateway(BaseHTTPRequestHandler):
         for raw in sse_lines(response, terminal_cr=terminal_cr):
             if time.monotonic() >= self.server.deadline:
                 raise TimeoutError
+            if raw is None:
+                # Wire continuation only. Never count another SSE event.
+                yield b"\n", None
+                continue
             raw = self.redact(raw, self.server.api_key)
             frame.extend(raw)
             line = raw.rstrip(b"\r\n")
@@ -1262,12 +1282,37 @@ def multiline_event(event):
 
 def check_sse_framing():
     """Splitting a CRLF must preserve the frame and its exact wire budget."""
+    from http.client import HTTPResponse
+    from types import SimpleNamespace
+
     class Pieces:
         def __init__(self, chunks):
             self.chunks = iter(chunks)
 
         def read1(self, _):
             return next(self.chunks, b"")
+
+    gateway = Gateway.__new__(Gateway)
+    gateway.server = SimpleNamespace(api_key=None, deadline=time.monotonic() + 10)
+
+    def open_chunk(payload, *, transport_end):
+        # A complete SSE event can precede both the HTTP chunk trailer and
+        # the next byte of application data. Neither may delay metering.
+        reader, writer = socket.socketpair()
+        with reader, writer, HTTPResponse(reader) as response:
+            reader.settimeout(.25)
+            writer.sendall(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+                           + b"%x\r\n%s" % (len(payload), payload) + transport_end)
+            response.begin()
+            turn = {"path": CHAT, "status": 200}
+            frame, data = next(gateway.sse_events(response, turn, time.monotonic(), reader))
+            assert bytes(frame) == payload
+            gateway.observe(turn, data)
+            return turn
+
+    open_chunk(b"data: [DONE]\r\r", transport_end=b"")
+    usage = b'data: {"usage":{"prompt_tokens":42,"completion_tokens":9}}\r\r'
+    assert open_chunk(usage, transport_end=b"\r\n")["usage"] == {"input": 42, "output": 9}
 
     for ending in (b"\r\r\n", b"\n\r", b"\r\n\r", b"\r\n\r\n", b"\r\r", b"\n\n"):
         frame = b"data: 1" + ending
@@ -1277,11 +1322,15 @@ def check_sse_framing():
             for j in range(i, len(sample) + 1):
                 chunks = list(filter(None, (sample[:i], sample[i:j], sample[j:])))
                 assert list(sse_lines(Pieces(chunks), len(frame))) == expected, (ending, i, j)
-                try:
-                    list(sse_lines(Pieces(chunks), len(frame) - 1))
-                except OversizedEvent:
-                    continue
-                raise AssertionError(("accepted over-limit frame", ending, i, j))
+                events = list(gateway.sse_events(Pieces(chunks), {"path": CHAT}, time.monotonic()))
+                assert b"".join(wire for wire, _ in events) == sample
+                assert [payload for _, payload in events if payload is not None] == [b"1", b"1"]
+                for terminal in (None, lambda: None):
+                    try:
+                        list(sse_lines(Pieces(chunks), len(frame) - 1, terminal_cr=terminal))
+                    except OversizedEvent:
+                        continue
+                    raise AssertionError(("accepted over-limit frame", ending, i, j))
     frame = b"data: 1\r\ndata: 2\r\n\r\n"
     assert b"".join(sse_lines(BytesIO(frame * 2), len(frame))) == frame * 2
     for oversized in (frame, b"data:" + b"x" * 65536, b"data: 1\n" + b": keepalive\r"):
