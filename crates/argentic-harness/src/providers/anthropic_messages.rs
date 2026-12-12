@@ -248,6 +248,7 @@ struct Block {
 struct MessagesEvents {
     blocks: BTreeMap<u64, Block>,
     usage: Value,
+    final_output_tokens: Option<u64>,
     finish: Option<Finish>,
 }
 
@@ -346,6 +347,8 @@ impl Events for MessagesEvents {
             "message_delta" => {
                 self.usage(&event["usage"]);
                 if let Some(reason) = event["delta"]["stop_reason"].as_str() {
+                    // Earlier frames can report a provisional count, even before any content.
+                    self.final_output_tokens = event["usage"]["output_tokens"].as_u64();
                     self.finish = Some(match reason {
                         "end_turn" | "stop_sequence" => Finish::Stop,
                         "tool_use" => Finish::ToolCalls,
@@ -386,7 +389,7 @@ impl Events for MessagesEvents {
             .unwrap_or(0);
         let usage = self.usage["input_tokens"]
             .as_u64()
-            .zip(self.usage["output_tokens"].as_u64())
+            .zip(self.final_output_tokens)
             .map(|(input, completion_tokens)| Usage {
                 prompt_tokens: input
                     .saturating_add(cache_read_tokens)

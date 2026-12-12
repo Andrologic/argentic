@@ -328,6 +328,16 @@ impl NativeProvider {
     }
 
     fn tool_stream(self, tool: &str, arguments: Value, complete: bool) -> String {
+        self.tool_stream_with_usage(tool, arguments, complete, json!({"output_tokens":4}))
+    }
+
+    fn tool_stream_with_usage(
+        self,
+        tool: &str,
+        arguments: Value,
+        complete: bool,
+        usage: Value,
+    ) -> String {
         let mut reasoning = self.reasoning();
         if matches!(self, Self::Messages) && !complete {
             // Exercise a failed tool batch before the provider emits a chunk.
@@ -343,7 +353,7 @@ impl NativeProvider {
                 json!({"type":"content_block_delta","index":1,"delta":{
                     "type":"input_json_delta","partial_json":arguments.to_string()}}),
                 json!({"type":"content_block_stop","index":1}),
-                json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":4}}),
+                json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":usage}),
                 json!({"type":"message_stop"}),
             ],
             Self::Responses => vec![
@@ -452,6 +462,49 @@ async fn native_provider_reads_and_submits(provider: NativeProvider) {
 #[tokio::test]
 async fn anthropic_messages_reads_file_and_submits() {
     native_provider_reads_and_submits(NativeProvider::Messages).await;
+}
+
+#[tokio::test]
+async fn anthropic_messages_requires_final_usage_for_explicit_token_budget() {
+    let provider = NativeProvider::Messages;
+    for (usage, failure) in [
+        (json!({}), json!("missingUsage")),
+        (json!({"output_tokens":12}), Value::Null),
+        (json!({"output_tokens":129}), json!("tokenLimit")),
+    ] {
+        let mut doc = document();
+        let (mut server, config, _) = provider.server(&mut doc).await;
+        doc["agents"]["worker"]["harnessSettings"] =
+            json!({"maxOutputTokens":128,"maxTotalTokens":50000});
+        let fixture = Fixture::new(&doc.to_string());
+        let host = open(&fixture, false)
+            .await
+            .with_argentic(serde_json::from_value(config).unwrap())
+            .unwrap();
+        let run = start(&host).await;
+        let request = server.next().await;
+        assert_eq!(request.body["max_tokens"], 128);
+        let stream = provider.tool_stream_with_usage(
+            "agsdl_submit_result",
+            json!({"results":{"report":{"body":"done"}}}),
+            true,
+            usage,
+        );
+        request.send(StatusCode::OK, stream, "text/event-stream");
+        let state = finish(&host, &run).await;
+        let rows = usage_journal(&host, &run).await;
+        let summary = &rows.last().unwrap()["usage"];
+        assert_eq!(summary["failure"], failure, "{summary}");
+        if failure.is_null() {
+            assert_eq!(state["verdict"], "succeeded");
+            assert_eq!(summary["chargedTokens"], 20);
+        } else {
+            assert_eq!(state["verdict"], "failed");
+            assert!(summary["chargedTokens"].as_u64().unwrap() >= 128);
+        }
+        assert!(!server.has_pending_request());
+        close(&host).await;
+    }
 }
 
 #[tokio::test]

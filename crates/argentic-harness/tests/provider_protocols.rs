@@ -302,6 +302,29 @@ async fn run(
         .unwrap()
 }
 
+#[tokio::test]
+async fn messages_does_not_report_provisional_output_as_final_usage() {
+    let protocol = Protocol::Messages;
+    for intermediate in [false, true] {
+        let mut frames = protocol.text();
+        if intermediate {
+            frames.push(json!({"type":"message_delta","delta":{},"usage":{"output_tokens":3}}));
+        }
+        let mut end = protocol.end(false);
+        end[0].as_object_mut().unwrap().remove("usage");
+        frames.extend(end);
+        let mock = Mock::start(protocol, vec![sse(protocol.events(frames))]).await;
+        let chunks = run(&mock, protocol, &[Message::User("Hi".into())], &[]).await;
+        assert_eq!(
+            chunks.last(),
+            Some(&Chunk::End {
+                finish: Finish::Stop,
+                usage: None
+            })
+        );
+    }
+}
+
 async fn round_trip(protocol: Protocol) {
     let mock = Mock::start(protocol, vec![protocol.tool_turn(), protocol.success()]).await;
     let mut history = vec![

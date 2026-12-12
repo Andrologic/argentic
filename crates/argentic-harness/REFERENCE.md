@@ -128,7 +128,11 @@ protocols.
   breakpoints at the end of the tools and system prefix and on the two most
   recent user-side messages, including tool results. Set `promptCaching: false`
   for servers that lack support. Prompt usage includes uncached input, cache
-  reads and cache creation. [Anthropic prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching)
+  reads and cache creation. The harness takes the output count from the
+  `message_delta` that carries the stop reason. Earlier counts are provisional.
+  If the final count is missing, the usual missing-usage rules apply, including
+  rejection of a completed submission with an explicit `maxTotalTokens` limit.
+  [Anthropic prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching)
 - `openai-responses` appends `/responses` and uses the key as a bearer token.
   Requests use `store: false` and ask for encrypted reasoning. The harness
   sends conversation history, encrypted reasoning and completed output items
