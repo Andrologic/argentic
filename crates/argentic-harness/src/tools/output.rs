@@ -1,4 +1,6 @@
 // Adapted from Macro's workspace_execution/tool_output.rs.
+pub(super) mod shell;
+
 use std::{
     io::{self, Write},
     path::Path,
@@ -24,6 +26,8 @@ const ARTIFACT_LIMIT: &str =
     "[Page truncated. Artifact byte budget exceeded. Pass next_cursor to continue.]";
 const ARTIFACT_UNAVAILABLE: &str =
     "[Page truncated. Could not retain full output. Pass next_cursor to continue.]";
+const ARTIFACT_BUDGET_NOTE: &str = "\n[Full output not retained: artifact byte budget exhausted.]";
+const ARTIFACT_IO_NOTE: &str = "\n[Full output not retained: could not store the artifact.]";
 
 enum PageMode<'a> {
     Paginated,
@@ -75,9 +79,9 @@ impl Page {
             .get_ref()
             .is_some_and(|source| source.is::<ArtifactBudgetExceeded>())
         {
-            "\n[Full output not retained: artifact byte budget exhausted.]"
+            ARTIFACT_BUDGET_NOTE
         } else {
-            "\n[Full output not retained: could not store the artifact.]"
+            ARTIFACT_IO_NOTE
         };
         let end = preview_end(&self.text, MAX_LINES - 1, MAX_BYTES - note.len());
         self.text.truncate(end);

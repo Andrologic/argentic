@@ -1019,7 +1019,15 @@ be saved, including when the harness rejects a standalone file from
 to reserve space before writing. Put the action status at the start of the
 response so it survives truncation. One-shot previews omit the cursor because
 rerunning the action could repeat its effects. Read and scan budgets bound the
-work behind a preview. Shell output also has a capture cap.
+work behind a preview.
+
+The `shell` tool captures up to 256 KiB per stream. Beyond that limit it
+keeps the first and last 128 KiB and marks the gap. A long build log can
+therefore retain the final compiler diagnostic. The smaller model preview
+keeps the exit status and notices, then shares space between stdout and
+stderr. Each shortened stream shows its start and end. The artifact holds
+the screened capture, including any gap markers. A `completionCheck` keeps
+its separate prefix and combined-output rules.
 
 ## Mapping to AgentExecutor030
 

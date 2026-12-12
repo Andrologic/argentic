@@ -4,6 +4,8 @@ use std::{
 };
 
 const OUTPUT_LIMIT: usize = 256 * 1024;
+const HALF: usize = OUTPUT_LIMIT / 2;
+const CAPTURE_NOTICE: &str = "\n[Shell output capture limit reached]";
 
 pub(super) fn nonblocking(fd: RawFd) -> io::Result<()> {
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
@@ -16,10 +18,20 @@ pub(super) fn nonblocking(fd: RawFd) -> io::Result<()> {
 #[derive(Default)]
 pub(super) struct Capture {
     bytes: Vec<u8>,
+    // For ordinary tools the second half becomes a ring once the buffer
+    // fills. A completion check and the launcher retain the prefix only.
+    tail_cursor: Option<usize>,
     pub(super) truncated: bool,
 }
 
 impl Capture {
+    pub(super) fn for_command(completion_check: bool) -> Self {
+        Self {
+            tail_cursor: (!completion_check).then_some(0),
+            ..Self::default()
+        }
+    }
+
     pub(super) fn pump(&mut self, stream: &mut impl Read) -> io::Result<()> {
         // Yield to the cancellation and deadline checks even when a child
         // continuously fills a pipe.
@@ -86,12 +98,31 @@ impl Capture {
         let available = (OUTPUT_LIMIT - self.bytes.len()).min(count);
         self.bytes.extend_from_slice(&buf[..available]);
         self.truncated |= available < count;
+        if let Some(cursor) = &mut self.tail_cursor {
+            let extra = &buf[available..count];
+            if !extra.is_empty() {
+                let tail = &mut self.bytes[HALF..];
+                let first = extra.len().min(HALF - *cursor);
+                tail[*cursor..*cursor + first].copy_from_slice(&extra[..first]);
+                tail[..extra.len() - first].copy_from_slice(&extra[first..]);
+                *cursor = (*cursor + extra.len()) % HALF;
+            }
+        }
         Ok(count != 0)
     }
-    pub(super) fn into_text(self) -> String {
+    pub(super) fn into_text(mut self) -> String {
+        if let Some(cursor) = self.tail_cursor.filter(|_| self.truncated) {
+            let (head, tail) = self.bytes.split_at_mut(HALF);
+            tail.rotate_left(cursor);
+            return format!(
+                "{}{CAPTURE_NOTICE}\n{}",
+                String::from_utf8_lossy(head),
+                String::from_utf8_lossy(tail)
+            );
+        }
         let mut text = String::from_utf8_lossy(&self.bytes).into_owned();
         if self.truncated {
-            text.push_str("\n[Shell output capture limit reached]");
+            text.push_str(CAPTURE_NOTICE);
         }
         text
     }
@@ -102,6 +133,37 @@ impl Capture {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn tool_capture_keeps_the_stream_ends_across_read_and_ring_boundaries() {
+        let data = "abcdefghijklmnopqrstuvwxyz".repeat(32_768);
+        for size in [
+            OUTPUT_LIMIT - 1,
+            OUTPUT_LIMIT,
+            OUTPUT_LIMIT + 1,
+            OUTPUT_LIMIT + HALF,
+            673_801,
+        ] {
+            let data = &data[..size];
+            let mut capture = Capture::for_command(false);
+            for mut part in data.as_bytes().chunks(12_347) {
+                capture.pump(&mut part).unwrap();
+                assert!(part.is_empty());
+                assert!(capture.bytes.len() <= OUTPUT_LIMIT);
+            }
+            assert_eq!(capture.truncated, size > OUTPUT_LIMIT);
+            let expected = if size > OUTPUT_LIMIT {
+                format!(
+                    "{}{CAPTURE_NOTICE}\n{}",
+                    &data[..HALF],
+                    &data[size - HALF..]
+                )
+            } else {
+                data.into()
+            };
+            assert_eq!(capture.into_text(), expected);
+        }
+    }
 
     #[test]
     fn completion_check_drains_through_a_delayed_pipe_close() {

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Long Argentic shell logs keep the beginning and end of both stdout and
+  stderr within the existing capture and preview limits. Completion checks
+  retain their previous output order.
 - Argentic detects short cycles of unchanged file and skill reads. The
   model gets a reminder after three cycles and the work ends with
   `toolLoop` if it completes five.

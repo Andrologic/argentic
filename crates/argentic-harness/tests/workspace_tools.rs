@@ -1297,6 +1297,62 @@ fn sandbox_present() -> bool {
     all(target_os = "macos", target_arch = "aarch64")
 ))]
 #[tokio::test]
+async fn large_build_logs_keep_both_final_diagnostics_without_changing_check_capture() {
+    if !sandbox_present() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let registry = Arc::new(registry(root.path(), Some(Preset::Workspace), &[]).with_shell());
+    let command = "printf 'build-start%540000sbuild-end' x; printf 'test-start%540000stest-end' x >&2; exit 7";
+    let page = registry
+        .read_tool(
+            ToolCall {
+                name: "shell".into(),
+                id: "build".into(),
+                arguments: json!({"command":command}).to_string(),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(page.text.starts_with("Exit status: 7\n"));
+    assert!(page.text.len() <= 50 * 1024 && page.next_cursor.is_none());
+    let capture = fs::read_to_string(page.overflow.unwrap().path()).unwrap();
+    for label in ["build-start", "build-end", "test-start", "test-end"] {
+        assert!(page.text.contains(label), "missing {label} from preview");
+        assert!(capture.contains(label), "missing {label} from artifact");
+    }
+    assert_eq!(
+        capture
+            .matches("[Shell output capture limit reached]")
+            .count(),
+        2
+    );
+
+    let check = registry
+        .completion_check(
+            "check".into(),
+            command.into(),
+            30000,
+            false,
+            CancellationToken::new(),
+            &argentic_harness::config::Settings::default(),
+        )
+        .await
+        .unwrap();
+    assert!(check.truncated);
+    assert!(check.stdout.starts_with("build-start") && !check.stdout.contains("build-end"));
+    assert!(check.stderr.starts_with("test-start") && !check.stderr.contains("test-end"));
+}
+
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+#[tokio::test]
 async fn completion_check_retains_physical_end_on_staging_budget_error() {
     if !sandbox_present() {
         return;
