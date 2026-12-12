@@ -117,3 +117,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "venue_input_tests.rs"]
+mod venue_input_tests;

@@ -1,0 +1,17 @@
+{
+  "document": "../examples/venue-input.json",
+  "accepted": {
+    "input": { "city": "Paris" },
+    "entryResource": { "value": { "city": "Paris" }, "mediaType": "application/json" },
+    "lookupArguments": { "city": "Paris" },
+    "requestedCityResource": { "value": "Paris", "mediaType": "application/json" },
+    "compareOutput": { "results": { "city": "Lyon" } },
+    "recordArguments": { "requestedCity": "Paris", "chosenCity": "Lyon" }
+  },
+  "rejected": {
+    "input": { "city": 42 },
+    "code": "INPUT_INVALID",
+    "path": "/city",
+    "starts": []
+  }
+}
