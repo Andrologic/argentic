@@ -172,6 +172,12 @@ vérifie la soumission par fragments, les compteurs d’entrée et de sortie,
 l’arrêt à 129 jetons de sortie pour une limite de 128 et l’arrêt en cas de
 compteur de sortie manquant. Ces essais fonctionnent sans modèle chargé.
 
+En CI, la suite complète Linux ARM64 exécute les vingt vérificateurs avec
+Rust 1.97.1 et pytest 8.4.2, puis contrôle le relais et le binaire avec
+les trois fournisseurs simulés. L’étape échoue si un cas est ignoré ou si
+moins de vingt cas passent. Les exemples des vérificateurs sont préparés
+par le banc et ne mesurent pas la capacité d’un modèle à résoudre les tâches.
+
 #### Fournir les outils de test à Argentic
 
 Par défaut, `--rust-sysroot` et `--pytest-dir` équipent seulement les

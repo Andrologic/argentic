@@ -152,11 +152,15 @@ jobs:
           fi
           # The sandbox uses the distribution's /usr tree, outside the runner's Node tool cache.
           if [[ "${{ matrix.lane }}" == support ]]; then
-            packages+=(nodejs npm)
+            packages+=(gcc libc6-dev make nodejs npm python3-pip)
           fi
           if (( ${#packages[@]} )); then
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends "${packages[@]}"
+          fi
+          if [[ "${{ matrix.lane }}" == support ]]; then
+            /usr/bin/python3 -m pip install --only-binary=:all: \
+              --target "$RUNNER_TEMP/argentic-pytest" pytest==8.4.2
           fi
           if [[ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]]; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
@@ -308,10 +312,23 @@ jobs:
         working-directory: crates/argentic-runtime
         run: cargo build --locked --bin argentic-host
 
-      - name: Test the benchmark relay with simulated providers
+      - name: Test all benchmark fixtures and the relay with simulated providers
         if: runner.os == 'Linux' && inputs.suite != 'reader' && matrix.lane == 'support'
         run: |
-          python3 scripts/bench-real-models.py --check-fixtures --case policy-refusal --case policy-ask-secret-store --case c-make-retry-delay --argentic-host "$CARGO_TARGET_DIR/debug/argentic-host"
+          report="$RUNNER_TEMP/argentic-fixtures.log"
+          python3 -u scripts/bench-real-models.py --check-fixtures \
+            --argentic-host "$CARGO_TARGET_DIR/debug/argentic-host" \
+            --rust-sysroot "$(rustc --print sysroot)" \
+            --pytest-dir "$RUNNER_TEMP/argentic-pytest" | tee "$report"
+          # The benchmark normally skips cases with missing tools and exits successfully.
+          awk '/: skipped / { skipped++ }
+               /: [0-9]+ examples passed$/ { passed[$1] = 1 }
+               END {
+                 if (skipped || length(passed) < 20) {
+                   printf "Incomplete checker corpus (%d passed, %d skipped)\n", length(passed), skipped
+                   exit 1
+                 }
+               }' "$report"
           python3 scripts/check-policy-reports.py
 
       - name: Test approval boundary
