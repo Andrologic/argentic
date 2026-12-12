@@ -267,7 +267,15 @@ l’environnement déclaré, les réglages ou les empreintes des scripts
 diffèrent. Chaque harnais doit conserver la même empreinte de binaire.
 Si ces informations sont incomplètes, le script accepte un seul harnais
 par modèle dans un même relevé et refuse tout appariement pour ce modèle.
-Un alias de modèle ne permet pas de vérifier les poids chargés par le serveur.
+
+Le relais enregistre dans `requests[].response_model` le premier nom de
+modèle déclaré par une réponse HTTP 2xx hors trames d’erreur. Le résumé
+refuse deux noms distincts pour le même alias, même dans un seul flux
+(`response_model_changed`) ou entre harnais. Il indique le nombre d’essais
+sans réponse 2xx ou dont au moins une réponse 2xx ne fournit aucun nom.
+Ces essais restent dans les scores, y compris les anciens relevés sans
+détail des requêtes. Le serveur peut renvoyer le même alias pour des poids
+différents. Cette déclaration ne permet donc pas de vérifier les poids chargés.
 
 Par défaut, le relais transmet le corps des requêtes Argentic et les
 requêtes Responses directes de Codex à l’identique. Chaque tentative

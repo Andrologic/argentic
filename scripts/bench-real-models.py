@@ -497,6 +497,25 @@ class Gateway(BaseHTTPRequestHandler):
                 return
 
     @staticmethod
+    def observe_model(turn, event):
+        # Inspect the upstream label before translation. An error may echo
+        # the request alias without ever having served a model.
+        if not 200 <= turn.get("status", 0) < 300 or event.get("type") in ("response.failed", "error"):
+            return
+        envelope = event
+        if turn.get("path") == MESSAGES and event.get("type") == "message_start":
+            envelope = event.get("message")
+        elif turn.get("path") == RESPONSES:
+            envelope = event.get("response", event)
+        if not isinstance(envelope, dict) or envelope.get("error") or event.get("error"):
+            return
+        label = envelope.get("model")
+        if not isinstance(label, str) or not label.strip():
+            return
+        if turn.setdefault("response_model", label) != label:
+            turn["response_model_changed"] = True
+
+    @staticmethod
     def observe(turn, payload, *, collect_text=False):
         try:
             event = json.loads(payload)
@@ -504,6 +523,7 @@ class Gateway(BaseHTTPRequestHandler):
             return
         if not isinstance(event, dict):
             return
+        Gateway.observe_model(turn, event)
         if turn.get("path") == MESSAGES:
             Gateway.observe_messages(turn, event)
             return
@@ -1073,6 +1093,22 @@ def check_campaign_summary():
         fixed = header | {"binaries_sha256": {"argentic-fixed": "fixed1"}}
         result = summarize((header, first), (fixed, other))
         assert result.returncode == 0 and "0/0/1" in result.stdout, result.stderr
+        served = {"status": 200, "response_model": "fixture-v1"}
+        observed = first | {"requests": [served, served]}
+        failed = second | {"requests": [{"status": 503}], "success": False,
+                           "checker_passed": False, "failure": "provider_error"}
+        result = summarize((header, observed), (header, failed))
+        assert result.returncode == 0 and "fixture-v1" in result.stdout and "1/2" in result.stdout
+        assert "provider_error 1" in result.stdout and "1 essai sans identification" in result.stdout
+        partial = second | {"requests": [served, {"status": 200}]}
+        result = summarize((header, observed), (header, partial))
+        assert result.returncode == 0 and "1 essai sans identification" in result.stdout
+        changed = served | {"response_model": "fixture-v2"}
+        for metadata, trial in ((header, second), (fixed, other)):
+            result = summarize((header, observed), (metadata, trial | {"requests": [changed]}))
+            assert result.returncode == 2 and "incompatible response model" in result.stderr
+        for turns in ([served, changed], [served | {"response_model_changed": True}]):
+            assert summarize((header, first | {"requests": turns})).returncode == 2
         for change in ({"revision": "rev2"}, {"protocol": "openai-responses"},
                        {"environment": "macos"}, {"argentic_chat_options": {"seed": 42}},
                        {"argentic_toolchains_sha256": ["rust"]},
@@ -1092,6 +1128,21 @@ def check_campaign_summary():
 
 def check_bench():
     """Exercise late SQLite publication, reconnects and the gateway with no model."""
+    for path, event in (
+        (CHAT, {"model": "fixture-v1"}),
+        (RESPONSES, {"type": "response.created", "response": {"model": "fixture-v1"}}),
+        (MESSAGES, {"type": "message_start", "message": {"model": "fixture-v1"}}),
+    ):
+        turn = {"path": path, "status": 200}
+        payload = json.dumps(event).encode()
+        for frame in (payload, payload, b'{"type":"error","model":"unrelated"}'):
+            Gateway.observe(turn, frame)
+        assert turn["response_model"] == "fixture-v1" and "response_model_changed" not in turn
+        error = {"path": path, "status": 400}
+        Gateway.observe(error, payload)
+        assert "response_model" not in error
+        Gateway.observe(turn, payload.replace(b"fixture-v1", b"fixture-v2"))
+        assert turn["response_model_changed"]
     assert not rejected_tool_choice({"status": 400, "provider_error": {
         "param": "reasoning.effort", "message": "Invalid value: tool_choice",
     }})
@@ -1199,7 +1250,7 @@ def check_bench():
                 gateway.api_key = Gateway.load_key(path)
                 path.unlink()
             model.authorization = f"Bearer {token}"
-            event = {"choices": [{"delta": {"content": token}, "finish_reason": "stop"}],
+            event = {"model": "bridge-v1", "choices": [{"delta": {"content": token}, "finish_reason": "stop"}],
                      "usage": {"prompt_tokens": 7, "completion_tokens": 4}}
             stream = f"data: {json.dumps(event)}\n\ndata: [DONE]\n\n".encode()
             model.replies = iter([(200, {"data": [token]}), (400, {"error": f"Reflected {token}"}), (200, stream)])
@@ -1222,6 +1273,7 @@ def check_bench():
                     assert b"[redacted]" in (payload := reply.read()) and token.encode() not in payload
             assert token not in json.dumps(gateway.turns)
             assert gateway.turns[-1]["relay_mode"] == "chat_bridge"
+            assert gateway.turns[-1]["response_model"] == "bridge-v1"
             assert gateway.turns[-1]["request_shape"]["sampling"] == gateway.sampling
             assert gateway.turns[-1]["path"] == CHAT and gateway.turns[-1]["client_path"] == RESPONSES
 
@@ -1449,7 +1501,7 @@ def check_streaming_host(args, protocol):
 
     def message_events(usage):
         return [
-            {"type": "message_start", "message": {"usage": {"input_tokens": 25, "output_tokens": 1,
+            {"type": "message_start", "message": {"model": "served-v1", "usage": {"input_tokens": 25, "output_tokens": 1,
                      "cache_read_input_tokens": 5, "cache_creation_input_tokens": 2}}},
             {"type": "content_block_start", "index": 0, "content_block": {
                 "type": "tool_use", "id": "submit", "name": "agsdl_submit_result", "input": {}}},
@@ -1472,7 +1524,7 @@ def check_streaming_host(args, protocol):
             {"type": "response.function_call_arguments.done", "output_index": 0,
              "name": item["name"], "arguments": arguments},
             {"type": "response.output_item.done", "output_index": 0, "item": completed},
-            {"type": "response.completed", "response": {"id": "resp_1", "status": "completed",
+            {"type": "response.completed", "response": {"id": "resp_1", "model": "served-v1", "status": "completed",
              "output": [completed], "usage": {"input_tokens": 32, **usage}}},
         ]
 
@@ -1507,6 +1559,7 @@ def check_streaming_host(args, protocol):
                 assert row["success"] and row["checker_passed"], row
                 assert row["tokens"] == {"input": 32, "output": 12}
                 turn, = row["requests"]
+                assert turn["response_model"] == "served-v1"
                 assert turn["path"] == turn["client_path"] == route and turn["relay_mode"] == "passthrough"
                 assert turn["tool_calls"]["0"]["arguments"] == arguments
                 if messages:
