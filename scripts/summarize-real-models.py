@@ -18,7 +18,13 @@ def interval(accepted, total):
     return f"{accepted}/{total} [{100 * max(0, center - radius):.1f} %, {100 * min(1, center + radius):.1f} %]"
 
 
-def display(models):
+def display(models, responses, unconfirmed):
+    for model in models:
+        label = json.dumps(responses[model]) if model in responses else "inconnu"
+        unit = "essai" if unconfirmed[model] == 1 else "essais"
+        print(f"Modèle déclaré en réponse pour {model} — {label} "
+              f"({unconfirmed[model]} {unit} sans identification complète)")
+    print()
     print("| Modèle | Harnais | Réussite, IC 95 % | Vérificateur, IC 95 % | Échecs |")
     print("| --- | --- | --- | --- | --- |")
     for model, runners in models.items():
@@ -73,6 +79,8 @@ def main():
     skipped = Counter()
     settings = {}
     binaries = {}
+    responses = {}
+    unconfirmed = Counter()
     for path in args.jsonl:
         with path.open(encoding="utf-8") as file:
             header = {}
@@ -94,6 +102,20 @@ def main():
                     parser.error(f"{path}: incompatible campaign settings for {model}")
                 if binaries.setdefault((model, runner), binary) != binary:
                     parser.error(f"{path}: incompatible binary for {model} {runner}")
+                # Check the whole alias across retries, tasks, files and runners.
+                # Missing observations never remove failed attempts from the score.
+                replies = [turn for turn in row.get("requests", []) if 200 <= turn.get("status", 0) < 300]
+                complete = bool(replies)
+                for turn in replies:
+                    label = turn.get("response_model")
+                    if turn.get("response_model_changed"):
+                        parser.error(f"{path}: incompatible response models in one request for {model}")
+                    if not isinstance(label, str) or not label.strip():
+                        complete = False
+                    elif responses.setdefault(model, label) != label:
+                        parser.error(f"{path}: incompatible response models for {model}")
+                if not complete:
+                    unconfirmed[model] += 1
                 attempts = models[model][runner]
                 key = (row["case"], row["repetition"])
                 if key in attempts:
@@ -102,7 +124,7 @@ def main():
     for reason, count in sorted(skipped.items()):
         print(f"Essais ignorés ({reason}) : {count}")
     if models:
-        display(models)
+        display(models, responses, unconfirmed)
     elif not skipped:
         parser.error("no attempts found")
 
