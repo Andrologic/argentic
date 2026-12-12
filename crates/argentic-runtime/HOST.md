@@ -1552,15 +1552,22 @@ Run history and projections remain available for 0.3.0 databases.
 
 ### Recovering a direct Call route in an embedded Engine
 
-An embedding can opt into `Engine::recover_call_routes` when a crash occurs
-after the flow has committed a direct Call's result and before the supervisor
-has attested its normal route. In editions using the 0.4 flow model, the run
-must start with one or more physically completed Calls linked by single-target
-routes. Exactly one normal route must still be pending, from the last Call to
-one fixed step. Each Call keeps its original ID, owner, generation, result and
-physical receipt. The new owner prepares only the pending route and admits
-subsequent work under its own generation. Another crash at the same boundary
-can be recovered again, including after further Calls have finished.
+An embedding can opt into `Engine::recover_call_routes` at exclusive startup.
+In editions using the 0.4 flow model, the run must begin with one or more
+direct Calls linked by single-target routes. The last Call must select one
+normal route to a fixed step, with no attestation yet. Two crash points
+are eligible.
+
+- At `call.terminal`, the flow already has the Call result and its pending
+  route. Recovery keeps the original terminal receipt.
+- At `call.received`, the last Call must be a direct HTTP MCP tool with a
+  durable raw response and a matching native transport join. Recovery can
+  finish normalizing that response and apply its result to the flow.
+
+Each Call keeps its original ID, owner, generation and physical receipt.
+The new owner prepares the pending route and admits subsequent work under
+its own generation. Another crash at either boundary can be recovered
+again, including after further Calls have finished.
 
 1. Acquire exclusive ownership of the database and exclude the previous
    process. Apply the startup migrations above plus
@@ -1584,10 +1591,39 @@ next Start. No completed Call is launched again. The engine reconciles clock
 retirement and verifies flow, work and clock replay before dispatch. HTTP MCP
 still requires the embedding's authorizer for each new connection.
 
+For a received Call, the native transport records `receivedSha256` in
+`engine_flow030_call_recovery.executor_json` when it commits
+`transportJoined`. The digest covers the attempt, prepared request and
+typed response including the join receipt ID. Startup also checks the
+captured server and exact JSON-RPC tool request ID. This detects a swapped
+or damaged response under the existing trusted database assumption.
+It provides no protection against a writer that can replace both records.
+No additional migration is required. Older raw responses lack this binding
+and cannot resume. Existing terminal receipts remain eligible.
+
+The engine first replays the retained flow, work and clock journals. It
+runs only the pure native normalizer under the fresh lease, without opening
+a session or resending the tool request. Only a completed result with a
+normal route qualifies. A tool's `isError` can select a normal failed
+outcome. Startup charges downtime against the original `timeoutMs` or
+recorded host budget, measured from the handoff. The Call clock must
+still be active and within budget when retirement is reserved. Recovery
+refuses a clock that moved backwards, an unresolved clock ticket, a
+timeout cause or a diagnostic.
+
+One transaction publishes the terminal receipt and flow event, reserves
+clock retirement, verifies the resulting route sequence and transfers
+ownership. A refusal rolls back those changes. A crash after commit leaves
+the ordinary terminal route and its retirement ticket for the next startup.
+These guarantees cover engine dispatch. They do not establish exactly-once
+execution inside a remote server.
+
 A retained Stop takes priority. Other unfinished runs are interrupted,
-including systems missing or repeated in the approved list, Calls with only
-a raw response or reap witness, and runs with fan-out, joins, prior agent
-or human work, uncertain deliveries or a partially attested pending route.
+including systems missing or repeated in the approved list, active Calls
+without a bound response, received commands or stdio Calls, and runs with
+fan-out, joins, prior agent or human work, uncertain deliveries or a
+partially attested pending route. A transport join or reap witness alone
+cannot supply a result.
 
 An explicit permission denial rules out recovery. Other errors from the
 policy source stop startup and preserve the original error code. If the
@@ -1600,8 +1636,9 @@ the ownership history. The embedded path uses `BEGIN IMMEDIATE` because
 the application supplies its own pool and journal mode.
 
 The [subprocess regression](src/engine/host/conformance/call_executor_tests/call_route_restart.rs)
-exits three processes in succession and checks that a loopback HTTP MCP peer
-receives each of four Calls exactly once. The published
+exits three processes in succession at each supported boundary and checks
+that a loopback HTTP MCP peer receives each of four Calls exactly once.
+It also exits during recovery with retirement pending. The published
 `restart-resumes-run` scenario interrupts a still-running command before its
 result exists. That case remains unsupported. Standalone Host and stdio
 continue to refuse direct Calls.
