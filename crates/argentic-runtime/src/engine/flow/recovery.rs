@@ -179,7 +179,8 @@ pub(crate) async fn adopt<T>(
         }
         Profile::EngineCall => {
             let Some(route) =
-                restartable_call_route(&mut tx, &state, capture, &epoch, &generation).await?
+                calls::restartable_route(&mut tx, &state, &plan, capture, &epoch, &generation)
+                    .await?
             else {
                 return Ok(None);
             };
@@ -244,85 +245,7 @@ pub(crate) async fn adopt<T>(
     )))
 }
 
-// A single direct entry Call. There must be no previous routing, active
-// work, or delivery to reconcile. Replay binds the outbox to the event log.
-async fn restartable_call_route(
-    db: &mut SqliteConnection,
-    state: &FlowState030,
-    capture: &StartCapture030,
-    epoch: &str,
-    generation: &str,
-) -> Result<Option<CallRoute>> {
-    let id = &state.identity;
-    let [activation] = state.activations.as_slice() else {
-        return Ok(None);
-    };
-    let [preparation] = state.preparations.as_slice() else {
-        return Ok(None);
-    };
-    let reference = &preparation.reference;
-    let producer = &preparation.producer;
-    if activation.physical
-        || activation.stop_effect_id.is_some()
-        || activation.id != producer.activation_id
-        || reference.activation_id != producer.activation_id
-        || preparation.status != "pending"
-        || reference.route.kind != "normal"
-        || producer.kind != "call"
-    {
-        return Ok(None);
-    }
-    let pending: Vec<String> = sqlx::query_scalar(
-        "SELECT effect_json FROM engine_flow030_outbox
-         WHERE system_id=? AND invocation_id=? AND status='pending'",
-    )
-    .bind(&id.system_start_id)
-    .bind(&id.flow_invocation_id)
-    .fetch_all(&mut *db)
-    .await?;
-    let [effect] = pending.as_slice() else {
-        return Ok(None);
-    };
-    let effect: FlowEffect030 = serde_json::from_str(effect)?;
-    if !matches!(&effect.kind, FlowEffectKind030::PrepareRoute { reference: r, producer: p }
-        if r == reference && p == producer)
-    {
-        return Ok(None);
-    }
-    let clear: bool = sqlx::query_scalar(
-        "SELECT NOT EXISTS(SELECT 1 FROM engine_flow030_system_stop_requests WHERE system_id=?1)
-         AND NOT EXISTS(SELECT 1 FROM engine_flow030_route_source_attestations WHERE system_id=?1 AND invocation_id=?2)
-         AND NOT EXISTS(SELECT 1 FROM engine_flow030_preparations WHERE system_id=?1 AND invocation_id=?2)
-         AND NOT EXISTS(SELECT 1 FROM engine_flow030_occurrence_provenance WHERE system_id=?1 AND invocation_id=?2)
-         AND NOT EXISTS(SELECT 1 FROM engine_flow030_clock_controls WHERE system_id=?1 AND invocation_id=?2)
-         AND NOT EXISTS(SELECT 1 FROM engine_flow030_human_requests WHERE system_id=?1 AND invocation_id=?2)
-         AND EXISTS(SELECT 1 FROM engine_flow030_clock_works WHERE system_id=?1 AND invocation_id=?2
-             AND activation_id=?3 AND kind='call' AND start_effect_id=?4)",
-    )
-    .bind(&id.system_start_id)
-    .bind(&id.flow_invocation_id)
-    .bind(&producer.activation_id)
-    .bind(&activation.start_effect_id)
-    .fetch_one(&mut *db)
-    .await?;
-    if !clear || !crate::persistence::replay_verify030::restart_history_matches(db, id).await? {
-        return Ok(None);
-    }
-    let owner = EngineOwner {
-        system_start_id: id.system_start_id.clone(),
-        owner_epoch: epoch.into(),
-    };
-    let receipt = crate::engine::route::verifier::verify_call_source_tx(
-        db, capture, producer, &owner, generation,
-    )
-    .await
-    .map_err(super::store_error)?;
-    receipt.verify_restart_tx(db, capture).await?;
-    Ok(Some(CallRoute {
-        reference: reference.clone(),
-        receipt_sha256: digest(&receipt)?,
-    }))
-}
+mod calls;
 
 async fn restartable_effects(
     db: &mut SqliteConnection,

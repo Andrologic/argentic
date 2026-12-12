@@ -76,23 +76,39 @@ impl CapturedRoutePreparation030 {
             receipt_id: uuid::Uuid::new_v4().to_string(),
             input: None,
         };
-        if route_input_floor(&job.capture, &job.producer) <= MAX_ROUTE_INPUT_BYTES {
-            let input = job.input_json()?;
-            job.input = (input.len() <= MAX_ROUTE_INPUT_BYTES).then_some(input);
-        }
+        job.input = route_input(
+            &job.capture,
+            &job.reference,
+            &job.producer,
+            &job.material,
+            &job.receipt_id,
+        )?;
         Ok(job)
     }
-    fn input_json(&self) -> Result<String> {
-        Ok(serde_json::to_string(&json!({
-            "planJson": self.capture.compiled_plan_json,
-            "reference": self.reference,
-            "producer": self.producer,
-            "source": argentic_core::durable_json::value(&self.material.source_json)?,
-            "nativeReceiptId": self.receipt_id,
-            "contentReceipts": argentic_core::durable_json::value(&self.material.content_receipts_json)?,
-            "deferPromptUris":true,
-        }))?)
+}
+
+// Historical verification must use the exact same pure input and byte limits,
+// without constructing a live preparation capability.
+pub(super) fn route_input(
+    capture: &StartCapture030,
+    reference: &PrepareRef030,
+    producer: &Producer030,
+    material: &NativeRouteMaterial030,
+    receipt_id: &str,
+) -> Result<Option<String>> {
+    if route_input_floor(capture, producer) > MAX_ROUTE_INPUT_BYTES {
+        return Ok(None);
     }
+    let input = serde_json::to_string(&json!({
+        "planJson": capture.compiled_plan_json,
+        "reference": reference,
+        "producer": producer,
+        "source": argentic_core::durable_json::value(&material.source_json)?,
+        "nativeReceiptId": receipt_id,
+        "contentReceipts": argentic_core::durable_json::value(&material.content_receipts_json)?,
+        "deferPromptUris":true,
+    }))?;
+    Ok((input.len() <= MAX_ROUTE_INPUT_BYTES).then_some(input))
 }
 
 /// Bytes the preparation input takes at least, known before the native

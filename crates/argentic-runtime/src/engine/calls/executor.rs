@@ -350,17 +350,57 @@ async fn lock_call_policy(
         })
 }
 
-pub(crate) async fn restart_policy(
+pub(crate) fn qualify_restart(
     config: &HostContext,
     capture: &StartCapture030,
-) -> Result<(HostPolicyLease, ProjectPolicyLease)> {
-    // At startup a failed policy lookup must not permanently interrupt the run.
-    let policy = config
-        .lock_ceiling_and_project(&capture.source.owner.project_id)
-        .await?;
+    policy: &(HostPolicyLease, ProjectPolicyLease),
+) -> Result<()> {
     require_current_call_policy(&policy.0, &policy.1)?;
     check_workspace(&captured_call_scope(capture)?)?;
-    Ok(policy)
+    let document = argentic_core::durable_json::value(&capture.authored_source)?;
+    let registry = argentic_core::durable_json::value(&capture.registry_json)?;
+    let capabilities = registry["hostCapabilities"]
+        .as_array()
+        .ok_or_else(flow::refused)?;
+    // No endpoint consent, secret lookup or transport is acquired here. The
+    // native executor still obtains its grant for each new physical launch.
+    if crate::engine::qualification::product_diagnostic030(
+        &document,
+        Some(&capture.compiled_plan_json),
+        config.harnesses(),
+    )
+    .is_some()
+    {
+        return Err(flow::refused());
+    }
+    // Match Start qualification. Uninstantiated compositions contribute no
+    // executable steps and require no transport capabilities.
+    let plan: crate::persistence::flow030::FlowPlan030 =
+        serde_json::from_str(&capture.compiled_plan_json)?;
+    for step in &plan.steps {
+        if step.r#type != "call" {
+            continue;
+        }
+        let call = argentic_core::durable_json::value(&step.declaration_json)?;
+        let required = if let Some(server) = call["mcp"]["server"].as_str() {
+            let declaration = &document["mcpServers"][server];
+            if let Some(url) = declaration["url"].as_str() {
+                if config.mcp_http().is_none() || http::endpoint(url).is_err() {
+                    return Err(flow::refused());
+                }
+            } else if !declaration["command"].is_array() || raw_mcp::require_stdio().is_err() {
+                return Err(flow::refused());
+            }
+            "call.mcp"
+        } else {
+            "call.command"
+        };
+        let mut matching = capabilities.iter().filter(|c| c["name"] == required);
+        if !matching.next().is_some_and(|c| c["support"] == "native") || matching.next().is_some() {
+            return Err(flow::refused());
+        }
+    }
+    Ok(())
 }
 
 /// Calls have no agent permissions to borrow. The captured host ceiling must

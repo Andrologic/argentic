@@ -226,13 +226,44 @@ impl AttestedRouteSource030 {
     /// Transport for a native source without captured content reads. The SQL
     /// verifier rechecks this source before the pure helper may consume it.
     pub(crate) fn source_only_material(&self) -> NativeRouteMaterial030 {
-        NativeRouteMaterial030 {
-            source_json: self.source_json.clone(),
-            content_receipts_json: json!({"format":"macro-agsdl-route-content/1","occurrences":[]})
-                .to_string(),
-        }
+        source_only_material(self.source_json.clone())
     }
 }
+
+fn source_only_material(source_json: String) -> NativeRouteMaterial030 {
+    NativeRouteMaterial030 {
+        source_json,
+        content_receipts_json: json!({"format":"macro-agsdl-route-content/1","occurrences":[]})
+            .to_string(),
+    }
+}
+
+fn source_json(
+    producer: &Producer030,
+    kind: &SourceKind030,
+    agent: Option<String>,
+    provenance: Value,
+) -> String {
+    json!({
+        "terminalId": producer.activation_id,
+        "producerStep": producer.step,
+        "producerAgent": agent,
+        "kind": kind.producer_kind(),
+        "outputJson": producer.output_json,
+        "provenance": provenance
+    })
+    .to_string()
+}
+
+pub(crate) fn call_material(producer: &Producer030) -> NativeRouteMaterial030 {
+    source_only_material(source_json(
+        producer,
+        &SourceKind030::Call { error: false },
+        None,
+        json!({"instructions":[]}),
+    ))
+}
+
 /// Owns the actual context and the actual 11 resolution results. There is no
 /// constructor accepting deserialized receipts or a callback that supplies them.
 #[cfg(all(test, feature = "agsdl-content-qa"))]
@@ -550,15 +581,7 @@ impl RouteAttestor030 {
             agent = Some(name.clone());
         }
         provenance["instructions"] = json!(instructions);
-        Ok(json!({
-            "terminalId": producer.activation_id,
-            "producerStep": producer.step,
-            "producerAgent": agent,
-            "kind": kind.producer_kind(),
-            "outputJson": producer.output_json,
-            "provenance": provenance
-        })
-        .to_string())
+        Ok(source_json(producer, kind, agent, provenance))
     }
 
     /// Persist the source derived from this pending native preparation. The
