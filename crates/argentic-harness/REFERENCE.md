@@ -574,6 +574,10 @@ Linux shell and local MCP stdio also mount `/usr/libexec`, `/usr/include`,
 and `/usr/share/pkgconfig` read-only for compiler helpers, headers and package
 metadata. They mount `/etc/alternatives` for distro symlinks such as `cc`, and
 `/usr/share/locale` and `/usr/share/zoneinfo` for locale and time zone data.
+On Debian and Ubuntu, the read-only `/usr/share/nodejs` mount supplies
+Node's external builtins and the packages used by the system npm command.
+An overlapping read denial or approval rule prevents launch. Do not list
+this system directory again in `shellToolchainMounts`.
 These mounts are optional when absent. With network access, they include the
 system CA certificates in `/etc/ssl/certs` and `/usr/share/ca-certificates`.
 Keep host application data and secrets outside the mounted system directories.

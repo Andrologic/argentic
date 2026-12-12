@@ -224,6 +224,64 @@ fn node_detached_spawn() {
 }
 
 #[test]
+fn distro_node_and_npm_run_offline() {
+    if !Path::new("/usr/bin/node").is_file()
+        || !Path::new("/usr/bin/npm").is_file()
+        || !Path::new("/usr/share/nodejs/npm/bin/npm-cli.js").is_file()
+    {
+        eprintln!("Skipping system npm probe: distro Node and npm packages are absent");
+        return;
+    }
+    if !sandbox_available() {
+        return;
+    }
+    let workspace = tempfile::tempdir().unwrap();
+    fs::write(
+        workspace.path().join("package.json"),
+        r#"{"name":"probe","private":true,"scripts":{"test":"node test.js"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        workspace.path().join("test.js"),
+        "require('assert').strictEqual(2 + 2, 4); console.log('system npm ready')",
+    )
+    .unwrap();
+    let output = run_with(
+        workspace.path(),
+        &Settings::default(),
+        "test ! -e /usr/share/doc && npm test --offline",
+    );
+    assert!(output.contains("system npm ready"), "{output}");
+}
+
+#[test]
+fn distro_node_respects_runtime_read_restrictions() {
+    use crate::tools::shell::{shell_read_conflict, ShellReadConflict};
+    let workspace = tempfile::tempdir().unwrap();
+    for effect in [Effect::Deny, Effect::Ask] {
+        let policy = Policy::compile_rules(
+            workspace.path(),
+            None,
+            Some(Preset::Full),
+            None,
+            &[Rule {
+                action: Action::Read,
+                pattern: Some("/usr/share/nodejs/npm/**".into()),
+                effect,
+            }],
+        )
+        .unwrap();
+        assert_eq!(
+            shell_read_conflict(&policy, false),
+            Some(ShellReadConflict::Rule {
+                index: 0,
+                mount: "/usr/share/nodejs",
+            })
+        );
+    }
+}
+
+#[test]
 fn configured_rustup_and_npm() {
     if !sandbox_available() {
         return;

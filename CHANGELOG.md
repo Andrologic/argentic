@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Linux shell and local MCP stdio now mount `/usr/share/nodejs` read-only
+  when present so distribution builds of Node and npm can start offline.
+  Remove any overlapping entries from `shellToolchainMounts` before upgrading.
+
 - The runtime now owns the four low-level flow writes in `persistence::flow_store030`.
   Embedded hosts admit a Start through `persistence::start030::start` and attach
   the committed run through `StartSession::attach_committed_start`.
