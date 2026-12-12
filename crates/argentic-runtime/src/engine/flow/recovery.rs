@@ -1,11 +1,14 @@
-//! Owner transfer at exclusive standalone startup.
+//! Owner transfer at exclusive host startup.
 
-use super::{refused, unavailable, FlowControl030};
+use super::{digest, refused, unavailable, FlowControl030};
 use crate::{
     engine::host::{HostStartLease, HostState},
     persistence::{
         dto::EngineOwner,
-        flow030::{FlowEffect030, FlowEffectKind030, FlowIdentity030, FlowPlan030, FlowState030},
+        flow030::{
+            FlowEffect030, FlowEffectKind030, FlowIdentity030, FlowPlan030, FlowState030,
+            PrepareRef030,
+        },
         start030::StartCapture030,
         Result,
     },
@@ -81,6 +84,32 @@ pub(crate) async fn previous_owner(
 pub(crate) struct Adoption {
     pub owner: EngineOwner,
     pub approvals: BTreeMap<String, String>,
+    pub call_route: Option<CallRoute>,
+}
+
+// Only adoption can issue this proof, for one still-unclaimed route. It
+// authenticates the terminal receipt, never an executor or an IO capability.
+pub(crate) struct CallRoute {
+    reference: PrepareRef030,
+    receipt_sha256: String,
+}
+
+impl CallRoute {
+    pub fn reference(&self) -> &PrepareRef030 {
+        &self.reference
+    }
+    pub fn matches(
+        &self,
+        reference: &PrepareRef030,
+        receipt: &crate::engine::calls::CallReceipt030,
+    ) -> Result<bool> {
+        Ok(self.reference == *reference && self.receipt_sha256 == digest(receipt)?)
+    }
+}
+
+pub(crate) enum Profile {
+    Standalone(Option<NonZeroU32>),
+    EngineCall,
 }
 
 pub(crate) async fn adopt<T>(
@@ -88,7 +117,7 @@ pub(crate) async fn adopt<T>(
     lease: &HostStartLease,
     pool: &SqlitePool,
     capture: &StartCapture030,
-    max_active_work: Option<NonZeroU32>,
+    profile: Profile,
     prepare: impl AsyncFnOnce(
         &mut SqliteConnection,
         &EngineOwner,
@@ -107,11 +136,14 @@ pub(crate) async fn adopt<T>(
     sqlx::query("PRAGMA synchronous=FULL")
         .execute(&mut *db)
         .await?;
-    // Startup holds engine.lock and hasn't launched supervisors yet. Keep
-    // eligibility, replay and transfer in one snapshot, but let SQLite acquire
-    // the WAL writer only on the first INSERT. If another connection commits
-    // meanwhile, upgrading the stale snapshot fails before any owner changes.
-    let mut tx = db.begin().await?;
+    let mut tx = match profile {
+        // Standalone startup holds engine.lock and uses WAL. If another
+        // connection commits during replay, upgrading the stale snapshot
+        // fails before any owner changes.
+        Profile::Standalone(_) => db.begin().await?,
+        // Embedded engines supply their own pools and journal modes.
+        Profile::EngineCall => db.begin_with("BEGIN IMMEDIATE").await?,
+    };
     let old: Option<(String, String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT o.owner_epoch,o.generation,r.state_json {CANDIDATES}
              AND o.system_id=? AND o.invocation_id=? AND o.snapshot_id=? AND o.capture_epoch=?
@@ -135,12 +167,26 @@ pub(crate) async fn adopt<T>(
     if state.identity != *id || !argentic_core::uses_040_flow(&plan.versions.contract) {
         return Ok(None);
     }
-    let Some(approvals) = restartable_effects(&mut tx, &state, &plan, &epoch).await? else {
-        return Ok(None);
+    let (approvals, call_route) = match profile {
+        Profile::Standalone(limit) => {
+            let Some(approvals) = restartable_effects(&mut tx, &state, &plan, &epoch).await? else {
+                return Ok(None);
+            };
+            if limit.is_some_and(|limit| approvals.len() > limit.get() as usize) {
+                return Ok(None);
+            }
+            (approvals, None)
+        }
+        Profile::EngineCall => {
+            let Some(route) =
+                restartable_call_route(&mut tx, &state, capture, &epoch, &generation).await?
+            else {
+                return Ok(None);
+            };
+            (BTreeMap::new(), Some(route))
+        }
     };
-    if max_active_work.is_some_and(|limit| approvals.len() > limit.get() as usize)
-        || host.flow030().supervisors.check_active_capacity().is_err()
-    {
+    if host.flow030().supervisors.check_active_capacity().is_err() {
         return Ok(None);
     }
     let owner = EngineOwner {
@@ -188,7 +234,94 @@ pub(crate) async fn adopt<T>(
                 admission: admission.clone(),
             }),
         );
-    Ok(Some((Adoption { owner, approvals }, executors)))
+    Ok(Some((
+        Adoption {
+            owner,
+            approvals,
+            call_route,
+        },
+        executors,
+    )))
+}
+
+// A single direct entry Call. There must be no previous routing, active
+// work, or delivery to reconcile. Replay binds the outbox to the event log.
+async fn restartable_call_route(
+    db: &mut SqliteConnection,
+    state: &FlowState030,
+    capture: &StartCapture030,
+    epoch: &str,
+    generation: &str,
+) -> Result<Option<CallRoute>> {
+    let id = &state.identity;
+    let [activation] = state.activations.as_slice() else {
+        return Ok(None);
+    };
+    let [preparation] = state.preparations.as_slice() else {
+        return Ok(None);
+    };
+    let reference = &preparation.reference;
+    let producer = &preparation.producer;
+    if activation.physical
+        || activation.stop_effect_id.is_some()
+        || activation.id != producer.activation_id
+        || reference.activation_id != producer.activation_id
+        || preparation.status != "pending"
+        || reference.route.kind != "normal"
+        || producer.kind != "call"
+    {
+        return Ok(None);
+    }
+    let pending: Vec<String> = sqlx::query_scalar(
+        "SELECT effect_json FROM engine_flow030_outbox
+         WHERE system_id=? AND invocation_id=? AND status='pending'",
+    )
+    .bind(&id.system_start_id)
+    .bind(&id.flow_invocation_id)
+    .fetch_all(&mut *db)
+    .await?;
+    let [effect] = pending.as_slice() else {
+        return Ok(None);
+    };
+    let effect: FlowEffect030 = serde_json::from_str(effect)?;
+    if !matches!(&effect.kind, FlowEffectKind030::PrepareRoute { reference: r, producer: p }
+        if r == reference && p == producer)
+    {
+        return Ok(None);
+    }
+    let clear: bool = sqlx::query_scalar(
+        "SELECT NOT EXISTS(SELECT 1 FROM engine_flow030_system_stop_requests WHERE system_id=?1)
+         AND NOT EXISTS(SELECT 1 FROM engine_flow030_route_source_attestations WHERE system_id=?1 AND invocation_id=?2)
+         AND NOT EXISTS(SELECT 1 FROM engine_flow030_preparations WHERE system_id=?1 AND invocation_id=?2)
+         AND NOT EXISTS(SELECT 1 FROM engine_flow030_occurrence_provenance WHERE system_id=?1 AND invocation_id=?2)
+         AND NOT EXISTS(SELECT 1 FROM engine_flow030_clock_controls WHERE system_id=?1 AND invocation_id=?2)
+         AND NOT EXISTS(SELECT 1 FROM engine_flow030_human_requests WHERE system_id=?1 AND invocation_id=?2)
+         AND EXISTS(SELECT 1 FROM engine_flow030_clock_works WHERE system_id=?1 AND invocation_id=?2
+             AND activation_id=?3 AND kind='call' AND start_effect_id=?4)",
+    )
+    .bind(&id.system_start_id)
+    .bind(&id.flow_invocation_id)
+    .bind(&producer.activation_id)
+    .bind(&activation.start_effect_id)
+    .fetch_one(&mut *db)
+    .await?;
+    if !clear || !crate::persistence::replay_verify030::restart_history_matches(db, id).await? {
+        return Ok(None);
+    }
+    let owner = EngineOwner {
+        system_start_id: id.system_start_id.clone(),
+        owner_epoch: epoch.into(),
+    };
+    let receipt = crate::engine::route::verifier::verify_call_source_tx(
+        db, capture, producer, &owner, generation,
+    )
+    .await
+    .map_err(super::store_error)?;
+    receipt.verify_restart_tx(db, capture).await?;
+    Ok(Some(CallRoute {
+        reference: reference.clone(),
+        receipt_sha256: digest(&receipt)?,
+    }))
 }
 
 async fn restartable_effects(

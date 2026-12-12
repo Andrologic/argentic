@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Embedded hosts can opt into [`Engine::recover_call_routes`](crates/argentic-runtime/HOST.md#recovering-an-entry-call-route-in-an-embedded-engine)
+  at exclusive startup. A completed entry Call with a verified terminal
+  receipt can continue its pending route without repeating the Call.
+  Active Calls still interrupt. The standalone host continues to reject
+  direct Call steps.
 - Linux shell and local MCP stdio now mount `/usr/share/nodejs` read-only
   when present so distribution builds of Node and npm can start offline.
   Remove any overlapping entries from `shellToolchainMounts` before upgrading.

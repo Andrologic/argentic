@@ -13,6 +13,7 @@ fn recovered(system: &str) -> (Adoption, Executors030) {
                 owner_epoch: "epoch".into(),
             },
             approvals: Default::default(),
+            call_route: None,
         },
         Executors030 {
             agents: Default::default(),
@@ -62,7 +63,7 @@ async fn restart_allows_writes_during_preparation_but_cannot_adopt_a_stale_snaps
         &lease,
         &host.pool,
         &capture,
-        None,
+        recovery::Profile::Standalone(None),
         async |_, _, _, _| {
             // A second connection can commit while the first is replaying.
             sqlx::query("INSERT INTO concurrent_write VALUES (1)")

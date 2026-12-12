@@ -350,13 +350,22 @@ async fn lock_call_policy(
         })
 }
 
+pub(crate) async fn restart_policy(
+    config: &HostContext,
+    capture: &StartCapture030,
+) -> Result<(HostPolicyLease, ProjectPolicyLease)> {
+    // At startup a failed policy lookup must not permanently interrupt the run.
+    let policy = config
+        .lock_ceiling_and_project(&capture.source.owner.project_id)
+        .await?;
+    require_current_call_policy(&policy.0, &policy.1)?;
+    check_workspace(&captured_call_scope(capture)?)?;
+    Ok(policy)
+}
+
 /// Calls have no agent permissions to borrow. The captured host ceiling must
 /// explicitly allow workspace access.
-fn grant(
-    data: &Path,
-    capture: &StartCapture030,
-    prepared: &PreparedCall030,
-) -> Result<CommandGrant> {
+fn captured_call_scope(capture: &StartCapture030) -> Result<Value> {
     let private: Value = serde_json::from_str(&capture.private_capture_json)?;
     let scope: Value = serde_json::from_str(
         private["callScopeJson"]
@@ -377,6 +386,15 @@ fn grant(
             "Calls require approved workspace permissions and a writable project",
         ));
     }
+    Ok(scope)
+}
+
+fn grant(
+    data: &Path,
+    capture: &StartCapture030,
+    prepared: &PreparedCall030,
+) -> Result<CommandGrant> {
+    let scope = captured_call_scope(capture)?;
     let mcp = match prepared {
         PreparedCall030::Mcp { server, .. } => Some(server.as_str()),
         PreparedCall030::Command { .. } => None,
@@ -394,13 +412,7 @@ pub(crate) fn agent_mcp_grant(
     workspace_grant(config.root(), capture, scope, Some(server), !read_only)
 }
 
-fn workspace_grant(
-    data: &Path,
-    capture: &StartCapture030,
-    scope: &Value,
-    mcp: Option<&str>,
-    writable: bool,
-) -> Result<CommandGrant> {
+fn check_workspace(scope: &Value) -> Result<PathBuf> {
     let root = PathBuf::from(
         scope["root"]
             .as_str()
@@ -420,6 +432,17 @@ fn workspace_grant(
             "Workspace changed since capture",
         ));
     }
+    Ok(root)
+}
+
+fn workspace_grant(
+    data: &Path,
+    capture: &StartCapture030,
+    scope: &Value,
+    mcp: Option<&str>,
+    writable: bool,
+) -> Result<CommandGrant> {
+    let root = check_workspace(scope)?;
     let mut read = vec![PathScope::Subtree(root.clone())];
     let mut write = Vec::new();
     if writable {

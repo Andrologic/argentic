@@ -596,3 +596,6 @@ async fn corrupt_call_recovery_quarantines_even_if_the_proof_is_later_repaired()
     assert_eq!(page.stop_resolution.as_deref(), Some(&resolution));
     server.abort();
 }
+
+#[path = "call_route_restart.rs"]
+mod call_route_restart;

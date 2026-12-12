@@ -15,6 +15,8 @@ use super::{mutation::FailedPublication, Arguments};
 
 const MAX_LINES: usize = 2000;
 const MAX_BYTES: usize = 50 * 1024;
+const DEFAULT_GREP_LINES: usize = 64;
+const DEFAULT_GREP_BYTES: usize = 4 * 1024;
 const MAX_ARTIFACT_BYTES_PER_WORK: usize = 64 * 1024 * 1024;
 
 const CONTINUED: &str = "[Page truncated. Pass next_cursor with the same query to continue.]";
@@ -28,6 +30,7 @@ enum PageMode<'a> {
     OneShot,
     File {
         first_line: Option<usize>,
+        grep_lines: Option<usize>,
         notice: &'a str,
     },
 }
@@ -320,6 +323,7 @@ impl ToolOutput {
         scope: &str,
         args: &Arguments,
         first_line: Option<usize>,
+        grep_lines: Option<usize>,
         notice: &str,
     ) -> io::Result<Page> {
         let notice = self.screen_text(notice);
@@ -330,6 +334,7 @@ impl ToolOutput {
             args.limit,
             PageMode::File {
                 first_line,
+                grep_lines,
                 notice: &notice,
             },
         )
@@ -388,9 +393,20 @@ impl ToolOutput {
                 })?,
         };
 
-        let limit = limit.unwrap_or(MAX_LINES).clamp(1, MAX_LINES);
         let suffix = &text[start..];
-        let (end, preview) = if let PageMode::File { first_line, notice } = mode {
+        let limit = limit.map(|lines| lines.clamp(1, MAX_LINES));
+        let mut continuation_range = None;
+        let (end, preview) = if let PageMode::File {
+            first_line,
+            grep_lines,
+            notice,
+        } = mode
+        {
+            let limit = match (limit, grep_lines) {
+                (Some(lines), _) => lines,
+                (None, Some(_)) => grep_page_lines(suffix),
+                (None, None) => MAX_LINES,
+            };
             let first = first_line.map(|number| {
                 number
                     + text.as_bytes()[..start]
@@ -411,21 +427,29 @@ impl ToolOutput {
                 MAX_BYTES - note_bytes,
             );
             if end < suffix.len() {
+                let grep_notice = grep_lines.map(|total| {
+                    format!(
+                        "[Page truncated. {total} result lines in this scan. Pass next_cursor as cursor with the same query to continue.]"
+                    )
+                });
+                let continued = grep_notice.as_deref().unwrap_or(CONTINUED);
+                let reserved = continued
+                    .len()
+                    .max(ARTIFACT_LIMIT.len())
+                    .max(ARTIFACT_UNAVAILABLE.len());
                 (end, preview) = file_preview(
                     suffix,
                     first,
                     limit.min(MAX_LINES - note_lines - 1),
-                    MAX_BYTES
-                        - note_bytes
-                        - ARTIFACT_LIMIT.len().max(ARTIFACT_UNAVAILABLE.len())
-                        - 1,
+                    MAX_BYTES - note_bytes - reserved - 1,
                 );
-                append_notice(&mut preview, CONTINUED);
+                append_notice(&mut preview, continued);
+                continuation_range = Some(preview.len() - continued.len()..preview.len());
             }
             append_notice(&mut preview, notice);
             (end, preview)
         } else {
-            let end = preview_end(suffix, limit, MAX_BYTES);
+            let end = preview_end(suffix, limit.unwrap_or(MAX_LINES), MAX_BYTES);
             (end, suffix[..end].into())
         };
         let next = start + end;
@@ -453,7 +477,7 @@ impl ToolOutput {
             Err(error) if matches!(mode, PageMode::OneShot) => page.note_artifact_loss(&error),
             // File pages can still be recovered by cursor when artifacts are full.
             Err(error) if matches!(mode, PageMode::File { .. }) => {
-                if let Some(start) = page.text.rfind(CONTINUED) {
+                if let Some(range) = continuation_range {
                     let note = if error
                         .get_ref()
                         .is_some_and(|source| source.is::<ArtifactBudgetExceeded>())
@@ -462,8 +486,7 @@ impl ToolOutput {
                     } else {
                         ARTIFACT_UNAVAILABLE
                     };
-                    page.text
-                        .replace_range(start..start + CONTINUED.len(), note);
+                    page.text.replace_range(range, note);
                 }
             }
             Err(error) => return Err(error),
@@ -480,6 +503,18 @@ fn append_notice(text: &mut String, notice: &str) {
         }
         text.push_str(notice);
     }
+}
+
+// Grep renders newline-terminated records. Keep at least one even when its
+// path alone exceeds the soft byte target. The hard page caps still apply.
+fn grep_page_lines(suffix: &str) -> usize {
+    suffix
+        .bytes()
+        .take(DEFAULT_GREP_BYTES)
+        .filter(|&byte| byte == b'\n')
+        .take(DEFAULT_GREP_LINES)
+        .count()
+        .max(1)
 }
 
 fn file_preview(
@@ -535,7 +570,7 @@ mod tests {
         let output = ToolOutput::for_work(Some(KEY));
         let args = serde_json::from_str(r#"{"limit":1}"#).map_err(io::Error::other)?;
         let notice = format!("[Skipped \"{KEY}/node_modules\".]");
-        let page = output.paginate_file("one\ntwo\n", "glob", &args, None, &notice)?;
+        let page = output.paginate_file("one\ntwo\n", "glob", &args, None, None, &notice)?;
         let overflow = page
             .overflow
             .ok_or_else(|| io::Error::other("Expected an overflow artifact"))?;
@@ -544,6 +579,23 @@ mod tests {
             assert!(text.contains("[redacted]/node_modules"));
             assert!(!text.contains(KEY));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn grep_keeps_the_cursor_when_the_artifact_budget_is_exhausted() -> io::Result<()> {
+        let output = ToolOutput::for_work(None);
+        output.reserve(MAX_ARTIFACT_BYTES_PER_WORK)?;
+        let mut args: Arguments = serde_json::from_str("{}").map_err(io::Error::other)?;
+        let lines = DEFAULT_GREP_LINES + 1;
+        let text = "file:1:match\n".repeat(lines);
+        let page = output.paginate_file(&text, "grep", &args, None, Some(lines), "")?;
+        assert!(page.overflow.is_none());
+        assert!(page.text.ends_with(ARTIFACT_LIMIT));
+        args.cursor = page.next_cursor;
+        let last = output.paginate_file(&text, "grep", &args, None, Some(lines), "")?;
+        assert_eq!(last.text, "file:1:match\n");
+        assert!(last.next_cursor.is_none());
         Ok(())
     }
 

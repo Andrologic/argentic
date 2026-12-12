@@ -364,6 +364,14 @@ relative `path`. The directory tools default to the root.
   `path:line-text`. Results are sorted by path and line. Binary files are
   skipped and still count toward the byte budget for the bytes read.
 
+  By default, each `grep` page shows up to 64 result lines, including
+  context. It stops before the next line would take the results over
+  4 KiB, but always includes the first line if available. A truncated
+  page reports the number of result lines collected by the scan. To
+  continue, pass `next_cursor` as `cursor` with the same search arguments.
+  Set `limit` on any page to choose a line count instead of these defaults.
+  The 2,000-line and 50 KiB page limits still apply, including notices.
+
 Reads and writes default to `ask` for `.env*`, `*.pem`, `*.key`, `*.p12`,
 `*.pfx`, `id_rsa*`, `id_ed25519*`, `id_ecdsa*`, `id_dsa*`, `.npmrc`,
 `.pypirc`, `.netrc`, `.pgpass`, `.git-credentials`, `.vault-token` and
@@ -976,8 +984,9 @@ A preview contains up to 2,000 lines and 50 KiB of UTF-8 text. Use its
 page also saves the complete bounded output to a temporary file. The
 `RunReport` keeps that file available to the host for as long as it owns
 the artifact. Argentic reserves space before writing each file. A work and
-its delegated agents share a 64 MiB budget for these files. A paginated read
-returns a tool error if it cannot save the first page's overflow artifact.
+its delegated agents share a 64 MiB budget for these files. If `read`, `list`,
+`glob` or `grep` cannot save the first page's overflow artifact, the page
+reports the storage failure and you can still continue with the cursor.
 One-shot responses keep their preview with a note when the full output cannot
 be saved, including when the harness rejects a standalone file from
 `Page::one_shot`. Extensions should use the supplied `ToolOutput::one_shot`

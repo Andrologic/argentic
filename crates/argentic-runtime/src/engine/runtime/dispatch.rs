@@ -20,11 +20,12 @@ pub(crate) enum SourceOwnership030<'a> {
     Host,
     Agent(&'a JoinedOwnedAgent030),
     Call(&'a crate::engine::calls::JoinedCall030),
+    RecoveredCall(&'a flow::recovery::CallRoute),
     Join,
 }
 
-/// Creation remains authenticated by the 037 writer. A join requires no
-/// fabricated agent witness; every other new source requires an exact join.
+/// The 037 writer authenticates creation. A launched Call requires its live
+/// join or the exact terminal receipt verified at exclusive startup.
 pub(crate) async fn dispatch_source_route030(
     host: &HostState,
     pool: &SqlitePool,
@@ -98,25 +99,7 @@ pub(crate) async fn dispatch_source_route030(
         (SourceOwnership030::Host, SourceOwnershipKind030::Host) => {}
         (SourceOwnership030::Agent(_), SourceOwnershipKind030::Agent) => {}
         (SourceOwnership030::Join, SourceOwnershipKind030::Join) => {}
-        (SourceOwnership030::Host, SourceOwnershipKind030::Call) => {
-            let receipt = crate::engine::route::verifier::verify_call_source_tx(
-                &mut tx,
-                &capture,
-                source.producer(),
-                owner,
-                lease.generation(),
-            )
-            .await
-            .map_err(|_| failure("AUTHORITY", "route", "Call preparation receipt differs"))?;
-            if !receipt.not_started() {
-                return Err(failure(
-                    "CORRELATION",
-                    "route",
-                    "Launched calls require their joined owner",
-                ));
-            }
-        }
-        (SourceOwnership030::Call(joined), SourceOwnershipKind030::Call) => {
+        (ownership, SourceOwnershipKind030::Call) => {
             let receipt = crate::engine::route::verifier::verify_call_source_tx(
                 &mut tx,
                 &capture,
@@ -126,11 +109,21 @@ pub(crate) async fn dispatch_source_route030(
             )
             .await
             .map_err(|_| failure("AUTHORITY", "route", "Call source receipt differs"))?;
-            if !receipt.matches_joined(joined)? {
+            let authorized = match ownership {
+                SourceOwnership030::Host => receipt.not_started(),
+                SourceOwnership030::RecoveredCall(proof) => proof.matches(reference, &receipt)?,
+                SourceOwnership030::Call(joined) => {
+                    joined.attempt().owner_epoch() == owner.owner_epoch
+                        && joined.attempt().generation() == lease.generation()
+                        && receipt.matches_joined(joined)?
+                }
+                SourceOwnership030::Agent(_) | SourceOwnership030::Join => false,
+            };
+            if !authorized {
                 return Err(failure(
                     "CORRELATION",
                     "route",
-                    "Call source requires its exact joined owner",
+                    "Call source requires its exact physical receipt and routing authority",
                 ));
             }
         }
