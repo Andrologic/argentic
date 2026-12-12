@@ -3098,7 +3098,7 @@
           "$ref": "#/definitions/RuntimeProjectionScope030"
         },
         "snapshotVersion": {
-          "description": "Binds an AgSDL 0.4 cursor to the external projection facts. Rust struct literals must now provide this field. A 0.4 cursor issued without it returns `CONFLICT`; request page one to get a new cursor. AgSDL 0.3 cursor JSON remains compatible and omits this field.",
+          "description": "Binds the cursor to external projection facts for AgSDL 0.4 and later and for interrupted 0.3 runs. Restart at page one on `CONFLICT`.",
           "type": [
             "string",
             "null"

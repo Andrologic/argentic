@@ -1394,7 +1394,11 @@ the committed receipt, including its original run ID. It creates no work
 on this path. Use `inspect` to read the current verdict.
 
 By default, an unfinished run reports `verdict: "interrupted"` in `inspect`
-after a crash. The `runs` list reports `interrupted: true`.
+after a crash. The `runs` list reports `interrupted: true`. This applies to
+AgSDL 0.3 even with `--resume-after-restart`. Use the run verdict to stop
+polling. Activation details retain the last committed phase, which can still
+be `running`. An interruption invalidates earlier `inspect` cursors even if
+the flow revision is unchanged. On `CONFLICT`, restart at the first page.
 `terminationUncertain` indicates that activity may have
 survived the interruption. A remote MCP question whose answer was sent without
 a confirmed response stays reserved; while its call's termination is uncertain,

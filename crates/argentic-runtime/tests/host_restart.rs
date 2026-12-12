@@ -120,13 +120,17 @@ impl Process {
 const POLICY: &[u8] = br#"{"owner":{"projectId":"project","planId":"plan","branch":"standalone"},"sourceRevision":"1","permissions":"workspace","readOnly":false}"#;
 
 fn fixture(flow: Value) -> tempfile::TempDir {
+    fixture_for_contract("agsdl-0.4.0", flow)
+}
+
+fn fixture_for_contract(contract: &str, flow: Value) -> tempfile::TempDir {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     std::fs::create_dir(root.join("workspace")).unwrap();
     std::fs::write(
         root.join("source.json"),
         json!({
-            "contract":"agsdl-0.4.0", "id":"approval-recovery", "agents":{}, "flow":flow,
+            "contract":contract, "id":"approval-recovery", "agents":{}, "flow":flow,
         })
         .to_string(),
     )
@@ -235,6 +239,43 @@ async fn stage_pending_tick(database: &Path, identity: &Value) -> String {
         .bind(system).bind(invocation).bind(event_id).bind(&ticket).execute(&mut db).await.unwrap();
     db.close().await.unwrap();
     ticket
+}
+
+#[tokio::test]
+async fn resuming_host_reports_interrupted_030_approval_across_views() {
+    let temp = fixture_for_contract("agsdl-0.3.0", wait_flow(86_400_000));
+    let root = temp.path();
+    let mut before = Process::open(root, POLICY, false).await;
+    let (identity, scope) = start(&mut before).await;
+    let request = before.approval(&scope, None).await;
+    let mut query = scope.clone();
+    query["snapshotId"] = identity["snapshotId"].clone();
+    let inspect = json!({"op":"inspect","query":query});
+    let active = before.result(inspect.clone()).await;
+    assert!(active["verdict"].is_null());
+    // Replay the first page with a legacy cursor to isolate the interruption
+    // from changes in the flow revision or the offset.
+    let mut legacy = inspect.clone();
+    legacy["continuation"] = json!({
+        "scope":active["scope"], "revision":active["revision"], "offset":0
+    });
+    assert_eq!(before.result(legacy.clone()).await["verdict"], Value::Null);
+    before.child.kill().await.unwrap();
+
+    let mut after = Process::open(root, POLICY, true).await;
+    let runs = after.result(json!({"op":"runs"})).await;
+    assert_eq!(runs[0]["interrupted"], true);
+    let humans = after.result(json!({"op":"humans","scope":scope})).await;
+    assert_eq!(humans["requests"][0]["id"], request["id"]);
+    assert_eq!(humans["requests"][0]["status"], "cancelled");
+    let page = after.result(inspect).await;
+    assert_eq!(page["verdict"], "interrupted");
+    assert_eq!(page["stopping"], false);
+    assert_eq!(page["terminationUncertain"], true);
+    legacy["continuation"]["revision"] = page["revision"].clone();
+    assert_eq!(after.send(legacy).await["error"]["code"], "CONFLICT");
+    after.result(json!({"op":"quit","approved":[]})).await;
+    assert!(after.child.wait().await.unwrap().success());
 }
 
 #[tokio::test]
