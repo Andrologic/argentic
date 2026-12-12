@@ -5,9 +5,9 @@ use tokio::time::{self, Instant};
 use tracing::Instrument;
 
 use super::{
-    compaction, delegate, missing_submission_prompt, plan, Decision, Event, Failure, Finish,
-    Harness, Instance, Message, Outcome, PlanMode, Proposal, ProviderError, Response, ReviewBudget,
-    TurnAttempt, Work, CREDENTIAL_ARGUMENTS, PLAN_REQUIRED, SUBMIT_RESULT,
+    compaction, delegate, missing_submission_prompt, plan, BatchOutcome, Decision, Event, Failure,
+    Finish, Harness, Instance, Message, Outcome, PlanMode, Proposal, ProviderError, Response,
+    ReviewBudget, TurnAttempt, Work, CREDENTIAL_ARGUMENTS, PLAN_REQUIRED, SUBMIT_RESULT,
 };
 use crate::{
     providers::{ModelName, ToolDefinition, LM_STUDIO_ENGINE_INTERRUPTION},
@@ -131,7 +131,7 @@ impl<'a> TurnTools<'a> {
 struct Dispatched {
     accepted: Option<Value>,
     response_index: usize,
-    had_calls: bool,
+    attempted_calls: usize,
 }
 
 impl Instance<'_> {
@@ -234,11 +234,22 @@ impl Instance<'_> {
                 self.repetition = Default::default();
                 continue;
             }
-            if dispatched.had_calls {
-                let (response, results) = work.messages[dispatched.response_index..]
-                    .split_first()
-                    .ok_or_else(|| Failure::Port("Missing recorded tool exchange".into()))?;
-                if self.repetition.observe(response, results)? {
+            let attempted = dispatched.attempted_calls;
+            if self.correction_start.is_some() {
+                // Only a controller correction has its own retry budget.
+                // A submission blocked by the plan never reached it.
+                self.repetition = Default::default();
+            } else if attempted > 0 {
+                let [Message::Assistant { calls, .. }, results @ ..] =
+                    &work.messages[dispatched.response_index..]
+                else {
+                    return Err(Failure::Port("Missing recorded tool exchange".into()));
+                };
+                // Compare only calls attempted before a skipped suffix.
+                if self
+                    .repetition
+                    .observe(&calls[..attempted], &results[..attempted])?
+                {
                     self.remind(
                         work,
                         if work.submission_required {
@@ -271,13 +282,29 @@ impl Instance<'_> {
 
     fn start_turn(&self) -> Result<(Option<u64>, u32), Failure> {
         self.active()?;
+        self.check_child_attempts()?;
         let mut budget = self.budget()?;
+        if matches!(self.request_kind, super::RequestKind::Turn) {
+            budget.submission_reserved = false;
+        }
         budget.turns = budget.turns.checked_sub(1).ok_or(Failure::TurnLimit)?;
         let max_output = self.output_limit(budget.tokens);
         if max_output < self.harness.provider.min_output_tokens() {
             return Err(Failure::TokenLimit);
         }
         Ok((budget.tokens, max_output))
+    }
+
+    fn check_child_attempts(&self) -> Result<(), Failure> {
+        if self.delivery.preserve_parent_attempt {
+            if self.delivery.remaining_run_attempts() == 0 {
+                return Err(ProviderError::RunRequestLimit.into());
+            }
+            if self.delivery.remaining_work_attempts() <= 1 {
+                return Err(ProviderError::RequestLimit.into());
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn output_limit(&self, remaining: Option<u64>) -> u32 {
@@ -308,8 +335,12 @@ impl Instance<'_> {
         max_output: u32,
     ) -> Result<Response, Failure> {
         let (definitions, tool_bytes) = tools;
-        let compaction_bytes =
+        let mut compaction_bytes =
             tool_bytes.saturating_add(self.plan_context.as_ref().map_or(0, String::len));
+        if self.delivery.preserve_parent_attempt {
+            // A summary or a retry can make the next attempt the last one.
+            compaction_bytes = compaction_bytes.saturating_add(delegate::FINAL_TURN.len() + 32);
+        }
         self.compact(turn, work, compaction_bytes, remaining, max_output, None)
             .instrument(tracing::info_span!(
                 "argentic.compaction",
@@ -335,6 +366,7 @@ impl Instance<'_> {
             let min_output = self.harness.provider.min_output_tokens().max(1);
             loop {
                 self.active()?;
+                self.check_child_attempts()?;
                 if Instant::now() >= deadline {
                     return Err(ProviderError::TurnTimeout.into());
                 }
@@ -465,7 +497,19 @@ impl Instance<'_> {
         }
         .await;
         self.persist_steer(&mut work.messages);
-        if response.is_err() && matches!(self.request_kind, super::RequestKind::Delegate) {
+        // A denied attempt leaves the parent's reservation intact. Use the
+        // denial itself: other works can release run capacity at any time.
+        let reserved = self.delivery.preserve_parent_attempt
+            && matches!(
+                response,
+                Err(Failure::Provider(
+                    ProviderError::RequestLimit | ProviderError::RunRequestLimit
+                ))
+            );
+        if response.is_err()
+            && matches!(self.request_kind, super::RequestKind::Delegate)
+            && !reserved
+        {
             // A failed delegate cannot hand a submission back to its parent
             // on the same budget. Report the measured charge independently.
             self.budget()?.exhaust();
@@ -491,6 +535,14 @@ impl Instance<'_> {
             refused,
             ..
         } = response;
+        if matches!(self.request_kind, super::RequestKind::Turn) {
+            self.output
+                .begin_tool_batch(self.pending_read_exchange.is_some());
+            self.pending_read_exchange = calls
+                .iter()
+                .any(|call| call.name == "read")
+                .then_some(work.messages.len());
+        }
         if !calls.is_empty() {
             let budget = ReviewBudget {
                 shared: self.budget.clone(),
@@ -512,6 +564,7 @@ impl Instance<'_> {
 
         let response_index = work.messages.len() - 1;
         let mut pending = calls.as_slice();
+        let mut attempted_calls = calls.len();
         let mut accepted = None;
         while !pending.is_empty() {
             let read_count = pending
@@ -519,15 +572,29 @@ impl Instance<'_> {
                 .take_while(|call| call.name != SUBMIT_RESULT)
                 .count();
             let (reads, tail) = pending.split_at(read_count);
-            if let Some(skipped) = self.tool_batch(turn, reads, &refused, work).await? {
-                for call in skipped.iter().chain(tail) {
-                    self.publish_tool(
-                        turn,
-                        call,
-                        "Call not executed because the plan must be revised.",
-                        &mut work.messages,
-                    )
-                    .await?;
+            let batch = self.tool_batch(turn, reads, &refused, work).await?;
+            let stop = match batch {
+                BatchOutcome::RevisePlan { remaining } => Some((
+                    remaining + tail.len(),
+                    "Call not executed because the plan must be revised.",
+                )),
+                // The proposed result predates the failed change. Let the model
+                // see the error before the host considers any submission.
+                BatchOutcome::FileChangeFailed if !tail.is_empty() => Some((
+                    tail.len(),
+                    "Call not executed because a file change failed.",
+                )),
+                _ => None,
+            };
+            if let Some((skipped, reason)) = stop {
+                attempted_calls -= skipped;
+                for call in &calls[attempted_calls..] {
+                    self.publish_tool(turn, call, reason, &mut work.messages)
+                        .await?;
+                }
+                if matches!(batch, BatchOutcome::FileChangeFailed) {
+                    // This survives even if compaction omits the whole exchange.
+                    self.remind(work, "Result not submitted. A file change failed. Inspect the current files, correct the problem if permitted, or report the blocker when you submit.");
                 }
                 break;
             }
@@ -588,7 +655,7 @@ impl Instance<'_> {
         Ok(Dispatched {
             accepted,
             response_index,
-            had_calls: !calls.is_empty(),
+            attempted_calls,
         })
     }
 

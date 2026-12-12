@@ -1114,6 +1114,77 @@ async fn patches_use_normalized_context_and_preserve_line_endings() {
 }
 
 #[tokio::test]
+async fn patch_places_changes_and_insertions_after_exact_anchors() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = Arc::new(registry(dir.path(), Some(Preset::Workspace), &[]));
+    let path = dir.path().join("memo");
+    fs::write(
+        &path,
+        "first\r\n  item\r\nold\r\nsecond\n  item\nkeep\r\nold\r\nlast",
+    )
+    .unwrap();
+    let patch = "*** Begin Patch\n*** Update File: memo\n@@ second\n@@   item\n-old\n+new\n@@ last\n+append\n*** End Patch";
+    call(&registry, "apply_patch", json!({"patch_text":patch}))
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(path).unwrap(),
+        "first\r\n  item\r\nold\r\nsecond\n  item\nkeep\r\nnew\r\nlast\r\nappend"
+    );
+}
+
+#[tokio::test]
+async fn patch_rejects_missing_or_ambiguous_context_before_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = Arc::new(registry(dir.path(), Some(Preset::Workspace), &[]));
+    let path = dir.path().join("memo");
+    let text = "start\nold\nold\nold\nend\n";
+    fs::write(&path, text).unwrap();
+    for (hunk, number, diagnostic) in [
+        (
+            "@@ missing\n-end\n+new",
+            1,
+            "no matching anchor from line 1",
+        ),
+        ("@@ old\n+insert", 1, "ambiguous anchor on lines 2, 3"),
+        ("@@\n-old\n-old\n+new", 1, "ambiguous context on lines 2, 3"),
+        ("@@ start\n-old\n+new", 1, "ambiguous context on lines 2, 3"),
+        ("@@ end\n-old\n+new", 1, "no matching context"),
+        ("@@\n-start\n+new\n@@ new\n+insert", 2, "no matching anchor"),
+        ("@@\n-start\n+new\n@@ end", 2, "anchor but no body"),
+    ] {
+        let patch = format!(
+            "*** Begin Patch\n*** Add File: pending/other\n+pending\n*** Update File: memo\n{hunk}\n*** End Patch"
+        );
+        let error = call(&registry, "apply_patch", json!({"patch_text":patch}))
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains(&format!("hunk {number} in memo")) && error.contains(diagnostic),
+            "{error}"
+        );
+        assert!(!dir.path().join("pending").exists());
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+    }
+}
+
+#[tokio::test]
+async fn patch_places_successive_hunks_against_ordered_original_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = Arc::new(registry(dir.path(), Some(Preset::Workspace), &[]));
+    let path = dir.path().join("memo");
+    fs::write(&path, "old\nold\nkeep\nold\n").unwrap();
+    let patch = "*** Begin Patch\n*** Update File: memo\n@@\n-old\n+one\n@@\n+between\n@@\n-old\n+two\n@@ keep\n-old\n+three\n*** End Patch";
+    call(&registry, "apply_patch", json!({"patch_text":patch}))
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(path).unwrap(),
+        "one\nbetween\ntwo\nkeep\nthree\n"
+    );
+}
+
+#[tokio::test]
 async fn refused_or_unreviewed_patch_has_no_effects() {
     let dir = tempfile::tempdir().unwrap();
     let registry = Arc::new(registry(
@@ -1216,6 +1287,140 @@ fn sandbox_present() -> bool {
     }
     argentic_harness::tools::shell_preflight().unwrap();
     true
+}
+
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+#[tokio::test]
+async fn context_pressure_keeps_the_first_and_last_diagnostics_of_each_shell_stream() {
+    use argentic_harness::{
+        config::Settings,
+        providers::{Chunk, Finish, Message, ScriptedProvider},
+        r#loop::{Harness, Work},
+    };
+    if !sandbox_present() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let tools = Arc::new(registry(root.path(), Some(Preset::Workspace), &[]).with_shell());
+    // Both streams contain text identical to the rendering delimiters.
+    let command = r#"printf 'build-start\n%6144s\nstderr:\n%6144sbuild-end' x x
+printf 'test-start\n%6144s\nstdout:\n%6144stest-end' x x >&2
+exit 7"#;
+    let provider = ScriptedProvider::new(vec![
+        vec![
+            Ok(Chunk::ToolCall(ToolCall {
+                id: "build".into(),
+                name: "shell".into(),
+                arguments: json!({"command":command}).to_string(),
+            })),
+            Ok(Chunk::End {
+                finish: Finish::ToolCalls,
+                usage: None,
+            }),
+        ],
+        vec![
+            Ok(Chunk::Text("Build failed".into())),
+            Ok(Chunk::End {
+                finish: Finish::Stop,
+                usage: None,
+            }),
+        ],
+    ]);
+    let work = Work {
+        model: "script/test".parse().unwrap(),
+        reasoning_effort: None,
+        messages: vec![Message::User(
+            "Run the build and check both streams.".into(),
+        )],
+        submission_required: false,
+        max_corrections: 0,
+    };
+    let report = Harness::new(Arc::new(provider), tools, Settings::default())
+        .with_context_window(Some(8192))
+        .run(
+            work,
+            &(),
+            tokio::sync::mpsc::channel(1).1,
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(report.outcome.is_ok(), "{:?}", report.outcome);
+    let Some(Message::Tool { content, .. }) = report.messages.get(2) else {
+        panic!("lost the most recent shell result");
+    };
+    assert!(content.len() <= 4096);
+    let page: Value = serde_json::from_str(content).unwrap();
+    let text = page["text"].as_str().unwrap();
+    assert!(text.starts_with("Exit status: 7\n"));
+    assert!(text.contains("stdout:\nbuild-start\n"));
+    assert!(text.contains("build-end\nstderr:\ntest-start\n"));
+    assert!(text.ends_with("test-end"));
+    println!(
+        "coding context: all four stream endpoints in {} tool JSON bytes, 8192-token window",
+        content.len()
+    );
+}
+
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+#[tokio::test]
+async fn large_build_logs_keep_both_final_diagnostics_without_changing_check_capture() {
+    if !sandbox_present() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let registry = Arc::new(registry(root.path(), Some(Preset::Workspace), &[]).with_shell());
+    let command = "printf 'build-start%540000sbuild-end' x; printf 'test-start%540000stest-end' x >&2; exit 7";
+    let page = registry
+        .read_tool(
+            ToolCall {
+                name: "shell".into(),
+                id: "build".into(),
+                arguments: json!({"command":command}).to_string(),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(page.text.starts_with("Exit status: 7\n"));
+    assert!(page.text.len() <= 50 * 1024 && page.next_cursor.is_none());
+    let capture = fs::read_to_string(page.overflow.unwrap().path()).unwrap();
+    for label in ["build-start", "build-end", "test-start", "test-end"] {
+        assert!(page.text.contains(label), "missing {label} from preview");
+        assert!(capture.contains(label), "missing {label} from artifact");
+    }
+    assert_eq!(
+        capture
+            .matches("[Shell output capture limit reached]")
+            .count(),
+        2
+    );
+
+    let check = registry
+        .completion_check(
+            "check".into(),
+            command.into(),
+            30000,
+            false,
+            CancellationToken::new(),
+            &argentic_harness::config::Settings::default(),
+        )
+        .await
+        .unwrap();
+    assert!(check.truncated);
+    assert!(check.stdout.starts_with("build-start") && !check.stdout.contains("build-end"));
+    assert!(check.stderr.starts_with("test-start") && !check.stderr.contains("test-end"));
 }
 
 #[cfg(any(

@@ -8,6 +8,9 @@ use crate::{
 
 use super::*;
 
+mod read_conflicts;
+mod read_cycle;
+
 struct RecordedRequest {
     messages: Vec<Message>,
     max_output: u32,
@@ -657,16 +660,11 @@ fn repeated_calls_with_changing_results_can_keep_polling() {
     let mut repetition = repetition::Repetition::default();
     for step in 0..6 {
         let id = step.to_string();
-        let exchange = Message::Assistant {
-            text: String::new(),
-            reasoning: String::new(),
-            calls: vec![ToolCall {
-                id: id.clone(),
-                name: "status".into(),
-                arguments: "{}".into(),
-            }],
-            replay: None,
-        };
+        let exchange = [ToolCall {
+            id: id.clone(),
+            name: "status".into(),
+            arguments: "{}".into(),
+        }];
         let result = Message::Tool {
             call_id: id,
             content: format!("Progress {step}"),
@@ -904,6 +902,58 @@ async fn midstream_context_recovery_charges_reported_usage() {
         .await;
     assert!(report.outcome.is_ok(), "{:?}", report.outcome);
     assert_eq!(budget.lock().unwrap().tokens, Some(20_000 - 2 * 110));
+}
+
+#[tokio::test]
+async fn context_pressure_measures_escaped_pages_before_omitting_an_exchange() {
+    let (_dir, script, harness) = fixture([vec![finish(Finish::Stop)]], json!({}));
+    let mut work = work(false);
+    let page = json!({"text":"123456789\t".repeat(1000), "next_cursor":null}).to_string();
+    add_tool_result(&mut work, "page", page.clone());
+    // The preview fits in the remaining 400 bytes once the escaped text
+    // is serialized, even though its upper bound is 512.
+    let fixed = Harness::base_tool_bytes(&harness.registry, PlanMode::Off, false);
+    let input =
+        compaction::estimated_input_tokens(history_bytes(&work.messages) - page.len() + 400, fixed);
+    let (_, inbox) = mpsc::channel(1);
+    let report = harness
+        .with_context_window(Some(input as u32 + 1))
+        .run(work, &(), inbox, CancellationToken::new())
+        .await;
+    assert!(report.outcome.is_ok(), "{:?}", report.outcome);
+    let requests = script.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let Some(Message::Tool { call_id, content }) = requests[0].messages.last() else {
+        panic!("lost a page that fits in the context");
+    };
+    assert_eq!(call_id, "page");
+    assert!(content.len() <= 400 && content.contains("[truncated]"));
+    let page = serde_json::from_str::<Value>(content).unwrap();
+    assert!(page["text"].as_str().unwrap().ends_with("789\t"));
+}
+
+#[tokio::test]
+async fn context_pressure_preserves_a_recent_page_after_dropping_an_oversized_turn() {
+    let (_, script, harness) = fixture([vec![finish(Finish::Stop)]], json!({}));
+    let mut work = work(false);
+    work.messages.push(Message::Assistant {
+        text: "obsolete".repeat(5_000),
+        reasoning: String::new(),
+        calls: vec![],
+        replay: None,
+    });
+    let page = json!({"text":"x".repeat(3500), "next_cursor":"page-two"}).to_string();
+    add_tool_result(&mut work, "recent", page.clone());
+    let (_, inbox) = mpsc::channel(1);
+    let report = harness
+        .with_context_window(Some(8192))
+        .run(work, &(), inbox, CancellationToken::new())
+        .await;
+    assert!(report.outcome.is_ok(), "{:?}", report.outcome);
+    let requests = script.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(matches!(requests[0].messages.last(),
+        Some(Message::Tool { call_id, content }) if call_id == "recent" && content == &page));
 }
 
 #[tokio::test]
@@ -1700,6 +1750,66 @@ async fn h14_final_textual_call_uses_normal_completion_when_a_reminder_cannot_ru
                 .any(|entry| entry.0 == "textual call on turn 1"));
         }
     }
+}
+
+#[tokio::test]
+async fn cancelling_delegation_releases_the_parent_attempt_for_the_next_work() {
+    struct StopOnChild(RunRequestBudget);
+    #[async_trait]
+    impl WorkPort for StopOnChild {
+        async fn event(&self, event: Event<'_>, cancel: &CancellationToken) -> Result<(), Failure> {
+            if matches!(
+                event,
+                Event::ProviderUsage(ProviderUsage {
+                    request: RequestKind::Delegate,
+                    ..
+                })
+            ) {
+                assert!(self.0.idle_checkpoint().is_none());
+                cancel.cancel();
+            }
+            Ok(())
+        }
+    }
+
+    let (_dir, _, harness) = fixture(
+        [
+            vec![
+                call("lookup", "delegate", r#"{"task":"Review the changelog"}"#),
+                finish(Finish::ToolCalls),
+            ],
+            vec![Ok(Chunk::Text("Child result".into())), finish(Finish::Stop)],
+            vec![finish(Finish::Stop)],
+        ],
+        json!({}),
+    );
+    let run = RunRequestBudget::new(std::num::NonZeroU32::MIN.saturating_add(2));
+    let harness = harness
+        .with_delegation()
+        .with_run_request_budget(Some(run.clone()));
+    let (_, inbox) = mpsc::channel(1);
+    let report = harness
+        .run(
+            work(true),
+            &StopOnChild(run.clone()),
+            inbox,
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(
+        matches!(report.outcome, Err(Failure::Cancelled)),
+        "{:?}",
+        report.outcome
+    );
+    assert_eq!(report.usage.unwrap().wire_attempts, 2);
+    assert!(run.idle_checkpoint().is_some());
+    assert_eq!(run.remaining(), 1);
+    let (_, inbox) = mpsc::channel(1);
+    let later = harness
+        .run(work(false), &(), inbox, CancellationToken::new())
+        .await;
+    assert!(later.outcome.is_ok(), "{:?}", later.outcome);
+    assert_eq!(run.remaining(), 0);
 }
 
 #[tokio::test]

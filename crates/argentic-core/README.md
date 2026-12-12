@@ -4,6 +4,11 @@ Pure AgSDL 0.3.0 through 0.5.0 calculations and flow types. This crate has no st
 process execution, application or Tauri dependency. It embeds the descriptive
 harness modules and preserves the integrated exact JSON codec.
 
+`VERSION` reports the linked crate version. Use `document_schema_json` for
+the embedded schema bytes of a published document edition, or
+`harness_module` for a bundled adapter manifest. The experimental input
+contract derives its schema in memory and has no separate schema file.
+
 `calculation::{compile, work, route}` take encoded JSON and return encoded results
 or `calculation::Failure`. Their numeric conversion argument belongs to the
 native boundary; authored number lexemes bypass that conversion. Native hosts
@@ -13,9 +18,13 @@ conversion, or `argentic-runtime::standalone::Host` for actual execution.
 `flow` contains the shared pure state/reducer contracts. A calculated plan or a
 module's descriptive capability is never permission to execute it.
 
-`validate_document_json` validates document bytes and returns the diagnostic
-report for the authored edition. The caller can use the bundled harness modules or supply its own
-module bytes. The Cargo suite checks both published validation corpora through this API.
+`validate_document_json` validates document bytes and returns a report whose
+`contract` identifies the validation schema. For an unknown document edition,
+the report keeps the 0.3.0 fallback marker and the `SHAPE` diagnostic at
+`/contract` names the requested edition and the supported choices, including
+the run-input prototype. Callers can use the bundled harness modules or supply
+their own module bytes. Modules support only 0.3.0 and 0.4.0. The Cargo suite
+checks both published validation corpora through this API.
 
 ```sh
 cargo test --locked --manifest-path crates/argentic-core/Cargo.toml --all-targets -- --test-threads=1

@@ -28,7 +28,7 @@ pub const MAX_SOURCE_JSON_DEPTH: usize = 128;
 ///   (`resources/<name>/value`);
 /// - a fan-out join nests each branch output three levels deeper in its own
 ///   output (`branches/<name>/[i]`), a fixed branch two;
-/// - [`COVERED_JOIN_NESTING`] fan-out joins in a row, then one message.
+/// - two consecutive fan-out joins (`COVERED_JOIN_NESTING`), then one message.
 ///
 /// So `depth + 3 * COVERED_JOIN_NESTING + 2` stays below the limit for
 /// default messages. An authored resource with `from: []` wraps the whole

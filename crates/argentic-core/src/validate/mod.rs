@@ -44,8 +44,6 @@ use std::{
     rc::Rc,
 };
 
-pub(crate) const CONTRACT: &str = "agsdl-0.3.0";
-
 /// The JS `ModuleError`, with its message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ModuleError {
@@ -388,7 +386,7 @@ impl Report {
             write!(
                 out,
                 "{{\"contract\":\"{}\",\"valid\":{},\"diagnostics\":[",
-                self.report_contract.unwrap_or(CONTRACT),
+                self.report_contract.unwrap_or(crate::AGSDL_030),
                 self.valid()
             )?;
             for (index, item) in self.diagnostics.iter().enumerate() {
@@ -449,7 +447,7 @@ pub(crate) fn check_module_with_budget(
     module: Value,
     budget: &SourceBudget,
 ) -> Result<Value, ReadError> {
-    let problems = schema::edition_schema(&module, true)?.check_with_budget(&module, budget)?;
+    let problems = schema::check_edition_shape(&module, true, budget)?;
     if let Some((at, message)) = problems.first() {
         let at = if at.is_empty() { "/" } else { at.as_str() };
         return Err(ModuleError {
@@ -502,15 +500,12 @@ fn validate_into(
     report: &mut Report,
 ) -> Result<(), Internal> {
     let contract = member(Some(document), "contract").and_then(Value::as_str);
-    report.report_contract = match contract {
-        Some(crate::AGSDL_050) => Some(crate::AGSDL_050),
-        Some(crate::RUN_INPUT_PROTOTYPE) => Some(crate::RUN_INPUT_PROTOTYPE),
-        Some(crate::AGSDL_040) => Some(crate::AGSDL_040),
-        _ => None,
-    };
+    report.report_contract = crate::SUPPORTED_CONTRACTS
+        .iter()
+        .copied()
+        .find(|&edition| Some(edition) == contract);
     report.current_edition = contract.is_some_and(crate::uses_040_flow);
-    let problems =
-        schema::edition_schema(document, false)?.check_with_budget(document, &report.budget)?;
+    let problems = schema::check_edition_shape(document, false, &report.budget)?;
     if !problems.is_empty() {
         for (at, message) in problems {
             report.error_at("SHAPE", &at, message);

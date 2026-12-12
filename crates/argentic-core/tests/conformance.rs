@@ -1,4 +1,7 @@
-use argentic_core::validate_document_json;
+use argentic_core::{
+    validate_document_json, AGSDL_030, AGSDL_040, AGSDL_050, RUN_INPUT_PROTOTYPE,
+    SUPPORTED_CONTRACTS,
+};
 use serde_json::{json, Value};
 use std::{collections::BTreeSet, fs, path::Path};
 
@@ -152,4 +155,65 @@ fn report_includes_inferred_joins_and_diagnostic_paths() {
     let report: Value = serde_json::from_str(&report).unwrap();
     assert_eq!(report["diagnostics"][0]["code"], "PARSE");
     assert_eq!(report["diagnostics"][0]["path"], "");
+}
+
+#[test]
+fn unknown_document_contract_names_the_request_and_every_supported_edition() {
+    let validate = |contract: &str| {
+        let source = json!({"contract":contract, "id":"test", "agents":{}}).to_string();
+        let report = validate_document_json(source.as_bytes(), None).unwrap();
+        serde_json::from_str::<Value>(&report).unwrap()
+    };
+    let report = validate("agsdl-1.0.0");
+    // The report identifies the validator, even for an unknown document edition.
+    assert_eq!(report["contract"], AGSDL_030);
+    check_diagnostics(
+        "unknown contract",
+        &report,
+        &json!({"errors":["SHAPE"],"warnings":[]}),
+    );
+    let diagnostic = &report["diagnostics"][0];
+    assert_eq!(diagnostic["path"], "/contract");
+    let message = diagnostic["message"].as_str().unwrap();
+    assert!(message.contains("agsdl-1.0.0"), "{report}");
+    for &edition in SUPPORTED_CONTRACTS {
+        assert!(message.contains(edition), "{report}");
+        let accepted = validate(edition);
+        assert_eq!(accepted["contract"], edition);
+        assert_eq!(accepted["valid"], true, "{accepted}");
+    }
+
+    let report = validate(&format!("unknown\n\"{}", "é".repeat(4096)));
+    let message = report["diagnostics"][0]["message"].as_str().unwrap();
+    assert!(message.contains(r#"unknown\n\""#), "{message}");
+    assert!(
+        message.len() < 512 && message.contains(RUN_INPUT_PROTOTYPE),
+        "{message}"
+    );
+}
+
+#[test]
+fn unsupported_module_contract_lists_only_module_editions() {
+    let source = br#"{"contract":"agsdl-0.5.0","id":"test","agents":{}}"#;
+    for edition in ["agsdl-1.0.0", AGSDL_050, RUN_INPUT_PROTOTYPE] {
+        let module = std::str::from_utf8(EXAMPLE)
+            .unwrap()
+            .replace(AGSDL_030, edition);
+        let error = validate_document_json(source, Some(&[module.as_bytes()])).unwrap_err();
+        assert_eq!(error.code, "HARNESS_MODULE");
+        assert_eq!(error.pointer, "/modules");
+        assert!(error.message.starts_with("/contract:"), "{error:?}");
+        assert!(error.message.contains(edition), "{error:?}");
+        assert!(
+            error.message.contains(AGSDL_030) && error.message.contains(AGSDL_040),
+            "{error:?}"
+        );
+        for document_only in [AGSDL_050, RUN_INPUT_PROTOTYPE] {
+            assert_eq!(
+                error.message.matches(document_only).count(),
+                usize::from(edition == document_only),
+                "{error:?}"
+            );
+        }
+    }
 }

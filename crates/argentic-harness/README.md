@@ -5,6 +5,11 @@ Argentic with `--argentic-config FILE`. Setup below uses a read-only agent
 that reads and submits a short memo. See the [reference](REFERENCE.md) for
 configuration, tool arguments, provider behavior and embedding the crate.
 
+The 0.2.x harness uses Argentic module 1.3.0. In Rust, `VERSION` reports
+the linked crate version and `MODULE_JSON` describes the direct loop.
+The host adapter has its own manifest for the capabilities it provides.
+Run `argentic-host --version` to check the versions installed together.
+
 ## Try it
 
 ### Start a local model

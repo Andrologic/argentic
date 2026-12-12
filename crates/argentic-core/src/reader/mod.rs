@@ -343,7 +343,11 @@ fn read_failure(error: ReadError) -> Failure {
     }
 }
 
-/// Validate authored AgSDL 0.3.0 bytes and return the standard JSON report.
+/// Validate authored AgSDL bytes and return the standard JSON report.
+///
+/// The report's `contract` identifies the validation schema. An unrecognized
+/// document contract uses the 0.3.0 fallback schema and yields a `SHAPE`
+/// diagnostic at `/contract` listing the [supported editions](crate::SUPPORTED_CONTRACTS).
 ///
 /// `None` selects the bundled modules. `Some` uses only the supplied module
 /// documents, including when the slice is empty. Invalid authored documents

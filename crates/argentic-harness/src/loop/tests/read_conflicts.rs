@@ -1,0 +1,345 @@
+use super::*;
+
+struct Editor(std::path::PathBuf);
+#[async_trait]
+impl WorkPort for Editor {
+    async fn event(&self, event: Event<'_>, _: &CancellationToken) -> Result<(), Failure> {
+        if let Event::ToolResult { call, content, .. } = event {
+            match call.id.as_str() {
+                "first" => std::fs::write(&self.0, "external change").unwrap(),
+                "again" | "visible" | "hidden" => assert!(content.contains("external change")),
+                "premature" | "stale" | "blind" => {
+                    assert!(content.contains("changed since the last read"), "{content}");
+                    assert_eq!(std::fs::read_to_string(&self.0).unwrap(), "external change");
+                }
+                "blind-first" => {
+                    assert!(content.contains("changed since the last read"), "{content}")
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_failed_file_change_must_be_seen_before_submitting() {
+    for (name, arguments) in [
+        ("write", r#"{"path":"notes","content":"overwrite"}"#),
+        (
+            "edit",
+            r#"{"path":"notes","old_text":"original","new_text":"new"}"#,
+        ),
+        (
+            "apply_patch",
+            r#"{"patch_text":"*** Begin Patch\n*** Update File: notes\n@@ original\n+new\n*** End Patch"}"#,
+        ),
+    ] {
+        let (dir, script, harness) = fixture(
+            [
+                vec![
+                    call("first", "read", r#"{"path":"notes"}"#),
+                    finish(Finish::ToolCalls),
+                ],
+                vec![
+                    call("change", name, arguments),
+                    call("early", SUBMIT_RESULT, r#"{"results":{"answer":"done"}}"#),
+                    call("late", "write", r#"{"path":"late","content":"ignored"}"#),
+                    call(
+                        "again-submit",
+                        SUBMIT_RESULT,
+                        r#"{"results":{"answer":"done"}}"#,
+                    ),
+                    finish(Finish::ToolCalls),
+                ],
+                vec![
+                    call(
+                        "report",
+                        SUBMIT_RESULT,
+                        r#"{"results":{"answer":"blocked"}}"#,
+                    ),
+                    finish(Finish::ToolCalls),
+                ],
+            ],
+            json!({}),
+        );
+        let path = dir.path().join("notes");
+        std::fs::write(&path, "original").unwrap();
+        let (_, inbox) = mpsc::channel(1);
+        let mut job = work(true);
+        job.max_corrections = 0;
+        let report = harness
+            .run(job, &Editor(path.clone()), inbox, CancellationToken::new())
+            .await;
+        let outcome = report.outcome.unwrap();
+        assert_eq!(
+            outcome.submission.unwrap()["results"]["answer"],
+            "blocked",
+            "{name}"
+        );
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "external change");
+        assert!(!dir.path().join("late").exists());
+        let requests = script.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        let messages = &requests[2].messages;
+        assert!(messages.iter().any(|message| matches!(message, Message::Tool {call_id, content} if call_id == "change" && content.contains("\"error\""))));
+        for id in ["early", "late", "again-submit"] {
+            assert!(messages.iter().any(|message| matches!(message, Message::Tool {call_id, content} if call_id == id && content.contains("not executed"))));
+        }
+    }
+}
+
+#[tokio::test]
+async fn successful_writes_can_still_share_a_turn_with_submission() {
+    let (dir, _, harness) = fixture(
+        [vec![
+            call("read", "read", r#"{"path":"missing"}"#),
+            call("change", "write", r#"{"path":"notes","content":"new"}"#),
+            call("report", SUBMIT_RESULT, r#"{"results":{}}"#),
+            finish(Finish::ToolCalls),
+        ]],
+        json!({"maxTurns":1}),
+    );
+    let (_, inbox) = mpsc::channel(1);
+    let report = harness
+        .run(work(true), &(), inbox, CancellationToken::new())
+        .await;
+    assert!(report.outcome.unwrap().submission.is_some());
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("notes")).unwrap(),
+        "new"
+    );
+}
+
+#[tokio::test]
+async fn repeated_early_submissions_cannot_bypass_turn_or_loop_limits() {
+    for (limit, expected) in [(1, 1), (12, 5)] {
+        let (_dir, script, harness) = fixture(
+            (0..expected).map(|i| {
+                vec![
+                    call(
+                        &format!("edit-{i}"),
+                        "edit",
+                        r#"{"path":"missing","old_text":"old","new_text":"new"}"#,
+                    ),
+                    call(&format!("submit-{i}"), SUBMIT_RESULT, r#"{"results":{}}"#),
+                    finish(Finish::ToolCalls),
+                ]
+            }),
+            json!({"maxTurns":limit}),
+        );
+        let (_, inbox) = mpsc::channel(1);
+        let report = harness
+            .run(work(true), &(), inbox, CancellationToken::new())
+            .await;
+        assert!(
+            matches!(
+                (limit, &report.outcome),
+                (1, Err(Failure::TurnLimit)) | (12, Err(Failure::ToolLoop))
+            ),
+            "{:?}",
+            report.outcome
+        );
+        assert_eq!(script.requests.lock().unwrap().len(), expected);
+    }
+}
+
+#[tokio::test]
+async fn a_plan_blocked_submission_does_not_reset_the_failed_change_streak() {
+    let (dir, script, harness) = fixture(
+        (0..12).map(|i| {
+            vec![
+                call(&format!("first-{i}"), SUBMIT_RESULT, r#"{"results":{}}"#),
+                call(
+                    &format!("write-{i}"),
+                    "write",
+                    r#"{"path":"notes","content":"new"}"#,
+                ),
+                call(&format!("last-{i}"), SUBMIT_RESULT, r#"{"results":{}}"#),
+                finish(Finish::ToolCalls),
+            ]
+        }),
+        json!({"maxTurns":12}),
+    );
+    let (_, inbox) = mpsc::channel(1);
+    let report = harness
+        .with_plan(PlanMode::Auto)
+        .run(work(true), &(), inbox, CancellationToken::new())
+        .await;
+    assert!(
+        matches!(report.outcome, Err(Failure::ToolLoop)),
+        "{:?}",
+        report.outcome
+    );
+    assert_eq!(script.requests.lock().unwrap().len(), 5);
+    assert!(!dir.path().join("notes").exists());
+}
+
+#[tokio::test]
+async fn repeated_controller_corrections_still_use_the_work_contract() {
+    struct Check;
+    #[async_trait]
+    impl WorkPort for Check {
+        async fn decide(
+            &self,
+            proposal: Proposal<'_>,
+            _: Option<&str>,
+            _: &CancellationToken,
+        ) -> Result<Decision, Failure> {
+            let Proposal::Submit { turn, .. } = proposal else {
+                panic!("expected a submission")
+            };
+            Ok(if turn < 6 {
+                Decision::CorrectCheck("try again".into())
+            } else {
+                Decision::Accept
+            })
+        }
+    }
+
+    let (_dir, script, harness) = fixture(
+        (0..6).map(|i| {
+            vec![
+                call(&format!("submit-{i}"), SUBMIT_RESULT, r#"{"results":{}}"#),
+                finish(Finish::ToolCalls),
+            ]
+        }),
+        json!({"maxTurns":6}),
+    );
+    let (_, inbox) = mpsc::channel(1);
+    let report = harness
+        .run(work(true), &Check, inbox, CancellationToken::new())
+        .await;
+    assert!(report.outcome.unwrap().submission.is_some());
+    assert_eq!(script.requests.lock().unwrap().len(), 6);
+}
+
+#[tokio::test]
+async fn rereading_and_overwriting_in_one_reply_cannot_adopt_an_external_edit() {
+    let read = r#"{"path":"notes"}"#;
+    let (dir, _, harness) = fixture(
+        [
+            vec![call("first", "read", read), finish(Finish::ToolCalls)],
+            vec![
+                call("again", "read", read),
+                call(
+                    "premature",
+                    "write",
+                    r#"{"path":"notes","content":"overwrite"}"#,
+                ),
+                finish(Finish::ToolCalls),
+            ],
+            vec![
+                call(
+                    "merged",
+                    "write",
+                    r#"{"path":"notes","content":"external change + edit"}"#,
+                ),
+                finish(Finish::ToolCalls),
+            ],
+            vec![finish(Finish::Stop)],
+        ],
+        json!({}),
+    );
+    let path = dir.path().join("notes");
+    std::fs::write(&path, "original").unwrap();
+    let (_, inbox) = mpsc::channel(1);
+    let report = harness
+        .run(
+            work(false),
+            &Editor(path.clone()),
+            inbox,
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(report.outcome.is_ok(), "{:?}", report.outcome);
+    assert_eq!(
+        std::fs::read_to_string(path).unwrap(),
+        "external change + edit"
+    );
+}
+
+#[tokio::test]
+async fn omitted_reread_does_not_clear_a_conflict_until_the_model_sees_a_fresh_page() {
+    let read = r#"{"path":"notes"}"#;
+    let write = r#"{"path":"notes","content":"overwrite"}"#;
+    let mut batch = vec![call("hidden", "read", read)];
+    for i in 0..22 {
+        batch.push(call(
+            &format!("other-{i}"),
+            "read",
+            &format!(r#"{{"path":"other-{i}"}}"#),
+        ));
+    }
+    batch.push(finish(Finish::ToolCalls));
+    let (dir, script, harness) = fixture(
+        [
+            vec![call("first", "read", read), finish(Finish::ToolCalls)],
+            vec![call("stale", "write", write), finish(Finish::ToolCalls)],
+            batch,
+            vec![
+                call("blind", "write", write),
+                call(
+                    "blind-first",
+                    "write",
+                    r#"{"path":"other-0","content":"overwrite"}"#,
+                ),
+                finish(Finish::ToolCalls),
+            ],
+            vec![call("visible", "read", read), finish(Finish::ToolCalls)],
+            vec![
+                call(
+                    "merged",
+                    "write",
+                    r#"{"path":"notes","content":"external change + edit"}"#,
+                ),
+                finish(Finish::ToolCalls),
+            ],
+            vec![finish(Finish::Stop)],
+        ],
+        json!({"maxTurns":16,"maxOutputTokens":2048,"compaction":{"keepRecentTurns":8}}),
+    );
+    let path = dir.path().join("notes");
+    std::fs::write(&path, "original\n".repeat(3000)).unwrap();
+    for i in 0..22 {
+        std::fs::write(
+            dir.path().join(format!("other-{i}")),
+            "unrelated\n".repeat(1000),
+        )
+        .unwrap();
+    }
+    let (_, inbox) = mpsc::channel(1);
+    let report = harness
+        .with_context_window(Some(4096))
+        .run(
+            work(false),
+            &Editor(path.clone()),
+            inbox,
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(report.outcome.is_ok(), "{:?}", report.outcome);
+    let requests = script.requests.lock().unwrap();
+    assert_eq!(requests.len(), 7);
+    assert!(requests[3]
+        .messages
+        .iter()
+        .any(|m| matches!(m, Message::User(text) if text.contains("omitted"))));
+    assert!(!requests[3]
+        .messages
+        .iter()
+        .any(|m| matches!(m, Message::Tool { .. })));
+    assert!(requests[5]
+        .messages
+        .iter()
+        .any(|m| matches!(m, Message::Tool { call_id, content }
+        if call_id == "visible" && content.contains("external change"))));
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("other-0")).unwrap(),
+        "unrelated\n".repeat(1000)
+    );
+    assert_eq!(
+        std::fs::read_to_string(path).unwrap(),
+        "external change + edit"
+    );
+}

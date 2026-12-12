@@ -49,7 +49,7 @@ mod proxy;
 mod workspace;
 
 use super::{
-    Approval, ApprovalSource, DispatchAction, DispatchPolicy, Page, Registry, WorkResources,
+    Approval, ApprovalSource, DispatchAction, DispatchPolicy, ModelPage, Registry, WorkResources,
 };
 #[cfg(any(
     all(
@@ -267,7 +267,7 @@ impl ShellOutcome {
         self.status.and_then(|status| status.code())
     }
 
-    fn tool_text(&self) -> String {
+    fn tool_header(&self) -> String {
         let status = self.status.map_or_else(
             || "timeout".into(),
             |status| {
@@ -276,10 +276,18 @@ impl ShellOutcome {
                     .map_or_else(|| status.to_string(), |code| code.to_string())
             },
         );
-        format!(
-            "Exit status: {status}\n{}stdout:\n{}\nstderr:\n{}",
-            self.notices, self.stdout, self.stderr
-        )
+        format!("Exit status: {status}\n{}", self.notices)
+    }
+
+    #[cfg(any(
+        all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ),
+        all(target_os = "macos", target_arch = "aarch64")
+    ))]
+    fn tool_text(&self) -> String {
+        super::output::shell::shell_text(&self.tool_header(), &self.stdout, &self.stderr)
     }
 }
 
@@ -291,7 +299,7 @@ impl Registry {
         tracker: &TaskTracker,
         output: &super::ToolOutput,
         settings: &crate::config::Settings,
-    ) -> Result<Page, String> {
+    ) -> Result<ModelPage, String> {
         let args: Arguments = serde_json::from_str(&call.arguments).map_err(|e| e.to_string())?;
         self.run_shell(
             call,
@@ -301,10 +309,8 @@ impl Registry {
             output,
             settings,
             Purpose::Tool,
-            |outcome, output, id| {
-                output
-                    .one_shot(&outcome.tool_text(), id)
-                    .map_err(|error| error.to_string())
+            |outcome, output| {
+                output.shell_page(&outcome.tool_header(), &outcome.stdout, &outcome.stderr)
             },
         )
         .await
@@ -341,7 +347,7 @@ impl Registry {
                 read_only,
                 process_pending: process_pending.clone(),
             },
-            |outcome, _, _| Ok(outcome),
+            |outcome, _| outcome,
         )
         .await
         .map_err(|detail| ShellCheckError {
@@ -360,9 +366,7 @@ impl Registry {
         output: &super::ToolOutput,
         settings: &crate::config::Settings,
         purpose: Purpose,
-        finish: impl FnOnce(ShellOutcome, &super::ToolOutput, &str) -> Result<T, String>
-            + Send
-            + 'static,
+        finish: impl FnOnce(ShellOutcome, &super::ToolOutput) -> T + Send + 'static,
     ) -> Result<T, String> {
         if !self.toolbox.shell {
             return Err("Shell tool is disabled".into());
@@ -433,7 +437,7 @@ impl Registry {
                     &resources,
                     purpose,
                 )?;
-                finish(outcome, &output, &call.id)
+                Ok(finish(outcome, &output))
             })
             .await
             .map_err(|e| e.to_string())?
@@ -1292,7 +1296,10 @@ mod dispatch_tests {
         assert!(!root.path().join("marker").exists());
     }
 
-    async fn shell_call(registry: Arc<Registry>, command: String) -> Result<Page, String> {
+    async fn shell_call(
+        registry: Arc<Registry>,
+        command: String,
+    ) -> Result<crate::tools::Page, String> {
         registry
             .read_tool(
                 ToolCall {

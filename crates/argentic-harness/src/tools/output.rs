@@ -1,4 +1,6 @@
 // Adapted from Macro's workspace_execution/tool_output.rs.
+pub(super) mod shell;
+
 use std::{
     io::{self, Write},
     path::Path,
@@ -24,6 +26,8 @@ const ARTIFACT_LIMIT: &str =
     "[Page truncated. Artifact byte budget exceeded. Pass next_cursor to continue.]";
 const ARTIFACT_UNAVAILABLE: &str =
     "[Page truncated. Could not retain full output. Pass next_cursor to continue.]";
+const ARTIFACT_BUDGET_NOTE: &str = "\n[Full output not retained: artifact byte budget exhausted.]";
+const ARTIFACT_IO_NOTE: &str = "\n[Full output not retained: could not store the artifact.]";
 
 enum PageMode<'a> {
     Paginated,
@@ -47,6 +51,25 @@ pub struct Page {
     pub overflow: Option<OverflowFile>,
 }
 
+/// Carry native stream boundaries through history and checkpoints without
+/// changing the Page constructor used by extensions and standalone callers.
+#[derive(Debug, Serialize)]
+pub(crate) struct ModelPage {
+    #[serde(flatten)]
+    pub(crate) page: Page,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream_offsets: Option<shell::StreamOffsets>,
+}
+
+impl From<Page> for ModelPage {
+    fn from(page: Page) -> Self {
+        Self {
+            page,
+            stream_offsets: None,
+        }
+    }
+}
+
 impl Page {
     /// Bound a tool response without a cursor that would repeat the action.
     /// Extensions should prefer the supplied `ToolOutput`, which reserves
@@ -66,6 +89,7 @@ impl Page {
             available: None,
             publication_failures: None,
             work_resources: None,
+            read_versions: None,
         }
         .one_shot(text, scope)
     }
@@ -75,9 +99,9 @@ impl Page {
             .get_ref()
             .is_some_and(|source| source.is::<ArtifactBudgetExceeded>())
         {
-            "\n[Full output not retained: artifact byte budget exhausted.]"
+            ARTIFACT_BUDGET_NOTE
         } else {
-            "\n[Full output not retained: could not store the artifact.]"
+            ARTIFACT_IO_NOTE
         };
         let end = preview_end(&self.text, MAX_LINES - 1, MAX_BYTES - note.len());
         self.text.truncate(end);
@@ -115,6 +139,7 @@ impl From<NamedTempFile> for OverflowFile {
 #[derive(Clone, Default)]
 pub struct ToolOutput {
     pub(super) work_resources: Option<Arc<super::WorkResources>>,
+    pub(super) read_versions: Option<Arc<super::mutation::ReadVersions>>,
     credential: Option<Arc<str>>,
     available: Option<Arc<AtomicUsize>>,
     publication_failures: Option<Arc<PublicationReportStore>>,
@@ -168,6 +193,13 @@ impl ToolOutput {
             available: Some(Arc::new(AtomicUsize::new(MAX_ARTIFACT_BYTES_PER_WORK))),
             publication_failures: Some(Arc::default()),
             work_resources: None,
+            read_versions: Some(Arc::default()),
+        }
+    }
+
+    pub(crate) fn begin_tool_batch(&self, previous_reads_visible: bool) {
+        if let Some(versions) = &self.read_versions {
+            versions.begin_batch(previous_reads_visible);
         }
     }
 

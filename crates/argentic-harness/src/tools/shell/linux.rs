@@ -174,8 +174,8 @@ fn run_inner<Guard>(
         .ok_or_else(|| io::Error::other("Missing Bubblewrap stderr pipe"))?;
     nonblocking(stdout.as_raw_fd())?;
     nonblocking(stderr.as_raw_fd())?;
-    let mut out = Capture::default();
-    let mut err = Capture::default();
+    let mut out = Capture::for_command(filesystem.check_ended.is_some());
+    let mut err = Capture::for_command(filesystem.check_ended.is_some());
     let mut next_budget_check = Instant::now() + STAGING_CHECK_INTERVAL;
     let interrupted = || cancel.is_cancelled() || Instant::now() >= deadline();
     let mut status = 'running: loop {

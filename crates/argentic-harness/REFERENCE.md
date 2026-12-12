@@ -269,8 +269,8 @@ provider requests remain. On the final turn or work request, Argentic requests
 steer, a pending plan, or `forceSubmissionOnCorrection: false` can leave tool
 choice automatic. The final request under a shared run cap also keeps automatic
 choice so a provider rejection cannot spend that last wire attempt on negotiation.
-Two identical tool exchanges trigger a reminder. A stand-alone textual call
-to a known tool triggers one reminder to use the provider's tool interface.
+A stand-alone textual call to a known tool triggers one reminder to use
+the provider's tool interface.
 Only structured provider tool calls go through dispatch.
 
 A response that ends at its output limit is dropped, including its tool
@@ -309,8 +309,20 @@ input tokens with a floor of 60 seconds for local and 15 seconds for hosted,
 subject to `maxTurnMs` and any remaining recovery deadline. A summary that
 exceeds its token allowance or output cap ends the work with `tokenLimit`
 and incurs the reported usage. If a summary is interrupted or truncated,
-the harness keeps the conversation when it fits. To fit the context window,
-it can trim complete exchanges and insert an omission notice.
+the harness keeps the conversation when it fits.
+
+When a context window is tight, Argentic can replace tool results in
+history with previews of up to 4 KiB each. Native pages and errors keep
+valid JSON, a marked gap between the beginning and end, and their metadata
+when it fits. For resource errors, a short summary keeps the diagnostic
+and code ahead of the optional resource settings. A retained `next_cursor`
+continues after the original page. To revisit omitted lines, request a
+smaller range with `offset` and `limit`. Both count lines, so neither
+can select the middle of a single oversized line.
+For a batch of parallel reads, Argentic tries successively smaller previews
+down to 512 bytes before removing a complete exchange. It drops the oldest
+eligible exchanges first and inserts an omission notice. The original tool
+events and retained artifacts are unchanged.
 If the remaining spend would require discarding more context, the work ends
 with `TokenLimit`.
 
@@ -347,10 +359,20 @@ generated text and provider replay. The filter removes leading blocks and
 closed inline blocks, including nested tags and mixed case. A leading tag
 or a closed block used as literal text can be removed along with its contents.
 
-Three consecutive tool turns with identical calls and results, or identical
-error batches, prompt the model to change its approach. Five identical
-call-and-result batches end the work with a tool-loop error. Submission
-corrections have their own budget.
+Two identical tool exchanges trigger a reminder to change approach.
+Three consecutive batches of identical calls or identical errors can also
+trigger a reminder. Five identical call-and-result batches end the work
+with `toolLoop`. Corrections returned by the submission controller have
+their own budget. A submission blocked by a pending plan still counts
+toward repetition because it never reaches that controller.
+
+The harness also recognizes cycles of two to four distinct batches of
+`read`, `list`, `glob`, `grep` and `skill`. The calls, normalized JSON
+arguments and results must repeat in order. For example, alternating
+unchanged reads of files A and B trigger one reminder after six turns and
+`toolLoop` after ten. An earlier error reminder counts toward that cycle.
+A changed result, a different kind of tool, a submission or an admitted
+steer breaks the cycle.
 
 ## Direct tools
 
@@ -451,6 +473,22 @@ Read calls can run in parallel up to `maxParallelReads` when no reviewer is atta
 Replies retain the provider's call order. Mutations, shell calls and submissions
 are barriers. An accepted submission ends work.
 
+If `write`, `edit` or `apply_patch` fails, the harness skips the next
+submission in that model reply and every call after it. The model can
+inspect the resulting files and correct the problem or report the blocker
+in a later turn. This uses the remaining work budget and consumes no AgSDL
+submission correction. Earlier successful changes stay in place. A repeated
+failed change still counts toward `toolLoop`. A successful change can
+share a reply with a submission.
+
+When the shell is available, the built-in coding prompt asks the model to
+run requested checks after the last relevant edit, then read the results
+before submitting in a later turn. The prompt recommends running a test
+command on its own. Piping it to an output filter can mask a test failure
+behind the filter's exit status. This advice does not enforce a test result.
+To require a successful command, use a qualified `completionCheck` in the
+work contract.
+
 All tools use admitted directory handles. They refuse parent components,
 absolute paths, symbolic links and private project metadata. File reads and
 mutations also refuse multiply linked files. Matching rules override the
@@ -465,6 +503,44 @@ match reports its line numbers. When exact matching finds nothing, a
 unique block of whole lines can match despite differences in edge spaces
 and tabs. Supply the intended indentation in `new_text`. Edits keep the
 file's line endings.
+
+After a successful text `read` in a work, `write` checks the version of
+that file before replacing it. If the file changed or disappeared, read it
+again and merge the new content in a later model turn. To intentionally
+recreate a removed file, use a patch with Add File. A re-read in the same
+model response as the overwrite cannot clear a conflict. Neither can a
+read-only child, a rejected cursor or an offset past the end of the file.
+If compaction replaces the read exchange with a summary or an omission
+notice before the next request, the read does not establish a new version.
+Retry it alone or in a smaller batch. Two different revisions read in one
+batch require a fresh read.
+
+The check is optimistic. It uses file identity, length, modification time
+and, on Unix, the change time. A change invisible to those fields can go
+undetected. A page establishes a version even if it shows only part of the
+file. Searches, shell commands and earlier works do not establish a version.
+Targeted edits and patches still match the current contents. After a move,
+the destination inherits the source's conflict, if any.
+
+Each work retains metadata for 1,024 recently tracked paths, plus up to
+16,384 fingerprints of evicted paths. Writing an evicted path requires a
+fresh read. A fingerprint collision can also require a read. If that set
+fills, the guard treats every untracked path as evicted. Until then, a
+write-only workflow can still replace files it has never read.
+
+An `apply_patch` update uses `@@` to separate hunks. To locate a hunk
+after a particular source line, write `@@ ` followed by that exact line,
+including its indentation. Consecutive anchors match in order. The anchors
+and the unchanged and removed lines of all hunks must have a single ordered
+placement in the original file. A pure insertion goes immediately after the
+last anchor or previous hunk, or at the start of the file. If a location
+is ambiguous, the error names the hunk and two candidate line numbers.
+Include more original context and retry the whole patch.
+
+An empty file has no lines to anchor on. To populate it, insert lines
+under a bare `@@` for a final newline. The legacy form with one bare
+`-` before the additions replaces the empty string without a final newline.
+
 Patch moves also require permission on the destination. Writes use per-file queues
 and atomic replacement. The Host revalidates every requested file action
 against the current policy after the tool acquires its locks, including
@@ -544,11 +620,21 @@ An effective `delegate` grant exposes `delegate({ "task": "…" })`. An `ask`
 goes through the configured reviewer. Each call starts one child conversation
 with the parent's provider and model, the supplied task and read-only access
 under the parent's effective policy. The child has no shell or network tools.
-It has up to eight turns within the parent's remaining turn and token budgets.
-The parent receives the child's final text or a tool error. If the child
-exhausts its budget, the parent stops before executing another call in the
-batch, including a submission. Stop cancels the child and the engine waits for
-its provider stream and tool workers before recording physical termination.
+The child has up to eight turns within the parent's remaining budget. The
+parent receives the child's final text or a tool error.
+
+When a submission is required, delegation leaves one turn and one provider
+attempt for the parent. The reservation counts against both the work and
+the shared run request limit. Reviews, retries and summaries respect it.
+If only the reservation remains, the child stops or the delegation is
+skipped before approval. The parent receives a reminder to submit. A parent
+that spends its final attempt on another tool gets no additional attempt.
+Unused reservations are released without a charge.
+
+Tokens are still shared. Exhausting them or failing a required usage check
+can stop the work before the parent submits. Stop cancels the child and the
+engine waits for its provider stream and tool workers before recording
+physical termination.
 
 ## Shell sandbox
 
@@ -1001,7 +1087,20 @@ be saved, including when the harness rejects a standalone file from
 to reserve space before writing. Put the action status at the start of the
 response so it survives truncation. One-shot previews omit the cursor because
 rerunning the action could repeat its effects. Read and scan budgets bound the
-work behind a preview. Shell output also has a capture cap.
+work behind a preview.
+
+The `shell` tool captures up to 256 KiB per stream. Beyond that limit it
+keeps the first and last 128 KiB and marks the gap. A long build log can
+therefore retain the final compiler diagnostic. The smaller model preview
+keeps the exit status and notices, then shares space between stdout and
+stderr. Each shortened stream shows its start and end. For shell previews
+over 256 bytes the model's JSON includes `stream_offsets`, the two UTF-8
+byte positions where stdout and stderr start in the screened `text`.
+Context compaction updates these positions, even when the command prints
+the same labels as the renderer. Older pages without offsets and very
+short summary inputs use one preview for the whole result. The artifact
+holds the screened capture, including any gap markers. A `completionCheck`
+keeps its separate prefix and combined-output rules.
 
 ## Mapping to AgentExecutor030
 

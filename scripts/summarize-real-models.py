@@ -8,6 +8,8 @@ import json
 from math import sqrt
 from pathlib import Path
 
+from real_model_usage import counter, request_usage
+
 
 def interval(accepted, total):
     proportion = accepted / total
@@ -16,6 +18,62 @@ def interval(accepted, total):
     center = (proportion + z * z / (2 * total)) / denominator
     radius = z * sqrt(proportion * (1 - proportion) / total + z * z / (4 * total * total)) / denominator
     return f"{accepted}/{total} [{100 * max(0, center - radius):.1f} %, {100 * min(1, center + radius):.1f} %]"
+
+
+def http_success(status):
+    return counter(status) and 200 <= status < 300
+
+
+def trial_usage(row):
+    """Prefer a full request trace. Older filtered runs may have only totals."""
+    statuses = row.get("http_statuses")
+    if "requests" in row:
+        requests = row["requests"]
+        usage = request_usage(requests)
+        if usage["turns"] == row.get("turns", usage["turns"]):
+            statuses = [r.get("status") for r in requests if r.get("counted", True)]
+            row = usage
+    turns = row.get("turns")
+    tokens = row.get("tokens") or {}
+    missing = row.get("incomplete_requests")
+    metered = successes = absent = None
+    if counter(turns):
+        if isinstance(statuses, list) and len(statuses) == turns:
+            successes = sum(map(http_success, statuses))
+            absent = statuses.count(None)
+        if all(counter(tokens.get(k)) for k in ("input", "output")) or not turns:
+            metered = turns
+        elif isinstance(missing, list) and 0 < len(missing) <= turns:
+            metered = turns - len(missing)
+    return {"turns": turns, "successes": successes, "absent": absent, "metered": metered,
+            "exact": tokens, "partial": row.get("observed_tokens") or {}}
+
+
+def usage_cells(attempts):
+    trials = [trial_usage(row) for row in attempts]
+
+    def count(key):
+        values = [trial[key] for trial in trials]
+        return sum(values) if all(map(counter, values)) else "—"
+
+    def total(key):
+        complete = True
+        values = []
+        for trial in trials:
+            if trial["turns"] == 0:
+                continue
+            value = trial["exact"].get(key)
+            if not counter(value):
+                complete = False
+                value = trial["partial"].get(key)
+            if counter(value):
+                values.append(value)
+        if not values:
+            return "—"
+        return ("" if complete else "≥ ") + str(sum(values))
+
+    return [count("turns"), count("successes"), count("absent"), count("metered"),
+            total("input"), total("output")]
 
 
 def display(models, responses, unconfirmed):
@@ -35,6 +93,15 @@ def display(models, responses, unconfirmed):
             detail = ", ".join(f"{key} {count}" for key, count in sorted(failures.items())) or "0"
             print(f"| {model} | {runner} | {success} | {checked} | {detail} |")
 
+    print("\n| Modèle | Harnais | Requêtes comptées | HTTP 2xx | Sans statut | Usage complet | Jetons d’entrée | Jetons de sortie |")
+    print("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |")
+    for model, runners in models.items():
+        for runner, attempts in runners.items():
+            usage = " | ".join(map(str, usage_cells(attempts.values())))
+            print(f"| {model} | {runner} | {usage} |")
+    print("\nLe signe ≥ indique un minimum observé. Un tiret indique une donnée indisponible.")
+    if not any(len(runners) > 1 for runners in models.values()):
+        return
     print("\nChaque cellule appariée donne les succès de A seul, de B seul et le nombre d’égalités.")
     for model, runners in models.items():
         for (name_a, a), (name_b, b) in combinations(runners.items(), 2):
@@ -104,7 +171,7 @@ def main():
                     parser.error(f"{path}: incompatible binary for {model} {runner}")
                 # Check the whole alias across retries, tasks, files and runners.
                 # Missing observations never remove failed attempts from the score.
-                replies = [turn for turn in row.get("requests", []) if 200 <= turn.get("status", 0) < 300]
+                replies = [turn for turn in row.get("requests", []) if http_success(turn.get("status"))]
                 complete = bool(replies)
                 for turn in replies:
                     label = turn.get("response_model")

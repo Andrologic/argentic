@@ -92,7 +92,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     if args.is_empty() || args.iter().any(|a| a == "--help") {
-        println!("argentic-host --data DIR --workspace DIR --source FILE_OR_PROJECT --policy FILE --approve-policy SHA256 --stop-on-exit [--resume-after-restart] [--codex] [--codex-auth-file FILE] [--argentic-config FILE]\nJSON-lines commands: preflight, start, runs, inspect, humans, answer, controlRun, deliver, stop, resolveStop, shutdown, quit.\n--schema prints the JSON-lines protocol schema.\n--codex opts into the Codex harness for preflight and start.\n--argentic-config FILE loads the Argentic provider configuration and opts into the Argentic harness for preflight and start.\n--codex-auth-file opts into native, memory-only reuse of an existing ChatGPT file session, without its configuration or refresh writes.\n--stop-on-exit consents to native Stop/drain of this process's runs on EOF, Ctrl-C, Unix SIGTERM or output disconnection.\n--resume-after-restart retains private checkpoints for continuous Argentic sessions and resumes eligible unfinished runs after an unexpected host exit.");
+        println!("argentic-host --data DIR --workspace DIR --source FILE_OR_PROJECT --policy FILE --approve-policy SHA256 --stop-on-exit [--resume-after-restart] [--codex] [--codex-auth-file FILE] [--argentic-config FILE]\nJSON-lines commands: preflight, start, runs, inspect, humans, answer, controlRun, deliver, stop, resolveStop, shutdown, quit.\n--version or -V prints the host, core and harness versions.\n--schema prints the JSON-lines protocol schema.\n--codex opts into the Codex harness for preflight and start.\n--argentic-config FILE loads the Argentic provider configuration and opts into the Argentic harness for preflight and start.\n--codex-auth-file opts into native, memory-only reuse of an existing ChatGPT file session, without its configuration or refresh writes.\n--stop-on-exit consents to native Stop/drain of this process's runs on EOF, Ctrl-C, Unix SIGTERM or output disconnection.\n--resume-after-restart retains private checkpoints for continuous Argentic sessions and resumes eligible unfinished runs after an unexpected host exit.");
         return Ok(());
     }
     let mut data = None;
@@ -445,6 +445,21 @@ fn signal_listener_error() -> Reply {
 }
 
 fn main() {
+    // Let installers identify a binary without opening a host or its file reader.
+    let mut args = std::env::args_os().skip(1);
+    if matches!(
+        args.next().as_deref().and_then(|s| s.to_str()),
+        Some("--version" | "-V")
+    ) && args.next().is_none()
+    {
+        println!(
+            "argentic-host {}\nargentic-core {}\nargentic-harness {}",
+            argentic_runtime::VERSION,
+            argentic_core::VERSION,
+            argentic_harness::VERSION,
+        );
+        return;
+    }
     match argentic_runtime::content_io::file_helper::initialize() {
         Ok(Some(code)) => std::process::exit(code),
         Ok(None) => (),

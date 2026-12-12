@@ -49,14 +49,39 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 const ADAPTER: &str = "argentic-chat-completions";
-const VERSION: &str = "0.1.0";
-const MODULE: &str = include_str!("../../../argentic-core/assets/harnesses/argentic/module.json");
+const VERSION: &str = argentic_harness::VERSION;
 
 pub struct ArgenticAdapter030(Arc<ArgenticConfig030>);
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_argentic_modules_support_the_linked_harness() {
+        let direct: Value = serde_json::from_str(argentic_harness::MODULE_JSON).unwrap();
+        let embedded: Value =
+            serde_json::from_str(argentic_core::harness_module("argentic").unwrap()).unwrap();
+        for field in ["name", "version", "contract", "harnessVersions"] {
+            assert_eq!(direct[field], embedded[field], "{field}");
+        }
+        assert_eq!(direct["name"], "argentic");
+        assert_eq!(direct["contract"], argentic_core::AGSDL_040);
+        semver::Version::parse(direct["version"].as_str().unwrap()).unwrap();
+        let version = semver::Version::parse(VERSION).unwrap();
+        let range = direct["harnessVersions"]
+            .as_str()
+            .unwrap()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(", ");
+        assert!(semver::VersionReq::parse(&range).unwrap().matches(&version));
+        // The adapter and the direct loop intentionally have different capabilities.
+        assert_ne!(
+            direct["properties"]["resources"],
+            embedded["properties"]["resources"]
+        );
+    }
 
     fn responses_config() -> Value {
         json!({"providers":{"local":{"protocol":"openai-responses",
@@ -238,7 +263,7 @@ impl HarnessAdapter030 for ArgenticAdapter030 {
     }
 
     fn module_json(&self) -> &str {
-        MODULE
+        argentic_core::harness_module(self.id()).expect("bundled Argentic module")
     }
 
     fn qualify_agent(&self, agent: &Value, pointer: &str) -> Result<()> {

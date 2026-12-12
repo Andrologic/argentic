@@ -26,11 +26,25 @@ pub fn is_json_media(media: &str) -> bool {
     media == "application/json" || media.ends_with("+json")
 }
 
+/// Version of the linked `argentic-core` crate.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 pub const AGSDL_030: &str = "agsdl-0.3.0";
 pub const AGSDL_040: &str = "agsdl-0.4.0";
 pub const AGSDL_050: &str = "agsdl-0.5.0";
 pub const RUN_INPUT_PROTOTYPE: &str = "agsdl-prototype-run-input";
 pub const SUPPORTED_CONTRACTS: &[&str] = &[AGSDL_030, AGSDL_040, AGSDL_050, RUN_INPUT_PROTOTYPE];
+
+/// Exact bundled schema for a published document edition. The experimental
+/// run-input contract is derived in memory and has no separate schema file.
+pub fn document_schema_json(contract: &str) -> Option<&'static str> {
+    match contract {
+        AGSDL_030 => Some(schema::DOCUMENT_SCHEMA_JSON),
+        AGSDL_040 => Some(schema::DOCUMENT_040_SCHEMA_JSON),
+        AGSDL_050 => Some(schema::RUN_INPUT_SCHEMA_JSON),
+        _ => None,
+    }
+}
 
 /// Contracts that use the 0.4 flow lifecycle and host rules.
 pub fn uses_040_flow(contract: &str) -> bool {

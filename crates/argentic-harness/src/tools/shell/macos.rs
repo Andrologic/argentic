@@ -292,7 +292,8 @@ fn execute(
         .ok_or_else(|| io::Error::other("Missing stderr pipe"))?;
     nonblocking(stdout.as_raw_fd())?;
     nonblocking(stderr.as_raw_fd())?;
-    let (mut out, mut err) = (Capture::default(), Capture::default());
+    let mut out = Capture::for_command(filesystem.check_ended.is_some());
+    let mut err = Capture::for_command(filesystem.check_ended.is_some());
     let base = Instant::now() + Duration::from_millis(timeout_ms);
     let deadline = || {
         if filesystem.check_ended.is_some() {

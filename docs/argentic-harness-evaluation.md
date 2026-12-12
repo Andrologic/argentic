@@ -1,11 +1,32 @@
 # Évaluation locale du harnais Argentic
 
+[Version 0.2.0 — essais hors ligne et campagne Qwen 4](#qualification-de-la-version-020)
+
 Sur Linux, avec Rust 1.97.1, GNU time et les dépendances Cargo en cache, lancer
 `RUSTUP_TOOLCHAIN=1.97.1 python3 scripts/evaluate-harness.py`. Le script
 compile hors ligne puis lance chaque scénario seul. Il mesure le temps du
 processus de test hors compilation et son pic de mémoire résidente. Les
 serveurs HTTP et MCP de ces scénarios écoutent uniquement sur la boucle
 locale. Les réponses et identifiants sont synthétiques.
+
+### Exercices de modification du code
+
+Avec Bubblewrap installé, la commande suivante isole les exercices de
+lecture, de modification et de délégation du corpus complet.
+
+```bash
+RUSTUP_TOOLCHAIN=1.97.1 python3 scripts/evaluate-harness.py --coding-only
+```
+
+Le relevé JSONL identifie la révision, l’état du dépôt et la suite choisie.
+Un filtre de test périmé ou l’absence de Bubblewrap provoque un échec.
+Les exercices vérifient les emplacements de patch, les modifications
+concurrentes, les cycles de lecture, la réservation d’une requête pour le
+parent et les deux flux d’une commande. Les lignes `coding context` donnent
+la taille du JSON conservé dans l’historique après compactage. Le scénario
+de lecture compare aussi cette taille à celle des six résultats initiaux
+et exige que chaque curseur reste identique. Ces octets excluent le reste
+de la requête et ne mesurent pas la consommation en jetons d’un modèle.
 
 ## Relevé de référence
 
@@ -130,6 +151,10 @@ Le relais réunit les champs `data` de chaque événement SSE avec un saut
 de ligne avant de décoder le JSON et de vérifier le plafond de sortie.
 En mode `passthrough`, il transmet ensuite les octets de l’événement avec
 leurs fins de ligne d’origine, après masquage de l’éventuel jeton d’accès.
+Une ligne vide terminée par un retour chariot (`CR`) suffit à clore un
+événement. Si ce caractère termine le dernier événement et tombe à la
+frontière entre deux fragments HTTP, le relais conserve le saut de ligne
+(`LF`) suivant s’il est déjà disponible. Il n’attend pas cet octet facultatif.
 Pour borner la mémoire du relais, un événement dépassant 8 Mio sur le fil,
 fins de ligne comprises, arrête l’essai avec le motif `sse_event_limit`.
 
@@ -177,6 +202,20 @@ une vérification partielle, choisir les cas avec `--case` ou ajouter
 `--allow-missing-tools`. Au moins un cas doit pouvoir s’exécuter.
 Cette option est réservée à `--check-fixtures`. Les campagnes réelles
 continuent de consigner chaque essai ignoré dans le JSONL.
+
+Pour conserver les mesures sans les échanges, ajouter `--metrics-only`
+à une commande de campagne. Les lignes d’essai gardent le verdict, le
+résultat du vérificateur, les observations de tests et, pour chaque
+requête, les durées, le statut HTTP et les compteurs disponibles. Une
+erreur fournisseur est indiquée par un booléen. La réponse finale,
+les arguments d’outils, les sorties des vérificateurs et le journal stderr
+sont exclus du JSONL. Les identifiants de modèles, y compris le nom
+déclaré par le serveur, et les métadonnées d’environnement restent visibles.
+Vérifier ces informations avant de diffuser un relevé.
+
+Le format détaillé reste celui par défaut. Il permet d’examiner les
+réponses en cas de désaccord avec le vérificateur. Les deux formats
+utilisent le même calcul de réussite et la même commande de synthèse.
 
 Avec `--argentic-host`, le banc lance aussi le vrai binaire contre des serveurs HTTP
 locaux simulant Chat Completions, Anthropic Messages et OpenAI Responses.
@@ -242,7 +281,7 @@ fournit pas pytest, le vérificateur peut utiliser la version du système.
 
 Le banc calcule les empreintes au démarrage. Avant et après chaque essai,
 il contrôle les métadonnées des installations déclarées, des binaires et des
-trois scripts mesurés. Une modification détectée ou un fichier devenu
+quatre scripts mesurés. Une modification détectée ou un fichier devenu
 inaccessible arrête la campagne avant l’écriture du résultat concerné.
 Les lignes précédentes restent disponibles. Conserver ce fichier et relancer
 la campagne dans un nouveau fichier après stabilisation des installations.
@@ -286,6 +325,22 @@ l’environnement déclaré, les réglages ou les empreintes des scripts
 diffèrent. Chaque harnais doit conserver la même empreinte de binaire.
 Si ces informations sont incomplètes, le script accepte un seul harnais
 par modèle dans un même relevé et refuse tout appariement pour ce modèle.
+
+Le tableau de consommation distingue les requêtes comptées (`turns`) des
+réponses HTTP 2xx et des requêtes dont les deux compteurs sont disponibles.
+Un essai réussi après un HTTP 503 conserve la tentative en échec. La
+colonne « Sans statut » compte les tentatives sans statut HTTP enregistré.
+Elle ne permet pas à elle seule d’attribuer un délai dépassé à la passerelle.
+
+Pour chaque sens, entrée ou sortie, `tokens` reste à `null` si une requête
+comptée n’a pas fourni son compteur. Dans ce cas, `observed_tokens` donne
+les sommes disponibles, avec `null` si aucune valeur n’a été observée.
+`incomplete_requests` indique les positions dans `requests` à partir de 1.
+Les requêtes avec `counted: false` ne contribuent ni aux sommes ni aux
+manques. Le résumé recalcule ces valeurs à partir des requêtes quand le
+relevé les conserve toutes. Pour les anciens relevés expurgés, il utilise
+les totaux disponibles par essai. Le signe ≥ indique un minimum observé.
+L’empreinte `usage_sha256` identifie le code de calcul du nouveau relevé.
 
 Le relais enregistre dans `requests[].response_model` le premier nom de
 modèle déclaré par une réponse HTTP 2xx hors trames d’erreur. Le résumé
@@ -1067,3 +1122,127 @@ cette révision ne mesurait pas encore les délais par requête.
 
 Pour recalculer les résultats, exécuter
 `python3 scripts/summarize-real-models.py docs/24f3e2d-chat.jsonl`.
+
+## Qualification de la version 0.2.0
+
+Le binaire testé est celui extrait de la distribution Linux ARM64, compilé
+en mode `release` à partir des trois paquets Cargo de la révision
+`a72a92217653ea6e96753d170fb08ac9437b7497`. L’arbre Git est
+`bf084b43bed34e068dc3b26a0091cf8fe858b05f`. Le SHA-256 de l’exécutable
+est `4c0cdc756e0d921c0e64494356b3804733f68ffc39f81686f48e06c8f7a1d0c9`.
+
+### Vérifications sans modèle réel
+
+Les [65 scénarios hors ligne](a72a922-hors-ligne.jsonl) ont réussi. Sur
+le cas de six lectures simultanées, le harnais a conservé les six curseurs
+de pagination en ramenant de 82 050 à 9 132 octets le JSON des résultats
+gardé dans l’historique. Dans une fenêtre de 8 192 jetons, l’aperçu du shell
+a conservé le début et la fin des deux flux dans 2 112 octets de JSON.
+Ces tailles concernent la représentation des outils. Le relevé retient
+les durées, les pics de mémoire et ces deux mesures de contexte.
+
+Les 203 exemples des 20 vérificateurs et les 64 rapports de politique
+étiquetés ont passé leurs contrôles. Le binaire livré a aussi été testé
+avec les relais HTTP simulés en Chat Completions, Anthropic Messages et
+OpenAI Responses.
+
+### Qwen 4 sur la passerelle locale
+
+Chaque série a utilisé les mêmes vingt tâches. La commande de démarrage du
+service local désignait `Qwen4-35B-A3B-NVFP4.basalt` avec DFlash2.
+Les réponses HTTP indiquaient l’alias `andrologic-chat` en Chat Completions.
+Les 63 contrôles effectués avant chaque série et après chaque essai ont
+retrouvé le même processus avec ces paramètres. L’identité du modèle
+repose sur cette observation locale. Les poids n’ont pas été hachés.
+
+Le contexte était de 32 768 jetons. Chaque essai disposait de 20 requêtes,
+de 4 096 jetons de sortie par réponse et de 180 secondes. La température
+demandée était nulle. Le banc a ajouté le numéro de série à la graine de
+base de 42, soit 43, 44 et 45. Les installations Rust et Python avec
+pytest étaient accessibles au harnais. Le relevé distingue leurs empreintes
+de celles des outils utilisés par les vérificateurs indépendants.
+
+**57 réussites complètes sur 60 essais, soit 95 %**. Les trois séries
+comptent respectivement 17, 20 et 20 réussites. Dix-sept tâches ont réussi
+trois fois et les trois autres deux fois. L’hôte a rendu 57 verdicts
+`succeeded`. Les vérificateurs indépendants ont accepté les 60 résultats.
+
+Au premier passage, `readme-from-code`, `large-tree` et
+`c-make-retry-delay` ont atteint leur délai de 180 secondes sans verdict
+final. Dans chaque cas, le dernier flux avait déjà transmis des données et
+les modifications constatées à l’expiration satisfaisaient le vérificateur.
+Les trois essais restent comptés en échec.
+
+Les 368 requêtes comptées ont reçu un HTTP 200. Le compteur final manque
+pour la dernière requête de chaque essai expiré. Les 365 autres donnent
+un minimum de 1 220 174 jetons d’entrée et 55 248 de sortie. Sur les
+60 essais, les médianes sont de 20,60 secondes et de 5,5 requêtes.
+
+Sur les six essais de `rust-workspace-integration` et de
+`python-package-discounts`, le banc n’a retrouvé aucun code de sortie
+associé à une commande de test reconnue dans l’historique transmis au
+modèle. Le succès des vérifications indépendantes ne permet donc pas
+d’affirmer que l’agent a lui-même exécuté les tests.
+
+Les tâches sont répétées sur une machine partagée. Les temps dépendent
+de sa charge et les essais ne constituent pas soixante tâches indépendantes.
+Les résultats s’appliquent à ce modèle et à ce protocole. Les campagnes
+antérieures conservent leurs verdicts.
+
+Le [relevé par essai](a72a922-chat.jsonl) a été produit avec `--metrics-only`.
+Il conserve les mesures et les verdicts, sans les réponses du modèle ni
+les arguments des outils. Le nom de la plateforme remplace le détail du
+système local. Le texte des soumissions ne peut donc pas être réévalué
+à partir de ce fichier.
+
+Pour recalculer le bilan depuis la racine du dépôt, lancez la commande
+suivante.
+
+```sh
+python3 scripts/summarize-real-models.py docs/a72a922-chat.jsonl
+```
+
+### Relance des trois essais expirés de la version 0.2.0
+
+Les [trois relances](a72a922-chat-relances.jsonl) ont abouti avec le même
+binaire, les mêmes outils, la même graine effective (43) et le même délai
+de 180 secondes **par tâche**. L’hôte a rendu `succeeded` et le vérificateur
+a accepté le résultat dans les trois cas. La campagne initiale reste à
+57/60. Les relances reprennent les identifiants de la première série et
+se calculent séparément.
+
+| Tâche | Durée initiale | Dont requêtes au modèle | Durée à la relance | Dont requêtes au modèle |
+|---|---:|---:|---:|---:|
+| `readme-from-code` | 180,36 s | 177,77 s (6) | 10,36 s | 9,95 s (6) |
+| `large-tree` | 180,22 s | 174,73 s (12) | 13,36 s | 12,79 s (8) |
+| `c-make-retry-delay` | 180,35 s | 171,89 s (17) | 10,52 s | 9,96 s (6) |
+
+Les nombres entre parenthèses indiquent le nombre de requêtes. Les
+35 requêtes initiales ont reçu un HTTP 200. Pour chaque tâche, le
+dernier flux avait déjà fourni des données quand le délai cumulé a expiré.
+Les requêtes du relais ont occupé 524,40 s sur 540,93 s au total, soit
+96,9 % du temps écoulé. La durée inclut la transmission des réponses.
+
+Le [relevé des débits](a72a922-chat-debits.csv) rapproche les compteurs
+d’entrée et de sortie du banc des générations terminées du service local.
+Chaque paire était unique dans la fenêtre de l’essai. Les trois derniers
+flux expirés, sans compteur final, sont exclus. Le débit médian annoncé
+par le service passe de 16,9 jetons/s sur 32 réponses à 114,3 jetons/s
+sur les 20 réponses des relances.
+
+Dans le CSV, `request` commence à 1. La colonne `active_samples` compte les
+observations où le serveur générait la réponse dans l’emplacement associé
+à cette requête. Le rapprochement utilise les heures de fin des réponses
+et exclut une marge de 250 ms à chaque extrémité. La colonne
+`overlapping_samples` compte les observations où le service générait aussi
+une autre réponse. Ce chevauchement apparaît sur 21 des 32 réponses
+initiales et sur aucune des 20 réponses des relances. Les réponses courtes
+peuvent échapper à l’échantillonnage.
+
+Ces observations suggèrent que la charge partagée a ralenti la génération.
+Le nombre de requêtes a également varié. Les mesures ne permettent pas
+d’isoler la part de chaque facteur.
+
+```sh
+python3 scripts/summarize-real-models.py docs/a72a922-chat-relances.jsonl
+```

@@ -822,7 +822,13 @@ Run this from the repository root to install the host into Cargo's bin directory
 
 ```sh
 cargo install --locked --path crates/argentic-runtime
+argentic-host --version
 ```
+
+Use `--version` or `-V` alone to print the versions of the host, linked
+core and linked harness, one per line. This works without a workspace,
+policy, provider configuration or database. The harness version is distinct
+from the version of its descriptive AgSDL module.
 
 For a debug build with the locked dependencies available locally:
 
@@ -1451,9 +1457,15 @@ promote the stale snapshot. Opening fails with `STORAGE` and that run keeps
 its previous owner. Pending human clock tickets are reconciled separately
 after the transfer.
 Each work must have ended before the next started. Only native approval waiters
-may still be active. The host checks the Argentic configuration and provider
-credential, then restores the latest conversation, remaining wire requests
-and cumulative charged tokens once. Older rows retain only evidence of continuity.
+may still be active. The host checks the captured Argentic harness version,
+configuration and provider credential, then restores the latest conversation,
+remaining wire requests and cumulative charged tokens once. Older rows retain
+only evidence of continuity.
+
+Finish active Argentic runs before replacing the harness. A version
+mismatch can interrupt recovery of a previously admitted work even when
+both versions fall within the module's supported range. Before upgrading,
+stop the host and back up its entire private data directory.
 
 Recovery interrupts the run if a checkpoint is missing, the latest budget is
 absent, or a run with several activations lacks the digest binding the latest

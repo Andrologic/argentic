@@ -2,7 +2,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 
 use serde_json::Value;
 
-use super::{Failure, Message, SUBMIT_RESULT};
+use super::{Failure, Message, ToolCall};
 
 const WARN_AT: u32 = 3;
 const WARN_EXCHANGE_AT: u32 = 2;
@@ -15,6 +15,7 @@ pub(super) struct Repetition {
     calls: Streak,
     exchanges: Streak,
     errors: Streak,
+    reads: ReadCycle,
 }
 
 #[derive(Default)]
@@ -35,22 +36,54 @@ impl Streak {
     }
 }
 
+#[derive(Default)]
+struct ReadCycle {
+    // Newest first. Keep only the call and full exchange fingerprints.
+    recent: [Option<(u64, u64)>; 4],
+    period: Streak,
+    since_warning: Option<u32>,
+}
+
+impl ReadCycle {
+    fn record(&mut self, calls: u64, exchange: u64, mut warn: bool) -> Result<bool, Failure> {
+        // Match only the nearest occurrence of these calls. A changing result
+        // must break the cycle even when it happens to match an older lap.
+        let current = Some((calls, exchange));
+        let period = self
+            .recent
+            .iter()
+            .position(|prior| prior.is_some_and(|(key, _)| key == calls))
+            .filter(|&index| index > 0 && self.recent[index] == current)
+            .map(|index| index as u32 + 1);
+        self.recent.rotate_right(1);
+        self.recent[0] = current;
+        let matches = self.period.record(period.map(u64::from));
+        self.since_warning = self.since_warning.map(|age| age.saturating_add(1));
+        if let Some(period) = period {
+            // The first lap establishes the pattern. Every further turn adds
+            // one match. An error streak may have warned within this sequence.
+            let turns = period + matches;
+            if turns >= STOP_AT * period {
+                return Err(Failure::ToolLoop);
+            }
+            warn |= turns == WARN_AT * period;
+            if self.since_warning.is_some_and(|age| age < turns) {
+                warn = false;
+            }
+        }
+        if warn {
+            self.since_warning = Some(0);
+        }
+        Ok(warn)
+    }
+}
+
 impl Repetition {
     pub(super) fn observe(
         &mut self,
-        response: &Message,
+        calls: &[ToolCall],
         results: &[Message],
     ) -> Result<bool, Failure> {
-        let Message::Assistant { calls, .. } = response else {
-            unreachable!("tool results follow an assistant message");
-        };
-        // The submission controller has its own correction budget and can
-        // accept a later submission even if the arguments have not changed.
-        if calls.iter().any(|call| call.name == SUBMIT_RESULT) {
-            *self = Self::default();
-            return Ok(false);
-        }
-
         let mut batch = DefaultHasher::new();
         for call in calls {
             call.name.hash(&mut batch);
@@ -62,13 +95,15 @@ impl Repetition {
                 Err(_) => call.arguments.hash(&mut batch),
             }
         }
-        let call_streak = self.calls.record(Some(batch.finish()));
+        let call_key = batch.finish();
+        let call_streak = self.calls.record(Some(call_key));
         for result in results {
             if let Message::Tool { content, .. } = result {
                 content.hash(&mut batch);
             }
         }
-        let exchange_streak = self.exchanges.record(Some(batch.finish()));
+        let exchange_key = batch.finish();
+        let exchange_streak = self.exchanges.record(Some(exchange_key));
 
         let mut failures = DefaultHasher::new();
         let all_failed = results.len() == calls.len()
@@ -100,11 +135,23 @@ impl Repetition {
             });
         let errors = self.errors.record(all_failed.then(|| failures.finish()));
         if exchange_streak >= STOP_AT {
-            Err(Failure::ToolLoop)
+            return Err(Failure::ToolLoop);
+        }
+        let warn = exchange_streak == WARN_EXCHANGE_AT
+            || (call_streak == WARN_AT && exchange_streak < WARN_EXCHANGE_AT)
+            || (errors == WARN_AT && exchange_streak < WARN_EXCHANGE_AT);
+        // An identical acknowledgement from a mutation or an external tool
+        // can still mean the work advanced. Only cycle through native reads.
+        if calls.iter().all(|call| {
+            matches!(
+                call.name.as_str(),
+                "read" | "list" | "glob" | "grep" | crate::tools::SKILL
+            )
+        }) {
+            self.reads.record(call_key, exchange_key, warn)
         } else {
-            Ok(exchange_streak == WARN_EXCHANGE_AT
-                || (call_streak == WARN_AT && exchange_streak < WARN_EXCHANGE_AT)
-                || (errors == WARN_AT && exchange_streak < WARN_EXCHANGE_AT))
+            self.reads = ReadCycle::default();
+            Ok(warn)
         }
     }
 }

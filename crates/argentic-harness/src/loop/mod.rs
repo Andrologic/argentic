@@ -555,6 +555,7 @@ impl Harness {
                     .min(mission_end),
                 mission: (mission_count > 0).then_some((mission_end - mission_count)..mission_end),
                 correction_start: None,
+                pending_read_exchange: None,
                 response_text_start: None,
                 pending_steer: VecDeque::new(),
                 host_steer_pending: false,
@@ -697,6 +698,9 @@ struct Budget {
     tokens: Option<u64>,
     require_reported_usage: bool,
     requests: Option<Arc<AtomicU32>>,
+    // The parent already owns its delivery. New deliveries for reviews and
+    // delegates must leave one work request until the parent's next turn.
+    submission_reserved: bool,
     wire_attempts: Arc<AtomicU32>,
     summary_allowance: Arc<AtomicU32>,
     charged_tokens: u64,
@@ -711,11 +715,13 @@ struct Budget {
 
 impl Budget {
     fn delivery(&self) -> DeliveryProgress {
-        DeliveryProgress::with_attempts(
+        let mut delivery = DeliveryProgress::with_attempts(
             self.requests.clone(),
             self.run_requests.clone(),
             self.wire_attempts.clone(),
-        )
+        );
+        delivery.preserve_parent_attempt = self.submission_reserved;
+        delivery
     }
 
     fn has_turn(&self) -> bool {
@@ -852,6 +858,12 @@ impl ReviewReservation {
     }
 }
 
+enum BatchOutcome {
+    Complete,
+    FileChangeFailed,
+    RevisePlan { remaining: usize },
+}
+
 // Plan context and steer are request-only until the provider accepts delivery.
 struct RequestMessages<'a> {
     messages: &'a mut Vec<Message>,
@@ -890,6 +902,9 @@ struct Instance<'a> {
     protected_prefix: usize,
     mission: Option<std::ops::Range<usize>>,
     correction_start: Option<usize>,
+    // Assistant position of the batch whose reads are awaiting delivery.
+    // A provider can reuse the same tool call ID in a later turn.
+    pending_read_exchange: Option<usize>,
     response_text_start: Option<usize>,
     pending_steer: VecDeque<Steer>,
     host_steer_pending: bool,
@@ -1003,6 +1018,15 @@ impl Instance<'_> {
         let messages = RequestMessages::new(owned.as_mut().unwrap_or(&mut work.messages));
         if let Some(plan) = &self.plan_context {
             messages.messages.push(Message::User(plan.clone()));
+        }
+        // Check at dispatch because retries and summaries spend requests
+        // within a single turn. Keep the reminder out of stored history.
+        if self.delivery.preserve_parent_attempt
+            && (turn == self.turn_limit || self.delivery.remaining_attempts() == 1)
+        {
+            messages
+                .messages
+                .push(Message::User(delegate::FINAL_TURN.into()));
         }
         self.active()?;
         let mut guard = None;
@@ -1296,18 +1320,25 @@ impl Instance<'_> {
         Ok(())
     }
 
-    async fn tool_batch<'a>(
+    async fn tool_batch(
         &mut self,
         turn: u32,
-        calls: &'a [ToolCall],
+        calls: &[ToolCall],
         refused: &HashSet<String>,
         work: &mut Work,
-    ) -> Result<Option<&'a [ToolCall]>, Failure> {
+    ) -> Result<BatchOutcome, Failure> {
         let parallelism = self.harness.settings.limit("maxParallelReads") as usize;
+        let mut outcome = BatchOutcome::Complete;
+        let mut failed = |call: &ToolCall| {
+            if crate::tools::file_mutation(&call.name) {
+                outcome = BatchOutcome::FileChangeFailed;
+            }
+        };
         let mut pending = calls;
         while !pending.is_empty() {
             self.check_review_budget()?;
             if refused.contains(&pending[0].id) {
+                failed(&pending[0]);
                 self.publish_tool(
                     turn,
                     &pending[0],
@@ -1337,7 +1368,9 @@ impl Instance<'_> {
                 self.publish_tool(turn, call, &result, &mut work.messages)
                     .await?;
                 if revise {
-                    return Ok(Some(pending));
+                    return Ok(BatchOutcome::RevisePlan {
+                        remaining: pending.len(),
+                    });
                 }
                 continue;
             }
@@ -1347,6 +1380,7 @@ impl Instance<'_> {
                     "read" | "list" | "glob" | "grep" | crate::tools::SKILL
                 )
             {
+                failed(call);
                 self.publish_tool(turn, call, PLAN_REQUIRED, &mut work.messages)
                     .await?;
                 continue;
@@ -1360,7 +1394,7 @@ impl Instance<'_> {
                     .instrument(tracing::info_span!("argentic.tool.delegate", turn))
                     .await
                 {
-                    Ok(page) => Ok(page),
+                    Ok(page) => Ok(page.into()),
                     Err(delegate::DelegateError::Tool(error)) => Err(error),
                     Err(delegate::DelegateError::Budget(error)) => return Err(error),
                 }]
@@ -1379,6 +1413,7 @@ impl Instance<'_> {
                             .instrument(tracing::info_span!("argentic.tool", turn))
                     })
                     .buffered(batch.len())
+                    .map(|result| result.map(Into::into))
                     .collect::<Vec<_>>()
                     .await
             } else {
@@ -1393,41 +1428,48 @@ impl Instance<'_> {
                 {
                     output = self.execute_tool(call).await;
                 }
-                let content = match output.and_then(|mut page| {
-                    if let Some(file) = self.output.accept(&mut page).map_err(|e| e.to_string())? {
+                let content = match output.and_then(|mut result| {
+                    if let Some(file) = self
+                        .output
+                        .accept(&mut result.page)
+                        .map_err(|e| e.to_string())?
+                    {
                         self.artifacts.push(Artifact {
                             turn,
                             call_id: call.id.clone(),
                             file,
                         });
                     }
-                    Ok(page)
+                    Ok(result)
                 }) {
                     Ok(page) => {
                         serde_json::to_string(&page).map_err(|e| Failure::Port(e.to_string()))?
                     }
-                    Err(error) => match crate::tools::ResourceError::from_message(&error) {
-                        Some(limit) => json!({
-                            "error":error,
-                            "code":limit.code(),
-                            "workResources":self.output.work_resource_limits()
-                        })
-                        .to_string(),
-                        None => json!({"error":error}).to_string(),
-                    },
+                    Err(error) => {
+                        failed(call);
+                        match crate::tools::ResourceError::from_message(&error) {
+                            Some(limit) => json!({
+                                "error":error,
+                                "code":limit.code(),
+                                "workResources":self.output.work_resource_limits()
+                            })
+                            .to_string(),
+                            None => json!({"error":error}).to_string(),
+                        }
+                    }
                 };
                 self.publish_tool(turn, call, &content, &mut work.messages)
                     .await?;
             }
             self.check_review_budget()?;
         }
-        Ok(None)
+        Ok(outcome)
     }
 
-    async fn execute_tool(&self, call: &ToolCall) -> Result<crate::tools::Page, String> {
+    async fn execute_tool(&self, call: &ToolCall) -> Result<crate::tools::ModelPage, String> {
         self.harness
             .registry
-            .execute(
+            .execute_for_turn(
                 call.clone(),
                 self.cancel.child_token(),
                 self.tracker,

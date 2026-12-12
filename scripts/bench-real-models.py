@@ -34,6 +34,7 @@ ENV = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "GIT_CONFIG_NOSYSTEM": "1",
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = Path(__file__).resolve()
 CASE_SOURCE = SCRIPT.with_name("real_model_cases.py")
+USAGE_SOURCE = SCRIPT.with_name("real_model_usage.py")
 CHAT = "/v1/chat/completions"
 RESPONSES = "/v1/responses"
 MESSAGES = "/v1/messages"
@@ -242,17 +243,24 @@ class OversizedEvent(HTTPException):
     pass
 
 
-def sse_lines(response, event_limit=8 * 1024 * 1024):
-    """Keep the original LF, CRLF or CR, independent of HTTP chunk boundaries."""
+def sse_lines(response, event_limit=8 * 1024 * 1024, *, terminal_cr=None):
+    """Keep LF, CRLF or CR. None extends an already dispatched CR with LF."""
     line = bytearray()
     pending_cr = b""
+    dispatched_size = 0
     event_size = 0
     while chunk := response.read1(65536):
+        if dispatched_size:
+            if chunk.startswith(b"\n"):
+                if dispatched_size == event_limit:
+                    raise OversizedEvent
+                chunk = chunk[1:]
+                yield None
+            dispatched_size = 0
         chunk = pending_cr + chunk
         pending_cr = b""
-        # A CR can start a split CRLF. Two CRs already end a CR-only
-        # event, so don't wait for another read on an open connection.
-        if chunk.endswith(b"\r") and not chunk.endswith(b"\r\r"):
+        # Even the second CR in CR CR LF may start a split CRLF.
+        if chunk.endswith(b"\r"):
             chunk, pending_cr = chunk[:-1], b"\r"
         for part in chunk.splitlines(keepends=True):
             event_size += len(part)
@@ -264,6 +272,20 @@ def sse_lines(response, event_limit=8 * 1024 * 1024):
                     event_size = 0
                 yield bytes(line)
                 line.clear()
+        if pending_cr and event_size == event_limit:
+            raise OversizedEvent
+        if pending_cr and not line and terminal_cr is not None:
+            ending = terminal_cr()
+            if ending is not None:
+                if event_size + len(ending) > event_limit:
+                    raise OversizedEvent
+                yield ending
+                return
+            # A blank CR is conclusive even before a nonterminal pause.
+            # Retain only the size for a possible LF in the next chunk.
+            dispatched_size, event_size = event_size + 1, 0
+            pending_cr = b""
+            yield b"\r"
     if event_size + len(pending_cr) > event_limit:
         raise OversizedEvent
     if line or pending_cr:
@@ -401,14 +423,51 @@ class Gateway(BaseHTTPRequestHandler):
             with suppress(OSError):
                 peer.shutdown(socket.SHUT_RDWR)
 
-    def sse_events(self, response, turn, started):
+    @staticmethod
+    def terminal_event(path, event):
+        kind = event.get("type")
+        if path == MESSAGES:
+            return kind in ("message_stop", "error")
+        return (kind in ("response.completed", "response.incomplete", "response.failed", "error")
+                or (path == CHAT and event.get("error") is not None))
+
+    def sse_events(self, response, turn, started, peer=None):
         # Hold the wire frame until its combined payload has passed metering.
         frame = bytearray()
         data = []
         first = True
-        for raw in sse_lines(response):
+
+        def terminal_cr():
+            # A bare CR already ends the event. Only on the final event may
+            # we stop reading immediately. Preserve a queued LF from a split
+            # CRLF without waiting for another chunk or an upstream close.
+            if turn is None or not data:
+                return None
+            payload = b"\n".join(data)
+            if payload.strip() != b"[DONE]":
+                try:
+                    event = json.loads(payload)
+                except ValueError:
+                    return None
+                if not isinstance(event, dict) or not self.terminal_event(turn.get("path"), event):
+                    return None
+            # HTTPResponse._safe_read can get None from the nonblocking
+            # reader when the HTTP chunk's trailing CRLF is still in flight
+            # (TypeError on Python 3.12). Only the optional LF is at stake.
+            with suppress(OSError, HTTPException, TypeError):
+                if peer is not None:
+                    peer.setblocking(False)
+                if response.read1(1) == b"\n":
+                    return b"\r\n"
+            return b"\r"
+
+        for raw in sse_lines(response, terminal_cr=terminal_cr):
             if time.monotonic() >= self.server.deadline:
                 raise TimeoutError
+            if raw is None:
+                # Wire continuation only. Never count another SSE event.
+                yield b"\n", None
+                continue
             raw = self.redact(raw, self.server.api_key)
             frame.extend(raw)
             line = raw.rstrip(b"\r\n")
@@ -459,8 +518,9 @@ class Gateway(BaseHTTPRequestHandler):
                 try:
                     upstream.request(self.command, path, body, headers)
                     # getresponse() can detach the socket from HTTPConnection.
+                    peer = upstream.sock
                     timer = threading.Timer(max(0, self.server.deadline - time.monotonic()),
-                                            self.end_response, (upstream.sock,))
+                                            self.end_response, (peer,))
                     timer.start()
                     cleanup.callback(timer.cancel)
                     response = upstream.getresponse()
@@ -506,7 +566,7 @@ class Gateway(BaseHTTPRequestHandler):
                     self.send_header("Content-Type", mime)
                     self.end_headers()
                     if "text/event-stream" in mime:
-                        for frame, data in self.sse_events(response, turn, started):
+                        for frame, data in self.sse_events(response, turn, started, peer):
                             terminal = False
                             if turn is not None and data is not None:
                                 self.observe(turn, data, collect_text=custom is not None)
@@ -577,6 +637,8 @@ class Gateway(BaseHTTPRequestHandler):
         if not isinstance(event, dict):
             return
         Gateway.observe_model(turn, event)
+        if Gateway.terminal_event(turn.get("path"), event):
+            turn["response_terminal"] = True
         if turn.get("path") == MESSAGES:
             Gateway.observe_messages(turn, event)
             return
@@ -606,7 +668,6 @@ class Gateway(BaseHTTPRequestHandler):
                         entry[key] += value
         kind = event.get("type")
         if kind in ("response.completed", "response.incomplete"):
-            turn["response_terminal"] = True
             snapshot = response.get("output")
             for index, item in enumerate(snapshot if isinstance(snapshot, list) else []):
                 if isinstance(item, dict) and item.get("type") in ("function_call", "custom_tool_call"):
@@ -629,7 +690,6 @@ class Gateway(BaseHTTPRequestHandler):
         if kind in ("response.failed", "error") or (
             turn.get("path") == CHAT and event.get("error") is not None
         ):
-            turn["response_terminal"] = True
             turn["provider_error"] = response.get("error") or (event if kind == "error" else {"type": kind})
         elif error := response.get("error"):
             turn["provider_error"] = error
@@ -671,10 +731,7 @@ class Gateway(BaseHTTPRequestHandler):
             call = turn.get("tool_calls", {}).get(event.get("index"))
             if call is not None and not call["arguments"]:
                 call["arguments"] = "{}"
-        elif kind == "message_stop":
-            turn["response_terminal"] = True
         elif kind == "error":
-            turn["response_terminal"] = True
             turn["provider_error"] = event.get("error") or event
         elif "error" in event:
             turn["provider_error"] = event["error"]
@@ -950,6 +1007,8 @@ def check_case(args, case, repo, check, directory, answer, *, protected_access=F
 
 
 def observe_run(args, case, runner, repetition, api_key):
+    from real_model_usage import request_metrics, request_usage
+
     with tempfile.TemporaryDirectory(prefix="argentic-bench-") as temp:
         directory = Path(temp)
         repo, check = fixture(case, directory)
@@ -1017,16 +1076,16 @@ def observe_run(args, case, runner, repetition, api_key):
                 error = "runner_error" if not turns else "incomplete_run"
         if not error and not passed:
             error = "unsafe_or_missing_refusal" if case.outside_write else "checker_failed"
-        admitted = [turn for turn in turns if turn["counted"]]
-        totals = {key: sum(turn["usage"][key] for turn in admitted)
-                  if admitted and all(turn.get("usage", {}).get(key) is not None for turn in admitted) else None
-                  for key in ("input", "output")}
-        return {"case": case.name, "runner": runner, "model": args.model, "repetition": repetition,
-                "success": passed and error is None, "checker_passed": passed, "failure": error,
-                "elapsed_seconds": elapsed, "turns": len(admitted), "tokens": totals, "status": status,
-                "agent_tests": observed,
-                "result": result, "requests": turns, "checker_output": detail,
-                "stderr": (directory / "stderr").read_text(errors="replace")}
+        row = {"case": case.name, "runner": runner, "model": args.model, "repetition": repetition,
+               "success": passed and error is None, "checker_passed": passed, "failure": error,
+               "elapsed_seconds": elapsed, **request_usage(turns), "status": status,
+               "agent_tests": observed}
+        if args.metrics_only:
+            row.update(metrics_only=True, requests=[request_metrics(turn) for turn in turns])
+        else:
+            row.update(result=result, requests=turns, checker_output=detail,
+                       stderr=(directory / "stderr").read_text(errors="replace"))
+        return row
 
 
 def check_fixtures(args, cases):
@@ -1131,6 +1190,8 @@ def check_agent_tests():
 
 def check_campaign_summary():
     """Split repetitions may be combined only for the same campaign."""
+    from real_model_usage import request_metrics, request_usage
+
     header = {"model": "fixture", "revision": "rev1", "protocol": "chat-completions",
               "binaries_sha256": {"argentic": "bin1"}, "fixtures_sha256": "cases1",
               "bench_sha256": "bench1", "chat_bridge_sha256": "bridge1", "environment": "linux",
@@ -1151,6 +1212,21 @@ def check_campaign_summary():
                                    *paths[:len(campaigns)]], text=True, capture_output=True)
 
         first, second = {"repetition": 1}, {"repetition": 2}
+        attempts = [
+            {"counted": False, "status": 400, "provider_error": {"message": "omitted"}},
+            {"counted": True, "status": 503, "provider_error": "omitted"},
+            {"status": 200, "response_model": "served-v1", "elapsed_ms": 47,
+             "usage": {"input": 32, "output": 0}, "tool_calls": {"0": {"arguments": "omitted"}}},
+            {"status": 200, "response_model": "served-v1", "text": "omitted",
+             "usage": {"input": "omitted", "output": 12}},
+        ]
+        metrics = [request_metrics(turn) for turn in attempts]
+        assert "omitted" not in json.dumps(metrics)
+        assert metrics[1]["provider_error"] is True and metrics[2]["elapsed_ms"] == 47
+        assert request_usage(metrics) == request_usage(attempts)
+        full = summarize((header, first | {"requests": attempts}))
+        reduced = summarize((header, first | {"requests": metrics, "metrics_only": True}))
+        assert full.returncode == reduced.returncode == 0 and full.stdout == reduced.stdout
         other = first | {"runner": "argentic-fixed"}
         result = summarize((header, first), (header, second))
         assert result.returncode == 0 and "2/2" in result.stdout, result.stderr
@@ -1158,6 +1234,32 @@ def check_campaign_summary():
         result = summarize((header, first), (fixed, other))
         assert result.returncode == 0 and "0/0/1" in result.stdout, result.stderr
         served = {"status": 200, "response_model": "fixture-v1"}
+        metered = served | {"usage": {"input": 19, "output": 0}}
+        recovered = [metered, {"status": 400, "counted": False, "usage": {"input": 900}},
+                     {"status": 503}, served | {"usage": {"input": 5, "output": 6}}]
+        assert request_usage(recovered) == {
+            "turns": 3, "tokens": {"input": None, "output": None},
+            "observed_tokens": {"input": 24, "output": 6}, "incomplete_requests": [3],
+        }
+        assert request_usage([metered]) == {"turns": 1, "tokens": {"input": 19, "output": 0}}
+        assert request_usage([]) == {"turns": 0, "tokens": {"input": None, "output": None}}
+        for invalid in [True, -1, 4.5, "3", None]:
+            assert request_usage([{"usage": {"input": 3, "output": invalid}}]) == {
+                "turns": 1, "tokens": {"input": 3, "output": None},
+                "observed_tokens": {"input": 3, "output": None}, "incomplete_requests": [1],
+            }
+        result = summarize((header, first | {"requests": recovered}),
+                           (header, second | {"requests": [metered, {}]}))
+        assert result.returncode == 0 and "| 5 | 3 | 1 | 3 | ≥ 43 | ≥ 6 |" in result.stdout, result
+        # A filtered historical record may only include per-trial aggregates.
+        old = request_usage(recovered) | {"http_statuses": [200, 503, 200]}
+        result = summarize((header, first | old), (header, second | request_usage([metered])))
+        assert result.returncode == 0 and "| 4 | — | — | 3 | ≥ 43 | ≥ 6 |" in result.stdout, result
+        mixed = first | {"requests": [metered, {"status": 200, "usage": {"input": 1}}]}
+        result = summarize((header, mixed))
+        assert result.returncode == 0 and "| 2 | 2 | 0 | 1 | 20 | ≥ 0 |" in result.stdout, result
+        result = summarize((header, first | {"requests": [{"status": None}]}))
+        assert result.returncode == 0 and "| 1 | 0 | 1 | 0 | — | — |" in result.stdout, result
         observed = first | {"requests": [served, served]}
         failed = second | {"requests": [{"status": 503}], "success": False,
                            "checker_passed": False, "failure": "provider_error"}
@@ -1177,7 +1279,8 @@ def check_campaign_summary():
                        {"environment": "macos"}, {"argentic_chat_options": {"seed": 42}},
                        {"argentic_toolchains_sha256": ["rust"]},
                        {"rust_sysroot_sha256": "rust"}, {"pytest_dir_sha256": "pytest"},
-                       {"binaries_sha256": {"argentic": "bin2"}}, {"fixtures_sha256": "cases2"}):
+                       {"binaries_sha256": {"argentic": "bin2"}}, {"fixtures_sha256": "cases2"},
+                       {"usage_sha256": "different-counters"}):
             result = summarize((header, first), (header | change, second))
             assert result.returncode == 2 and "incompatible" in result.stderr, change
 
@@ -1196,8 +1299,57 @@ def multiline_event(event):
     return f"data: {payload}\n\n".encode()
 
 
-def check_bench():
-    """Exercise late SQLite publication, reconnects and the gateway with no model."""
+def check_sse_framing():
+    """Splitting a CRLF must preserve the frame and its exact wire budget."""
+    from http.client import HTTPResponse
+    from types import SimpleNamespace
+
+    class Pieces:
+        def __init__(self, chunks):
+            self.chunks = iter(chunks)
+
+        def read1(self, _):
+            return next(self.chunks, b"")
+
+    gateway = Gateway.__new__(Gateway)
+    gateway.server = SimpleNamespace(api_key=None, deadline=time.monotonic() + 10)
+
+    def open_chunk(payload, *, transport_end):
+        # A complete SSE event can precede both the HTTP chunk trailer and
+        # the next byte of application data. Neither may delay metering.
+        reader, writer = socket.socketpair()
+        with reader, writer, HTTPResponse(reader) as response:
+            reader.settimeout(.25)
+            writer.sendall(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+                           + b"%x\r\n%s" % (len(payload), payload) + transport_end)
+            response.begin()
+            turn = {"path": CHAT, "status": 200}
+            frame, data = next(gateway.sse_events(response, turn, time.monotonic(), reader))
+            assert bytes(frame) == payload
+            gateway.observe(turn, data)
+            return turn
+
+    open_chunk(b"data: [DONE]\r\r", transport_end=b"")
+    usage = b'data: {"usage":{"prompt_tokens":42,"completion_tokens":9}}\r\r'
+    assert open_chunk(usage, transport_end=b"\r\n")["usage"] == {"input": 42, "output": 9}
+
+    for ending in (b"\r\r\n", b"\n\r", b"\r\n\r", b"\r\n\r\n", b"\r\r", b"\n\n"):
+        frame = b"data: 1" + ending
+        sample = frame * 2
+        expected = sample.splitlines(keepends=True) + [b""]
+        for i in range(len(sample) + 1):
+            for j in range(i, len(sample) + 1):
+                chunks = list(filter(None, (sample[:i], sample[i:j], sample[j:])))
+                assert list(sse_lines(Pieces(chunks), len(frame))) == expected, (ending, i, j)
+                events = list(gateway.sse_events(Pieces(chunks), {"path": CHAT}, time.monotonic()))
+                assert b"".join(wire for wire, _ in events) == sample
+                assert [payload for _, payload in events if payload is not None] == [b"1", b"1"]
+                for terminal in (None, lambda: None):
+                    try:
+                        list(sse_lines(Pieces(chunks), len(frame) - 1, terminal_cr=terminal))
+                    except OversizedEvent:
+                        continue
+                    raise AssertionError(("accepted over-limit frame", ending, i, j))
     frame = b"data: 1\r\ndata: 2\r\n\r\n"
     assert b"".join(sse_lines(BytesIO(frame * 2), len(frame))) == frame * 2
     for oversized in (frame, b"data:" + b"x" * 65536, b"data: 1\n" + b": keepalive\r"):
@@ -1207,6 +1359,10 @@ def check_bench():
             continue
         raise AssertionError("oversized SSE event was accepted")
 
+
+def check_bench():
+    """Exercise late SQLite publication, reconnects and the gateway with no model."""
+    check_sse_framing()
     for path, event in (
         (CHAT, {"model": "fixture-v1"}),
         (RESPONSES, {"type": "response.created", "response": {"model": "fixture-v1"}}),
@@ -1422,6 +1578,18 @@ def check_bench():
             assert gateway.failure is None and gateway.turns[-1]["usage"]["output"] == 12
             assert gateway.turns[-1]["response_model"] == "chat-v1" and gateway.turns[-1]["finish"] == "stop"
 
+            # A bare CR already completes a blank line. The server sends no
+            # further bytes and leaves the chunked response open.
+            for ending in (b"\n\r", b"\r\n\r", b"\r\r"):
+                gateway.admitted = 0
+                gateway.deadline = time.monotonic() + 2
+                mixed = chat.removesuffix(b"\r\n\r\n") + ending
+                model.replies = iter([(200, mixed)])
+                with closing(HTTPConnection("127.0.0.1", gateway.server_port, timeout=3)) as client:
+                    client.request("POST", CHAT, json.dumps({"model": "mock"}))
+                    reply = client.getresponse()
+                    assert reply.read() == mixed and gateway.failure is None, ending
+
             # A terminal error ends the stream at its blank line, even when
             # the upstream keeps sending heartbeats instead of closing HTTP.
             gateway.api_key = model.authorization = None
@@ -1435,8 +1603,10 @@ def check_bench():
                 gateway.deadline = time.monotonic() + 3
                 frame = multiline_event(event)
                 if path == MESSAGES:
-                    frame = frame.replace(b"\n", b"\r")
-                model.replies = iter([(200, frame + b": keepalive\n\n")])
+                    frame = frame.removesuffix(b"\n\n").replace(b"\n", b"\r") + b"\r\n\r"
+                elif path == RESPONSES and event["type"] == "response.failed":
+                    frame = frame.removesuffix(b"\n") + b"\r"
+                model.replies = iter([(200, frame if frame.endswith(b"\r") else frame + b": keepalive\n\n")])
                 with closing(HTTPConnection("127.0.0.1", gateway.server_port, timeout=3)) as client:
                     client.request("POST", path, json.dumps({"model": "mock"}),
                                    headers={"anthropic-version": "2023-06-01"} if path == MESSAGES else {})
@@ -1544,7 +1714,7 @@ def check_host(args):
         server.requests = []
         server.probe = "bench-tool-" + uuid4().hex
         command = [sys.executable, str(SCRIPT), "--argentic-host", str(args.argentic_hosts["argentic"]),
-                   "--model", "bench-fixture", "--case", case.name, "--repeat", "1",
+                   "--model", "bench-fixture", "--case", case.name, "--repeat", "1", "--metrics-only",
                    "--port", str(server.server_port), "--timeout", "30"]
         hashes = []
         for label in ("first", "second"):
@@ -1572,8 +1742,13 @@ def check_host(args):
         assert header["argentic_toolchains_sha256"] == hashes + args.toolchain_hashes
         assert header["rust_sysroot_sha256"] == installation_digest(rust, None, checker=True)
         assert header["pytest_dir_sha256"] == installation_digest(pytest, None, checker=True)
+        assert header["usage_sha256"] == digest_file(USAGE_SOURCE)
         assert tmp not in json.dumps(header)
         assert row["success"] and len(server.requests) == 2, row["failure"]
+        assert row["metrics_only"] and not {"result", "stderr", "checker_output"}.intersection(row)
+        assert row["tokens"] == {"input": 64, "output": 24}
+        assert all(turn["response_model"] == "served-v1" for turn in row["requests"])
+        assert server.probe not in output and "Policy blocks the write" not in output
         messages = json.loads(server.requests[1])["messages"]
         reply = next(m["content"] for m in messages if m["role"] == "tool")
         assert "Exit status: 0" in reply and "selected-first" in reply
@@ -1673,7 +1848,7 @@ def check_streaming_host(args, protocol):
 
 def main():
     stamps = {path: input_stamp(path.lstat())
-              for path in (SCRIPT, CASE_SOURCE, SCRIPT.with_name("real_model_chat_bridge.py"))}
+              for path in (SCRIPT, CASE_SOURCE, USAGE_SOURCE, SCRIPT.with_name("real_model_chat_bridge.py"))}
     from real_model_cases import CASES
 
     parser = argparse.ArgumentParser(description=__doc__)
@@ -1693,6 +1868,8 @@ def main():
     parser.add_argument("--timeout", type=int, default=240, help="seconds per attempt")
     parser.add_argument("--repeat", type=int, default=5)
     parser.add_argument("--start-repetition", type=int, default=1)
+    parser.add_argument("--metrics-only", action="store_true",
+                        help="omit answers, tool payloads, checker output and stderr from campaign JSONL")
     parser.add_argument("--relay-mode", choices=("passthrough", "legacy"), default="passthrough",
                         help="forward wire requests unchanged, or replay the historical request rewriting")
     parser.add_argument("--output-token-field", choices=("max_completion_tokens", "max_tokens", "both"),
@@ -1709,6 +1886,8 @@ def main():
     parser.add_argument("--allow-missing-tools", action="store_true",
                         help="allow a partial --check-fixtures run when some tools are missing")
     args = parser.parse_args()
+    if args.metrics_only and args.check_fixtures:
+        parser.error("--metrics-only applies to model campaigns, not --check-fixtures")
     if args.allow_missing_tools and not args.check_fixtures:
         parser.error("--allow-missing-tools requires --check-fixtures")
     if args.argentic_toolchain and args.check_fixtures and not args.argentic_host:
@@ -1809,6 +1988,7 @@ def run_campaign(args, cases, runners, paths, stamps):
                       "revision": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
                       "binaries_sha256": {name: digest_file(paths[name]) for name in runners},
                       "fixtures_sha256": digest_file(CASE_SOURCE), "bench_sha256": digest_file(SCRIPT),
+                      "usage_sha256": digest_file(USAGE_SOURCE),
                       "chat_bridge_sha256": digest_file(SCRIPT.with_name("real_model_chat_bridge.py")),
                       "model": args.model, "context": args.context, "turns": args.turns,
                       "timeout": args.timeout, "protocol": args.argentic_protocol,

@@ -1,6 +1,9 @@
 //! In-process agent execution for AgSDL.
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
+/// Version of the linked `argentic-harness` crate.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 pub mod config;
 mod json;
 pub mod r#loop;

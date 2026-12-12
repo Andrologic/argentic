@@ -10,12 +10,21 @@ Argentic valide et exécute des workflows [AgSDL](https://github.com/Andrologic/
 
 Le cœur prend en charge les éditions AgSDL 0.3.0, 0.4.0 et 0.5.0, ainsi que le prototype d’entrée de flow. Consultez le profil natif de l’hôte pour les capacités disponibles selon l’édition et le fournisseur. [Profil natif](crates/argentic-runtime/HOST.md#support-matrix)
 
+## Version 0.2.0
+
+Le cœur, le runtime et le harnais Rust passent ensemble en **0.2.0**.
+Les deux manifestes Argentic passent en **1.3.0** et décrivent les capacités
+de leur point d’entrée respectif. Les éditions AgSDL restent inchangées.
+Avant une mise à niveau, terminez les travaux en cours et sauvegardez les
+données privées de l’hôte à l’arrêt. [Changements et procédure de mise à niveau](docs/versions/0.2.0.md)
+
 ## Essayer l’hôte autonome
 
 Depuis la racine du dépôt, installez le binaire et ouvrez le scénario d’approbation fourni. Il fonctionne sans fournisseur de modèles.
 
 ```sh
 cargo install --locked --path crates/argentic-runtime
+argentic-host --version
 demo=$(mktemp -d)
 mkdir "$demo/workspace"
 fixtures="$PWD/crates/argentic-runtime/examples/fixtures"
@@ -38,7 +47,7 @@ Utilisez les identifiants renvoyés par `start` pour consulter ou traiter l’ap
 
 Ajoutez le runtime comme dépendance Cargo. Passez à `standalone::HostOptions::new` les chemins des données privées, de l’espace de travail, du document et de la politique, ainsi que le SHA-256 de la politique approuvée. Ouvrez l’hôte avec `Host::open_with_options`, puis appelez `preflight` et `start` avec l’entrée du workflow. Terminez par `shutdown` puis `close`. Une intégration qui gère déjà son propre stockage peut utiliser `Engine`. [Exemple Rust](crates/argentic-runtime/HOST.md#integrating-from-rust)
 
-Pour lancer un agent avec un modèle local ou hébergé, suivez le guide du harness. Les choix de configuration, le confinement des outils et les mesures d’évaluation sont documentés dans le dépôt. [Démarrage du harness](crates/argentic-harness/README.md) · [Documentation](docs/)
+Pour lancer un agent avec un modèle local ou hébergé, suivez le guide du harnais. Les choix de configuration, le confinement des outils et les mesures d’évaluation sont documentés dans le dépôt. [Démarrage du harnais](crates/argentic-harness/README.md) · [Documentation](docs/)
 
 ## Contribuer
 

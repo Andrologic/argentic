@@ -17,6 +17,30 @@ use tokio::{
     time::{sleep, timeout},
 };
 
+#[test]
+fn version_reports_the_linked_components_without_opening_a_host() {
+    let temp = tempfile::tempdir().unwrap();
+    for flag in ["--version", "-V"] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_argentic-host"))
+            .current_dir(temp.path())
+            .arg(flag)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert!(output.stderr.is_empty());
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!(
+                "argentic-host {}\nargentic-core {}\nargentic-harness {}\n",
+                env!("CARGO_PKG_VERSION"),
+                argentic_core::VERSION,
+                argentic_harness::VERSION
+            )
+        );
+    }
+    assert_eq!(temp.path().read_dir().unwrap().count(), 0);
+}
+
 struct Process {
     child: Child,
     input: ChildStdin,

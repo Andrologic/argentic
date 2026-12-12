@@ -2,7 +2,63 @@
 
 ## Unreleased
 
-- Embedded hosts can opt into [`Engine::recover_call_routes`](crates/argentic-runtime/HOST.md#recovering-an-entry-call-route-in-an-embedded-engine)
+## 0.2.0
+
+The three Rust crates ship together at 0.2.0. Both Argentic modules use
+version 1.3.0 and cover harness versions from 0.2.0 up to, but excluding,
+0.3.0. The supported AgSDL editions and storage schema are unchanged by
+this version bump. [Upgrade notes](docs/versions/0.2.0.md)
+
+### Engine and distribution
+
+- `argentic-host --version` and `-V` print the host, core and harness versions
+  without initializing a workspace. The adapter uses the linked harness
+  version for new evidence and checks it during recovery.
+- The runtime takes the bundled Argentic module and document schemas
+  directly from the core crate. Separately packaged sources no longer need
+  to share a checkout. The harness package includes its license and notice.
+- For an unknown document edition, validation now names the requested
+  edition and the contracts the reader can select.
+- The lockfiles use Serde 1.0.230 and, where needed, pin-project-lite 0.2.19.
+
+### Agent loop and tools
+
+- If a file mutation fails, Argentic defers any submission in the same
+  model reply. The model can review the failure, fix it or report the
+  blocker on a later turn within the existing budget.
+- Argentic checks whether a file changed after a native `read` before
+  replacing it with `write`. A conflict prompts the agent to read the
+  current version and merge the changes in a later turn.
+- When a result is required, Argentic keeps a turn and a provider request
+  for the parent while a read-only child works. They share the token budget.
+- Under context pressure Argentic shortens tool results inside their JSON
+  envelopes and preserves pagination cursors when they fit. Parallel reads
+  can share the remaining context without losing the entire batch.
+- Long Argentic shell logs keep the beginning and end of both stdout and
+  stderr within the existing capture and preview limits. Completion checks
+  retain their previous output order.
+- Argentic detects short cycles of unchanged file and skill reads. The
+  model gets a reminder after three cycles and the work ends with
+  `toolLoop` if it completes five.
+- Argentic `apply_patch` now honors exact `@@` source anchors. It rejects
+  missing or ambiguous locations before publishing any part of the patch.
+  Add context to patches that relied on the first of several matches.
+
+### Evaluation
+
+- The model benchmark can record metrics without retaining messages or
+  tool payloads. Its summary reports partial token usage as a lower bound
+  when any counted request lacks usage.
+- The relay recognizes mixed line endings even on an open event stream.
+  Policy checks handle qualified recipients and contradictory reports.
+  Historical verdicts have not been rescored.
+
+## Earlier development history
+
+These entries predate the coordinated 0.2.0 release. They describe the
+evolution of the host and harness, including intermediate storage formats.
+
+- Embedded hosts can opt into [`Engine::recover_call_routes`](crates/argentic-runtime/HOST.md#recovering-a-direct-call-route-in-an-embedded-engine)
   at exclusive startup. A linear sequence of direct Calls can continue its
   normal route without repeating any Call. The final Call may have a
   verified terminal receipt or a newly recorded HTTP MCP response bound
