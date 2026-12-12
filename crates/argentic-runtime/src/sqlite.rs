@@ -83,7 +83,7 @@ const CALL_RECOVERY_SCHEMA: &str = include_str!("../assets/schema/call_recovery.
 
 const STOP_RESOLUTIONS_SCHEMA: &str = include_str!("../assets/schema/stop_resolutions.sql");
 
-const ARGENTIC_USAGE_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS engine_argentic_usage (
+pub(crate) const ARGENTIC_USAGE_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS engine_argentic_usage (
     system_id TEXT NOT NULL,
     invocation_id TEXT NOT NULL,
     activation_id TEXT NOT NULL,

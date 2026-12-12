@@ -1791,7 +1791,10 @@ Each entry has `v: 1`, a `kind`, and a `usage` object.
 
 The journal stores counts and status fields. The host retains its rows with
 the work admissions in the database, with no automatic expiry. It queues
-entries in order. Each write has a three-second timeout. At normal work end
+up to 64 provider entries per attempt in order and reserves one additional
+slot for the final work total. A burst can leave gaps in the provider rows
+without displacing the total. The reservation only guarantees queue space.
+Each write has a three-second timeout. At normal work end
 the entire queue gets up to three seconds to drain alongside physical
 cleanup. Stop limits drainage to the earlier of the remaining cleanup
 deadline and one second from the start of the flush. If Stop arrives after
