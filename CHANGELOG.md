@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- If a file mutation fails, Argentic defers any submission in the same
+  model reply. The model can review the failure, fix it or report the
+  blocker on a later turn within the existing budget.
 - Argentic checks whether a file changed after a native `read` before
   replacing it with `write`. A conflict prompts the agent to read the
   current version and merge the changes in a later turn.

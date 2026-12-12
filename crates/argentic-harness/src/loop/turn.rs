@@ -5,9 +5,9 @@ use tokio::time::{self, Instant};
 use tracing::Instrument;
 
 use super::{
-    compaction, delegate, missing_submission_prompt, plan, Decision, Event, Failure, Finish,
-    Harness, Instance, Message, Outcome, PlanMode, Proposal, ProviderError, Response, ReviewBudget,
-    TurnAttempt, Work, CREDENTIAL_ARGUMENTS, PLAN_REQUIRED, SUBMIT_RESULT,
+    compaction, delegate, missing_submission_prompt, plan, BatchOutcome, Decision, Event, Failure,
+    Finish, Harness, Instance, Message, Outcome, PlanMode, Proposal, ProviderError, Response,
+    ReviewBudget, TurnAttempt, Work, CREDENTIAL_ARGUMENTS, PLAN_REQUIRED, SUBMIT_RESULT,
 };
 use crate::{
     providers::{ModelName, ToolDefinition, LM_STUDIO_ENGINE_INTERRUPTION},
@@ -131,7 +131,7 @@ impl<'a> TurnTools<'a> {
 struct Dispatched {
     accepted: Option<Value>,
     response_index: usize,
-    had_calls: bool,
+    attempted_calls: usize,
 }
 
 impl Instance<'_> {
@@ -234,11 +234,18 @@ impl Instance<'_> {
                 self.repetition = Default::default();
                 continue;
             }
-            if dispatched.had_calls {
-                let (response, results) = work.messages[dispatched.response_index..]
-                    .split_first()
-                    .ok_or_else(|| Failure::Port("Missing recorded tool exchange".into()))?;
-                if self.repetition.observe(response, results)? {
+            let attempted = dispatched.attempted_calls;
+            if attempted > 0 {
+                let [Message::Assistant { calls, .. }, results @ ..] =
+                    &work.messages[dispatched.response_index..]
+                else {
+                    return Err(Failure::Port("Missing recorded tool exchange".into()));
+                };
+                // A skipped submission must not reset the repetition guard.
+                if self
+                    .repetition
+                    .observe(&calls[..attempted], &results[..attempted])?
+                {
                     self.remind(
                         work,
                         if work.submission_required {
@@ -553,6 +560,7 @@ impl Instance<'_> {
 
         let response_index = work.messages.len() - 1;
         let mut pending = calls.as_slice();
+        let mut attempted_calls = calls.len();
         let mut accepted = None;
         while !pending.is_empty() {
             let read_count = pending
@@ -560,15 +568,29 @@ impl Instance<'_> {
                 .take_while(|call| call.name != SUBMIT_RESULT)
                 .count();
             let (reads, tail) = pending.split_at(read_count);
-            if let Some(skipped) = self.tool_batch(turn, reads, &refused, work).await? {
-                for call in skipped.iter().chain(tail) {
-                    self.publish_tool(
-                        turn,
-                        call,
-                        "Call not executed because the plan must be revised.",
-                        &mut work.messages,
-                    )
-                    .await?;
+            let batch = self.tool_batch(turn, reads, &refused, work).await?;
+            let stop = match batch {
+                BatchOutcome::RevisePlan { remaining } => Some((
+                    remaining + tail.len(),
+                    "Call not executed because the plan must be revised.",
+                )),
+                // The proposed result predates the failed change. Let the model
+                // see the error before the host considers any submission.
+                BatchOutcome::FileChangeFailed if !tail.is_empty() => Some((
+                    tail.len(),
+                    "Call not executed because a file change failed.",
+                )),
+                _ => None,
+            };
+            if let Some((skipped, reason)) = stop {
+                attempted_calls -= skipped;
+                for call in &calls[attempted_calls..] {
+                    self.publish_tool(turn, call, reason, &mut work.messages)
+                        .await?;
+                }
+                if matches!(batch, BatchOutcome::FileChangeFailed) {
+                    // This survives even if compaction omits the whole exchange.
+                    self.remind(work, "Result not submitted. A file change failed. Inspect the current files, correct the problem if permitted, or report the blocker when you submit.");
                 }
                 break;
             }
@@ -629,7 +651,7 @@ impl Instance<'_> {
         Ok(Dispatched {
             accepted,
             response_index,
-            had_calls: !calls.is_empty(),
+            attempted_calls,
         })
     }
 

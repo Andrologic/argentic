@@ -119,13 +119,7 @@ fn observe_batch(
             content: content.into(),
         });
     }
-    let exchange = Message::Assistant {
-        text: String::new(),
-        reasoning: String::new(),
-        calls,
-        replay: None,
-    };
-    repetition.observe(&exchange, &results)
+    repetition.observe(&calls, &results)
 }
 
 #[test]

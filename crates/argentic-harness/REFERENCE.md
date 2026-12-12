@@ -471,6 +471,20 @@ Read calls can run in parallel up to `maxParallelReads` when no reviewer is atta
 Replies retain the provider's call order. Mutations, shell calls and submissions
 are barriers. An accepted submission ends work.
 
+If `write`, `edit` or `apply_patch` fails, the harness skips the next
+submission in that model reply and every call after it. The model can
+inspect the resulting files and correct the problem or report the blocker
+in a later turn. This uses the remaining work budget and consumes no AgSDL
+submission correction. Earlier successful changes stay in place. A repeated
+failed change still counts toward `toolLoop`. A successful change can
+share a reply with a submission.
+
+When the shell is available, the built-in coding prompt asks the model to
+run requested checks after the last relevant edit and read the results before
+submitting in a later turn. This advice does not enforce a test result.
+To require a successful command, use a qualified `completionCheck` in the
+work contract.
+
 All tools use admitted directory handles. They refuse parent components,
 absolute paths, symbolic links and private project metadata. File reads and
 mutations also refuse multiply linked files. Matching rules override the

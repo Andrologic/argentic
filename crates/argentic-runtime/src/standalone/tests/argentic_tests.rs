@@ -3910,16 +3910,26 @@ async fn workspace_edits_and_denied_writes_go_through_the_host() {
     assert!(request.body["messages"]
         .to_string()
         .contains("Applied 1 file change"));
-    request.tool("write", json!({"path":"protected","content":"denied"}));
+    // Both calls were generated before the provider could see the refusal.
+    let batch = json!({"choices":[{"index":0,"delta":{"tool_calls":[
+        {"index":0,"id":"change","function":{"name":"write","arguments":r#"{"path":"protected","content":"denied"}"#}},
+        {"index":1,"id":"premature","function":{"name":"agsdl_submit_result","arguments":r#"{"results":{"report":{"body":"all written"}}}"#}}
+    ]},"finish_reason":"tool_calls"}]});
+    request.send(
+        StatusCode::OK,
+        format!("data: {batch}\n\ndata: [DONE]\n\n"),
+        "text/event-stream",
+    );
     let request = server.next().await;
-    assert!(request.body["messages"]
-        .to_string()
-        .contains("Write permission denied"));
+    let messages = request.body["messages"].to_string();
+    assert!(messages.contains("Write permission denied"));
+    assert!(messages.contains("Result not submitted"));
     request.tool(
         "agsdl_submit_result",
-        json!({"results":{"report":{"body":"done"}}}),
+        json!({"results":{"report":{"body":"memo changed, protected write refused"}}}),
     );
-    completed(&finish(&host, &run).await);
+    let output = completed(&finish(&host, &run).await);
+    assert!(output.to_string().contains("protected write refused"));
     assert_eq!(
         std::fs::read_to_string(f.workspace.join("memo.txt")).unwrap(),
         "after"

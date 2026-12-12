@@ -858,6 +858,12 @@ impl ReviewReservation {
     }
 }
 
+enum BatchOutcome {
+    Complete,
+    FileChangeFailed,
+    RevisePlan { remaining: usize },
+}
+
 // Plan context and steer are request-only until the provider accepts delivery.
 struct RequestMessages<'a> {
     messages: &'a mut Vec<Message>,
@@ -1314,18 +1320,25 @@ impl Instance<'_> {
         Ok(())
     }
 
-    async fn tool_batch<'a>(
+    async fn tool_batch(
         &mut self,
         turn: u32,
-        calls: &'a [ToolCall],
+        calls: &[ToolCall],
         refused: &HashSet<String>,
         work: &mut Work,
-    ) -> Result<Option<&'a [ToolCall]>, Failure> {
+    ) -> Result<BatchOutcome, Failure> {
         let parallelism = self.harness.settings.limit("maxParallelReads") as usize;
+        let mut outcome = BatchOutcome::Complete;
+        let mut failed = |call: &ToolCall| {
+            if crate::tools::file_mutation(&call.name) {
+                outcome = BatchOutcome::FileChangeFailed;
+            }
+        };
         let mut pending = calls;
         while !pending.is_empty() {
             self.check_review_budget()?;
             if refused.contains(&pending[0].id) {
+                failed(&pending[0]);
                 self.publish_tool(
                     turn,
                     &pending[0],
@@ -1355,7 +1368,9 @@ impl Instance<'_> {
                 self.publish_tool(turn, call, &result, &mut work.messages)
                     .await?;
                 if revise {
-                    return Ok(Some(pending));
+                    return Ok(BatchOutcome::RevisePlan {
+                        remaining: pending.len(),
+                    });
                 }
                 continue;
             }
@@ -1365,6 +1380,7 @@ impl Instance<'_> {
                     "read" | "list" | "glob" | "grep" | crate::tools::SKILL
                 )
             {
+                failed(call);
                 self.publish_tool(turn, call, PLAN_REQUIRED, &mut work.messages)
                     .await?;
                 continue;
@@ -1429,22 +1445,25 @@ impl Instance<'_> {
                     Ok(page) => {
                         serde_json::to_string(&page).map_err(|e| Failure::Port(e.to_string()))?
                     }
-                    Err(error) => match crate::tools::ResourceError::from_message(&error) {
-                        Some(limit) => json!({
-                            "error":error,
-                            "code":limit.code(),
-                            "workResources":self.output.work_resource_limits()
-                        })
-                        .to_string(),
-                        None => json!({"error":error}).to_string(),
-                    },
+                    Err(error) => {
+                        failed(call);
+                        match crate::tools::ResourceError::from_message(&error) {
+                            Some(limit) => json!({
+                                "error":error,
+                                "code":limit.code(),
+                                "workResources":self.output.work_resource_limits()
+                            })
+                            .to_string(),
+                            None => json!({"error":error}).to_string(),
+                        }
+                    }
                 };
                 self.publish_tool(turn, call, &content, &mut work.messages)
                     .await?;
             }
             self.check_review_budget()?;
         }
-        Ok(None)
+        Ok(outcome)
     }
 
     async fn execute_tool(&self, call: &ToolCall) -> Result<crate::tools::ModelPage, String> {

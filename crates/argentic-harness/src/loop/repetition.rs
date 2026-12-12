@@ -2,7 +2,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 
 use serde_json::Value;
 
-use super::{Failure, Message, SUBMIT_RESULT};
+use super::{Failure, Message, ToolCall, SUBMIT_RESULT};
 
 const WARN_AT: u32 = 3;
 const WARN_EXCHANGE_AT: u32 = 2;
@@ -81,12 +81,9 @@ impl ReadCycle {
 impl Repetition {
     pub(super) fn observe(
         &mut self,
-        response: &Message,
+        calls: &[ToolCall],
         results: &[Message],
     ) -> Result<bool, Failure> {
-        let Message::Assistant { calls, .. } = response else {
-            unreachable!("tool results follow an assistant message");
-        };
         // The submission controller has its own correction budget and can
         // accept a later submission even if the arguments have not changed.
         if calls.iter().any(|call| call.name == SUBMIT_RESULT) {

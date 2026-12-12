@@ -85,6 +85,7 @@ def measure_coding(runtime, engine, harness, workspace):
     ):
         measure(runtime, RUNTIME_TESTS + "delegation::" + case)
     measure(engine, "context_pressure_keeps_the_latest_parallel_reads_and_their_cursors")
+    measure(runtime, RUNTIME_TESTS + "workspace_edits_and_denied_writes_go_through_the_host")
     for case in (
         "r#loop::tests::cancelling_delegation_releases_the_parent_attempt_for_the_next_work",
         "r#loop::tests::read_cycle::alternating_read_cycle_warns_once_and_stops_before_the_turn_limit",

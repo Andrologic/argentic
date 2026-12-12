@@ -57,6 +57,11 @@ use crate::{
 
 pub const SKILL: &str = "skill";
 pub const SUBMIT_RESULT: &str = "agsdl_submit_result";
+
+pub(crate) fn file_mutation(name: &str) -> bool {
+    matches!(name, "write" | "edit" | "apply_patch")
+}
+
 const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SCAN_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ENTRIES: usize = 20_000;
@@ -889,7 +894,7 @@ impl Registry {
         if call.name == "shell" {
             return self.shell(call, cancel, tracker, output, settings).await;
         }
-        if matches!(call.name.as_str(), "write" | "edit" | "apply_patch") {
+        if file_mutation(&call.name) {
             return self
                 .mutate(call, cancel, tracker, output)
                 .await

@@ -660,16 +660,11 @@ fn repeated_calls_with_changing_results_can_keep_polling() {
     let mut repetition = repetition::Repetition::default();
     for step in 0..6 {
         let id = step.to_string();
-        let exchange = Message::Assistant {
-            text: String::new(),
-            reasoning: String::new(),
-            calls: vec![ToolCall {
-                id: id.clone(),
-                name: "status".into(),
-                arguments: "{}".into(),
-            }],
-            replay: None,
-        };
+        let exchange = [ToolCall {
+            id: id.clone(),
+            name: "status".into(),
+            arguments: "{}".into(),
+        }];
         let result = Message::Tool {
             call_id: id,
             content: format!("Progress {step}"),
