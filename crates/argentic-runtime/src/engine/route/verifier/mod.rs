@@ -335,7 +335,15 @@ pub(crate) async fn verify_call_source_tx(
         db, capture, owner, generation, &work,
     )
     .await
-    .map_err(|_| StoreError030::Authority)?
+    .map_err(|error| {
+        // The sealed reader has already erased the SQL cause. Preserve its
+        // storage classification so recovery can retry a failed read.
+        if error.code == "STORAGE" {
+            StoreError030::Sql(sqlx::Error::Io(std::io::Error::other(error)))
+        } else {
+            StoreError030::Authority
+        }
+    })?
     .ok_or(StoreError030::Authority)?;
     let result = receipt
         .work_result()

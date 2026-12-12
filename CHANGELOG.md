@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Embedded hosts can opt into [`Engine::recover_call_routes`](crates/argentic-runtime/HOST.md#recovering-an-entry-call-route-in-an-embedded-engine)
+  at exclusive startup. A completed entry Call with a verified terminal
+  receipt can continue its pending route without repeating the Call.
+  Active Calls still interrupt. The standalone host continues to reject
+  direct Call steps.
 - The runtime now owns the four low-level flow writes in `persistence::flow_store030`.
   Embedded hosts admit a Start through `persistence::start030::start` and attach
   the committed run through `StartSession::attach_committed_start`.

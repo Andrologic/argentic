@@ -808,14 +808,31 @@ async fn capture_tx<A: CallAuthority030>(
     identity: &FlowIdentity030,
 ) -> Result<StartCapture030> {
     authority.owner(db, identity).await.map_err(store_error)?;
+    owned_capture_tx(
+        db,
+        identity,
+        authority.owner_epoch(),
+        authority.generation(),
+        None,
+    )
+    .await
+}
+
+async fn owned_capture_tx(
+    db: &mut SqliteConnection,
+    identity: &FlowIdentity030,
+    epoch: &str,
+    generation: &str,
+    expected: Option<&StartCapture030>,
+) -> Result<StartCapture030> {
     let row = sqlx::query("SELECT capture_epoch,snapshot_id,owner_epoch,generation,status,capture_sha256 FROM engine_flow030_owners WHERE system_id=? AND invocation_id=?")
         .bind(&identity.system_start_id).bind(&identity.flow_invocation_id).fetch_optional(&mut *db).await?
         .ok_or_else(|| denied("Call native owner missing"))?;
     require(
         row.try_get::<&str, _>("capture_epoch")? == identity.epoch
             && row.try_get::<&str, _>("snapshot_id")? == identity.snapshot_id
-            && row.try_get::<&str, _>("owner_epoch")? == authority.owner_epoch()
-            && row.try_get::<&str, _>("generation")? == authority.generation()
+            && row.try_get::<&str, _>("owner_epoch")? == epoch
+            && row.try_get::<&str, _>("generation")? == generation
             && row.try_get::<&str, _>("status")? == "live",
         "Call owner was revoked or replaced",
     )?;
@@ -826,6 +843,12 @@ async fn capture_tx<A: CallAuthority030>(
     .bind(&identity.flow_invocation_id)
     .fetch_one(&mut *db)
     .await?;
+    if let Some(expected) = expected {
+        require(
+            raw == serde_json::to_string(expected)?,
+            "Call route capture differs",
+        )?;
+    }
     let capture: StartCapture030 = serde_json::from_str(&raw)?;
     require(
         capture.identity == *identity
@@ -1057,6 +1080,19 @@ pub(crate) async fn read_attempt_tx<A: CallAuthority030>(
     work: &WorkRef030,
 ) -> Result<Option<CallAttempt030>> {
     capture_tx(db, authority, id).await?;
+    let Some(attempt) = stored_attempt_tx(db, id, work).await? else {
+        return Ok(None);
+    };
+    verify_attempt_tx(db, authority, &attempt, AttemptCheck::Attribution).await?;
+    row_tx(db, &attempt).await?;
+    Ok(Some(attempt))
+}
+
+async fn stored_attempt_tx(
+    db: &mut SqliteConnection,
+    id: &FlowIdentity030,
+    work: &WorkRef030,
+) -> Result<Option<CallAttempt030>> {
     let raw: Option<String> = sqlx::query_scalar("SELECT attempt_json FROM engine_flow030_calls WHERE system_id=? AND invocation_id=? AND activation_id=?")
         .bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(&work.activation_id).fetch_optional(&mut *db).await?;
     let Some(raw) = raw else { return Ok(None) };
@@ -1065,8 +1101,6 @@ pub(crate) async fn read_attempt_tx<A: CallAuthority030>(
         attempt.identity == *id && attempt.work() == work,
         "Call readback targets a different visit",
     )?;
-    verify_attempt_tx(db, authority, &attempt, AttemptCheck::Attribution).await?;
-    row_tx(db, &attempt).await?;
     Ok(Some(attempt))
 }
 
@@ -1276,6 +1310,20 @@ pub(crate) async fn launch_tx<A: CallAuthority030>(
         row.try_get::<&str, _>("status")? == "prepared",
         "Call launch consumed or not prepared",
     )?;
+    verify_launch_handoff_tx(db, attempt).await?;
+    sqlx::query(
+        "UPDATE engine_flow030_calls SET status='launched' WHERE call_id=? AND status='prepared'",
+    )
+    .bind(&attempt.call_id)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+async fn verify_launch_handoff_tx(
+    db: &mut SqliteConnection,
+    attempt: &CallAttempt030,
+) -> Result<()> {
     let handoff = sqlx::query("SELECT h.receipt_json,h.owner_epoch,h.generation,o.status,o.settlement_json FROM engine_flow030_handoffs h JOIN engine_flow030_outbox o USING(system_id,invocation_id,effect_id) WHERE h.system_id=? AND h.invocation_id=? AND h.effect_id=?")
         .bind(&attempt.identity.system_start_id).bind(&attempt.identity.flow_invocation_id).bind(&attempt.effect.id)
         .fetch_optional(&mut *db).await?.ok_or_else(|| denied("Call has no native owned handoff"))?;
@@ -1298,14 +1346,7 @@ pub(crate) async fn launch_tx<A: CallAuthority030>(
                     attempt.identity.system_start_id, attempt.effect.id
                 ),
         "Call handoff attribution differs",
-    )?;
-    sqlx::query(
-        "UPDATE engine_flow030_calls SET status='launched' WHERE call_id=? AND status='prepared'",
     )
-    .bind(&attempt.call_id)
-    .execute(db)
-    .await?;
-    Ok(())
 }
 
 /// Hold native admission through the HTTP body handoff. Initialization can
@@ -2147,6 +2188,15 @@ pub(crate) async fn read_receipt_tx<A: CallAuthority030>(
     let Some(attempt) = read_attempt_tx(db, authority, id, work).await? else {
         return Ok(None);
     };
+    terminal_receipt_tx(db, attempt).await
+}
+
+async fn terminal_receipt_tx(
+    db: &mut SqliteConnection,
+    attempt: CallAttempt030,
+) -> Result<Option<CallReceipt030>> {
+    let id = attempt.identity();
+    let work = attempt.work();
     let row = row_tx(db, &attempt).await?;
     if row.try_get::<&str, _>("status")? != "terminal" {
         return Ok(None);
@@ -2242,80 +2292,83 @@ pub(crate) async fn read_route_receipt_tx(
     generation: &str,
     work: &WorkRef030,
 ) -> Result<Option<CallReceipt030>> {
-    struct Reader<'a> {
-        capture: &'a StartCapture030,
-        owner: &'a super::dto::EngineOwner,
-        generation: &'a str,
-        fence: crate::agsdl_host_calls030::CallCommitFence030,
-    }
-    impl flow_store030::Authority030 for Reader<'_> {
-        fn owner<'a>(
-            &'a self,
-            db: &'a mut SqliteConnection,
-            id: &'a FlowIdentity030,
-        ) -> flow_store030::CheckFuture<'a> {
-            Box::pin(async move {
-                if *id != self.capture.identity || self.owner.system_start_id != id.system_start_id
-                {
-                    return Err(StoreError030::Authority);
-                }
-                let raw: Option<String> = sqlx::query_scalar("SELECT capture_json FROM engine_start030_requests WHERE system_id=? AND invocation_id=?")
-                    .bind(&id.system_start_id).bind(&id.flow_invocation_id).fetch_optional(db).await?;
-                if raw.as_deref() != Some(serde_json::to_string(self.capture)?.as_str()) {
-                    return Err(StoreError030::Authority);
-                }
-                Ok(())
-            })
-        }
-        fn effect<'a>(
-            &'a self,
-            _: &'a mut SqliteConnection,
-            _: &'a FlowEffect030,
-        ) -> flow_store030::CheckFuture<'a> {
-            Box::pin(async { Err(StoreError030::Authority) })
-        }
-        fn settlement<'a>(
-            &'a self,
-            _: &'a mut SqliteConnection,
-            _: &'a FlowEffect030,
-            _: &'a Value,
-        ) -> flow_store030::CheckFuture<'a> {
-            Box::pin(async { Err(StoreError030::Authority) })
-        }
-        fn owner_epoch(&self) -> &str {
-            &self.owner.owner_epoch
-        }
-    }
-    impl CallAuthority030 for Reader<'_> {
-        fn generation(&self) -> &str {
-            self.generation
-        }
-        fn ensure_live(&self) -> Result<()> {
-            Ok(())
-        }
-        fn call_commits(&self) -> &crate::agsdl_host_calls030::CallCommitFence030 {
-            &self.fence
-        }
-        fn admission_lock(&self) -> std::sync::Arc<tokio::sync::Mutex<()>> {
-            unreachable!("SQL reader cannot acquire admission")
-        }
-        fn qualify_tx<'a>(
-            &'a self,
-            _: &'a mut SqliteConnection,
-            _: &'a StartCapture030,
-            _: &'a FlowEffect030,
-            _: &'a str,
-        ) -> flow_store030::CheckFuture<'a> {
-            Box::pin(async { Err(StoreError030::Authority) })
-        }
-    }
-    let reader = Reader {
-        capture,
-        owner,
-        generation,
-        fence: Default::default(),
+    let id = &capture.identity;
+    require(
+        owner.system_start_id == id.system_start_id,
+        "Call route owner differs",
+    )?;
+    owned_capture_tx(db, id, &owner.owner_epoch, generation, Some(capture)).await?;
+    let Some(attempt) = stored_attempt_tx(db, id, work).await? else {
+        return Ok(None);
     };
-    read_receipt_tx(db, &reader, &capture.identity, work).await
+    let historical = attempt.owner_epoch != owner.owner_epoch;
+    require(
+        if historical {
+            crate::engine::flow::recovery::previous_owner(
+                db,
+                id,
+                attempt.owner_epoch(),
+                Some(attempt.generation()),
+            )
+            .await?
+        } else {
+            attempt.generation == generation
+        },
+        "Call route generation differs",
+    )?;
+    let state = state_tx(db, id).await?;
+    verify_captured_start_tx(db, &attempt, capture, &state).await?;
+    let receipt = terminal_receipt_tx(db, attempt).await?;
+    if historical {
+        receipt
+            .as_ref()
+            .ok_or_else(|| denied("Historical Call is unfinished"))?
+            .verify_restart_tx(db, capture)
+            .await?;
+    }
+    Ok(receipt)
+}
+
+impl CallReceipt030 {
+    // This is read-only evidence for a completed route producer. It cannot
+    // manufacture a JoinedCall030 or authorize receive, finish or launch.
+    pub(crate) async fn verify_restart_tx(
+        &self,
+        db: &mut SqliteConnection,
+        capture: &StartCapture030,
+    ) -> Result<()> {
+        let attempt = &self.attempt;
+        require(
+            matches!(self.result, CallResult030::Completed { .. })
+                && matches!(&self.received.physical, CallPhysical030::Joined { receipt_id } if !receipt_id.is_empty()),
+            "Call has no joined result",
+        )?;
+        verify_launch_handoff_tx(db, attempt).await?;
+        let executor: Option<String> = sqlx::query_scalar(
+            "SELECT executor_json FROM engine_flow030_call_recovery r
+             WHERE call_id=? AND physical_end='transportJoined' AND executor_json IS NOT NULL
+             AND NOT EXISTS(SELECT 1 FROM engine_flow030_call_causes WHERE call_id=r.call_id)
+             AND NOT EXISTS(SELECT 1 FROM engine_flow030_call_diagnostics WHERE call_id=r.call_id)",
+        )
+        .bind(attempt.call_id())
+        .fetch_optional(db)
+        .await?;
+        let executor: Value =
+            serde_json::from_str(&executor.ok_or_else(|| denied("Missing clean Call end"))?)?;
+        let step = durable_json::value(attempt.declaration_json())?;
+        let document = durable_json::value(&capture.authored_source)?;
+        let identity = &executor["identity"];
+        let correlated = if is_remote_mcp_call(&document, &step) {
+            executor["kind"] == "mcpHttp"
+                && identity["server"] == step["mcp"]["server"]
+                // A direct HTTP Call creates its own Legacy session. The
+                // initialize request consumes ID 1, tools/call consumes ID 2.
+                && identity["requestId"] == format!("{}:2", attempt.call_id())
+        } else {
+            executor["kind"] == "localProcess" && identity["containmentId"] == attempt.call_id()
+        };
+        require(correlated, "Call transport identity differs")
+    }
 }
 
 /// N-HUMAN must use this in its own admission transaction before opening or
