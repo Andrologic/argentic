@@ -6,6 +6,7 @@ from contextlib import ExitStack, contextmanager, closing, suppress
 from hashlib import file_digest, sha256
 from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
 import fcntl
 import json
 import os
@@ -237,10 +238,15 @@ def observe_agent_tests(path, request, case, evidence):
         evidence["saw_failure"] |= code != 0 and failed
 
 
-def sse_lines(response):
+class OversizedEvent(HTTPException):
+    pass
+
+
+def sse_lines(response, event_limit=8 * 1024 * 1024):
     """Keep the original LF, CRLF or CR, independent of HTTP chunk boundaries."""
     line = bytearray()
     pending_cr = b""
+    event_size = 0
     while chunk := response.read1(65536):
         chunk = pending_cr + chunk
         pending_cr = b""
@@ -249,10 +255,17 @@ def sse_lines(response):
         if chunk.endswith(b"\r") and not chunk.endswith(b"\r\r"):
             chunk, pending_cr = chunk[:-1], b"\r"
         for part in chunk.splitlines(keepends=True):
+            event_size += len(part)
+            if event_size > event_limit:
+                raise OversizedEvent
             line.extend(part)
             if part.endswith((b"\r", b"\n")):
+                if line in (b"\r", b"\n", b"\r\n"):
+                    event_size = 0
                 yield bytes(line)
                 line.clear()
+    if event_size + len(pending_cr) > event_limit:
+        raise OversizedEvent
     if line or pending_cr:
         yield bytes(line) + pending_cr
     # The native harness also dispatches an unterminated event at EOF.
@@ -529,6 +542,9 @@ class Gateway(BaseHTTPRequestHandler):
                             if self.server.stopped.is_set():
                                 return
                         self.wfile.write(payload)
+                except OversizedEvent:
+                    self.stop_run("sse_event_limit")
+                    return
                 except (OSError, HTTPException):
                     return
                 return
@@ -1182,6 +1198,15 @@ def multiline_event(event):
 
 def check_bench():
     """Exercise late SQLite publication, reconnects and the gateway with no model."""
+    frame = b"data: 1\r\ndata: 2\r\n\r\n"
+    assert b"".join(sse_lines(BytesIO(frame * 2), len(frame))) == frame * 2
+    for oversized in (frame, b"data:" + b"x" * 65536, b"data: 1\n" + b": keepalive\r"):
+        try:
+            list(sse_lines(BytesIO(oversized), len(oversized) - 1))
+        except OversizedEvent:
+            continue
+        raise AssertionError("oversized SSE event was accepted")
+
     for path, event in (
         (CHAT, {"model": "fixture-v1"}),
         (RESPONSES, {"type": "response.created", "response": {"model": "fixture-v1"}}),
