@@ -224,17 +224,9 @@ fn node_detached_spawn() {
 }
 
 #[test]
+#[ignore = "requires Bubblewrap and distribution nodejs and npm packages, installed in Linux CI"]
 fn distro_node_and_npm_run_offline() {
-    if !Path::new("/usr/bin/node").is_file()
-        || !Path::new("/usr/bin/npm").is_file()
-        || !Path::new("/usr/share/nodejs/npm/bin/npm-cli.js").is_file()
-    {
-        eprintln!("Skipping system npm probe: distro Node and npm packages are absent");
-        return;
-    }
-    if !sandbox_available() {
-        return;
-    }
+    preflight(false).unwrap();
     let workspace = tempfile::tempdir().unwrap();
     fs::write(
         workspace.path().join("package.json"),
@@ -249,7 +241,7 @@ fn distro_node_and_npm_run_offline() {
     let output = run_with(
         workspace.path(),
         &Settings::default(),
-        "test ! -e /usr/share/doc && npm test --offline",
+        "test ! -e /usr/share/doc && test -f /usr/share/nodejs/npm/bin/npm-cli.js && /usr/bin/npm test --offline",
     );
     assert!(output.contains("system npm ready"), "{output}");
 }
