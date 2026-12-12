@@ -229,8 +229,10 @@ def observe_agent_tests(path, request, case, evidence):
             passed = "test respects_page_size ... ok" in lines
             failed = "test respects_page_size ... FAILED" in lines
         else:
-            passed = bool(re.search(r"(?m)^=*[ \t]*[1-9]\d* passed in \d+(?:\.\d+)?s[ \t]*=*$", output))
-            failed = bool(re.search(r"(?m)^=*[ \t]*[1-9]\d* failed(?:, \d+ passed)? in \d+(?:\.\d+)?s[ \t]*=*$", output))
+            counts = r"(?:, \d+ (?:skipped|deselected|xfailed|xpassed|warnings?))*"
+            end = counts + r" in \d+(?:\.\d+)?s[ \t]*=*$"
+            passed = bool(re.search(r"(?m)^=*[ \t]*[1-9]\d* passed" + end, output))
+            failed = bool(re.search(r"(?m)^=*[ \t]*[1-9]\d* failed(?:, \d+ passed)?" + end, output))
         evidence["saw_pass"] |= code == 0 and passed
         evidence["saw_failure"] |= code != 0 and failed
 
@@ -1015,6 +1017,17 @@ def check_agent_tests():
     result["content"] = json.dumps({"text": "Exit status: 0\nstdout:\n1 passed in 0.01s\nstderr:\n"})
     observe_agent_tests(MESSAGES, history, python, evidence)
     assert evidence == {"exit_codes": [0, 1], "saw_pass": True, "saw_failure": True}
+    for code, summary, passed, failed in (
+        (0, "1 passed, 1 warning", True, False),
+        (1, "2 failed, 4 passed, 2 warnings", False, True),
+        (0, "1 skipped, 1 warning", False, False),
+        (0, "0 passed, 2 warnings", False, False),
+        (0, "1 passed, 1 unrelated", False, False),
+    ):
+        evidence = agent_tests(python)
+        result["content"] = json.dumps({"text": f"Exit status: {code}\nstdout:\n{summary} in 0.02s\nstderr:\n"})
+        observe_agent_tests(MESSAGES, history, python, evidence)
+        assert evidence == {"exit_codes": [code], "saw_pass": passed, "saw_failure": failed}, summary
 
     function = {"name": "shell"}
     reply = {"role": "tool", "tool_call_id": "x", "content": success}
