@@ -309,8 +309,17 @@ input tokens with a floor of 60 seconds for local and 15 seconds for hosted,
 subject to `maxTurnMs` and any remaining recovery deadline. A summary that
 exceeds its token allowance or output cap ends the work with `tokenLimit`
 and incurs the reported usage. If a summary is interrupted or truncated,
-the harness keeps the conversation when it fits. To fit the context window,
-it can trim complete exchanges and insert an omission notice.
+the harness keeps the conversation when it fits.
+
+When a context window is tight, Argentic can replace tool results in
+history with previews of up to 4 KiB each. Native pages and errors keep
+valid JSON, a marked gap between the beginning and end, and their metadata
+when it fits. A retained `next_cursor` continues after the original page.
+Reread the page with a smaller limit or a new offset to recover the gap.
+For a batch of parallel reads, Argentic tries successively smaller previews
+down to 512 bytes before removing a complete exchange. It drops the oldest
+eligible exchanges first and inserts an omission notice. The original tool
+events and retained artifacts are unchanged.
 If the remaining spend would require discarding more context, the work ends
 with `TokenLimit`.
 

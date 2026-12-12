@@ -909,6 +909,30 @@ async fn midstream_context_recovery_charges_reported_usage() {
 }
 
 #[tokio::test]
+async fn context_pressure_preserves_a_recent_page_after_dropping_an_oversized_turn() {
+    let (_, script, harness) = fixture([vec![finish(Finish::Stop)]], json!({}));
+    let mut work = work(false);
+    work.messages.push(Message::Assistant {
+        text: "obsolete".repeat(5_000),
+        reasoning: String::new(),
+        calls: vec![],
+        replay: None,
+    });
+    let page = json!({"text":"x".repeat(3500), "next_cursor":"page-two"}).to_string();
+    add_tool_result(&mut work, "recent", page.clone());
+    let (_, inbox) = mpsc::channel(1);
+    let report = harness
+        .with_context_window(Some(8192))
+        .run(work, &(), inbox, CancellationToken::new())
+        .await;
+    assert!(report.outcome.is_ok(), "{:?}", report.outcome);
+    let requests = script.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(matches!(requests[0].messages.last(),
+        Some(Message::Tool { call_id, content }) if call_id == "recent" && content == &page));
+}
+
+#[tokio::test]
 async fn configured_context_window_recovers_from_local_overflow() {
     let (_, script, harness) = fixture([vec![finish(Finish::Stop)]], json!({}));
     let mut work = work(false);

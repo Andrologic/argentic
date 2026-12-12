@@ -591,6 +591,75 @@ async fn compaction_can_truncate_an_old_tool_result_without_a_summary_request() 
 }
 
 #[tokio::test]
+async fn context_pressure_keeps_the_latest_parallel_reads_and_their_cursors() {
+    let requests = Arc::new(Requests::default());
+    let mut reads: Vec<_> = (0..6)
+        .map(|index| {
+            call(
+                &format!("part-{index}"),
+                "read",
+                json!({"path":format!("{index}.txt"),"limit":2}),
+            )
+        })
+        .collect();
+    reads.push(end(Finish::ToolCalls));
+    let provider = Arc::new(RecordingProvider {
+        requests: requests.clone(),
+        provider: scripted(vec![
+            reads,
+            vec![submit("done", json!({"answer":42})), end(Finish::ToolCalls)],
+        ]),
+    });
+    let (dir, harness) = fixture_with_provider(provider, json!({}));
+    for index in 0..6 {
+        std::fs::write(
+            dir.path().join(format!("{index}.txt")),
+            format!(
+                "start-{index}\n{}end-{index}\nnext page\n",
+                "☕\t\"\\".repeat(1500)
+            ),
+        )
+        .unwrap();
+    }
+    let trace = Trace::default();
+    let (_, steer) = mpsc::channel(1);
+    let report = harness
+        .with_context_window(Some(8192))
+        .run(work(true), &trace, steer, CancellationToken::new())
+        .await;
+    assert!(report.outcome.is_ok(), "{:?}", report.outcome);
+    let requests = requests.0.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let history = &requests[1];
+    assert_eq!(history.len(), 8, "one mission, one batch and six results");
+    let Message::Assistant { calls, .. } = &history[1] else {
+        panic!("lost the read batch");
+    };
+    assert_eq!(calls.len(), 6);
+    let events = trace.0.lock().unwrap();
+    for (index, message) in history[2..].iter().enumerate() {
+        let Message::Tool { call_id, content } = message else {
+            panic!("lost a result");
+        };
+        assert_eq!(call_id, &calls[index].id);
+        assert!(content.len() < 4096);
+        let page: Value = serde_json::from_str(content).unwrap();
+        let text = page["text"].as_str().unwrap();
+        assert!(text.contains(&format!("start-{index}")));
+        assert!(text.contains("[truncated]"));
+        assert!(text.contains(&format!("end-{index}")));
+        let original: Value =
+            serde_json::from_str(events[index].split_once(' ').unwrap().1).unwrap();
+        assert!(original["next_cursor"].is_string());
+        assert_eq!(page["next_cursor"], original["next_cursor"]);
+    }
+    assert_eq!(
+        events[6],
+        "compacted 0 messages and truncated 6 tool results"
+    );
+}
+
+#[tokio::test]
 async fn compaction_leaves_pending_submission_feedback_in_the_next_request() {
     let requests = Arc::new(Requests::default());
     let provider = Arc::new(RecordingProvider {

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Under context pressure Argentic shortens tool results inside their JSON
+  envelopes and preserves pagination cursors when they fit. Parallel reads
+  can share the remaining context without losing the entire batch.
 - Long Argentic shell logs keep the beginning and end of both stdout and
   stderr within the existing capture and preview limits. Completion checks
   retain their previous output order.
