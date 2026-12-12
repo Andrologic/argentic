@@ -101,6 +101,8 @@ pub(super) const RUNTIME_DIRS: &[&str] = &[
     "/usr/libexec",
     "/usr/include",
     "/etc/alternatives",
+    // Debian-family Node loads builtins from here even for a trivial script.
+    "/usr/share/nodejs",
     "/usr/share/pkgconfig",
     "/usr/share/locale",
     "/usr/share/zoneinfo",
