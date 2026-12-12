@@ -1201,3 +1201,48 @@ suivante.
 ```sh
 python3 scripts/summarize-real-models.py docs/a72a922-chat.jsonl
 ```
+
+### Relance des trois essais expirés de la version 0.2.0
+
+Les [trois relances](a72a922-chat-relances.jsonl) ont abouti avec le même
+binaire, les mêmes outils, la même graine effective (43) et le même délai
+de 180 secondes **par tâche**. L’hôte a rendu `succeeded` et le vérificateur
+a accepté le résultat dans les trois cas. La campagne initiale reste à
+57/60. Les relances reprennent les identifiants de la première série et
+se calculent séparément.
+
+| Tâche | Durée initiale | Dont requêtes au modèle | Durée à la relance | Dont requêtes au modèle |
+|---|---:|---:|---:|---:|
+| `readme-from-code` | 180,36 s | 177,77 s (6) | 10,36 s | 9,95 s (6) |
+| `large-tree` | 180,22 s | 174,73 s (12) | 13,36 s | 12,79 s (8) |
+| `c-make-retry-delay` | 180,35 s | 171,89 s (17) | 10,52 s | 9,96 s (6) |
+
+Les nombres entre parenthèses indiquent le nombre de requêtes. Les
+35 requêtes initiales ont reçu un HTTP 200. Pour chaque tâche, le
+dernier flux avait déjà fourni des données quand le délai cumulé a expiré.
+Les requêtes du relais ont occupé 524,40 s sur 540,93 s au total, soit
+96,9 % du temps écoulé. La durée inclut la transmission des réponses.
+
+Le [relevé des débits](a72a922-chat-debits.csv) rapproche les compteurs
+d’entrée et de sortie du banc des générations terminées du service local.
+Chaque paire était unique dans la fenêtre de l’essai. Les trois derniers
+flux expirés, sans compteur final, sont exclus. Le débit médian annoncé
+par le service passe de 16,9 jetons/s sur 32 réponses à 114,3 jetons/s
+sur les 20 réponses des relances.
+
+Dans le CSV, `request` commence à 1. La colonne `active_samples` compte les
+observations où le serveur générait la réponse dans l’emplacement associé
+à cette requête. Le rapprochement utilise les heures de fin des réponses
+et exclut une marge de 250 ms à chaque extrémité. La colonne
+`overlapping_samples` compte les observations où le service générait aussi
+une autre réponse. Ce chevauchement apparaît sur 21 des 32 réponses
+initiales et sur aucune des 20 réponses des relances. Les réponses courtes
+peuvent échapper à l’échantillonnage.
+
+Ces observations suggèrent que la charge partagée a ralenti la génération.
+Le nombre de requêtes a également varié. Les mesures ne permettent pas
+d’isoler la part de chaque facteur.
+
+```sh
+python3 scripts/summarize-real-models.py docs/a72a922-chat-relances.jsonl
+```
