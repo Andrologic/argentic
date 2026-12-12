@@ -42,10 +42,8 @@ pub struct RuntimeProjectionContinuation030 {
     pub scope: RuntimeProjectionScope030,
     pub revision: String,
     pub offset: u32,
-    /// Binds an AgSDL 0.4 cursor to the external projection facts. Rust
-    /// struct literals must now provide this field. A 0.4 cursor issued
-    /// without it returns `CONFLICT`; request page one to get a new cursor.
-    /// AgSDL 0.3 cursor JSON remains compatible and omits this field.
+    /// Binds the cursor to external projection facts for AgSDL 0.4 and later
+    /// and for interrupted 0.3 runs. Restart at page one on `CONFLICT`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_version: Option<String>,
 }
@@ -273,7 +271,8 @@ pub(crate) async fn read(
             .flow030()
             .supervisor_registry()
             .mcp_termination_uncertain(&scope.system_start_id);
-    let mut snapshot_version = current
+    // Interruption is recorded outside the reducer, without changing its revision.
+    let mut snapshot_version = (current || interrupted)
         .then(|| snapshot_version(&handoffs, interrupted, revoked, mcp_uncertain))
         .transpose()?;
     if let Some(resolution) = &resolution {
@@ -299,11 +298,11 @@ pub(crate) async fn read(
         &plan,
         &serde_json::from_str(&capture.registry_json)?,
     )?;
+    if interrupted {
+        page.verdict = Some("interrupted".into());
+        page.stopping = false;
+    }
     if current {
-        if interrupted {
-            page.verdict = Some("interrupted".into());
-            page.stopping = false;
-        }
         page.stopping &= page.verdict.is_none() && resolution.is_none();
         page.stop_resolution = resolution.map(Box::new);
         page.paused = state.paused && page.verdict.is_none();
@@ -324,13 +323,13 @@ pub(crate) async fn read(
                 (id.clone(), status)
             })
             .collect();
-        page.termination_uncertain = (interrupted
-            || ((revoked || mcp_uncertain) && page.verdict.is_none()))
-            && state
-                .activations
-                .iter()
-                .any(|activation| activation.physical);
     }
+    page.termination_uncertain = (interrupted
+        || (current && (revoked || mcp_uncertain) && page.verdict.is_none()))
+        && state
+            .activations
+            .iter()
+            .any(|activation| activation.physical);
     Ok(page)
 }
 

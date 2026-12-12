@@ -4232,25 +4232,18 @@ mod tests {
             let runs = host.runs().await.unwrap();
             assert_eq!(runs.len(), 1);
             assert!(runs[0].interrupted);
-            if contract == argentic_core::AGSDL_040 {
-                let page = host
-                    .projection(
-                        api::RuntimeProjectionQuery030 {
-                            system_start_id: runs[0]
-                                .receipt
-                                .identity
-                                .system_start_id
-                                .as_str()
-                                .into(),
-                            source: host.source().await,
-                            snapshot_id: None,
-                        },
-                        None,
-                    )
-                    .await
-                    .unwrap();
-                assert_eq!(page.verdict.as_deref(), Some("interrupted"));
-            }
+            let page = host
+                .projection(
+                    api::RuntimeProjectionQuery030 {
+                        system_start_id: runs[0].receipt.identity.system_start_id.as_str().into(),
+                        source: host.source().await,
+                        snapshot_id: None,
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(page.verdict.as_deref(), Some("interrupted"));
             assert!(host.active_runs().await.unwrap().is_empty());
             assert_eq!(
                 host.start("before-crash".into(), entry(), false)
