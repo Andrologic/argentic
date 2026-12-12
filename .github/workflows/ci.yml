@@ -22,7 +22,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  # Keep each main integration run, even when several merges land in quick succession.
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name == 'push' && github.run_id || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -142,12 +143,20 @@ jobs:
           test "$(uname -m)" = arm64
           swiftc --version
 
-      - name: Install Bubblewrap and enable unprivileged user namespaces
+      - name: Install Linux sandbox dependencies and enable unprivileged user namespaces
         if: runner.os == 'Linux' && inputs.suite != 'reader'
         run: |
+          packages=()
           if ! command -v bwrap >/dev/null || ! command -v curl >/dev/null; then
+            packages+=(bubblewrap curl)
+          fi
+          # The sandbox uses the distribution's /usr tree, outside the runner's Node tool cache.
+          if [[ "${{ matrix.lane }}" == support ]]; then
+            packages+=(nodejs npm)
+          fi
+          if (( ${#packages[@]} )); then
             sudo apt-get update
-            sudo apt-get install -y bubblewrap curl
+            sudo apt-get install -y --no-install-recommends "${packages[@]}"
           fi
           if [[ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]]; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
@@ -181,7 +190,7 @@ jobs:
       - name: Probe Linux sandbox compatibility
         if: runner.os == 'Linux' && matrix.lane == 'support'
         working-directory: crates/argentic-harness
-        run: cargo test --locked --lib sandbox_compatibility -- --nocapture
+        run: cargo test --locked --lib sandbox_compatibility -- --include-ignored --nocapture
 
       - name: Test delegated per-work resource limits
         if: runner.os == 'Linux' && matrix.lane == 'support'
