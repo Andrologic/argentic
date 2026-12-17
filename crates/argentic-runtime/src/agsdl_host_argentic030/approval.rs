@@ -116,11 +116,12 @@ impl Authorizer for ToolApprovals {
         cancel: &CancellationToken,
     ) -> Result<Option<ApprovalSource>, String> {
         // Proxy connections run outside the agent task that owns reviewer
-        // journal events. The human broker owns the connection's approval.
+        // journal events. The human broker owns the connection's approval
+        // and can also handle a new live Ask when no reviewer was configured.
         let approvals = if matches!(action, Approval::Network(_)) {
             self.person.as_ref()
         } else {
-            self.approvals.as_ref()
+            self.approvals.as_ref().or(self.person.as_ref())
         };
         let Some(approvals) = approvals else {
             return Ok(None);

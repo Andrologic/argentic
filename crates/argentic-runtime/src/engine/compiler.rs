@@ -698,8 +698,17 @@ fn validate_result(
                     .collect();
                 let mut seen = std::collections::HashSet::new();
                 if compiled_agents.len() != observed_agents.len()
-                    || compiled_agents.len() != authored_agents.len()
                     || observed.len() != observed_agents.len()
+                    || (compiled_agents.len() != authored_agents.len()
+                        && (authored.get("flow").is_none()
+                            || plan["steps"].as_array().is_none_or(|steps| {
+                                steps.iter().any(|step| {
+                                    step["type"] == "agent"
+                                        && step["agent"]
+                                            .as_str()
+                                            .is_none_or(|name| !observed.contains_key(name))
+                                })
+                            })))
                     || compiled_agents.iter().any(|agent| {
                         let Some(name) = agent
                             .get("agentName")
@@ -794,6 +803,68 @@ mod tests {
     fn result(job: &HostCompileJob) -> String {
         serde_json::json!({"runtime":{"registryVersion":"registry","source":job.source,"supported":false},"compiledPlanJson":null}).to_string()
     }
+    #[tokio::test]
+    async fn compiler_requires_observations_only_for_agents_a_flow_can_start() {
+        use serde_json::json;
+
+        let mut document = json!({
+            "contract":"agsdl-0.4.0", "id":"fixture",
+            "agents":{
+                "worker":{"harness":"codex","permissions":"read-only"},
+                "unused":{"harness":"argentic","permissions":"read-only"}
+            },
+            "flow":{"entry":"run","steps":{"run":{"type":"agent","agent":"worker","prompt":"Go."}}}
+        });
+        let compile = |document: Value| async move {
+            let raw = document.to_string();
+            let mut source = source();
+            source.source_sha256 = format!("{:x}", Sha256::digest(raw.as_bytes()));
+            let tmp = tempfile::tempdir().unwrap();
+            let scope = json!({"root":tmp.path(),"rootIdentity":"synthetic:root",
+                "projectId":source.owner.project_id,"sourceOwner":source.owner});
+            let (codex, agents) = crate::capture::codex_registry(
+                &document,
+                &source.source_sha256,
+                &scope,
+                &crate::api::synthetic_codex_observation(),
+            )
+            .unwrap();
+            let registry = json!({
+                "format":"macro-agsdl-registry/030","version":"fixture",
+                "modules":[
+                    {"harness":"codex","moduleJson":crate::api::codex_module()},
+                    {"harness":"argentic","moduleJson":argentic_core::harness_module("argentic").unwrap()}
+                ],
+                "harnesses":[codex],"agents":agents,"hostCapabilities":[],
+                "startEntry":if document.get("flow").is_some() { json!({"deliveryId":"entry","messageJson":"{}"}) } else { Value::Null }
+            });
+            crate::Engine::new()
+                .compile_document_json(source, raw, registry.to_string())
+                .await
+                .unwrap()
+                .report
+        };
+        let report = compile(document.clone()).await;
+        assert!(report.runtime.supported, "{:?}", report.runtime.diagnostics);
+        let plan = report.plan.unwrap();
+        assert_eq!(plan.agents.len(), 1);
+        assert_eq!(plan.agents[0].observation.agent_name, "worker");
+        assert!(plan.document_json.as_str().contains("unused"));
+
+        document["flow"]["steps"]["run"]["agent"] = json!("unused");
+        let report = compile(document.clone()).await;
+        assert!(!report.runtime.supported);
+        assert!(report
+            .runtime
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.pointer.as_deref() == Some("/agents/unused")));
+
+        document.as_object_mut().unwrap().remove("flow");
+        let report = compile(document).await;
+        assert!(!report.runtime.supported);
+    }
+
     #[tokio::test]
     async fn compiled_030_plan_keeps_source_profile_and_native_observations_bound_to_ticket() {
         let authored = r#"{"contract":"agsdl-0.3.0","id":"fixture","n":9007199254740993,"agents":{"worker":{}}}"#;

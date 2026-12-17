@@ -3790,4 +3790,20 @@ async fn follow_up_reopening_does_not_repeat_a_returned_mcp_call() {
 }
 
 #[cfg(unix)]
+struct NoAgentActions;
+#[cfg(unix)]
+impl crate::host::ActionPolicySource for NoAgentActions {
+    fn lock_current<'a>(
+        &'a self,
+        _: &'a StartCapture030,
+        _: &'a Value,
+    ) -> crate::host::PolicyFuture<'a, crate::host::ActionPolicyLease> {
+        panic!("this run has no agent")
+    }
+}
+
+#[cfg(unix)]
 mod restart_reconciliation;
+
+#[cfg(unix)]
+mod private_mcp;

@@ -163,6 +163,18 @@ pub(crate) async fn recovered_call_end(
         };
         require(correlated, "Invalid retained Call executor identity")?;
     }
+    // Read-only replay also opens pre-017 journals without migrating them.
+    if crate::engine::mcp_private::journal_installed(db).await?
+        && sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM engine_flow030_private_mcp
+             WHERE call_id=? AND (intent_ms IS NULL OR result IS NOT NULL))",
+        )
+        .bind(&call_id)
+        .fetch_one(&mut *db)
+        .await?
+    {
+        return Ok(Some(call_id));
+    }
     match row.try_get::<Option<&str>, _>("physical_end")? {
         Some("transportJoined" | "linuxReaper") => return Ok(Some(call_id)),
         None => (),
@@ -1623,6 +1635,20 @@ async fn validate_result_tx(
             && (matches!(result, CallResult030::Failed { code } if code == "TIMEOUT")
                 || result == &clock_failure(attempt)?)
         {
+            return Ok(());
+        }
+    }
+    if matches!((result, &received.end), (CallResult030::Failed { code }, CallEnd030::TimedOut) if code == "TIMEOUT")
+        && durable_json::value(attempt.declaration_json())?["mcp"]["requestSecret"] == true
+    {
+        let prompt_expired: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM engine_flow030_private_mcp
+             WHERE call_id=? AND prompt_state='expired' AND intent_ms IS NULL)",
+        )
+        .bind(attempt.call_id())
+        .fetch_one(db)
+        .await?;
+        if prompt_expired {
             return Ok(());
         }
     }

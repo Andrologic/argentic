@@ -780,14 +780,8 @@ pub(crate) async fn prepare_effective_agent_work030(
     let requested_policy =
         crate::permissions::normalize_requested(requested.requested().clone(), context.clone())
             .map_err(|_| failure("PERMISSION", "agent", "Agent policy cannot be normalized"))?;
-    let host_policy = crate::permissions::normalize_requested(host_permissions, context)
+    let host_policy = crate::permissions::normalize_requested(host_permissions, context.clone())
         .map_err(|_| failure("PERMISSION", "policy", "Host policy cannot be normalized"))?;
-    let policy = crate::permissions::EffectivePolicy::new(
-        requested_policy,
-        host_policy.clone(),
-        host_policy,
-    );
-
     let leases = PolicyLeases030::acquire(manager, &capture.source.owner.project_id).await?;
     if leases.ceiling_fingerprint() != host_fingerprint {
         return Err(failure(
@@ -802,6 +796,23 @@ pub(crate) async fn prepare_effective_agent_work030(
     {
         return Err(failure("CORRELATION", "agent", "Agent permissions changed"));
     }
+    let project_policy = if work.agent_harness == "argentic" {
+        crate::permissions::normalize_requested(
+            work.leases.project.agsdl_host_permissions.clone(),
+            context,
+        )
+        .map_err(|_| {
+            failure(
+                "PERMISSION",
+                "policy",
+                "Project policy cannot be normalized",
+            )
+        })?
+    } else {
+        host_policy.clone()
+    };
+    let policy =
+        crate::permissions::EffectivePolicy::new(requested_policy, host_policy, project_policy);
     Ok(PreparedEffectiveAgentWork030 {
         work,
         policy,

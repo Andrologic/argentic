@@ -44,6 +44,12 @@ pub(crate) fn endpoint(text: &str) -> Result<Url> {
     Ok(url)
 }
 
+#[derive(PartialEq, Eq)]
+pub(crate) struct AuthorizedDestination {
+    pub addresses: Vec<SocketAddr>,
+    pub mapping: Vec<(String, McpHttpSecret, HeaderName)>,
+}
+
 pub(crate) struct RemoteMcp {
     pub config: HostContext,
     pub source: EngineSourceRevision,
@@ -53,7 +59,7 @@ pub(crate) struct RemoteMcp {
 }
 
 impl RemoteMcp {
-    pub async fn start(self, control: &Control) -> Result<raw_mcp::Session> {
+    pub async fn authorize(&self, control: &Control) -> Result<AuthorizedDestination> {
         let unauthorized = || {
             CallError::new(
                 "MCP_ENDPOINT_REFUSED",
@@ -128,6 +134,11 @@ impl RemoteMcp {
             }
             mapping.push((secret, destination, header));
         }
+        Ok(AuthorizedDestination { addresses, mapping })
+    }
+
+    pub async fn start(self, control: &Control) -> Result<raw_mcp::Session> {
+        let destination = self.authorize(control).await?;
         let secrets = super::calls::executor::server_secrets(
             &self.config,
             &self.source,
@@ -135,20 +146,33 @@ impl RemoteMcp {
             &self.names,
         )?;
         let mut headers = HeaderMap::new();
-        for (secret, destination, header) in mapping {
+        for (secret, destination, header) in destination.mapping {
             let value = &secrets[&secret];
             let mut value = match destination {
                 McpHttpSecret::Bearer if !value.is_empty() => {
                     HeaderValue::from_str(&format!("Bearer {value}"))
                 }
-                McpHttpSecret::Bearer => return Err(invalid()),
+                McpHttpSecret::Bearer => return Err(invalid_header()),
                 McpHttpSecret::Header(_) => HeaderValue::from_str(value),
             }
-            .map_err(|_| invalid())?;
+            .map_err(|_| invalid_header())?;
             value.set_sensitive(true);
             headers.insert(header, value);
         }
         control.check()?;
+        self.session(
+            destination.addresses,
+            headers,
+            secrets.into_values().collect(),
+        )
+    }
+
+    pub fn session(
+        self,
+        addresses: Vec<SocketAddr>,
+        headers: HeaderMap,
+        secret_values: Vec<String>,
+    ) -> Result<raw_mcp::Session> {
         let mut session = raw_mcp::start(raw_mcp::CapturedServer {
             document_name: self.server,
             capture_digest: self.source.source_sha256,
@@ -156,9 +180,11 @@ impl RemoteMcp {
             transport: raw_mcp::ServerTransport::Http(raw_mcp::HttpServer {
                 url: self.url,
                 addresses,
+                #[cfg(test)]
+                test_root: self.config.mcp_test_root.clone(),
                 headers,
-                secret_values: secrets
-                    .into_values()
+                secret_values: secret_values
+                    .into_iter()
                     .filter(|value| !value.is_empty())
                     .collect(),
                 tool_schema: None,
@@ -167,6 +193,13 @@ impl RemoteMcp {
         session.set_sse_retry_cap_ms(self.config.mcp_sse_retry_cap_ms);
         Ok(session)
     }
+}
+
+fn invalid_header() -> CallError {
+    CallError::new(
+        "MCP_SECRET_HEADER",
+        "MCP secret header configuration is invalid",
+    )
 }
 
 #[cfg(test)]

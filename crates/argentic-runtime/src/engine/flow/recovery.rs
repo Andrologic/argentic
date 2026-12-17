@@ -292,7 +292,10 @@ async fn restartable_effects(
     let id = &state.identity;
     let rows = sqlx::query(
             "SELECT e.effect_id,e.effect_json,e.status,e.owner_epoch,e.settlement_json,
-                    h.receipt_json,h.owner_epoch AS handoff_epoch,h.generation
+                    h.receipt_json,h.owner_epoch AS handoff_epoch,h.generation,
+                    EXISTS(SELECT 1 FROM engine_flow030_calls c
+                           WHERE c.system_id=e.system_id AND c.invocation_id=e.invocation_id
+                           AND c.start_effect_id=e.effect_id) AS call_reserved
              FROM engine_flow030_outbox e LEFT JOIN engine_flow030_handoffs h USING(system_id,invocation_id,effect_id)
              WHERE e.system_id=? AND e.invocation_id=? AND (e.status='pending' OR EXISTS(
                SELECT 1 FROM json_each(?) a WHERE a.value ->> '$.physical'=1 AND a.value ->> '$.startEffectId'=e.effect_id))",
@@ -348,9 +351,13 @@ async fn restartable_effects(
             return Ok(None);
         }
         outstanding -= 1;
-        // A pending Start hasn't crossed the native admission boundary. Routed
-        // occurrences still need the preparation authority of their producer.
-        if status == "pending" && effect_epoch == epoch && handoff.is_none() && occurrence.is_none()
+        // Call reservation precedes the outbox claim and binds the attempt to
+        // its original owner. Pending alone cannot attest an unused Start.
+        if status == "pending"
+            && effect_epoch == epoch
+            && handoff.is_none()
+            && occurrence.is_none()
+            && !row.try_get::<bool, _>("call_reserved")?
         {
             continue;
         }
