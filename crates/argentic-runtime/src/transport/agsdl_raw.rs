@@ -1192,7 +1192,7 @@ impl Session {
                     server: self.server.clone(),
                     request_id: id.clone(),
                     session_id: (!http.private)
-                        .then(|| http.session.as_ref())
+                        .then_some(http.session.as_ref())
                         .flatten()
                         .filter(|session| {
                             !self
@@ -1606,14 +1606,12 @@ impl Session {
                 }
                 // Session cleanup is independent of whether a tool stopped.
                 http.responses.clear();
-                if http.session.is_some() {
-                    if !http.private {
-                        let _ = tokio::time::timeout(
-                            HTTP_SESSION_CLOSE_TIMEOUT,
-                            http.request(reqwest::Method::DELETE).send(),
-                        )
-                        .await;
-                    }
+                if http.session.is_some() && !http.private {
+                    let _ = tokio::time::timeout(
+                        HTTP_SESSION_CLOSE_TIMEOUT,
+                        http.request(reqwest::Method::DELETE).send(),
+                    )
+                    .await;
                 }
                 (
                     PhysicalEvidence::Remote {

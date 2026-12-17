@@ -793,7 +793,6 @@ impl CallTransport030 for NativeCallTransport030 {
                     arguments_json,
                     &attempt,
                     &control,
-                    std::sync::Arc::new(NoHuman),
                     recovery.pool,
                     recovery.admit_tool,
                 )

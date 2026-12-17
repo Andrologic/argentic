@@ -29,17 +29,6 @@ impl crate::host::PolicySource for UnavailablePolicy {
     }
 }
 
-struct NoAgentActions;
-impl crate::host::ActionPolicySource for NoAgentActions {
-    fn lock_current<'a>(
-        &'a self,
-        _: &'a StartCapture030,
-        _: &'a Value,
-    ) -> crate::host::PolicyFuture<'a, crate::host::ActionPolicyLease> {
-        panic!("this run has no agent")
-    }
-}
-
 fn authorize_peer(context: HostContext) -> HostContext {
     context.with_mcp_http(Arc::new(|_, server, _, _, names| {
         assert_eq!(server, "peer");

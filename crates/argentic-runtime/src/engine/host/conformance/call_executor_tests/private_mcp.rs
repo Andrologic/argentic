@@ -207,6 +207,7 @@ enum Scenario {
     Stopped,
     Restarted,
     RestartAfterReservation,
+    RestartAfterReceipt,
     LostResult,
     InvalidResult,
     StopAfterDispatch,
@@ -237,6 +238,12 @@ async fn check_scenario(scenario: Scenario) {
         }}
     });
     let mut doc = doc;
+    if scenario == Scenario::RestartAfterReceipt {
+        doc["flow"]["steps"]["first"]["next"] = json!("second");
+        doc["flow"]["steps"]["second"] = json!({
+            "type":"call","mcp":{"server":"private","tool":"follow_up","requestSecret":true}
+        });
+    }
     if scenario == Scenario::DeadlineAfterResult {
         doc["flow"]["steps"]["first"]["timeoutMs"] = json!(10_000);
     }
@@ -266,9 +273,13 @@ async fn check_scenario(scenario: Scenario) {
     let qualified =
         crate::engine::qualification::qualify_product030(&doc, None, None, f.config.harnesses())
             .unwrap();
+    let mut expected_steps = vec!["/flow/steps/first"];
+    if scenario == Scenario::RestartAfterReceipt {
+        expected_steps.push("/flow/steps/second");
+    }
     assert_eq!(
         qualified.mcp_servers["private"].private_call_steps,
-        ["/flow/steps/first"]
+        expected_steps
     );
     let allow_destination = Arc::new(AtomicBool::new(true));
     let expected = url.clone();
@@ -297,11 +308,13 @@ async fn check_scenario(scenario: Scenario) {
     }
     let reserved = (scenario == Scenario::RestartAfterReservation)
         .then(|| f.host.flow030().install_operator_test_hook("call.reserved"));
+    let received = (scenario == Scenario::RestartAfterReceipt)
+        .then(|| f.host.flow030().install_operator_test_hook("call.received"));
     let tasks = start_calls(
         &f,
         config.clone(),
         Arc::new(crate::engine::calls::executor::NativeCallTransport030 {
-            config,
+            config: config.clone(),
             humans: None,
         }),
     );
@@ -409,6 +422,62 @@ async fn check_scenario(scenario: Scenario) {
                     .is_ok());
             }
         }
+    }
+    if let Some(received) = received {
+        tokio::time::timeout(WAIT, received.reached())
+            .await
+            .unwrap();
+        f.host
+            .flow030()
+            .supervisors
+            .crash_operator_fixture(&f.identity.system_start_id)
+            .await;
+        f.pool.close().await;
+        let pool = crate::sqlite::open_file(&f._temp.path().join("run.db"))
+            .await
+            .unwrap();
+        let recovery = crate::Engine::new();
+        let rows = flow::recovery::candidate_rowids(&pool).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        let capture = flow::recovery::candidate(&pool, rows[0])
+            .await
+            .unwrap()
+            .unwrap();
+        let tasks = crate::api::StreamTasks::default();
+        let resumed = recovery
+            .recover_call_routes(&pool, &config, &tasks, &[capture], Arc::new(NoAgentActions))
+            .await
+            .unwrap();
+        assert_eq!(resumed, std::slice::from_ref(&f.identity));
+        let (next, answer) = tokio::time::timeout(WAIT, prompts.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.step, ["second"]);
+        assert_eq!(next.tool, "follow_up");
+        assert!(answer.send(McpPrivateDecision::Declined).is_ok());
+        tokio::time::timeout(
+            WAIT,
+            recovery
+                .flow030()
+                .supervisors
+                .wait(&f.identity.system_start_id),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            *state.requests.lock().unwrap(),
+            [
+                "initialize",
+                "notifications/initialized",
+                "tools/call",
+                "DELETE"
+            ]
+        );
+        pool.close().await;
+        peer.abort();
+        return;
     }
     if let Some(blocked) = &state.tool_blocked {
         tokio::time::timeout(WAIT, blocked.notified())
@@ -648,6 +717,11 @@ async fn private_mcp_does_not_send_without_current_consent() {
     ] {
         check_scenario(scenario).await;
     }
+}
+
+#[tokio::test]
+async fn private_mcp_restarts_after_receipt_without_repeating_the_tool() {
+    check_scenario(Scenario::RestartAfterReceipt).await;
 }
 
 #[tokio::test]

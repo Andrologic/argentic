@@ -522,6 +522,21 @@ async fn remote_call_crash_recovers_after_transport_joined() {
     let replay =
         crate::persistence::replay_verify030::verify_path030(&path, "system", "flow").await;
     assert!(replay.ok, "{:?}", replay.divergence);
+
+    let pool = crate::sqlite::open_file(&path).await.unwrap();
+    // Reproduce a standalone-016 journal opened directly by read-only replay.
+    sqlx::raw_sql(
+        "DROP TABLE engine_flow030_private_mcp;
+         DELETE FROM argentic_schema_migrations WHERE id='017-private-mcp';
+         UPDATE argentic_schema_revision SET revision='standalone-016';",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    let replay =
+        crate::persistence::replay_verify030::verify_path030(&path, "system", "flow").await;
+    assert!(replay.ok, "{:?}", replay.divergence);
     server.abort();
 }
 

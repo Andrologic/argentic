@@ -129,10 +129,8 @@ pub(crate) async fn recovered_call_end(
     observe_witness: bool,
 ) -> Result<Option<String>> {
     let row = sqlx::query(
-        "SELECT c.call_id,c.attempt_json,r.executor_json,r.physical_end,
-                p.call_id IS NOT NULL AND (p.intent_ms IS NULL OR p.result IS NOT NULL) AS private_resolved
+        "SELECT c.call_id,c.attempt_json,r.executor_json,r.physical_end
          FROM engine_flow030_calls c JOIN engine_flow030_call_recovery r USING(call_id)
-         LEFT JOIN engine_flow030_private_mcp p USING(call_id)
          WHERE c.system_id=? AND c.invocation_id=? AND c.activation_id=? AND c.start_effect_id=?
          AND c.status IN ('launched','received')",
     )
@@ -165,7 +163,16 @@ pub(crate) async fn recovered_call_end(
         };
         require(correlated, "Invalid retained Call executor identity")?;
     }
-    if row.try_get::<bool, _>("private_resolved")? {
+    // Read-only replay also opens pre-017 journals without migrating them.
+    if crate::engine::mcp_private::journal_installed(db).await?
+        && sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM engine_flow030_private_mcp
+             WHERE call_id=? AND (intent_ms IS NULL OR result IS NOT NULL))",
+        )
+        .bind(&call_id)
+        .fetch_one(&mut *db)
+        .await?
+    {
         return Ok(Some(call_id));
     }
     match row.try_get::<Option<&str>, _>("physical_end")? {

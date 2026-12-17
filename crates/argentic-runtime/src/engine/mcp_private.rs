@@ -1,7 +1,8 @@
 //! Native, one-shot credential prompts for retained HTTPS Call activations.
 use super::{
     calls::{
-        native::{raw_mcp, CallError, CallIdentity, Control, HostPort},
+        executor::NoHuman,
+        native::{raw_mcp, CallError, CallIdentity, Control},
         CallAttempt030, CallEvent030,
     },
     mcp_http::RemoteMcp,
@@ -45,8 +46,11 @@ impl PrivateCall {
                     .ok_or_else(|| {
                         CallError::new("MCP_PRIVATE_REVOKED", "Private MCP consent changed")
                     })?;
-                let run = admit(None).await?;
-                if identity.is_some() {
+                // Retain the request identity for restart. The private transport
+                // excludes the server-controlled session identifier.
+                let dispatch = identity.is_some();
+                let run = admit(identity).await?;
+                if dispatch {
                     let mut db = durable_connection(&pool).await.map_err(storage)?;
                     let written = sqlx::query(
                         "UPDATE engine_flow030_private_mcp SET intent_ms=unixepoch('subsec')*1000
@@ -194,7 +198,6 @@ pub(super) async fn run(
     arguments: &str,
     attempt: &CallAttempt030,
     control: &Control,
-    no_humans: Arc<dyn HostPort>,
     pool: SqlitePool,
     admit: raw_mcp::ToolAdmission,
 ) -> Result<CallEnd030> {
@@ -298,7 +301,7 @@ pub(super) async fn run(
         native_call_id: call.request.call_id.clone(),
     };
     let result = session
-        .call_private(tool, arguments, no_humans, &identity, control)
+        .call_private(tool, arguments, Arc::new(NoHuman), &identity, control)
         .await;
     let end = match result {
         Ok(is_error) => {
