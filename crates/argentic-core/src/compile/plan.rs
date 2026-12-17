@@ -246,9 +246,35 @@ pub(crate) fn finish(
         let registry = state.registry.as_ref().unwrap();
         let by_agent = c::step_uses(document, &state.budget)?;
         let definitions = exact::record(document.get("agents"), "")?;
+        let proofs = registry.get("agents").array().unwrap();
+        let omitted = document.contains_key("flow") && proofs.len() < definitions.len();
+        let (observed, reachable) = if omitted {
+            let graph = graph::compile_with_budget(document, &state.budget)?;
+            state
+                .budget
+                .work(proofs.len() + graph.steps.len(), "/agents")
+                .map_err(limit_error)?;
+            let names = |entries: &[Value], property| {
+                entries
+                    .iter()
+                    .filter_map(|entry| entry.get(property).text()?.utf8())
+                    .collect::<std::collections::HashSet<_>>()
+            };
+            let reachable = names(&graph.steps, "agent");
+            state.host_graph = Some(graph);
+            (names(proofs, "agentName"), reachable)
+        } else {
+            Default::default()
+        };
         let mut agents = vec![];
         let mut warnings = vec![];
         for (name, definition) in definitions.iter() {
+            // A flow cannot start an agent outside its expanded graph. When
+            // a host omits such a declaration, keep the exact authored source
+            // without claiming a native observation for it.
+            if omitted && !observed.contains(name) && !reachable.contains(name) {
+                continue;
+            }
             let definition = exact::record(Some(definition), "")?;
             let p = exact::at("/agents", name);
             let uses = c::used_properties(
@@ -349,7 +375,9 @@ pub(crate) fn finish(
             }
             agents.push(agent);
         }
-        state.host_graph = Some(graph::compile_with_budget(document, &state.budget)?);
+        if state.host_graph.is_none() {
+            state.host_graph = Some(graph::compile_with_budget(document, &state.budget)?);
+        }
         let graph = state.host_graph.as_ref().unwrap();
         for step in &graph.steps {
             let required = if step.get("type").eq_str("call") {
