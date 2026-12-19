@@ -1,9 +1,16 @@
 """Reconcile per-attempt provider counters without imputing missing usage."""
 
+import json
+
 
 # Only report fixed categories. Never persist arbitrary tool names from model output.
 BENCH_TOOLS = frozenset(("read", "list", "glob", "grep", "write", "edit", "apply_patch",
                          "shell", "agsdl_submit_result"))
+BENCH_FIELDS = {
+    "grep": ("cursor", "next_cursor", "offset", "include", "glob"),
+    "edit": ("old_text", "new_text", "old_string", "new_string", "oldString", "newString"),
+    "apply_patch": ("patch_text", "input"),
+}
 
 
 def counter(value):
@@ -20,13 +27,28 @@ def request_metrics(request):
         metrics["provider_error"] = bool(request["provider_error"])
     if request.get("tool_choice") == {"type": "function", "function": {"name": "agsdl_submit_result"}}:
         metrics["named_submission"] = True
-    counts = {}
+    counts, fields = {}, {}
     for call in request.get("tool_calls", {}).values():
         name = call.get("name")
         category = name if isinstance(name, str) and name in BENCH_TOOLS else "other"
         counts[category] = counts.get(category, 0) + 1
+        if category not in BENCH_FIELDS:
+            continue
+        arguments = call.get("arguments")
+        if isinstance(arguments, str):
+            try:
+                arguments = json.loads(arguments)
+            except (ValueError, RecursionError):
+                continue
+        if isinstance(arguments, dict):
+            for key in BENCH_FIELDS[category]:
+                if key in arguments:
+                    label = f"{category}.{key}"
+                    fields[label] = fields.get(label, 0) + 1
     if counts:
         metrics["tool_counts"] = counts
+    if fields:
+        metrics["field_counts"] = fields
     usage = request.get("usage")
     if isinstance(usage, dict):
         metrics["usage"] = {key: usage[key] if counter(usage.get(key)) else None

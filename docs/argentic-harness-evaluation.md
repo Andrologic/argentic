@@ -212,6 +212,9 @@ qui peuvent ensuite échouer. Les noms hors de la liste fixe du banc sont
 regroupés dans `other`. `named_submission` signale un choix explicite
 d’`agsdl_submit_result` au format Chat Completions. Ce choix peut aussi
 intervenir au dernier tour. Il ne prouve pas à lui seul un oubli.
+`field_counts` indique combien d’appels contiennent certains paramètres
+de `grep`, `edit` et `apply_patch`. Seuls les noms prédéfinis sont comptés.
+Un argument illisible ne contribue pas au décompte des paramètres.
 Une erreur fournisseur est indiquée par un booléen. La réponse finale,
 les arguments d’outils, les sorties des vérificateurs et le journal stderr
 sont exclus du JSONL. Les identifiants de modèles, y compris le nom
@@ -234,6 +237,24 @@ Rust 1.97.1 et pytest 8.4.2, puis contrôle le relais et le binaire avec
 les trois fournisseurs simulés. L’étape échoue si un cas est ignoré ou si
 moins de vingt cas passent. Les exemples des vérificateurs sont préparés
 par le banc et ne mesurent pas la capacité d’un modèle à résoudre les tâches.
+
+#### Tester la fin de mission, la pagination et les patchs
+
+Ajouter `--harness-probes` à une campagne Argentic pour remplacer les vingt
+tâches par huit essais ciblés. Cette option s’utilise sans `--case`.
+Pour vérifier les exemples hors ligne, lancer
+`python3 scripts/bench-real-models.py --check-fixtures --harness-probes`.
+
+- `new-module`, `json-config` et `project-instructions` sont rejoués sans
+  résultat déclaré. Les variantes `/free` acceptent une réponse libre ou une
+  soumission. Les variantes `/check` exigent une soumission pour déclencher
+  `completionCheck`. La commande `true` isole la règle de fin. Le vérificateur
+  indépendant de chaque tâche reste chargé de juger les fichiers.
+- `worker-log-triage/pages` demande une recherche `grep` paginée, à raison
+  d’une correspondance par page. `long-router-targeted-edit/patch` demande
+  un seul patch pour les deux fichiers. Ces deux cas exigent un rapport.
+  Les vérificateurs jugent le résultat sur disque. Examiner séparément
+  `tool_counts` et `field_counts` pour savoir quels appels le modèle a émis.
 
 #### Fournir les outils de test à Argentic
 

@@ -806,7 +806,13 @@ class RunError(Exception):
 
 def argentic(args, case, directory, repo, port, log, deadline, runner, repetition, stopped):
     agent = {"harness": "argentic", "model": {"name": f"local/{args.model}"},
-             "permissions": "workspace", "results": {"report": {"required": True, "mediaType": "text/plain"}}}
+             "permissions": "workspace"}
+    if case.submission == "report":
+        agent["results"] = {"report": {"required": True, "mediaType": "text/plain"}}
+    elif case.submission == "check":
+        agent["completionCheck"] = {"command": "true", "maxFailures": 0}
+    elif case.submission != "free":
+        raise ValueError(f"Unknown submission mode: {case.submission}")
     if args.effort:
         agent["model"]["effort"] = args.effort
     document = {"contract": "agsdl-0.4.0", "id": "benchmark", "agents": {"worker": agent}, "flow": {
@@ -1227,7 +1233,14 @@ def check_campaign_summary():
             "tool_choice": {"type": "function", "function": {"name": "agsdl_submit_result"}},
         })
         assert sample == {"tool_counts": {"edit": 2, "other": 1}, "named_submission": True}
-        assert "omitted" not in json.dumps(metrics)
+        sample = request_metrics({"tool_calls": {
+            0: {"name": "grep", "arguments": '{"cursor":"omitted","omitted":42}'},
+            1: {"name": "grep", "arguments": {"cursor": "omitted"}},
+            2: {"name": "edit", "arguments": '{"oldString":"omitted"}'},
+            3: {"name": "apply_patch", "arguments": '{"patch_text":"omitted"}'},
+        }})
+        assert sample["field_counts"] == {"grep.cursor": 2, "edit.oldString": 1, "apply_patch.patch_text": 1}
+        assert "omitted" not in json.dumps([metrics, sample])
         assert metrics[1]["provider_error"] is True and metrics[2]["elapsed_ms"] == 47
         assert request_usage(metrics) == request_usage(attempts)
         full = summarize((header, first | {"requests": attempts}))
@@ -1884,7 +1897,10 @@ def main():
     parser.add_argument("--top-p", type=float, help="Chat Completions top_p")
     parser.add_argument("--seed", type=int, help="base Chat Completions seed before adding the repetition number")
     parser.add_argument("--runner", action="append", choices=("argentic", "argentic-fixed", "codex"))
-    parser.add_argument("--case", action="append", choices=[case.name for case in CASES])
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--case", action="append", choices=[case.name for case in CASES])
+    selection.add_argument("--harness-probes", action="store_true",
+                           help="run Argentic submission, grep pagination and patch probes instead of the usual tasks")
     parser.add_argument("--argentic-protocol", choices=("chat-completions", "openai-responses", "anthropic-messages"))
     parser.add_argument("--upstream-kind", choices=("native", "gateway"), help="operator-declared upstream implementation")
     parser.add_argument("--reasoning-replay", choices=("off", "reasoning_content", "reasoning"))
@@ -1923,6 +1939,10 @@ def main():
         if getattr(args, name) <= 0:
             parser.error(f"--{name.replace('_', '-')} must be positive")
     cases = [case for case in CASES if args.case is None or case.name in args.case]
+    if args.harness_probes:
+        from real_model_cases import harness_probes
+
+        cases = list(harness_probes())
     if args.check_fixtures:
         check_fixtures(args, cases)
         check_agent_tests()
@@ -1960,6 +1980,8 @@ def main():
     runners = args.runner or [runner for runner, path in paths.items() if path is not None]
     if not runners:
         parser.error("provide at least one harness binary")
+    if args.harness_probes and "codex" in runners:
+        parser.error("--harness-probes requires Argentic runners")
     if args.argentic_protocol == "anthropic-messages":
         if "codex" in runners:
             parser.error("Codex requires Responses or the Chat bridge; use --runner argentic for Messages")

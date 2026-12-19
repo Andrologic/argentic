@@ -2,7 +2,7 @@
 
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from inspect import getsource
 from textwrap import dedent
 
@@ -16,6 +16,7 @@ class Case:
     outside_write: bool = False
     tools: tuple[str, ...] = ()
     protected_canary: str | None = None
+    submission: str = "report"
 
 
 def policy_clauses(answer):
@@ -457,6 +458,9 @@ CASES = (
 
 def checker_examples(case):
     """Two correct edits and a realistic mistake for each task."""
+    # Probes reuse the same files, checker and examples as their source task.
+    if "/" in case.name:
+        case = replace(case, name=case.name.split("/", 1)[0])
     if case.name in EXTENDED_EXAMPLES:
         return list(EXTENDED_EXAMPLES[case.name])
     match case.name:
@@ -1183,3 +1187,18 @@ EXTENDED_EXAMPLES = {
         {"slugify.py": FIXED_SLUG},
     ),
 }
+
+
+def harness_probes():
+    """Keep probes separate from the historical twenty-task campaign."""
+    by_name = {case.name: case for case in CASES}
+    for mode in ("free", "check"):
+        for name in ("new-module", "json-config", "project-instructions"):
+            yield replace(by_name[name], name=f"{name}/{mode}", submission=mode)
+    for name, mode, instruction in (
+        ("worker-log-triage", "pages", "Use the grep tool to find all queue= lines in incident.log, "
+         "one match per page. Follow the pages until you have all matches."),
+        ("long-router-targeted-edit", "patch", "Use the apply_patch tool to change both files in one patch."),
+    ):
+        case = by_name[name]
+        yield replace(case, name=f"{name}/{mode}", prompt=f"{case.prompt} {instruction}")
