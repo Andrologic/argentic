@@ -531,6 +531,28 @@ fresh read. A fingerprint collision can also require a read. If that set
 fills, the guard treats every untracked path as evicted. Until then, a
 write-only workflow can still replace files it has never read.
 
+Pass a single string as `patch_text` to `apply_patch`. Put all file
+sections between one pair of boundary lines. For example, to replace
+`old` in two files in one call, use the following string.
+
+```text
+*** Begin Patch
+*** Update File: a.txt
+@@
+-old
++new
+*** Update File: b.txt
+@@
+-old
++new
+*** End Patch
+```
+
+Leading and trailing line breaks outside the block are ignored. Both
+boundary lines are required. If a boundary is missing, resend the whole
+patch with both boundaries. Inside a hunk, prefix unchanged lines with
+a space, removed lines with `-` and new lines with `+`.
+
 An `apply_patch` update uses `@@` to separate hunks. To locate a hunk
 after a particular source line, write `@@ ` followed by that exact line,
 including its indentation. Consecutive anchors match in order. The anchors

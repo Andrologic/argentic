@@ -1238,8 +1238,12 @@ def check_campaign_summary():
             1: {"name": "grep", "arguments": {"cursor": "omitted"}},
             2: {"name": "edit", "arguments": '{"oldString":"omitted"}'},
             3: {"name": "apply_patch", "arguments": '{"patch_text":"omitted"}'},
+            4: {"name": "apply_patch", "arguments": {"patch_text": "omitted\n*** End Patch"}},
+            5: {"name": "apply_patch", "arguments": {"patch_text": "*** Begin Patch\nomitted"}},
+            6: {"name": "apply_patch", "arguments": {"patch_text": "\r\n*** Begin Patch\r\nomitted\r\n*** End Patch\r\n"}},
         }})
-        assert sample["field_counts"] == {"grep.cursor": 2, "edit.oldString": 1, "apply_patch.patch_text": 1}
+        assert sample["field_counts"] == {"grep.cursor": 2, "edit.oldString": 1, "apply_patch.patch_text": 4}
+        assert sample["patch_boundaries"] == {"missing_both": 1, "missing_begin": 1, "missing_end": 1, "both": 1}
         assert "omitted" not in json.dumps([metrics, sample])
         assert metrics[1]["provider_error"] is True and metrics[2]["elapsed_ms"] == 47
         assert request_usage(metrics) == request_usage(attempts)
@@ -1868,7 +1872,7 @@ def check_streaming_host(args, protocol):
 def main():
     stamps = {path: input_stamp(path.lstat())
               for path in (SCRIPT, CASE_SOURCE, USAGE_SOURCE, SCRIPT.with_name("real_model_chat_bridge.py"))}
-    from real_model_cases import CASES
+    from real_model_cases import CASES, harness_probes
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", help="exact model ID reported by the local server")
@@ -1897,10 +1901,11 @@ def main():
     parser.add_argument("--top-p", type=float, help="Chat Completions top_p")
     parser.add_argument("--seed", type=int, help="base Chat Completions seed before adding the repetition number")
     parser.add_argument("--runner", action="append", choices=("argentic", "argentic-fixed", "codex"))
-    selection = parser.add_mutually_exclusive_group()
-    selection.add_argument("--case", action="append", choices=[case.name for case in CASES])
-    selection.add_argument("--harness-probes", action="store_true",
-                           help="run Argentic submission, grep pagination and patch probes instead of the usual tasks")
+    probes = list(harness_probes())
+    parser.add_argument("--case", action="append", choices=[case.name for case in (*CASES, *probes)],
+                        help="select a task from the active suite (repeatable)")
+    parser.add_argument("--harness-probes", action="store_true",
+                        help="run Argentic submission, grep pagination and patch probes instead of the usual tasks")
     parser.add_argument("--argentic-protocol", choices=("chat-completions", "openai-responses", "anthropic-messages"))
     parser.add_argument("--upstream-kind", choices=("native", "gateway"), help="operator-declared upstream implementation")
     parser.add_argument("--reasoning-replay", choices=("off", "reasoning_content", "reasoning"))
@@ -1938,11 +1943,10 @@ def main():
     for name in ("port", "context", "output_tokens", "turns", "timeout", "repeat", "start_repetition"):
         if getattr(args, name) <= 0:
             parser.error(f"--{name.replace('_', '-')} must be positive")
-    cases = [case for case in CASES if args.case is None or case.name in args.case]
-    if args.harness_probes:
-        from real_model_cases import harness_probes
-
-        cases = list(harness_probes())
+    suite = probes if args.harness_probes else CASES
+    if args.case and set(args.case) - {case.name for case in suite}:
+        parser.error("--case must be one of: " + ", ".join(case.name for case in suite))
+    cases = [case for case in suite if args.case is None or case.name in args.case]
     if args.check_fixtures:
         check_fixtures(args, cases)
         check_agent_tests()

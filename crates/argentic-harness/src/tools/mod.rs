@@ -223,7 +223,10 @@ impl Toolbox {
             ),
             file_tool(
                 "apply_patch",
-                "Pass *** Begin Patch … *** End Patch in patch_text. Add/Update/Delete File, Move to. Use @@ or @@ <exact preceding line> and unique context.",
+                &format!(
+                    "Add/Update/Delete File, Move to. One block with both boundary lines:\n{}",
+                    patch::EXAMPLE
+                ),
                 &["patch_text"],
                 json!({"patch_text":{"type":"string"}}),
                 false,

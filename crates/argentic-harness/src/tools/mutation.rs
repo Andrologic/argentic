@@ -121,7 +121,10 @@ impl Mutation {
             }
             "apply_patch" => {
                 let args: PatchArgs = serde_json::from_str(args).map_err(|_| {
-                    "Use apply_patch with patch_text containing the full *** Begin Patch … *** End Patch block."
+                    format!(
+                        "Use apply_patch with a patch_text string like this:\n{}",
+                        super::patch::EXAMPLE
+                    )
                 })?;
                 let ops = parse_apply_patch(&args.patch_text)?;
                 if ops.len() > 128 {

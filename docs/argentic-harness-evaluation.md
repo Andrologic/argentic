@@ -217,6 +217,9 @@ intervenir au dernier tour. Il ne prouve pas à lui seul un oubli.
 `field_counts` indique combien d’appels contiennent certains paramètres
 de `grep`, `edit` et `apply_patch`. Seuls les noms prédéfinis sont comptés.
 Un argument illisible ne contribue pas au décompte des paramètres.
+`patch_boundaries` compte les chaînes `patch_text` selon les délimiteurs
+présents (`both`, `missing_begin`, `missing_end`, `missing_both`).
+La présence des deux délimiteurs ne garantit pas la validité du contenu.
 Une erreur fournisseur est indiquée par un booléen. La réponse finale,
 les arguments d’outils, les sorties des vérificateurs et le journal stderr
 sont exclus du JSONL. Les identifiants de modèles, y compris le nom
@@ -243,7 +246,8 @@ par le banc et ne mesurent pas la capacité d’un modèle à résoudre les tâc
 #### Tester la fin de mission, la pagination et les patchs
 
 Ajouter `--harness-probes` à une campagne Argentic pour remplacer les vingt
-tâches par huit essais ciblés. Cette option s’utilise sans `--case`.
+tâches par huit essais ciblés. Pour en isoler un, utiliser par exemple
+`--harness-probes --case long-router-targeted-edit/patch`.
 Pour vérifier les exemples hors ligne, lancer
 `python3 scripts/bench-real-models.py --check-fixtures --harness-probes`.
 

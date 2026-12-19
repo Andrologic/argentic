@@ -150,6 +150,44 @@ async fn read_tools_reject_foreign_fields_and_explain_how_to_retry() {
 }
 
 #[tokio::test]
+async fn advertised_patch_example_repairs_missing_boundaries_before_any_file_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a.txt");
+    fs::write(&file, "old\n").unwrap();
+    let tools = Arc::new(registry(dir.path(), Some(Preset::Workspace), &[]));
+    let (_, tool) = tools
+        .definitions()
+        .find(|(_, t)| t.name == "apply_patch")
+        .unwrap();
+    let example = &tool.description[tool.description.find("*** Begin Patch").unwrap()..];
+    let body = example
+        .strip_prefix("*** Begin Patch\n")
+        .unwrap()
+        .strip_suffix("\n*** End Patch")
+        .unwrap();
+    for (incomplete, missing) in [
+        (body.to_owned(), "header and '*** End Patch' footer"),
+        (format!("{body}\n*** End Patch"), "header"),
+        (format!("*** Begin Patch\n{body}"), "footer"),
+        (format!("{example}\n*** Delete File: a.txt"), "footer"),
+    ] {
+        let error = call(&tools, "apply_patch", json!({"patch_text": incomplete}))
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains(missing) && error.contains(example),
+            "{error}"
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), "old\n");
+    }
+    let padded = format!("\r\n{}\r\n\r\n", example.replace('\n', "\r\n"));
+    call(&tools, "apply_patch", json!({"patch_text": padded}))
+        .await
+        .unwrap();
+    assert_eq!(fs::read_to_string(file).unwrap(), "new\n");
+}
+
+#[tokio::test]
 async fn editing_hints_allow_a_retry_without_guessing_an_alias() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("a");

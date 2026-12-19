@@ -27,7 +27,7 @@ def request_metrics(request):
         metrics["provider_error"] = bool(request["provider_error"])
     if request.get("tool_choice") == {"type": "function", "function": {"name": "agsdl_submit_result"}}:
         metrics["named_submission"] = True
-    counts, fields = {}, {}
+    counts, fields, boundaries = {}, {}, {}
     for call in request.get("tool_calls", {}).values():
         name = call.get("name")
         category = name if isinstance(name, str) and name in BENCH_TOOLS else "other"
@@ -41,6 +41,15 @@ def request_metrics(request):
             except (ValueError, RecursionError):
                 continue
         if isinstance(arguments, dict):
+            if category == "apply_patch" and isinstance(arguments.get("patch_text"), str):
+                patch = arguments["patch_text"].strip("\r\n")
+                begin = patch.partition("\n")[0].removesuffix("\r") == "*** Begin Patch"
+                end = patch.rpartition("\n")[2] == "*** End Patch"
+                label = {
+                    (True, True): "both", (False, False): "missing_both",
+                    (True, False): "missing_end", (False, True): "missing_begin",
+                }[begin, end]
+                boundaries[label] = boundaries.get(label, 0) + 1
             for key in BENCH_FIELDS[category]:
                 if key in arguments:
                     label = f"{category}.{key}"
@@ -49,6 +58,8 @@ def request_metrics(request):
         metrics["tool_counts"] = counts
     if fields:
         metrics["field_counts"] = fields
+    if boundaries:
+        metrics["patch_boundaries"] = boundaries
     usage = request.get("usage")
     if isinstance(usage, dict):
         metrics["usage"] = {key: usage[key] if counter(usage.get(key)) else None
