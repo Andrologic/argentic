@@ -1,6 +1,11 @@
 """Reconcile per-attempt provider counters without imputing missing usage."""
 
 
+# Only report fixed categories. Never persist arbitrary tool names from model output.
+BENCH_TOOLS = frozenset(("read", "list", "glob", "grep", "write", "edit", "apply_patch",
+                         "shell", "agsdl_submit_result"))
+
+
 def counter(value):
     return type(value) is int and value >= 0
 
@@ -13,6 +18,15 @@ def request_metrics(request):
     metrics = {key: request[key] for key in fields if key in request}
     if "provider_error" in request:
         metrics["provider_error"] = bool(request["provider_error"])
+    if request.get("tool_choice") == {"type": "function", "function": {"name": "agsdl_submit_result"}}:
+        metrics["named_submission"] = True
+    counts = {}
+    for call in request.get("tool_calls", {}).values():
+        name = call.get("name")
+        category = name if isinstance(name, str) and name in BENCH_TOOLS else "other"
+        counts[category] = counts.get(category, 0) + 1
+    if counts:
+        metrics["tool_counts"] = counts
     usage = request.get("usage")
     if isinstance(usage, dict):
         metrics["usage"] = {key: usage[key] if counter(usage.get(key)) else None

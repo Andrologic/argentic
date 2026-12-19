@@ -21,11 +21,12 @@ const DEFAULT_GREP_LINES: usize = 64;
 const DEFAULT_GREP_BYTES: usize = 4 * 1024;
 const MAX_ARTIFACT_BYTES_PER_WORK: usize = 64 * 1024 * 1024;
 
-const CONTINUED: &str = "[Page truncated. Pass next_cursor with the same query to continue.]";
+const CONTINUED: &str =
+    "[Page truncated. Pass next_cursor as cursor with the same query to continue.]";
 const ARTIFACT_LIMIT: &str =
-    "[Page truncated. Artifact byte budget exceeded. Pass next_cursor to continue.]";
+    "[Page truncated. Artifact byte budget exceeded. Pass next_cursor as cursor to continue.]";
 const ARTIFACT_UNAVAILABLE: &str =
-    "[Page truncated. Could not retain full output. Pass next_cursor to continue.]";
+    "[Page truncated. Could not retain full output. Pass next_cursor as cursor to continue.]";
 const ARTIFACT_BUDGET_NOTE: &str = "\n[Full output not retained: artifact byte budget exhausted.]";
 const ARTIFACT_IO_NOTE: &str = "\n[Full output not retained: could not store the artifact.]";
 

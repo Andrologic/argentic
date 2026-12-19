@@ -22,6 +22,60 @@ fn check_document(command: &str, failures: usize) -> Value {
 }
 
 #[tokio::test]
+async fn first_prompt_distinguishes_identical_result_schemas_with_and_without_a_check() {
+    if !shell_available() {
+        return;
+    }
+    let mut schemas = Vec::new();
+    for check in [false, true] {
+        let mut server = Server::start().await;
+        let mut doc = check_document("true", 0);
+        let worker = doc["agents"]["worker"].as_object_mut().unwrap();
+        worker.remove("results");
+        if !check {
+            worker.remove("completionCheck");
+        }
+        doc["flow"]["steps"]["read"]["prompt"] = json!("Finish this task.");
+        let f = Fixture::new(&doc.to_string());
+        let host = open(&f, false)
+            .await
+            .with_argentic(server.config(None))
+            .unwrap();
+        let run = start(&host).await;
+        let request = server.next().await;
+        let system = request.body["messages"][0]["content"].as_str().unwrap();
+        assert_eq!(
+            system.contains("Finish by calling agsdl_submit_result"),
+            check
+        );
+        assert_eq!(
+            system.contains("Calling agsdl_submit_result is optional"),
+            !check
+        );
+        let tool = request.body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["function"]["name"] == "agsdl_submit_result")
+            .unwrap();
+        schemas.push(tool["function"]["parameters"].clone());
+        if check {
+            request.tool("agsdl_submit_result", json!({}));
+        } else {
+            send_text(request, "Done.");
+        }
+        completed(&finish(&host, &run).await);
+        let checks: i64 = sqlx::query_scalar("SELECT count(*) FROM engine_flow030_work_checks")
+            .fetch_one(&host.pool)
+            .await
+            .unwrap();
+        assert_eq!(checks, i64::from(check));
+        close(&host).await;
+    }
+    assert_eq!(schemas[0], schemas[1]);
+}
+
+#[tokio::test]
 async fn completion_check_corrects_then_accepts_the_new_submission() {
     if !shell_available() {
         return;

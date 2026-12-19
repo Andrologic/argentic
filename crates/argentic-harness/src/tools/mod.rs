@@ -137,7 +137,7 @@ impl Toolbox {
         let mut definitions = vec![
             file_tool(
                 "read",
-                "Read UTF-8 text up to 8 MiB.",
+                "Read UTF-8 files up to 8 MiB. Use list for directories.",
                 &["path"],
                 json!({
                     "path": {"type":"string","description":"Root-relative file."},
@@ -148,7 +148,7 @@ impl Toolbox {
             ),
             file_tool(
                 "list",
-                "List immediate readable entries.",
+                "List readable entries one level deep.",
                 &[],
                 directory_properties(),
                 true,
@@ -167,7 +167,7 @@ impl Toolbox {
             ),
             file_tool(
                 "grep",
-                "Find UTF-8 lines by regex. Returns path:line:text. Compact pages by default. Set limit for more lines.",
+                "Search a directory by regex. Returns path:line:text. Use include to filter files.",
                 &["pattern"],
                 with_properties(
                     directory_properties(),
@@ -211,7 +211,7 @@ impl Toolbox {
             ),
             file_tool(
                 "edit",
-                "Replace text in a UTF-8 file. If exact matching fails, try unique whole lines with different edge whitespace.",
+                "Replace one unique block. Falls back to whole lines with different edge whitespace.",
                 &["path", "old_text", "new_text"],
                 json!({
                     "path": {"type":"string"},
@@ -223,7 +223,7 @@ impl Toolbox {
             ),
             file_tool(
                 "apply_patch",
-                "*** Begin Patch … *** End Patch. Add/Update/Delete File, Move to. Use @@ or @@ <exact preceding line> and unique source context.",
+                "Pass *** Begin Patch … *** End Patch in patch_text. Add/Update/Delete File, Move to. Use @@ or @@ <exact preceding line> and unique context.",
                 &["patch_text"],
                 json!({"patch_text":{"type":"string"}}),
                 false,
@@ -250,8 +250,8 @@ impl Toolbox {
 
 fn directory_properties() -> Value {
     json!({
-        "path": {"type":"string","description":"Root-relative directory (default .)."},
-        "include_ignored": {"type":"boolean","description":"Include ignored and hidden paths and generated directories."}
+        "path": {"type":"string","description":"Directory (default .)."},
+        "include_ignored": {"type":"boolean","description":"Include ignored, hidden and generated paths."}
     })
 }
 
@@ -582,7 +582,48 @@ impl Registry {
     }
 
     fn read_arguments(&self, call: &ToolCall) -> Result<(Arguments, PathBuf), String> {
-        let args: Arguments = serde_json::from_str(&call.arguments).map_err(|e| e.to_string())?;
+        // The shared decoder also knows fields belonging to the other read tools.
+        // Check the advertised keys before an irrelevant option can be ignored.
+        let name = call.name.as_str();
+        let definition = self
+            .tool_definitions()
+            .iter()
+            .find(|tool| tool.name == name)
+            .ok_or("Unknown read tool")?;
+        let properties = &definition.parameters["properties"];
+        let usage = match name {
+            "read" => "Use path for a file, offset for the first line (starts at 1).",
+            "grep" => {
+                "Use pattern for the regex, path for a directory and include for a file glob."
+            }
+            "glob" => "Use pattern for the glob and path for a directory.",
+            _ => "Use path for a directory or {} for the workspace root.",
+        };
+        let invalid = || format!("Invalid {name} arguments. {usage}");
+        let value = crate::json::value(&call.arguments).map_err(|_| invalid())?;
+        let fields = value.as_object().ok_or_else(invalid)?;
+        for (key, value) in fields {
+            if properties.get(key).is_none() {
+                let hint = match key.as_str() {
+                    "next_cursor" | "offset" => "Pass next_cursor as cursor with the same query.",
+                    "glob" if name == "grep" => "Use include instead of glob.",
+                    "file_path" | "filePath" => "Use path for the file or directory.",
+                    _ => "Use only the fields in the tool schema.",
+                };
+                let key = &key[..key.floor_char_boundary(64)];
+                return Err(format!("{name}: unsupported field {key:?}. {hint}"));
+            }
+            if value.is_null() {
+                return Err(format!("{name}: {key} cannot be null. {usage}"));
+            }
+        }
+        let args: Arguments = serde_json::from_value(value).map_err(|_| invalid())?;
+        if args.limit.is_some_and(|limit| !(1..=2000).contains(&limit)) {
+            return Err(format!("{name} limit must be between 1 and 2000."));
+        }
+        if name == "read" && args.path.is_none() {
+            return Err(invalid());
+        }
         if args.root >= self.roots.len() {
             return Err("Unknown workspace root".into());
         }
@@ -1092,9 +1133,6 @@ impl Registry {
         let mut grep_lines = None;
         let mut observation = None;
         let (text, numbers, notice) = if call.name == "read" {
-            if args.path.is_none() {
-                return Err("read requires path".into());
-            }
             let offset = args.offset.unwrap_or(1);
             if offset == 0 {
                 return Err("read offset starts at 1".into());
@@ -1103,7 +1141,13 @@ impl Registry {
             let (resolved, mut file) = match file {
                 Ok(file) => (path.to_path_buf(), file),
                 Err(_) => {
-                    let (resolved, _) = self.resolve_read(root, path, policy)?;
+                    let (resolved, is_dir) = self.resolve_read(root, path, policy)?;
+                    if is_dir {
+                        return Err(
+                            "read expects a file. Use list with this path to read the directory."
+                                .into(),
+                        );
+                    }
                     let file =
                         confined::file(&root.directory, &resolved).map_err(|e| e.to_string())?;
                     (resolved, file)
@@ -1241,9 +1285,15 @@ impl Registry {
         let (start, directory) = match confined::directory(&root.directory, path) {
             Ok(directory) => (path.to_path_buf(), directory),
             Err(_) => {
-                let (resolved, _) = self
+                let (resolved, is_dir) = self
                     .resolve_read(root, path, policy)
                     .map_err(io::Error::other)?;
+                if !is_dir {
+                    return Err(io::Error::other(match search {
+                        Search::Grep(_) => "grep path must be a directory. Use its parent as path and the file name as include.",
+                        Search::List | Search::Glob(_) => "path must be a directory. Use read for a file.",
+                    }));
+                }
                 let directory = confined::directory(&root.directory, &resolved)?;
                 (resolved, directory)
             }

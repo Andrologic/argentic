@@ -300,7 +300,8 @@ impl Registry {
         output: &super::ToolOutput,
         settings: &crate::config::Settings,
     ) -> Result<ModelPage, String> {
-        let args: Arguments = serde_json::from_str(&call.arguments).map_err(|e| e.to_string())?;
+        let args: Arguments = serde_json::from_str(&call.arguments)
+            .map_err(|_| "Use shell with command and optional timeout_ms (milliseconds).")?;
         self.run_shell(
             call,
             args,

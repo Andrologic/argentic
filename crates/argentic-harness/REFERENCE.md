@@ -377,7 +377,10 @@ steer breaks the cycle.
 ## Direct tools
 
 `read`, `list`, `glob` and `grep` take a zero-based `root` index and a
-relative `path`. The directory tools default to the root.
+relative `path`. The directory tools default to the root. Each tool rejects
+fields outside its own schema, null values and limits outside 1–2,000.
+Use `offset` only with `read`. For a single file in `grep`, set `path` to
+its parent directory and `include` to a glob matching its name.
 
 - `read` opens a UTF-8 file. Use the one-based `offset` and the line `limit`
   to read a section. Lines have number and tab prefixes by default. Set
@@ -1120,7 +1123,10 @@ The standalone host registers the adapter when configured and requires explicit
 opt-in. Shared and named instances keep their conversation in memory for the run.
 The native host builds a compact coding prompt with the current OS, UTC
 date, admitted roots, tool and shell guidance, authored agent instructions
-and the AgSDL submission contract. The prompt can show up to 12 root-zero
+and the AgSDL submission contract. The first request states whether
+`agsdl_submit_result` is required or a final reply is sufficient. A
+`completionCheck` can require submission even when the schema has no
+required fields. The prompt can show up to 12 root-zero
 names in 256 bytes using the list tool's confined scan, ignore rules and
 current read policy. It omits the overview if the scan is incomplete.
 Argentic uses the confined file tool to

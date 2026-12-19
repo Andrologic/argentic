@@ -1221,6 +1221,12 @@ def check_campaign_summary():
              "usage": {"input": "omitted", "output": 12}},
         ]
         metrics = [request_metrics(turn) for turn in attempts]
+        sample = request_metrics({
+            "tool_calls": {0: {"name": "edit"}, 1: {"name": "edit", "arguments": "omitted"},
+                           2: {"name": "omitted"}},
+            "tool_choice": {"type": "function", "function": {"name": "agsdl_submit_result"}},
+        })
+        assert sample == {"tool_counts": {"edit": 2, "other": 1}, "named_submission": True}
         assert "omitted" not in json.dumps(metrics)
         assert metrics[1]["provider_error"] is True and metrics[2]["elapsed_ms"] == 47
         assert request_usage(metrics) == request_usage(attempts)

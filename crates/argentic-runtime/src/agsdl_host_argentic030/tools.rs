@@ -542,6 +542,9 @@ impl Extensions for Tools {
         cancel: &CancellationToken,
         output: &ToolOutput,
     ) -> Result<Page, String> {
+        if matches!(call.name.as_str(), "bash" | "Bash" | "exec_command") {
+            return Err("Unknown tool. If shell is available, use shell with command and optional timeout_ms.".into());
+        }
         if call.name != SKILL {
             if self
                 .credential

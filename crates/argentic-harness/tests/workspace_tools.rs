@@ -91,6 +91,97 @@ fn file_tool_schemas_document_only_their_own_parameters() {
     );
 }
 
+#[tokio::test]
+async fn read_tools_reject_foreign_fields_and_explain_how_to_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.rs"), "first\nfirst\n").unwrap();
+    let tools = Arc::new(registry(dir.path(), Some(Preset::Workspace), &[]));
+    for (name, args, expected) in [
+        ("read", json!({"file_path":"a.rs"}), "Use path"),
+        (
+            "read",
+            json!({"path":"a.rs","pattern":"first"}),
+            "unsupported field",
+        ),
+        ("list", json!({"line_numbers":false}), "unsupported field"),
+        (
+            "glob",
+            json!({"pattern":"*","context":0}),
+            "unsupported field",
+        ),
+        (
+            "grep",
+            json!({"pattern":"first","glob":"*.rs"}),
+            "Use include",
+        ),
+        ("grep", json!({"pattern":"first","offset":2}), "as cursor"),
+        (
+            "read",
+            json!({"path":"a.rs","next_cursor":"x"}),
+            "as cursor",
+        ),
+        ("list", json!({"limit":2001}), "2000"),
+        ("list", json!({"limit":0}), "2000"),
+        ("list", json!({"path":null}), "cannot be null"),
+        ("read", json!({"path":"."}), "Use list"),
+        (
+            "grep",
+            json!({"pattern":"first","path":"a.rs"}),
+            "as include",
+        ),
+    ] {
+        let error = call(&tools, name, args).await.unwrap_err();
+        assert!(
+            error.contains(expected) && !error.contains("expected one of"),
+            "{name}: {error}"
+        );
+    }
+    let text = call(
+        &tools,
+        "grep",
+        json!({"pattern":"first","include":"*.rs","limit":1}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        text.contains("a.rs:1:first") && text.contains("next_cursor as cursor"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn editing_hints_allow_a_retry_without_guessing_an_alias() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a");
+    fs::write(&file, "old").unwrap();
+    let tools = Arc::new(registry(dir.path(), Some(Preset::Workspace), &[]));
+    let err = call(
+        &tools,
+        "edit",
+        json!({"path":"a","oldString":"old","newString":"new"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("old_text") && err.contains("new_text"));
+    let err = call(
+        &tools,
+        "apply_patch",
+        json!({"input":"*** Begin Patch\n*** Delete File: a\n*** End Patch"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("patch_text"));
+    assert_eq!(fs::read_to_string(&file).unwrap(), "old");
+    call(
+        &tools,
+        "edit",
+        json!({"path":"a","old_text":"old","new_text":"new"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fs::read_to_string(file).unwrap(), "new");
+}
+
 #[test]
 fn permissions_matrix() {
     let root = std::env::current_dir().unwrap();

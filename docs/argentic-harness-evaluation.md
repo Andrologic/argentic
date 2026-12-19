@@ -206,8 +206,13 @@ continuent de consigner chaque essai ignoré dans le JSONL.
 Pour conserver les mesures sans les échanges, ajouter `--metrics-only`
 à une commande de campagne. Les lignes d’essai gardent le verdict, le
 résultat du vérificateur, les observations de tests et, pour chaque
-requête, les durées, le statut HTTP et les compteurs disponibles. Une
-erreur fournisseur est indiquée par un booléen. La réponse finale,
+requête, les durées, le statut HTTP et les compteurs disponibles.
+`tool_counts` dénombre les appels émis par catégorie, y compris les appels
+qui peuvent ensuite échouer. Les noms hors de la liste fixe du banc sont
+regroupés dans `other`. `named_submission` signale un choix explicite
+d’`agsdl_submit_result` au format Chat Completions. Ce choix peut aussi
+intervenir au dernier tour. Il ne prouve pas à lui seul un oubli.
+Une erreur fournisseur est indiquée par un booléen. La réponse finale,
 les arguments d’outils, les sorties des vérificateurs et le journal stderr
 sont exclus du JSONL. Les identifiants de modèles, y compris le nom
 déclaré par le serveur, et les métadonnées d’environnement restent visibles.

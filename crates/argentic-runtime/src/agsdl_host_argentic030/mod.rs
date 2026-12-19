@@ -996,6 +996,7 @@ impl Executor {
                 self.config.shell_network,
             ),
             plan_mode,
+            submission_required,
             submission: &guidance,
         }
         .render();
