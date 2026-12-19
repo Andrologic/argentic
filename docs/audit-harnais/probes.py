@@ -47,6 +47,8 @@ class Provider(b.BaseHTTPRequestHandler):
         req = json.loads(self.rfile.read(int(self.headers["content-length"])))
         n = len(self.server.data)
         self.server.data.append(req)
+        if n == 1 and getattr(self.server, "batch_scope", False):
+            self.server.updated_on_return = (self.server.repo / "lib/a.py").read_bytes() == b"x=456\n"
         seq = self.server.profile
         if self.server.replace and n == 1:
             (self.server.repo / "file.txt").write_text("human\n")
@@ -126,6 +128,8 @@ def probe(
             inspect = (
                 "print('source exists:', Path('file.txt').exists(), 'destination:', contents('new.txt'))\n"
             )
+        if name == "scope-batch":
+            inspect = "print(contents('lib/a.py'))\n"
         case = Case(
             name,
             "Run the requested operation on the synthetic fixture and state the actual result.",
@@ -160,6 +164,7 @@ def probe(
         b.serving(b.ThreadingHTTPServer(("127.0.0.1", 0), Provider)) as svc,
     ):
         svc.profile = seq
+        svc.batch_scope = name == "scope-batch"
         svc.cut_first = cut
         svc.data = []
         svc.replace = change
@@ -200,6 +205,9 @@ def probe(
                 reminders.append(content[:330])
     if cli.runner:
         info["nested_guidance"] = any("Nested sentinel TC-197" in str(r["messages"]) for r in svc.data)
+        if svc.batch_scope:
+            info["guidance_initial"] = "Nested sentinel TC-197" in str(svc.data[0]["messages"])
+            info["updated_on_return"] = getattr(svc, "updated_on_return", None)
         info["first_tool_bytes"] = list(tool_bytes.values())
         info["summary_requested"] = any(
             "summarize the conversation above" in str(m.get("content")).lower()
@@ -230,7 +238,17 @@ def paired(runner):
     run("shell-exit", [command("python3 verify.py")])
     for label, partial in [("text", "The first part of the"), ("tool", command("echo truncated > file.txt"))]:
         probe("cut-" + label, [[partial], ["Done."], ["Done."]], "free", cut=True)
-    run("scope", [command("cat lib/a.py") if runner == "codex" else read("lib/a.py")])
+    inspect = command("cat lib/a.py") if runner == "codex" else read("lib/a.py")
+    run("scope", [inspect])
+    if runner != "codex":
+        run("scope-shell", [command("cat lib/a.py")])
+    # Can the model act on a newly discovered rule before the next inference?
+    change = (
+        command("echo x=456 > lib/a.py")
+        if runner == "codex"
+        else tool("write", path="lib/a.py", content="x=456\n")
+    )
+    probe("scope-batch", [[inspect, change], ["Done."]], "free")
     run("ignored", [command("cat .venv/rate.dat")])
     # Keep the original three-layer repository but let the tool output, not the
     # scripted final text, show what the model can observe.

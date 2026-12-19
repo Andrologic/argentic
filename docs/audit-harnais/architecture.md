@@ -32,7 +32,7 @@ et la capacité à mener la mission à terme.
 
 ## Même action imposée, modèle simulé
 
-Les [55 contrôles des profils](protocole.md#contrôles-hors-ligne) emploient le
+Les [62 contrôles des profils](protocole.md#contrôles-hors-ligne) emploient le
 profil `hy4-flash` et un serveur local qui dicte les actions. Sur Codex, la
 lecture de contrôle passe par `cat`. Les tirets indiquent que le profil
 n’expose pas l’outil natif correspondant. Chaque cellule documente un essai
@@ -45,6 +45,8 @@ synthétique. Elle ne mesure pas la fréquence d’une erreur chez les modèles.
 | Une commande livrée avec la même coupure modifie le fichier | Non | Non | Non | Non |
 | Le client redemande une réponse après cette commande coupée | Oui | Oui | Non, erreur du tour via le pont | Oui |
 | Une lecture de `lib/a.py` fait apparaître la consigne de `lib/AGENTS.md` | Non | Oui | Non | Non |
+| Une lecture par `cat` fait apparaître cette consigne | Non | Non | Non | Non |
+| Lecture et écriture dans une même réponse, le fichier a changé dès la seconde requête | Oui | Oui | Oui | Oui |
 | Valeurs rendues par les trois lectures dans le shell, attendues à 38, 56, 71 | **71, 71, 71** | 38, 56, 71 | 38, 56, 71 | 38, 56, 71 |
 | Un diff créé dans une commande est encore visible à la suivante | Non | Oui | Oui | Oui |
 | Le shell peut lire la donnée ignorée de `.venv` | Non | Oui | Oui | Oui |
@@ -63,6 +65,14 @@ natif. Ces contrôles ne prouvent pas la même propriété pour un programme qui
 écrit via le shell. L’exclusion de `.venv` est une frontière délibérée. Monter
 indistinctement les répertoires ignorés ou le `.git` de l’utilisateur exposerait
 des informations et des exécutables supplémentaires.
+
+La sonde `scope-batch` précise la limite de la découverte automatique. Le
+premier envoi ne comprend le marqueur du dossier chez aucun client. OpenCode
+l’ajoute à la requête suivante, alors que le remplacement a déjà eu lieu.
+Chez Codex et pi, la lecture proposée en premier a même renvoyé la nouvelle
+valeur dans cet essai. L’ordre peut varier. Si une consigne susceptible
+d’influer sur l’écriture apparaît après la décision du modèle, l’hôte
+devrait suspendre cette écriture et lui présenter la consigne.
 
 Après une coupure de texte, Argentic ne conserve que la réponse complète.
 La sortie collectée pour OpenCode concatène les deux textes. [pi renvoie une

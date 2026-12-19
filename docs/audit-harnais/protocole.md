@@ -79,9 +79,9 @@ python3 -B scripts/bench-real-models.py --check-fixtures \
 python3 -B docs/audit-harnais/probes.py "$HOST"
 ```
 
-[Les sondes](probes.py) émettent une ligne JSON par expérience. Les [89 observations](sondes.jsonl)
+[Les sondes](probes.py) émettent une ligne JSON par expérience. Les [96 observations](sondes.jsonl)
 réunissent les 34 sondes propres à l’hôte et aux vérificateurs (`series=host`) et les
-55 contrôles des profils (`series=paired`, dont deux sur le barème du coffre).
+62 contrôles des profils (`series=paired`, dont deux sur le barème du coffre).
 Le champ `series` est ajouté au regroupement des cinq sorties. Les sondes font passer les
 appels par l’hôte, y compris les commandes shell et le contrôleur AgSDL. Le champ
 `status` correspond au verdict de l’hôte. `answer` contient le rapport retenu,
@@ -101,11 +101,20 @@ python3 -B docs/audit-harnais/probes.py "$CODEX" --paired codex
 python3 -B docs/audit-harnais/probes.py "$NODE" --paired pi --pi-source "$PI_SOURCE"
 ```
 
-Le marqueur `nested_guidance` indique si la consigne du sous-dossier est parvenue
-au fournisseur après la lecture d’un fichier voisin. Pour `stale-write`, le
-serveur remplace le contenu par `human` entre la première lecture et le second
-appel. Le champ `checker` indique la valeur finale. Seuls les clients qui
-présentent `write` reçoivent ces tests de remplacement complet.
+Le marqueur `nested_guidance` indique si le contenu de `lib/AGENTS.md` est parvenu
+au fournisseur. `scope` lit un fichier voisin avec l’outil natif, ou avec
+`cat` sur Codex. `scope-shell` utilise `cat` sur les trois autres profils.
+Dans `scope-batch`, le serveur demande dans la même réponse une lecture et
+un remplacement complet de `lib/a.py`. Sur Codex les deux actions passent
+par le shell. `guidance_initial` recherche le marqueur au premier envoi.
+`updated_on_return` teste le contenu du fichier à l’arrivée de la seconde
+requête, avant la réponse du serveur. L’ordre de proposition des opérations
+ne garantit pas leur ordre d’exécution.
+
+Pour `stale-write`, le serveur remplace le contenu par `human` entre la
+première lecture et le second appel. Le champ `checker` indique la valeur
+finale. Ces tests de remplacement complet utilisent l’outil natif `write`
+lorsqu’il est disponible.
 
 La sonde comparative `git-layers` envoie aux quatre clients les trois mêmes
 commandes. Relever les valeurs dans `tools`. Le serveur simulé clôt par un texte
