@@ -1,6 +1,12 @@
 # Audit d’Argentic face à OpenCode, Codex et pi
 
-**19 décembre 2026. La première correction à tester est une vue Git fidèle.**
+La [validation de la vue Git et des consignes locales](validation.md)
+compare les deux premières corrections à la version étudiée ici, avec les
+quatre mêmes modèles et quatre missions supplémentaires.
+
+## Audit initial du 19 décembre 2026
+
+**La première correction à tester est une vue Git fidèle.**
 Le shell d’Argentic fabrique un dépôt de travail à partir des fichiers
 autorisés. Il peut annoncer un arbre propre après avoir intégré les
 modifications que l’agent devait justement contrôler. Les quatre familles
@@ -24,8 +30,9 @@ respectent les schémas déclarés.
 [La revue des outils et des prompts](architecture.md) compare les dix dépôts
 locaux. [Le protocole](protocole.md), [les mesures](mesures.jsonl) et
 [les sondes](sondes.jsonl) documentent les conclusions. Voir les
-[priorités de correction](#ordre-proposé-pour-les-corrections). Le harnais et les
-vérificateurs historiques sont inchangés.
+[priorités de correction](#ordre-proposé-pour-les-corrections). Les variantes
+de cet audit initial ont gardé le harnais et les vérificateurs historiques
+inchangés.
 
 ## Ce qui a été comparé
 
