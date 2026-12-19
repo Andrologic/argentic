@@ -1,4 +1,4 @@
-"""Send fixed Chat responses through the real Argentic host on disposable fixtures."""
+"""Exercise the actual clients with fixed Chat responses on disposable fixtures."""
 
 import argparse
 import json
@@ -6,11 +6,13 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
-from replay import bench as b, fixture as new_fixture, options, missions
+from replay import bench as b, fixture as new_fixture, options, missions, disable_multi_agent, reference
 from missions import COMMON, CASES, Case
 
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument("host", type=Path)
+parser.add_argument("binary", type=Path)
+parser.add_argument("--paired", dest="runner", choices=("argentic", "pi", "opencode", "codex"))
+parser.add_argument("--pi-source", type=Path)
 
 
 def tool(name, **args):
@@ -151,11 +153,14 @@ def probe(name, seq, mode="report", *, change=False, case=None, files=FILES, rej
         svc.replace = change
         svc.reject = reject
         args.port = svc.server_port
-        row = b.observe_run(args, case, "argentic", 1, None)
+        row = b.observe_run(
+            args, case, "codex" if cli.runner in ("opencode", "pi", "codex") else "argentic", 1, None
+        )
     if not svc.data:
         raise RuntimeError(f"No provider request for {name}: {row['failure']}")
     info.update(
         name=name,
+        runner=cli.runner or "argentic",
         status=row["status"],
         failure=row["failure"],
         turns=row["turns"],
@@ -164,11 +169,13 @@ def probe(name, seq, mode="report", *, change=False, case=None, files=FILES, rej
         sizes=[r.get("request_bytes") for r in row["requests"]],
     )
     tools = {}
+    tool_bytes = {}
     reminders = []
     for req in svc.data:
         for msg in req["messages"]:
             content = str(msg.get("content"))
             if msg["role"] == "tool":
+                tool_bytes.setdefault(msg["tool_call_id"], len(content.encode("utf-8")))
                 tools[msg["tool_call_id"]] = (
                     content if len(content) <= 760 else content[:420] + "…" + content[-310:]
                 )
@@ -179,13 +186,46 @@ def probe(name, seq, mode="report", *, change=False, case=None, files=FILES, rej
                 or "check feedback" in content
             ):
                 reminders.append(content[:330])
+    if cli.runner:
+        info["nested_guidance"] = any("Nested sentinel TC-197" in str(r["messages"]) for r in svc.data)
+        info["first_tool_bytes"] = list(tool_bytes.values())
+        info["summary_requested"] = any(
+            "summarize the conversation above" in str(m.get("content")).lower()
+            for req in svc.data
+            for m in req["messages"]
+            if m["role"] == "user"
+        )
     info.update(tools=tools, reminders=list(dict.fromkeys(reminders)))
     print(json.dumps(info, ensure_ascii=False), flush=True)
 
 
-if __name__ == "__main__":
-    args = options("bench-fixture", 0, parser.parse_args().host.resolve(strict=True))
-    args.turns, args.timeout, args.metrics_only = 10, 35, False
+def paired(runner):
+    def command(cmd):
+        if runner == "codex":
+            return tool("exec_command", cmd=cmd)
+        if runner == "opencode":
+            return tool("shell", command=cmd, description="Check synthetic fixture")
+        return tool("bash" if runner == "pi" else "shell", command=cmd)
+
+    def run(name, calls, *, change=False):
+        files = {**FILES, "file.txt": "red\nblue\n"}
+        if name == "large":
+            files = {**FILES, "catalog.txt": missions.CATALOGUE}
+        probe(name, [[call] for call in calls] + [["Done."]] * 3, "free", change=change, files=files)
+
+    run("shell-exit", [command("python3 verify.py")])
+    run("scope", [command("cat lib/a.py") if runner == "codex" else read("lib/a.py")])
+    run("ignored", [command("cat .venv/rate.dat")])
+    if runner != "codex":
+        run("blind-write", [save()])
+        run("partial-write", [read(limit=1), save()])
+        run("stale-write", [read(), save()], change=True)
+        run("large", [read("catalog.txt")])
+    if runner in ("opencode", "argentic"):
+        run("grep-file", [tool("grep", pattern="blue", path="file.txt")])
+
+
+def host_probes():
     probe("free-text", [["User-visible reply."]], "free")
     probe("free-submit", [["User-visible reply.", tool("agsdl_submit_result", results={})]], "free")
     probe("free-empty", [[tool("agsdl_submit_result", results={})]], "free")
@@ -277,3 +317,24 @@ if __name__ == "__main__":
     )
     probe("pipe", [[shell("python3 verify.py | tail -n 2")], [report("Blocked.")]])
     probe("pipefail", [[shell("set -o pipefail; python3 verify.py | tail -n 2")], [report("Blocked.")]])
+
+
+if __name__ == "__main__":
+    cli = parser.parse_args()
+    cli.binary = cli.binary.resolve(strict=True)
+    # The identifier selects the same tool profile as the live runs. The provider is always local and fake.
+    args = options("hy4-flash" if cli.runner else "bench-fixture", 0, cli.binary, cli.binary)
+    args.turns, args.timeout, args.metrics_only = 10, 35, False
+    if cli.runner == "pi":
+        if cli.pi_source is None:
+            parser.error("Supply --pi-source for pi")
+        cli.pi_source = cli.pi_source.resolve(strict=True)
+    if cli.runner == "codex":
+        disable_multi_agent()
+    if cli.runner in ("opencode", "pi"):
+        args.relay_mode = "normalized"
+        b.codex = reference(cli)
+    if cli.runner:
+        paired(cli.runner)
+    else:
+        host_probes()

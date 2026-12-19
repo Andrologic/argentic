@@ -86,6 +86,24 @@ appels par l’hôte, y compris les commandes shell et le contrôleur AgSDL. Le 
 requête suivante. Une soumission immédiate peut empêcher cette dernière requête.
 Dans les sondes d’échec shell, `observed.txt` conserve alors le code de sortie réel.
 
+Les contrôles comparatifs ci-dessous imposent une lecture, une écriture ou une
+commande équivalente à chaque client qui expose cette capacité. Le serveur
+simulé reprend le nom de profil `hy4-flash` pour sélectionner les mêmes outils.
+Aucune requête ne part vers Go. La préparation de pi est décrite plus bas.
+
+```sh
+python3 -B docs/audit-harnais/probes.py "$HOST" --paired argentic
+python3 -B docs/audit-harnais/probes.py "$OPENCODE" --paired opencode
+python3 -B docs/audit-harnais/probes.py "$CODEX" --paired codex
+python3 -B docs/audit-harnais/probes.py "$NODE" --paired pi --pi-source "$PI_SOURCE"
+```
+
+Le marqueur `nested_guidance` indique si la consigne du sous-dossier est parvenue
+au fournisseur après la lecture d’un fichier voisin. Pour `stale-write`, le
+serveur remplace le contenu par `human` entre la première lecture et le second
+appel. Le champ `checker` indique la valeur finale. Seuls les clients qui
+présentent `write` reçoivent ces tests de remplacement complet.
+
 Les sondes `context-normal` et `context-limited` injectent une erreur HTTP 400
 `context_length_exceeded` au-delà de 50 000 caractères de JSON resérialisé.
 Ce seuil force le chemin de récupération. Il ne reproduit aucun tokenizer.
@@ -113,7 +131,15 @@ python3 -B docs/audit-harnais/replay.py --model "$MODEL" \
   --runner opencode --binary "$OPENCODE" --case git-layers
 python3 -B docs/audit-harnais/replay.py --model "$MODEL" \
   --runner pi --binary "$NODE" --pi-source "$PI_SOURCE" --case git-layers
+python3 -B docs/audit-harnais/measure_context.py --host "$HOST" --model "$MODEL"
 ```
+
+La [mesure du contexte](measure_context.py) impose le premier appel de la
+mission `lookup` à l’hôte. Seule la requête suivante est envoyée au modèle réel,
+avec un plafond de 64 jetons de sortie. Le relais relève l’usage et écarte la
+réponse sans exécuter les appels proposés. Les deux lectures montrent uniquement
+le premier des trois codes. La recherche les trouve tous. Il s’agit du coût
+d’une requête après une décision donnée, distinct du coût de la mission complète.
 
 Pour pi, fournir une archive de travail isolée de la révision
 `e23f1932cad1d985051348ab7c02fddeaaec5f9f`, montée en lecture seule.
@@ -128,7 +154,12 @@ Le lanceur produit les métriques du banc historique, sans les messages ni les a
 des outils. Les variantes ne concernent que les dépôts synthétiques.
 
 - `git-off` fixe `shellGit` à `false`.
-- `git-notice`, `scope-notice` et `shell-notice` ajoutent chacune une consigne isolée
+- `git-context` conserve `shellGit: false`. Pour les deux dépôts Git de test
+  exclusivement, le banc capture `git diff --cached` et `git diff` avant tout appel
+  à l’agent. Il joint ces données au contexte sans monter `.git`. La comparaison
+  avec `git-off` isole l’apport d’informations disponibles au début de la mission.
+  Elle ne teste ni l’actualisation, ni le filtrage des fichiers d’un dépôt réel.
+- `git-notice`, `scope-notice`, `read-notice` et `shell-notice` ajoutent chacune une consigne isolée
   via `appendSystemPrompt`. Leurs textes figurent dans `NOTICES`.
 - `nested` simule la découverte en ajoutant au relais la consigne connue du dépôt
   après un appel pertinent à `read` ou `list`. Le relais peut la présenter à nouveau
