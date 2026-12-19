@@ -372,6 +372,7 @@ pub struct Harness {
     context_window: Option<u32>,
     protected_prefix_len: Option<usize>,
     mission_message_count: usize,
+    project_instructions: Option<(&'static str, String)>,
     provider_credential: Option<String>,
     strip_inline_think: bool,
     plan: PlanMode,
@@ -390,6 +391,7 @@ impl Harness {
             context_window: None,
             protected_prefix_len: None,
             mission_message_count: 1,
+            project_instructions: None,
             provider_credential: None,
             strip_inline_think: false,
             plan: PlanMode::Off,
@@ -398,6 +400,15 @@ impl Harness {
             tool_choices: ToolChoiceCache::default(),
             run_requests: None,
         }
+    }
+
+    /// Root instructions already supplied in the protected prefix of this work.
+    pub fn with_project_instructions(
+        mut self,
+        instructions: Option<(&'static str, String)>,
+    ) -> Self {
+        self.project_instructions = instructions;
+        self
     }
 
     /// Share a request ceiling with other runs. Passing None disables that
@@ -493,6 +504,7 @@ impl Harness {
                 .work_resources()
                 .unwrap_or_else(|| Arc::new(crate::tools::WorkResources::new(settings))),
         );
+        output.seed_guidance(self.project_instructions.clone());
         self.run_with_budget(
             work,
             port,
@@ -567,6 +579,7 @@ impl Harness {
                 retry_output_cap: None,
                 plan_locked: self.plan.locked(),
                 plan_context: None,
+                guidance_context: None,
                 budget,
                 output,
                 turn_limit,
@@ -918,6 +931,7 @@ struct Instance<'a> {
     retry_output_cap: Option<u32>,
     plan_locked: bool,
     plan_context: Option<String>,
+    guidance_context: Option<String>,
     budget: Arc<Mutex<Budget>>,
     output: ToolOutput,
     turn_limit: u32,
@@ -1016,6 +1030,9 @@ impl Instance<'_> {
             replaced => Some(replaced.into_owned()),
         };
         let messages = RequestMessages::new(owned.as_mut().unwrap_or(&mut work.messages));
+        if let Some(guidance) = &self.guidance_context {
+            messages.messages.push(Message::User(guidance.clone()));
+        }
         if let Some(plan) = &self.plan_context {
             messages.messages.push(Message::User(plan.clone()));
         }
@@ -1329,8 +1346,8 @@ impl Instance<'_> {
     ) -> Result<BatchOutcome, Failure> {
         let parallelism = self.harness.settings.limit("maxParallelReads") as usize;
         let mut outcome = BatchOutcome::Complete;
-        let mut failed = |call: &ToolCall| {
-            if crate::tools::file_mutation(&call.name) {
+        let mut failed = |call: &ToolCall, deferred: bool| {
+            if deferred || crate::tools::file_mutation(&call.name) {
                 outcome = BatchOutcome::FileChangeFailed;
             }
         };
@@ -1338,7 +1355,7 @@ impl Instance<'_> {
         while !pending.is_empty() {
             self.check_review_budget()?;
             if refused.contains(&pending[0].id) {
-                failed(&pending[0]);
+                failed(&pending[0], false);
                 self.publish_tool(
                     turn,
                     &pending[0],
@@ -1380,7 +1397,7 @@ impl Instance<'_> {
                     "read" | "list" | "glob" | "grep" | crate::tools::SKILL
                 )
             {
-                failed(call);
+                failed(call, false);
                 self.publish_tool(turn, call, PLAN_REQUIRED, &mut work.messages)
                     .await?;
                 continue;
@@ -1446,7 +1463,11 @@ impl Instance<'_> {
                         serde_json::to_string(&page).map_err(|e| Failure::Port(e.to_string()))?
                     }
                     Err(error) => {
-                        failed(call);
+                        failed(
+                            call,
+                            call.name == "shell"
+                                && error.starts_with(crate::tools::GUIDANCE_DEFERRED),
+                        );
                         match crate::tools::ResourceError::from_message(&error) {
                             Some(limit) => json!({
                                 "error":error,

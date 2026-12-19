@@ -21,6 +21,8 @@ pub use shell::{
 
 mod confined;
 mod edit;
+mod guidance;
+pub(crate) use guidance::DEFERRED as GUIDANCE_DEFERRED;
 pub(crate) mod ignore;
 mod output;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
@@ -1111,13 +1113,13 @@ impl Registry {
         let output = output.clone();
         tracker
             .spawn_blocking(move || {
-                let (_guards, _workspace, _policy) = (guards, workspace, policy);
+                let (_guards, _workspace) = (guards, workspace);
                 let text = mutation.run(
-                    (index, &registry.roots[index]),
+                    (index, &registry),
                     directories,
                     &cancel,
                     &output,
-                    registry.publication_journal.as_deref(),
+                    &policy,
                     |error| output.publication_error(&call.id, error),
                 )?;
                 output
@@ -1260,6 +1262,14 @@ impl Registry {
             versions
                 .record(path, metadata, args.cursor.is_some())
                 .map_err(|error| error.to_string())?;
+        }
+        if self.toolbox.writes {
+            let directory = if call.name == "read" {
+                path.parent().unwrap_or(Path::new(""))
+            } else {
+                path
+            };
+            self.observe_directory(args.root, directory, policy, output);
         }
         Ok(page)
     }

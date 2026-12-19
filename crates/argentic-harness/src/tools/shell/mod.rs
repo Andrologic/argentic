@@ -1083,6 +1083,10 @@ fn run(
                     "Publication status: partial ({} applied, {discarded} discarded)\n", pending.len()
                 ));
             }
+            registry.check_guidance(
+                pending.iter().map(|(index, _, change)| (*index, change)),
+                &publication, output, cancel, true,
+            )?;
             Ok((outcome, Some(publication), pending))
         });
         let mut cleanup_errors = Vec::new();

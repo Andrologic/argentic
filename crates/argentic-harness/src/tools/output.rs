@@ -91,6 +91,7 @@ impl Page {
             publication_failures: None,
             work_resources: None,
             read_versions: None,
+            guidance: None,
         }
         .one_shot(text, scope)
     }
@@ -141,6 +142,7 @@ impl From<NamedTempFile> for OverflowFile {
 pub struct ToolOutput {
     pub(super) work_resources: Option<Arc<super::WorkResources>>,
     pub(super) read_versions: Option<Arc<super::mutation::ReadVersions>>,
+    pub(super) guidance: Option<Arc<super::guidance::Guidance>>,
     pub(super) credential: Option<Arc<str>>,
     available: Option<Arc<AtomicUsize>>,
     publication_failures: Option<Arc<PublicationReportStore>>,
@@ -195,6 +197,7 @@ impl ToolOutput {
             publication_failures: Some(Arc::default()),
             work_resources: None,
             read_versions: Some(Arc::default()),
+            guidance: Some(Arc::default()),
         }
     }
 

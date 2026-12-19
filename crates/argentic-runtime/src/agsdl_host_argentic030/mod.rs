@@ -1060,14 +1060,7 @@ impl Executor {
             port.set_completion_shell(shell);
             workers
         });
-        let project = prompt::project_instructions(
-            &registry,
-            &policies,
-            &workspace,
-            &credentials,
-            &work_cancel,
-        )
-        .await;
+        let project = registry.project_instructions(&work_cancel).await;
         if let Some((file, _)) = &project {
             port.event(Event::ProjectInstructionsLoaded { file }, &work_cancel)
                 .await
@@ -1078,7 +1071,7 @@ impl Executor {
             .map(|names| prompt::workspace_overview(names, &credentials));
         let mission_messages = 1 + usize::from(reference.is_some());
         let repository_context =
-            prompt::repository_context(project, workspace_overview).map(Message::User);
+            prompt::repository_context(project.clone(), workspace_overview).map(Message::User);
         let initial_context = 1 + usize::from(repository_context.is_some());
         let mut messages = Vec::with_capacity(history.len() + initial_context + mission_messages);
         messages.push(Message::System(system));
@@ -1090,6 +1083,7 @@ impl Executor {
         messages.push(Message::User(mission));
         let (_send, steer) = tokio::sync::mpsc::channel(1);
         let mut harness = Harness::new(provider, registry, settings)
+            .with_project_instructions(project)
             .with_run_request_budget(Some(self.run_requests.clone()))
             .with_inline_think_stripping(self.config.strip_inline_think(&model))
             .with_tool_choice_cache(self.tool_choices.clone())

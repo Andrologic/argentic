@@ -335,8 +335,21 @@ impl Instance<'_> {
         max_output: u32,
     ) -> Result<Response, Failure> {
         let (definitions, tool_bytes) = tools;
-        let mut compaction_bytes =
-            tool_bytes.saturating_add(self.plan_context.as_ref().map_or(0, String::len));
+        if matches!(self.request_kind, super::RequestKind::Turn) {
+            self.guidance_context = self
+                .harness
+                .registry
+                .guidance_context(
+                    &self.output,
+                    self.tracker,
+                    self.cancel,
+                    self.harness.context_window,
+                )
+                .await;
+        }
+        let mut compaction_bytes = tool_bytes
+            .saturating_add(self.plan_context.as_ref().map_or(0, String::len))
+            .saturating_add(self.guidance_context.as_ref().map_or(0, String::len));
         if self.delivery.preserve_parent_attempt {
             // A summary or a retry can make the next attempt the last one.
             compaction_bytes = compaction_bytes.saturating_add(delegate::FINAL_TURN.len() + 32);

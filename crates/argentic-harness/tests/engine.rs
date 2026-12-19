@@ -22,6 +22,9 @@ use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot, Notify};
 use tokio_util::sync::CancellationToken;
 
+#[path = "engine/guidance.rs"]
+mod guidance;
+
 fn call(id: &str, name: &str, arguments: Value) -> Chunk {
     Chunk::ToolCall(ToolCall {
         id: id.into(),

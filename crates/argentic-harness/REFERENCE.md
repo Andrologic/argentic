@@ -1167,12 +1167,30 @@ and the AgSDL submission contract. The first request states whether
 required fields. The prompt can show up to 12 root-zero
 names in 256 bytes using the list tool's confined scan, ignore rules and
 current read policy. It omits the overview if the scan is incomplete.
-Argentic uses the confined file tool to
-load up to 8 KiB from workspace root 0. It loads `AGENTS.md` first and
+Argentic uses confined reads to load up to 8 KiB from workspace root 0.
+It loads `AGENTS.md` first and
 falls back to `CLAUDE.md` if `AGENTS.md` is absent, blank, unreadable without
 approval or excluded by credential screening. The
-`argentic.projectInstructionsLoaded` event names the loaded file. The model
-reads nested instructions if present in directories it edits.
+`argentic.projectInstructionsLoaded` event names the loaded file.
+
+For writable work, successful file reads and directory queries discover
+guidance in the requested directory and its ancestors within the selected
+root. The same precedence applies at each level. The closest instructions
+win within their subtree. The host checks current read permissions again
+before adding scoped guidance to each model request, outside the system
+prompt and compacted history. At most 64 directories share 24 KiB or
+one quarter of the advertised window, whichever is smaller. Truncated
+blocks tell the model to read the remainder if needed.
+
+Before publishing an edit, the harness compares applicable excerpts with
+those presented to the model. New, changed or withdrawn guidance defers
+the whole operation, including both sides of a patch move. A read in the
+same response cannot authorize an edit. A shell command has already run
+in the private copy when its actual changes are checked. Deferral withholds
+workspace publication and any following submission in that response.
+It cannot undo external side effects. The model must decide whether to retry.
+This mechanism belongs to the model loop. A direct `Registry::read_tool`
+call or host completion check has no model request to defer to.
 
 Set top-level `systemPrompt` in `--argentic-config` to replace the built-in
 coding method, or `appendSystemPrompt` to add instructions to that method.

@@ -143,8 +143,27 @@ exclu, il essaie `CLAUDE.md`. L’événement
 `argentic.projectInstructionsLoaded` indique le fichier chargé. Les consignes
 arrivent dans un message utilisateur distinct qui nomme le fichier source.
 Elles guident les conventions et les commandes locales. La mission, le
-contrat AgSDL, les permissions et les règles de soumission priment. L’agent
-lit les consignes présentes dans les répertoires qu’il modifie.
+contrat AgSDL, les permissions et les règles de soumission priment.
+
+Pour une mission modifiable, les outils de lecture déclenchent la recherche
+de consignes entre la racine sélectionnée et le dossier consulté. Le harnais
+applique la même priorité à chaque niveau et indique au modèle que la règle
+la plus proche prime dans son dossier. Il vérifie à nouveau les fichiers
+avant de les inclure dans la requête suivante. Les consignes locales restent
+distinctes du prompt système et de l’historique à compacter. Elles occupent
+au plus 24 Kio par requête et un quart de la fenêtre annoncée, selon
+l’estimation de trois octets par jeton. Jusqu’à 64 dossiers se partagent
+cette limite. Les extraits tronqués sont signalés.
+
+Avant de publier une écriture, le harnais vérifie les dossiers de toutes
+les cibles, y compris les deux côtés d’un déplacement. Une règle nouvelle,
+modifiée ou retirée diffère la publication de cet appel jusqu’à une nouvelle
+requête au modèle. Une lecture et une écriture groupées ne valent donc pas
+prise de connaissance. Le modèle peut ajuster son action et la redemander.
+Pour le shell, la commande a déjà tourné dans la copie privée lorsque les
+chemins modifiés sont connus. Le harnais peut écarter la publication de
+l’ensemble de ces fichiers. Il ne rejoue jamais la commande et ne peut pas
+annuler d’éventuels effets externes déjà autorisés.
 
 `maxTurns` vaut 96 par défaut pour laisser de la place aux cycles de
 lecture, modification et vérification. La limite de sortie par réponse,

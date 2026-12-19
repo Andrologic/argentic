@@ -208,20 +208,28 @@ impl Mutation {
 
     pub(super) fn run(
         self,
-        (index, root): (usize, &Root),
+        (index, registry): (usize, &super::Registry),
         directories: Directories,
         cancel: &CancellationToken,
         output: &super::ToolOutput,
-        journal: Option<&dyn PublicationJournal>,
+        policy: &super::DispatchPolicy,
         on_failure: impl FnOnce(FailedPublication) -> String,
     ) -> Result<String, String> {
+        let root = &registry.roots[index];
         let changes = self
             .plan(root, directories, cancel, output.read_versions.as_ref())
             .map_err(|e| e.to_string())?;
+        registry.check_guidance(
+            changes.iter().map(|change| (index, change)),
+            policy,
+            output,
+            cancel,
+            false,
+        )?;
         let applied = publish(
             changes.iter().map(|change| (index, root, change)),
             cancel,
-            journal,
+            registry.publication_journal.as_deref(),
             on_failure,
         )?;
         #[cfg(all(
@@ -933,10 +941,6 @@ thread_local! {
 }
 
 impl Change {
-    #[cfg(all(
-        target_os = "linux",
-        any(target_arch = "aarch64", target_arch = "x86_64")
-    ))]
     pub(super) fn path(&self) -> &Path {
         &self.target.relative
     }
