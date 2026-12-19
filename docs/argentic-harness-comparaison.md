@@ -1,5 +1,8 @@
 # Outils et prompts d’Argentic face à dix harnais locaux
 
+Cet audit décrit l’état avant les corrections. Les trois priorités ont été
+implémentées dans `2fb413f` et [comparées avec Qwen 4](argentic-harness-evaluation.md#effet-des-trois-corrections-sur-qwen-4).
+
 **Recommandation pour Argentic 0.2.0** — Garder les noms actuels et prendre
 OpenCode comme référence pour les appels courants. Sur six opérations simples,
 cinq appels OpenCode ont déjà la forme attendue par Argentic. La différence
@@ -272,7 +275,8 @@ Le [banc Qwen 4](argentic-harness-evaluation.md#qwen-4-sur-la-passerelle-locale)
 a mesuré 57 réussites sur 60 et trois expirations, avec 60 vérifications
 indépendantes réussies. Les relevés réduits ne conservent pas les arguments
 des outils. Ils ne permettent pas d’attribuer les échecs à la nouveauté du
-harnais. Les essais suivants restent à conduire.
+harnais. Le protocole proposé ci-dessous distingue les changements.
+Le premier essai publié mesure les trois ensemble.
 
 1. Rejouer les vingt tâches avec le même modèle, le même protocole, les
    mêmes graines et budgets, en alternant l’ordre des variantes sur une

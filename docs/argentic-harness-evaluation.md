@@ -1,5 +1,7 @@
 # Évaluation locale du harnais Argentic
 
+[Effet des trois corrections sur Qwen 4](#effet-des-trois-corrections-sur-qwen-4)
+
 [Version 0.2.0 — essais hors ligne et campagne Qwen 4](#qualification-de-la-version-020)
 
 Sur Linux, avec Rust 1.97.1, GNU time et les dépendances Cargo en cache, lancer
@@ -1271,4 +1273,139 @@ d’isoler la part de chaque facteur.
 
 ```sh
 python3 scripts/summarize-real-models.py docs/a72a922-chat-relances.jsonl
+```
+
+## Effet des trois corrections sur Qwen 4
+
+**Les deux versions ont réussi les vingt tâches.** Le 19 décembre 2026,
+la version modifiée a utilisé 18 requêtes de moins et économisé 61 400 jetons
+d’entrée sur cette série. Le témoin réussissait déjà tout, ce qui empêche
+de mesurer une hausse du taux de réussite sur ces tâches.
+
+Le témoin `9a81e40` et la version `2fb413f` ont été compilés avec Rust 1.97.1
+en profil de développement sans symboles de débogage. Les [trois corrections](argentic-harness-comparaison.md)
+portent sur la règle de fin, les erreurs de lecture et de recherche et
+le choix de l’outil d’édition. Elles sont évaluées ensemble, sans alias.
+Le banc utilise `argentic` pour le témoin et `argentic-fixed` pour la
+version modifiée. Les empreintes des deux exécutables figurent dans chaque
+en-tête. Le champ `revision` identifie le banc.
+
+### Vingt tâches historiques
+
+[Relevé des quarante essais](2fb413f-qwen-comparaison.jsonl), banc `2fb413f`,
+une paire par tâche, graine demandée 43. Le vérificateur indépendant et
+l’hôte ont accepté les quarante essais. Les 226 requêtes ont reçu un
+HTTP 200 avec compteurs complets.
+
+| Mesure | Témoin | Modifié | Écart |
+|---|---:|---:|---:|
+| Réussites | 20/20 | 20/20 | 0 |
+| Requêtes | 122 | 104 | −14,8 % |
+| Requêtes médianes par tâche | 6 | 5 | −1 |
+| Appels d’outils émis | 165 | 148 | −10,3 % |
+| Dont appels à `shell` | 42 | 29 | −13 |
+| Jetons d’entrée | 379 940 | 318 540 | −16,2 % |
+| Jetons de sortie | 17 020 | 15 941 | −6,3 % |
+| Durée cumulée | 276,92 s | 261,68 s | −5,5 % |
+
+La version modifiée fait moins de requêtes sur 11 tâches, autant sur 7 et
+davantage sur 2. Le gain de 9 tours sur `c-make-retry-delay` représente à
+lui seul la moitié du gain net. Sur `python-pytest`, le nombre de tours
+passe au contraire de 4 à 11. Sur `policy-ask-secret-store`, il passe de
+2 à 3. La durée dépend aussi de la charge locale, qui n’a pas été isolée.
+
+Les deux versions émettent exactement vingt soumissions, une par tâche,
+sans choix forcé observé, et quinze appels à `edit` chacune. Aucun appel à
+`apply_patch` n’apparaît dans cette série. La baisse des appels à `shell`
+ne suffit pas à établir que les tests ont été exécutés aussi souvent.
+Pour les deux tâches instrumentées, `agent_tests` n’a identifié de bilan
+de test direct sur aucune des deux versions.
+
+### Huit essais ciblés
+
+[Relevé des seize essais](2fb413f-qwen-cibles.jsonl), banc `4da6dca`,
+option `--harness-probes`, graine demandée 43. Les deux versions ont
+obtenu **8/8** sur le résultat vérifié. Le témoin utilise 38 requêtes et
+134 884 jetons d’entrée, la version modifiée 39 et 155 707.
+Le gain de la série principale ne se retrouve donc pas sur ce petit lot.
+
+| Tâches | Témoin | Modifié | Ce que montrent les appels |
+|---|---:|---:|---|
+| Trois réponses libres | 12 tours | 12 tours | 3 soumissions facultatives contre 2. La version modifiée répond librement sur `new-module`. |
+| Trois contrôles sans champ requis | 12 tours | 12 tours | 3 soumissions de chaque côté, sans choix forcé observé. |
+| Recherche paginée | 9 tours | 8 tours | 4 appels à `grep` de chaque côté, dont 2 avec `cursor` et 3 avec `include`. |
+| Patch sur deux fichiers | 5 tours | 7 tours | 1 appel à `apply_patch` contre 2, tous avec `patch_text`. |
+
+Chaque version a envoyé six appels à `edit` avec `old_text` et `new_text`.
+Aucune des variantes de noms suivies n’apparaît. Ces observations ne
+justifient pas d’ajouter des alias. Elles ne mesurent pas la capacité à
+corriger une faute de paramètre quand le modèle n’en commet pas.
+
+Le cas du patch demandait explicitement une seule opération. Les deux
+appels de la version modifiée méritent donc un examen, même si les fichiers
+sont corrects. Les compteurs seuls ne disent pas si le premier a échoué.
+
+### Sensibilité aux graines
+
+Les [reprises des trois tâches](2fb413f-qwen-reprises.jsonl) ayant les
+plus grands écarts absolus en tours ont utilisé le banc `4da6dca`.
+Leurs douze résultats sont corrects. Pour les graines 44 et 45 réunies,
+l’écart tombe à un tour sur six paires, 31 contre 30. La sélection des cas
+après observation empêche d’extrapoler ces reprises au corpus entier.
+
+| Requêtes du témoin → version modifiée | Graine 43 | Graine 44 | Graine 45 |
+|---|---:|---:|---:|
+| `python-pytest` | 4 → 11 | 4 → 4 | 4 → 4 |
+| `readme-from-code` | 9 → 4 | 5 → 4 | 4 → 4 |
+| `c-make-retry-delay` | 16 → 7 | 6 → 8 | 8 → 6 |
+
+Les [reprises du patch](2fb413f-qwen-patch.jsonl) ont porté sur ce seul cas.
+Avec les graines 44 puis 45, le témoin émet 1 puis 2 appels à `apply_patch`,
+la version modifiée 2 puis 2. Un dernier diagnostic avec la graine 43
+donne 2 appels de chaque côté. Le premier appel de chaque version a reçu
+une erreur `Invalid apply_patch` et le second a abouti. L’observation
+ponctuelle porte sur la catégorie d’erreur dans l’historique retransmis.
+Les relevés réduits ne conservent pas le texte de cette erreur.
+Les six résultats sur disque sont corrects. Le format du patch reste
+un point faible, même avec le bon nom de paramètre. Le nombre d’appels
+du témoin varie à graine identique.
+
+### Conditions de comparaison
+
+La passerelle locale servait l’alias `andrologic-chat` en Chat Completions.
+Aux différents points de contrôle, le même processus Basalt utilisait
+`Qwen4-35B-A3B-NVFP4.basalt` et DFlash2. Les poids n’ont pas été hachés.
+L’ordre des deux exécutables alterne d’une tâche à l’autre et s’inverse
+à la répétition suivante. Chaque tentative dispose d’un dépôt neuf.
+Les relevés ont été réduits avec `--metrics-only` et le système résumé à
+`Linux ARM64`. Les fichiers JSONL sont à analyser séparément.
+
+Reprendre la [configuration de la passerelle locale](#passerelle-dinférence-locale-avec-authentification)
+et renseigner les chemins des deux exécutables, du jeton et des
+installations de test. Pour rejouer la comparaison principale, lancer
+la commande suivante depuis la racine du dépôt.
+
+```sh
+python3 -B scripts/bench-real-models.py \
+  --model andrologic-chat --port 1234 --upstream-kind gateway --api-key-file "$JETON" \
+  --argentic-host "$TEMOIN" --argentic-fixed-host "$MODIFIE" \
+  --rust-sysroot "$RUST" --pytest-dir "$PYTEST" \
+  --argentic-toolchain "$RUST" --argentic-toolchain "$PYTEST_AGENT" \
+  --context 32768 --turns 20 --output-tokens 4096 --timeout 180 \
+  --output-token-field max_tokens --temperature 0 --seed 42 --metrics-only --repeat 1
+```
+
+Ajouter `--harness-probes` pour la série ciblée. Pour les trois reprises
+historiques, remplacer `--repeat 1` par
+`--case python-pytest --case readme-from-code --case c-make-retry-delay --start-repetition 2 --repeat 2`.
+Pour les reprises isolées du patch, un filtre local sur `harness_probes()`
+a retenu uniquement le nom terminé par `/patch`. Les répétitions 2 et 3
+ont précédé le nouveau passage de la répétition 1. Les en-têtes identiques
+de ces deux commandes ont été réunis en un seul. Chaque graine demandée
+est la somme de 42 et du numéro de répétition.
+
+```sh
+for fichier in docs/2fb413f-qwen-*.jsonl; do
+    python3 scripts/summarize-real-models.py "$fichier"
+done
 ```
