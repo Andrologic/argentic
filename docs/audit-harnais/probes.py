@@ -356,6 +356,14 @@ def host_probes():
     probe("free-submit", [["User-visible reply.", tool("agsdl_submit_result", results={})]], "free")
     probe("free-empty", [[tool("agsdl_submit_result", results={})]], "free")
     probe("required-text", [["No submit."], [report("Explicit reply.")]])
+    # Compare the corrective instruction with what the contract actually accepts.
+    invalid = [
+        [tool("agsdl_submit_result", results={key: "Completed."})] for key in ("summary", "changes", "result")
+    ]
+    probe("free-invalid-text", [invalid[0], ["Completed."]], "free")
+    probe("free-invalid-empty", [invalid[0], [tool("agsdl_submit_result", results={})]], "free")
+    probe("free-invalid-repeat", invalid, "free")
+    probe("required-invalid-text", [invalid[0], ["Completed."], [report("Explicit reply.")]])
     probe("bad-edit-submit", [[edit("absent"), report()]])
     # A same-turn submission has no next provider call. Persist the actual exit status as evidence.
     failing = shell("python3 verify.py; rc=$?; echo $rc > observed.txt; exit $rc")

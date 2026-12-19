@@ -79,8 +79,8 @@ python3 -B scripts/bench-real-models.py --check-fixtures \
 python3 -B docs/audit-harnais/probes.py "$HOST"
 ```
 
-[Les sondes](probes.py) émettent une ligne JSON par expérience. Les [96 observations](sondes.jsonl)
-réunissent les 34 sondes propres à l’hôte et aux vérificateurs (`series=host`) et les
+[Les sondes](probes.py) émettent une ligne JSON par expérience. Les [100 observations](sondes.jsonl)
+réunissent les 38 sondes propres à l’hôte et aux vérificateurs (`series=host`) et les
 62 contrôles des profils (`series=paired`, dont deux sur le barème du coffre).
 Le champ `series` est ajouté au regroupement des cinq sorties. Les sondes font passer les
 appels par l’hôte, y compris les commandes shell et le contrôleur AgSDL. Le champ
@@ -88,6 +88,14 @@ appels par l’hôte, y compris les commandes shell et le contrôleur AgSDL. Le 
 `checker` les observations sur les fichiers et `tools` les retours visibles dans la
 requête suivante. Une soumission immédiate peut empêcher cette dernière requête.
 Dans les sondes d’échec shell, `observed.txt` conserve alors le code de sortie réel.
+
+Quatre sondes de correction commencent par la même soumission invalide, avec
+un champ `summary` non déclaré. En fin libre, le fournisseur enchaîne avec
+un texte seul (`free-invalid-text`), un objet de résultats vide
+(`free-invalid-empty`) ou deux autres champs inconnus (`free-invalid-repeat`).
+Avec rapport obligatoire, `required-invalid-text` répond d’abord par du texte,
+puis par une soumission valide. Comparer les instructions de correction, le
+nombre de tours, l’état de l’hôte et le texte retenu.
 
 Les contrôles comparatifs ci-dessous imposent une lecture, une écriture ou une
 commande équivalente à chaque client qui expose cette capacité. Le serveur

@@ -98,6 +98,30 @@ contexte inchangée éviterait au modèle de recopier le fichier ou de changer d
 | [Réduction du contexte](../../crates/argentic-harness/src/loop/compaction.rs#L76) | L’estimation utilise trois octets par jeton. Des aperçus, résumés puis omissions permettent de libérer de l’espace. Le serveur peut déclencher une récupération par erreur explicite. | [OpenCode réduit le contenu par paliers][oc-compact]. Exploiter les compteurs d’entrée effectivement renvoyés par le fournisseur lorsque la densité dépasse l’estimation. Garder la mission, les contraintes et la preuve du dernier test. |
 | [Correction et fin](../../crates/argentic-harness/src/loop/turn.rs#L529) | Une mutation de fichier refusée reporte la soumission du même lot. Une soumission acceptée clôt le lot, les appels suivants sont écartés. Le rapport peut être vide si le contrat le permet. | [OpenFuse distingue le statut d’une action et son reçu][fuse]. Exiger la preuve adaptée à la mission. Un échec attendu peut constituer le résultat demandé. |
 
+### La reprise après une soumission refusée
+
+En fin libre, le [prompt initial](../../crates/argentic-runtime/src/agsdl_host_argentic030/prompt.rs#L203)
+rend la soumission facultative. Pour les missions du banc sans résultat déclaré,
+le [schéma](../../crates/argentic-runtime/src/agsdl_host_argentic030/mod.rs#L1330)
+interdit d’ajouter des champs à `results`. Si le modèle en propose un,
+le [message de correction](../../crates/argentic-harness/src/loop/turn.rs#L641)
+lui demande systématiquement de rappeler l’outil. Le contrat permet pourtant
+toujours de terminer avec du texte.
+
+Les [sondes de correction](protocole.md#contrôles-hors-ligne) utilisent toutes
+une première soumission avec une clé `summary` inconnue.
+
+| Contrat | Suite imposée après le rejet | Résultat observé |
+|---|---|---|
+| Libre | Réponse textuelle | Succès au tour 2, réponse conservée |
+| Libre | Soumission d’un objet de résultats vide | Succès au tour 2, texte vide |
+| Libre | Deux nouvelles soumissions avec d’autres clés inconnues | Échec au tour 3 |
+| Rapport obligatoire | Texte puis soumission du rapport | Succès au tour 3, seul le rapport est retenu par le banc |
+
+Un message de reprise qui rappelle les champs autorisés et la voie textuelle
+quand elle est permise éviterait de pousser le modèle à inventer d’autres noms.
+Conserver la soumission obligatoire quand le contrat l’exige.
+
 ## Outils, droits et effets
 
 Les [définitions natives](../../crates/argentic-harness/src/tools/mod.rs#L135) et
