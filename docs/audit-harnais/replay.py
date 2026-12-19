@@ -24,7 +24,7 @@ spec = importlib.util.spec_from_file_location("bench", SCRIPTS / "bench-real-mod
 bench = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(bench)
 original_fixture = bench.fixture
-ALL = {c.name: c for c in missions.CASES + missions.REUSED}
+ALL = {c.name: c for c in missions.CASES + missions.REUSED + missions.VALIDATION_CASES}
 
 
 def fixture(case, directory):
@@ -43,7 +43,7 @@ bench.fixture = fixture
 
 def controls():
     options = SimpleNamespace(rust_sysroot=None, pytest_dir=None)
-    for case in missions.CASES:
+    for case in missions.CASES + missions.VALIDATION_CASES:
         files, answer = missions.SOLUTIONS[case.name]
         tests = [
             (True, (files, answer)),

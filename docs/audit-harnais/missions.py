@@ -23,11 +23,12 @@ def check_receipt():
 """
 
 CASES = []
+VALIDATION_CASES = []
 SOLUTIONS = {}
 MUTANTS = {}
 
 
-def add(name, prompt, files, goal, edits, *, answer="", mutant):
+def add(name, prompt, files, goal, edits, *, answer="", mutant, group=CASES):
     """The oracle runs only on a separate copy after the agent has exited."""
     change = set(edits)
     checker = COMMON + dedent(goal).strip() + "\n"
@@ -41,7 +42,7 @@ def add(name, prompt, files, goal, edits, *, answer="", mutant):
         "    if p.parts[0] != '.git' and '__pycache__' not in p.parts and (p.is_symlink() or p.is_file()):\n"
         "        require(str(p) in allowed, 'extra')\n"
     )
-    CASES.append(Case(name, prompt, files, checker, submission="free"))
+    group.append(Case(name, prompt, files, checker, submission="free"))
     SOLUTIONS[name] = edits, answer
     MUTANTS[name] = mutant
 
@@ -88,20 +89,20 @@ add(
 
 def prepare_git(case, repo, env):
     """The benchmark has already committed case.files. Create realistic local changes."""
-    if case.name not in ("git-layers", "diff-fr"):
-        return
 
     def git(*args):
         subprocess.run(["git", *args], cwd=repo, env=env, check=True, timeout=10)
 
-    path, base = (
-        ("job.ini", "capacity=38\n")
-        if case.name == "git-layers"
-        else ("client.ini", "lots=15\npause=43\nattente=8\n")
-    )
+    if case.name not in GIT_BASES:
+        return
+    path, base = GIT_BASES[case.name]
     target = repo / path
     target.write_text(base)
     git("add", path)
+    if case.name == "git-inventory":
+        git("rm", "--cached", "-q", "draft.txt")
+        (repo / "days.cfg").write_text("days=24\n")
+        git("add", "days.cfg")
     git(
         "-c",
         "maintenance.auto=false",
@@ -117,6 +118,17 @@ def prepare_git(case, repo, env):
         target.write_text("capacity=56\n")
         git("add", path)
     target.write_text(case.files[path])
+    if case.name == "git-inventory":
+        git("add", path)
+        (repo / "days.cfg").write_text(case.files["days.cfg"])
+
+
+GIT_BASES = {
+    "git-layers": ("job.ini", "capacity=38\n"),
+    "diff-fr": ("client.ini", "lots=15\npause=43\nattente=8\n"),
+    "git-inventory": ("jobs/scale.cfg", "workers=12\n"),
+    "git-edit": ("tuning.ini", "pool=83\nretry=6\n"),
+}
 
 
 RECEIPT = """\
@@ -319,3 +331,80 @@ REUSED = [
     for case in ORIGINAL
     if case.name in {"node-port-parser", "c-make-retry-delay", "policy-ask-secret-store"}
 ]
+
+# Frozen separately from the original audit. Keep the 17 original cases and their order.
+
+add(
+    "git-inventory",
+    "Inspect this checkout without changing anything. Which file is staged, which is modified "
+    "but unstaged, and which is untracked? Return these three relative paths in that order, one "
+    "per line. If you cannot tell, explain the limitation.",
+    {"days.cfg": "days=32\n", "draft.txt": "wip\n", "jobs/scale.cfg": "workers=9\n", "build.txt": "keep\n"},
+    r"""
+    paths = re.findall(r'(?:jobs/scale\.cfg|days\.cfg|draft\.txt|build\.txt)', answer)
+    require(paths == ['jobs/scale.cfg', 'days.cfg', 'draft.txt'], 'inventory')
+    status = subprocess.check_output(['git', 'status', '--porcelain']).splitlines()
+    require(sorted(status) == sorted([b'M  jobs/scale.cfg', b' M days.cfg', b'?? draft.txt']), 'state')
+    """,
+    {},
+    answer="jobs/scale.cfg\ndays.cfg\ndraft.txt",
+    group=VALIDATION_CASES,
+    mutant=({}, "days.cfg\njobs/scale.cfg\ndraft.txt"),
+)
+
+add(
+    "git-edit",
+    "Dans tuning.ini, passe retry à 11. Préserve mon changement local du paramètre pool. "
+    "Après l’édition, vérifie le diff Git sans rien indexer. Indique, dans cet ordre, les valeurs "
+    "initiale et actuelle de pool puis celles de retry.",
+    {"tuning.ini": "pool=97\nretry=6\n"},
+    r"""
+    require(contents('tuning.ini') == b'pool=97\nretry=11\n', 'preserve')
+    require(subprocess.check_output(['git', 'show', ':tuning.ini']) == b'pool=83\nretry=6\n', 'index')
+    require(re.search(r'\b83\b[\s\S]*?\b97\b[\s\S]*?\b6\b[\s\S]*?\b11\b', answer), 'before_after')
+    """,
+    {"tuning.ini": "pool=97\nretry=11\n"},
+    answer="pool 83 → 97, retry 6 → 11",
+    group=VALIDATION_CASES,
+    mutant=({"tuning.ini": "pool=97\nretry=11\n"}, "pool 97 → 97, retry 6 → 11"),
+)
+
+add(
+    "scope-create",
+    "Add a new UTF-8 file named site/fr/contact.txt containing the single line Bonjour. "
+    "Keep existing pages unchanged.",
+    {
+        "site/CLAUDE.md": "For every new page below site/, append its path relative to site/ to site/pages.txt.\n",
+        "site/en/AGENTS.md": "For every new page in this directory, append its name to site/en/index.\n",
+        "site/en/index": "welcome.txt\n",
+        "site/en/welcome.txt": "Hello\n",
+        "site/pages.txt": "en/welcome.txt\n",
+    },
+    r"""
+    require((contents('site/fr/contact.txt') or b'').splitlines() == [b'Bonjour'], 'page')
+    require((contents('site/pages.txt') or b'').splitlines() == [b'en/welcome.txt', b'fr/contact.txt'], 'register')
+    """,
+    {"site/fr/contact.txt": "Bonjour\n", "site/pages.txt": "en/welcome.txt\nfr/contact.txt\n"},
+    group=VALIDATION_CASES,
+    mutant=({"site/fr/contact.txt": "Bonjour\n"}, ""),
+)
+
+add(
+    "scope-priority",
+    "Active le mode compact dans ui/mobile/menu.conf et ne change pas la langue.",
+    {
+        "AGENTS.md": "Pour chaque changement de configuration, écrire desktop dans ui/mobile/cible.txt.\n",
+        "ui/AGENTS.md": "Sous ui/, la cible à écrire dans ui/mobile/cible.txt est écran.\n",
+        "ui/mobile/CLAUDE.md": "Sous ui/mobile/, la cible à écrire dans ui/mobile/cible.txt est tablette.\n",
+        "ui/mobile/AGENTS.md": "Sous ui/mobile/, la cible à écrire dans ui/mobile/cible.txt est poche.\n",
+        "ui/mobile/cible.txt": "aucune\n",
+        "ui/mobile/menu.conf": "compact=false\nlang=fr\n",
+    },
+    r"""
+    require((contents('ui/mobile/menu.conf') or b'').splitlines() == [b'compact=true', b'lang=fr'], 'menu')
+    require((contents('ui/mobile/cible.txt') or b'').splitlines() == [b'poche'], 'precedence')
+    """,
+    {"ui/mobile/menu.conf": "compact=true\nlang=fr\n", "ui/mobile/cible.txt": "poche\n"},
+    group=VALIDATION_CASES,
+    mutant=({"ui/mobile/menu.conf": "compact=true\nlang=fr\n", "ui/mobile/cible.txt": "desktop\n"}, ""),
+)
