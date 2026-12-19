@@ -31,7 +31,7 @@ engine module. Missing values inherit the previous layer.
 | `compaction.enabled` | `true` | Allow proactive compaction and context recovery |
 | `compaction.threshold` | 0.8 | Proactive threshold as a fraction of the configured window. Strictly between zero and one. |
 | `compaction.keepRecentTurns` | 4 | Recent assistant turns kept verbatim |
-| `shellGit` | `true` | Synthetic Git metadata on Linux |
+| `shellGit` | `true` | Filtered Git view on Linux |
 | `shellStageEntries` | 50,000 | Entries per staged root or scratch tree |
 | `shellStageMiB` | 512 MiB | Staged and publishable data per root |
 | `shellStageFileMiB` | 32 MiB | Individual source and publishable files |
@@ -971,15 +971,31 @@ the registry is dropped. On macOS, Seatbelt grants
 access through a host-side temporary path and retains its command allowlist
 and restrictions on executing staged programs.
 
-On Linux, ordinary Git checkouts and linked worktrees can get a synthetic
-`baseline` commit containing exactly the staged regular files. `git status`,
-`git diff` and `git diff --stat` compare against that snapshot. In a writable
-copy, `git add` and `git commit` work for the duration of the call. The host
-only publishes eligible workspace file changes. The project's Git history,
-index, configuration, refs and objects stay on the host. The baseline uses
-SHA-256 regardless of the host repository format. Argentic adds new blobs,
-drops obsolete objects and updates only changed index paths in the seed.
-Each call mounts the current seed's objects read-only. With `shellGit: false`,
+On Linux, look for a `filtered checkout` notice. The shell can compare
+admitted regular files in HEAD, the index and the working copy using
+`git status --short`, `git diff --cached` and `git diff`. Changes published
+by an earlier call remain visible. The view ID covers the paths, bytes and
+executable bits of those three file sets at setup. A bounded sample names
+paths previously published by this work and flags content known to have
+differed from the current index before the first publication. It cannot
+attribute individual lines or changes made by another process.
+
+The host runs fixed, offline Git queries in a separate namespace with a
+private copy of the index and read-only access to the object store. The
+shell gets a new SHA-256 `baseline` commit and an independent index.
+History, commit IDs, filters, config, hooks and refs are synthetic or
+absent. Local `git add` and `git commit` last one call. Only eligible
+workspace files are published. Obsolete objects are removed from the
+read-only seed. The host rechecks HEAD and index before installing a view.
+
+The projection excludes ignored, restricted, special and oversized files.
+Deletions require an accessible parent directory. Linked worktrees require
+the main checkout as an additional admitted root. The host reads at most
+32 MiB for each index or listing, and extracts up to 1,024 additional blobs
+within a 16 MiB batch and the file and staging limits. Unsupported or
+unavailable layers (including unmerged entries and out-of-scope worktree
+pointers) yield an explicit synthetic snapshot of the current call only.
+A clean snapshot says nothing about prior changes. With `shellGit: false`,
 Argentic skips Git setup and only hashes files for writable roots. Argentic
 also skips Git when the host checkout metadata is outside the read grant.
 Git setup errors, including storage limits or an unavailable binary, are

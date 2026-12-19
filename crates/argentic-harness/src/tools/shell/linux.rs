@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 pub(super) mod launcher;
 #[cfg(test)]
 mod sandbox_compatibility;
-mod seccomp;
+pub(super) mod seccomp;
 pub(in crate::tools::shell) mod toolchains;
 use super::{
     process::{nonblocking, Capture},

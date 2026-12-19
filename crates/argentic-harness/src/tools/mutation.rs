@@ -211,12 +211,12 @@ impl Mutation {
         (index, root): (usize, &Root),
         directories: Directories,
         cancel: &CancellationToken,
-        read_versions: Option<&Arc<ReadVersions>>,
+        output: &super::ToolOutput,
         journal: Option<&dyn PublicationJournal>,
         on_failure: impl FnOnce(FailedPublication) -> String,
     ) -> Result<String, String> {
         let changes = self
-            .plan(root, directories, cancel, read_versions)
+            .plan(root, directories, cancel, output.read_versions.as_ref())
             .map_err(|e| e.to_string())?;
         let applied = publish(
             changes.iter().map(|change| (index, root, change)),
@@ -224,6 +224,13 @@ impl Mutation {
             journal,
             on_failure,
         )?;
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ))]
+        if let Some(resources) = &output.work_resources {
+            super::shell::git::published(resources, changes.iter().map(|change| (index, change)));
+        }
         let kind = if changes.iter().any(|change| change.directory) {
             "workspace"
         } else {
@@ -259,7 +266,7 @@ impl Mutation {
                 new,
                 all,
             } => {
-                let target = Target::open(root, path)?;
+                let mut target = Target::open(root, path)?;
                 let text = target.read(root, cancel)?;
                 let updated = super::edit::replace(&text, &old, &new, all, cancel)?;
                 add(target.change(Some(updated)), None)?;
@@ -270,7 +277,7 @@ impl Mutation {
                 for op in ops {
                     check_cancel(cancel)?;
                     let relative = file_path(op.path()).map_err(io::Error::other)?;
-                    let target = if matches!(op, ParsedPatchOperation::Add { .. }) {
+                    let mut target = if matches!(op, ParsedPatchOperation::Add { .. }) {
                         directories.target(root, relative)?
                     } else {
                         Target::open(root, relative)?
@@ -541,7 +548,7 @@ impl Target {
         Ok(())
     }
 
-    fn read(&self, root: &Root, cancel: &CancellationToken) -> io::Result<String> {
+    fn read(&mut self, root: &Root, cancel: &CancellationToken) -> io::Result<String> {
         self.revalidate(root)?;
         let mut file = confined::file(&root.directory, &self.relative)?;
         root.verify_location(&self.relative, confined::location(&file)?)?;
@@ -553,6 +560,13 @@ impl Target {
         root.verify_location(&self.relative, confined::location(&file)?)?;
         if !same_file(before, &file.metadata()?)? {
             return Err(io::Error::other("Mutation target changed concurrently"));
+        }
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ))]
+        {
+            self.digest = Some(digest(&SHA256, text.as_bytes()));
         }
         Ok(text)
     }
@@ -919,6 +933,23 @@ thread_local! {
 }
 
 impl Change {
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    pub(super) fn path(&self) -> &Path {
+        &self.target.relative
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    pub(super) fn original_file(&self) -> Option<(bool, Option<Digest>)> {
+        (!self.directory && self.link.is_none())
+            .then_some((self.target.before.is_some(), self.target.digest))
+    }
+
     fn apply(
         &self,
         root: &Root,

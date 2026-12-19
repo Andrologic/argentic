@@ -1532,9 +1532,10 @@ mod tests {
                 &limits,
                 &cancel,
                 &crate::tools::WorkResources::new(&Settings::default()),
+                None,
             )
             .unwrap();
-        let old_objects = object_files(&first);
+        let old_objects = object_files(&first.objects);
         assert_eq!(old_objects.len(), 4);
         fs::remove_file(root.path.join("alias")).unwrap();
         fs::remove_file(root.path.join("switch")).unwrap();
@@ -1550,10 +1551,14 @@ mod tests {
                 &limits,
                 &cancel,
                 &crate::tools::WorkResources::new(&Settings::default()),
+                None,
             )
             .unwrap();
-        assert_eq!(updated, first, "retain the existing seed directory");
-        let objects = object_files(&updated);
+        assert_eq!(
+            updated.objects, first.objects,
+            "retain the existing seed directory"
+        );
+        let objects = object_files(&updated.objects);
         assert_eq!(objects.len(), 5);
         assert_eq!(objects.intersection(&old_objects).count(), 1);
         let index = std::process::Command::new("/usr/bin/git")
@@ -1578,10 +1583,11 @@ mod tests {
                 &limits,
                 &cancel,
                 &crate::tools::WorkResources::new(&Settings::default()),
+                None,
             )
             .unwrap();
-        assert_eq!(updated, first);
-        assert_eq!(object_files(&updated).len(), 2);
+        assert_eq!(updated.objects, first.objects);
+        assert_eq!(object_files(&updated.objects).len(), 2);
     }
 
     #[test]
@@ -1630,6 +1636,7 @@ mod tests {
                             &limits,
                             &cancel,
                             &crate::tools::WorkResources::new(&Settings::default()),
+                            None,
                         )
                         .unwrap(),
                 );
@@ -1708,6 +1715,7 @@ mod tests {
                             &limits,
                             &cancel,
                             &crate::tools::WorkResources::new(&Settings::default()),
+                            None,
                         )
                         .unwrap(),
                 );

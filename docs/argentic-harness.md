@@ -540,14 +540,26 @@ privé hors de l’espace de travail publié. Linux le monte sur `/scratch`.
 `CARGO_TARGET_DIR` désigne son sous-répertoire `target`. Les fichiers copiés
 gardent leur date de modification pour les compilations incrémentales.
 
-Sur Linux, un dépôt ou worktree dont les métadonnées Git sont lisibles peut
-recevoir un commit `baseline` synthétique en SHA-256. Ce commit contient
-les fichiers ordinaires admis dans la copie. Le dépôt hôte, son historique
-et sa configuration restent privés. `git status` et `git diff` comparent la
-copie à cette référence. Dans une copie modifiable, l’index de l’appel est
-modifiable. L’index de référence réutilise les objets courants, retire les
-objets obsolètes et met à jour les chemins modifiés. Le shell monte les
-objets de la référence en lecture seule. `shellGit: false` désactive cette
+Sur Linux, la mention `filtered checkout` confirme que le shell distingue
+le contenu de HEAD, l’index et le répertoire de travail pour les fichiers
+ordinaires autorisés. On peut les comparer avec `git status --short`,
+`git diff --cached` et `git diff`. Le résultat indique la version de ces
+trois ensembles au début de l’appel. Il donne un échantillon des chemins
+publiés par la mission et signale les contenus qui différaient déjà de
+l’index actuel avant leur première modification, lorsque ce fait est connu.
+
+L’hôte lit les données Git dans un espace isolé sans réseau, sans hooks ni
+configuration du dépôt. Le shell reçoit une référence SHA-256 synthétique
+et un index privé. Un `git add` ou un commit reste local à l’appel. Les
+éditions publiées restent visibles dans les diffs suivants. La projection
+exclut les chemins ignorés et privés. Une suppression exige un dossier
+parent accessible. Un worktree lié exige que le dépôt principal fasse
+également partie des racines autorisées. La lecture se limite à 32 Mio
+par index ou liste et à 1 024 objets supplémentaires dans un lot de
+16 Mio, sous réserve des limites du shell. Si les données sont indisponibles,
+incomplètes ou incompatibles, un avis précise que l’instantané synthétique
+ne permet pas de déduire les changements antérieurs.
+`shellGit: false` désactive cette
 préparation et évite le calcul d’empreintes sur les racines en lecture seule.
 Une limite de stockage atteinte ou un binaire Git indisponible laisse la
 copie utilisable et produit un avis.

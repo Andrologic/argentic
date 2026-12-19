@@ -1023,8 +1023,13 @@ impl Executor {
             self.config.defer_mcp_tools,
             mcp_budget,
         ));
+        let mut credentials = credential.iter().map(String::as_str).collect::<Vec<_>>();
+        if let Some(reviewer) = &model_reviewer {
+            credentials.extend(reviewer.credentials.iter().map(String::as_str));
+        }
         let registry = Arc::new(
             registry
+                .with_repository_credentials(&credentials)
                 .with_extensions(skill_definitions, tools.clone())
                 .map_err(|_| missing("toolRegistry"))?,
         );
@@ -1044,10 +1049,6 @@ impl Executor {
                 }),
             None => None,
         };
-        let mut credentials = credential.iter().map(String::as_str).collect::<Vec<_>>();
-        if let Some(reviewer) = &model_reviewer {
-            credentials.extend(reviewer.credentials.iter().map(String::as_str));
-        }
         let check_workers = (!contract["completionCheck"].is_null()).then(|| {
             let shell = CompletionShell::new(
                 registry.clone(),

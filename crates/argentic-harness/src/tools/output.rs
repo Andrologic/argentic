@@ -141,7 +141,7 @@ impl From<NamedTempFile> for OverflowFile {
 pub struct ToolOutput {
     pub(super) work_resources: Option<Arc<super::WorkResources>>,
     pub(super) read_versions: Option<Arc<super::mutation::ReadVersions>>,
-    credential: Option<Arc<str>>,
+    pub(super) credential: Option<Arc<str>>,
     available: Option<Arc<AtomicUsize>>,
     publication_failures: Option<Arc<PublicationReportStore>>,
 }

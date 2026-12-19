@@ -175,6 +175,7 @@ impl SystemPrompt<'_> {
             prompt.push_str("Use python3 for Python when installed.\n");
             if cfg!(target_os = "linux") {
                 prompt.push_str("The shell starts at /workspace. Additional roots are at /directories/<index>.\n");
+                prompt.push_str("Check the shell's Git notice. A filtered checkout preserves HEAD file contents and staged changes. Use git status --short, git diff --cached and git diff. The commit ID and history are synthetic. Preserve existing changes. If checkout layers are unavailable, say so and do not infer them from a clean snapshot.\n");
             } else if cfg!(target_os = "macos") {
                 prompt.push_str("Additional shell roots are in ARGENTIC_DIRECTORY_<index>.\n");
             }

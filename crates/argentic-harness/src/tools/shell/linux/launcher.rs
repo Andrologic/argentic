@@ -21,7 +21,7 @@ use super::super::process::nonblocking;
 use super::{seccomp, Filesystem, Proxy, RELAY, RELAY_PORT};
 use crate::tools::{resource::linux::Leaf, WorkResources};
 
-fn inheritable(fd: RawFd) -> io::Result<()> {
+pub(in crate::tools::shell) fn inheritable(fd: RawFd) -> io::Result<()> {
     if unsafe { libc::fcntl(fd, libc::F_SETFD, 0) } == -1 {
         return Err(io::Error::last_os_error());
     }

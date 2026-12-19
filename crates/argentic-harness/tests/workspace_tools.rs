@@ -1989,7 +1989,9 @@ async fn shell_builds_twice_and_publishes_only_workspace_changes() {
             test -f "$cache/fixture-marker"
         done
         git log -1 --format=%s
-        test -z "$(git status --short)"
+        git diff --exit-code
+        git diff --cached --exit-code
+        test "$(git status --short -- generated/child/file)" = '?? generated/child/file'
         test -z "$(git config --get http.extraHeader)"
         printf 'pub fn answer() -> u8 {{ 43 }}\n' > src/lib.rs
         git diff -- src/lib.rs
@@ -2039,6 +2041,149 @@ async fn shell_builds_twice_and_publishes_only_workspace_changes() {
         .await
         .unwrap();
         assert!(output.starts_with("Exit status: 0"), "{output}");
+    }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+#[tokio::test]
+async fn shell_git_preserves_partial_index_and_identifies_edits_from_this_work() {
+    if !sandbox_present() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fixture_git(root, &["init", "-q", "--object-format=sha1"]);
+    fs::write(root.join("partial"), "first\n").unwrap();
+    fs::write(root.join("gone"), "removed\n").unwrap();
+    fs::write(root.join(".env"), "private history").unwrap();
+    fs::write(root.join("excluded"), "ignored history").unwrap();
+    fixture_git(root, &["add", "-A"]);
+    fixture_git(root, &["commit", "-qm", "Unavailable host message"]);
+    fixture_git(root, &["pack-refs", "--all"]);
+    fs::write(root.join("partial"), "second\n").unwrap();
+    fs::write(root.join("new"), "staged\n").unwrap();
+    fixture_git(root, &["add", "partial", "new"]);
+    fixture_git(root, &["update-index", "--chmod=+x", "new"]);
+    fs::write(root.join("partial"), "user\n").unwrap();
+    fs::write(root.join(".gitignore"), "excluded\n").unwrap();
+    for path in ["gone", ".env", "excluded"] {
+        fs::remove_file(root.join(path)).unwrap();
+    }
+    // Even the host's read-only plumbing must not run a checkout-configured command.
+    fixture_git(root, &["config", "core.fsmonitor", "touch must-not-exist"]);
+    let index = fs::read(root.join(".git/index")).unwrap();
+    let registry = Arc::new(registry(root, Some(Preset::Workspace), &[]).with_shell());
+    let inspect = r#"
+        set -eu
+        test "$(git show HEAD:partial)" = first
+        test "$(git show :partial)" = second
+        test "$(git show :new)" = staged
+        test "$(git show HEAD:gone)" = removed
+        test "$(git ls-tree -r --name-only HEAD)" = "$(printf 'gone\npartial')"
+        test "$(git ls-files)" = "$(printf 'gone\nnew\npartial')"
+        test "$(git status --short -- partial)" = 'MM partial'
+        test "$(git status --short -- gone)" = ' D gone'
+        test "$(git status --short -- .gitignore)" = '?? .gitignore'
+        test "$(git config --get core.fsmonitor || true)" = ''
+        git diff --cached -- new
+        git diff HEAD -- partial
+    "#;
+    let first = call(&registry, "shell", json!({"command":inspect}))
+        .await
+        .unwrap();
+    assert!(
+        first.starts_with("Exit status: 0") && first.contains("filtered checkout"),
+        "{first}"
+    );
+    assert!(
+        first.contains("new file mode 100755") && first.contains("+user"),
+        "{first}"
+    );
+    assert!(!first.contains("Previously published"), "{first}");
+    call(
+        &registry,
+        "edit",
+        json!({"path":"partial","old_text":"user","new_text":"agent"}),
+    )
+    .await
+    .unwrap();
+    let edit = call(
+        &registry,
+        "shell",
+        json!({"command":format!("{inspect}\ngit add -A && git commit -qm local")}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        edit.starts_with("Exit status: 0") && edit.contains("+agent"),
+        "{edit}"
+    );
+    assert!(
+        edit.contains("\"partial\" (already differed from current index)"),
+        "{edit}"
+    );
+    let again = call(&registry, "shell", json!({"command":inspect}))
+        .await
+        .unwrap();
+    assert!(
+        again.starts_with("Exit status: 0") && again.contains("+agent"),
+        "{again}"
+    );
+    fn version(text: &str) -> &str {
+        text.split_once("(view ")
+            .unwrap()
+            .1
+            .split_once(')')
+            .unwrap()
+            .0
+    }
+    assert_ne!(version(&first), version(&edit));
+    assert_eq!(version(&edit), version(&again));
+    assert_eq!(fs::read(root.join(".git/index")).unwrap(), index);
+    assert!(!root.join("must-not-exist").exists());
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+#[tokio::test]
+async fn shell_git_falls_back_when_checkout_layers_are_unavailable_or_screened() {
+    if !sandbox_present() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fixture_git(root, &["init", "-q"]);
+    let key = "test-provider-key-in-an-old-blob-123456";
+    fs::write(root.join("example"), key).unwrap();
+    fixture_git(root, &["add", "example"]);
+    fixture_git(root, &["commit", "-qm", "fixture"]);
+    fs::write(root.join("example"), "public\n").unwrap();
+    let registry = Arc::new(
+        registry(root, Some(Preset::Workspace), &[])
+            .with_shell()
+            .with_repository_credentials(&[key]),
+    );
+    for broken_index in [false, true] {
+        if broken_index {
+            fs::write(root.join(".git/index"), "corrupt").unwrap();
+        }
+        let view = call(&registry, "shell", json!({"command":r#"
+            set -e
+            test "$(git show HEAD:example)" = public
+            test "$(git show :example)" = public
+            test "$(git cat-file --batch-all-objects --batch-check='%(objecttype)' | sort | tr '\n' ' ')" = 'blob commit tree '
+        "#})).await.unwrap();
+        assert!(view.starts_with("Exit status: 0"), "{view}");
+        assert!(
+            view.contains("checkout HEAD and index unavailable"),
+            "{view}"
+        );
+        assert!(!view.contains(key));
     }
 }
 
@@ -2119,20 +2264,55 @@ async fn shell_git_baseline_uses_only_visible_files_from_a_large_checkout() {
         "{first}"
     );
 
-    // A changed baseline drops all old objects, including previously visible blobs.
+    // Publishing a worktree edit must not absorb the change into HEAD or the index.
     let second = call(
         &registry,
         "shell",
         json!({"command": r#"
             set -e
-            test "$(git show HEAD:visible)" = after
+            test "$(git show HEAD:visible)" = before
+            test "$(git show :visible)" = before
+            test "$(cat visible)" = after
             test "$(git cat-file --batch-all-objects --batch-check='%(objecttype)' | sort | tr '\n' ' ')" = 'blob commit tree '
-            test -z "$(git status --short)"
+            test "$(git status --short)" = ' M visible'
+            git diff -- visible
         "#}),
     )
     .await
     .unwrap();
     assert!(second.starts_with("Exit status: 0"), "{second}");
+    assert!(
+        second.contains("+after") && second.contains("-before"),
+        "{second}"
+    );
+    // A real index update is reflected on the next call. Once committed, the
+    // old contents must also disappear from the synthetic object store.
+    fixture_git(root, &["add", "visible"]);
+    let staged = call(
+        &registry,
+        "shell",
+        json!({"command": r#"
+        set -e
+        test "$(git show HEAD:visible)" = before
+        test "$(git show :visible)" = after
+        test "$(git status --short)" = 'M  visible'
+        git diff --cached -- visible
+    "#}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        staged.starts_with("Exit status: 0") && staged.contains("+after"),
+        "{staged}"
+    );
+    fixture_git(root, &["commit", "-qm", "Second fixture"]);
+    let committed = call(&registry, "shell", json!({"command": r#"
+        set -e
+        test "$(git show HEAD:visible)" = after
+        test "$(git cat-file --batch-all-objects --batch-check='%(objecttype)' | sort | tr '\n' ' ')" = 'blob commit tree '
+        test -z "$(git status --short)"
+    "#})).await.unwrap();
+    assert!(committed.starts_with("Exit status: 0"), "{committed}");
     assert_eq!(
         fs::read_to_string(root.join("credentials")).unwrap(),
         "fixture-current"
@@ -2172,6 +2352,7 @@ async fn shell_git_baseline_uses_only_visible_files_from_a_large_checkout() {
         &["worktree", "add", "--detach", linked.to_str().unwrap()],
     );
     assert!(linked.join(".git").is_file());
+    fs::write(linked.join("visible"), "worktree\n").unwrap();
     let linked_registry =
         Arc::new(self::registry(&linked, Some(Preset::Workspace), &[]).with_shell());
     let linked_output = call(
@@ -2179,7 +2360,7 @@ async fn shell_git_baseline_uses_only_visible_files_from_a_large_checkout() {
         "shell",
         json!({"command": r#"
             set -e
-            test "$(git show HEAD:visible)" = before
+            test "$(git show HEAD:visible)" = worktree
             test -z "$(git status --short)"
         "#}),
     )
@@ -2188,6 +2369,29 @@ async fn shell_git_baseline_uses_only_visible_files_from_a_large_checkout() {
     assert!(
         linked_output.starts_with("Exit status: 0"),
         "{linked_output}"
+    );
+    assert!(
+        linked_output.contains("checkout HEAD and index unavailable"),
+        "{linked_output}"
+    );
+    let policy = Policy::compile_rules(&linked, None, Some(Preset::Workspace), None, &[])
+        .unwrap()
+        .with_directories(vec![(root.to_owned(), Zone::ReadDirectory)]);
+    let authorized = Arc::new(
+        Registry::new(&[linked.clone(), root.to_owned()], policy, json!(true))
+            .unwrap()
+            .with_shell(),
+    );
+    let linked_diff = call(
+        &authorized,
+        "shell",
+        json!({"command": "git diff -- visible"}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        linked_diff.contains("-after") && linked_diff.contains("+worktree"),
+        "{linked_diff}"
     );
 }
 

@@ -107,6 +107,7 @@ pub struct Registry {
     work_resources: Option<Arc<WorkResources>>,
     direct_resources: Arc<std::sync::OnceLock<Arc<WorkResources>>>,
     shell_network: ShellNetwork,
+    repository_credentials: Arc<[String]>,
     root_gates: Vec<Arc<tokio::sync::RwLock<()>>>,
 }
 
@@ -242,7 +243,7 @@ impl Toolbox {
             description: format!("{} {}", if cfg!(target_os = "macos") {
                 "Run Bash with the staged workspace as the current directory. Additional roots are in ARGENTIC_DIRECTORY_<index>."
             } else {
-                "Run Bash in a sandbox with the staged workspace at /workspace and additional roots under /directories."
+                "Run Bash in a sandbox with a workspace copy at /workspace and additional roots under /directories. Only a filtered checkout notice confirms HEAD and index data. Git metadata changes never publish."
             }, "Ignored build and dependency paths such as node_modules and .venv start absent and generated writes there are discarded and reported. Use $ARGENTIC_SCRATCH when available for reusable build output. Scratch never publishes. Output is capped."),
             parameters: json!({"type":"object","required":["command"],"additionalProperties":false,
                 "properties":{"command":{"type":"string"},"timeout_ms":{"type":"integer","minimum":1,"maximum":300000}}}),
@@ -492,6 +493,7 @@ impl Registry {
             work_resources: None,
             direct_resources: Arc::default(),
             shell_network: ShellNetwork::default(),
+            repository_credentials: Arc::default(),
             root_gates,
         })
     }
@@ -564,6 +566,22 @@ impl Registry {
     pub fn with_authorizer(mut self, authorizer: Arc<dyn Authorizer>) -> Self {
         self.authorizer = Some(authorizer);
         self
+    }
+
+    /// Also screen automatically discovered repository data for credentials
+    /// held by the embedding host (for example its approval reviewer).
+    pub fn with_repository_credentials(mut self, values: &[&str]) -> Self {
+        self.repository_credentials = values.iter().map(|s| s.to_string()).collect();
+        self
+    }
+
+    fn screened(&self, output: &ToolOutput, text: &str) -> bool {
+        output
+            .credential
+            .iter()
+            .map(AsRef::as_ref)
+            .chain(self.repository_credentials.iter().map(String::as_str))
+            .any(|key| crate::providers::contains_credential(text, key))
     }
 
     pub(crate) fn has_authorizer(&self) -> bool {
@@ -788,6 +806,7 @@ impl Registry {
         policies.push(child_policy);
         let mut registry = Self::with_open_roots(roots, policies, json!(false))?;
         registry.authorizer = self.authorizer.clone();
+        registry.repository_credentials = self.repository_credentials.clone();
         registry.approval_prompts = false;
         Arc::make_mut(&mut registry.toolbox.definitions).retain(|tool| tool.name != SUBMIT_RESULT);
         Ok(registry)
@@ -842,14 +861,14 @@ impl Registry {
         cancel: CancellationToken,
     ) -> Result<Page, String> {
         let tracker = TaskTracker::new();
+        let settings = crate::config::Settings::default();
+        let output = if self.toolbox.shell && file_mutation(&call.name) {
+            ToolOutput::default().with_work_resources(self.direct_resources(&settings))
+        } else {
+            ToolOutput::default()
+        };
         let output = self
-            .execute(
-                call,
-                cancel,
-                &tracker,
-                &ToolOutput::default(),
-                &crate::config::Settings::default(),
-            )
+            .execute(call, cancel, &tracker, &output, &settings)
             .await;
         tracker.close();
         tracker.wait().await;
@@ -1097,7 +1116,7 @@ impl Registry {
                     (index, &registry.roots[index]),
                     directories,
                     &cancel,
-                    output.read_versions.as_ref(),
+                    &output,
                     registry.publication_journal.as_deref(),
                     |error| output.publication_error(&call.id, error),
                 )?;

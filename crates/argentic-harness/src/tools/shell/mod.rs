@@ -796,7 +796,7 @@ fn run(
             _storage: super::resource::Staging,
             write: bool,
             #[cfg(target_os = "linux")]
-            git_objects: Result<Option<std::path::PathBuf>, String>,
+            git_objects: Result<Option<git::Prepared>, String>,
         }
         let staging = tracing::info_span!("argentic.shell.staging").entered();
         let mut snapshots = Vec::with_capacity(registry.roots.len());
@@ -865,8 +865,28 @@ fn run(
                             limits.stage_bytes.min(git::MAX_BYTES) * registry.roots.len() as u64,
                         )
                         .map_err(|error| error.to_string())?;
-                    git_baselines
-                        .prepare(index, &snapshot, limits, cancel, resources)
+                    let prepared = git_baselines.prepare(
+                        index,
+                        &snapshot,
+                        limits,
+                        cancel,
+                        resources,
+                        Some(git::Access {
+                            registry: &registry,
+                            admission: &admission,
+                            output,
+                        }),
+                    );
+                    if let Err(error) = &prepared {
+                        if cancel.is_cancelled()
+                            || error
+                                .get_ref()
+                                .is_some_and(|e| e.is::<super::ResourceError>())
+                        {
+                            return Err(error.to_string());
+                        }
+                    }
+                    prepared
                         .map_err(|error| {
                             format!("Shell workspace root {index}, Git unavailable ({error})")
                         })
@@ -919,7 +939,12 @@ fn run(
                 write: staged.write,
                 excludes: Some(&staged.snapshot.excludes),
                 #[cfg(target_os = "linux")]
-                git_objects: staged.git_objects.as_ref().ok().and_then(Option::as_deref),
+                git_objects: staged
+                    .git_objects
+                    .as_ref()
+                    .ok()
+                    .and_then(Option::as_ref)
+                    .map(|view| view.objects.as_path()),
             })
             .collect::<Vec<_>>();
         let filesystem = Filesystem {
@@ -1012,9 +1037,16 @@ fn run(
             let mut discarded = 0;
             for (index, (root, staged)) in registry.roots.iter().zip(&mut snapshots).enumerate() {
                 #[cfg(target_os = "linux")]
-                if let Err(message) = &staged.git_objects {
-                    notices.push_str(message);
-                    notices.push('\n');
+                match &staged.git_objects {
+                    Ok(Some(view)) => {
+                        notices.push_str(&view.notice);
+                        notices.push('\n');
+                    }
+                    Err(message) => {
+                        notices.push_str(message);
+                        notices.push('\n');
+                    }
+                    Ok(None) => {}
                 }
                 let snapshot = &mut staged.snapshot;
                 if staged.write {
@@ -1083,6 +1115,13 @@ fn run(
                 output.publication_error(&call.id, error)
             },
         )?;
+        #[cfg(target_os = "linux")]
+        if limits.git && !pending.is_empty() {
+            git::published(
+                resources,
+                pending.iter().map(|(index, _, change)| (*index, change)),
+            );
+        }
         if let Some(scratch) = scratch {
             let mut slot = resources
                 .shell_scratch
