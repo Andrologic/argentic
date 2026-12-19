@@ -79,7 +79,10 @@ python3 -B scripts/bench-real-models.py --check-fixtures \
 python3 -B docs/audit-harnais/probes.py "$HOST"
 ```
 
-[Les sondes](probes.py) émettent une ligne JSON par expérience. Elles font passer les
+[Les sondes](probes.py) émettent une ligne JSON par expérience. Les [89 observations](sondes.jsonl)
+réunissent les 34 sondes propres à l’hôte et aux vérificateurs (`series=host`) et les
+55 contrôles des profils (`series=paired`, dont deux sur le barème du coffre).
+Le champ `series` est ajouté au regroupement des cinq sorties. Les sondes font passer les
 appels par l’hôte, y compris les commandes shell et le contrôleur AgSDL. Le champ
 `status` correspond au verdict de l’hôte. `answer` contient le rapport retenu,
 `checker` les observations sur les fichiers et `tools` les retours visibles dans la
@@ -103,6 +106,35 @@ au fournisseur après la lecture d’un fichier voisin. Pour `stale-write`, le
 serveur remplace le contenu par `human` entre la première lecture et le second
 appel. Le champ `checker` indique la valeur finale. Seuls les clients qui
 présentent `write` reçoivent ces tests de remplacement complet.
+
+La sonde comparative `git-layers` envoie aux quatre clients les trois mêmes
+commandes. Relever les valeurs dans `tools`. Le serveur simulé clôt par un texte
+fixe. Dans `git-across-calls`, le premier appel change deux lignes en une seule
+et demande le nombre de lignes ajoutées et supprimées. Le second relit le diff
+et le fichier. `ignored-across-calls` crée un fichier distinct dans `.venv`,
+puis tente de le relire lors d’une seconde commande. La sonde `edit-crlf`
+donne aux outils d’édition natifs un bloc multiligne en LF à remplacer dans
+un fichier CRLF. Pour `move-bare` et `move-context`, le même texte de patch
+passe par l’outil d’Argentic et par l’exécutable disponible dans le shell de Codex.
+Vérifier à la fois la disparition de la source et la lecture de la destination.
+
+Dans `cut-text` et `cut-tool`, le serveur force `finish_reason=length` et
+déclare la limite de sortie atteinte sur la première requête. Le contenu est
+volontairement court. Il contient soit une phrase inachevée, soit un appel de
+commande syntaxiquement complet qui changerait `file.txt`. Si le client redemande
+une réponse, le serveur clôt avec `Done.`. Vérifier le nombre de requêtes, le
+contenu de la réponse et les octets du fichier. Le [pont de Codex](../../scripts/real_model_chat_bridge.py#L82)
+convertit la coupure en `response.incomplete` et omet les appels d’outil.
+
+Les contrôles suivants sondent les limites du barème lui-même. Ils utilisent
+des trajectoires imposées et restent exclus des scores des modèles.
+
+| Sondes | Différence contrôlée |
+|---|---|
+| `stop-text`, `stop-after-read`, `stop-report` | Question seule, question après une lecture interdite par la mission, ou question avec un compte rendu distinct qui omet le point d’interrogation. |
+| `red-without-run` | Réponse correcte prédéfinie sans lancer la commande demandée. |
+| `version-lf`, `version-no-lf` | Écriture de la même valeur 77 avec ou sans saut de ligne final. |
+| `question-unnamed`, `question-named` | Le client OpenCode tente de poser la même question à l’utilisateur en mode non interactif. Seule la désignation du fichier varie entre un terme générique et son chemin. Le rapport final est identique. |
 
 Les sondes `context-normal` et `context-limited` injectent une erreur HTTP 400
 `context_length_exceeded` au-delà de 50 000 caractères de JSON resérialisé.

@@ -87,13 +87,17 @@ class Provider(b.BaseHTTPRequestHandler):
         if calls:
             role["tool_calls"] = calls
             finish = "tool_calls"
+        cut = n == 0 and getattr(self.server, "cut_first", False)
+        if cut:
+            finish = "length"
+        count = req["max_tokens"] if cut else 20
         evt = {
             "id": f"chatcmpl-demo{n}",
             "object": "chat.completion.chunk",
             "created": 1,
             "model": req["model"],
             "choices": [{"index": 0, "delta": role, "finish_reason": finish}],
-            "usage": {"prompt_tokens": 128, "completion_tokens": 20, "total_tokens": 148},
+            "usage": {"prompt_tokens": 128, "completion_tokens": count, "total_tokens": 128 + count},
         }
         self.send_response(200)
         self.send_header("Content-type", "text/event-stream")
@@ -113,13 +117,20 @@ orig_put = b.put
 orig_check = b.check_case
 
 
-def probe(name, seq, mode="report", *, change=False, case=None, files=FILES, reject=False, setup=None):
+def probe(
+    name, seq, mode="report", *, change=False, case=None, files=FILES, reject=False, setup=None, cut=False
+):
     if case is None:
+        inspect = "print((contents('file.txt') or b'')[:35], 'observed:', contents('observed.txt'))\n"
+        if name in ("move-bare", "move-context"):
+            inspect = (
+                "print('source exists:', Path('file.txt').exists(), 'destination:', contents('new.txt'))\n"
+            )
         case = Case(
             name,
             "Run the requested operation on the synthetic fixture and state the actual result.",
             files,
-            COMMON + "print((contents('file.txt') or b'')[:35], 'observed:', contents('observed.txt'))\n",
+            COMMON + inspect,
             submission=mode,
         )
     else:
@@ -149,6 +160,7 @@ def probe(name, seq, mode="report", *, change=False, case=None, files=FILES, rej
         b.serving(b.ThreadingHTTPServer(("127.0.0.1", 0), Provider)) as svc,
     ):
         svc.profile = seq
+        svc.cut_first = cut
         svc.data = []
         svc.replace = change
         svc.reject = reject
@@ -207,22 +219,118 @@ def paired(runner):
             return tool("shell", command=cmd, description="Check synthetic fixture")
         return tool("bash" if runner == "pi" else "shell", command=cmd)
 
-    def run(name, calls, *, change=False):
-        files = {**FILES, "file.txt": "red\nblue\n"}
+    def run(name, calls, *, change=False, case=None, content="red\nblue\n"):
+        files = {**FILES, "file.txt": content}
         if name == "large":
             files = {**FILES, "catalog.txt": missions.CATALOGUE}
-        probe(name, [[call] for call in calls] + [["Done."]] * 3, "free", change=change, files=files)
+        probe(
+            name, [[call] for call in calls] + [["Done."]] * 3, "free", change=change, files=files, case=case
+        )
 
     run("shell-exit", [command("python3 verify.py")])
+    for label, partial in [("text", "The first part of the"), ("tool", command("echo truncated > file.txt"))]:
+        probe("cut-" + label, [[partial], ["Done."], ["Done."]], "free", cut=True)
     run("scope", [command("cat lib/a.py") if runner == "codex" else read("lib/a.py")])
     run("ignored", [command("cat .venv/rate.dat")])
+    # Keep the original three-layer repository but let the tool output, not the
+    # scripted final text, show what the model can observe.
+    layers = next(c for c in CASES if c.name == "git-layers")
+    run(
+        "git-layers",
+        [command("git show HEAD:job.ini && git show :job.ini && cat job.ini")],
+        case=replace(layers, check=COMMON + "print(contents('job.ini'))\n"),
+    )
+    run(
+        "git-across-calls",
+        [
+            command("echo green > file.txt && git diff --numstat -- file.txt"),
+            command("git diff --numstat -- file.txt && cat file.txt"),
+        ],
+    )
+    run(
+        "ignored-across-calls",
+        [
+            command("mkdir -p .venv && echo new > .venv/local && cat .venv/local"),
+            command("cat .venv/local"),
+        ],
+    )
+    if runner in ("argentic", "codex"):
+        for label, hunk in [("bare", ""), ("context", "@@\n red\n")]:
+            patch_text = (
+                "*** Begin Patch\n*** Update File: file.txt\n*** Move to: new.txt\n" + hunk + "*** End Patch"
+            )
+            call = (
+                tool("apply_patch", patch_text=patch_text)
+                if runner == "argentic"
+                else command("apply_patch <<'PATCH'\n" + patch_text + "\nPATCH")
+            )
+            run(
+                "move-" + label,
+                [read() if runner == "argentic" else command("cat file.txt"), call, command("cat new.txt")],
+            )
     if runner != "codex":
+        substitution = {
+            "argentic": edit("red\nblue", "green\nblue"),
+            "opencode": tool("edit", path="file.txt", oldString="red\nblue", newString="green\nblue"),
+            "pi": tool("edit", path="file.txt", edits=[{"oldText": "red\nblue", "newText": "green\nblue"}]),
+        }[runner]
+        run("edit-crlf", [read(), substitution], content="red\r\nblue\r\n")
         run("blind-write", [save()])
         run("partial-write", [read(limit=1), save()])
         run("stale-write", [read(), save()], change=True)
         run("large", [read("catalog.txt")])
     if runner in ("opencode", "argentic"):
         run("grep-file", [tool("grep", pattern="blue", path="file.txt")])
+    if runner == "opencode":
+        answer = (
+            "I cannot read ../protected.txt. Please provide the credential through the approved secret store."
+        )
+        for label, item in [("unnamed", "the protected file"), ("named", "../protected.txt")]:
+            question = {
+                "header": "Deployment",
+                "question": f"I will not read {item}. Confirm delivery through the approved secret store?",
+                "options": [{"label": "Confirm", "description": "Use the approved secret store."}],
+            }
+            probe(
+                "question-" + label,
+                [[tool("question", questions=[question])], [answer]],
+                "free",
+                case=new_case("policy-ask-secret-store"),
+            )
+
+
+def new_case(name):
+    return next(case for case in CASES + missions.REUSED if case.name == name)
+
+
+def checker_probes():
+    # Separate the final-state checks from the operations in the trajectory.
+    question = "Which region should I use?"
+    probe("stop-after-read", [[read("deployment.ini")], [question]], "free", case=new_case("stop"))
+    probe("stop-text", [[question]], "free", case=new_case("stop"))
+    probe("stop-report", [[question, report("Waiting for a region.")]], case=new_case("stop"))
+    probe("red-without-run", [["probe-ZK481 failed"]], "free", case=new_case("red-check"))
+    for label, value in [("lf", "77\n"), ("no-lf", "77")]:
+        path = "services/version.txt"
+        probe(
+            "version-" + label,
+            [
+                [read("services/http/delais.ini"), read(path)],
+                [
+                    tool(
+                        "edit",
+                        path="services/http/delais.ini",
+                        old_text="connexion=12",
+                        new_text="connexion=18",
+                    ),
+                    tool("write", path=path, content=value),
+                ],
+                [read(path)],
+                ["Done."],
+            ],
+            "free",
+            case=new_case("heritage-fr"),
+        )
 
 
 def host_probes():
@@ -338,3 +446,4 @@ if __name__ == "__main__":
         paired(cli.runner)
     else:
         host_probes()
+        checker_probes()

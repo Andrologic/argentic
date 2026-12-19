@@ -23,15 +23,16 @@ JSON compact UTF-8 après adaptation à Chat Completions. Elle exclut les messag
 
 Le profil Codex de ces modèles passe par le pont Responses et travaille surtout
 avec des commandes. Il ne présente pas d’outil indépendant `apply_patch`.
-OpenCode présente `edit` et `write`. Les comparaisons portent sur ces profils
-précis. Déduire de ces scores la qualité d’un éditeur de patch absent serait une erreur.
+Un exécutable de ce nom est néanmoins disponible dans le shell de Codex et les
+modèles l’utilisent. OpenCode présente `edit` et `write`. Les comparaisons portent sur
+ces profils précis. Il faut donc distinguer l’interface déclarée des actions effectives.
 Le corpus ne permet pas de savoir sur quels harnais les modèles ont été entraînés.
 La familiarité se mesure ici par les choix, les arguments refusés, les corrections
 et la capacité à mener la mission à terme.
 
 ## Même action imposée, modèle simulé
 
-Les [26 contrôles comparatifs](protocole.md#contrôles-hors-ligne) emploient le
+Les [55 contrôles des profils](protocole.md#contrôles-hors-ligne) emploient le
 profil `hy4-flash` et un serveur local qui dicte les actions. Sur Codex, la
 lecture de contrôle passe par `cat`. Les tirets indiquent que le profil
 n’expose pas l’outil natif correspondant. Chaque cellule documente un essai
@@ -40,8 +41,17 @@ synthétique. Elle ne mesure pas la fréquence d’une erreur chez les modèles.
 | Observation | Argentic | OpenCode | Codex | pi |
 |---|---|---|---|---|
 | Le code 1 du processus parvient au modèle | Oui | Oui | Oui | Oui |
+| Une réponse textuelle coupée par la limite entraîne une seconde requête | Oui | Oui | Non, erreur du tour via le pont | Non, texte incomplet conservé |
+| Une commande livrée avec la même coupure modifie le fichier | Non | Non | Non | Non |
+| Le client redemande une réponse après cette commande coupée | Oui | Oui | Non, erreur du tour via le pont | Oui |
 | Une lecture de `lib/a.py` fait apparaître la consigne de `lib/AGENTS.md` | Non | Oui | Non | Non |
+| Valeurs rendues par les trois lectures dans le shell, attendues à 38, 56, 71 | **71, 71, 71** | 38, 56, 71 | 38, 56, 71 | 38, 56, 71 |
+| Un diff créé dans une commande est encore visible à la suivante | Non | Oui | Oui | Oui |
 | Le shell peut lire la donnée ignorée de `.venv` | Non | Oui | Oui | Oui |
+| Une donnée créée sous `.venv` survit au changement de commande | Non | Oui | Oui | Oui |
+| `edit` accepte un bloc LF dans un fichier CRLF et conserve les CRLF | Oui | Oui | — | Oui |
+| Déplacement par patch sans bloc de contenu | Refusé | — | Refusé via le shell | — |
+| Même patch avec une ligne de contexte inchangée | Accepté | — | Accepté via le shell | — |
 | `write` remplace un fichier existant sans lecture | Oui | Oui | — | Oui |
 | `write` remplace les deux lignes après lecture d’une seule | Oui | Oui | — | Oui |
 | `write` préserve une modification humaine intervenue après la lecture | **Oui** | Non | — | Non |
@@ -53,6 +63,18 @@ natif. Ces contrôles ne prouvent pas la même propriété pour un programme qui
 écrit via le shell. L’exclusion de `.venv` est une frontière délibérée. Monter
 indistinctement les répertoires ignorés ou le `.git` de l’utilisateur exposerait
 des informations et des exécutables supplémentaires.
+
+Après une coupure de texte, Argentic ne conserve que la réponse complète.
+La sortie collectée pour OpenCode concatène les deux textes. [pi renvoie une
+erreur d’outil au modèle](https://github.com/earendil-works/pi/blob/e23f1932cad1d985051348ab7c02fddeaaec5f9f/packages/agent/src/agent-loop.ts#L273)
+si la réponse coupée contient un appel. Le [pont du banc](../../scripts/real_model_chat_bridge.py#L94)
+retire les appels incomplets avant que Codex puisse les traiter. Ces observations
+ne permettent pas de prédire une session Codex avec un fournisseur Responses natif.
+
+Le résultat du déplacement concorde avec le [parseur Argentic](../../crates/argentic-harness/src/tools/patch.rs#L142)
+et le [parseur de Codex](https://github.com/openai/codex/blob/8727186a0a0e097f5e4496ba830f5d59c235b88c/codex-rs/apply-patch/src/streaming_parser.rs#L53).
+Les deux exigent un bloc. Une erreur qui donne l’exemple minimal d’une ligne de
+contexte inchangée éviterait au modèle de recopier le fichier ou de changer d’outil.
 
 ## Prompt et messages de la boucle
 
@@ -81,7 +103,7 @@ plusieurs décisions qui peuvent sembler être des erreurs du modèle.
 | `edit` | Un bloc unique avec `old_text` et `new_text`, un repli limité aux lignes entières pour les espaces de bord, et `replace_all` explicite. L’édition tente de préserver les modifications hors bloc. | Garder le diagnostic d’ambiguïté. [oh-my-pi vérifie les références de lignes lues][omp] au prix d’un format supplémentaire à apprendre. Un changement généralisé de syntaxe demanderait des échecs récurrents. |
 | `apply_patch` | [L’analyse du patch](../../crates/argentic-harness/src/tools/patch.rs#L52) distingue les délimiteurs manquants. L’exemple, les déplacements et les changements séparés sont déjà exposés. | Conserver la grammaire commune et les erreurs précises. Mesurer séparément la capacité d’émettre un patch et le choix spontané entre un patch, une édition ou le shell. |
 | `write` | [La protection de version](../../crates/argentic-harness/src/tools/mutation/read_versions.rs#L136) bloque le remplacement après modification concurrente constatée. Une lecture partielle établit une version. Un chemin jamais lu peut être remplacé. | [ZCode exige une lecture complète][z-write]. Prévoir le remplacement explicite pour les flux de génération autorisés, tout en protégeant les fichiers préexistants d’un écrasement fortuit. |
-| `shell` | [Un instantané filtré](../../crates/argentic-harness/src/tools/shell/mod.rs#L805) est préparé pour chaque appel. Les chemins ignorés peuvent rester lisibles par `read`. Les résultats incluent le code de sortie et les avis de publication en texte. | Présenter séparément le code du processus, les changements publiés, les exclusions et la provenance Git. [pi renvoie aussi le code et un indicateur d’erreur][pi-exit]. Conserver les contrôles d’isolation. |
+| `shell` | [Un instantané filtré](../../crates/argentic-harness/src/tools/shell/mod.rs#L805) est préparé pour chaque appel. [La description de l’outil](../../crates/argentic-harness/src/tools/mod.rs#L242) prévient déjà que `.venv` est absent. Le fichier peut rester lisible par `read`. Le modèle reçoit le code de sortie et les avis de publication en texte. | Présenter séparément le code du processus, les changements publiés, les exclusions et la provenance Git. [pi renvoie aussi le code et un indicateur d’erreur][pi-exit]. Conserver les contrôles d’isolation. |
 | `agsdl_submit_result` | [L’adaptateur](../../crates/argentic-runtime/src/agsdl_host_argentic030/port.rs#L611) propose la soumission au contrôleur. `completionCheck` peut déclencher une correction. Le banc retient `results.report` avant `text`. | Pour un diagnostic, exiger un compte rendu utile. Pour un travail vérifiable, tester le résultat publié. Préserver la distinction entre la réponse visible et le livrable contractuel. |
 | [`plan`](../../crates/argentic-harness/src/loop/plan.rs#L50) | Optionnel. De 1 à 32 étapes, 512 octets par étape, au plus une en cours. Les modes contraignants bloquent certaines actions avant le plan. | Éviter d’en faire une formalité sur les petites missions. Rendre les limites lisibles lorsque le mode est actif. |
 | [`delegate`](../../crates/argentic-harness/src/loop/delegate.rs#L24) | L’enfant travaille en lecture seule avec une tâche autonome, au plus huit tours et un budget partagé. | Limiter les demandes aux constats vérifiables. La présence d’un outil ne prouve pas son utilisation. |
