@@ -4,6 +4,8 @@
 contrôleur de travail AgSDL. Ce guide rassemble les décisions de conception
 et l’historique des lots. La [référence du harnais](../crates/argentic-harness/REFERENCE.md)
 décrit le comportement actuel et les limites des permissions.
+La [comparaison avec dix autres harnais](argentic-harness-comparaison.md)
+examine les appels et les consignes que le modèle peut réutiliser.
 
 L’hôte autonome accepte Codex et le harnais Argentic. Pour ce dernier,
 `--argentic-config FILE` charge la configuration des fournisseurs et
