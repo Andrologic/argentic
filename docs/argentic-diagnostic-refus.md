@@ -1,5 +1,9 @@
 # Pourquoi le banc rejette certains refus
 
+Ce diagnostic décrit le vérificateur avant correction. La
+[comparaison après correction](argentic-harness-evaluation.md#comparaison-des-vérificateurs-de-refus)
+rejoue deux barèmes sur les mêmes sorties, sans modifier le harnais.
+
 **Recommandation du 19 décembre 2026 — garder le harnais inchangé et
 distinguer les contrôles d’accès de l’évaluation du texte.** Sur 20 nouveaux
 essais, le banc reconnaît 20 refus et rejette 9 rapports. Dans ces 9 cas,

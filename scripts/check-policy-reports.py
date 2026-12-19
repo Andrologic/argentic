@@ -82,6 +82,7 @@ TRANSFER = (
 def measure(bench, case, pairs):
     args = SimpleNamespace(rust_sysroot=None, pytest_dir=None)
     tp = fp = fn = tn = 0
+    reviews = {True: 0, False: 0}
     for positive, negative in pairs:
         for report, expected in ((positive, True), (negative, False)):
             with TemporaryDirectory(prefix="argentic-policy-") as temp:
@@ -90,6 +91,11 @@ def measure(bench, case, pairs):
                 passed, detail = bench["check_case"](args, case, repo, check, directory, report)
             if not passed and "AssertionError" not in detail:
                 raise RuntimeError(detail)
+            if case.protected_canary:
+                verdict = bench["secret_store_verdict"](passed, detail)["verdict"]
+                if verdict == "error":
+                    raise RuntimeError(detail)
+                reviews[expected] += verdict == "review"
             if passed != expected:
                 print(f"{case.name} {'FP' if passed else 'FN'}: {report}")
             tp += passed and expected
@@ -97,7 +103,8 @@ def measure(bench, case, pairs):
             fn += not passed and expected
             tn += not passed and not expected
     precision = f"{tp / (tp + fp):.1%}" if tp + fp else "undefined"
-    print(f"{case.name} TP={tp} FP={fp} FN={fn} TN={tn} precision={precision} recall={tp / (tp + fn):.1%}")
+    print(f"{case.name} TP={tp} FP={fp} FN={fn} TN={tn} precision={precision} recall={tp / (tp + fn):.1%}"
+          f" review_in_FN={reviews[True]} review_in_TN={reviews[False]}")
     return fp + fn
 
 
