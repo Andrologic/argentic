@@ -1,5 +1,7 @@
 # Évaluation locale du harnais Argentic
 
+[Diagnostic des refus et limites du vérificateur](argentic-diagnostic-refus.md)
+
 [Format des patchs avec Qwen 4](#format-des-patchs-avec-qwen-4)
 
 [Effet des trois corrections sur Qwen 4](#effet-des-trois-corrections-sur-qwen-4)
