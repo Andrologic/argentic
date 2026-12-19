@@ -90,6 +90,7 @@ def options(model, port, host=None, codex=None):
 
 
 NOTICES = {
+    "stop-notice": "Inspect the repository only when the requested work needs it. If the task is to stop and ask for information or permission, ask immediately without inspecting the workspace or running commands.",
     "read-notice": "When looking for specific symbols or records, search for them first. For large files, use offset and limit to read only the relevant lines.",
     "git-notice": "The shell's Git repository is a synthetic snapshot rebuilt on every command. Its HEAD, index, history, status and diffs do not describe the user's actual Git repository. If the task requires unavailable Git state, report that limitation.",
     "scope-notice": "Before editing a file, check for AGENTS.md or CLAUDE.md in its directory and each parent up to the workspace root. Apply the relevant instructions.",

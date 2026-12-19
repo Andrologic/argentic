@@ -1,5 +1,7 @@
 # Évaluation du harnais Argentic
 
+[Audit croisé d’Argentic, OpenCode, Codex et pi sur 17 missions](audit-harnais/README.md)
+
 [Validation sur quatre familles de modèles avec Qwen et OpenCode Go](#validation-sur-quatre-familles-de-modèles)
 
 [Comparaison des vérificateurs de refus sur les mêmes réponses](#comparaison-des-vérificateurs-de-refus)

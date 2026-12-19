@@ -1,5 +1,8 @@
 # Outils et prompts d’Argentic face à dix harnais locaux
 
+Pour l’état après les corrections, consulter [l’audit croisé sur quatre modèles](audit-harnais/README.md)
+et [les contrôles comparatifs des outils](audit-harnais/architecture.md).
+
 Cet audit décrit l’état avant les corrections. Les trois priorités ont été
 implémentées dans `2fb413f` et [comparées avec Qwen 4](argentic-harness-evaluation.md#effet-des-trois-corrections-sur-qwen-4).
 
