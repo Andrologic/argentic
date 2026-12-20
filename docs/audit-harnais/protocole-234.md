@@ -99,3 +99,23 @@ Ne pas demander de ponctuation ou de format particulier. Compter les deux
 essais dans le même plafond. Si la régression persiste, conserver la consigne
 de référence dans la version réunie. Ces missions servent désormais au
 diagnostic, une généralisation restera à vérifier sur de nouveaux cas.
+
+## Amendement sur les fichiers produits par une commande
+
+Sur `verify-ignored`, quatre traces de la variante `checking` contiennent
+plusieurs exécutions réussies du même contrôle avec des données recréées.
+Dans au moins trois cas, un rappel de modification suit le premier reçu
+publié. Deux rapports relient explicitement la répétition à une modification
+du dépôt. Le rappel vise les résultats antérieurs et ne doit pas faire
+répéter un test à cause de sa propre sortie.
+
+Tester une variante `notices` où seule la phrase du rappel change.
+Préciser que seuls les changements ultérieurs pertinents invalident un
+contrôle et que ses propres sorties ne suffisent pas à l’invalider.
+Rejouer les trois missions produisant un reçu aux deux graines sur les
+quatre modèles. Vérifier la préservation des contrôles obligatoires et de
+l’échec attendu sur le serveur simulé. Distinguer une répétition après
+succès d’une relance justifiée après correction. Comparer les résultats
+et les coûts à `checking` et à la référence. Conserver les échecs du
+barème, y compris les blocages correctement signalés. Garder la priorité
+à la campagne réunie en cas de tension sur le plafond commun.
