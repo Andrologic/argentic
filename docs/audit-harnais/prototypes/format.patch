@@ -1,0 +1,48 @@
+--- a/crates/argentic-harness/src/tools/mod.rs
++++ b/crates/argentic-harness/src/tools/mod.rs
+@@ -1223,19 +1223,39 @@
+                             capped || past_end,
+                         ));
+                     }
++                    let numbered = args.line_numbers.unwrap_or(true);
+                     let notice = if capped && past_end {
+-                        "[Read offset is past the 8 MiB file limit.]"
++                        "[Read offset is past the 8 MiB file limit.]".to_owned()
+                     } else if capped {
+-                        "[Read truncated at the 8 MiB file limit.]"
++                        "[Read truncated at the 8 MiB file limit.]".to_owned()
+                     } else if past_end {
+-                        "[Read offset is past the end of the file.]"
++                        "[Read offset is past the end of the file.]".to_owned()
++                    } else if numbered && text.contains("\r\n") {
++                        let style = if text
++                            .split_inclusive('\n')
++                            .any(|line| line.ends_with('\n') && !line.ends_with("\r\n"))
++                        {
++                            "mixed CRLF and LF"
++                        } else {
++                            "CRLF"
++                        };
++                        let last = if text.ends_with("\r\n") {
++                            "CRLF"
++                        } else if text.ends_with('\n') {
++                            "LF"
++                        } else {
++                            "none"
++                        };
++                        format!(
++                            "[Source line endings: {style}. Final newline: {last}. Preview shows LF. write uses the supplied content literally.]"
++                        )
+                     } else {
+-                        ""
++                        String::new()
+                     };
+                     (
+                         text[start..].replace("\r\n", "\n"),
+-                        args.line_numbers.unwrap_or(true).then_some(offset),
+-                        notice.into(),
++                        numbered.then_some(offset),
++                        notice,
+                     )
+                 }
+                 TextFile::Image => (
