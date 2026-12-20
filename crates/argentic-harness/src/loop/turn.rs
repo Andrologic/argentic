@@ -29,7 +29,7 @@ pub(super) const TEXTUAL_CALL_PROMPT: &str = "The last reply contained a tool ca
 
 const MAX_TEXTUAL_CALL_REMINDERS: u32 = 3;
 const REVIEW_ACTIONS: &str = "Result not submitted. Review the tool results first. Actions after the submission did not run. Complete any remaining actions, then submit separately or report a blocker.";
-const STALE_SHELL: &str = "Earlier shell results predate a workspace change. Rerun any affected checks or report what remains unverified.";
+const STALE_SHELL: &str = "Earlier shell results predate a workspace change. Rerun only checks affected by later edits, or report what remains unverified. A check's own output files do not invalidate it.";
 
 pub(super) fn settings_output_ceiling(harness: &Harness, model: &ModelName) -> u32 {
     let name = model.model().rsplit('/').next().unwrap_or_default();
