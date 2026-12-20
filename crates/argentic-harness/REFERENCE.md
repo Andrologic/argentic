@@ -383,7 +383,8 @@ Use `offset` only with `read`. For a single file in `grep`, set `path` to
 its parent directory and `include` to a glob matching its name.
 
 - `read` opens a UTF-8 file. Use the one-based `offset` and the line `limit`
-  to read a section. Lines have number and tab prefixes by default. Set
+  to read a section. The default prefix is the line number followed by
+  `: `, as in `12: contents`. Tabs in the file stay in the contents. Set
   `line_numbers: false` for plain text. Image and binary files return a
   notice. Read only examines the first 8 MiB. An offset beyond that prefix
   returns a notice without file text.
@@ -472,6 +473,14 @@ the reply. A scan that hits a limit returns the results it collected and
 explains which limit it hit. After the last page, narrow `path`, `pattern`
 or `include` to find items outside the scan.
 
+With a known context window, the harness also divides a quarter of the
+estimated free tokens among all `read` calls in one reply. The estimate
+accounts for the request, the model's reply and a generation reserve capped
+at a quarter of the window. It budgets two bytes per free token allocated
+to a page, including its line numbers and notices. This heuristic can still
+underestimate a provider's token count. A smaller requested line limit
+still applies. If a page cannot fit, try fewer reads or a targeted `grep`.
+
 Read calls can run in parallel up to `maxParallelReads` when no reviewer is attached.
 Replies retain the provider's call order. Mutations, shell calls and submissions
 are barriers. An accepted submission ends work.
@@ -488,8 +497,19 @@ submission in that model reply and every call after it. The model can
 inspect the resulting files and correct the problem or report the blocker
 in a later turn. This uses the remaining work budget and consumes no AgSDL
 submission correction. Earlier successful changes stay in place. A repeated
-failed change still counts toward `toolLoop`. A successful change can
-share a reply with a submission.
+failed change still counts toward `toolLoop`. A successful native file
+change can share a reply with a submission when it leaves no earlier shell
+result to review.
+
+When a reply also requests a shell command, the model must review the tool
+results before submitting in a later turn. The harness also defers a
+submission followed by a native file mutation. It returns a result for each
+skipped call and leaves the trailing actions unexecuted. A later change
+published by this work can make earlier shell results stale, including
+when only part of a change was published. The model sees a reminder and
+must submit in a later reply if it tried to finish with that change.
+This signal tracks publications by the work. It cannot detect external
+changes or establish which commands were tests.
 
 When the shell is available, the built-in coding prompt asks the model to
 run requested checks after the last relevant edit, then read the results
@@ -527,10 +547,15 @@ batch require a fresh read.
 
 The check is optimistic. It uses file identity, length, modification time
 and, on Unix, the change time. A change invisible to those fields can go
-undetected. A page establishes a version even if it shows only part of the
-file. Searches, shell commands and earlier works do not establish a version.
-Targeted edits and patches still match the current contents. After a move,
-the destination inherits the source's conflict, if any.
+undetected. A page establishes a version, but replacing the file with
+`write` also requires seeing the entire text of that version. Pages can
+overlap or arrive out of order. They must cover the file without gaps.
+A first read in the same model reply as the replacement cannot authorize
+it. A page shortened before delivery cannot complete the view.
+Use `edit` or `apply_patch` for targeted changes after a partial read.
+These operations preserve the restriction on replacement and invalidate
+the old page offsets. After a move the destination inherits the restriction.
+Searches, shell commands and earlier works do not establish a version.
 
 Each work retains metadata for 1,024 recently tracked paths, plus up to
 16,384 fingerprints of evicted paths. Writing an evicted path requires a
