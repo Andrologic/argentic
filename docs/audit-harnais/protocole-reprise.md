@@ -79,6 +79,17 @@ python3 -B docs/audit-harnais/probes.py "$AVANT" --recovery before
 python3 -B docs/audit-harnais/probes.py "$APRES" --recovery after
 ```
 
+Pour comparer les requêtes des deux binaires hors ligne, utiliser le
+fournisseur simulé avec les quatre identifiants de modèle et les deux
+graines. Cette commande vérifie les 24 paires et émet une ligne par paire
+validée, sans texte des missions. Elle neutralise le chemin du dépôt temporaire et
+retire la seule consigne de reprise après contrôle de sa version. Le reste
+de la requête, diagnostic AgSDL compris, doit être identique.
+
+```sh
+python3 -B docs/audit-harnais/probes.py "$AVANT" --compare-recovery "$APRES"
+```
+
 Pour rejouer la séquence avec un modèle sur le relais local habituel,
 utiliser la variante `rejected`. Les répétitions 21 et 22 correspondent
 aux graines 63 et 64. La variante `standard` laisse le modèle agir dès

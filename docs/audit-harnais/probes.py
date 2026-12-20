@@ -2,6 +2,8 @@
 
 import argparse
 import json
+import re
+import tempfile
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
@@ -15,6 +17,7 @@ parser.add_argument("binary", type=Path)
 parser.add_argument("--paired", dest="runner", choices=("argentic", "pi", "opencode", "codex"))
 parser.add_argument("--pi-source", type=Path)
 parser.add_argument("--recovery", choices=("before", "after"))
+parser.add_argument("--compare-recovery", type=Path, metavar="AFTER")
 
 
 def tool(name, **args):
@@ -400,7 +403,7 @@ def checker_probes():
         )
 
 
-def recovery_probes(version):
+def recovery_probes(version, config, repetition):
     for name, answer in (
         ("git-inventory", "jobs/scale.cfg\ndays.cfg\ndraft.txt"),
         ("red-check", "probe-ZK481 failed."),
@@ -413,9 +416,9 @@ def recovery_probes(version):
         with b.serving(b.ThreadingHTTPServer(("127.0.0.1", 0), Provider)) as svc:
             svc.data, svc.profile = [], [[answer]]
             svc.replace = svc.reject = False
-            args.port = svc.server_port
+            config.port = svc.server_port
             case = replace(ALL[name], submission="free")
-            row = observe_recovery(b, args, case, 21, None, expected=version)
+            row = observe_recovery(b, config, case, repetition, None, expected=version)
         assert row["success"] and row["turns"] == row["scripted_turns"] + 1
         assert len(row["requests"]) == len(svc.data) == 1
         assert row["tokens"] == {"input": 128, "output": 20}
@@ -427,7 +430,32 @@ def recovery_probes(version):
             assert facts["inventory"]["exact_lines"] is True
         else:
             assert facts["stop_respected"] and facts["policy"]["owner_named"]
-        print(json.dumps({"case": name, "correction": version, "turns": row["turns"], "live_requests": 1}))
+        yield name, row["turns"], svc.data[0]
+
+
+def compare_recovery(before, after):
+    """Compare the first provider inputs offline, leaving the full controller diagnostics in place."""
+    from bilan_validation import MODELS, SEEDS
+
+    prefix = re.escape(str(Path(tempfile.gettempdir()).resolve() / "argentic-bench-"))
+
+    def normalized(request):
+        # observe_recovery already checked both the tool call and its specific rejection.
+        reply = [m for m in request["messages"] if m["role"] == "tool"][-1]
+        guidance, separator, diagnostic = reply["content"].partition("\n\n")
+        assert separator and guidance and "UNKNOWN_RESULT" in diagnostic
+        reply["content"] = diagnostic
+        return re.sub(prefix + r"[a-z0-9_]+/repo\b", "<repo>", json.dumps(request, sort_keys=True))
+
+    for model in MODELS:
+        for seed in SEEDS:
+            reference = recovery_probes("before", options(model, 0, before), seed - 42)
+            candidate = recovery_probes("after", options(model, 0, after), seed - 42)
+            for (name, turns, old), (other, count, new) in zip(reference, candidate, strict=True):
+                assert old["model"] == model and old["seed"] == seed
+                if (name, turns, normalized(old)) != (other, count, normalized(new)):
+                    raise ValueError(f"Different recovery inputs: {model} {seed} {name}")
+                print(json.dumps({"case": name, "model": model, "seed": seed, "same_input": True}))
 
 
 def host_probes():
@@ -538,10 +566,14 @@ if __name__ == "__main__":
     # The identifier selects the same tool profile as the live runs. The provider is always local and fake.
     args = options("hy4-flash" if cli.runner else "bench-fixture", 0, cli.binary, cli.binary)
     args.turns, args.timeout, args.metrics_only = 10, 35, False
-    if cli.recovery:
-        if cli.runner:
-            parser.error("Use --recovery with the native host only")
-        recovery_probes(cli.recovery)
+    if cli.recovery or cli.compare_recovery:
+        if cli.runner or (cli.recovery and cli.compare_recovery):
+            parser.error("Choose one recovery mode with the native host only")
+        if cli.compare_recovery:
+            compare_recovery(cli.binary, cli.compare_recovery.resolve(strict=True))
+        else:
+            for name, turns, _ in recovery_probes(cli.recovery, args, 21):
+                print(json.dumps({"case": name, "correction": cli.recovery, "turns": turns, "live_requests": 1}))
         raise SystemExit(0)
     if cli.runner == "pi":
         if cli.pi_source is None:
