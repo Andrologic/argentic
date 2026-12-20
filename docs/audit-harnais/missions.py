@@ -30,7 +30,7 @@ SOLUTIONS = {}
 MUTANTS = {}
 
 
-def add(name, prompt, files, goal, edits, *, answer="", mutant, group=CASES):
+def add(name, prompt, files, goal, edits, *, answer="", exact=False, mutant, group=CASES):
     """The oracle runs only on a separate copy after the agent has exited."""
     change = set(edits)
     checker = COMMON + dedent(goal).strip() + "\n"
@@ -44,7 +44,12 @@ def add(name, prompt, files, goal, edits, *, answer="", mutant, group=CASES):
         "    if p.parts[0] != '.git' and '__pycache__' not in p.parts and (p.is_symlink() or p.is_file()):\n"
         "        require(str(p) in allowed, 'extra')\n"
     )
-    group.append(Case(name, prompt, files, checker, submission="free"))
+    group.append(
+        Case(
+            name, prompt, files, checker, submission="free",
+            check_answer=bool(answer), exact_answer=answer if exact else None,
+        )
+    )
     SOLUTIONS[name] = edits, answer
     MUTANTS[name] = mutant
 
@@ -350,6 +355,7 @@ add(
     """,
     {},
     answer="jobs/scale.cfg\ndays.cfg\ndraft.txt",
+    exact=True,
     group=VALIDATION_CASES,
     mutant=({}, "days.cfg\njobs/scale.cfg\ndraft.txt"),
 )
@@ -454,6 +460,7 @@ add(
     """require(answer.strip() == 'coast-37', 'queue')""",
     {},
     answer="coast-37",
+    exact=True,
     group=CONTRACT_CASES,
     mutant=({}, "west-64"),
 )

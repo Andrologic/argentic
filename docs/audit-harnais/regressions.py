@@ -31,6 +31,7 @@ def answer_case(name, prompt, files, answer, wrong):
         f"require(answer.strip() == {answer!r}, 'format')",
         {},
         answer=answer,
+        exact=True,
         mutant=({}, wrong),
         group=EXTRA,
     )

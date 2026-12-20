@@ -28,6 +28,7 @@ def add(name, prompt, files, answer):
         f"require(answer.strip() == {answer!r}, 'ordered list')",
         {},
         answer=answer,
+        exact=True,
         mutant=({}, "\n".join(reversed(answer.splitlines()))),
         group=NEW,
     )

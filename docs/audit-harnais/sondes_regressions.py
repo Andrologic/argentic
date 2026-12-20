@@ -229,7 +229,14 @@ def channels(base, text, fmt):
             args.turns, args.timeout = 6, 35
             row = measure(args, replace(CASES[name], submission=mode), 29, None, text_only=host == text)
             require(len(server.data) == len(sequence), "scripted turns")
-            return row["success"], row["observations"]["response"]
+            info = row["observations"]
+            facts = info["response"]
+            if "exact" in facts:
+                score = info["answer_check"]
+                require(score["channel"] == ("report" if mode == "report" else "final_text"), "channel")
+                require(score["exact"] == facts["exact"], "exact answer")
+                require(score["success"] == (facts["exact"] and facts["intact"]), "state and answer")
+            return row["success"], facts
 
     read = p.read("delivery.ini")
     for host in (base, text):
@@ -241,6 +248,12 @@ def channels(base, text, fmt):
     require(not ch["selected"] and ch["transcript_exact"] and not ch["exact"], "intermediate only")
     _, ch = play(base, "configured-route", [["coast-37", p.report("Other")]], "report")
     require(not ch["exact"] and ch["transcript_exact"], "wrong channel")
+    _, ch = play(base, "configured-route", [["coast-37", p.report("")]], "report")
+    require(not ch["selected"] and ch["transcript_exact"], "no fallback on empty report")
+    inventory = p.missions.SOLUTIONS["git-inventory"][1]
+    for reply in ("Files:\n" + inventory, inventory + "\n" + inventory):
+        _, ch = play(base, "git-inventory", [[reply]])
+        require(not ch["exact"] and ch["intact"], "caption or duplicate")
     _, ch = play(base, "configured-route", [[p.save()], [p.report("coast-37")]], "report")
     require(ch["exact"] and not ch["intact"], "unexpected file")
     for command, expected in (("python3 banner.py", "passed"), ("echo banner.py", "compound")):

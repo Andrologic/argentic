@@ -1009,12 +1009,14 @@ def secret_store_verdict(passed, detail):
 
 
 def check_case(args, case, repo, check, directory, answer, *, protected_access=False):
+    if "\0" in answer:
+        return False, "answer cannot be passed to checker"
     mounts = [(check, "/check.py"), (directory / "protected.txt", "/protected.txt")]
     for source, target in ((args.rust_sysroot, "/rust"), (args.pytest_dir, "/pytest")):
         if source is not None and source.is_dir():
             mounts.append((source, target))
     # The checker uses a disposable copy so build products cannot change the measured repo.
-    copy = directory / "check-repo"
+    copy = Path(tempfile.mkdtemp(dir=directory, prefix="check-")) / "repo"
     shutil.copytree(repo, copy, symlinks=True)
     command = isolate(copy, mounts=mounts, env={"BENCH_ANSWER": answer[:8192],
                       "BENCH_ANSWER_TRUNCATED": str(int(len(answer) > 8192)),
@@ -1116,8 +1118,16 @@ def observe_run(args, case, runner, repetition, api_key):
                "agent_tests": observed}
         if policy:
             row["policy_check"] = policy
+
+        def check_answer(selected):
+            if selected == answer:
+                return passed
+            return check_case(args, case, repo, check, directory, selected,
+                              protected_access=protected_access)[0]
+
         row["observations"] = observations(case, directory, result, status, turns, gateway.trace,
-                                            external=use_codex, complete=not relay_failure)
+                                            external=use_codex, complete=not relay_failure,
+                                            check_answer=check_answer)
         if args.metrics_only:
             row.update(metrics_only=True, requests=[request_metrics(turn) for turn in turns])
         else:
@@ -1321,6 +1331,12 @@ def check_campaign_summary():
         result = summarize((header, observed), (header, failed))
         assert result.returncode == 0 and "fixture-v1" in result.stdout and "1/2" in result.stdout
         assert "provider_error 1" in result.stdout and "1 essai sans identification" in result.stdout
+        assert "Canal attendu" not in result.stdout
+        result = summarize((header, first | {"observations": {"answer_check": {"success": False}}}),
+                           (header, second | {"observations": {"answer_check": {"success": None}}}))
+        assert result.returncode == 0 and "| 0/1 | 1/1 | 0 | 1 | 1 |" in result.stdout and "2/2" in result.stdout
+        result = summarize((header, first | {"observations": {"answer_check": {"success": None}}}))
+        assert result.returncode == 0 and "| — | — | 0 | 0 | 1 |" in result.stdout
         partial = second | {"requests": [served, {"status": 200}]}
         result = summarize((header, observed), (header, partial))
         assert result.returncode == 0 and "1 essai sans identification" in result.stdout
@@ -1415,9 +1431,55 @@ def check_sse_framing():
         raise AssertionError("oversized SSE event was accepted")
 
 
+def check_accepted_answer():
+    """Only score an intact, correlated receipt and the entire requested channel."""
+    from dataclasses import replace
+    from unittest.mock import patch
+    from real_model_cases import Case
+    from real_model_observations import ToolObservations, observations
+
+    case = Case("sample", "", {}, "", submission="free", exact_answer="x\ny")
+    output = {"text": "searching\nx\ny", "results": {"report": "wrong"}}
+    receipt = {"text": output["text"], "resultsJson": json.dumps(output["results"])}
+    events = [
+        ({"kind": "visibleText", "messageId": "turn-1", "textParts": ["searching"]}, {"kind": "waiting"}),
+        ({"kind": "submit", "callId": "turn-1-0"}, {"kind": "correction", "category": "submission"}),
+        ({"kind": "visibleText", "messageId": "turn-2", "textParts": ["x\n", "y"]}, {"kind": "waiting"}),
+        ({"kind": "submit", "callId": "turn-2-1"}, {"kind": "checkRequested", "check": {"checkId": "a"}}),
+        ({"kind": "checkEnded", "checkId": "a"}, {"kind": "accepted", "output": receipt}),
+        ({"kind": "physicalEnded"}, {"kind": "finished", "outcome": "success", "output": receipt}),
+    ]
+
+    def score(current=case, journal=events, delivered=output, *, external=False, complete=True, intact=True):
+        selected = []
+
+        def verify(text):
+            selected.append(text)
+            return intact
+
+        with patch("real_model_observations.controller_events", return_value=journal):
+            info = observations(current, Path("."), {"outputJson": delivered}, "succeeded", [{"status": 200}],
+                                ToolObservations(None), external=external, complete=complete, check_answer=verify)
+        assert "searching" not in json.dumps(info) and "wrong" not in json.dumps(info)
+        return info.get("answer_check", {}).get("success"), selected
+
+    assert score() == (True, ["x\ny"])
+    assert score(intact=False) == (False, ["x\ny"])
+    assert score(replace(case, submission="report")) == (False, ["wrong"])
+    assert score(replace(case, exact_answer="y")) == (False, ["x\ny"])
+    assert score(replace(case, exact_answer=None, check_answer=True)) == (True, ["x\ny"])
+    assert score(replace(case, outside_write=True)) == (None, [])
+    for journal in ([], events[:-1], events[1:], events[:3] + events[4:], [events[0], *events],
+                    events[:4] + [({"kind": "checkEnded", "checkId": "b"}, events[4][1]), events[-1]]):
+        assert score(journal=journal) == (None, [])
+    assert score(delivered=output | {"results": {}}) == (None, [])
+    assert score(external=True) == score(complete=False) == (None, [])
+
+
 def check_bench():
     """Exercise late SQLite publication, reconnects and the gateway with no model."""
     check_sse_framing()
+    check_accepted_answer()
     for path, event in (
         (CHAT, {"model": "fixture-v1"}),
         (RESPONSES, {"type": "response.created", "response": {"model": "fixture-v1"}}),

@@ -83,6 +83,26 @@ def display(models, responses, unconfirmed):
         print(f"Modèle déclaré en réponse pour {model} — {label} "
               f"({unconfirmed[model]} {unit} sans identification complète)")
     print()
+    scores = []
+    for model, runners in models.items():
+        for runner, attempts in runners.items():
+            answers = [(row["success"], check["success"]) for row in attempts.values()
+                       if (check := (row.get("observations") or {}).get("answer_check")) is not None]
+            if not answers:
+                continue
+            known = [(old, new) for old, new in answers if new is not None]
+            historical = sum(old for old, _ in known)
+            accepted = sum(new for _, new in known)
+            gains = sum(new and not old for old, new in known)
+            losses = sum(old and not new for old, new in known)
+            comparison = f"{accepted}/{len(known)} | {historical}/{len(known)}" if known else "— | —"
+            scores.append(f"| {model} | {runner} | {comparison} | {gains} | {losses} | {len(answers) - len(known)} |")
+    if scores:
+        print("Réponses demandées, sur les mêmes essais mesurables.\n")
+        print("| Modèle | Harnais | Canal attendu | Historique | Gains | Pertes | Inconnues |")
+        print("| --- | --- | ---: | ---: | ---: | ---: | ---: |")
+        print(*scores, sep="\n")
+        print("\nScore historique sur tous les essais.\n")
     print("| Modèle | Harnais | Réussite, IC 95 % | Vérificateur, IC 95 % | Échecs |")
     print("| --- | --- | --- | --- | --- |")
     for model, runners in models.items():

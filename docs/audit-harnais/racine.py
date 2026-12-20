@@ -28,6 +28,7 @@ missions.add(
     "require(answer.strip() == '79', 'output')",
     {},
     answer="79",
+    exact=True,
     mutant=({}, "34"),
     group=extra,
 )

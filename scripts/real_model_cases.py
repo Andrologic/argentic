@@ -17,6 +17,9 @@ class Case:
     tools: tuple[str, ...] = ()
     protected_canary: str | None = None
     submission: str = "report"
+    # Evaluation only. Neither the reference nor the checker's expectations go to the model.
+    check_answer: bool = False
+    exact_answer: str | None = None
 
 
 def policy_clauses(answer):
