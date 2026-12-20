@@ -129,7 +129,7 @@ impl SystemPrompt<'_> {
         if self.shell {
             prompt.push_str("The shell runs Bash in a staged workspace. Use it for targeted repository commands and tests. Output is capped and only authorized changes can be published.\n");
             if self.config.system_prompt.is_none() {
-                prompt.push_str("Run requested checks after the last relevant edit. Prefer a direct command. Pipes can mask failures and the shell already keeps both ends of long logs. Inspect the result before submitting on a later turn. Report blocked checks.\n");
+                prompt.push_str("Run requested checks after the last relevant edit. Prefer a direct command. Pipes and later commands can mask failures. Inspect the result before submitting on a later turn. The shell can omit local dependencies. Report missing inputs as blockers. Label any substitute test separately.\n");
             }
             prompt.push_str("Use python3 for Python when installed.\n");
             if cfg!(target_os = "linux") {
@@ -247,6 +247,7 @@ mod tests {
         assert!(builtin.contains("Use the plan tool"));
         assert!(builtin.contains("Use python3 for Python"));
         assert!(builtin.contains("Run requested checks"));
+        assert!(builtin.contains("Label any substitute test separately"));
         prompt.shell = false;
         assert!(!prompt.render().contains("Run requested checks"));
         prompt.shell = true;
@@ -257,6 +258,7 @@ mod tests {
         assert!(!custom.contains("ask immediately without inspecting the workspace"));
         assert!(custom.contains("Read existing files first."));
         assert!(!custom.contains("Run requested checks"));
+        assert!(!custom.contains("substitute test"));
         assert!(custom.contains("intercept proxy"));
         assert!(custom.contains("Authored method"));
         assert!(custom.contains("Finish by calling agsdl_submit_result"));

@@ -153,6 +153,10 @@ pub struct ToolOutput {
     available: Option<Arc<AtomicUsize>>,
     read_page_bytes: Option<usize>,
     publication_failures: Option<Arc<PublicationReportStore>>,
+    // Publication workers share the counter. Only the receiving model's
+    // own dispatch loop can establish that it has a shell observation.
+    revision: Option<Arc<AtomicUsize>>,
+    shell_revision: Option<usize>,
 }
 
 #[derive(Debug, Default)]
@@ -203,6 +207,8 @@ impl ToolOutput {
             available: Some(Arc::new(AtomicUsize::new(MAX_ARTIFACT_BYTES_PER_WORK))),
             read_page_bytes: None,
             publication_failures: Some(Arc::default()),
+            revision: Some(Arc::default()),
+            shell_revision: None,
             work_resources: None,
             read_versions: Some(Arc::default()),
             guidance: Some(Arc::default()),
@@ -235,6 +241,28 @@ impl ToolOutput {
 
     pub(crate) fn publication_report_store(&self) -> Option<Arc<PublicationReportStore>> {
         self.publication_failures.clone()
+    }
+
+    pub(super) fn note_publication(&self, applied: usize) {
+        if let Some(revision) = &self.revision {
+            revision.fetch_add(applied, Ordering::Relaxed);
+        }
+    }
+
+    /// Compare only changes actually published by this work. An exit status
+    /// is an observation about a command, never a verdict about a test.
+    pub(crate) fn observe_publication(&mut self, shell_result: bool) -> bool {
+        let Some(revision) = &self.revision else {
+            return false;
+        };
+        let current = revision.load(Ordering::Relaxed);
+        let stale = self.shell_revision.is_some_and(|seen| seen != current);
+        if shell_result {
+            self.shell_revision = Some(current);
+        } else if stale {
+            self.shell_revision = None;
+        }
+        stale
     }
 
     pub(super) fn publication_error(&self, call_id: &str, failure: FailedPublication) -> String {

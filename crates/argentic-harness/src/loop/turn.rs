@@ -28,6 +28,8 @@ pub(super) const SUBMISSION_BUDGET_PROMPT: &str = "Few turns or requests remain.
 pub(super) const TEXTUAL_CALL_PROMPT: &str = "The last reply contained a tool call written as text. It did not run. Send the call using the actual tool interface.";
 
 const MAX_TEXTUAL_CALL_REMINDERS: u32 = 3;
+const REVIEW_ACTIONS: &str = "Result not submitted. Review the tool results first. Actions after the submission did not run. Complete any remaining actions, then submit separately or report a blocker.";
+const STALE_SHELL: &str = "Earlier shell results predate a workspace change. Rerun any affected checks or report what remains unverified.";
 
 pub(super) fn settings_output_ceiling(harness: &Harness, model: &ModelName) -> u32 {
     let name = model.model().rsplit('/').next().unwrap_or_default();
@@ -582,13 +584,16 @@ impl Instance<'_> {
         let mut pending = calls.as_slice();
         let mut attempted_calls = calls.len();
         let mut accepted = None;
+        let mut stale_shell = false;
         while !pending.is_empty() {
             let read_count = pending
                 .iter()
                 .take_while(|call| call.name != SUBMIT_RESULT)
                 .count();
             let (reads, tail) = pending.split_at(read_count);
-            let batch = self.tool_batch(turn, reads, &refused, work).await?;
+            let batch = self
+                .tool_batch(turn, reads, &refused, work, &mut stale_shell)
+                .await?;
             let stop = match batch {
                 BatchOutcome::RevisePlan { remaining } => Some((
                     remaining + tail.len(),
@@ -623,6 +628,28 @@ impl Instance<'_> {
                     .await?;
                 pending = tail;
                 continue;
+            }
+            // A proposed result cannot incorporate a shell response from
+            // this same model turn. Do not silently drop an action after a
+            // submission, or execute it after the model tried to finish.
+            if stale_shell
+                || reads.iter().any(|action| action.name == "shell")
+                || tail.iter().any(|action| {
+                    action.name == "shell" || crate::tools::file_mutation(&action.name)
+                })
+            {
+                attempted_calls -= tail.len();
+                for skipped in std::iter::once(call).chain(tail) {
+                    self.publish_tool(
+                        turn,
+                        skipped,
+                        "Call not executed. Submit separately after reviewing the actions.",
+                        &mut work.messages,
+                    )
+                    .await?;
+                }
+                self.remind(work, REVIEW_ACTIONS);
+                break;
             }
             let validation = if refused.contains(&call.id) {
                 Err(CREDENTIAL_ARGUMENTS.into())
@@ -668,6 +695,9 @@ impl Instance<'_> {
                 }
             }
             pending = tail;
+        }
+        if stale_shell {
+            self.remind(work, STALE_SHELL);
         }
         self.history_end = work.messages.len();
         Ok(Dispatched {

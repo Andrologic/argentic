@@ -90,6 +90,80 @@ async fn a_failed_file_change_must_be_seen_before_submitting() {
 }
 
 #[tokio::test]
+async fn submission_before_an_action_keeps_the_exchange_paired_without_running_the_tail() {
+    for (name, args) in [
+        ("write", r#"{"path":"late","content":"unexpected"}"#),
+        ("shell", r#"{"command":"echo unexpected > late"}"#),
+    ] {
+        let (dir, script, harness) = fixture(
+            [
+                vec![
+                    call("early", SUBMIT_RESULT, r#"{"results":{"answer":"early"}}"#),
+                    call("late", name, args),
+                    finish(Finish::Stop),
+                ],
+                vec![
+                    call(
+                        "reviewed",
+                        SUBMIT_RESULT,
+                        r#"{"results":{"answer":"reviewed"}}"#,
+                    ),
+                    finish(Finish::ToolCalls),
+                ],
+            ],
+            json!({}),
+        );
+        let (_, inbox) = mpsc::channel(1);
+        let mut job = work(true);
+        job.max_corrections = 0;
+        let report = harness.run(job, &(), inbox, CancellationToken::new()).await;
+        assert_eq!(
+            report.outcome.unwrap().submission.unwrap()["results"]["answer"],
+            "reviewed"
+        );
+        assert!(!dir.path().join("late").exists());
+        let requests = script.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let messages = &requests[1].messages;
+        for id in ["early", "late"] {
+            let skipped = messages.iter().filter(|message| {
+                matches!(message, Message::Tool {call_id, content}
+                    if call_id == id && content.starts_with("Call not executed"))
+            });
+            assert_eq!(skipped.count(), 1);
+        }
+        assert!(messages.iter().any(|message| {
+            matches!(message, Message::User(text) if text.contains("Result not submitted"))
+        }));
+    }
+}
+
+#[tokio::test]
+async fn repeatedly_submitting_before_actions_cannot_bypass_the_loop_limit() {
+    let (dir, script, harness) = fixture(
+        (0..5).map(|i| {
+            vec![
+                call(&format!("submit-{i}"), SUBMIT_RESULT, r#"{"results":{}}"#),
+                call(
+                    &format!("late-{i}"),
+                    "write",
+                    r#"{"path":"late","content":"unexpected"}"#,
+                ),
+                finish(Finish::ToolCalls),
+            ]
+        }),
+        json!({"maxTurns":12}),
+    );
+    let (_, inbox) = mpsc::channel(1);
+    let report = harness
+        .run(work(true), &(), inbox, CancellationToken::new())
+        .await;
+    assert!(matches!(report.outcome, Err(Failure::ToolLoop)));
+    assert_eq!(script.requests.lock().unwrap().len(), 5);
+    assert!(!dir.path().join("late").exists());
+}
+
+#[tokio::test]
 async fn successful_writes_can_still_share_a_turn_with_submission() {
     let (dir, _, harness) = fixture(
         [vec![

@@ -1375,6 +1375,7 @@ impl Instance<'_> {
         calls: &[ToolCall],
         refused: &HashSet<String>,
         work: &mut Work,
+        stale_shell: &mut bool,
     ) -> Result<BatchOutcome, Failure> {
         let parallelism = self.harness.settings.limit("maxParallelReads") as usize;
         let mut outcome = BatchOutcome::Complete;
@@ -1477,6 +1478,11 @@ impl Instance<'_> {
                 {
                     output = self.execute_tool(call).await;
                 }
+                // Native shell pages carry the process status even for
+                // expected failures. Do not infer success by parsing stdout.
+                *stale_shell |= self
+                    .output
+                    .observe_publication(call.name == "shell" && output.is_ok());
                 let content = match output.and_then(|mut result| {
                     if let Some(file) = self
                         .output

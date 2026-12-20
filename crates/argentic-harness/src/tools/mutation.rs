@@ -229,6 +229,7 @@ impl Mutation {
         let applied = publish(
             changes.iter().map(|change| (index, root, change)),
             cancel,
+            output,
             registry.publication_journal.as_deref(),
             on_failure,
         )?;
@@ -803,6 +804,7 @@ impl FailedPublication {
 pub(super) fn publish<'a>(
     changes: impl ExactSizeIterator<Item = (usize, &'a Root, &'a Change)>,
     cancel: &CancellationToken,
+    output: &super::ToolOutput,
     journal: Option<&dyn PublicationJournal>,
     on_failure: impl FnOnce(FailedPublication) -> String,
 ) -> Result<usize, String> {
@@ -814,6 +816,11 @@ pub(super) fn publish<'a>(
         tokio::runtime::Handle::current().block_on(journal.begin(changes.len()))?;
     }
     let result = publish_changes(changes, cancel, journal);
+    // An error settling the journal cannot undo already visible effects.
+    output.note_publication(match &result {
+        Ok(applied) => *applied,
+        Err(failure) => failure.applied,
+    });
     let failure = result.as_ref().err().map(FailedPublication::summary);
     let durability_uncertain = result
         .as_ref()
@@ -1197,15 +1204,20 @@ mod tests {
                         .change(Some("later".into())),
                 ];
                 let journal = Journal::default();
+                let mut output = super::super::ToolOutput::for_work(None);
+                assert!(!output.observe_publication(true));
                 FAIL_DIRECTORY_SYNC.set(true);
                 let error = publish(
                     changes.iter().map(|change| (0, &root, change)),
                     &CancellationToken::new(),
+                    &output,
                     Some(&journal),
                     |failure| failure.detail,
                 )
                 .unwrap_err();
                 assert!(error.contains("Applied 1 of 2 file changes"));
+                assert!(output.observe_publication(false));
+                assert!(!output.observe_publication(false));
                 assert!(error.contains("publication durability is unconfirmed"));
                 assert!(journal.begun.load(Ordering::Relaxed));
                 assert!(!journal.settled.load(Ordering::Relaxed));

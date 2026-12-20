@@ -1113,6 +1113,7 @@ fn run(
                 .iter()
                 .map(|(index, root, change)| (*index, *root, change)),
             cancel,
+            output,
             registry.publication_journal.as_deref(),
             |mut error| {
                 error.detail.insert_str(0, "Shell workspace publication: ");
