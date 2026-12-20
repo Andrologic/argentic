@@ -1,5 +1,9 @@
 # Lire les fichiers, savoir quand s’arrêter et vérifier le travail
 
+L’[étude de suivi](regressions.md) examine les 19 échecs de cette série
+et compare des corrections sur de nouvelles missions, à barème historique
+inchangé.
+
 **Le gain démontré porte sur le coût en jetons des lectures.** La version
 réunie conserve les 24 réussites des trois recherches, réduit leur entrée
 de 76,2 % et évite les douze dépassements de fenêtre. La réussite globale
