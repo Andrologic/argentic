@@ -88,6 +88,23 @@ def contracts(base, text):
     print("guessed submission accepted by both hosts")
 
 
+def required_text(host):
+    """Requiring a text result enforces its presence, even when the value is blank."""
+    for submitted, rejected, visible in (
+        (p.tool(SUBMIT, results={}), 1, True),
+        (p.report(""), 0, False),
+        (p.report(" \t\n"), 0, False),
+        (p.report("0"), 0, True),
+    ):
+        sequence = [[submitted]]
+        if rejected:
+            sequence.append([p.report("Corrected.")])
+        row, _ = run(host, sequence, mode="report", setup={"maxCorrections": 1})
+        delivery = row["observations"]["delivery"]
+        require(delivery["rejected"] == rejected and delivery["report"] is visible, "required text")
+    print("required field, blank text and nonempty text OK")
+
+
 def endings(base, fmt):
     for name, content, options, expected in (
         ("crlf", "red\r\nblue\r\n", {}, "CRLF. Final newline: CRLF."),
@@ -244,6 +261,7 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
     contracts(args.base.resolve(), args.text.resolve())
+    required_text(args.base.resolve())
     endings(args.base.resolve(), args.format.resolve())
     shell_visibility(args.base.resolve())
     last_separator(args.base.resolve())
