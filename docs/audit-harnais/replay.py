@@ -19,12 +19,15 @@ from types import SimpleNamespace
 SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 import missions  # noqa: E402
+from recovery import START, observe_recovery  # noqa: E402
 
 spec = importlib.util.spec_from_file_location("bench", SCRIPTS / "bench-real-models.py")
 bench = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(bench)
 original_fixture = bench.fixture
-ALL = {c.name: c for c in missions.CASES + missions.REUSED + missions.VALIDATION_CASES + missions.CONTRACT_CASES}
+ALL = {
+    c.name: c for c in missions.CASES + missions.REUSED + missions.VALIDATION_CASES + missions.CONTRACT_CASES
+}
 
 
 def fixture(case, directory):
@@ -374,7 +377,9 @@ def main():
     parser.add_argument("--api-key-file", type=Path)
     parser.add_argument("--rep", type=int, default=21)
     parser.add_argument(
-        "--variant", choices=["standard", "git-off", "git-context", "nested", *NOTICES], default="standard"
+        "--variant",
+        choices=["standard", "git-off", "git-context", "nested", "rejected", *NOTICES],
+        default="standard",
     )
     parser.add_argument("--mode", choices=("free", "report"), default="free")
     cli = parser.parse_args()
@@ -389,6 +394,8 @@ def main():
         parser.error("The simulation applies only to the two synthetic nested instruction tasks")
     if cli.variant == "git-context" and not set(cli.case) <= {"git-layers", "diff-fr"}:
         parser.error("The read-only snapshot applies only to the two synthetic Git tasks")
+    if cli.variant == "rejected" and (cli.mode != "free" or not set(cli.case) <= START.keys()):
+        parser.error("Use free mode and a recovery fixture for the rejected variant")
     cli.binary = cli.binary.resolve(strict=True)
     if cli.runner == "pi":
         if cli.pi_source is None:
@@ -404,7 +411,12 @@ def main():
     key = bench.Gateway.load_key(cli.api_key_file)
     for name in cli.case:
         case = replace(ALL[name], submission=cli.mode)
-        row = bench.observe_run(args, case, "argentic" if cli.runner == "argentic" else "codex", cli.rep, key)
+        if cli.variant == "rejected":
+            row = observe_recovery(bench, args, case, cli.rep, key)
+        else:
+            row = bench.observe_run(
+                args, case, "argentic" if cli.runner == "argentic" else "codex", cli.rep, key
+            )
         row.update(runner=cli.runner, variant=cli.variant, mode=cli.mode)
         print(json.dumps(row), flush=True)
 

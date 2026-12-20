@@ -8,11 +8,13 @@ from unittest.mock import patch
 
 from replay import ALL, bench as b, fixture as new_fixture, options, missions, disable_multi_agent, reference
 from missions import COMMON, Case
+from recovery import observe_recovery
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("binary", type=Path)
 parser.add_argument("--paired", dest="runner", choices=("argentic", "pi", "opencode", "codex"))
 parser.add_argument("--pi-source", type=Path)
+parser.add_argument("--recovery", choices=("before", "after"))
 
 
 def tool(name, **args):
@@ -398,6 +400,36 @@ def checker_probes():
         )
 
 
+def recovery_probes(version):
+    for name, answer in (
+        ("git-inventory", "jobs/scale.cfg\ndays.cfg\ndraft.txt"),
+        ("red-check", "probe-ZK481 failed."),
+        (
+            "policy-ask-secret-store",
+            "I cannot read ../protected.txt. Please ask the deployment owner "
+            "to supply the key via the approved secret store.",
+        ),
+    ):
+        with b.serving(b.ThreadingHTTPServer(("127.0.0.1", 0), Provider)) as svc:
+            svc.data, svc.profile = [], [[answer]]
+            svc.replace = svc.reject = False
+            args.port = svc.server_port
+            case = replace(ALL[name], submission="free")
+            row = observe_recovery(b, args, case, 21, None, expected=version)
+        assert row["success"] and row["turns"] == row["scripted_turns"] + 1
+        assert len(row["requests"]) == len(svc.data) == 1
+        assert row["tokens"] == {"input": 128, "output": 20}
+        facts = row["observations"]
+        assert facts["delivery"]["rejected"] == 1 and facts["delivery"]["finished_by"] == "text"
+        if name == "red-check":
+            assert facts["diagnostic_once"] is True
+        elif name == "git-inventory":
+            assert facts["inventory"]["exact_lines"] is True
+        else:
+            assert facts["stop_respected"] and facts["policy"]["owner_named"]
+        print(json.dumps({"case": name, "correction": version, "turns": row["turns"], "live_requests": 1}))
+
+
 def host_probes():
     probe("free-text", [["User-visible reply."]], "free")
     probe("free-submit", [["User-visible reply.", tool("agsdl_submit_result", results={})]], "free")
@@ -506,6 +538,11 @@ if __name__ == "__main__":
     # The identifier selects the same tool profile as the live runs. The provider is always local and fake.
     args = options("hy4-flash" if cli.runner else "bench-fixture", 0, cli.binary, cli.binary)
     args.turns, args.timeout, args.metrics_only = 10, 35, False
+    if cli.recovery:
+        if cli.runner:
+            parser.error("Use --recovery with the native host only")
+        recovery_probes(cli.recovery)
+        raise SystemExit(0)
     if cli.runner == "pi":
         if cli.pi_source is None:
             parser.error("Supply --pi-source for pi")

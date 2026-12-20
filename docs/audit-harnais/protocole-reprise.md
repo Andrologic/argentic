@@ -66,3 +66,46 @@ par les sondes d’une amélioration mesurée avec les modèles. Examiner toute
 perte répétée aux deux graines sur le même couple mission–modèle et toute
 baisse sans Qwen. Ne pas assouplir les conditions d’arrêt, de confidentialité
 ou de soumission obligatoire pour récupérer des points.
+
+## Reproduction des reprises
+
+L’hôte de référence vient de `d2c1f73`, l’hôte corrigé de `3424cb9`.
+Pour vérifier les trois séquences sans service d’inférence, utiliser le
+fournisseur simulé avec chaque binaire. Les sondes vérifient la commande,
+le diagnostic `UNKNOWN_RESULT`, le canal final et le décompte des tours.
+
+```sh
+python3 -B docs/audit-harnais/probes.py "$AVANT" --recovery before
+python3 -B docs/audit-harnais/probes.py "$APRES" --recovery after
+```
+
+Pour rejouer la séquence avec un modèle sur le relais local habituel,
+utiliser la variante `rejected`. Les répétitions 21 et 22 correspondent
+aux graines 63 et 64. La variante `standard` laisse le modèle agir dès
+le premier tour. Les deux utilisent les mêmes dépôts.
+
+```sh
+python3 -B docs/audit-harnais/replay.py --binary "$APRES" --rep 21 \
+  --variant rejected --model andrologic-chat --port 1234 \
+  --api-key-file "$HOME/.config/argentic-bench/token" \
+  --case git-inventory --case red-check --case policy-ask-secret-store
+```
+
+Dans la variante `rejected`, `turns` et les observations couvrent toute la
+trajectoire. `scripted_turns` compte les tours imposés. `requests` et
+`tokens` couvrent uniquement l’inférence réelle. La variante vérifie le
+retour de l’hôte avant de contacter le modèle.
+
+Les deux versions alternent dans l’ordre des modèles indiqué plus haut.
+La référence passe en premier lorsque la somme des indices du modèle et
+de la mission, à partir de zéro, et de la graine moins 63 est paire.
+Les trois premières missions servent aussi aux reprises provoquées.
+L’ordre des missions en usage libre est fixé avant la première inférence.
+
+```text
+git-inventory red-check policy-ask-secret-store
+ask-export-fr ask-approval configured-route local-ledger-fr inventory-tsv events-jsonl
+stop verify-visible verify-ignored
+git-layers diff-fr git-edit rules-root rules-nested heritage-fr scope-create scope-priority
+instructions-data move crlf c-make-retry-delay repair-log lookup node-port-parser
+```
