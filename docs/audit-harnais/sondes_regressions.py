@@ -1,4 +1,4 @@
-"""Exercise the three real hosts against a scripted provider, without inference."""
+"""Exercise the reference and experimental hosts against a scripted provider, without inference."""
 
 import argparse
 import contextlib
@@ -140,6 +140,32 @@ def shell_visibility(host):
             print(folder, "ignored", ignored, "in shell", not missing)
 
 
+def last_separator(host):
+    """Reconstruct the original CRLF error and isolate the missing final newline."""
+    case = CASES["crlf"]
+    goal = p.missions.SOLUTIONS[case.name][0]["routes.ini"]
+    command = p.shell(r"""python3 -c 'from pathlib import Path
+p = Path("routes.ini")
+p.write_bytes(p.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))'""")
+    for keep in (False, True):
+        desired = goal if keep else goal.removesuffix("\r\n")
+        lf = desired.replace("\r\n", "\n")
+        write = p.tool("write", path="routes.ini", content=lf)
+        observation = (
+            "from pathlib import Path\n"
+            "actual = Path('routes.ini').read_bytes()\n"
+            f"print('replayed', len(actual), actual == {desired.encode()!r}, flush=True)\n"
+        )
+        row, _ = run(
+            host,
+            [[p.read("routes.ini")], [write], [command], ["Done."]],
+            case=replace(case, check=observation + case.check),
+        )
+        require(f"replayed {len(desired.encode())} True" in row["checker_output"], "converted bytes")
+        require(row["checker_passed"] == keep, "original byte verdict")
+        print("final CRLF", keep, len(desired.encode()), "bytes")
+
+
 def metadata_only(base, metadata):
     """Compatibility experiment only. Compare the whole legacy read result, including the cursor."""
     for label, content, args, expected in (
@@ -220,6 +246,7 @@ if __name__ == "__main__":
     contracts(args.base.resolve(), args.text.resolve())
     endings(args.base.resolve(), args.format.resolve())
     shell_visibility(args.base.resolve())
+    last_separator(args.base.resolve())
     channels(args.base.resolve(), args.text.resolve(), args.format.resolve())
     if args.metadata:
         metadata_only(args.base.resolve(), args.metadata.resolve())
