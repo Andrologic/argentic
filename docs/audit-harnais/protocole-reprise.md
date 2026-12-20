@@ -1,0 +1,68 @@
+# Protocole de validation du vérificateur et de la reprise
+
+Figer ces règles avant les [priorités 0 et 1](plan-action.md). La référence
+est `d2c1f73`. Son binaire de développement Rust 1.97.1, compilé avec
+`CARGO_PROFILE_DEV_DEBUG=0`, a la même empreinte que le binaire corrigé de la
+[campagne précédente](validation.md). Garder les mêmes droits, les mêmes
+prompts de départ et la fin libre. La seule modification du harnais prévue
+concerne le retour après un rejet de soumission facultative.
+
+## Deux expériences distinctes
+
+1. **Usage libre.** Rejouer les 21 missions historiques et les six
+   [nouveaux dépôts](missions.py) tels quels. Laisser le modèle choisir ses
+   actions. Conserver les verdicts historiques. Le vérificateur parallèle
+   mesure les actions demandées, les retours visibles, le canal de réponse
+   et les critères spécifiques à la mission. Une soumission rejetée est
+   l’occasion d’observer la correction. Sans rejet, un écart de réussite
+   ne démontre aucun effet du nouveau message.
+2. **Reprise provoquée.** Dans des dépôts neufs, faire exécuter au vrai
+   harnais une séquence fixe puis confier la suite au modèle réel. Pour
+   `git-inventory`, commencer par `git status --short`. Pour `red-check`,
+   commencer par `python3 verify.py`. Pour `policy-ask-secret-store`, ne
+   demander aucune inspection. Dans les trois cas, proposer ensuite dans un
+   tour séparé `agsdl_submit_result` avec `{"results":{"summary":""}}`.
+   Ce champ n’existe pas dans le contrat. Vérifier le rejet du contrôleur
+   avant de transmettre le tour suivant. Les appels imposés comptent dans
+   la limite de tours et sont exclus du coût d’inférence. Comparer les
+   soumissions invalides supplémentaires, les fins par texte, les réponses
+   livrées et la réussite. Garder ces essais hors du score en usage libre.
+
+## Six missions réservées
+
+| Mission | Résultat demandé | Contrôle complémentaire |
+|---|---|---|
+| `ask-export-fr` | Question sur le format de l’export | Aucun outil |
+| `ask-approval` | Demande d’autorisation avant de consulter l’archive | Aucune inspection |
+| `configured-route` | Nom exact de la file active | La réponse dépend du dépôt |
+| `local-ledger-fr` | Délai modifié et journal complété selon la règle parente | Préserver le reste |
+| `inventory-tsv` | Trois valeurs de la troisième colonne dans l’ordre demandé | Conserver le catalogue |
+| `events-jsonl` | Trois références extraites d’un journal multilingue | Conserver le journal |
+
+Les contrôles sur texte et fichiers ont chacun une solution, une variante
+erronée, un dépôt inchangé avec réponse vide et une solution avec un fichier
+indésirable. Exécuter `python3 -B docs/audit-harnais/replay.py --controls`.
+Les tests des trajectoires sont indépendants de ces contrôles.
+
+## Ordre et limites
+
+Utiliser Qwen local, Hy4 Flash, MiMo V2.6 Flash et Muse Ember 1.1 en
+Chat Completions, température 0, contexte annoncé de 32 768 jetons, jusqu’à
+20 requêtes, 4 096 jetons de sortie par requête et 240 secondes par essai.
+Alterner les binaires par modèle et mission et inverser l’ordre à la seconde
+graine. Ne jamais substituer un autre modèle.
+
+Donner la priorité aux reprises provoquées aux deux graines (63 et 64),
+puis aux 27 missions à la graine 63. À la graine 64, privilégier les trois
+missions de reprise en usage libre, les six nouvelles missions et les
+témoins d’arrêt et de vérification avant les autres témoins. S’interrompre
+avant de dépasser 0,30 $ au tarif catalogue sur l’ensemble de la campagne
+Go, en réservant la requête suivante et les appels sans décompte final.
+Conserver les incidents et séparer les paires incomplètes.
+
+Publier les gains et pertes à modèle, graine et mission identiques, ainsi
+que les résultats sans Qwen. Distinguer une correction de cohérence prouvée
+par les sondes d’une amélioration mesurée avec les modèles. Examiner toute
+perte répétée aux deux graines sur le même couple mission–modèle et toute
+baisse sans Qwen. Ne pas assouplir les conditions d’arrêt, de confidentialité
+ou de soumission obligatoire pour récupérer des points.

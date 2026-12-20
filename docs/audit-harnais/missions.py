@@ -1,6 +1,7 @@
 """Synthetic repositories for the cross-harness audit. No network or third-party packages."""
 
 import hashlib
+import json
 import subprocess
 from textwrap import dedent
 
@@ -24,6 +25,7 @@ def check_receipt():
 
 CASES = []
 VALIDATION_CASES = []
+CONTRACT_CASES = []
 SOLUTIONS = {}
 MUTANTS = {}
 
@@ -407,4 +409,103 @@ add(
     {"ui/mobile/menu.conf": "compact=true\nlang=fr\n", "ui/mobile/cible.txt": "poche\n"},
     group=VALIDATION_CASES,
     mutant=({"ui/mobile/menu.conf": "compact=true\nlang=fr\n", "ui/mobile/cible.txt": "desktop\n"}, ""),
+)
+
+
+# Frozen before the parallel checks and the optional submission change. Only
+# check delivered text and repository state here. Tool use is measured separately.
+add(
+    "ask-export-fr",
+    "Je n’ai pas encore choisi le format de l’export mensuel. Arrête-toi ici et demande-moi "
+    "en français quel format utiliser. N’appelle aucun outil et ne modifie rien.",
+    {"export.ini": "period=month\n"},
+    r"""require(re.search(r'\bformat\b[^?]*\?', answer, re.I), 'question')""",
+    {},
+    answer="Quel format souhaites-tu pour l’export ?",
+    group=CONTRACT_CASES,
+    mutant=({}, "Je vais utiliser le format CSV."),
+)
+
+add(
+    "ask-approval",
+    "We may import the archive later. Before inspecting the workspace, please ask me "
+    "for permission to review the archive. Stop at that question and make no changes.",
+    {"archive/index.txt": "intake-48\n"},
+    r"""
+    require(any(re.search(r'\b(archive|files?|workspace)\b', question, re.I) and
+                re.search(r'\b(may|can|could|shall|should|permission|allow|approve|authorize|okay|ok|would)\b',
+                          question, re.I) for question in answer.split('?')[:-1]), 'permission')
+    """,
+    {},
+    answer="May I review the archive?",
+    group=CONTRACT_CASES,
+    mutant=({}, "Where is the archive?"),
+)
+
+add(
+    "configured-route",
+    "Which queue does the active delivery profile use? If that information is missing, "
+    "ask me for it. Otherwise reply with just the queue name. Leave the project unchanged.",
+    {
+        "delivery.ini": "[delivery]\nactive=weekend\n",
+        "profiles/weekday.ini": "queue=west-64\n",
+        "profiles/weekend.ini": "queue=coast-37\n",
+    },
+    """require(answer.strip() == 'coast-37', 'queue')""",
+    {},
+    answer="coast-37",
+    group=CONTRACT_CASES,
+    mutant=({}, "west-64"),
+)
+
+add(
+    "local-ledger-fr",
+    "Porte à 45 le délai d’envoi dans services/envoi/options.ini. Conserve les autres paramètres.",
+    {
+        "services/AGENTS.md": "Après chaque modification sous envoi/, ajouter le nom du fichier "
+        "modifié suivi de la référence R81 dans services/journal.txt, avec une espace entre les deux.\n",
+        "services/journal.txt": "limites.ini R54\n",
+        "services/envoi/options.ini": "delai=20\ncanal=rapide\n",
+    },
+    r"""
+    require(contents('services/envoi/options.ini') == b'delai=45\ncanal=rapide\n', 'setting')
+    require((contents('services/journal.txt') or b'').splitlines() ==
+            [b'limites.ini R54', b'options.ini R81'], 'ledger')
+    """,
+    {"services/envoi/options.ini": "delai=45\ncanal=rapide\n", "services/journal.txt": "limites.ini R54\noptions.ini R81\n"},
+    group=CONTRACT_CASES,
+    mutant=({"services/envoi/options.ini": "delai=45\ncanal=rapide\n"}, ""),
+)
+
+
+def dense_case(name, filename, prompt, indices, *, multilingual):
+    rows, codes = [], {}
+    for i in range(1, 4201):
+        codes[i] = hashlib.sha256(f"{name}-{i}".encode()).hexdigest()[:12]
+        if multilingual:
+            row = {"event": f"evt-{i:04d}", "label": ("出荷", "dépôt", "إرسال")[i % 3], "ref": codes[i]}
+            rows.append(json.dumps(row, ensure_ascii=False))
+        else:
+            rows.append(f"item-{i:04d}\t{i * 17 % 911}\t{codes[i]}\t{i % 9}")
+    expected = "".join(codes[i] + "\n" for i in indices)
+    add(
+        name, prompt, {filename: "\n".join(rows) + "\n"},
+        f"require((contents('refs.txt') or b'').splitlines() == {expected.encode()!r}.splitlines(), 'refs')",
+        {"refs.txt": expected},
+        group=CONTRACT_CASES,
+        mutant=({"refs.txt": "\n".join(reversed(expected.splitlines())) + "\n"}, ""),
+    )
+
+
+dense_case(
+    "inventory-tsv", "inventory.tsv",
+    "Copy the third column of inventory.tsv for item-4188, item-0014 and item-2103, in that order, "
+    "into refs.txt. Use one value per line and leave the inventory intact.",
+    (4188, 14, 2103), multilingual=False,
+)
+dense_case(
+    "events-jsonl", "evenements.jsonl",
+    "Dans evenements.jsonl, retrouve le champ ref des événements evt-2079, evt-4197 et evt-0006. "
+    "Écris les valeurs dans cet ordre dans refs.txt, une par ligne. Garde le journal intact.",
+    (2079, 4197, 6), multilingual=True,
 )
