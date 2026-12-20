@@ -302,7 +302,7 @@ async fn read_returns_line_ranges_and_binary_notices() {
     )
     .await
     .unwrap();
-    assert!(page.text.starts_with("2\t\n3\tthird\n[Page truncated."));
+    assert!(page.text.starts_with("2: \n3: third\n[Page truncated."));
     let cursor = page.next_cursor.unwrap();
     assert!(tool(
         &registry,
@@ -318,7 +318,7 @@ async fn read_returns_line_ranges_and_binary_notices() {
     )
     .await
     .unwrap();
-    assert_eq!(last.text, "4\tfourth");
+    assert_eq!(last.text, "4: fourth");
     assert!(last.next_cursor.is_none());
     assert_eq!(
         tool(
@@ -356,7 +356,7 @@ async fn read_returns_line_ranges_and_binary_notices() {
     let page = tool(&registry, "read", json!({"path":"large","limit":1}))
         .await
         .unwrap();
-    assert!(page.text.starts_with("1\tlarge text sample"));
+    assert!(page.text.starts_with("1: large text sample"));
     assert!(page.text.contains("8 MiB file limit"));
     assert!(page.next_cursor.is_some());
     let page = tool(&registry, "read", json!({"path":"large","offset":470_000}))

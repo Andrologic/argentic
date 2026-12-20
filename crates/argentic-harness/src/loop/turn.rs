@@ -542,6 +542,7 @@ impl Instance<'_> {
         response: Response,
     ) -> Result<Dispatched, Failure> {
         let Response {
+            free_tokens,
             calls,
             text,
             reasoning,
@@ -549,13 +550,14 @@ impl Instance<'_> {
             refused,
             ..
         } = response;
+        // Count the final dispatch list, including any calls recovered from
+        // a textual response by an explicitly enabled host setting.
+        let reads = calls.iter().filter(|call| call.name == "read").count();
+        self.output.budget_reads(free_tokens, reads);
         if matches!(self.request_kind, super::RequestKind::Turn) {
             self.output
                 .begin_tool_batch(self.pending_read_exchange.is_some());
-            self.pending_read_exchange = calls
-                .iter()
-                .any(|call| call.name == "read")
-                .then_some(work.messages.len());
+            self.pending_read_exchange = (reads > 0).then_some(work.messages.len());
         }
         if !calls.is_empty() {
             let budget = ReviewBudget {

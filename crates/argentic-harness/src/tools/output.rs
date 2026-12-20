@@ -614,7 +614,8 @@ fn file_preview(
     let mut end = 0;
     let mut preview = String::new();
     for (index, line) in suffix.split_inclusive('\n').take(lines).enumerate() {
-        let prefix = format!("{}\t", first_line + index);
+        // A tab here looks like another data column in delimited files.
+        let prefix = format!("{}: ", first_line + index);
         let capacity = bytes.saturating_sub(preview.len() + prefix.len());
         let len = line.floor_char_boundary(line.len().min(capacity));
         if len == 0 {

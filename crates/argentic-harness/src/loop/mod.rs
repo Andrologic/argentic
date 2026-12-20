@@ -1273,6 +1273,12 @@ impl Instance<'_> {
                                 return Err(Failure::Filtered);
                             }
                             return Ok(Response {
+                                free_tokens: self.remaining_context(
+                                    input,
+                                    observed_bytes,
+                                    max_output_tokens,
+                                    usage,
+                                ),
                                 text,
                                 reasoning,
                                 replay,
@@ -1307,32 +1313,6 @@ impl Instance<'_> {
         } else {
             u64::from(max_output_tokens)
         };
-        if let Ok(reply) = &response {
-            let reads = reply
-                .calls
-                .iter()
-                .filter(|call| call.name == "read")
-                .count();
-            let window = self
-                .harness
-                .context_window
-                .into_iter()
-                .chain(self.reported_window)
-                .min();
-            let free = window.map(|window| {
-                let usage = measurement.usage();
-                let prompt = input.max(usage.map_or(0, |u| u.prompt_tokens));
-                let completion = (observed_bytes.div_ceil(2) as u64)
-                    .max(usage.map_or(0, |u| u.completion_tokens));
-                // Use the same generation reserve as compaction. The request
-                // estimate already includes the tools, guidance and history.
-                let reserve = max_output_tokens.min(window / 4);
-                u64::from(window - reserve)
-                    .saturating_sub(prompt)
-                    .saturating_sub(completion)
-            });
-            self.output.budget_reads(free, reads);
-        }
         self.record_request(
             measurement,
             &delivery,
@@ -1342,6 +1322,32 @@ impl Instance<'_> {
         )
         .await?;
         response
+    }
+
+    fn remaining_context(
+        &self,
+        input: u64,
+        observed_bytes: usize,
+        max_output_tokens: u32,
+        usage: Option<Usage>,
+    ) -> Option<u64> {
+        let window = self
+            .harness
+            .context_window
+            .into_iter()
+            .chain(self.reported_window)
+            .min()?;
+        let prompt = input.max(usage.map_or(0, |u| u.prompt_tokens));
+        let completion =
+            (observed_bytes.div_ceil(2) as u64).max(usage.map_or(0, |u| u.completion_tokens));
+        // Use the same generation reserve as compaction. The request
+        // estimate already includes the tools, guidance and history.
+        let reserve = max_output_tokens.min(window / 4);
+        Some(
+            u64::from(window - reserve)
+                .saturating_sub(prompt)
+                .saturating_sub(completion),
+        )
     }
 
     async fn visible_text(&mut self, turn: u32, text: &str) -> Result<(), Failure> {
@@ -1785,6 +1791,7 @@ fn missing_submission_prompt(tools: &[ToolDefinition], details: &str) -> String 
 }
 
 struct Response {
+    free_tokens: Option<u64>,
     replay: Option<crate::providers::Replay>,
     text: String,
     reasoning: String,
