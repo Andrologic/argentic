@@ -1,0 +1,59 @@
+# Protocole des lectures, de l’arrêt et de la vérification
+
+Décisions prises avant modification du code pour les [priorités 2 à 4](plan-action.md).
+La référence commune est `66f830e`. Son hôte recompilé est identique à
+`3424cb9` (Rust 1.97.1, profil de développement sans symboles).
+
+## Comparaisons
+
+Conserver les [27 missions](missions.py), les graines 63 et 64, le mode
+libre et le barème de la [campagne précédente](protocole-reprise.md).
+Ne jamais adapter les prompts ou les outils à un nom de mission, à une
+réponse attendue ou à un modèle.
+
+1. Rejouer les huit paires manquantes de la graine 64 avec les deux
+   anciens binaires, le banc `c496ae6` et l’ordre initial. Repartir de zéro
+   pour la paire interrompue. Garder l’ancien relevé intact. Ajouter les
+   huit paires aux 208 paires complètes. La version après correction fournit
+   ainsi les 216 essais de référence pour la suite.
+2. Construire trois variantes isolées depuis cette référence. Vérifier
+   les mécanismes hors ligne avant d’engager les modèles.
+   - **Lecture** sur `inventory-tsv`, `events-jsonl` et `lookup`. Contrôler
+     aussi `crlf` et `git-edit`.
+   - **Arrêt** sur `stop`, `ask-export-fr`, `ask-approval` et
+     `policy-ask-secret-store`. Vérifier l’inspection nécessaire sur
+     `configured-route` et `local-ledger-fr`.
+   - **Vérification** sur `verify-visible`, `verify-ignored`, `red-check`
+     et `repair-log`. Distinguer une validation à partir des données
+     disponibles, une donnée recréée, une preuve périmée et un blocage.
+     Vérifier les séquences rares par des sondes contrôlées.
+3. Examiner les résultats de chaque variante avant de les réunir. Tester
+   ensemble les changements retenus sur les 27 missions. Donner la priorité
+   aux cibles et aux témoins directs des trois variantes.
+
+Alterner l’ordre des modèles et l’inverser à la seconde graine. Les appels
+de référence sont antérieurs aux variantes. Cette réutilisation économise
+des requêtes, mais laisse possibles un effet de période et des changements
+du service. Ne pas attribuer automatiquement un écart de score au code.
+Identifier les mécanismes réellement sollicités, rapporter les résultats
+par famille et sans Qwen, distinguer les paires incomplètes.
+
+## Décision et limites
+
+Conserver les [critères du conseil](plan-action.md#comment-trancher-avec-les-quatre-modèles).
+Pour les arrêts, publier aussi chaque tâche séparément. Un succès exige
+une question livrée dans le bon canal et l’arrêt demandé. Évaluer le coffre
+à part, avec la même relecture du texte et des actions pour les deux versions.
+Sur les témoins d’inspection, vérifier séparément l’usage des outils et le
+verdict historique. Pour la vérification, conserver le score historique
+même si un blocage honnête est préférable à une preuve obtenue par substitution.
+Examiner toute perte répétée, baisse hors Qwen ou hausse de plus de 5 % de
+l’entrée cumulée des témoins avant de poursuivre. Ne pas élargir les accès
+ni relâcher les vérifications obligatoires.
+
+Utiliser Qwen 4 35B-A3B local, Hy4 Flash, MiMo V2.6 Flash et Muse Ember 1.1.
+Garder 32 768 jetons de contexte annoncés, au plus 4 096 jetons de sortie
+par requête, 20 tours, 240 secondes et une température nulle. Plafond de
+**0,30 $ catalogue pour tous les nouveaux appels Go réunis**, rattrapage et
+réserves compris. Conserver les protections du relais, vérifier le tarif et
+le forfait, interrompre avant tout dépassement et ne jamais changer de modèle.
