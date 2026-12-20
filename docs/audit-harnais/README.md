@@ -1,5 +1,13 @@
 # Audit d’Argentic face à OpenCode, Codex et pi
 
+Le [bilan des lectures, de l’arrêt et de la vérification](lecture-arret-verification.md)
+couvre les priorités 2 à 4 et complète les huit paires manquantes du bilan
+précédent. Sur les trois recherches, les quatre modèles gardent **24/24**
+avec **76,2 % de jetons d’entrée en moins**. Sur les 27 missions, le score
+historique de la version réunie recule de **205 à 197 sur 216**. Le bilan
+distingue les réponses vides, les données recréées et les contrôles
+réellement observés. Il présente séparément l’essai sur les réponses finales.
+
 La [validation de la reprise après rejet](reprise.md) couvre les priorités
 0 et 1 du [plan d’action de Codex et Opus](plan-action.md). Elle distingue la
 réponse livrée, les actions des outils et le score historique. Les quatre

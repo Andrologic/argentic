@@ -10,6 +10,10 @@ nets surviennent sans rejet. Le gain général attribuable à la correction
 reste donc indéterminé. Les [résultats détaillés](reprises.jsonl) et le
 [script de bilan](bilan_reprise.py) séparent les deux expériences.
 
+La [campagne suivante](lecture-arret-verification.md#référence-et-reproduction)
+a complété les huit paires manquantes. Le présent relevé conserve les
+comptes de la campagne initiale.
+
 ## Ce qui a changé
 
 - **Priorité 0.** Le [banc](../../scripts/real_model_observations.py) décrit
