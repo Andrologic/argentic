@@ -1326,6 +1326,12 @@ output back to the same conversation. The first failure beyond `maxFailures`
 ends the work with `CHECK_FAILED`. When the check lists `choices`, only
 submissions selecting one of those choices run it.
 
+When Stop cancels a running check, the host waits for its process tree to
+end. If another host process still holds a pipe writer, the cancelled check
+marks the capture incomplete. It has no exit status and cannot publish its
+staged files or satisfy the check. A timeout alone does not relax the
+requirement to drain the pipes.
+
 After a missing required submission, Argentic forces the result tool by name
 by default. If the provider rejects the named choice, Argentic retries with
 `required` (`any` for Anthropic Messages) and only the result tool. If the
