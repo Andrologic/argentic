@@ -126,6 +126,55 @@ def endings(base, fmt):
         print(action[0], "OK")
 
 
+def shell_visibility(host):
+    """Distinguish workspace ignore rules from the shell's default exclusions."""
+    for folder in ("cache", ".venv"):
+        for ignored in (False, True):
+            path = f"{folder}/rate.dat"
+            files = {".gitignore": f"{folder}/\n" if ignored else "", path: "37\n"}
+            _, wire = run(host, [[p.read(path)], [p.shell(f"test -f {path}")], ["Done."]], files=files)
+            read, shell = (json.loads(req["messages"][-1]["content"])["text"] for req in wire[1:])
+            require(read.strip() == "1: 37", "ordinary read")
+            missing = ignored or folder == ".venv"
+            require(shell.startswith(f"Exit status: {int(missing)}\n"), "staged view")
+            print(folder, "ignored", ignored, "in shell", not missing)
+
+
+def metadata_only(base, metadata):
+    """Compatibility experiment only. Compare the whole legacy read result, including the cursor."""
+    for label, content, args, expected in (
+        ("crlf", "a\r\nb\r\n", {}, ("CRLF", "CRLF")),
+        ("none", "a\r\nb", {}, ("CRLF", "none")),
+        ("mixed", "a\r\nb\n", {}, ("CRLF+LF", "LF")),
+        ("mixed-offset", "a\nb\r\n", {"offset": 2}, ("CRLF+LF", "CRLF")),
+        ("page", "a\r\nb", {"limit": 1}, ("CRLF", "none")),
+        ("raw", "a\r\nb", {"line_numbers": False}, None),
+        ("lf", "a\nb\n", {}, None),
+        ("past", "a\r\nb", {"offset": 3}, None),
+        ("capped", "a\r\n" + "x" * (8 * 1024 * 1024), {"limit": 1}, None),
+    ):
+        pages = []
+        for host in (base, metadata):
+            _, wire = run(host, [[p.read(**args)], ["Done."]], files={"file.txt": content})
+            page = json.loads(wire[1]["messages"][-1]["content"])
+            info = page.pop("source_format", None)
+            if expected and host == metadata:
+                require(info == {"line_endings": expected[0], "final_newline": expected[1]}, label)
+            else:
+                require(info is None, label)
+            pages.append(page)
+        require(pages[0] == pages[1], f"preview or cursor changed for {label}")
+        print("metadata", label, "OK")
+    _, wire = run(
+        metadata,
+        [[p.read(), p.read("other.txt")], ["Done."]],
+        files={"file.txt": "a\r\n", "other.txt": "b\n"},
+    )
+    pages = [json.loads(m["content"]) for m in wire[1]["messages"] if m["role"] == "tool"]
+    require(["source_format" in item for item in pages] == [True, False], "independent reads")
+    print("metadata parallel OK")
+
+
 def channels(base, text, fmt):
     def play(host, name, sequence, mode="free"):
         with p.b.serving(p.b.ThreadingHTTPServer(("127.0.0.1", 0), p.Provider)) as server:
@@ -164,7 +213,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("base", "text", "format"):
         parser.add_argument(name, type=Path)
+    parser.add_argument(
+        "--metadata", type=Path, help="Additional compatibility probe, outside the live study"
+    )
     args = parser.parse_args()
     contracts(args.base.resolve(), args.text.resolve())
     endings(args.base.resolve(), args.format.resolve())
+    shell_visibility(args.base.resolve())
     channels(args.base.resolve(), args.text.resolve(), args.format.resolve())
+    if args.metadata:
+        metadata_only(args.base.resolve(), args.metadata.resolve())
