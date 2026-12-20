@@ -1,7 +1,9 @@
 # Améliorer Argentic après les corrections Git et les consignes locales
 
 Conseil Codex et Claude Opus 5.5 du 20 décembre 2026, en deux tours.
-Référence du dépôt `e70c792`. Les changements ci-dessous sont proposés.
+Référence du dépôt `e70c792`. Ce document conserve les propositions d’origine.
+Le [bilan des priorités 0 et 1](reprise.md) présente les changements retenus
+et leurs résultats selon le [protocole de reprise](protocole-reprise.md).
 
 **Corriger d’abord le message de rejet.** Si la soumission est facultative,
 le modèle doit savoir qu’il peut encore terminer par une réponse en texte

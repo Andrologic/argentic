@@ -1,8 +1,9 @@
 # Audit d’Argentic face à OpenCode, Codex et pi
 
-Le [plan d’action du conseil Codex et Opus](plan-action.md) précise les
-prochaines modifications, les tests à préparer et les critères pour les retenir.
-Il prend la suite des deux premières priorités de l’audit initial.
+La [validation de la reprise après rejet](reprise.md) couvre les priorités
+0 et 1 du [plan d’action de Codex et Opus](plan-action.md). Elle distingue la
+réponse livrée, les actions des outils et le score historique. Les quatre
+modèles ont été testés en usage libre et après un rejet provoqué.
 
 La [validation de la vue Git et des consignes locales](validation.md)
 compare les deux premières corrections à la version étudiée ici, avec les
