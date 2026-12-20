@@ -57,3 +57,25 @@ par requête, 20 tours, 240 secondes et une température nulle. Plafond de
 **0,30 $ catalogue pour tous les nouveaux appels Go réunis**, rattrapage et
 réserves compris. Conserver les protections du relais, vérifier le tarif et
 le forfait, interrompre avant tout dépassement et ne jamais changer de modèle.
+
+## Amendement après la première variante de lecture
+
+La série `reading` de `e0a93d5` a déclenché la règle de suspension sur
+`inventory-tsv`. Hy4 aux deux graines et MiMo à la première ont extrait la
+colonne précédente. Deux recherches de Hy4 supposent un champ supplémentaire
+avant le premier champ du fichier. Le préfixe de ligne ajouté par `read`
+contient lui-même une tabulation.
+
+Avant le nouvel essai, retenir une seule autre présentation, celle de
+`packages/core/src/tool/plugin/read.ts` dans OpenCode, avec le numéro de
+ligne suivi de `: `. L’appliquer à **tous** les fichiers numérotés.
+Conserver le texte sans préfixe sur demande, les outils, les prompts et le
+calcul du budget. Tester également le partage du budget en cas de récupération
+d’appels écrits en texte, option désactivée pendant les mesures.
+
+Rejouer les trois missions de lecture aux deux graines sur les quatre
+modèles, sous le même plafond commun. Comparer cette série `numbering` à
+la première et à la référence. Vérifier les témoins sur la série réunie.
+Conserver tous les échecs. Après ce diagnostic, le catalogue tabulé sert
+de test de régression et ne constitue plus une validation indépendante.
+Ne pas tester d’autres séparateurs sur ces données.
