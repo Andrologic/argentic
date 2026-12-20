@@ -38,13 +38,14 @@ def require(ok, label):
         raise ValueError(f"Inconsistent before/after data: {label}")
 
 
-def check_request(q, model, protocol, meter):
+def check_request(q, model, protocol, meter, *, responses=False):
     require(q["http"] == 200 and q["served"] == model, "response")
-    require(0 < q["bytes"] and q["finish"] in ("tool_calls", "stop", "length"), "completion")
+    finishes = ("terminal",) if responses else ("tool_calls", "stop", "length")
+    require(0 < q["bytes"] and q["finish"] in finishes, "completion")
     require(set(q["tools"]) <= set(protocol["tools"]) and all(n > 0 for n in q["tools"].values()), "tools")
     i, o = q["input"], q["output"]
     require(i > 0 and 0 < o <= q["cap"] <= protocol["max_tokens"], "usage")
-    if model == MODELS[0]:
+    if model == protocol["models"][0]:
         require(set((*CHARGES, "billing_source", "cache_read")).isdisjoint(q), "local inference")
         return
     require(q["billing_source"] == "go" and q["cost"] == 0 and q["allowance"] >= 0, "subscription")

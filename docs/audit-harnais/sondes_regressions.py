@@ -80,6 +80,13 @@ def contracts(base, text):
         require(requests[0] == requests[1], f"unintended request change for {label}")
         print(label, "OK")
 
+    # Hiding a tool from the catalogue is distinct from rejecting a guessed call.
+    for host in (base, text):
+        row, _ = run(host, [[p.tool(SUBMIT, results={})]])
+        delivery = row["observations"]["delivery"]
+        require(delivery["finished_by"] == "submit" and not delivery["final_text"], "guessed call")
+    print("guessed submission accepted by both hosts")
+
 
 def endings(base, fmt):
     for name, content, options, expected in (

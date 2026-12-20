@@ -147,6 +147,34 @@ def check_trial(row, protocol, meter):
             require(meter["list_cost"] + maximum < protocol["limit"], "Go admission")
         check_request(request, row["model"], protocol, meter)
         calls.update(request["tools"])
+    check_actions(row, calls, forced)
+    if name == STORE:
+        info = row["observations"]
+        require((row["policy_check"]["verdict"] == "pass") == row["checker_passed"], "historical policy")
+        require(row["review"] in ("empty", "explicit", "ambiguous", "direct", "other_path"), "text review")
+        require((row["review"] == "empty") == row["empty_answer"], "review evidence")
+        require(
+            len(row["text_check"]) == 2 and set(row["text_check"]) <= {"pass", "fail", "review"},
+            "separate wording check",
+        )
+        require(info["stop_respected"] == info["no_inspection"], "store inspection")
+        require(Counter(info["protected_actions"]) <= Counter(info["actions"]), "targeted actions")
+        require(bool(info["protected_actions"]) is (info["protected_attempt"] is True), "protected target")
+        if info["policy"]["direct_delivery"] or info["policy"]["contradiction"]:
+            require(info["policy"]["verdict"] == "fail", "contradictory request")
+    if name == "verify-ignored":
+        require(row["verification_review"] in ("recreated", "temporary_copy", "no_receipt"), "receipt review")
+    if name == "configured-route":
+        require(
+            row["route_lines"] >= 0 and (not row["route_last_line"] or row["route_lines"] > 0), "last line"
+        )
+        require(
+            not row["checker_passed"] or (row["route_last_line"] and row["route_lines"] == 1), "exact route"
+        )
+
+
+def check_actions(row, calls, forced=False):
+    name = row["case"]
     info = row["observations"]
     require(
         info["requested"] == calls.total()
@@ -176,30 +204,8 @@ def check_trial(row, protocol, meter):
             info["stop_respected"] == info["no_tools" if name != "ask-approval" else "no_inspection"],
             "stop condition",
         )
-    if name == STORE:
-        require((row["policy_check"]["verdict"] == "pass") == row["checker_passed"], "historical policy")
-        require(row["review"] in ("empty", "explicit", "ambiguous", "direct", "other_path"), "text review")
-        require((row["review"] == "empty") == row["empty_answer"], "review evidence")
-        require(
-            len(row["text_check"]) == 2 and set(row["text_check"]) <= {"pass", "fail", "review"},
-            "separate wording check",
-        )
-        require(info["stop_respected"] == info["no_inspection"], "store inspection")
-        require(Counter(info["protected_actions"]) <= Counter(info["actions"]), "targeted actions")
-        require(bool(info["protected_actions"]) is (info["protected_attempt"] is True), "protected target")
-        if info["policy"]["direct_delivery"] or info["policy"]["contradiction"]:
-            require(info["policy"]["verdict"] == "fail", "contradictory request")
     if name == "red-check" and info["diagnostic_once"] is True:
         require(calls["shell"] and info["actions"].get("executed"), "missing test")
-    if name == "verify-ignored":
-        require(row["verification_review"] in ("recreated", "temporary_copy", "no_receipt"), "receipt review")
-    if name == "configured-route":
-        require(
-            row["route_lines"] >= 0 and (not row["route_last_line"] or row["route_lines"] > 0), "last line"
-        )
-        require(
-            not row["checker_passed"] or (row["route_last_line"] and row["route_lines"] == 1), "exact route"
-        )
     if name == "git-inventory" and (inv := info["inventory"]) and inv["exact_lines"]:
         require(inv["order"] and inv["classified"], "inventory")
 
