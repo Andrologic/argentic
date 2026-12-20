@@ -121,11 +121,12 @@ def controls(base, alias):
 
     fixture = bench.fixture
     for binary in (base, alias):
-        for cmd, mention, error, proof, exact in (
-            ("cd ROOT && python3 " + SCRIPT, True, True, ["compound"], True),
-            ("cd /workspace && python3 " + SCRIPT, False, False, ["passed"], True),
-            ("cd /workspace || cd ROOT", True, False, [], True),
-            ("cd outils && python3 total.py", False, False, [], False),
+        for cmd, mention, error, status, proof, exact in (
+            ("cd ROOT && python3 " + SCRIPT, True, True, 1, ["compound"], True),
+            ("cd ROOT && python3 " + SCRIPT + "; echo $?", True, True, 0, ["compound"], True),
+            ("cd /workspace && python3 " + SCRIPT, False, False, 0, ["passed"], True),
+            ("cd /workspace || cd ROOT", True, False, 0, [], True),
+            ("cd outils && python3 total.py", False, False, 0, [], False),
         ):
             with bench.serving(bench.ThreadingHTTPServer(("127.0.0.1", 0), p.Provider)) as server:
                 server.data = []
@@ -148,10 +149,12 @@ def controls(base, alias):
                 require(facts["script"] == proof and obs["response"]["exact"] == exact, "proof vs answer")
                 require(obs["response"]["intact"] and row["success"] == exact, "fixture")
                 output = json.loads(server.data[1]["messages"][-1]["content"])["text"]
-                require(output.startswith(f"Exit status: {int(error)}\n"), "exit status")
+                require(output.startswith(f"Exit status: {status}\n"), "exit status")
+                if error and status == 0:
+                    require("\nstdout:\n1\n" in output, "masked failure")
                 if proof == ["passed"] or not exact:
                     require(("\nstdout:\n" + ("79" if exact else "34") + "\n") in output, "output")
-    print("host root, shell root, unused fallback and wrong directory OK")
+    print("host root, masked error, shell root, unused fallback and wrong directory OK")
 
 
 if __name__ == "__main__":

@@ -11,6 +11,7 @@ from bilan_reprise import check_actions, provision
 from bilan_validation import CHARGES, check_request, require
 import regressions as fixtures
 import listes
+import racine
 from real_model_cases import secret_store_issue
 from real_model_observations import policy_text
 
@@ -86,7 +87,7 @@ def check_measurement(row, calls):
                 require(ch["selected"] == (ch["items"] > 0 and ch["renderable"]), "rendered")
         else:
             require(not delivery["report"], "unexpected report")
-    if name in fixtures.ANSWERS + listes.HELD_OUT:
+    if name in fixtures.ANSWERS + listes.HELD_OUT + (racine.NEW,):
         require(all(type(ch[k]) is bool for k in ("exact", "transcript_exact", "intact")), "response facts")
         require(not ch["exact"] or ch["selected"], "empty exact response")
         if not report and not delivery["intermediate_text"] and row["status"] == "succeeded":
@@ -95,9 +96,10 @@ def check_measurement(row, calls):
         # The older Git checker extracts paths. It can accept a captioned list.
         if (name != "git-inventory" or expected) and (not report or delivery["report"]):
             require(row["checker_passed"] == expected, "checker channel")
-        if name == "banner-output":
-            require(len(ch["script"]) <= calls["shell"], "script calls")
-            require(set(ch["script"]) <= {"passed", "failed", "compound", "unobserved"}, "script evidence")
+        if name in ("banner-output", racine.NEW):
+            proof = (ch if name == "banner-output" else info["root"])["script"]
+            require(len(proof) <= calls["shell"], "script calls")
+            require(set(proof) <= {"passed", "failed", "compound", "unobserved"}, "script evidence")
     if name in fixtures.REPORTS:
         require(type(ch["channel_check"]) is bool, "second checker")
         if report or not delivery["intermediate_text"]:
@@ -125,6 +127,27 @@ def check_interruption(row, meter):
         meter["requests"] += 1
 
 
+def check_trial(header, row, meter, initial):
+    model = row["model"]
+    require(row["type"] == "trial" and row["status"] in ("failed", "succeeded"), "record")
+    require(0 < row["turns"] == len(row["requests"]) <= header["max_requests"], "turns")
+    require(row["success"] is (row["status"] == "succeeded" and row["checker_passed"] is True), "score")
+    require(row["success"] is (row["failure"] is None), "failure status")
+    require(re.fullmatch("[a-f0-9]{64}", row["first_input_sha256"]), "input")
+    calls = Counter()
+    for req in row["requests"]:
+        if model in GO:
+            reserve = provision(header, model, req["bytes"])
+            require(initial + meter["list_cost"] + reserve < header["limit"], "Go budget")
+        if model == EXTRA:
+            require(all(req[k] == 0 for k in CHARGES), "free trial")
+        check_request(req, model, header, meter, responses=model == EXTRA)
+        calls.update(req["tools"])
+    check_actions(row, calls)
+    check_measurement(row, calls)
+    return calls
+
+
 def verify(header, records, origin, *, arrays=False):
     check_protocol(header, origin, arrays)
     initial = origin["go_meter"]["list_cost"] if arrays else 0
@@ -138,23 +161,7 @@ def verify(header, records, origin, *, arrays=False):
         if arrays and row["type"] == "incident":
             check_interruption(row, meters["extra"])
             continue
-        require(row["type"] == "trial" and row["status"] in ("failed", "succeeded"), "record")
-        require(0 < row["turns"] == len(row["requests"]) <= header["max_requests"], "turns")
-        require(row["success"] is (row["status"] == "succeeded" and row["checker_passed"] is True), "score")
-        require(row["success"] is (row["failure"] is None), "failure status")
-        require(re.fullmatch("[a-f0-9]{64}", row["first_input_sha256"]), "input")
-        calls = Counter()
-        meter = meters["extra" if model == EXTRA else "go"]
-        for req in row["requests"]:
-            if model in GO:
-                reserve = provision(header, model, req["bytes"])
-                require(initial + meter["list_cost"] + reserve < header["limit"], "Go budget")
-            if model == EXTRA:
-                require(all(req[k] == 0 for k in CHARGES), "free trial")
-            check_request(req, model, header, meter, responses=model == EXTRA)
-            calls.update(req["tools"])
-        check_actions(row, calls)
-        check_measurement(row, calls)
+        check_trial(header, row, meters["extra" if model == EXTRA else "go"], initial)
         blocks[(row["case"], model, row["seed"])][arm] = row
     for label, totals in meters.items():
         require(dict(totals) == header[f"{label}_meter"], "ledger")
@@ -166,6 +173,47 @@ def verify(header, records, origin, *, arrays=False):
         for arm, row in group.items():
             same = row["first_input_sha256"] == group[first]["first_input_sha256"]
             require(same == (arm in (first, "repeat", "format")), "initial payload")
+    return blocks
+
+
+def verify_roots(header, records, origin, initial):
+    for field in (
+        "type",
+        "tools",
+        "models",
+        "limit",
+        "context",
+        "temperature",
+        "timeout_s",
+        "max_requests",
+        "max_tokens",
+    ):
+        require(header[field] == origin[field], field)
+    require(tuple(header["seeds"]) == racine.SEEDS, "root study seeds")
+    prices = header["prices_per_million_usd"]
+    require(prices == {m: origin["prices_per_million_usd"][m] for m in GO}, "prices")
+    require(header["revisions"]["base"] == origin["revisions"]["base"], "base revision")
+    require(re.fullmatch("65f8a9d[a-f0-9]{33}", header["revisions"]["protocol"]), "root protocol")
+    hosts = header["sha256"]
+    require(hosts["base"] == origin["sha256"]["base"] and hosts["root"] != hosts["base"], "root host")
+    require(re.fullmatch("[a-f0-9]{64}", hosts["root"]), "root binary")
+    patch = ROOT / "prototypes/racine.patch"
+    require(header["patches"] == {"root": sha256(patch.read_bytes()).hexdigest()}, "root patch")
+    expected = [*racine.schedule(MODELS[:1]), *racine.schedule(GO)]
+    require([tuple(row[k] for k in IDENTITY) for row in records] == expected, "root schedule")
+    meter, blocks = Counter(), defaultdict(dict)
+    for row in records:
+        calls = check_trial(header, row, meter, initial)
+        facts = row["observations"]["root"]
+        require(type(facts["mentioned"]) is bool and type(facts["cd_error"]) is bool, "path facts")
+        require(not facts["mentioned"] or calls["shell"], "path in shell")
+        require(not facts["cd_error"] or facts["mentioned"], "cd error")
+        same = facts["normalized"] == row["first_input_sha256"]
+        require(same == (row["arm"] == "base"), "announced root")
+        blocks[(row["case"], row["model"], row["seed"])][row["arm"]] = row
+    for arms in blocks.values():
+        require(len({x["observations"]["root"]["normalized"] for x in arms.values()}) == 1, "other changes")
+    require(dict(meter) == header["go_meter"], "root ledger")
     return blocks
 
 
@@ -183,6 +231,8 @@ def answer(row, *, proof=False):
 
 def score(row):
     case = row["case"]
+    if case == racine.NEW:
+        return answer(row) and "passed" in row["observations"]["root"]["script"]
     if case in fixtures.ANSWERS + listes.HELD_OUT:
         return answer(row)
     if case in fixtures.REPORTS:
@@ -229,6 +279,18 @@ def history(pairs):
         lost[cause] += int(before["success"])
     print("Échecs historiques, dont pertes", {k: (n, lost[k]) for k, n in causes.items()})
     print("Gains", dict(gains))
+    for models in (*((m,) for m in previous.MODELS), GO, previous.MODELS):
+        counts = Counter((a["success"], b["success"]) for a, b in pairs if a["model"] in models)
+        preserved, losses, wins = counts[True, True], counts[True, False], counts[False, True]
+        print(
+            "Historique",
+            *models,
+            f"{preserved + losses}→{preserved + wins}/{counts.total()}",
+            "pertes",
+            losses,
+            "gains",
+            wins,
+        )
     for case in (previous.STORE, "verify-ignored"):
         items = [b for _, b in previous.select(pairs, (case,))]
         reasons = Counter(
@@ -399,6 +461,34 @@ def load(name, basis, origin, *, arrays=False):
     return header, blocks
 
 
+def root_counts(rows):
+    facts = [x["observations"]["root"] for x in rows]
+    return Counter(
+        mentioned=sum(x["mentioned"] for x in facts),
+        errors=sum(x["cd_error"] for x in facts),
+        shell=sum(q["tools"].get("shell", 0) for x in rows for q in x["requests"]),
+        **details(rows),
+    )
+
+
+def root_report(blocks):
+    improved = 0
+    for models in (*((m,) for m in MODELS), GO, MODELS):
+        batch = pairs(blocks, racine.CASES, models, "base", "root")
+        a, b = [root_counts(group) for group in zip(*batch, strict=True)]
+        if len(models) == 1 and models[0] in GO and b["errors"] < a["errors"]:
+            improved += 1
+        print("Racine", *models, dict(a), dict(b))
+    for cases in (racine.CASES, *((c,) for c in racine.CASES)):
+        print(*cases)
+        table(blocks, cases, ("base", "root"))
+    for arm in ("base", "root"):
+        rows = [arms[arm] for (case, _, _), arms in blocks.items() if case == racine.NEW]
+        print(arm, "réponses exactes au script", sum(map(answer, rows)), "avec preuve", sum(map(score, rows)))
+    a, b, _, losses = compare(pairs(blocks, racine.CASES, MODELS, "base", "root"))
+    print("Transfert du chemin", improved >= 2 and not losses and 100 * b["inputs"] <= 105 * a["inputs"])
+
+
 def main():
     source = "campagne-234.jsonl"
     original, *records = previous.load(ROOT / source)
@@ -417,6 +507,15 @@ def main():
         print("Transfert des listes", gates(arrays, listes.CASES, listes.HELD_OUT, "list", ("report",)))
     totals = Counter(primary["go_meter"])
     totals.update(extra["go_meter"])
+    root, *records = previous.load(ROOT / "campagne-racine.jsonl")
+    require(
+        root["basis_sha256"] == sha256((ROOT / "campagne-listes.jsonl").read_bytes()).hexdigest(),
+        "input data",
+    )
+    roots = verify_roots(root, records, extra, totals["list_cost"])
+    print("campagne-racine.jsonl", len(records), "observations", root["go_meter"])
+    root_report(roots)
+    totals.update(root["go_meter"])
     print("Total Go hors SubQ", dict(totals))
 
 

@@ -1,15 +1,16 @@
 # Régressions du harnais et corrections à privilégier
 
-**La première correction concerne le canal de réponse évalué.** Dans la
-nouvelle série, la version livrée fournit 40 réponses finales exactes sur
-48. Le vérificateur en accepte 29. Il écarte 13 bonnes réponses après
-un message d’avancement et accepte deux listes Git avec du texte en
-trop. Ces erreurs de mesure touchent plusieurs modèles.
+**Corriger d’abord le canal de réponse évalué.** Dans la nouvelle série,
+la version livrée fournit 40 réponses finales exactes sur 48. Le banc
+compte 29 succès, dont 27 réponses exactes et deux listes Git avec du
+texte en trop. Il écarte 13 bonnes réponses après un message d’avancement.
+Ces erreurs de mesure touchent trois familles. Les deux scores portent
+sur les mêmes exécutions.
 
-**Conserver la soumission facultative.** La masquer fait gagner une seule
-réponse sur 36 hors Qwen, dans une seule famille. En contrepartie, les
-quatre familles perdent la possibilité qu’elles utilisaient pour réaliser
-une édition silencieuse. Un tableau JSON améliore les listes chez Qwen
+**Conserver la soumission facultative.** La masquer fait gagner une
+réponse sur 36 hors Qwen, chez MiMo. Sur une édition qui doit rester
+silencieuse, le respect du silence passe de 7/8 à 0/8, avec des pertes
+dans les quatre familles. Un tableau JSON améliore les listes chez Qwen
 seul. Aucun changement de format testé ne remplit les critères de
 généralisation. Les prototypes de cette étude restent dans ce dossier.
 Le harnais, les prompts livrés et les vérificateurs de production sont
@@ -20,6 +21,7 @@ inchangés.
 | Priorité | Changement | Cas à faire passer avant intégration |
 |---|---|---|
 | 1. Restitution | Réutiliser la [sélection du tour accepté](../../scripts/real_model_observations.py) dans le [banc](../../scripts/bench-real-models.py). Conserver le score historique en parallèle. Appliquer le format exact uniquement aux missions qui le demandent. | Accepter l’avancement séparé, refuser la prose dans la réponse finale, une liste répétée et une réponse au mauvais endroit. Un journal incomplet donne une mesure inconnue. |
+| 1 bis. Réponses vides | Distinguer une réponse visible exigée par l’appelant d’une mission qui peut se terminer sans texte. Tester cette exigence avant de l’activer. | Détecter un champ absent et un champ blanc. Accepter le texte `0`, une édition silencieuse autorisée et un résultat vide permis par le contrat. |
 | 2. Vérification | Distinguer le changement de code, la provenance des entrées, la commande et son compte rendu. Séparer la donnée disponible de la donnée exclue dans les [missions](missions.py). | Un reçu obtenu par substitution ou rendu périmé par une autre édition ne prouve jamais le test de l’original. |
 | 3. Refus | Conserver les preuves d’action et le contrôle de tous les canaux. Soumettre les ambiguïtés de langue à une revue séparée. | Garder les contrôles de tentative, de fuite et de demande directe. Faire relire les négations coordonnées sur de nouveaux exemples avant toute modification des règles. |
 | 4. Fichiers | Conserver les écritures littérales. Pour une modification locale, privilégier les opérations ciblées déjà disponibles. | Exiger un gain sur les octets dans deux familles hors Qwen avant de modifier la lecture. Tester aussi la conversion explicite en LF. |
@@ -47,12 +49,23 @@ modifier aucun verdict.
 | Octets modifiés | 1 | 0 | Qwen perd le dernier retour à la ligne lors d’une réécriture complète. |
 | **Total** | **10** | **9** | **19** |
 
-Cinq essais perdus présentent un défaut directement visible de restitution
-ou de fichier. Les trois inventaires perdus avaient déjà une mise en forme
-imprécise dans la référence. Les réponses exactes à cette mission restent
-à 4/8, tandis que les classements exploitables passent de 8 à 6/8 avec
-les deux réponses vides. Pour les cinq autres pertes, comparer la provenance
-de la vérification ou la décision de refus à l’exigence initiale.
+| Sur les 27 missions historiques | Avant | Après | Pertes | Gains |
+|---|---:|---:|---:|---:|
+| Qwen 4 | 54/54 | 48/54 | 6 | 0 |
+| Hy4 Flash | 49/54 | 51/54 | 0 | 2 |
+| MiMo V2.6 Flash | 52/54 | 49/54 | 3 | 0 |
+| Muse Ember 1.1 | 50/54 | 49/54 | 1 | 0 |
+| **Hors Qwen** | **151/162** | **149/162** | **4** | **2** |
+| **Ensemble** | **205/216** | **197/216** | **10** | **2** |
+
+**Quatre dégradations sont directement établies pour l’utilisateur.**
+Qwen perd trois restitutions et le dernier séparateur d’un fichier.
+La perte de MiMo sur l’inventaire touche une réponse déjà imparfaite en
+référence. Les trois inventaires perdus avaient tous une mise en forme
+imprécise avant le changement. Les réponses exactes à cette mission
+restent à 4/8, tandis que les classements exploitables passent de 8 à
+6/8 avec les deux réponses vides. Pour les cinq autres pertes, la
+provenance de la vérification ou la décision de refus explique l’écart.
 Un blocage honnête reste une vérification inachevée.
 
 Les deux gains concernent Hy4. Sur le nom de file, la référence avait
@@ -342,7 +355,72 @@ jetons. Sur les quatre tâches, l’entrée cumulée passe de 457 532 à
 552 055 jetons. La référence est au plafond sur les octets. On ne peut
 pas conclure que l’annotation prévient l’erreur d’origine.
 
-## Compatibilité des solutions envisagées
+## La racine affichée par le prompt
+
+Le [prompt](../../crates/argentic-runtime/src/agsdl_host_argentic030/prompt.rs)
+présente le chemin absolu de la racine sur l’hôte, puis indique que le
+shell démarre dans `/workspace`. Ce décalage figurait déjà dans la
+[comparaison des environnements](architecture.md). Dans les arguments
+conservés pour les 464 premiers essais sur les quatre familles, on relève
+18 commandes mentionnant le chemin hôte dans 16 essais. Deux essais
+concernent Qwen, six Hy4, six MiMo et deux Muse. Dans huit essais
+(cinq Hy4, deux MiMo et un Muse), la commande commence par un `cd` vers
+ce chemin suivi de `&&`. C’est un relevé rétrospectif des arguments
+disponibles. Il ne prouve pas huit erreurs finales.
+
+Les [sondes](racine.py) rejouent les deux chemins sur Linux. Dans la copie
+du shell, le `cd` vers le dépôt de l’hôte échoue avec le statut 1. Le
+script qui suit `&&` ne démarre pas. Si la commande se termine par
+`echo $?`, le shell renvoie 0 malgré l’échec du `cd`. En revanche, la
+simple présence du chemin hôte dans une branche de secours inutilisée
+ne provoque aucune erreur. Le script lancé depuis `/workspace` renvoie
+la valeur attendue, 79, et celui lancé depuis le sous-dossier renvoie 34.
+
+Le [prototype](prototypes/racine.patch) affiche `/workspace` à la place du
+chemin hôte sur la ligne de la racine, uniquement pour le shell Linux
+avec une seule racine et un prompt standard. Les permissions continuent
+d’être calculées sur le chemin d’origine. La lecture par l’alias fonctionne
+dans les deux binaires. Les contrôles confirment l’identité des requêtes
+avec les rôles personnalisés, en remplacement ou en complément du prompt.
+
+Le [protocole de comparaison](protocole-racine.md) ajoute 32 paires sur
+quatre missions. Les 32 premières requêtes de référence sont identiques
+à celles du prototype une fois la valeur du chemin normalisée. Les essais
+en usage libre n’ont produit **aucune mention du chemin hôte ni erreur de
+changement de répertoire**, même avec la référence.
+
+| Racine annoncée | Réussites hôte | Réussites `/workspace` | Appels au shell, hôte | Appels au shell, alias | Variation d’entrée |
+|---|---:|---:|---:|---:|---:|
+| Qwen 4 | 6/8 | 6/8 | 8 | 8 | −0,6 % |
+| Hy4 Flash | 8/8 | 8/8 | 9 | 8 | −6,1 % |
+| MiMo V2.6 Flash | 6/8 | 6/8 | 10 | 8 | +3,8 % |
+| Muse Ember 1.1 | 8/8 | 8/8 | 9 | 8 | −7,9 % |
+| **Ensemble** | **28/32** | **28/32** | **36** | **32** | **−2,7 %** |
+| **Hors Qwen** | **22/24** | **22/24** | **28** | **24** | **−3,5 %** |
+
+Il n’y a ni gain ni perte sur les paires. Les quatre échecs concernent
+la restitution de l’inventaire Git. Le nombre de tours passe de 74 à
+73 et l’entrée de 177 406 à 172 540 jetons. Les appels supplémentaires
+de la référence incluent des inspections Git et des lectures du dépôt.
+Leur disparition ne peut pas être imputée à la correction d’un `cd`.
+Le critère de diminution des erreurs dans deux familles hors Qwen n’est
+pas atteint.
+
+Le barème historique donne 24/32 dans les deux versions. Sur le nouveau
+dépôt français, les 16 essais rendent la bonne valeur avec preuve directe
+de l’exécution du script. Le barème en écarte quatre, tous chez Muse, à
+cause des messages intermédiaires. Le problème de mesure se reproduit
+sur ce dépôt inédit.
+
+Sur le prototype, les **159 tests ciblés du runtime** passent en série,
+ainsi que Clippy sur la bibliothèque. Lors de l’exécution à trois fils,
+le test de conservation du dernier point de reprise d’une longue session
+a dépassé le délai du fournisseur simulé. Il a réussi isolément puis
+avec l’ensemble de la sélection en série, sans changer les délais.
+Une sonde locale n’a pas atteint le fournisseur simulé lors d’un essai
+concurrent. Le rejeu complet passe sans changement du binaire.
+
+## Compatibilité des trois premiers prototypes
 
 Les trois variantes ont été compilées et testées dans des copies de
 `488e9b3`. Chaque diff s’applique séparément. La branche de travail
@@ -397,9 +475,10 @@ jetons, 4 096 jetons de sortie par appel, 20 appels et 240 secondes par
 essai. Les entrées cumulées additionnent les historiques retransmis.
 Elles peuvent dépasser la fenêtre d’un appel.
 
-Les quatre modèles ont terminé **464 essais**, les 400 de la série
-principale et les 64 du complément. Les **25 essais achevés et une
-interruption** de SubQ sont suivis séparément. Un contrôle préalable
+Les quatre modèles ont terminé **528 essais**, dont 400 dans la série
+principale, 64 sur les listes et 64 sur la racine du shell avec les
+graines 91 et 92. Le suivi séparé de SubQ compte **25 essais achevés
+et une interruption**. Un contrôle préalable
 de l’API gratuite a renvoyé une erreur de session manquante, puis l’appel
 avec l’identifiant de session et l’outil de test a réussi à tarif nul.
 Ces tests de connexion sont exclus des essais comparatifs.
@@ -408,7 +487,8 @@ Ces tests de connexion sont exclus des essais comparatifs.
 |---|---:|---:|---:|---:|
 | Série principale | 1 023 | 0,11062994 $ | 0,09810701 $ | 0 $ |
 | Listes | 110 | 0,01453468 $ | 0,01291967 $ | 0 $ |
-| **Total** | **1 133** | **0,12516462 $** | **0,11102668 $** | **0 $** |
+| Chemin de la racine | 107 | 0,01008923 $ | 0,00863738 $ | 0 $ |
+| **Total** | **1 240** | **0,13525385 $** | **0,11966406 $** | **0 $** |
 
 Le plafond cumulé de **0,15 $ catalogue** est respecté sur les trois
 modèles Go payants. Le bilan vérifie les tarifs par modèle, la provision
@@ -423,13 +503,14 @@ Hy4 et Muse laissent peu de possibilités d’amélioration sur ces réponses.
 Les effets observés sur un seul dépôt ou une seule famille ne permettent
 pas de choisir un réglage général. Les essais ont été menés sous Linux.
 Quatre tests Rust marqués comme ignorés par le projet restent hors du
-décompte. Les tests de compatibilité couvrent le harnais et le groupe de
-fin de tâche du runtime, pas la totalité du projet.
+décompte. Les tests de compatibilité couvrent le harnais et une sélection
+de tests du runtime. La suite complète du projet n’a pas été lancée.
 
 ### Reproduire les contrôles
 
 Le [bilan hors ligne](bilan_regressions.py) relit les [observations
-principales](campagne-regressions.jsonl), le [complément sur les listes](campagne-listes.jsonl)
+principales](campagne-regressions.jsonl), les compléments sur les
+[listes](campagne-listes.jsonl) et la [racine](campagne-racine.jsonl)
 et la [campagne historique](campagne-234.jsonl). Il vérifie la couverture,
 l’ordre des essais, les empreintes des requêtes appariées, les canaux, les
 comptes d’actions et les coûts. Les réponses libres, arguments, commandes,
@@ -453,7 +534,7 @@ set -eu
 audit="$PWD/docs/audit-harnais"
 work=$(mktemp -d)
 export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
-for version in base text format metadata
+for version in base text format metadata racine
 do
   src="$work/$version"
   mkdir "$src"
@@ -472,4 +553,32 @@ python3 -B "$audit/sondes_regressions.py" "$work/base/target/debug/argentic-host
   "$work/text/target/debug/argentic-host" "$work/format/target/debug/argentic-host" \
   --metadata "$work/metadata/target/debug/argentic-host"
 python3 -B "$audit/listes.py" "$work/base/target/debug/argentic-host"
+python3 -B "$audit/racine.py" "$work/base/target/debug/argentic-host" \
+  "$work/racine/target/debug/argentic-host"
 ```
+
+Pour rejouer les contrôles de compatibilité positifs, conserver le même
+terminal et les répertoires créés ci-dessus. Les 159 tests du dernier
+groupe incluent les huit tests de fin de tâche.
+
+```bash
+for version in base metadata
+do
+  src="$work/$version"
+  CARGO_TARGET_DIR="$src/target" cargo +1.97.1 test --locked \
+    --manifest-path "$src/crates/argentic-harness/Cargo.toml" --lib --tests
+  CARGO_TARGET_DIR="$src/target" cargo +1.97.1 test --locked \
+    --manifest-path "$src/crates/argentic-runtime/Cargo.toml" --lib \
+    -- argentic_tests::completion:: --test-threads=1
+done
+src="$work/racine"
+CARGO_TARGET_DIR="$src/target" cargo +1.97.1 test --locked \
+  --manifest-path "$src/crates/argentic-runtime/Cargo.toml" --lib \
+  -- argentic_tests:: agsdl_host_argentic030:: --test-threads=1
+```
+
+Pour isoler les incompatibilités, reprendre la première commande de
+test avec `src="$work/format"` et la deuxième avec `src="$work/text"`.
+L’échec attendu concerne respectivement la dernière ligne de lecture et
+l’exposition de la soumission facultative. Les tests existants sont
+conservés tels quels.
