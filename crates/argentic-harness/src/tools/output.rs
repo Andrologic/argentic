@@ -33,11 +33,21 @@ const ARTIFACT_IO_NOTE: &str = "\n[Full output not retained: could not store the
 enum PageMode<'a> {
     Paginated,
     OneShot,
-    File {
-        first_line: Option<usize>,
-        grep_lines: Option<usize>,
-        notice: &'a str,
-    },
+    File(FilePreview<'a>),
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct FilePreview<'a> {
+    pub first_line: Option<usize>,
+    pub read_size: Option<u64>,
+    pub grep_lines: Option<usize>,
+    pub notice: &'a str,
+}
+
+pub(super) struct Rendered {
+    pub page: Page,
+    /// Bytes of unnumbered, newline-normalized input, excluding notices.
+    pub shown: std::ops::Range<usize>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -87,11 +97,7 @@ impl Page {
     ) -> io::Result<Self> {
         ToolOutput {
             credential: credential.map(Arc::from),
-            available: None,
-            publication_failures: None,
-            work_resources: None,
-            read_versions: None,
-            guidance: None,
+            ..ToolOutput::default()
         }
         .one_shot(text, scope)
     }
@@ -145,6 +151,7 @@ pub struct ToolOutput {
     pub(super) guidance: Option<Arc<super::guidance::Guidance>>,
     pub(super) credential: Option<Arc<str>>,
     available: Option<Arc<AtomicUsize>>,
+    read_page_bytes: Option<usize>,
     publication_failures: Option<Arc<PublicationReportStore>>,
 }
 
@@ -194,6 +201,7 @@ impl ToolOutput {
         Self {
             credential: credential.map(Arc::from),
             available: Some(Arc::new(AtomicUsize::new(MAX_ARTIFACT_BYTES_PER_WORK))),
+            read_page_bytes: None,
             publication_failures: Some(Arc::default()),
             work_resources: None,
             read_versions: Some(Arc::default()),
@@ -205,6 +213,14 @@ impl ToolOutput {
         if let Some(versions) = &self.read_versions {
             versions.begin_batch(previous_reads_visible);
         }
+    }
+
+    /// Split one quarter of the free context equally between this response's
+    /// reads, conservatively estimating two bytes per token for file data.
+    pub(crate) fn budget_reads(&mut self, free_tokens: Option<u64>, reads: usize) {
+        self.read_page_bytes = free_tokens
+            .and_then(|free| (free / 4 * 2).checked_div(reads as u64))
+            .map(|share| share.min(MAX_BYTES as u64) as usize);
     }
 
     pub(crate) fn with_work_resources(mut self, resources: Arc<super::WorkResources>) -> Self {
@@ -287,6 +303,7 @@ impl ToolOutput {
     /// Bound a tool response without a cursor that would repeat the action.
     pub fn one_shot(&self, text: &str, scope: &str) -> io::Result<Page> {
         self.page(text, scope, None, None, PageMode::OneShot)
+            .map(|rendered| rendered.page)
     }
 
     fn reserve(&self, bytes: usize) -> io::Result<()> {
@@ -351,6 +368,7 @@ impl ToolOutput {
         limit: Option<usize>,
     ) -> io::Result<Page> {
         self.page(text, scope, cursor, limit, PageMode::Paginated)
+            .map(|rendered| rendered.page)
     }
 
     pub(super) fn paginate_file(
@@ -358,21 +376,18 @@ impl ToolOutput {
         text: &str,
         scope: &str,
         args: &Arguments,
-        first_line: Option<usize>,
-        grep_lines: Option<usize>,
-        notice: &str,
-    ) -> io::Result<Page> {
-        let notice = self.screen_text(notice);
+        preview: FilePreview<'_>,
+    ) -> io::Result<Rendered> {
+        let notice = self.screen_text(preview.notice);
         self.page(
             text,
             scope,
             args.cursor.as_deref(),
             args.limit,
-            PageMode::File {
-                first_line,
-                grep_lines,
+            PageMode::File(FilePreview {
                 notice: &notice,
-            },
+                ..preview
+            }),
         )
     }
 
@@ -393,17 +408,17 @@ impl ToolOutput {
         cursor: Option<&str>,
         limit: Option<usize>,
         mode: PageMode<'_>,
-    ) -> io::Result<Page> {
+    ) -> io::Result<Rendered> {
         let screened = self.screen_text(text);
         let text = screened.as_ref();
         let hash = fingerprint(scope);
-        let mut prefix = if matches!(mode, PageMode::File { .. }) {
+        let mut prefix = if matches!(mode, PageMode::File(_)) {
             format!("v2:{hash:016x}:")
         } else {
             format!("v1:{hash:016x}:")
         };
         let scope_len = prefix.len();
-        if let PageMode::File { notice, .. } = mode {
+        if let PageMode::File(FilePreview { notice, .. }) = mode {
             prefix.push_str(&format!(
                 "{:016x}:{:016x}:",
                 fingerprint(text),
@@ -432,11 +447,12 @@ impl ToolOutput {
         let suffix = &text[start..];
         let limit = limit.map(|lines| lines.clamp(1, MAX_LINES));
         let mut continuation_range = None;
-        let (end, preview) = if let PageMode::File {
+        let (end, preview) = if let PageMode::File(FilePreview {
             first_line,
+            read_size,
             grep_lines,
             notice,
-        } = mode
+        }) = mode
         {
             let limit = match (limit, grep_lines) {
                 (Some(lines), _) => lines,
@@ -456,19 +472,24 @@ impl ToolOutput {
                 notice.len() + 1
             };
             let note_lines = notice.lines().count();
+            let page_bytes = read_size.and(self.read_page_bytes).unwrap_or(MAX_BYTES);
             let (mut end, mut preview) = file_preview(
                 suffix,
                 first,
                 limit.min(MAX_LINES - note_lines),
-                MAX_BYTES - note_bytes,
+                page_bytes.saturating_sub(note_bytes),
             );
             if end < suffix.len() {
-                let grep_notice = grep_lines.map(|total| {
+                let hint = read_size.map(|size| {
+                    format!(
+                        "[Page truncated. {size} bytes in file. Continue with next_cursor as cursor, or grep with the parent directory as path and file name as include.]"
+                    )
+                }).or_else(|| grep_lines.map(|total| {
                     format!(
                         "[Page truncated. {total} result lines in this scan. Pass next_cursor as cursor with the same query to continue.]"
                     )
-                });
-                let continued = grep_notice.as_deref().unwrap_or(CONTINUED);
+                }));
+                let continued = hint.as_deref().unwrap_or(CONTINUED);
                 let reserved = continued
                     .len()
                     .max(ARTIFACT_LIMIT.len())
@@ -477,8 +498,13 @@ impl ToolOutput {
                     suffix,
                     first,
                     limit.min(MAX_LINES - note_lines - 1),
-                    MAX_BYTES - note_bytes - reserved - 1,
+                    page_bytes.saturating_sub(note_bytes + reserved + 1),
                 );
+                if end == 0 {
+                    return Err(io::Error::other(
+                        "Read budget exhausted. Use grep or request fewer files in one turn.",
+                    ));
+                }
                 append_notice(&mut preview, continued);
                 continuation_range = Some(preview.len() - continued.len()..preview.len());
             }
@@ -492,7 +518,7 @@ impl ToolOutput {
         let truncated = next < text.len();
         let overflow = (truncated && start == 0)
             .then(|| {
-                if let PageMode::File { notice, .. } = mode {
+                if let PageMode::File(FilePreview { notice, .. }) = mode {
                     if !notice.is_empty() {
                         let mut full = text.to_owned();
                         append_notice(&mut full, notice);
@@ -512,23 +538,45 @@ impl ToolOutput {
             Ok(overflow) => page.overflow = overflow,
             Err(error) if matches!(mode, PageMode::OneShot) => page.note_artifact_loss(&error),
             // File pages can still be recovered by cursor when artifacts are full.
-            Err(error) if matches!(mode, PageMode::File { .. }) => {
+            Err(error) if matches!(mode, PageMode::File(_)) => {
                 if let Some(range) = continuation_range {
-                    let note = if error
+                    let exhausted = error
                         .get_ref()
-                        .is_some_and(|source| source.is::<ArtifactBudgetExceeded>())
+                        .is_some_and(|source| source.is::<ArtifactBudgetExceeded>());
+                    if let PageMode::File(FilePreview {
+                        read_size: Some(size),
+                        ..
+                    }) = mode
                     {
-                        ARTIFACT_LIMIT
+                        let reason = if exhausted {
+                            "Artifact byte budget exceeded"
+                        } else {
+                            "Could not retain full output"
+                        };
+                        let note = format!(
+                            "[Page truncated. {size} bytes. {reason}. Use next_cursor as cursor or grep with parent as path and name as include.]"
+                        );
+                        debug_assert!(note.len() <= range.len());
+                        page.text.replace_range(range, &note);
                     } else {
-                        ARTIFACT_UNAVAILABLE
-                    };
-                    page.text.replace_range(range, note);
+                        let note = if exhausted {
+                            ARTIFACT_LIMIT
+                        } else {
+                            ARTIFACT_UNAVAILABLE
+                        };
+                        page.text.replace_range(range, note);
+                    }
                 }
             }
             Err(error) => return Err(error),
         }
 
-        Ok(page)
+        // A redacted preview is not a faithful view of the original bytes.
+        let shown = match screened {
+            std::borrow::Cow::Borrowed(_) => start..next,
+            std::borrow::Cow::Owned(_) => 0..0,
+        };
+        Ok(Rendered { page, shown })
     }
 }
 
@@ -606,7 +654,17 @@ mod tests {
         let output = ToolOutput::for_work(Some(KEY));
         let args = serde_json::from_str(r#"{"limit":1}"#).map_err(io::Error::other)?;
         let notice = format!("[Skipped \"{KEY}/node_modules\".]");
-        let page = output.paginate_file("one\ntwo\n", "glob", &args, None, None, &notice)?;
+        let page = output
+            .paginate_file(
+                "one\ntwo\n",
+                "glob",
+                &args,
+                FilePreview {
+                    notice: &notice,
+                    ..FilePreview::default()
+                },
+            )?
+            .page;
         let overflow = page
             .overflow
             .ok_or_else(|| io::Error::other("Expected an overflow artifact"))?;
@@ -625,11 +683,15 @@ mod tests {
         let mut args: Arguments = serde_json::from_str("{}").map_err(io::Error::other)?;
         let lines = DEFAULT_GREP_LINES + 1;
         let text = "file:1:match\n".repeat(lines);
-        let page = output.paginate_file(&text, "grep", &args, None, Some(lines), "")?;
+        let preview = FilePreview {
+            grep_lines: Some(lines),
+            ..FilePreview::default()
+        };
+        let page = output.paginate_file(&text, "grep", &args, preview)?.page;
         assert!(page.overflow.is_none());
         assert!(page.text.ends_with(ARTIFACT_LIMIT));
         args.cursor = page.next_cursor;
-        let last = output.paginate_file(&text, "grep", &args, None, Some(lines), "")?;
+        let last = output.paginate_file(&text, "grep", &args, preview)?.page;
         assert_eq!(last.text, "file:1:match\n");
         assert!(last.next_cursor.is_none());
         Ok(())

@@ -213,6 +213,7 @@ async fn authorized_reads_overlap_while_asks_and_mutations_stay_ordered() {
             _: &[Approval<'_>],
         ) -> Result<Box<dyn Send + Sync>, String> {
             match call.id.as_str() {
+                "prior" => assert!(self.approved.lock().unwrap().is_empty()),
                 "early-a" | "early-b" => {
                     self.reads.wait().await;
                 }
@@ -246,6 +247,12 @@ async fn authorized_reads_overlap_while_asks_and_mutations_stay_ordered() {
             path: root.join("file"),
         }));
     let provider = scripted(vec![
+        // Establish a visible version before the parallel batch. A read
+        // authored alongside the replacement cannot authorize it alone.
+        vec![
+            call("prior", "read", json!({"path":"file"})),
+            end(Finish::ToolCalls),
+        ],
         vec![
             call("early-a", "read", json!({"path":"file"})),
             call("early-b", "list", json!({})),
@@ -278,10 +285,10 @@ async fn authorized_reads_overlap_while_asks_and_mutations_stay_ordered() {
         .collect();
     assert_eq!(
         ids,
-        ["early-a", "early-b", "ask-a", "ask-b", "write", "late"]
+        ["prior", "early-a", "early-b", "ask-a", "ask-b", "write", "late"]
     );
-    assert!(events[0].contains("before write"));
-    assert!(events[5].contains("after write"));
+    assert!(events[1].contains("before write"));
+    assert!(events[6].contains("after write"));
 }
 
 #[tokio::test]
@@ -682,6 +689,47 @@ async fn compaction_can_truncate_an_old_tool_result_without_a_summary_request() 
 }
 
 #[tokio::test]
+async fn parallel_reads_share_the_remaining_reported_window_before_compaction() {
+    let requests = Arc::new(Requests::default());
+    let provider = Arc::new(RecordingProvider {
+        requests: requests.clone(),
+        provider: scripted(vec![
+            vec![
+                call("one", "read", json!({"path":"a"})),
+                call("two", "read", json!({"path":"b", "line_numbers":false})),
+                end_with_prompt_usage(Finish::ToolCalls, 11_000),
+            ],
+            vec![submit("done", json!({"answer":42})), end(Finish::ToolCalls)],
+        ]),
+    });
+    let (dir, harness) = fixture_with_provider(provider, json!({"maxOutputTokens":4096}));
+    for path in ["a", "b"] {
+        std::fs::write(dir.path().join(path), "雪".repeat(20_000)).unwrap();
+    }
+    let trace = Trace::default();
+    let (_, steer) = mpsc::channel(1);
+    let report = harness
+        .with_context_window(Some(16_384))
+        .run(work(true), &trace, steer, CancellationToken::new())
+        .await;
+    assert!(report.outcome.is_ok(), "{:?}", report.outcome);
+    let requests = requests.0.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].len(), 4);
+    let events = trace.0.lock().unwrap();
+    for (event, message) in events.iter().zip(&requests[1][2..]) {
+        let Message::Tool { call_id, content } = message else {
+            panic!("missing page")
+        };
+        assert_eq!(event, &format!("{call_id} {content}"));
+        let page: Value = serde_json::from_str(content).unwrap();
+        let text = page["text"].as_str().unwrap();
+        assert!(text.contains('雪') && text.contains("grep") && page["next_cursor"].is_string());
+        assert!(text.len() <= (16_384 - 11_000 - 4096) / 4);
+    }
+}
+
+#[tokio::test]
 async fn context_pressure_keeps_the_latest_parallel_reads_and_their_cursors() {
     let requests = Arc::new(Requests::default());
     let mut reads: Vec<_> = (0..6)
@@ -696,9 +744,19 @@ async fn context_pressure_keeps_the_latest_parallel_reads_and_their_cursors() {
     reads.push(end(Finish::ToolCalls));
     let provider = Arc::new(RecordingProvider {
         requests: requests.clone(),
-        provider: scripted(vec![
-            reads,
-            vec![submit("done", json!({"answer":42})), end(Finish::ToolCalls)],
+        // An initially unknown server limit still requires compaction after
+        // the first rejection, even when known windows bound read pages.
+        provider: ScriptedProvider::new([
+            reads.into_iter().map(Ok).collect(),
+            vec![Err(ProviderError::ContextBudgetExceeded {
+                window: 8192,
+                input: Some(32_000),
+                requested: 4096,
+            })],
+            vec![
+                Ok(submit("done", json!({"answer":42}))),
+                Ok(end(Finish::ToolCalls)),
+            ],
         ]),
     });
     let (dir, harness) = fixture_with_provider(provider, json!({}));
@@ -715,13 +773,12 @@ async fn context_pressure_keeps_the_latest_parallel_reads_and_their_cursors() {
     let trace = Trace::default();
     let (_, steer) = mpsc::channel(1);
     let report = harness
-        .with_context_window(Some(8192))
         .run(work(true), &trace, steer, CancellationToken::new())
         .await;
     assert!(report.outcome.is_ok(), "{:?}", report.outcome);
     let requests = requests.0.lock().unwrap();
-    assert_eq!(requests.len(), 2);
-    let history = &requests[1];
+    assert_eq!(requests.len(), 3);
+    let history = &requests[2];
     assert_eq!(history.len(), 8, "one mission, one batch and six results");
     let Message::Assistant { calls, .. } = &history[1] else {
         panic!("lost the read batch");

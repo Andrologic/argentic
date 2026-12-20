@@ -260,15 +260,71 @@ async fn rereading_and_overwriting_in_one_reply_cannot_adopt_an_external_edit() 
 }
 
 #[tokio::test]
+async fn a_full_page_shortened_before_delivery_does_not_authorize_replacement() {
+    let (dir, script, harness) = fixture(
+        [
+            vec![
+                call("read", "read", r#"{"path":"notes"}"#),
+                finish(Finish::ToolCalls),
+            ],
+            vec![
+                call("blind", "write", r#"{"path":"notes","content":"lost"}"#),
+                finish(Finish::ToolCalls),
+            ],
+            vec![finish(Finish::Stop)],
+        ],
+        json!({"maxOutputTokens":2048}),
+    );
+    let file = dir.path().join("notes");
+    let original = "long line ".repeat(2_800);
+    std::fs::write(&file, &original).unwrap();
+    script.open_errors.lock().unwrap().insert(
+        2,
+        (
+            DeliveryStatus::NotDelivered,
+            ProviderError::ContextBudgetExceeded {
+                window: 8192,
+                input: Some(10_000),
+                requested: 2048,
+            },
+        ),
+    );
+    let (_, inbox) = mpsc::channel(1);
+    let report = harness
+        .run(work(false), &(), inbox, CancellationToken::new())
+        .await;
+    assert!(report.outcome.is_ok(), "{:?}", report.outcome);
+    let requests = script.requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    for (index, marker) in [(1, original.as_str()), (2, "[truncated]")] {
+        assert!(requests[index]
+            .messages
+            .iter()
+            .any(|message| matches!(message,
+            Message::Tool { call_id, content } if call_id == "read" && content.contains(marker))));
+    }
+    assert!(
+        requests[3].messages.iter().any(|message| matches!(message,
+        Message::Tool { call_id, content } if call_id == "blind" && content.contains("\"error\"")))
+    );
+    assert_eq!(std::fs::read_to_string(file).unwrap(), original);
+}
+
+#[tokio::test]
 async fn omitted_reread_does_not_clear_a_conflict_until_the_model_sees_a_fresh_page() {
     let read = r#"{"path":"notes"}"#;
     let write = r#"{"path":"notes","content":"overwrite"}"#;
-    let mut batch = vec![call("hidden", "read", read)];
-    for i in 0..22 {
+    // The read budget now prevents this pressure from reads alone. Fill the
+    // rest of the same exchange with large search results.
+    let mut batch = vec![
+        call("hidden", "read", read),
+        call("other-0", "read", r#"{"path":"other-0"}"#),
+    ];
+    for i in 1..22 {
         batch.push(call(
             &format!("other-{i}"),
-            "read",
-            &format!(r#"{{"path":"other-{i}"}}"#),
+            "grep",
+            &format!(r#"{{"pattern":"unrelated","include":"other-{i}"}}"#),
         ));
     }
     batch.push(finish(Finish::ToolCalls));

@@ -1155,6 +1155,7 @@ impl Registry {
         ])
         .to_string();
         let mut grep_lines = None;
+        let mut read_size = None;
         let mut observation = None;
         let (text, numbers, notice) = if call.name == "read" {
             let offset = args.offset.unwrap_or(1);
@@ -1191,6 +1192,11 @@ impl Registry {
                 .map_err(|error| error.to_string())?
             {
                 TextFile::Text(text, capped) => {
+                    read_size = Some(if capped {
+                        file.metadata().map_err(|error| error.to_string())?.len()
+                    } else {
+                        text.len() as u64
+                    });
                     let start = if offset == 1 {
                         0
                     } else {
@@ -1199,14 +1205,23 @@ impl Registry {
                             .map_or(text.len(), |(index, _)| index + 1)
                     };
                     let past_end = offset > 1 && start == text.len();
-                    if let Some((versions, before)) = before.filter(|_| !past_end) {
+                    if let Some((versions, before)) = before {
                         let after = file.metadata().map_err(|error| error.to_string())?;
                         if !mutation::same_file(&before, &after)
                             .map_err(|error| error.to_string())?
                         {
                             return Err("File changed during read. Read it again.".into());
                         }
-                        observation = Some((versions, root.absolute(&resolved), before));
+                        // Cursors advance through normalized text. Keep offsets in
+                        // those same units, including across independent line reads.
+                        let prefix = start - text[..start].matches("\r\n").count();
+                        observation = Some((
+                            versions,
+                            root.absolute(&resolved),
+                            before,
+                            prefix,
+                            capped || past_end,
+                        ));
                     }
                     let notice = if capped && past_end {
                         "[Read offset is past the 8 MiB file limit.]"
@@ -1254,13 +1269,26 @@ impl Registry {
             )
         };
         check_cancel(cancel).map_err(|error| error.to_string())?;
-        let page = output
-            .paginate_file(&text, &scope, &args, numbers, grep_lines, &notice)
+        let rendered = output
+            .paginate_file(
+                &text,
+                &scope,
+                &args,
+                output::FilePreview {
+                    first_line: numbers,
+                    read_size,
+                    grep_lines,
+                    notice: &notice,
+                },
+            )
             .map_err(|error| error.to_string())?;
         // A rejected cursor must not make an unseen revision current.
-        if let Some((versions, path, metadata)) = observation {
+        if let Some((versions, path, metadata, prefix, incomplete)) = observation {
+            let shown = prefix + rendered.shown.start..prefix + rendered.shown.end;
+            // Neither the file cap nor an out-of-range offset shows EOF.
+            let total = prefix + text.len() + usize::from(incomplete);
             versions
-                .record(path, metadata, args.cursor.is_some())
+                .record(path, metadata, args.cursor.is_some(), shown, total)
                 .map_err(|error| error.to_string())?;
         }
         if self.toolbox.writes {
@@ -1271,7 +1299,7 @@ impl Registry {
             };
             self.observe_directory(args.root, directory, policy, output);
         }
-        Ok(page)
+        Ok(rendered.page)
     }
 
     fn read_open_file(

@@ -1307,6 +1307,32 @@ impl Instance<'_> {
         } else {
             u64::from(max_output_tokens)
         };
+        if let Ok(reply) = &response {
+            let reads = reply
+                .calls
+                .iter()
+                .filter(|call| call.name == "read")
+                .count();
+            let window = self
+                .harness
+                .context_window
+                .into_iter()
+                .chain(self.reported_window)
+                .min();
+            let free = window.map(|window| {
+                let usage = measurement.usage();
+                let prompt = input.max(usage.map_or(0, |u| u.prompt_tokens));
+                let completion = (observed_bytes.div_ceil(2) as u64)
+                    .max(usage.map_or(0, |u| u.completion_tokens));
+                // Use the same generation reserve as compaction. The request
+                // estimate already includes the tools, guidance and history.
+                let reserve = max_output_tokens.min(window / 4);
+                u64::from(window - reserve)
+                    .saturating_sub(prompt)
+                    .saturating_sub(completion)
+            });
+            self.output.budget_reads(free, reads);
+        }
         self.record_request(
             measurement,
             &delivery,

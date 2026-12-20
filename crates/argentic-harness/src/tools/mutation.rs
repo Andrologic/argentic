@@ -1083,7 +1083,7 @@ impl Change {
             let prepared = if self
                 .read_update
                 .as_ref()
-                .is_some_and(|update| !update.stale)
+                .is_some_and(|update| !update.stale())
             {
                 #[cfg(windows)]
                 {
@@ -1121,7 +1121,7 @@ impl Change {
                         .ok()
                         .filter(|after| same_data_version(before, after).unwrap_or(false))
                 })
-                .map_or(Version::Stale, Version::File);
+                .map_or(Version::Stale, |metadata| update.published(metadata));
             update
                 .versions
                 .update(root.absolute(&target.relative), version);

@@ -18,6 +18,9 @@ parser.add_argument("--paired", dest="runner", choices=("argentic", "pi", "openc
 parser.add_argument("--pi-source", type=Path)
 parser.add_argument("--recovery", choices=("before", "after"))
 parser.add_argument("--compare-recovery", type=Path, metavar="AFTER")
+parser.add_argument(
+    "--bounds", action="store_true", help="Enforce the advertised context with a character tokenizer"
+)
 
 
 def tool(name, **args):
@@ -57,8 +60,15 @@ class Provider(b.BaseHTTPRequestHandler):
         seq = self.server.profile
         if self.server.replace and n == 1:
             (self.server.repo / "file.txt").write_text("human\n")
-        # Force the error path by payload size. This is not a tokenizer.
-        if self.server.reject and len(json.dumps(req)) > 50000:
+        # Preserve the old byte-pressure probe. The separate bounds suite
+        # counts the formatted input and reserves the actual requested output.
+        counter = getattr(self.server, "count_tokens", None)
+        prompt = counter(req) if counter else 128
+        if counter:
+            self.server.budgets.append((prompt, req["max_tokens"]))
+        if (self.server.reject and len(json.dumps(req)) > 50000) or (
+            counter and prompt + req["max_tokens"] > 32768
+        ):
             body = json.dumps(
                 {
                     "error": {
@@ -104,7 +114,7 @@ class Provider(b.BaseHTTPRequestHandler):
             "created": 1,
             "model": req["model"],
             "choices": [{"index": 0, "delta": role, "finish_reason": finish}],
-            "usage": {"prompt_tokens": 128, "completion_tokens": count, "total_tokens": 128 + count},
+            "usage": {"prompt_tokens": prompt, "completion_tokens": count, "total_tokens": prompt + count},
         }
         self.send_response(200)
         self.send_header("Content-type", "text/event-stream")
@@ -125,7 +135,17 @@ orig_check = b.check_case
 
 
 def probe(
-    name, seq, mode="report", *, change=False, case=None, files=FILES, reject=False, setup=None, cut=False
+    name,
+    seq,
+    mode="report",
+    *,
+    change=False,
+    case=None,
+    files=FILES,
+    reject=False,
+    setup=None,
+    cut=False,
+    count_tokens=None,
 ):
     if case is None:
         inspect = "print((contents('file.txt') or b'')[:35], 'observed:', contents('observed.txt'))\n"
@@ -174,12 +194,16 @@ def probe(
         svc.data = []
         svc.replace = change
         svc.reject = reject
+        svc.count_tokens = count_tokens
+        svc.budgets = []
         args.port = svc.server_port
         row = b.observe_run(
             args, case, "codex" if cli.runner in ("opencode", "pi", "codex") else "argentic", 1, None
         )
     if not svc.data:
         raise RuntimeError(f"No provider request for {name}: {row['failure']}")
+    if count_tokens:
+        info["budgets"] = svc.budgets
     info.update(
         name=name,
         runner=cli.runner or "argentic",
@@ -224,6 +248,33 @@ def probe(
     info.update(tools=tools, reminders=list(dict.fromkeys(reminders)))
     print(json.dumps(info, ensure_ascii=False), flush=True)
     return row
+
+
+def character_tokens(req):
+    """A deliberately dense test vocabulary with one token per Unicode scalar."""
+    return len(json.dumps([req["messages"], req.get("tools", [])], ensure_ascii=False, separators=(",", ":")))
+
+
+def bounds_probes(count_tokens=character_tokens):
+    # One long line, several simultaneous reads, and a small explicit limit.
+    # A missing or ignored limit must show up in the very next HTTP request.
+    files = {**FILES, "catalog.txt": missions.CATALOGUE, "dense": "97α🌱4f85e2d" * 24_000}
+    for label, calls in (
+        ("dense", [read("dense", line_numbers=False)]),
+        ("catalog", [read("catalog.txt")]),
+        ("parallel", [read("catalog.txt"), read("dense"), read("file.txt")]),
+        ("small", [read("catalog.txt", limit=3)]),
+    ):
+        probe("strict-" + label, [calls, [report("Page received.")]], files=files, count_tokens=count_tokens)
+
+    sample = {**FILES, "file.txt": "red\r\nblue\r\ngreen\r\n"}
+    for label, seq in (
+        ("same-response", [[read(), save()]]),
+        ("gapped", [[read(limit=1), read(offset=3)], [save()]]),
+        ("complete", [[read(offset=2), read(limit=1)], [save()]]),
+        ("targeted", [[read(limit=1)], [edit(new="ruby")], [save()]]),
+    ):
+        probe("view-" + label, [*seq, [report("Done.")]], files=sample)
 
 
 def paired(runner):
@@ -566,6 +617,11 @@ if __name__ == "__main__":
     # The identifier selects the same tool profile as the live runs. The provider is always local and fake.
     args = options("hy4-flash" if cli.runner else "bench-fixture", 0, cli.binary, cli.binary)
     args.turns, args.timeout, args.metrics_only = 10, 35, False
+    if cli.bounds:
+        if cli.runner or cli.recovery or cli.compare_recovery:
+            parser.error("Choose --bounds alone for the native host")
+        bounds_probes()
+        raise SystemExit(0)
     if cli.recovery or cli.compare_recovery:
         if cli.runner or (cli.recovery and cli.compare_recovery):
             parser.error("Choose one recovery mode with the native host only")

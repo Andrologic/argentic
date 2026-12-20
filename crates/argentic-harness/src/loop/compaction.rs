@@ -117,6 +117,11 @@ impl Instance<'_> {
             return Ok(());
         }
 
+        // A shortened tool reply omits bytes even if its cursor survives.
+        // Never promote such a batch to a complete first-hand file view.
+        let pending_bytes = self
+            .pending_read_exchange
+            .map(|index| history_bytes(&work.messages[index..]));
         let ranges = older_ranges(
             &work.messages,
             self.protected_prefix,
@@ -299,6 +304,11 @@ impl Instance<'_> {
             }
         }
         self.history_end = work.messages.len();
+        if let (Some(index), Some(bytes)) = (self.pending_read_exchange, pending_bytes) {
+            if truncated > 0 && history_bytes(&work.messages[index..]) < bytes {
+                self.pending_read_exchange = None;
+            }
+        }
         if truncated > 0 || summarized > 0 || dropped > 0 {
             self.port
                 .event(
