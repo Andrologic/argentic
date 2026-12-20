@@ -139,3 +139,37 @@ les essais où le signal a réellement été émis. Ces cas ont servi au
 diagnostic. Ne tirer aucune conclusion de généralisation d’une variation
 du nombre de relances. Ne plus reformuler le message sur ces données.
 Garder le plafond unique et réserver en priorité la série réunie.
+
+## Essai conditionnel de la priorité 1
+
+Sur `git-inventory`, la version réunie `40d1ba4` perd aux deux graines
+avec Qwen. Dans les deux traces, la commande Git finit avec le code zéro,
+le modèle soumet un objet de résultats vide et le contrôleur l’accepte.
+La référence livre le texte aux deux graines. La même absence de réponse
+survient après les lectures attendues de `configured-route` à la graine 64.
+Le message après rejet ne peut pas intervenir. Suspendre la décision de
+déploiement et conserver tous les essais de la série réunie.
+
+Ces observations déclenchent [l’essai prévu au conseil](plan-action.md#1-corriger-la-sortie-après-une-soumission-rejetée).
+Tester une seule préférence pour une réponse en texte dans le prompt
+initial standard, quand la soumission est libre et ne comporte aucun champ
+à remplir. Garder l’outil visible. Aucun rejet supplémentaire, aucune
+relance automatique, aucun changement des rôles personnalisés, des contrats
+avec résultats ou instructions, des choix et des contrôles obligatoires.
+Ne modifier ni l’arrêt, ni la vérification, ni le barème.
+
+Comparer `reply` directement à `combined`, aux deux graines dans les quatre
+familles. Commencer par `git-inventory` et `configured-route`. Contrôler
+ensuite `git-layers`, `diff-fr`, `red-check`, `verify-visible`, `stop`,
+`ask-export-fr`, `ask-approval` et `policy-ask-secret-store` dans cet ordre.
+Ces dix missions exigent une réponse. Mesurer les fins sans aucun texte,
+les réponses finales, l’inspection, les arrêts, le score et l’entrée cumulée.
+
+Retenir la préférence seulement si elle réduit les réponses manquantes sur
+les cibles sans perte répétée aux deux graines, sans baisse hors Qwen, sans
+perte d’arrêt ou d’inspection et sans hausse de plus de 5 % de l’entrée des
+huit témoins. Distinguer une correction qui profite uniquement à Qwen d’un
+gain observé dans plusieurs familles. Ne pas essayer d’autres formulations
+sur ces données. Ne pas extrapoler aux 27 missions. Cet essai vient après
+la série réunie, dans le budget commun. Si le plafond interrompt le test,
+publier les observations disponibles et ne pas activer la préférence.
