@@ -22,6 +22,7 @@ parser.add_argument(
     "--bounds", action="store_true", help="Enforce the advertised context with a character tokenizer"
 )
 parser.add_argument("--evidence", action="store_true", help="Check what the model saw before submission")
+parser.add_argument("--retransmission", action="store_true", help="Measure the same read on later turns")
 
 
 def tool(name, **args):
@@ -147,6 +148,7 @@ def probe(
     setup=None,
     cut=False,
     count_tokens=None,
+    inspect_wire=None,
 ):
     if case is None:
         inspect = "print((contents('file.txt') or b'')[:35], 'observed:', contents('observed.txt'))\n"
@@ -205,6 +207,8 @@ def probe(
         raise RuntimeError(f"No provider request for {name}: {row['failure']}")
     if count_tokens:
         info["budgets"] = svc.budgets
+    if inspect_wire:
+        info["history"] = inspect_wire(svc.data)
     info.update(
         name=name,
         runner=cli.runner or "argentic",
@@ -277,6 +281,66 @@ def bounds_probes(count_tokens=character_tokens):
         ("targeted", [[read(limit=1)], [edit(new="ruby")], [save()]]),
     ):
         probe("view-" + label, [*seq, [report("Done.")]], files=sample)
+
+
+def retransmission_probes(count_tokens=character_tokens):
+    """Keep the plan fixed so a different subsequent action cannot explain the savings."""
+    seq = [
+        [read("catalog.txt")],
+        [read("absent")],
+        [read("lib/a.py")],
+        [read("file.txt")],
+        [shell("python3 verify.py")],
+        [tool("list", path=".")],
+        [report("The check exited with status 1.")],
+    ]
+
+    def history(requests):
+        sizes = []
+        cursor = None
+        if len(requests) != len(seq):
+            raise ValueError("Unexpected summary or retry")
+        for n, req in enumerate(requests[1:], 1):
+            messages = req["messages"]
+            tools = {m["tool_call_id"]: m["content"] for m in messages if m["role"] == "tool"}
+            expected = [f"call_{i}_0" for i in range(n)]
+            calls = [c["id"] for m in messages for c in m.get("tool_calls", [])]
+            if calls != expected or list(tools) != expected:
+                raise ValueError("A call lost its result")
+            page = json.loads(tools["call_0_0"])
+            if n == 1:
+                cursor = page["next_cursor"]
+            if not cursor or page.get("next_cursor") != cursor:
+                raise ValueError("Lost continuation")
+            if n >= 2 and "error" not in json.loads(tools["call_1_0"]):
+                raise ValueError("Lost the read error")
+            if n >= 3 and "Nested sentinel TC-197" not in str(messages):
+                raise ValueError("Lost the local instructions")
+            if n >= 5 and "Exit status: 1" not in tools["call_4_0"]:
+                raise ValueError("Lost the latest check")
+            sizes.append(len(tools["call_0_0"].encode()))
+        return sizes
+
+    def diagnostic(requests):
+        # A check may stay relevant for several more exploration turns.
+        replies = [next((m["content"] for m in r["messages"] if m.get("tool_call_id") == "call_0_0"), "")
+                   for r in requests[1:]]
+        if not replies or "missing option 872" not in replies[0]:
+            raise ValueError("Missing original diagnostic")
+        return [{"bytes": len(text.encode()), "status": "Exit status: 1" in text,
+                 "detail": "missing option 872" in text} for text in replies]
+
+    failed = [
+        [shell("python3 verify.py")], [read("absent")], [read("lib/a.py")], [read("file.txt")],
+        [tool("list", path=".")], [read("notes.txt")], [report("The check exited with status 1.")],
+    ]
+    test = "print('a'*6400)\nprint('missing option 872')\nprint('b'*6400)\nraise SystemExit(1)\n"
+    earlier = {"harnessSettings": {"compaction": {"threshold": 0.2, "keepRecentTurns": 4}}}
+    for label, settings in (("normal", None), ("earlier", earlier)):
+        probe("history-" + label, seq, files={**FILES, "catalog.txt": missions.CATALOGUE},
+              count_tokens=count_tokens, setup=settings, inspect_wire=history)
+        probe("diagnostic-" + label, failed, files={**FILES, "verify.py": test, "notes.txt": "notes\n"},
+              count_tokens=count_tokens, setup=settings, inspect_wire=diagnostic)
 
 
 def evidence_probes():
@@ -664,10 +728,12 @@ if __name__ == "__main__":
     # The identifier selects the same tool profile as the live runs. The provider is always local and fake.
     args = options("hy4-flash" if cli.runner else "bench-fixture", 0, cli.binary, cli.binary)
     args.turns, args.timeout, args.metrics_only = 10, 35, False
-    if cli.bounds or cli.evidence:
-        if cli.runner or cli.recovery or cli.compare_recovery or (cli.bounds and cli.evidence):
-            parser.error("Choose either --bounds or --evidence alone for the native host")
-        (bounds_probes if cli.bounds else evidence_probes)()
+    suites = [fn for enabled, fn in ((cli.bounds, bounds_probes), (cli.evidence, evidence_probes),
+                                     (cli.retransmission, retransmission_probes)) if enabled]
+    if suites:
+        if cli.runner or cli.recovery or cli.compare_recovery or len(suites) > 1:
+            parser.error("Choose a single native probe suite")
+        suites[0]()
         raise SystemExit(0)
     if cli.recovery or cli.compare_recovery:
         if cli.runner or (cli.recovery and cli.compare_recovery):
