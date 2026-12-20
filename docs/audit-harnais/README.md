@@ -1,11 +1,17 @@
 # Audit d’Argentic face à OpenCode, Codex et pi
 
-L’[analyse des régressions restantes](regressions.md) reprend les dix
-pertes et les deux gains de la dernière comparaison. Sur 48 nouveaux
-essais de restitution avec la version livrée, le banc accepte 29 réponses
-et le contrôle du dernier tour accepté en valide 40. Corriger la sélection
-du canal dans le banc est prioritaire. Masquer la soumission facultative
-fait perdre le silence demandé dans les quatre familles de modèles.
+Le [bilan des réponses acceptées et des sorties vides](reponses.md)
+couvre les deux premières priorités sur 336 essais avec quatre modèles.
+Sur les mêmes 152 sorties naturelles avec réponse attendue, le banc
+valide **136 réponses au lieu de 123**. Exiger une réponse non vide
+récupère une réussite spontanée chez Qwen. Cette option reste à la
+discrétion de l’appelant.
+
+L’[analyse des régressions restantes](regressions.md) avait identifié
+le problème du choix du canal. Sur 48 essais de restitution, le banc
+acceptait 29 réponses et le contrôle du dernier tour accepté en validait
+40. Masquer la soumission facultative faisait perdre le silence demandé
+dans les quatre familles de modèles.
 
 Le [bilan des lectures, de l’arrêt et de la vérification](lecture-arret-verification.md)
 couvre les priorités 2 à 4 et complète les huit paires manquantes du bilan

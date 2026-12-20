@@ -161,15 +161,18 @@ La valeur `null` signale une observation incertaine.
   Il sépare le texte visible avant le tour accepté, le texte du tour final,
   le champ `report` et les rejets de soumission. Un client sans ce journal
   laisse la livraison inconnue.
-- `answer_check` concerne les missions dont le vérificateur attend une réponse
-  (`Case.check_answer` ou `Case.exact_answer`). Le banc utilise uniquement le
-  champ `report` demandé ou le texte complet du tour accepté en mode libre.
-  Il vérifie la continuité des reçus, la décision d’acceptation, la fin du
-  travail et la concordance avec la sortie livrée. Une trace incomplète
-  donne `null`. Un canal confirmé vide échoue, même si le bon texte est
-  présent ailleurs. Si le texte diffère du texte historique, le même
-  vérificateur s’exécute sur une nouvelle copie du dépôt. Le format exact
-  retire seulement les blancs aux extrémités, sans extraire la dernière ligne.
+- `answer_check` concerne les missions dont le vérificateur attend une réponse.
+  Renseigner `Case.check_answer` ou `Case.exact_answer` active la mesure seule.
+  `Case.require_response` active la mesure et exige une réponse
+  non vide sur l’[hôte Argentic](argentic-harness.md). Le banc utilise
+  uniquement le champ `report` demandé ou le texte complet du tour accepté
+  en mode libre. Il vérifie la continuité des reçus, la décision
+  d’acceptation, la fin du travail et la concordance avec la sortie
+  livrée. Une trace incomplète donne `null` pour `answer_check.success`.
+  Un canal confirmé vide échoue, même si le bon texte est présent ailleurs.
+  Si la réponse retenue diffère du texte historique, le même vérificateur
+  s’exécute sur une nouvelle copie du dépôt. Le format exact retire
+  seulement les blancs aux extrémités, sans extraire la dernière ligne.
   La synthèse compare ces deux scores sur les essais mesurables et dénombre
   les inconnues. Le score historique conserve tous les essais. Les missions
   silencieuses et les refus gardent leurs contrôles sur l’ensemble de la trace.

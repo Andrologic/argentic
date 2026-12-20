@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- The Argentic host can require a nonblank reply per agent with
+  `harnessSettings.requiredResponse`. Select `"text"` for the completing
+  turn or `"results.<name>"` for a declared, required text result. Missing
+  replies use the existing correction budget. Omitting the setting
+  preserves silent completion.
+- The real-model benchmark can score the accepted reply separately from
+  progress messages and keep the original score for comparison.
+
 ## 0.2.0
 
 The three Rust crates ship together at 0.2.0. Both Argentic modules use
