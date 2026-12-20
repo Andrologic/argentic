@@ -133,6 +133,25 @@ Les `harnessSettings` règlent les plafonds de tours et de jetons, la
 compaction et les ressources du harnais. La configuration garde la provenance
 de chaque valeur. Une couche de projet ne peut qu’abaisser les plafonds.
 
+Sur l’hôte Argentic, l’appelant peut exiger une réponse non vide pour un
+agent précis. Définir `harnessSettings.requiredResponse` sur cet agent.
+
+| Valeur | Condition de fin |
+|---|---|
+| Absente | Comportement habituel. Une mission peut se terminer sans texte et un résultat texte obligatoire peut contenir une chaîne vide. |
+| `"text"` | Le tour qui termine le travail doit contenir du texte visible. Si une soumission est nécessaire, le texte doit l’accompagner dans le même tour. Les messages d’avancement précédents restent dans l’historique. |
+| `"results.report"` | Le champ `report` doit être déclaré avec `required: true` et un `mediaType` de type `text/*`. Le texte visible ne remplace jamais ce champ. Remplacer `report` par le nom du résultat attendu. |
+
+Un blanc, y compris une tabulation ou un saut de ligne, ne constitue pas
+une réponse. La chaîne `"0"` est valable. Le contrôleur vérifie le canal
+avant de lancer un éventuel `completionCheck`. Les omissions et les
+réponses blanches consomment le même budget `maxCorrections` que les
+autres erreurs de soumission. Une fois ce budget épuisé, le travail
+échoue avec `OUTPUT_INVALID`. Le réglage laisse les autres résultats
+inchangés et ne vérifie ni le sens ni le format de la réponse.
+Le banc peut l’activer mission par mission avec `Case.require_response`.
+La [mesure du canal attendu](argentic-harness-evaluation.md) reste indépendante.
+
 La configuration hôte `--argentic-config` accepte `systemPrompt` pour
 remplacer la méthode de travail par défaut et `appendSystemPrompt` pour la
 compléter. Le harnais ajoute le contexte d’exécution, les instructions de

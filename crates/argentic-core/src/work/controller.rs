@@ -23,6 +23,7 @@ pub(crate) struct Controller {
     check_failures: BigInteger,
     revision: BigInteger,
     visible: Vec<Vec<Text>>,
+    last_nonblank_message: Option<Text>,
     accepted: Value,
     pending_check: Value,
     pending_plan: Value,
@@ -133,6 +134,7 @@ impl Controller {
             check_failures: BigInteger::zero(),
             revision: BigInteger::zero(),
             visible: vec![],
+            last_nonblank_message: None,
             accepted: Value::Null,
             pending_check: Value::Null,
             pending_plan: Value::Null,
@@ -261,6 +263,27 @@ impl Controller {
             ("category", s("submission")),
             ("diagnostics", diagnostics),
         ]))
+    }
+    fn missing_final_text(&self, event: &Value) -> bool {
+        is_true(self.options.get("requireFinalText"))
+            && self
+                .last_nonblank_message
+                .as_ref()
+                .is_none_or(|id| event.get("turnId").text() != Some(id))
+    }
+    fn request_final_text(&mut self) -> Result<Value> {
+        self.correction(a([diagnostic(
+            "",
+            "NONEMPTY_FINAL_TEXT",
+            "Reply with the requested answer as non-blank visible text. If submitting a result, include the reply alongside the call.",
+        )]))
+    }
+    fn validate_submission(&self, event: &Value) -> Result<Value> {
+        validate_submission(
+            &self.contract,
+            event.get("argumentsJson"),
+            self.options.get("requiredTextResult"),
+        )
     }
     fn accept(&mut self, candidate: &Value) -> Value {
         self.accepted = o([
@@ -395,6 +418,13 @@ impl Controller {
             else {
                 return correlation("", "Visible text must contain attributed string parts.");
             };
+            // Progress from an earlier turn cannot satisfy a later completion.
+            if is_true(self.options.get("requireFinalText")) {
+                self.last_nonblank_message = parts
+                    .iter()
+                    .any(|part| !part.text().unwrap().trimmed_empty())
+                    .then(|| event.get("messageId").text().unwrap().clone());
+            }
             self.visible
                 .push(parts.iter().map(|v| v.text().unwrap().clone()).collect());
             if !matches!(self.accepted, Value::Null) {
@@ -476,7 +506,7 @@ impl Controller {
         }
         if self.state == "checking" {
             if kind.eq_str("submit") {
-                let validation = validate_submission(&self.contract, event.get("argumentsJson"))?;
+                let validation = self.validate_submission(event)?;
                 if validation.get("kind").eq_str("invalid") {
                     return self.correction(validation.get("diagnostics").clone());
                 }
@@ -569,15 +599,21 @@ impl Controller {
                     "Submit the required result before completing this work.",
                 )]));
             }
+            if self.missing_final_text(event) {
+                return self.request_final_text();
+            }
             return Ok(self.accept(&o([
                 ("resultsJson", s("{}")),
                 ("choice", Value::Null),
                 ("instructions", Value::Null),
             ])));
         }
-        let validation = validate_submission(&self.contract, event.get("argumentsJson"))?;
+        let validation = self.validate_submission(event)?;
         if validation.get("kind").eq_str("invalid") {
             return self.correction(validation.get("diagnostics").clone());
+        }
+        if self.missing_final_text(event) {
+            return self.request_final_text();
         }
         let candidate = validation.get("candidate");
         if self.exceeds_work_transport(event, candidate) {

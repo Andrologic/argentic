@@ -1,5 +1,5 @@
 use crate::{
-    agsdl_host_work_admission030::pointer_token030,
+    agsdl_host_work_admission030::{pointer_token030, RequiredResponse030},
     permissions::{
         Action, DirectoryAccess, Effect, EffectivePolicy, NormalizedPolicy, Outside, Preset,
         RequestedPermissions,
@@ -24,7 +24,36 @@ pub(super) fn unsupported(pointer: &str, feature: &str) -> crate::persistence::d
     )
 }
 
+pub(super) fn required_response<'a>(
+    agent: &'a Value,
+    pointer: &str,
+) -> Result<Option<RequiredResponse030<'a>>> {
+    let Some(channel) = agent.pointer("/harnessSettings/requiredResponse") else {
+        return Ok(None);
+    };
+    if channel == "text" {
+        return Ok(Some(RequiredResponse030::Text));
+    }
+    if let Some(name) = channel.as_str().and_then(|s| s.strip_prefix("results.")) {
+        let declaration = &agent["results"][name];
+        if !name.is_empty()
+            && declaration["required"] == true
+            && declaration["mediaType"]
+                .as_str()
+                .is_some_and(|media| media.starts_with("text/"))
+        {
+            return Ok(Some(RequiredResponse030::Result(name)));
+        }
+    }
+    Err(failure(
+        "HARNESS_SETTINGS",
+        &format!("{pointer}/harnessSettings/requiredResponse"),
+        "Expected text or results.<name> naming a required text result",
+    ))
+}
+
 pub(super) fn qualify(agent: &Value, pointer: &str, mode: ShellNetwork) -> Result<()> {
+    required_response(agent, pointer)?;
     let at = format!("{pointer}/permissions");
     let permissions: RequestedPermissions = serde_json::from_value(agent["permissions"].clone())
         .map_err(|_| unsupported(&at, "these permissions"))?;

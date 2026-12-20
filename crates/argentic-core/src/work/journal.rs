@@ -360,6 +360,62 @@ mod tests {
     }
 
     #[test]
+    fn required_final_text_replays_progress_corrections_and_same_turn_submission() {
+        use serde_json::json;
+        let mut options: serde_json::Value = serde_json::from_str(OPTIONS).unwrap();
+        options["requireFinalText"] = json!(true);
+        let options = options.to_string();
+        let mut warm = WorkJournalEvaluator::new(|raw| Ok(raw.to_owned()));
+        let mut state = EMPTY_JOURNAL.to_owned();
+        let events = [
+            (
+                json!({"kind":"visibleText","messageId":"a","textParts":["Progress"]}),
+                "waiting",
+            ),
+            (
+                json!({"kind":"submit","callId":"1","turnId":"b","argumentsJson":"{}"}),
+                "correction",
+            ),
+            (
+                json!({"kind":"visibleText","messageId":"c","textParts":[" ", "\t\u{a0}"]}),
+                "waiting",
+            ),
+            (json!({"kind":"turnEnded","turnId":"c"}), "correction"),
+            (
+                json!({"kind":"visibleText","messageId":"d","textParts":["","0"]}),
+                "waiting",
+            ),
+            (
+                json!({"kind":"submit","callId":"2","turnId":"d","argumentsJson":"{}"}),
+                "accepted",
+            ),
+        ];
+        for (index, (event, expected)) in events.into_iter().enumerate() {
+            let id = index.to_string();
+            let mut envelope: serde_json::Value =
+                serde_json::from_str(&visible_event(&id)).unwrap();
+            envelope["event"] = event;
+            let encoded = envelope.to_string();
+            let next = || WorkJournalInput {
+                options_json: &options,
+                ..input(&state, &id, &id, &encoded)
+            };
+            let mut cold = WorkJournalEvaluator::new(|raw| Ok(raw.to_owned()));
+            let step = warm.evaluate(next()).unwrap();
+            assert_eq!(cold.evaluate(next()).unwrap(), step);
+            let receipt: serde_json::Value = serde_json::from_str(&step.1).unwrap();
+            let decision = &receipt["decision"];
+            assert_eq!(decision["kind"], expected);
+            if expected == "correction" {
+                assert_eq!(decision["diagnostics"][0]["rule"], "NONEMPTY_FINAL_TEXT");
+            } else if expected == "accepted" {
+                assert_eq!(decision["output"]["text"], "Progress\n \t\u{a0}\n0");
+            }
+            state = step.0;
+        }
+    }
+
+    #[test]
     fn a_thousand_work_events_decode_once_then_replay_from_a_cold_journal() {
         use std::cell::Cell;
         thread_local! { static DECODED: Cell<usize> = const { Cell::new(0) }; }

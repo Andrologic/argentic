@@ -96,6 +96,10 @@
     "type": "object",
     "additionalProperties": false,
     "properties": {
+      "requiredResponse": {
+        "type": "string",
+        "description": "Optional per-agent requirement. Use text for a non-blank visible reply in the completing turn, or results.<name> for a non-blank required text result. Missing or blank replies consume the existing correction budget."
+      },
       "maxTurns": {
         "type": "integer"
       },

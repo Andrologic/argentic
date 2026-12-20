@@ -820,6 +820,9 @@ def argentic(args, case, directory, repo, port, log, deadline, runner, repetitio
         agent["completionCheck"] = {"command": "true", "maxFailures": 0}
     elif case.submission != "free":
         raise ValueError(f"Unknown submission mode: {case.submission}")
+    if case.require_response:
+        channel = "results.report" if case.submission == "report" else "text"
+        agent["harnessSettings"] = {"requiredResponse": channel}
     if args.effort:
         agent["model"]["effort"] = args.effort
     document = {"contract": "agsdl-0.4.0", "id": "benchmark", "agents": {"worker": agent}, "flow": {

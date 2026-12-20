@@ -20,6 +20,8 @@ class Case:
     # Evaluation only. Neither the reference nor the checker's expectations go to the model.
     check_answer: bool = False
     exact_answer: str | None = None
+    # Opt in per mission, independently of the benchmark's scoring rules.
+    require_response: bool = False
 
 
 def policy_clauses(answer):

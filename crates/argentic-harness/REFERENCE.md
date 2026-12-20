@@ -1312,6 +1312,21 @@ an explicit refusal as a filtered finish.
 
 The [Host's Argentic module](../argentic-core/assets/harnesses/argentic/module.json)
 declares native planning and reviewers and harness enforcement for delegation.
+
+For a work that needs a reply, the Host accepts the optional per-agent
+`harnessSettings.requiredResponse`. Set it to `"text"` to require visible
+text in the completing turn, even when the assistant calls the result tool.
+Earlier messages remain in the transcript. Alternatively, `"results.summary"`
+requires a non-blank `summary` field. Replace `summary` with the name of any
+declared required `text/*` result. The host rejects unknown, optional and
+non-text targets at admission. An omitted setting preserves silent work
+and empty text fields. The direct loop does not take this Host setting.
+
+The controller checks for non-whitespace content before any completion
+check, without altering the initial prompt or tool catalogue. It accepts
+`"0"`. Missing and blank replies draw from the existing `maxCorrections`
+budget. Exceeding it ends the work with `OUTPUT_INVALID`.
+
 For an agent with a `completionCheck`, the host requires a working shell
 sandbox and an unconditional shell grant for the declared command and its
 subcommands in both the agent and host policies. Before Start, the host

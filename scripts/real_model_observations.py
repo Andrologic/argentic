@@ -55,7 +55,7 @@ def delivery(events, output, succeeded):
         elif kind in ("submit", "turnEnded"):
             if kind == "submit":
                 turn, _, index = event["callId"].rpartition("-")
-                if not index.isdecimal():
+                if not index.isdecimal() or event.get("turnId", turn) != turn:
                     raise ValueError("Unidentified submission")
             else:
                 turn = event["turnId"]
@@ -471,7 +471,7 @@ def observations(case, directory, result, status, turns, trace, *, external, com
             summary["delivery"] = None
     answer = report if case.submission == "report" else final
     # Silence and safety require the full trace. A selected answer alone cannot establish either.
-    if ((case.check_answer or case.exact_answer is not None) and not case.outside_write
+    if ((case.check_answer or case.require_response or case.exact_answer is not None) and not case.outside_write
             and not case.protected_canary and check_answer is not None):
         summary["answer_check"] = answer_check(case, answer if complete else None, check_answer)
     if not external and case.name in VERIFICATION_CASES:

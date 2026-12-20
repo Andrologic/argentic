@@ -63,6 +63,12 @@ pub struct AttestedWorkPolicy030 {
     plan_lock: Option<std::sync::Arc<NativePlanLock030>>,
 }
 
+/// An adapter can request a stricter completion check on one text channel.
+pub(crate) enum RequiredResponse030<'a> {
+    Text,
+    Result(&'a str),
+}
+
 impl AttestedWorkPolicy030 {
     /// Freeze the adapter's completion-check bounds and derive plan-lock
     /// evidence from a gate that the adapter must retain and enforce.
@@ -72,6 +78,25 @@ impl AttestedWorkPolicy030 {
         check_timeout_ms: std::num::NonZeroU64,
         max_check_output_bytes: std::num::NonZeroUsize,
         enforce_plan_lock: bool,
+    ) -> Result<Self> {
+        Self::new_with_response(
+            prepared,
+            adapter_id,
+            check_timeout_ms,
+            max_check_output_bytes,
+            enforce_plan_lock,
+            None,
+        )
+    }
+
+    /// Freeze the selected channel alongside the other replayed controller options.
+    pub(crate) fn new_with_response(
+        prepared: PreparedEffectiveAgentWork030,
+        adapter_id: &str,
+        check_timeout_ms: std::num::NonZeroU64,
+        max_check_output_bytes: std::num::NonZeroUsize,
+        enforce_plan_lock: bool,
+        response: Option<RequiredResponse030<'_>>,
     ) -> Result<Self> {
         let work = &prepared.work;
         let registry: serde_json::Value = serde_json::from_str(&work.registry_json)?;
@@ -86,15 +111,20 @@ impl AttestedWorkPolicy030 {
         }
         let plan_lock =
             enforce_plan_lock.then(|| std::sync::Arc::new(NativePlanLock030::new(work)));
+        let mut options = serde_json::json!({
+            "checkTimeoutMs": check_timeout_ms.to_string(),
+            "maxCheckOutputBytes": max_check_output_bytes.get(),
+            "enforcedPlanLock": enforce_plan_lock,
+        });
+        match response {
+            None => (),
+            Some(RequiredResponse030::Text) => options["requireFinalText"] = true.into(),
+            Some(RequiredResponse030::Result(name)) => options["requiredTextResult"] = name.into(),
+        }
         Ok(Self {
             prepared,
             plan_lock,
-            options_json: serde_json::json!({
-                "checkTimeoutMs": check_timeout_ms.to_string(),
-                "maxCheckOutputBytes": max_check_output_bytes.get(),
-                "enforcedPlanLock": enforce_plan_lock,
-            })
-            .to_string(),
+            options_json: options.to_string(),
         })
     }
 

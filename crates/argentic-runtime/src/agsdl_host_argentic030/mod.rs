@@ -160,6 +160,46 @@ mod tests {
     }
 
     #[test]
+    fn required_response_selects_only_visible_text_or_a_required_text_result() {
+        let adapter =
+            ArgenticAdapter030::new(serde_json::from_value(responses_config()).unwrap()).unwrap();
+        let mut agent = json!({
+            "permissions":"read-only",
+            "results":{
+                "note":{"mediaType":"text/markdown","required":true},
+                "extra":{"mediaType":"text/plain","required":false},
+                "data":{"mediaType":"application/json","required":true},
+                "file":{"mediaType":"image/png","required":true}
+            },
+            "harnessSettings":{"maxTurns":5}
+        });
+        for channel in ["text", "results.note"] {
+            agent["harnessSettings"]["requiredResponse"] = json!(channel);
+            adapter.qualify_agent(&agent, "/agents/worker").unwrap();
+            assert_eq!(settings(&agent), json!({"maxTurns":5}));
+        }
+        for channel in [
+            json!(true),
+            json!(null),
+            json!(""),
+            json!("results."),
+            json!("note"),
+            json!("results.missing"),
+            json!("results.extra"),
+            json!("results.data"),
+            json!("results.file"),
+        ] {
+            agent["harnessSettings"]["requiredResponse"] = channel;
+            let error = adapter.qualify_agent(&agent, "/agents/worker").unwrap_err();
+            assert_eq!(error.code, "HARNESS_SETTINGS");
+            assert_eq!(
+                error.pointer,
+                "/agents/worker/harnessSettings/requiredResponse"
+            );
+        }
+    }
+
+    #[test]
     fn h14_project_cannot_enable_textual_tool_recovery() {
         let mut config = responses_config();
         config["settings"]["recoverTextualToolCalls"] = json!(true);
@@ -570,12 +610,13 @@ impl AgentExecutor030 for Executor {
         {
             completion::qualify_command(work.policy(), &policies, command, &pointer)?;
         }
-        AttestedWorkPolicy030::new(
+        AttestedWorkPolicy030::new_with_response(
             work,
             ADAPTER,
             30_000.try_into().unwrap(),
             65_536.try_into().unwrap(),
             contract["planFirst"] == "ask",
+            admission::required_response(&definition, &pointer)?,
         )
     }
 
@@ -896,6 +937,7 @@ impl Executor {
             sources.clone(),
             credential.clone(),
             usage,
+            definition["harnessSettings"]["requiredResponse"] == "text",
         );
         let context = self.host.clone();
         let work_store = work.operator.work_store();
@@ -1369,10 +1411,15 @@ fn registry_agent<'a>(agents: &'a Value, agent: &str) -> Result<&'a Value> {
 }
 
 fn settings(agent: &Value) -> Value {
-    agent
+    let mut settings = agent
         .get("harnessSettings")
         .cloned()
-        .unwrap_or_else(|| json!({}))
+        .unwrap_or_else(|| json!({}));
+    // This per-agent contract is enforced by the host controller, not a loop setting.
+    if let Some(fields) = settings.as_object_mut() {
+        fields.remove("requiredResponse");
+    }
+    settings
 }
 
 fn required<'a>(value: &'a Value, name: &str) -> Result<&'a str> {
