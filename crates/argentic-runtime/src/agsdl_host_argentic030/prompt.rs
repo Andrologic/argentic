@@ -119,7 +119,12 @@ impl SystemPrompt<'_> {
         }
         prompt.push_str("These decisions apply at the root path. Check path rules and live tool decisions for specific files. Use paths relative to the selected root, with . for its top directory. Use list for directories, glob for file names, grep for matching lines and read for UTF-8 files. Narrow large searches. For the next page, pass next_cursor as cursor with the same query.\n");
         if self.writes {
-            prompt.push_str("Read existing files first. For one replacement, use edit with path, old_text and new_text. Omit line numbers and include enough context for a unique match. For separate changes, moves or deletions, use apply_patch with patch_text. Use write for a new file or a complete replacement. Verify the result.\n");
+            prompt.push_str(if self.config.system_prompt.is_none() {
+                "Read an existing file before changing it. "
+            } else {
+                "Read existing files first. "
+            });
+            prompt.push_str("For one replacement, use edit with path, old_text and new_text. Omit line numbers and include enough context for a unique match. For separate changes, moves or deletions, use apply_patch with patch_text. Use write for a new file or a complete replacement. Verify the result.\n");
         }
         if self.shell {
             prompt.push_str("The shell runs Bash in a staged workspace. Use it for targeted repository commands and tests. Output is capped and only authorized changes can be published.\n");
@@ -226,6 +231,8 @@ mod tests {
         assert!(builtin.starts_with(BASE));
         assert!(builtin.contains("ask immediately without inspecting the workspace"));
         assert!(builtin.contains("when the task depends on them"));
+        assert!(builtin.contains("Read an existing file before changing it."));
+        assert!(!builtin.contains("Read existing files first."));
         assert!(builtin.contains("Finish by calling agsdl_submit_result"));
         assert!(builtin.contains(&time::OffsetDateTime::now_utc().date().to_string()));
         assert!(builtin.contains(std::env::consts::OS));
@@ -248,6 +255,7 @@ mod tests {
         assert!(custom.starts_with("Custom method\n\nHost guidance"));
         assert!(!custom.contains(BASE));
         assert!(!custom.contains("ask immediately without inspecting the workspace"));
+        assert!(custom.contains("Read existing files first."));
         assert!(!custom.contains("Run requested checks"));
         assert!(custom.contains("intercept proxy"));
         assert!(custom.contains("Authored method"));
