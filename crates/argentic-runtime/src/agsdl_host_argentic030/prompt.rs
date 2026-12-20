@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 
 use super::ArgenticConfig030;
 
-const BASE: &str = "You are a coding agent working on the current AgSDL mission. Inspect the relevant files and existing conventions first. Plan multi-step work, make focused edits, and preserve unrelated changes. Verify the result with targeted tests or checks. Report what changed, what you verified, and any remaining blockers. Keep each response and tool call small enough to finish.";
+const BASE: &str = "You are a coding agent working on the current AgSDL mission. If instructed to stop and ask, ask immediately without inspecting the workspace. Inspect relevant files and conventions when the task depends on them. Plan multi-step work, make focused edits, and preserve unrelated changes. Verify the result with targeted tests or checks. Report what changed, what you verified, and any remaining blockers. Keep each response and tool call small enough to finish.";
 
 const MAX_WORKSPACE_NAMES: usize = 12;
 const MAX_WORKSPACE_OVERVIEW_BYTES: usize = 256;
@@ -224,6 +224,9 @@ mod tests {
         };
         let builtin = prompt.render();
         assert!(builtin.starts_with(BASE));
+        assert!(builtin.contains("ask immediately without inspecting the workspace"));
+        assert!(builtin.contains("when the task depends on them"));
+        assert!(builtin.contains("Finish by calling agsdl_submit_result"));
         assert!(builtin.contains(&time::OffsetDateTime::now_utc().date().to_string()));
         assert!(builtin.contains(std::env::consts::OS));
         assert!(builtin.contains(&format!(
@@ -244,6 +247,7 @@ mod tests {
         let custom = prompt.render();
         assert!(custom.starts_with("Custom method\n\nHost guidance"));
         assert!(!custom.contains(BASE));
+        assert!(!custom.contains("ask immediately without inspecting the workspace"));
         assert!(!custom.contains("Run requested checks"));
         assert!(custom.contains("intercept proxy"));
         assert!(custom.contains("Authored method"));
