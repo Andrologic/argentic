@@ -249,20 +249,25 @@ impl ToolOutput {
         }
     }
 
-    /// Compare only changes actually published by this work. An exit status
-    /// is an observation about a command, never a verdict about a test.
+    pub(super) fn earlier_shell_is_stale(&self) -> bool {
+        self.shell_revision
+            .zip(self.revision.as_ref())
+            .is_some_and(|(seen, revision)| seen != revision.load(Ordering::Relaxed))
+    }
+
+    /// Return whether a separate reminder is needed. A completed command
+    /// already reports its own publications in its tool result. If publication
+    /// failed after making changes, that result may never have been rendered.
     pub(crate) fn observe_publication(&mut self, shell_result: bool) -> bool {
-        let Some(revision) = &self.revision else {
-            return false;
-        };
-        let current = revision.load(Ordering::Relaxed);
-        let stale = self.shell_revision.is_some_and(|seen| seen != current);
         if shell_result {
-            self.shell_revision = Some(current);
-        } else if stale {
+            self.shell_revision = self.revision.as_ref().map(|r| r.load(Ordering::Relaxed));
+            false
+        } else if self.earlier_shell_is_stale() {
             self.shell_revision = None;
+            true
+        } else {
+            false
         }
-        stale
     }
 
     pub(super) fn publication_error(&self, call_id: &str, failure: FailedPublication) -> String {
@@ -676,6 +681,24 @@ fn fingerprint(scope: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shell_worker_observes_earlier_results_without_invalidating_its_own_output() {
+        let mut output = ToolOutput::for_work(None);
+        assert!(!output.observe_publication(true));
+        let worker = output.clone();
+        worker.note_publication(0);
+        assert!(!worker.earlier_shell_is_stale());
+        worker.note_publication(1);
+        assert!(worker.earlier_shell_is_stale());
+        // The worker has signalled the publication in its tool response.
+        assert!(!output.observe_publication(true));
+        assert!(!output.earlier_shell_is_stale());
+        // A later native mutation still invalidates that response.
+        output.note_publication(1);
+        assert!(output.observe_publication(false));
+        assert!(!output.observe_publication(false));
+    }
 
     #[test]
     fn file_notice_is_screened_in_preview_and_overflow() -> io::Result<()> {

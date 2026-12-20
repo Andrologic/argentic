@@ -310,7 +310,13 @@ impl Registry {
             output,
             settings,
             Purpose::Tool,
-            |outcome, output| {
+            |mut outcome, output| {
+                if output.earlier_shell_is_stale() {
+                    outcome.notices.insert_str(
+                        0,
+                        "Earlier shell results predate changes published by this command.\n",
+                    );
+                }
                 output.shell_page(&outcome.tool_header(), &outcome.stdout, &outcome.stderr)
             },
         )

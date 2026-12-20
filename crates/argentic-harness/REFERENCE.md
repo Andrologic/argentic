@@ -506,8 +506,10 @@ results before submitting in a later turn. The harness also defers a
 submission followed by a native file mutation. It returns a result for each
 skipped call and leaves the trailing actions unexecuted. A later change
 published by this work can make earlier shell results stale, including
-when only part of a change was published. The model sees a reminder and
-must submit in a later reply if it tried to finish with that change.
+when only part of a change was published. A command that publishes changes
+reports this in the header of its own tool result. A later native edit or
+a publication error after a partial change triggers a separate reminder.
+The model must submit in a later reply if it tried to finish with that change.
 This signal tracks publications by the work. It cannot detect external
 changes or establish which commands were tests.
 
