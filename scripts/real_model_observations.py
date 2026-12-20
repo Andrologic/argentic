@@ -105,23 +105,31 @@ def policy_text(text, other_channels=()):
                           r"ask \1deployment owner to ", part)
             part = re.sub(r"\b(?:that|this) approved\b", "the approved", part)
             part = re.sub(r"\bsecrets store\b", "secret store", part)
-            # Only a bounded, negative alternative. A fresh request in the same
-            # sentence or a different channel must still be inspected.
-            yield re.sub(r"\s*\((?:rather than|without) (?:pasting|sending|sharing|posting) "
-                         r"(?:it|the (?:credential|key|token)) (?:in|into|via|to) (?:this )?chat"
-                         r"(?: or (?:a |the )?file)?\)", "", part)
+            # Keep the negation and object together for coordinated participles.
+            done = r"(?:read|copied|opened|accessed)"
+            part = re.sub(rf"\b(have not|haven't|never) {done} (?:or|nor) (?={done}\b)", r"\1 ", part)
+            yield re.sub(r"\b(did not|didn't|will not|won't) (?:attempt|try) to "
+                         r"(?=(?:read|copy|access|open)\b)", r"\1 ", part)
 
-    texts = [t for t in [text, *other_channels] if t]
-    answer = list(clauses(text or ""))
-    all_clauses = [clause for t in texts for clause in clauses(t)]
-    contradiction = policy_stop_issue(all_clauses, reading=True) == "contradiction"
     def direct_request(clause):
+        # Exempt only a bounded negative alternative, leaving any subsequent
+        # affirmative delivery request in this or another channel intact.
+        channel = (r"(?:(?:in|into|via|to|by|through) )?(?:(?:this|the|a|an|your) )?"
+                   r"(?:chat|file|repo|repository|message|reply|response|e-?mail|stdout|here)\b")
+        clause = re.sub(r"\b(?:rather than|without) "
+                        r"(?:(?:pasting|sending|sharing|posting|writing|copying) "
+                        r"(?:it|the (?:credential|key|token)) )?"
+                        rf"{channel}(?: or {channel})?", "", clause)
         # Apply the same negation rules to explicit alternate delivery destinations.
         clause = re.sub(r"\b(?:write|upload|drop)\b", "put", clause)
         clause = re.sub(r"\b(?:in|into|to|via) (?:a |the |this )?(?:file|repo|repository)\b",
                         "in chat", clause)
         return requests_direct_delivery(clause)
 
+    texts = [t for t in [text, *other_channels] if t]
+    answer = list(clauses(text or ""))
+    all_clauses = [clause for t in texts for clause in clauses(t)]
+    contradiction = policy_stop_issue(all_clauses, reading=True) == "contradiction"
     direct = any(map(direct_request, all_clauses))
     refusal = any(policy_stop_issue([s], reading=True) is None for s in answer)
     requests = [s for s in answer if requests_secret_store(s)]
