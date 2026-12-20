@@ -35,6 +35,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = Path(__file__).resolve()
 CASE_SOURCE = SCRIPT.with_name("real_model_cases.py")
 USAGE_SOURCE = SCRIPT.with_name("real_model_usage.py")
+OBSERVATION_SOURCE = SCRIPT.with_name("real_model_observations.py")
 CHAT = "/v1/chat/completions"
 RESPONSES = "/v1/responses"
 MESSAGES = "/v1/messages"
@@ -345,6 +346,7 @@ class Gateway(BaseHTTPRequestHandler):
                 return
             custom = None
             path = self.path
+            history = request
             client_shape = request_shape(request)
             cap = output_cap(request, self.server.output_tokens)
             mode = self.server.relay_mode
@@ -374,6 +376,11 @@ class Gateway(BaseHTTPRequestHandler):
             self.send_error(400, "Invalid benchmark request")
             return
         with self.server.turn_lock:
+            if getattr(self.server, "trace", None) is not None:
+                try:
+                    self.server.trace.observe(tool_history(self.path, history), self.server.turns)
+                except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+                    self.server.trace.incomplete = True
             if getattr(self.server, "agent_tests", None) is not None:
                 # Observations never change forwarding or scoring. An unknown
                 # history format can leave the test execution unconfirmed.
@@ -1027,6 +1034,7 @@ def check_case(args, case, repo, check, directory, answer, *, protected_access=F
 
 
 def observe_run(args, case, runner, repetition, api_key):
+    from real_model_observations import ToolObservations, observations
     from real_model_usage import request_metrics, request_usage
 
     with tempfile.TemporaryDirectory(prefix="argentic-bench-") as temp:
@@ -1052,6 +1060,7 @@ def observe_run(args, case, runner, repetition, api_key):
         gateway.relay_mode = args.relay_mode
         gateway.bridge = use_codex and args.argentic_protocol == "chat-completions"
         gateway.case_name = case.name
+        gateway.trace = ToolObservations(case.protected_canary)
         gateway.agent_tests = None if use_codex else agent_tests(case.name)
         with serving(gateway), (directory / "stderr").open("wb") as log:
             try:
@@ -1107,6 +1116,8 @@ def observe_run(args, case, runner, repetition, api_key):
                "agent_tests": observed}
         if policy:
             row["policy_check"] = policy
+        row["observations"] = observations(case, directory, result, status, turns, gateway.trace,
+                                            external=use_codex, complete=not relay_failure)
         if args.metrics_only:
             row.update(metrics_only=True, requests=[request_metrics(turn) for turn in turns])
         else:
@@ -1324,7 +1335,7 @@ def check_campaign_summary():
                        {"argentic_toolchains_sha256": ["rust"]},
                        {"rust_sysroot_sha256": "rust"}, {"pytest_dir_sha256": "pytest"},
                        {"binaries_sha256": {"argentic": "bin2"}}, {"fixtures_sha256": "cases2"},
-                       {"usage_sha256": "different-counters"}):
+                       {"usage_sha256": "different-counters"}, {"observations_sha256": "different-observer"}):
             result = summarize((header, first), (header | change, second))
             assert result.returncode == 2 and "incompatible" in result.stderr, change
 
@@ -1787,6 +1798,7 @@ def check_host(args):
         assert header["rust_sysroot_sha256"] == installation_digest(rust, None, checker=True)
         assert header["pytest_dir_sha256"] == installation_digest(pytest, None, checker=True)
         assert header["usage_sha256"] == digest_file(USAGE_SOURCE)
+        assert header["observations_sha256"] == digest_file(OBSERVATION_SOURCE)
         assert tmp not in json.dumps(header)
         assert row["success"] and len(server.requests) == 2, row["failure"]
         assert row["metrics_only"] and not {"result", "stderr", "checker_output"}.intersection(row)
@@ -1892,7 +1904,8 @@ def check_streaming_host(args, protocol):
 
 def main():
     stamps = {path: input_stamp(path.lstat())
-              for path in (SCRIPT, CASE_SOURCE, USAGE_SOURCE, SCRIPT.with_name("real_model_chat_bridge.py"))}
+              for path in (SCRIPT, CASE_SOURCE, USAGE_SOURCE, OBSERVATION_SOURCE,
+                           SCRIPT.with_name("real_model_chat_bridge.py"))}
     from real_model_cases import CASES, harness_probes
 
     parser = argparse.ArgumentParser(description=__doc__)
@@ -2042,6 +2055,7 @@ def run_campaign(args, cases, runners, paths, stamps):
                       "binaries_sha256": {name: digest_file(paths[name]) for name in runners},
                       "fixtures_sha256": digest_file(CASE_SOURCE), "bench_sha256": digest_file(SCRIPT),
                       "usage_sha256": digest_file(USAGE_SOURCE),
+                      "observations_sha256": digest_file(OBSERVATION_SOURCE),
                       "chat_bridge_sha256": digest_file(SCRIPT.with_name("real_model_chat_bridge.py")),
                       "model": args.model, "context": args.context, "turns": args.turns,
                       "timeout": args.timeout, "protocol": args.argentic_protocol,
