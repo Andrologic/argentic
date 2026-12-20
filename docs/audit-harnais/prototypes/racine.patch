@@ -1,0 +1,26 @@
+--- a/crates/argentic-runtime/src/agsdl_host_argentic030/prompt.rs
++++ b/crates/argentic-runtime/src/agsdl_host_argentic030/prompt.rs
+@@ -111,10 +111,22 @@
+             } else {
+                 Effect::Deny
+             };
++            // Only advertise the alias in the standard single-root Linux shell.
++            // Permission checks above still use the host path.
++            let display = if cfg!(target_os = "linux")
++                && self.shell
++                && self.extra_roots.is_empty()
++                && self.config.system_prompt.is_none()
++                && self.config.append_system_prompt.is_none()
++            {
++                Path::new("/workspace")
++            } else {
++                path
++            };
+             let _ = writeln!(
+                 prompt,
+                 "- File tool root {index}: {} (read {read:?}, write {write:?})",
+-                json!(path.to_string_lossy())
++                json!(display.to_string_lossy())
+             );
+         }
+         prompt.push_str("These decisions apply at the root path. Check path rules and live tool decisions for specific files. Use paths relative to the selected root, with . for its top directory. Use list for directories, glob for file names, grep for matching lines and read for UTF-8 files. Narrow large searches. For the next page, pass next_cursor as cursor with the same query.\n");

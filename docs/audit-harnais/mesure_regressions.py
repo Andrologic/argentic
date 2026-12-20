@@ -32,7 +32,7 @@ def channel_facts(case, directory, result, status):
     return state, selected, fields
 
 
-def script_status(trace, turns):
+def script_status(trace, turns, script="banner.py"):
     """Recognize the requested command with an optional directory change. Leave compounds unproven."""
     statuses = []
     for i, turn in enumerate(turns):
@@ -40,13 +40,14 @@ def script_status(trace, turns):
             if call.get("name") != "shell":
                 continue
             command = arguments(call.get("arguments")).get("command")
-            if not isinstance(command, str) or "banner.py" not in command:
+            if not isinstance(command, str) or script not in command:
                 continue
             reply = trace.replies.get((i, call.get("id")))
             if not reply or reply[0] != "executed":
                 statuses.append("unobserved")
             elif re.fullmatch(
-                r"(?:cd\s+(?:/workspace|\.)\s*&&\s*)?python3\s+(?:-B\s+)?(?:\./)?banner\.py", command.strip()
+                r"(?:cd\s+(?:/workspace|\.)\s*&&\s*)?python3\s+(?:-B\s+)?(?:\./)?" + re.escape(script),
+                command.strip(),
             ):
                 statuses.append("passed" if reply[1] == 0 else "failed")
             else:
