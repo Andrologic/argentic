@@ -22,18 +22,23 @@ fn check_document(command: &str, failures: usize) -> Value {
 }
 
 #[tokio::test]
-async fn first_prompt_distinguishes_identical_result_schemas_with_and_without_a_check() {
+async fn initial_prompt_and_correction_use_the_work_contract_even_without_result_keys() {
     if !shell_available() {
         return;
     }
     let mut schemas = Vec::new();
-    for check in [false, true] {
+    for (check, choice) in [(false, false), (true, false), (false, true)] {
+        let required = check || choice;
         let mut server = Server::start().await;
         let mut doc = check_document("true", 0);
         let worker = doc["agents"]["worker"].as_object_mut().unwrap();
         worker.remove("results");
+        worker.insert("maxCorrections".into(), json!(1));
         if !check {
             worker.remove("completionCheck");
+        }
+        if choice {
+            doc["flow"]["steps"]["read"]["next"] = json!({"done":[], "blocked":[]});
         }
         doc["flow"]["steps"]["read"]["prompt"] = json!("Finish this task.");
         let f = Fixture::new(&doc.to_string());
@@ -46,11 +51,11 @@ async fn first_prompt_distinguishes_identical_result_schemas_with_and_without_a_
         let system = request.body["messages"][0]["content"].as_str().unwrap();
         assert_eq!(
             system.contains("Finish by calling agsdl_submit_result"),
-            check
+            required
         );
         assert_eq!(
             system.contains("Calling agsdl_submit_result is optional"),
-            !check
+            !required
         );
         let tool = request.body["tools"]
             .as_array()
@@ -59,9 +64,25 @@ async fn first_prompt_distinguishes_identical_result_schemas_with_and_without_a_
             .find(|t| t["function"]["name"] == "agsdl_submit_result")
             .unwrap();
         schemas.push(tool["function"]["parameters"].clone());
-        if check {
+        request.tool("agsdl_submit_result", json!({"results":{"unknown":true}}));
+        let request = server.next().await;
+        let reply = request.body["messages"].as_array().unwrap().last().unwrap();
+        assert_eq!(reply["role"], "tool");
+        let feedback = reply["content"].as_str().unwrap();
+        assert_eq!(feedback.contains("plain text"), !required, "{feedback}");
+        assert_eq!(
+            feedback.starts_with("Correct the result arguments"),
+            required,
+            "{feedback}"
+        );
+        assert!(feedback.contains("/results/unknown"), "{feedback}");
+        if choice {
+            request.tool("agsdl_submit_result", json!({"choice":"done"}));
+        } else if check {
             request.tool("agsdl_submit_result", json!({}));
         } else {
+            assert!(feedback.contains("No keys are allowed in results"));
+            assert!(request.body.get("tool_choice").is_none());
             send_text(request, "Done.");
         }
         completed(&finish(&host, &run).await);
@@ -98,6 +119,7 @@ async fn completion_check_corrects_then_accepts_the_new_submission() {
         .as_str()
         .unwrap();
     assert!(feedback.contains("missing file"), "{feedback}");
+    assert!(!feedback.contains("plain text") && !feedback.contains("Correct the result arguments"));
     correction.tool("write", json!({"path":"fixed","content":"ready"}));
     server.next().await.tool(
         "agsdl_submit_result",

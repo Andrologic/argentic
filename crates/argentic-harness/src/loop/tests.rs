@@ -11,6 +11,29 @@ use super::*;
 mod read_conflicts;
 mod read_cycle;
 
+#[test]
+fn optional_result_hints_are_bounded_and_do_not_close_open_schemas() {
+    let prompt = |results: Value| {
+        let tool = ToolDefinition {
+            name: SUBMIT_RESULT.into(),
+            description: String::new(),
+            parameters: json!({"properties":{"results":results}}),
+        };
+        optional_submission_prompt(&[tool], "details")
+    };
+    for results in [
+        json!({"properties":{}}),
+        json!({"additionalProperties":false,"properties":{},"patternProperties":{"x":{}}}),
+        json!({"additionalProperties":false,"properties":{("\n".repeat(150)): {}}}),
+    ] {
+        let guidance = prompt(results);
+        assert!(guidance.contains("plain text"));
+        assert!(!guidance.contains("keys") && guidance.ends_with("\n\ndetails"));
+    }
+    let escaped = prompt(json!({"additionalProperties":false,"properties":{"a\n\"":{}}}));
+    assert!(escaped.contains(r#"["a\n\""]"#));
+}
+
 struct RecordedRequest {
     messages: Vec<Message>,
     max_output: u32,

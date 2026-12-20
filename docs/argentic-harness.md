@@ -217,6 +217,14 @@ tentative compte dans `maxProviderRequests`.
 L’historique retenu a un plafond de 32 Mio, même si la compaction est désactivée.
 L’événement `argentic.contextCompaction` indique la réduction obtenue.
 
+Si le contrôleur rejette une soumission facultative, le retour de l’outil
+indique que le modèle peut répondre en texte libre ou corriger les arguments.
+Il recommande le texte en l’absence de données structurées. Pour un objet
+`results` fermé, il précise les clés admises, champs facultatifs compris,
+si la liste JSON tient dans 256 octets. Un choix de route ou un contrôle de
+fin peut imposer une soumission même sans clé de résultat. Le contrat AgSDL
+détermine si la soumission est obligatoire.
+
 Lorsqu’un tour se termine sans la soumission requise, Argentic demande au modèle
 d’appeler `agsdl_submit_result` et impose cet outil sur la requête de correction.
 `harnessSettings.forceSubmissionOnCorrection` vaut `true` par défaut.

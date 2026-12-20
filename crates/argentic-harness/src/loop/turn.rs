@@ -219,7 +219,7 @@ impl Instance<'_> {
             self.port
                 .assistant_message(turn, &response.text, self.cancel)
                 .await?;
-            let dispatched = self.dispatch(turn, work, response).await?;
+            let dispatched = self.dispatch(turn, work, definitions, response).await?;
             for hook in &self.harness.hooks {
                 hook.finish_turn(turn, self.cancel).await?;
             }
@@ -538,6 +538,7 @@ impl Instance<'_> {
         &mut self,
         turn: u32,
         work: &mut Work,
+        definitions: &[ToolDefinition],
         response: Response,
     ) -> Result<Dispatched, Failure> {
         let Response {
@@ -653,7 +654,9 @@ impl Instance<'_> {
                 }
                 Some(error) => {
                     self.correction_start = Some(response_index);
-                    let error = if invalid {
+                    let error = if invalid && !work.submission_required {
+                        super::optional_submission_prompt(definitions, &error)
+                    } else if invalid {
                         format!("Correct the result arguments and call {SUBMIT_RESULT} again.\n\n{error}")
                     } else {
                         error

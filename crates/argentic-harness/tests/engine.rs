@@ -78,13 +78,9 @@ fn fixture_with_settings(
     provider: Arc<dyn Provider>,
     settings: Settings,
 ) -> (tempfile::TempDir, Harness) {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("notes.txt"), "result is 42\n").unwrap();
-    let root = dir.path().canonicalize().unwrap();
-    let policy = ReadPolicy::compile(&root, None, Some(Preset::ReadOnly), None, &[]).unwrap();
-    let registry = Registry::new(
-        &[root],
-        policy,
+    fixture_with_schema(
+        provider,
+        settings,
         json!({
             "type": "object",
             "additionalProperties": false,
@@ -95,7 +91,18 @@ fn fixture_with_settings(
             }}
         }),
     )
-    .unwrap();
+}
+
+fn fixture_with_schema(
+    provider: Arc<dyn Provider>,
+    settings: Settings,
+    schema: Value,
+) -> (tempfile::TempDir, Harness) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("notes.txt"), "result is 42\n").unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let policy = ReadPolicy::compile(&root, None, Some(Preset::ReadOnly), None, &[]).unwrap();
+    let registry = Registry::new(&[root], policy, schema).unwrap();
     (dir, Harness::new(provider, Arc::new(registry), settings))
 }
 
@@ -475,9 +482,90 @@ async fn invalid_submission_is_corrected_in_the_same_instance() {
     let requests = requests.0.lock().unwrap();
     assert_eq!(requests[0][0], requests[1][0]);
     assert!(matches!(&requests[1][1], Message::Assistant { calls, .. } if calls[0].id == "bad"));
-    assert!(
-        matches!(&requests[1][2], Message::Tool { call_id, content } if call_id == "bad" && content.contains("/results/answer"))
-    );
+    assert!(matches!(&requests[1][2], Message::Tool { call_id, content }
+        if call_id == "bad" && content.contains("/results/answer")
+            && content.starts_with("Correct the result arguments and call agsdl_submit_result again.\n\n")
+            && !content.contains("plain text")));
+}
+
+#[tokio::test]
+async fn optional_submission_correction_offers_text_and_the_declared_result_keys() {
+    for structured in [false, true] {
+        let fields = if structured {
+            json!({"note":{"type":"string"}, "rating":{"type":"integer"}})
+        } else {
+            json!({})
+        };
+        let schema = json!({"type":"object", "additionalProperties": false, "properties":{
+            "results":{"type":"object", "properties":fields, "additionalProperties":false}
+        }});
+        let retry = if structured {
+            vec![
+                submit("good", json!({"note":"Done."})),
+                end(Finish::ToolCalls),
+            ]
+        } else {
+            vec![Chunk::Text("Done.".into()), end(Finish::Stop)]
+        };
+        let provider = scripted(vec![
+            vec![
+                submit("bad", json!({"extra":"invented"})),
+                end(Finish::ToolCalls),
+            ],
+            retry,
+        ]);
+        let (_dir, harness) = fixture_with_schema(Arc::new(provider), Settings::default(), schema);
+        let requests = Arc::new(Requests::default());
+        let (_, steer) = mpsc::channel(1);
+        let outcome = harness
+            .with_hook(requests.clone())
+            .run(work(false), &(), steer, CancellationToken::new())
+            .await
+            .outcome
+            .unwrap();
+        let requests = requests.0.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let Some(Message::Tool { call_id, content }) = requests[1].last() else {
+            panic!("expected the submission error in the next request");
+        };
+        assert_eq!(call_id, "bad");
+        let (guidance, diagnostic) = content.split_once("\n\n").unwrap();
+        assert!(
+            guidance.contains("plain text") && guidance.contains("agsdl_submit_result"),
+            "{content}"
+        );
+        assert!(!guidance.contains("extra"));
+        assert!(diagnostic.contains("extra"), "{content}");
+        if structured {
+            assert!(guidance.contains(r#"["note","rating"]"#), "{guidance}");
+            assert_eq!(outcome.submission.unwrap()["results"]["note"], "Done.");
+        } else {
+            assert!(
+                guidance.contains("No keys are allowed in results"),
+                "{guidance}"
+            );
+            assert!(outcome.submission.is_none());
+            assert_eq!(outcome.text, "Done.");
+        }
+    }
+}
+
+#[tokio::test]
+async fn optional_submission_rejections_exhaust_the_same_correction_budget() {
+    let turns = (0..3)
+        .map(|id| {
+            vec![
+                submit(&id.to_string(), json!({"answer": 0})),
+                end(Finish::ToolCalls),
+            ]
+        })
+        .collect();
+    let (_dir, harness) = fixture(turns, json!({}));
+    let (_, steer) = mpsc::channel(1);
+    let report = harness
+        .run(work(false), &(), steer, CancellationToken::new())
+        .await;
+    assert!(matches!(report.outcome, Err(Failure::OutputInvalid(_))));
 }
 
 struct PauseTool {

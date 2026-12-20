@@ -476,6 +476,13 @@ Read calls can run in parallel up to `maxParallelReads` when no reviewer is atta
 Replies retain the provider's call order. Mutations, shell calls and submissions
 are barriers. An accepted submission ends work.
 
+If the controller rejects an optional submission, the tool reply offers
+plain text or a corrected call. It recommends text when there is no structured
+result. For a closed `results` object, the reply includes all allowed keys
+when their JSON list fits in 256 bytes. `Work.submission_required` determines
+whether text can finish the work. A route choice or a completion check can
+require submission even when the schema declares no result keys.
+
 If `write`, `edit` or `apply_patch` fails, the harness skips the next
 submission in that model reply and every call after it. The model can
 inspect the resulting files and correct the problem or report the blocker

@@ -1710,6 +1710,34 @@ impl Instance<'_> {
     }
 }
 
+fn optional_submission_prompt(tools: &[ToolDefinition], details: &str) -> String {
+    const KEY_HINT_BYTES: usize = 256;
+    let mut prompt = format!(
+        "You can finish with a plain text reply. Prefer this when you have no structured results. Alternatively, correct the arguments and call {SUBMIT_RESULT} again."
+    );
+    // Enumerate only a closed set of names. The tool schema stays authoritative
+    // for open, dynamic or very large result objects.
+    let properties = tools
+        .iter()
+        .find(|tool| tool.name == SUBMIT_RESULT)
+        .map(|tool| &tool.parameters["properties"]["results"])
+        .filter(|schema| {
+            schema["additionalProperties"] == false && schema.get("patternProperties").is_none()
+        })
+        .and_then(|schema| schema["properties"].as_object());
+    if let Some(fields) = properties {
+        if fields.is_empty() {
+            prompt.push_str(" No keys are allowed in results.");
+        } else if fields.keys().map(String::len).sum::<usize>() <= KEY_HINT_BYTES {
+            let names = json!(fields.keys().collect::<Vec<_>>()).to_string();
+            if names.len() <= KEY_HINT_BYTES {
+                prompt.push_str(&format!(" The allowed keys in results are {names}."));
+            }
+        }
+    }
+    format!("{prompt}\n\n{details}")
+}
+
 fn missing_submission_prompt(tools: &[ToolDefinition], details: &str) -> String {
     let mut prompt = format!(
         "Your previous reply did not call the {SUBMIT_RESULT} tool. Use the tool interface to call {SUBMIT_RESULT} now. Follow its argument schema and leave the assistant text empty."
