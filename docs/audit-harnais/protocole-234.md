@@ -119,3 +119,23 @@ succès d’une relance justifiée après correction. Comparer les résultats
 et les coûts à `checking` et à la référence. Conserver les échecs du
 barème, y compris les blocages correctement signalés. Garder la priorité
 à la campagne réunie en cas de tension sur le plafond commun.
+
+## Canal du signal après une commande
+
+Malgré la reformulation, un essai `notices` réexécute le même contrôle
+après le reçu. Le harnais ajoute une consigne au nom de l’utilisateur
+alors que la commande vient de fournir son résultat. Séparer ces deux
+situations dans `publication`, sans modifier le prompt ni les droits.
+
+- Si une nouvelle commande publie des changements, placer l’information
+  sur les résultats antérieurs dans son propre en-tête, avant les flux.
+  Ne pas ajouter de tour utilisateur pour cette seule publication.
+- Préserver le rappel après une édition ultérieure et les protections
+  en cas d’erreur de publication. Maintenir les contrôles contractuels.
+
+Contrôler le canal et le statut sur les sondes puis comparer les données
+présentes et exclues aux deux graines sur les quatre modèles. Distinguer
+les essais où le signal a réellement été émis. Ces cas ont servi au
+diagnostic. Ne tirer aucune conclusion de généralisation d’une variation
+du nombre de relances. Ne plus reformuler le message sur ces données.
+Garder le plafond unique et réserver en priorité la série réunie.
