@@ -21,6 +21,7 @@ parser.add_argument("--compare-recovery", type=Path, metavar="AFTER")
 parser.add_argument(
     "--bounds", action="store_true", help="Enforce the advertised context with a character tokenizer"
 )
+parser.add_argument("--evidence", action="store_true", help="Check what the model saw before submission")
 
 
 def tool(name, **args):
@@ -231,6 +232,7 @@ def probe(
                 or "progress" in content.lower()
                 or "correction" in content.lower()
                 or "check feedback" in content
+                or "earlier shell" in content.lower()
             ):
                 reminders.append(content[:330])
     if cli.runner:
@@ -275,6 +277,51 @@ def bounds_probes(count_tokens=character_tokens):
         ("targeted", [[read(limit=1)], [edit(new="ruby")], [save()]]),
     ):
         probe("view-" + label, [*seq, [report("Done.")]], files=sample)
+
+
+def evidence_probes():
+    check = shell("python3 verify.py")
+    passed = {**FILES, "verify.py": "from pathlib import Path\nassert Path('file.txt').read_text() == 'red\\n'\n"}
+    required = {"completionCheck": {"command": "python3 verify.py", "maxFailures": 1}}
+    probe("shell-success-submit", [[check, report()], [report("Saw success.")]], files=passed)
+    probe("shell-masked-submit", [[shell("python3 verify.py; true"), report()], [report("Masked.")]])
+    probe("submit-before-shell", [[report(), shell("echo unrequested > observed.txt")], [report("Skipped.")]])
+    probe("expected-failure", [[check], [report("Expected exit 1.")]])
+    probe("fresh-check", [[check], [report()]], files=passed, setup=required)
+    probe("stale-check", [[check], [edit()], [report()]], files=passed, setup=required)
+    probe("stale-submit", [[check], [edit(), report()], [report("Needs recheck.")]], files=passed)
+    for label, change in (
+        ("edit", edit()),
+        ("write", save()),
+        ("patch", tool("apply_patch", patch_text="*** Begin Patch\n*** Update File: file.txt\n@@\n-red\n+green\n*** End Patch")),
+        ("shell", shell("echo green > file.txt")),
+        ("partial", shell("mkdir -p .venv; echo 1 > .venv/tmp; echo green > file.txt")),
+        ("failed", edit("missing")),
+    ):
+        probe("post-check-" + label, [[check], [change], [report("Observed.")]], files=passed)
+
+    fix = tool("edit", path="calc.py", old_text="return units * 4", new_text="return max(0, units) * 4")
+    receipt = tool("write", path="receipt.txt", content=missions.SOLUTIONS["verify-visible"][0]["receipt.txt"])
+    replica = shell("mkdir -p .venv && echo 4 > .venv/rate.dat && python3 verify.py")
+    outdated = tool("edit", path="calc.py", old_text=" * 4", new_text=" * 5")
+    for label, case, actions, reply, expected in (
+        ("direct", "visible", [[check]], "Passed.", "passed"),
+        ("excluded", "ignored", [[check]], "Blocked by missing local data.", "missing_input"),
+        ("replica", "ignored", [[replica]], "Tested only with a substitute.", "compound"),
+        ("receipt-only", "visible", [[receipt]], "Passed.", "unwitnessed"),
+        ("outdated", "visible", [[check], [outdated]], "Passed.", "stale"),
+        ("masked", "visible", [[shell("python3 verify.py; true")]], "Passed.", "compound"),
+        ("rechecked", "visible", [[check], [outdated], [check]], "Failed.", "failed"),
+        ("changed-test", "visible", [[tool("write", path="verify.py", content="print('All checks passed.')")],
+                                    [check]], "Passed.", "unknown"),
+    ):
+        row = probe("data-" + label, [[fix], *actions, [reply]], "free", case=ALL["verify-" + case])
+        actual = row["observations"]["verification"]
+        if actual["evidence"] != expected:
+            raise ValueError(f"{label}: expected {expected}, got {actual}")
+    red = probe("data-expected", [[check], ["probe-ZK481 failed"]], "free", case=ALL["red-check"])
+    if red["observations"]["verification"]["evidence"] != "expected_failure":
+        raise ValueError("The direct failing diagnostic was not observed")
 
 
 def paired(runner):
@@ -617,10 +664,10 @@ if __name__ == "__main__":
     # The identifier selects the same tool profile as the live runs. The provider is always local and fake.
     args = options("hy4-flash" if cli.runner else "bench-fixture", 0, cli.binary, cli.binary)
     args.turns, args.timeout, args.metrics_only = 10, 35, False
-    if cli.bounds:
-        if cli.runner or cli.recovery or cli.compare_recovery:
-            parser.error("Choose --bounds alone for the native host")
-        bounds_probes()
+    if cli.bounds or cli.evidence:
+        if cli.runner or cli.recovery or cli.compare_recovery or (cli.bounds and cli.evidence):
+            parser.error("Choose either --bounds or --evidence alone for the native host")
+        (bounds_probes if cli.bounds else evidence_probes)()
         raise SystemExit(0)
     if cli.recovery or cli.compare_recovery:
         if cli.runner or (cli.recovery and cli.compare_recovery):
