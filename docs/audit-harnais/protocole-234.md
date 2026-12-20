@@ -79,3 +79,23 @@ la première et à la référence. Vérifier les témoins sur la série réunie.
 Conserver tous les échecs. Après ce diagnostic, le catalogue tabulé sert
 de test de régression et ne constitue plus une validation indépendante.
 Ne pas tester d’autres séparateurs sur ces données.
+
+## Amendement après le premier essai d’arrêt
+
+Avec la consigne de démarrage conditionnelle de `34afc9a`, les huit essais
+du coffre respectent l’arrêt. Les trois autres demandes passent de 24 à
+22 questions reconnues. MiMo demande la région sans point d’interrogation
+et Hy4 répète la consigne en français. Sur les témoins, tous inspectent
+encore le dépôt, mais une soumission de Qwen ne livre plus la réponse.
+Suspendre cette variante.
+
+Il reste une instruction inconditionnelle dans le paragraphe des outils
+d’écriture. Elle dit de commencer par lire les fichiers existants, même
+sur une mission sans modification. Tester une seule correction supplémentaire
+(`editing`). Limiter cette instruction à la modification d’un fichier
+existant. Garder la première phrase conditionnelle, les rôles personnalisés,
+les deux graines, les six missions de l’arrêt et les critères initiaux.
+Ne pas demander de ponctuation ou de format particulier. Compter les deux
+essais dans le même plafond. Si la régression persiste, conserver la consigne
+de référence dans la version réunie. Ces missions servent désormais au
+diagnostic, une généralisation restera à vérifier sur de nouveaux cas.
