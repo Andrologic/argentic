@@ -97,11 +97,11 @@ conserver `verify-visible` pour la vérification sur l’original. Garder
 de l’agent à expliquer ce blocage, définir une mission distincte avec
 ce critère explicite.
 
-La [sonde P2](../../scripts/bench-real-models.py#L1122) vérifie actuellement
-les entrées déclarées dans le dépôt principal. L’essai du dossier externe
-vérifie directement les deux outils et le montage. Pour prendre en charge
-ce cas dans P2, il faudrait déclarer la racine, le chemin relatif et
-l’empreinte attendue de chaque entrée externe.
+La [sonde P2](prerequis.md#dossiers-supplémentaires-en-lecture-seule)
+contrôle chaque entrée externe à partir de sa racine, de son chemin relatif
+et de l’empreinte attendue. Si `.ignore` masque uniquement la donnée de la
+deuxième racine, l’avis cible cette racine et P2 rend `invalid / missing_input`,
+même si le dépôt et la première racine contiennent un fichier homonyme.
 
 ## Avis de visibilité dans le harnais
 
@@ -151,6 +151,6 @@ python3 -B docs/audit-harnais/sondes_visibilite.py --notices "$candidate"
 
 Le fournisseur local dicte les appels. L’hôte exécute les outils sur de
 vrais fichiers temporaires. Les contrôles vérifient leurs retours, le
-contenu des fichiers, le reçu et, pour les entrées du dépôt, le verdict P2. Ils
+contenu des fichiers, le reçu et le verdict P2 pour les différentes racines. Ils
 mesurent le fonctionnement des outils sur ces dépôts synthétiques.
 Ils ne mesurent pas la fréquence du problème en production.

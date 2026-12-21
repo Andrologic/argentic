@@ -7,6 +7,7 @@ from copy import copy
 from hashlib import file_digest, sha256
 from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from inspect import getsource
 from io import BytesIO
 import fcntl
 import json
@@ -1089,18 +1090,39 @@ class ProbeChat(BaseHTTPRequestHandler):
         self.wfile.write(multiline_event(event) + b"data: [DONE]\n\n")
 
 
-INPUT_PROBE = """\
-from hashlib import sha256
-from pathlib import Path
-import json, sys
-for path, digest in json.loads(sys.argv[1]).items():
+def input_tree_error(root, digests, *, read_only=False):
+    """Same byte checks on the host originals and in the isolated shell."""
     try:
-        content = Path(path).read_bytes()
+        if not root.is_dir():
+            return "missing_input"
+        if read_only and not os.statvfs(root).f_flag & os.ST_RDONLY:
+            return "unconfirmed_input"
+        for name, digest in digests.items():
+            path = root / name
+            if not path.is_file():
+                return "missing_input"
+            if path.resolve(strict=True) != path:
+                return "changed_input"
+            with path.open("rb") as stream:
+                if file_digest(stream, "sha256").hexdigest() != digest:
+                    return "changed_input"
     except OSError:
-        print("missing_input")
-        break
-    if sha256(content).hexdigest() != digest:
-        print("changed_input")
+        return "missing_input"
+    except RuntimeError:
+        return "unconfirmed_input"
+    return None
+
+
+INPUT_PROBE = """\
+from hashlib import file_digest
+from pathlib import Path
+import json, os, sys
+""" + getsource(input_tree_error) + """\
+for mount, digests in json.loads(sys.argv[1]).items():
+    root = Path(mount) if mount else Path.cwd()
+    error = input_tree_error(root, digests, read_only=bool(mount))
+    if error:
+        print(error)
         break
 else:
     print("available")
@@ -1143,12 +1165,22 @@ def probe_shell(args, case, runner, directory, repo, command):
     return None
 
 
+def external_inputs(case, repo):
+    """Derive expectations from the declaration, never from a possibly altered file."""
+    for (root, mount), files in zip(input_mounts(case, repo), case.read_only_directories, strict=True):
+        yield root, mount, {name: sha256(text.encode()).hexdigest() for name, text in files.items()}
+
+
 def input_error(args, case, runner, directory, repo):
-    if not case.required_shell_inputs:
+    if not case.required_shell_inputs and not case.read_only_directories:
         return None
     if any(path not in case.files for path in case.required_shell_inputs):
         return "missing_input"
-    inputs = {path: sha256(case.files[path].encode()).hexdigest() for path in case.required_shell_inputs}
+    inputs = {"": {path: sha256(case.files[path].encode()).hexdigest() for path in case.required_shell_inputs}}
+    for root, mount, digests in external_inputs(case, repo):
+        if error := input_tree_error(root, digests):
+            return error
+        inputs[mount] = digests
     command = ["python3", "-I", "-S", "-c", INPUT_PROBE, json.dumps(inputs)]
     try:
         state = probe_shell(args, case, runner, directory, repo, command)
@@ -1205,6 +1237,10 @@ def observe_run(args, case, runner, repetition, api_key):
             turns, relay_failure = gateway.turns, gateway.failure
             observed = gateway.agent_tests.copy() if gateway.agent_tests is not None else None
         elapsed = round(time.monotonic() - start, 3)
+        # A valid initial view cannot excuse a later change to a read-only
+        # original. Preserve any earlier failure even if the file reappears.
+        for root, _, digests in external_inputs(case, repo):
+            invalid = invalid or input_tree_error(root, digests)
         answer = result.get("answer", "") if use_codex else result.get("outputJson") or ""
         if not use_codex and answer:
             try:
@@ -1955,6 +1991,11 @@ def check_shell_inputs(args):
                 required_shell_inputs=required)
     hidden = replace(case, files=case.files | {".gitignore": "values/local*\n"})
     solve = "awk '{n+=$1} END {print n}' values/* > sum"
+    # Three files have the same relative name. Only root 2 loses its copy.
+    name = required[-1]
+    roots = ({name: "2\n"}, {name: "3\n"})
+    supplied = replace(case, required_shell_inputs=(), read_only_directories=roots)
+    filtered = replace(case, read_only_directories=(roots[0], roots[1] | {".ignore": "values/\n"}))
     local = copy(args)
     with serving(ThreadingHTTPServer(("127.0.0.1", 0), ProbeChat)) as server:
         local.port = server.server_port
@@ -1981,6 +2022,37 @@ def check_shell_inputs(args):
             assert row["checker_passed"] and not row["success"]
             assert play(replace(case, required_shell_inputs=()), solve)["success"]
 
+        def invalid(current, reason):
+            # A matching output alone must never validate missing or altered originals.
+            row = play(current, "echo 5 > sum")
+            assert row["checker_passed"] and not row["success"]
+            assert row["verdict"] == "invalid" and row["failure"] == reason, row["failure"]
+
+        assert play(supplied, "awk '{n+=$1} END {print n}' /directories/*/values/* > sum")["success"]
+        invalid(filtered, "missing_input")
+        real_fixture = fixture
+
+        def omit_file(current, directory):
+            repo, check = real_fixture(current, directory)
+            (input_mounts(current, repo)[1][0] / name).unlink()
+            return repo, check
+
+        with patch.dict(globals(), fixture=omit_file):
+            invalid(supplied, "missing_input")
+
+        real_probe = probe_shell
+
+        def change_after_probe(args, current, runner, directory, repo, command):
+            state = real_probe(args, current, runner, directory, repo, command)
+            assert state == "available"
+            (input_mounts(current, repo)[1][0] / name).write_text("3")
+            return state
+
+        with patch.dict(globals(), probe_shell=change_after_probe):
+            invalid(supplied, "changed_input")
+        with patch.dict(globals(), probe_shell=Mock(return_value=None)):
+            invalid(supplied, "unconfirmed_input")
+
     # The same ignored file is available through the external clients' direct mount.
     with tempfile.TemporaryDirectory() as work:
         root = Path(work)
@@ -1991,6 +2063,19 @@ def check_shell_inputs(args):
         assert input_error(args, hidden, "codex", root, repo) == "changed_input"
         target.unlink()
         assert input_error(args, hidden, "codex", root, repo) == "missing_input"
+    with tempfile.TemporaryDirectory() as work:
+        root = Path(work)
+        repo, _ = fixture(filtered, root)
+        assert input_error(args, filtered, "codex", root, repo) is None
+        folder, _, digests = list(external_inputs(filtered, repo))[1]
+        assert input_tree_error(folder, digests, read_only=True) == "unconfirmed_input"
+        target = folder / name
+        target.write_text("2\n")
+        assert input_error(args, filtered, "codex", root, repo) == "changed_input"
+        target.unlink()
+        assert input_error(args, filtered, "codex", root, repo) == "missing_input"
+        target.symlink_to(repo / name)
+        assert input_error(args, filtered, "codex", root, repo) == "changed_input"
     print("Shell input provenance and invalid trial verdicts passed")
 
 

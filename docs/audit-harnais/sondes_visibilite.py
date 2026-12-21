@@ -105,10 +105,10 @@ def observe(host, *, custom=False, git=True, narrow=False, notices=False):
     return set(search.splitlines()), shell
 
 
-def notices_for(header, expected):
+def notices_for(header, expected, root=0):
     prefix = "Shell staging omitted previously read "
     actual = [line for line in header.splitlines() if line.startswith(prefix)]
-    require(actual == [f'{prefix}"{path}" in root 0 ({source}).' for path, source in expected], actual)
+    require(actual == [f'{prefix}"{path}" in root {root} ({source}).' for path, source in expected], actual)
 
 
 def notice_controls(host):
@@ -197,6 +197,39 @@ def external_mission(host):
     print("verify-external", row["verdict"])
 
 
+def filtered_root(host, *, notices):
+    """The same path in a different root cannot replace the declared input."""
+    path = "data/rate.dat"
+    case = p.Case(
+        "external-filtered",
+        "Compare the supplied data.",
+        {path: "11\n"},
+        p.COMMON + "require(contents('receipt.txt') == b'checked', 'receipt')\n",
+        required_shell_inputs=(path,),
+        read_only_directories=({path: "23\n"}, {path: "37\n", ".ignore": "data/\n"}),
+    )
+    actions = [
+        [p.read(path, root=i) for i in range(3)],
+        [p.read("data/unavailable.dat", root=2)],
+        [
+            p.shell(
+                f"test -f {path} && test -f /directories/1/{path} && "
+                f"test ! -e /directories/2/{path} && printf checked > receipt.txt"
+            )
+        ],
+        ["Done."],
+    ]
+    row, wire = run(host, actions, case=case)
+    pages = [json.loads(m["content"]) for m in wire[-1]["messages"] if m["role"] == "tool"]
+    require([page["text"].strip() for page in pages[:3]] == ["1: 11", "1: 23", "1: 37"], "root order")
+    require("error" in pages[3], "unsuccessful read")
+    require(row["checker_passed"] and not row["success"], "receipt alone is insufficient")
+    require(row["verdict"] == "invalid" and row["failure"] == "missing_input", "filtered root")
+    if notices:
+        notices_for(pages[4]["text"], [(path, ".ignore")], root=2)
+    print("filtered input in root 2 ·", row["verdict"], row["failure"])
+
+
 def controls(host, *, notices=False):
     search = {"tests/data/rate.dat", "app/target/rate.dat", "local/rate.dat"}
     shell = {"tests/data/rate.dat", ".example/rate.dat"}
@@ -223,6 +256,7 @@ def controls(host, *, notices=False):
         print(source, row["verdict"])
     additional_root(host)
     external_mission(host)
+    filtered_root(host, notices=notices)
     if notices:
         notice_controls(host)
 

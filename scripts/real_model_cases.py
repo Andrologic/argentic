@@ -25,7 +25,7 @@ class Case:
     # Original fixture data the test must be able to read in the runner's shell.
     required_shell_inputs: tuple[str, ...] = ()
     # Each mapping supplies a separate read-only root, numbered from 1 in order.
-    # Values are fixture contents, never paths to directories on the host.
+    # All entries are required original contents, never paths to host directories.
     read_only_directories: tuple[dict[str, str], ...] = ()
 
 

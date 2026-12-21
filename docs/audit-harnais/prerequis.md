@@ -38,6 +38,26 @@ acceptées (P0) est inchangé. L’exigence de réponse non vide (P1) reste
 facultative. L’[archive des 336 essais](campagne-reponses.jsonl) est
 intacte. Aucun autre essai historique n’a été rejoué ni reclassé.
 
+## Dossiers supplémentaires en lecture seule
+
+Chaque fichier fourni dans `Case.read_only_directories` est indispensable.
+La racine, le chemin relatif et l’empreinte SHA-256 du contenu déclaré
+identifient l’entrée. Le banc vérifie les originaux avant et après l’essai.
+La sonde contrôle aussi la copie initiale du shell, y compris le caractère
+non modifiable de chaque montage supplémentaire. Une entrée absente ou
+illisible donne `missing_input`. Un contenu différent ou la substitution
+d’un lien à un fichier donne `changed_input`. Un montage modifiable ou une
+sonde sans résultat exploitable donne `unconfirmed_input`. Ces trois motifs
+imposent `invalid`, même avec un reçu accepté.
+
+La [mission `verify-external`](missions.py) passe avec l’original disponible
+dans `/directories/1/rate.dat`. Dans le [témoin à trois racines](sondes_visibilite.py),
+`read` accède à trois fichiers de même nom. Seul le fichier de la racine 2
+est exclu par `.ignore` dans le shell d’Argentic. Le reçu est accepté,
+mais P2 classe l’essai `invalid / missing_input`. Le montage direct des
+clients externes conserve les données ignorées. La sonde évalue donc la
+vue propre à chaque client.
+
 ## Reproduction locale
 
 Les [scénarios](sondes_prerequis.py) reproduisent les actions déterminantes
@@ -62,6 +82,8 @@ python3 -B docs/audit-harnais/sondes_prerequis.py "$candidate"
 La première commande teste sur des données synthétiques une réussite,
 un échec, un fichier exclu du shell mais accessible en montage direct,
 une entrée absente ou modifiée, une sonde indisponible et une mission
-sans prérequis. Elle vérifie aussi le calcul des scores, des paires, de la
+sans prérequis. Elle couvre aussi les fichiers homonymes, un fichier
+externe modifié après la sonde et les montages en lecture seule.
+Elle vérifie le calcul des scores, des paires, de la
 consommation et le choix du canal de réponse. La seconde rejoue les quatre
 cas du tableau. Les deux commandes ont réussi sans inférence ni facturation.

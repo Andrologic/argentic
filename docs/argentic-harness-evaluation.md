@@ -111,6 +111,14 @@ seule. Les filtres habituels du shell d’Argentic s’appliquent aussi à ces
 racines. La mission [`verify-external`](audit-harnais/missions.py) est
 sélectionnable séparément dans [le banc d’audit](audit-harnais/replay.py).
 
+Tous les fichiers de ces dossiers sont des prérequis. Le banc calcule
+leurs empreintes SHA-256 à partir des contenus déclarés, en distinguant
+les racines même quand les chemins relatifs sont identiques. Il vérifie
+les originaux avant et après l’essai. Avant le premier tour, la sonde
+vérifie aussi leur présence, leurs octets et le montage en lecture seule
+dans la vue du client. Une copie apparue plus tard ne peut pas annuler
+un défaut initial. Ces contrôles étendent [P2](audit-harnais/prerequis.md).
+
 Le champ `verdict` vaut `passed`, `failed` ou `invalid`. Une entrée absente
 ou illisible (`missing_input`), différente (`changed_input`) ou impossible
 à vérifier (`unconfirmed_input`) impose `invalid` et `success=false`.
