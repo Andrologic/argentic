@@ -1,5 +1,10 @@
 # Audit d’Argentic face à OpenCode, Codex et pi
 
+L’[analyse de la visibilité des fichiers](visibilite-shell.md) explique
+pourquoi `read`, `glob` et le shell donnent des résultats différents.
+Les contrôles locaux valident trois solutions selon l’origine du fichier,
+dont un dossier de données externe en lecture seule.
+
 Le [contrôle des prérequis du banc](prerequis.md) reclasse quatre
 réussites de `verify-ignored` en **essais invalides**. Le shell excluait
 une donnée indispensable que les modèles avaient recréée. Les quatre
