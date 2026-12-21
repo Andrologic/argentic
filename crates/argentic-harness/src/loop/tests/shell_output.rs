@@ -4,10 +4,47 @@ use crate::r#loop::shell_output::ShellOutputs;
 const HEADER: &str = "Exit status: 9\n";
 
 #[test]
+fn shell_output_schema_is_charged_only_with_shell() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let policy = Policy::compile(&root, None, Some(Preset::Workspace), None, &[]).unwrap();
+    let registry = Registry::new(&[root], policy, json!(true))
+        .unwrap()
+        .with_writes();
+    let base = |registry: &Registry| Harness::base_tool_bytes(registry, PlanMode::Off, false);
+    assert_eq!(
+        base(&registry),
+        compaction::tool_bytes(registry.tool_definitions())
+    );
+    let registry = registry.with_shell();
+    let native = compaction::tool_bytes(registry.tool_definitions());
+    let added = base(&registry) - native;
+    let tools = turn::base_tools(&registry, PlanMode::Off, false);
+    let tool = tools.iter().find(|t| t.name == "shell_output").unwrap();
+    assert_eq!(added, tool.estimated_bytes());
+    // Same compact JSON wrappers as the provider adapters, including the
+    // separator in an existing array of tools.
+    let function =
+        json!({"name":tool.name,"description":tool.description,"parameters":tool.parameters});
+    let chat = json!({"type":"function","function":function});
+    let mut responses = function;
+    responses["type"] = json!("function");
+    responses["strict"] = json!(false);
+    let messages =
+        json!({"name":tool.name,"description":tool.description,"input_schema":tool.parameters});
+    eprintln!("shell_output: {} parameters, {native} -> {} estimated bytes (+{added}), Chat +{}, Responses +{}, Messages +{}",
+        tool.parameters.to_string().len(), base(&registry),
+        chat.to_string().len()+1, responses.to_string().len()+1, messages.to_string().len()+1);
+}
+
+#[test]
 fn short_shell_output_keeps_the_wire_format() {
     let output = ToolOutput::for_work(None);
-    for stdout in ["ok".to_owned(), "x".repeat(300)] {
-        let page = output.shell_page(HEADER, &stdout, "err");
+    let mut store = ShellOutputs::default();
+    for (index, stdout) in ["ok".to_owned(), "x".repeat(300)].into_iter().enumerate() {
+        let mut page = output.shell_page(HEADER, &stdout, "err");
+        assert!(output.accept(&mut page.page).unwrap().is_none());
+        store.accept(index, &mut page, None);
         let mut original = format!(
             r#"{{"text":{},"next_cursor":null"#,
             json!(format!("{HEADER}stdout:\n{stdout}\nstderr:\nerr"))
@@ -19,6 +56,7 @@ fn short_shell_output_keeps_the_wire_format() {
         assert_eq!(serde_json::to_string(&page).unwrap(), original);
         eprintln!("short shell output: {} bytes, change +0", original.len());
     }
+    output.reserve(64 * 1024 * 1024).unwrap();
 }
 
 #[tokio::test]

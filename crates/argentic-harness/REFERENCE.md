@@ -316,9 +316,9 @@ history with previews of up to 4 KiB each. Native pages and errors keep
 valid JSON, a marked gap between the beginning and end, and their metadata
 when it fits. For resource errors, a short summary keeps the diagnostic
 and code ahead of the optional resource settings. A retained `next_cursor`
-continues after the original page. To revisit omitted lines, request a
-smaller range with `offset` and `limit`. Both count lines, so neither
-can select the middle of a single oversized line.
+continues after the original page. To revisit omitted file lines, request a
+smaller range with `read` using `offset` and `limit`. Both count lines.
+For shell results, `shell_output` can select text inside a single long line.
 For a batch of parallel reads, Argentic tries successively smaller previews
 down to 512 bytes before removing a complete exchange. It drops the oldest
 eligible exchanges first and inserts an omission notice. The original tool
@@ -1167,7 +1167,8 @@ A preview contains up to 2,000 lines and 50 KiB of UTF-8 text. Use its
 page also saves the complete bounded output to a temporary file. The
 `RunReport` keeps that file available to the host for as long as it owns
 the artifact. Argentic reserves space before writing each file. A work and
-its delegated agents share a 64 MiB budget for these files. If `read`, `list`,
+its delegated agents share a 64 MiB budget for these files and the shell
+captures saved during history compaction. If `read`, `list`,
 `glob` or `grep` cannot save the first page's overflow artifact, the page
 reports the storage failure and you can still continue with the cursor.
 One-shot responses keep their preview with a note when the full output cannot
@@ -1190,6 +1191,30 @@ the same labels as the renderer. Older pages without offsets and very
 short summary inputs use one preview for the whole result. The artifact
 holds the screened capture, including any gap markers. A `completionCheck`
 keeps its separate prefix and combined-output rules.
+
+When a shell result is first shortened, the harness exposes an opaque
+`output_id` for `shell_output`. An initial preview reuses the existing
+artifact. A complete result costs no extra storage until compaction first
+shortens or replaces it. At that point the loop saves its screened text in
+memory under the same byte budget. If storage fails, the result reports the
+loss. A process capture that already lost bytes sets `capture_limited` to
+`true`. Those bytes cannot be recovered.
+
+Call `shell_output` with that ID and a `stream` of `stdout`, `stderr` or
+`header`. The optional `offset` is a zero-based UTF-8 byte position within
+that screened stream. The optional `find` selects the first literal match
+(1–256 UTF-8 bytes) at or after that position. Each reply returns up to
+512 bytes of `text`, subject to the turn's shared read budget. For the next
+slice, pass `next_offset` as `offset` and omit `find`. A null `next_offset`
+means the end of the stream.
+
+History previews preserve the ID. Summaries and omission notices list up to
+eight IDs, newest first. Follow `previous_output_id` in an excerpt to reach
+older captures from the same group. Only the originating work can resolve
+these IDs. Its index and in-memory captures expire when it ends, even if a
+later work receives the same conversation or the host keeps the report.
+The tool reads saved output without executing commands or accessing the
+current workspace.
 
 ## Mapping to AgentExecutor030
 

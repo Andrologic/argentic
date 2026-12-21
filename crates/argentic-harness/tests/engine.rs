@@ -24,6 +24,8 @@ use tokio_util::sync::CancellationToken;
 
 #[path = "engine/guidance.rs"]
 mod guidance;
+#[path = "engine/shell_output.rs"]
+mod shell_output;
 
 fn call(id: &str, name: &str, arguments: Value) -> Chunk {
     Chunk::ToolCall(ToolCall {
