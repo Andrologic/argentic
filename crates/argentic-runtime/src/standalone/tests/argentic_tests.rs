@@ -18,6 +18,8 @@ mod linux_mcp_stdio;
 #[path = "argentic_completion.rs"]
 mod completion;
 mod delegation;
+#[path = "argentic_response.rs"]
+mod response;
 
 fn opt_in() -> BTreeSet<String> {
     BTreeSet::from(["argentic".into()])
@@ -659,6 +661,15 @@ async fn stop_joins_the_stream_and_records_replayable_physical_end() {
         .unwrap();
         let state = finish(&host, &run).await;
         assert_eq!(state["verdict"], "cancelled", "{state}");
+        assert_eq!(
+            host.read_argentic_response(
+                &id.system_start_id,
+                state["activations"][0]["id"].as_str().unwrap(),
+            )
+            .await
+            .unwrap(),
+            None
+        );
         let physical: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM engine_flow030_events WHERE
                 json_extract(event_json,'$.kind.PhysicalEnded.evidence.descendants_joined')=1

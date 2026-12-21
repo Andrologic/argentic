@@ -1,0 +1,261 @@
+use super::*;
+
+fn free_document() -> Value {
+    let mut doc = document();
+    doc["agents"]["worker"]
+        .as_object_mut()
+        .unwrap()
+        .remove("results");
+    doc
+}
+
+pub(super) fn with_text(request: Request, text: &str, tool: &str, arguments: Value) {
+    let message = json!({"choices":[{"index":0,"delta":{"content":text}}]});
+    let tool = Request::tool_response(tool, arguments);
+    request.send(
+        StatusCode::OK,
+        format!("data: {message}\n\n{tool}"),
+        "text/event-stream",
+    );
+}
+
+fn activation(state: &Value, index: usize) -> &str {
+    state["activations"][index]["id"].as_str().unwrap()
+}
+
+#[tokio::test]
+async fn separate_turns_and_activations_survive_reopen() {
+    let mut server = Server::start().await;
+    let mut doc = free_document();
+    let steps = &mut doc["flow"]["steps"];
+    steps["second"] = steps["read"].clone();
+    steps["read"]["next"] = json!("second");
+    let f = Fixture::new(&doc.to_string());
+    std::fs::write(f.workspace.join("memo.txt"), "coast-37").unwrap();
+    let host = open(&f, false)
+        .await
+        .with_argentic(server.config(None))
+        .unwrap();
+    let run = start(&host).await;
+    with_text(
+        server.next().await,
+        "Je vérifie.",
+        "read",
+        json!({"path":"memo.txt"}),
+    );
+    send_text(server.next().await, "coast-37");
+    with_text(server.next().await, "0", "agsdl_submit_result", json!({}));
+    let state = finish(&host, &run).await;
+    assert_eq!(completed(&state)["text"], "Je vérifie.\ncoast-37");
+    let system = &run.receipt.identity.system_start_id;
+    let first = host
+        .read_argentic_response(system, activation(&state, 0))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.text.as_deref(), Some("coast-37"));
+    assert_eq!(first.finished_by, ArgenticFinish::TurnEnded);
+    assert!(first.results.is_empty());
+    close(&host).await;
+    let host = f.open().await.unwrap();
+    assert_eq!(
+        host.read_argentic_response(system, activation(&state, 0))
+            .await
+            .unwrap(),
+        Some(first)
+    );
+    let second = host
+        .read_argentic_response(system, activation(&state, 1))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(second.text.as_deref(), Some("0"));
+    assert_eq!(second.finished_by, ArgenticFinish::Submit);
+    assert_eq!(
+        host.read_argentic_response(system, "unknown")
+            .await
+            .unwrap_err()
+            .code,
+        "CORRELATION"
+    );
+    assert_eq!(
+        host.read_argentic_response("unknown", activation(&state, 0))
+            .await
+            .unwrap_err()
+            .code,
+        "CORRELATION"
+    );
+    close(&host).await;
+
+    std::fs::write(&f.source, free_document().to_string()).unwrap();
+    let host = f.open().await.unwrap();
+    assert_eq!(
+        host.read_argentic_response(system, activation(&state, 0))
+            .await
+            .unwrap_err()
+            .code,
+        "CORRELATION"
+    );
+    close(&host).await;
+}
+
+#[tokio::test]
+async fn rejected_text_never_fills_a_silent_or_report_only_submission() {
+    for report in [true, false] {
+        let mut server = Server::start().await;
+        let mut doc = free_document();
+        let worker = &mut doc["agents"]["worker"];
+        worker["maxCorrections"] = json!(1);
+        if report {
+            worker["results"] = json!({"report":{"required":true,"mediaType":"text/plain"}});
+            worker["harnessSettings"]["requiredResponse"] = json!("results.report");
+        }
+        let f = Fixture::new(&doc.to_string());
+        let host = open(&f, false)
+            .await
+            .with_argentic(server.config(None))
+            .unwrap();
+        let run = start(&host).await;
+        with_text(
+            server.next().await,
+            "Rejected",
+            "agsdl_submit_result",
+            json!({"results":{"unknown":true}}),
+        );
+        let results = if report {
+            json!({"report":"0"})
+        } else {
+            json!({})
+        };
+        server
+            .next()
+            .await
+            .tool("agsdl_submit_result", json!({"results":results}));
+        let state = finish(&host, &run).await;
+        assert_eq!(
+            completed(&state),
+            json!({"text":"Rejected","results":results})
+        );
+        let system = &run.receipt.identity.system_start_id;
+        let id = activation(&state, 0);
+        let response = host
+            .read_argentic_response(system, id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.finished_by, ArgenticFinish::Submit);
+        assert_eq!(response.text, None);
+        if report {
+            assert_eq!(response.results["report"].as_str(), r#""0""#);
+        } else {
+            assert!(response.results.is_empty());
+        }
+
+        // A missing physical receipt must never look like the valid silence above.
+        sqlx::query("UPDATE engine_flow030_work_state SET state_json=json_remove(state_json,'$.events[#-1]')")
+            .execute(&host.pool).await.unwrap();
+        assert_eq!(
+            host.read_argentic_response(system, id)
+                .await
+                .unwrap_err()
+                .code,
+            "ARGENTIC_RESPONSE_INCOMPLETE"
+        );
+        close(&host).await;
+    }
+}
+
+#[tokio::test]
+async fn required_text_correction_keeps_both_channels_and_checks_policy() {
+    let mut server = Server::start().await;
+    let mut doc = document();
+    doc["agents"]["worker"]["harnessSettings"]["requiredResponse"] = json!("text");
+    doc["agents"]["worker"]["results"]["count"] =
+        json!({"required":false,"schema":{"type":"number"}});
+    doc["agents"]["worker"]["maxCorrections"] = json!(1);
+    let mut f = Fixture::new(&doc.to_string());
+    let host = open(&f, false)
+        .await
+        .with_argentic(server.config(None))
+        .unwrap();
+    let run = start(&host).await;
+    submit_done(server.next().await);
+    with_text(
+        server.next().await,
+        " 0\n",
+        "agsdl_submit_result",
+        json!({"results":{"report":{"body":"corrected"},"count":0}}),
+    );
+    let state = finish(&host, &run).await;
+    let system = &run.receipt.identity.system_start_id;
+    let id = activation(&state, 0);
+    let response = host
+        .read_argentic_response(system, id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.finished_by, ArgenticFinish::Submit);
+    assert_eq!(response.text.as_deref(), Some(" 0\n"));
+    assert_eq!(response.results["count"].as_str(), "0");
+    assert_eq!(
+        response.results["report"].as_str(),
+        r#"{"body":"corrected"}"#
+    );
+    close(&host).await;
+
+    let policy = std::fs::read_to_string(&f.policy)
+        .unwrap()
+        .replace("workspace", "read-only");
+    std::fs::write(&f.policy, &policy).unwrap();
+    f.digest = digest(policy.as_bytes());
+    let host = f.open().await.unwrap();
+    assert_eq!(
+        host.read_argentic_response(system, id)
+            .await
+            .unwrap_err()
+            .code,
+        "CAPTURE_CHANGED"
+    );
+    close(&host).await;
+}
+
+#[tokio::test]
+async fn failed_and_foreign_work_cannot_supply_a_response() {
+    let mut server = Server::start().await;
+    let mut doc = document();
+    doc["agents"]["worker"]["maxCorrections"] = json!(0);
+    let f = Fixture::new(&doc.to_string());
+    let host = open(&f, false)
+        .await
+        .with_argentic(server.config(None))
+        .unwrap();
+    let run = start(&host).await;
+    submit_done(server.next().await);
+    let first = finish(&host, &run).await;
+    completed(&first);
+
+    let mut next = entry().unwrap();
+    next.delivery_id = "another-entry".into();
+    let failed = host
+        .start_with_harnesses("another-start".into(), Some(next), &opt_in())
+        .await
+        .unwrap();
+    send_text(server.next().await, "No report");
+    let state = finish(&host, &failed).await;
+    assert_eq!(state["activations"][0]["result"]["kind"], "failed");
+    let system = &failed.receipt.identity.system_start_id;
+    assert_eq!(
+        host.read_argentic_response(system, activation(&state, 0))
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        host.read_argentic_response(system, activation(&first, 0))
+            .await
+            .unwrap_err()
+            .code,
+        "CORRELATION"
+    );
+    close(&host).await;
+}

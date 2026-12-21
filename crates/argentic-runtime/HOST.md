@@ -124,6 +124,7 @@ receipt IDs, revisions and cursors as opaque.
 | `active_runs`, `shutdown_started` | No arguments | Run IDs that need shutdown consent or whether admission has closed |
 | `shutdown`, `drain_on_disconnect`, `close` | An approved run-ID list for shutdown. Disconnect drainage uses the caller's prior consent. | Completion or failure |
 | `read_argentic_session_checkpoint`, `read_argentic_publication_summary` | Run and activation IDs | Optional eligible checkpoint or publication summary |
+| `read_argentic_response` | Run and activation IDs | Accepted turn's text, finish mode and named results for Argentic |
 | `read_argentic_publication_intents`, `read_agent_mcp_http_intents` | Run ID | Unsettled publication or HTTP intent records |
 | `with_max_in_flight_starts`, `with_max_active_runs`, `with_max_active_work_per_run`, `with_delivery_backlog_limits` | Positive admission, work or backlog limits | Configured host |
 | `with_harnesses`, `with_argentic`, `with_codex_auth_file` | Harness registry, Argentic configuration or native auth-file path | Configured host |
@@ -159,6 +160,37 @@ typed content, state and clock behind the `flowJson` wire field. Preserve
 authored bytes when retrying an operation. Rust
 callers can use `JsonText::fragment()` for exact inspection without decoding
 numbers to floating point.
+
+### Reading the accepted Argentic response
+
+Use the Start receipt's `identity.system_start_id` and the activation ID from
+the run projection. The same IDs work after reopening the database with
+the same source, workspace and approved policy. No provider or session
+checkpoint is required for this read. Treat the response as private data.
+
+```rust
+if let Some(response) = host.read_argentic_response(&system_id, &activation_id).await? {
+    let text = response.text.as_deref();
+    let report = response.results.get("report").map(|value| value.as_str());
+    let mode = response.finished_by;
+}
+```
+
+`ArgenticFinish::TurnEnded` records a free turn end. `ArgenticFinish::Submit`
+records a submission, including one accepted after a completion check.
+Each result retains its JSON encoding. A string report containing `0` has
+the JSON bytes `"0"`. A submission can include both text and results.
+The host leaves `requiredResponse` optional and preserves AgSDL's cumulative
+`outputJson.text`. For example, after a progress message followed by
+`coast-37`, only `coast-37` appears in `response.text`.
+
+A silent success returns `Some` with `text: None`, even if earlier turns
+contained text. An activation without a successful result, including a
+cancelled one, returns `Ok(None)`. Unknown IDs and other harnesses are
+rejected. The host verifies the flow and work journals for the entire run
+in one SQLite snapshot. This costs more as the run grows. Missing or
+inconsistent evidence can invalidate the read even for another activation
+in the same run (`ARGENTIC_RESPONSE_INCOMPLETE`). No effect is executed.
 
 ### Embedding with application-owned storage
 

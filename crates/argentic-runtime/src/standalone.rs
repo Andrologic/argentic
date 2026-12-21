@@ -80,6 +80,9 @@ pub struct AgentMcpHttpIntent {
     pub attempt_id: String,
 }
 
+mod response;
+pub use response::{ArgenticFinish, ArgenticResponse};
+
 mod recovery;
 #[cfg(windows)]
 pub(crate) mod windows_storage;
