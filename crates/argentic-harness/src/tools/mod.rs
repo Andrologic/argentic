@@ -29,7 +29,10 @@ mod output;
 mod read_versions_tests;
 mod resource;
 mod submission;
-pub(crate) use output::{shell::StreamOffsets, ModelPage, PublicationReportStore};
+pub(crate) use output::{
+    shell::{ShellCapture, StreamOffsets},
+    ModelPage, PublicationReportStore,
+};
 pub use output::{
     OverflowFile, Page, PublicationFailure, PublicationFailures, PublicationSummary, ToolOutput,
 };

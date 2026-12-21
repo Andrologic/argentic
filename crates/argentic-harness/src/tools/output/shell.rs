@@ -18,6 +18,12 @@ pub(in crate::tools) fn shell_text(header: &str, stdout: &str, stderr: &str) -> 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct StreamOffsets(usize, usize);
 
+#[derive(Debug)]
+pub(crate) enum ShellCapture {
+    Complete(StreamOffsets),
+    Truncated(StreamOffsets, usize),
+}
+
 impl StreamOffsets {
     fn new(header: &str, stdout: &str) -> Self {
         let out = header.len() + STDOUT.len();
@@ -75,12 +81,15 @@ impl ToolOutput {
         // can also occur in command output, so never parse the rendered result.
         let parts = [header, stdout, stderr].map(|text| self.screen_text(text));
         let full = shell_text(&parts[0], &parts[1], &parts[2]);
+        let offsets = StreamOffsets::new(&parts[0], &parts[1]);
         if preview_end(&full, MAX_LINES, MAX_BYTES) == full.len() {
-            return StreamOffsets::new(&parts[0], &parts[1]).page(Page {
+            let mut result = offsets.page(Page {
                 text: full,
                 next_cursor: None,
                 overflow: None,
             });
+            result.shell_capture = Some(ShellCapture::Complete(offsets));
+            return result;
         }
 
         // Leave room for an artifact failure even if it happens at acceptance.
@@ -106,7 +115,7 @@ impl ToolOutput {
             Err(error) => page.note_artifact_loss(&error),
         }
         let mut result = StreamOffsets::new(&header, &out).page(page);
-        result.shell_capture = Some((StreamOffsets::new(&parts[0], &parts[1]), full.len()));
+        result.shell_capture = Some(ShellCapture::Truncated(offsets, full.len()));
         result
     }
 }

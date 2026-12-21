@@ -39,7 +39,7 @@ async fn shell_output_uses_only_the_accepted_capture_and_actual_boundaries() {
         call_id: "one".into(),
         file,
     }];
-    store.accept(&mut page, 0);
+    store.accept(0, &mut page, Some(0));
     let id = page.output_id.as_ref().unwrap();
     assert!(id.chars().all(|ch| ch.is_ascii_hexdigit()));
     assert!(!serde_json::to_string(&page)
@@ -114,4 +114,55 @@ fn distinct_output_ids_cannot_defeat_shell_repetition_detection() {
             assert_eq!(observed.unwrap(), i == 2);
         }
     }
+}
+
+#[tokio::test]
+async fn whole_exchange_replacements_keep_a_bounded_route_to_earlier_outputs() {
+    let output = ToolOutput::for_work(None);
+    let mut store = ShellOutputs::default();
+    let mut messages = Vec::new();
+    let mut bytes = 0;
+    for i in 0..15 {
+        let mut page = output.shell_page(HEADER, &format!("entry {i}"), "");
+        bytes += page.page.text.len();
+        store.accept(i, &mut page, None);
+        messages.push(Message::Tool {
+            call_id: "same".into(),
+            content: serde_json::to_string(&page).unwrap(),
+        });
+    }
+    output.reserve(64 * 1024 * 1024 - bytes).unwrap();
+    // Two summaries, then an omission replacing both. A replacement shifts
+    // later positions and can contain more handles than fit in the notice.
+    for range in [0..10, 1..6, 0..2] {
+        let limit = store.notice_bytes(range.clone());
+        let mut text = String::new();
+        store.replace(&messages, range.clone(), &output, &mut text);
+        assert!(text.len() <= limit && limit <= 256, "{text}");
+        assert!(!text.contains("unavailable"));
+        messages.splice(range, [Message::User(text)]);
+    }
+    assert!(output.reserve(1).is_err());
+    let Message::User(note) = &messages[0] else {
+        unreachable!()
+    };
+    assert!(note.contains("previous_output_id"));
+    let mut id = note
+        .split_once(": ")
+        .unwrap()
+        .1
+        .split_whitespace()
+        .next()
+        .map(str::to_owned);
+    for i in (0..15).rev() {
+        let args = json!({"output_id":id, "stream":"stdout"}).to_string();
+        let text = store
+            .read(&args, &[], 512, &TaskTracker::new())
+            .await
+            .unwrap();
+        let result: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(result["text"], format!("entry {i}"));
+        id = result["previous_output_id"].as_str().map(str::to_owned);
+    }
+    assert!(id.is_none());
 }

@@ -74,7 +74,7 @@ pub(crate) struct ModelPage {
     stream_offsets: Option<shell::StreamOffsets>,
     /// Full screened capture, before the preview moved the stream boundaries.
     #[serde(skip)]
-    pub(crate) shell_capture: Option<(shell::StreamOffsets, usize)>,
+    pub(crate) shell_capture: Option<shell::ShellCapture>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) output_id: Option<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -393,7 +393,7 @@ impl ToolOutput {
             .map(|rendered| rendered.page)
     }
 
-    fn reserve(&self, bytes: usize) -> io::Result<()> {
+    pub(crate) fn reserve(&self, bytes: usize) -> io::Result<()> {
         if let Some(available) = &self.available {
             available
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {

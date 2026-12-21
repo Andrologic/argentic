@@ -1502,12 +1502,16 @@ impl Instance<'_> {
                     .output
                     .observe_publication(call.name == "shell" && output.is_ok());
                 let content = match output.and_then(|mut result| {
-                    if let Some(file) = self
+                    let file = self
                         .output
                         .accept(&mut result.page)
-                        .map_err(|e| e.to_string())?
-                    {
-                        self.shell_outputs.accept(&mut result, self.artifacts.len());
+                        .map_err(|e| e.to_string())?;
+                    self.shell_outputs.accept(
+                        work.messages.len(),
+                        &mut result,
+                        file.as_ref().map(|_| self.artifacts.len()),
+                    );
+                    if let Some(file) = file {
                         self.artifacts.push(Artifact {
                             turn,
                             call_id: call.id.clone(),
