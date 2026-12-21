@@ -1,5 +1,11 @@
 # Audit d’Argentic face à OpenCode, Codex et pi
 
+Les [quatre projets indépendants proposés](projets-independants.md)
+portent sur la relecture des diagnostics, la réponse finale destinée
+aux clients, le coût des commandes répétées et la recherche de méthodes
+homonymes. Chaque proposition précise son premier livrable et le moyen
+de vérifier son intérêt.
+
 L’[analyse de la visibilité des fichiers](visibilite-shell.md) explique
 pourquoi `read`, `glob` et le shell donnent des résultats différents.
 Le harnais signale les exclusions intégrées dès la lecture et les autres
