@@ -1,0 +1,65 @@
+--- a/crates/argentic-harness/src/tools/shell/mod.rs
++++ b/crates/argentic-harness/src/tools/shell/mod.rs
+@@ -805,4 +805,6 @@
+             git_objects: Result<Option<git::Prepared>, String>,
+         }
++        use std::time::{Duration, Instant};
++        let (mut copy, mut git_time) = (Duration::ZERO, Duration::ZERO);
+         let staging = tracing::info_span!("argentic.shell.staging").entered();
+         let mut snapshots = Vec::with_capacity(registry.roots.len());
+@@ -861,4 +863,5 @@
+                 .map(|(_, path)| path.as_path())
+                 .collect();
++            let start = Instant::now();
+             let snapshot = workspace::Snapshot::new(
+                 root,
+@@ -874,4 +877,6 @@
+             )
+             .map_err(|error| resources.staging_error(error).to_string())?;
++            copy += start.elapsed();
++            let start = Instant::now();
+             #[cfg(target_os = "linux")]
+             let git_objects = {
+@@ -915,4 +920,5 @@
+                 }
+             };
++            git_time += start.elapsed();
+             snapshots.push(StagedRoot {
+                 snapshot,
+@@ -1000,4 +1006,5 @@
+             process_pending.store(true, Ordering::Release);
+         }
++        let start = Instant::now();
+         let outcome = tracing::info_span!("argentic.shell.launch").in_scope(|| {
+             run(
+@@ -1012,4 +1019,5 @@
+             )
+         });
++        let launch = start.elapsed();
+         if let Purpose::CompletionCheck {
+             process_pending, ..
+@@ -1028,4 +1036,5 @@
+         }
+         drop(proxy);
++        let publication = Instant::now();
+         let _publication_span = tracing::info_span!("argentic.shell.publication").entered();
+         let result = outcome.and_then(|mut outcome| {
+@@ -1124,4 +1133,5 @@
+             Ok((outcome, Some(publication), pending))
+         });
++        let cleanup = Instant::now();
+         let mut cleanup_errors = Vec::new();
+         for staged in snapshots {
+@@ -1131,4 +1141,5 @@
+             }
+         }
++        let cleanup = cleanup.elapsed();
+         let result = cleanup_result(result, cleanup_errors);
+         if result.is_err() {
+@@ -1169,4 +1180,6 @@
+             *slot = Some(scratch);
+         }
++        eprintln!("shell_us {} {} {} {} {}", copy.as_micros(), git_time.as_micros(),
++            launch.as_micros(), publication.elapsed().as_micros(), cleanup.as_micros());
+         Ok(outcome)
+     }
