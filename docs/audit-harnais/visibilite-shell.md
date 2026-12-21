@@ -61,14 +61,21 @@ ne couvre ni les données locales non suivies ni d’autres configurations.
    `samples/rate.dat` et réussit. La sortie `samples/output-rate.dat`
    reste exclue. Cette correction s’applique quand le projet souhaitait
    ignorer les sorties générées et conserver les entrées de test.
-3. **Donnée externe.** L’hôte et l’agent peuvent autoriser un dossier
-   indépendant, dédié aux seules données du test. La sonde crée un dossier
-   voisin du dépôt avec un unique original. Les deux politiques déclarent
-   `{"preset":"workspace","directories":{"../test-data":"read"}}`.
-   Avec cette seule racine supplémentaire, `read` reçoit `root=1` et
-   `path="rate.dat"`. Sous Linux, le test ouvre `/directories/1/rate.dat`,
-   confirme que le montage est en lecture seule et vérifie les octets.
-   Aucun fichier de données n’est copié dans le dépôt.
+3. **Donnée externe.** La [mission `verify-external`](missions.py)
+   déclare `read_only_directories=({"rate.dat": "4\n"},)`. Le banc crée
+   ce fichier hors du dépôt et accorde la lecture à l’hôte et à l’agent
+   avec `{"preset":"workspace","directories":{"../inputs/1":"read"}}`.
+   L’outil `read` reçoit `root=1` et `path="rate.dat"`. Sous Linux,
+   `verify.py` ouvre `/directories/1/rate.dat`. Après correction de
+   `calc.py`, il produit le reçu attendu sans copie de la donnée dans le
+   dépôt. Cette variante reste séparée des campagnes historiques.
+
+La [sonde](sondes_visibilite.py) fournit aussi deux fichiers homonymes
+de valeurs différentes dans deux racines. Elle vérifie les octets via
+`read`, le shell et le vérificateur, le refus d’écriture et le montage
+en lecture seule. La numérotation suit l’ordre des dossiers déclarés.
+Le [banc](../../scripts/bench-real-models.py) expose les mêmes chemins
+aux clients externes dans Bubblewrap.
 
 La [racine supplémentaire](../../crates/argentic-harness/REFERENCE.md#L1305)
 reste filtrée. L’hôte [refuse le chevauchement](../../crates/argentic-runtime/src/agsdl_host_argentic030/admission.rs#L226)

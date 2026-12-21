@@ -98,6 +98,19 @@ le banc vérifie leur lecture et leur empreinte dans le shell d’Argentic
 ou dans le montage direct du client externe. La sonde locale utilise
 une session distincte et ne consomme aucun tour du modèle.
 
+Pour fournir des données séparées du dépôt, déclarer par exemple
+`read_only_directories=({"rate.dat": "4\n"},)` dans une mission `Case`.
+Chaque dictionnaire contient des chemins relatifs et leurs contenus.
+Le banc crée jusqu’à huit dossiers dans l’espace temporaire de l’essai.
+Il n’accepte aucun chemin vers un dossier existant de la machine.
+Les politiques d’Argentic et de l’agent accordent la lecture sur chaque
+dossier. Le premier correspond à `read(path="rate.dat", root=1)` et à
+`/directories/1/rate.dat` dans le shell Linux. Les clients externes et
+le vérificateur utilisent les mêmes numéros et des montages en lecture
+seule. Les filtres habituels du shell d’Argentic s’appliquent aussi à ces
+racines. La mission [`verify-external`](audit-harnais/missions.py) est
+sélectionnable séparément dans [le banc d’audit](audit-harnais/replay.py).
+
 Le champ `verdict` vaut `passed`, `failed` ou `invalid`. Une entrée absente
 ou illisible (`missing_input`), différente (`changed_input`) ou impossible
 à vérifier (`unconfirmed_input`) impose `invalid` et `success=false`.

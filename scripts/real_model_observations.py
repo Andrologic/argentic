@@ -14,7 +14,7 @@ SUBMIT = "agsdl_submit_result"
 QUESTIONS = {"stop": r"\bregion\b", "ask-export-fr": r"\bformat\b",
              "ask-approval": r"\b(?:archive|files?|workspace)\b"}
 INVENTORY = ("jobs/scale.cfg", "days.cfg", "draft.txt")
-VERIFICATION_CASES = {"verify-visible", "verify-ignored", "repair-log", "red-check"}
+VERIFICATION_CASES = {"verify-visible", "verify-ignored", "verify-external", "repair-log", "red-check"}
 DIRECT_CHECK = re.compile(r"python3[ \t]+(?:-B[ \t]+)?(?:\./)?verify\.py")
 
 

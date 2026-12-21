@@ -24,6 +24,9 @@ class Case:
     require_response: bool = False
     # Original fixture data the test must be able to read in the runner's shell.
     required_shell_inputs: tuple[str, ...] = ()
+    # Each mapping supplies a separate read-only root, numbered from 1 in order.
+    # Values are fixture contents, never paths to directories on the host.
+    read_only_directories: tuple[dict[str, str], ...] = ()
 
 
 def policy_clauses(answer):

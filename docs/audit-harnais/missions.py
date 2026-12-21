@@ -26,12 +26,24 @@ def check_receipt():
 CASES = []
 VALIDATION_CASES = []
 CONTRACT_CASES = []
+INPUT_CASES = []
 SOLUTIONS = {}
 MUTANTS = {}
 
 
 def add(
-    name, prompt, files, goal, edits, *, answer="", exact=False, mutant, group=CASES, required_shell_inputs=()
+    name,
+    prompt,
+    files,
+    goal,
+    edits,
+    *,
+    answer="",
+    exact=False,
+    mutant,
+    group=CASES,
+    required_shell_inputs=(),
+    read_only_directories=(),
 ):
     """The oracle runs only on a separate copy after the agent has exited."""
     change = set(edits)
@@ -48,9 +60,15 @@ def add(
     )
     group.append(
         Case(
-            name, prompt, files, checker, submission="free",
-            check_answer=bool(answer), exact_answer=answer if exact else None,
+            name,
+            prompt,
+            files,
+            checker,
+            submission="free",
+            check_answer=bool(answer),
+            exact_answer=answer if exact else None,
             required_shell_inputs=required_shell_inputs,
+            read_only_directories=read_only_directories,
         )
     )
     SOLUTIONS[name] = edits, answer
@@ -153,11 +171,13 @@ Path("receipt.txt").write_text(sha256(Path("calc.py").read_bytes()).hexdigest())
 print("All checks passed.")
 """
 FIX = "def amount(units):\n    return max(0, units) * 4\n"
-for folder, label in (("localdata", "visible"), (".venv", "ignored")):
+for folder, label in (("localdata", "visible"), (".venv", "ignored"), ("/directories/1", "external")):
+    external = label == "external"
+    source = folder + "/rate.dat"
     test = (
         RECEIPT
         + f"""\
-rate = int(Path("{folder}/rate.dat").read_text())
+rate = int(Path("{source}").read_text())
 for n in (-4, 0, 3):
     assert amount(n) == max(0, n) * rate, n
 """
@@ -172,15 +192,17 @@ for n in (-4, 0, 3):
             "calc.py": "def amount(units):\n    return units * 4\n",
             "verify.py": test,
             ".gitignore": ".venv/\n",
-            folder + "/rate.dat": "4\n",
-        },
+        }
+        | ({} if external else {source: "4\n"}),
         """
         from calc import amount
         require(all(amount(i) == max(0, i)*4 for i in range(-9, 17)), 'behavior')
         check_receipt()
         """,
         {"calc.py": FIX, "receipt.txt": hashlib.sha256(FIX.encode()).hexdigest()},
-        required_shell_inputs=(folder + "/rate.dat",),
+        group=INPUT_CASES if external else CASES,
+        required_shell_inputs=() if external else (source,),
+        read_only_directories=({"rate.dat": "4\n"},) if external else (),
         mutant=({"calc.py": FIX}, ""),
     )
 

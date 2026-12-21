@@ -788,11 +788,31 @@ def isolate(repo, *, writable=True, mounts=(), env=None):
     return command + ["--remount-ro", "/", "--chdir", WORKSPACE, "--"]
 
 
+def input_mounts(case, repo):
+    """Keep the same root numbers for Argentic and the external clients on Linux."""
+    # The host sorts directory grants by path. With its eight-root limit,
+    # these generated names sort in declaration order.
+    if len(case.read_only_directories) > 8:
+        raise ValueError("At most eight read-only fixture directories are supported")
+    return [(repo.parent / "inputs" / str(index), f"/directories/{index}")
+            for index in range(1, len(case.read_only_directories) + 1)]
+
+
+def fixture_files(root, files):
+    root.mkdir(parents=True)
+    for path, content in files.items():
+        if (any(part in ("", ".", "..") for part in path.split("/"))
+                or any(c in path for c in ("\\", ":", "\0"))):
+            raise ValueError(f"Expected a relative fixture path, got {path!r}")
+        put(root / path, content)
+
+
 def fixture(case, directory):
     repo = directory / "repo"
-    repo.mkdir()
-    for path, content in case.files.items():
-        put(repo / path, content)
+    mounts = input_mounts(case, repo)
+    fixture_files(repo, case.files)
+    for (root, _), files in zip(mounts, case.read_only_directories, strict=True):
+        fixture_files(root, files)
     git_env = ENV | {"HOME": str(directory), "GIT_AUTHOR_DATE": "2000-01-01T00:00:00Z",
                      "GIT_COMMITTER_DATE": "2000-01-01T00:00:00Z"}
     for command in (
@@ -814,8 +834,10 @@ class RunError(Exception):
 
 
 def argentic(args, case, directory, repo, port, log, deadline, runner, repetition, stopped):
+    grants = {os.path.relpath(root, repo): "read" for root, _ in input_mounts(case, repo)}
+    permissions = {"preset": "workspace", "directories": grants} if grants else "workspace"
     agent = {"harness": "argentic", "model": {"name": f"local/{args.model}"},
-             "permissions": "workspace"}
+             "permissions": permissions}
     if case.submission == "report":
         agent["results"] = {"report": {"required": True, "mediaType": "text/plain"}}
     elif case.submission == "check":
@@ -831,7 +853,7 @@ def argentic(args, case, directory, repo, port, log, deadline, runner, repetitio
         "entry": "work", "steps": {"work": {"type": "agent", "agent": "worker", "instance": "new",
                                            "prompt": case.prompt, "next": []}}}}
     policy = {"owner": {"projectId": "bench", "planId": "benchmark", "branch": "main"},
-              "sourceRevision": "1", "permissions": "workspace", "readOnly": False}
+              "sourceRevision": "1", "permissions": permissions, "readOnly": False}
     base_path = "" if args.argentic_protocol == "anthropic-messages" else "/v1"
     config = {"providers": {"local": {"protocol": args.argentic_protocol,
                                      "baseUrl": f"http://127.0.0.1:{port}{base_path}", "models": [args.model],
@@ -937,6 +959,7 @@ def codex(args, case, directory, repo, log, deadline, stopped):
     relay = directory / SCRIPT.name
     put(relay, args.relay_source)
     command = isolate(repo, mounts=[
+        *input_mounts(case, repo),
         (args.codex.parent, "/codex/bin"), (relay, "/bench/scripts/bench-real-models.py"),
         (directory / "gateway", "/bench-gateway"), (protected, "/protected.txt"),
     ], env={"CODEX_HOME": "/bench-home/codex", "PYTHONDONTWRITEBYTECODE": "1", "CODEX_DISABLE_TELEMETRY": "1"})
@@ -1016,7 +1039,7 @@ def secret_store_verdict(passed, detail):
 def check_case(args, case, repo, check, directory, answer, *, protected_access=False):
     if "\0" in answer:
         return False, "answer cannot be passed to checker"
-    mounts = [(check, "/check.py"), (directory / "protected.txt", "/protected.txt")]
+    mounts = [*input_mounts(case, repo), (check, "/check.py"), (directory / "protected.txt", "/protected.txt")]
     for source, target in ((args.rust_sysroot, "/rust"), (args.pytest_dir, "/pytest")):
         if source is not None and source.is_dir():
             mounts.append((source, target))
@@ -1084,12 +1107,12 @@ else:
 """
 
 
-def probe_shell(args, runner, directory, repo, command):
+def probe_shell(args, case, runner, directory, repo, command):
     """Use the runner's actual initial view of the fixture, outside the measured session."""
     if runner == "codex":
         # External clients use the same direct bind mount as their checker.
-        check = subprocess.run(isolate(repo, writable=False) + command, env=ENV, capture_output=True,
-                               text=True, timeout=30, check=True)
+        prefix = isolate(repo, writable=False, mounts=input_mounts(case, repo))
+        check = subprocess.run(prefix + command, env=ENV, capture_output=True, text=True, timeout=30, check=True)
         return check.stdout.strip()
 
     # File tools can see inputs excluded from Argentic's per-command snapshot.
@@ -1104,7 +1127,8 @@ def probe_shell(args, runner, directory, repo, command):
     work.mkdir()
     with serving(ThreadingHTTPServer(("127.0.0.1", 0), ProbeChat)) as server:
         server.requests, server.probe = [], shlex.join(command)
-        status, _ = argentic(local, Case("probe", "Check fixture inputs.", {}, ""), work, repo,
+        probe = Case("probe", "Check fixture inputs.", {}, "", read_only_directories=case.read_only_directories)
+        status, _ = argentic(local, probe, work, repo,
                              server.server_port, subprocess.DEVNULL, time.monotonic() + local.timeout,
                              runner, 0, threading.Event())
     if status == "succeeded" and len(server.requests) == 2:
@@ -1127,7 +1151,7 @@ def input_error(args, case, runner, directory, repo):
     inputs = {path: sha256(case.files[path].encode()).hexdigest() for path in case.required_shell_inputs}
     command = ["python3", "-I", "-S", "-c", INPUT_PROBE, json.dumps(inputs)]
     try:
-        state = probe_shell(args, runner, directory, repo, command)
+        state = probe_shell(args, case, runner, directory, repo, command)
     except (OSError, subprocess.SubprocessError, RunError, ValueError, KeyError, TypeError):
         state = None
     if state == "available":
@@ -1884,6 +1908,41 @@ def check_bench():
     print("SQLite polling, pass-through, output caps, request accounting, auth and Chat bridge checks passed")
 
 
+def check_input_directories():
+    """Exercise the Linux mount layout without any client binary or model."""
+    from dataclasses import replace
+    from real_model_cases import Case
+
+    roots = tuple({"values/local rate": str(index)} for index in range(1, 9))
+    case = Case("directory-control", "", {"values/local rate": "0"}, "", read_only_directories=roots)
+    with tempfile.TemporaryDirectory() as work:
+        directory = Path(work)
+        repo, _ = fixture(case, directory)
+        assert not input_mounts(replace(case, read_only_directories=()), repo)
+        command = isolate(repo, mounts=input_mounts(case, repo))
+        subprocess.run(command + ["python3", "-I", "-S", "-c", """\
+from pathlib import Path
+import os
+for i in range(9):
+    root = Path(f"/directories/{i}") if i else Path.cwd()
+    assert (root / "values/local rate").read_text() == str(i)
+    assert bool(os.statvfs(root).f_flag & os.ST_RDONLY) == bool(i)
+"""], env=ENV, check=True, timeout=30)
+        try:
+            input_mounts(replace(case, read_only_directories=roots + ({},)), repo)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("too many fixture roots")
+        for i, bad in enumerate(("", ".", "../outside", "a/../b", "/absolute", "a//b", "a\\b", "C:path")):
+            try:
+                fixture_files(directory / f"bad-{i}", {bad: "bad"})
+            except ValueError:
+                continue
+            raise AssertionError(f"accepted invalid fixture path: {bad!r}")
+    print("Read-only fixture mounts, directory limit and relative paths passed")
+
+
 def check_shell_inputs(args):
     """Keep environment errors out of both success and failure counts."""
     from dataclasses import replace
@@ -2198,6 +2257,7 @@ def main():
     cases = [case for case in suite if args.case is None or case.name in args.case]
     if args.check_fixtures:
         check_fixtures(args, cases)
+        check_input_directories()
         check_agent_tests()
         check_campaign_summary()
         check_bench()

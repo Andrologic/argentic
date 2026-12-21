@@ -26,7 +26,12 @@ bench = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(bench)
 original_fixture = bench.fixture
 ALL = {
-    c.name: c for c in missions.CASES + missions.REUSED + missions.VALIDATION_CASES + missions.CONTRACT_CASES
+    c.name: c
+    for c in missions.CASES
+    + missions.REUSED
+    + missions.VALIDATION_CASES
+    + missions.CONTRACT_CASES
+    + missions.INPUT_CASES
 }
 
 
@@ -46,7 +51,7 @@ bench.fixture = fixture
 
 def controls():
     options = SimpleNamespace(rust_sysroot=None, pytest_dir=None)
-    for case in missions.CASES + missions.VALIDATION_CASES + missions.CONTRACT_CASES:
+    for case in missions.CASES + missions.VALIDATION_CASES + missions.CONTRACT_CASES + missions.INPUT_CASES:
         files, answer = missions.SOLUTIONS[case.name]
         tests = [
             (True, (files, answer)),
@@ -230,6 +235,7 @@ def reference(cli):
             "NO_COLOR": "1",
         }
         mounts = [
+            *bench.input_mounts(case, repo),
             (relay, "/bench/scripts/bench-real-models.py"),
             (directory / "gateway", "/bench-gateway"),
             (directory / "protected.txt", "/protected.txt"),

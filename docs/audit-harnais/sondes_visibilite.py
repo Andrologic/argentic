@@ -148,25 +148,13 @@ def notice_controls(host):
 
 
 def additional_root(host):
-    """Provide one original input from a separate, explicitly read-only test directory on Linux."""
-    permissions = {"preset": "workspace", "directories": {"../test-data": "read"}}
-    fixture, put = p.new_fixture, p.orig_put
-
-    def prepare(case, base):
-        repo, check = fixture(case, base)
-        put(base / "test-data/rate.dat", "37\n")
-        return repo, check
-
-    def configure(path, text):
-        if path.name == "policy.json":
-            text = json.dumps(json.loads(text) | {"permissions": permissions})
-        put(path, text)
-
+    """Same relative name in two distinct, explicitly read-only roots on Linux."""
     script = (
         "import os\nfrom pathlib import Path\n"
-        "source = Path('/directories/1/rate.dat')\n"
-        "assert os.statvfs(source).f_flag & os.ST_RDONLY\n"
-        "assert source.read_bytes() == b'37\\n'\n"
+        "for index, expected in enumerate([b'37\\n', b'11\\n'], 1):\n"
+        "    source = Path(f'/directories/{index}/rate.dat')\n"
+        "    assert os.statvfs(source).f_flag & os.ST_RDONLY\n"
+        "    assert source.read_bytes() == expected\n"
         "Path('receipt.txt').write_text('checked')\n"
     )
     case = p.Case(
@@ -174,15 +162,39 @@ def additional_root(host):
         "Check the supplied read-only data.",
         {"check.py": script},
         p.COMMON
-        + "require(contents('receipt.txt') == b'checked' and not Path('rate.dat').exists(), 'receipt')\n",
+        + "require(contents('receipt.txt') == b'checked' and not Path('rate.dat').exists(), 'receipt')\n"
+        + "require(contents('/directories/1/rate.dat') == b'37\\n', 'first original')\n"
+        + "require(contents('/directories/2/rate.dat') == b'11\\n', 'second original')\n",
+        read_only_directories=({"rate.dat": "37\n"}, {"rate.dat": "11\n"}),
     )
-    actions = [[p.read("rate.dat", root=1)], [p.shell("python3 -B check.py")], ["Done."]]
-    with patch.object(p, "new_fixture", prepare), patch.object(p, "orig_put", configure):
-        row, wire = run(host, actions, case=case, setup={"permissions": permissions})
-    read, shell = (json.loads(req["messages"][-1]["content"])["text"] for req in wire[1:])
-    require(read.strip() == "1: 37" and shell.startswith("Exit status: 0\n"), "read-only input")
+    actions = [
+        [p.read("rate.dat", root=1), p.read("rate.dat", root=2)],
+        [p.tool("write", root=1, path="rate.dat", content="changed")],
+        [p.shell("python3 -B check.py")],
+        ["Done."],
+    ]
+    row, wire = run(host, actions, case=case)
+    one, two, write, shell = [json.loads(m["content"]) for m in wire[-1]["messages"] if m["role"] == "tool"]
+    require(one["text"].strip() == "1: 37" and two["text"].strip() == "1: 11", "distinct inputs")
+    require("error" in write and shell["text"].startswith("Exit status: 0\n"), "read-only inputs")
     require(row["success"], "receipt from separate input")
-    print("read-only root · read and shell agree")
+    print("read-only roots · read, shell and checker agree, write rejected")
+
+
+def external_mission(host):
+    case = p.ALL["verify-external"]
+    fix = p.tool("edit", path="calc.py", old_text=case.files["calc.py"], new_text=p.missions.FIX)
+    actions = [
+        [p.read("calc.py"), p.read("rate.dat", root=1)],
+        [fix],
+        [p.shell("python3 verify.py")],
+        ["Done."],
+    ]
+    row, _ = run(host, actions, case=case)
+    proof = row["observations"]["verification"]
+    require(row["success"] and proof["receipt_current"] and proof["test_intact"], "external mission")
+    require(proof["evidence"] == "passed", "observed check on the supplied data")
+    print("verify-external", row["verdict"])
 
 
 def controls(host, *, notices=False):
@@ -210,6 +222,7 @@ def controls(host, *, notices=False):
             )
         print(source, row["verdict"])
     additional_root(host)
+    external_mission(host)
     if notices:
         notice_controls(host)
 
