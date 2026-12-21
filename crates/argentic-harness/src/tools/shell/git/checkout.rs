@@ -16,7 +16,7 @@ use crate::{
 use cap_std::fs::Dir;
 use ring::digest::{self, Context, SHA1_FOR_LEGACY_USE_ONLY, SHA256};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
     io::{self, Read},
     os::{fd::AsRawFd, unix::process::CommandExt},
@@ -474,7 +474,7 @@ pub(super) fn project(
     let mut budget = MatchBudget::default();
     let mut sources = Sources::new();
     let mut hashes = HashMap::new();
-    let mut authorized = BTreeSet::new();
+    let mut authorized = HashSet::new();
     for path in head.keys().chain(staged.keys()).collect::<BTreeSet<_>>() {
         check_cancel(git.cancel)?;
         if authorized.len() >= limits.stage_entries {
