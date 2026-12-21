@@ -249,6 +249,8 @@ def controls(host, *, notices=False):
         (read,) = verify(row, wire, source, available)
         require(read.strip() == "1: 37", "single input")
         if notices:
+            page = json.loads(wire[1]["messages"][-1]["content"])
+            require(("shell_notice" in page) == (not available), "notice before the first command")
             notices_for(
                 json.loads(wire[2]["messages"][-1]["content"])["text"],
                 [] if available else [(source, "default shell exclusion")],

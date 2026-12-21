@@ -990,10 +990,12 @@ It never echoes the local rule. The harness keeps the last 16 distinct
 successful `read` paths of up to 256 bytes for this purpose and rechecks
 read access at staging and publication. A notice describes the initial
 copy even when the command changes an ignore file or recreates a path.
-After a shell result, a `read` below a built-in excluded directory can
-also return `shell_notice` alongside `text` and `next_cursor`. This leaves
-raw file content and pagination unchanged. Silence does not prove a file
-was staged.
+When the shell is enabled, the first `read` below a built-in excluded
+directory also returns `shell_notice` alongside `text` and `next_cursor`.
+This warning can precede the first command. Further reads of that path
+in the same root omit the warning while it remains in the recent list.
+Raw file content and pagination are unchanged. Silence does not prove
+a file was staged.
 
 Excluded paths start absent. The shell can generate them in a writable copy
 for use during that call. Installations into `node_modules/` or `.venv/` are

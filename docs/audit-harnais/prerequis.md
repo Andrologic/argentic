@@ -58,25 +58,44 @@ mais P2 classe l’essai `invalid / missing_input`. Le montage direct des
 clients externes conserve les données ignorées. La sonde évalue donc la
 vue propre à chaque client.
 
+## Moment de l’avis
+
+La sonde cherche le premier avis de visibilité dans les requêtes réellement
+reçues par le fournisseur simulé. Le binaire de référence `ef682de` n’en
+transmet aucun. Avec l’avis du shell et un avis de lecture limité aux
+lectures après commande (`9f55e53`), trois scénarios le reçoivent à temps.
+Pour Hy4 Flash à la graine 64, la première commande recrée puis retire le
+fichier. Son résultat arrive trop tard pour guider cette commande.
+
+Le harnais signale donc les exclusions intégrées dès la première lecture
+du chemin quand le shell est disponible. **Dans les quatre rejeux, l’avis
+précède désormais la création de la copie.** Les règles du dépôt restent
+évaluées à chaque commande. Les quatre verdicts restent invalides. Ces
+rejeux vérifient la transmission de l’information. Les actions étant
+imposées, ils ne mesurent pas la réaction d’un modèle. Si l’agent demande
+la lecture et la commande dans un seul lot, il reçoit les résultats après
+avoir choisi les deux actions.
+
 ## Reproduction locale
 
 Les [scénarios](sondes_prerequis.py) reproduisent les actions déterminantes
 des quatre traces sur des dépôts jetables. Les recherches hors dépôt et
 le nettoyage récursif sont remplacés par des opérations locales ciblées.
 Le fournisseur simulé ne contacte aucun modèle. Le banc de `1f3d447`
-utilise le binaire du candidat de `ef682de`, identifié par son empreinte
-SHA-256. Pour les quatre essais,
+utilisait le binaire de `ef682de`, identifié par son empreinte SHA-256.
+La sonde indique quand le binaire testé diffère de cette référence.
+Sur le nouvel hôte comme sur la référence, pour les quatre essais,
 l’empreinte de la première requête concorde après normalisation de la racine
 temporaire et de la date UTC dans la comparaison. Les diagnostics de
 vérification concordent aussi avec l’archive.
 
 Sous Linux avec Python 3.11 ou ultérieur, Git, Bubblewrap et la variable
-`candidate` pointant vers le [binaire du candidat](reponses.md#méthode-et-contrôles), exécuter
-depuis la racine du dépôt les deux commandes suivantes.
+`candidate` pointant vers [l’hôte courant](visibilite-shell.md#reproduire-les-observations),
+exécuter depuis la racine du dépôt les deux commandes suivantes.
 
 ```bash
 python3 -B docs/audit-harnais/sondes_prerequis.py "$candidate" --controls
-python3 -B docs/audit-harnais/sondes_prerequis.py "$candidate"
+python3 -B docs/audit-harnais/sondes_prerequis.py "$candidate" --notices
 ```
 
 La première commande teste sur des données synthétiques une réussite,
@@ -84,6 +103,8 @@ un échec, un fichier exclu du shell mais accessible en montage direct,
 une entrée absente ou modifiée, une sonde indisponible et une mission
 sans prérequis. Elle couvre aussi les fichiers homonymes, un fichier
 externe modifié après la sonde et les montages en lecture seule.
-Elle vérifie le calcul des scores, des paires, de la
-consommation et le choix du canal de réponse. La seconde rejoue les quatre
-cas du tableau. Les deux commandes ont réussi sans inférence ni facturation.
+Elle vérifie le calcul des scores, des paires, de la consommation et le
+choix du canal de réponse. La seconde rejoue les quatre cas du tableau
+et exige que l’avis arrive avant l’utilisation de la copie. Omettre
+`--notices` pour contrôler un ancien binaire. Les deux commandes ont
+réussi sans inférence ni facturation.

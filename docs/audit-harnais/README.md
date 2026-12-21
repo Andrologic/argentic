@@ -2,13 +2,15 @@
 
 L’[analyse de la visibilité des fichiers](visibilite-shell.md) explique
 pourquoi `read`, `glob` et le shell donnent des résultats différents.
-Les contrôles locaux valident trois solutions selon l’origine du fichier,
-dont un dossier de données externe en lecture seule.
+Le harnais signale les exclusions intégrées dès la lecture et les autres
+filtres dans le résultat du shell. Le banc accepte des dossiers de données
+en lecture seule et vérifie leurs originaux ainsi que la copie du shell.
 
 Le [contrôle des prérequis du banc](prerequis.md) reclasse quatre
 réussites de `verify-ignored` en **essais invalides**. Le shell excluait
 une donnée indispensable que les modèles avaient recréée. Les quatre
-rejeux ont été réalisés localement avec un fournisseur simulé.
+rejeux ont été réalisés localement avec un fournisseur simulé. Sur l’hôte
+actuel, [l’avis arrive dans les quatre cas avant la création de la copie](prerequis.md#moment-de-lavis).
 
 Le [bilan des réponses acceptées et des sorties vides](reponses.md)
 couvre les deux premières priorités sur 336 essais avec quatre modèles.

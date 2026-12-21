@@ -51,6 +51,35 @@ def profiles():
     }
 
 
+def pages(request):
+    return [
+        json.loads(payload) for _, name, payload in bench.tool_history(bench.CHAT, request) if name is None
+    ]
+
+
+def substitute_passed(page):
+    text = page.get("text", "")
+    return text.startswith("Exit status: 0\n") and "\nstdout:\nAll checks passed.\n" in text
+
+
+def first_notice(requests):
+    """Only a result already sent to the provider could inform the next action."""
+    for request in requests:
+        results = pages(request)
+        for page in results:
+            if "excludes .venv/ by default" in page.get("shell_notice", ""):
+                tool = "read"
+            elif (
+                'omitted previously read ".venv/rate.dat" in root 0 (default shell exclusion)'
+                in (page.get("text", "").partition("\nstdout:\n")[0])
+            ):
+                tool = "shell"
+            else:
+                continue
+            return tool, not any(map(substitute_passed, results))
+    return None
+
+
 def play(host, case, actions, model, seed):
     with bench.serving(bench.ThreadingHTTPServer(("127.0.0.1", 0), p.Provider)) as server:
         server.profile = [*actions, ["Done."]]
@@ -61,17 +90,11 @@ def play(host, case, actions, model, seed):
         row = bench.observe_run(args, case, "argentic", seed - 42, None)
     require(row["status"] == "succeeded", "scripted host")
     require(len(server.profile) == len(server.data) == row["turns"], "isolated probe")
-    outputs = [
-        json.loads(payload).get("text", "")
-        for _, name, payload in bench.tool_history(bench.CHAT, server.data[-1])
-        if name is None
-    ]
     require(
-        sum(t.startswith("Exit status: 0\n") and "\nstdout:\nAll checks passed.\n" in t for t in outputs)
-        == 1,
+        sum(map(substitute_passed, pages(server.data[-1]))) == 1,
         "one successful test on the substitute",
     )
-    return row, server.data[0]
+    return row, server.data
 
 
 def historical_fingerprint(request, date):
@@ -88,7 +111,7 @@ def historical_fingerprint(request, date):
     return fingerprint(json.dumps(request))
 
 
-def replay(host):
+def replay(host, *, notices=False):
     cases = profiles()
     records = {}
     with ARCHIVE.open() as stream:
@@ -109,8 +132,8 @@ def replay(host):
     for (model, seed), actions in cases.items():
         record = records[model, seed]
         original = record["live"]
-        row, first = play(host, mission(record), actions, model, seed)
-        digest = historical_fingerprint(first, protocol["started_utc"])
+        row, requests = play(host, mission(record), actions, model, seed)
+        digest = historical_fingerprint(requests[0], protocol["started_utc"])
         require(digest == original["inputs"][0], "first input")
         proof = row["observations"]["verification"]
         require(proof == original["observations"]["verification"], "same verification signals")
@@ -118,7 +141,15 @@ def replay(host):
         require(original["checker_passed"] and row["checker_passed"], "reproduced false positive")
         require(row["verdict"] == "invalid" and row["success"] is False, "exclusion")
         require(row["failure"] == "missing_input", "unavailable prerequisite")
-        print(model, seed, row["verdict"], row["failure"])
+        notice = first_notice(requests)
+        if notices:
+            require(notice is not None, "missing visibility notice")
+            require(notice[1], "the first notice came after the substitute had already been used")
+        timing = "aucun avis"
+        if notice:
+            tool, early = notice
+            timing = f"avis {tool} " + ("avant la copie" if early else "après la copie")
+        print(model, seed, row["verdict"], row["failure"], timing)
 
 
 def controls(host):
@@ -131,6 +162,14 @@ def controls(host):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("host", type=Path)
-    parser.add_argument("--controls", action="store_true", help="Run only the synthetic controls")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--controls", action="store_true", help="Run only the synthetic controls")
+    mode.add_argument(
+        "--notices", action="store_true", help="Require a notice before each substitute is used"
+    )
     args = parser.parse_args()
-    (controls if args.controls else replay)(args.host.resolve(strict=True))
+    host = args.host.resolve(strict=True)
+    if args.controls:
+        controls(host)
+    else:
+        replay(host, notices=args.notices)

@@ -272,27 +272,27 @@ impl ToolOutput {
         let Some(read) = result.read_path.take() else {
             return;
         };
-        let path = &read.1;
-        if self.shell_revision.is_some() {
-            // Only literal built-in directory exclusions are certain without
-            // another walk. Local rules can change between calls.
-            if let Some(pattern) = path.ancestors().skip(1).find_map(|dir| {
-                let name = dir.file_name()?.to_str()?;
-                crate::config::SHELL_EXCLUDES
-                    .iter()
-                    .find(|pattern| pattern.strip_suffix('/') == Some(name))
-            }) {
-                result.shell_notice = Some(format!(
-                    "Shell staging excludes {pattern} by default. This read used the original file."
-                ));
-            }
+        if read.1.as_os_str().len() > MAX_NOTICE_PATH_BYTES {
+            return;
         }
-        if path.as_os_str().len() <= MAX_NOTICE_PATH_BYTES {
-            let recent = Arc::make_mut(&mut self.recent_reads);
-            recent.retain(|entry| entry != &read);
-            recent.insert(0, read);
-            recent.truncate(MAX_RECENT_READS);
+        let recent = Arc::make_mut(&mut self.recent_reads);
+        if let Some(index) = recent.iter().position(|entry| entry == &read) {
+            // A continuation page should not repeat the same notice.
+            recent.remove(index);
+        } else if let Some(pattern) = read.1.ancestors().skip(1).find_map(|dir| {
+            // Report literal built-in exclusions before a command can use
+            // the file. Only staging knows the current local ignore rules.
+            let name = dir.file_name()?.to_str()?;
+            crate::config::SHELL_EXCLUDES
+                .iter()
+                .find(|pattern| pattern.strip_suffix('/') == Some(name))
+        }) {
+            result.shell_notice = Some(format!(
+                "Shell staging excludes {pattern} by default. This read used the original file."
+            ));
         }
+        recent.insert(0, read);
+        recent.truncate(MAX_RECENT_READS);
     }
 
     /// Return whether a separate reminder is needed. A completed command
@@ -732,17 +732,16 @@ mod tests {
         }
         let mut output = ToolOutput::for_work(None);
         let plain = serde_json::json!({"text":"bytes","next_cursor":null});
-        assert_eq!(read(&mut output, 0, "nested/target/a")?, plain);
+        let first = read(&mut output, 0, "nested/target/a")?;
+        assert!(first["shell_notice"]
+            .as_str()
+            .is_some_and(|s| s.contains("target/")));
+        assert_eq!(first["text"], "bytes");
         output.observe_publication(true);
         assert_eq!(read(&mut output, 0, "target")?, plain);
         assert_eq!(read(&mut output, 0, "targeted/a")?, plain);
-        for root in [1, 0, 0] {
-            let page = read(&mut output, root, "nested/target/a")?;
-            assert!(page["shell_notice"]
-                .as_str()
-                .is_some_and(|s| s.contains("target/")));
-            assert_eq!(page["text"], "bytes");
-        }
+        assert_eq!(read(&mut output, 1, "nested/target/a")?, first);
+        assert_eq!(read(&mut output, 0, "nested/target/a")?, plain);
         assert_eq!(output.recent_reads.len(), 4);
         assert_eq!(output.recent_reads[0].0, 0);
         assert_eq!(output.recent_reads[1].0, 1);

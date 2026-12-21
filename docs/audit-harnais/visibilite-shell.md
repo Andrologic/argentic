@@ -7,7 +7,7 @@
 Chacune de ces règles suffit à expliquer son absence.
 Le réglage [`shellExcludes`](../../crates/argentic-harness/src/config.rs#L232)
 ajoute des exclusions aux huit motifs intégrés. Une liste vide les conserve
-et les [motifs négatifs](../../crates/argentic-harness/src/tools/ignore.rs#L479)
+et les [motifs négatifs](../../crates/argentic-harness/src/tools/ignore.rs#L482)
 sont refusés.
 
 Le 21 décembre 2026, sept contrôles synthétiques ont donné les mêmes
@@ -38,7 +38,7 @@ Avec `include_ignored=true`, la recherche retrouve les neuf chemins.
 Le shell en conserve deux. Sans l’exclusion supplémentaire de l’hôte,
 `local/rate.dat` redevient visible. Désactiver `shellGit` laisse les mêmes
 fichiers dans la copie. Le réglage agit sur la présentation de l’historique
-et de l’index, préparée [après la copie](../../crates/argentic-harness/src/tools/shell/mod.rs#L847).
+et de l’index, préparée [après la copie](../../crates/argentic-harness/src/tools/shell/mod.rs#L863).
 
 **Un fichier suivi peut donc manquer.** Le banc confirme avec `git ls-files`
 que `samples/rate.dat` reste dans l’index du dépôt d’origine. Le shell
@@ -77,16 +77,16 @@ en lecture seule. La numérotation suit l’ordre des dossiers déclarés.
 Le [banc](../../scripts/bench-real-models.py) expose les mêmes chemins
 aux clients externes dans Bubblewrap.
 
-La [racine supplémentaire](../../crates/argentic-harness/REFERENCE.md#L1305)
+La [racine supplémentaire](../../crates/argentic-harness/REFERENCE.md#L1320)
 reste filtrée. L’hôte [refuse le chevauchement](../../crates/argentic-runtime/src/agsdl_host_argentic030/admission.rs#L226)
 avec le dépôt. On ne peut donc pas déclarer sa propre `.venv` comme seconde
 racine. Le test doit accepter le chemin de l’entrée fournie. Si le test
 impose un environnement qui manque, signaler le blocage. Passer par
-[`completionCheck`](../../crates/argentic-harness/src/tools/shell/mod.rs#L326)
+[`completionCheck`](../../crates/argentic-harness/src/tools/shell/mod.rs#L328)
 conserve la même préparation du shell.
 
 Pour des dépendances à construire plutôt que des données d’origine, le
-[répertoire de compilation](../../crates/argentic-harness/REFERENCE.md#L986)
+[répertoire de compilation](../../crates/argentic-harness/REFERENCE.md#L1011)
 `$ARGENTIC_SCRATCH`, lorsqu’il est disponible, conserve les résultats
 entre les appels. Un environnement reconstruit doit être identifié comme
 tel dans le compte rendu du test.
@@ -105,13 +105,13 @@ même si le dépôt et la première racine contiennent un fichier homonyme.
 
 ## Avis de visibilité dans le harnais
 
-Le [contrôle de lecture](../../crates/argentic-harness/src/tools/mod.rs#L980)
-vérifie l’autorisation puis [ouvre le chemin demandé](../../crates/argentic-harness/src/tools/mod.rs#L1160).
-Les recherches ont [leurs propres filtres](../../crates/argentic-harness/src/tools/mod.rs#L1422).
+Le [contrôle de lecture](../../crates/argentic-harness/src/tools/mod.rs#L979)
+vérifie l’autorisation puis [ouvre le chemin demandé](../../crates/argentic-harness/src/tools/mod.rs#L1171).
+Les recherches ont [leurs propres filtres](../../crates/argentic-harness/src/tools/mod.rs#L1433).
 La copie du shell exige une lecture autorisée sans demande individuelle.
 Elle applique les [motifs intégrés](../../crates/argentic-harness/src/config.rs#L79),
-les exclusions supplémentaires et les [règles locales](../../crates/argentic-harness/src/tools/shell/ignore.rs#L35).
-Le parcours [s’arrête au premier parent exclu](../../crates/argentic-harness/src/tools/shell/workspace.rs#L1029).
+les exclusions supplémentaires et les [règles locales](../../crates/argentic-harness/src/tools/shell/ignore.rs#L44).
+Le parcours [s’arrête au premier parent exclu](../../crates/argentic-harness/src/tools/shell/workspace.rs#L1043).
 Les [limites de taille et les contraintes sur les liens](../../crates/argentic-harness/REFERENCE.md#staging-and-publication)
 peuvent aussi conduire à une omission.
 
@@ -131,22 +131,51 @@ chemins par commande, les plus récents en premier, sans révéler les
 motifs ni les autres entrées du répertoire. L’absence d’avis ne garantit
 donc pas la présence d’un fichier.
 
-Dans l’ordre inverse, après un résultat du shell, `read` peut ajouter
-le champ `shell_notice` pour une exclusion intégrée certaine. Il laisse
-intacts le texte du fichier et le curseur. La sonde vérifie les deux
-ordres, la mise à jour de `.ignore` entre commandes, le code de sortie,
-les flux, la publication et le silence pour les chemins ordinaires.
-L’effet de ces indications sur les décisions des modèles reste à mesurer.
+Quand le shell est disponible, [`read`](../../crates/argentic-harness/src/tools/output.rs)
+signale une exclusion intégrée dès la première lecture du chemin, quel que
+soit l’ordre des appels. Le champ `shell_notice` reste séparé du texte du
+fichier et du curseur. Les pages suivantes ne répètent pas l’avis tant que
+le chemin reste en mémoire. Les règles locales, qui peuvent changer,
+sont évaluées à la préparation de chaque commande.
+
+## Résultats locaux du 21 décembre 2026
+
+Les neuf scénarios communs donnent les mêmes fichiers accessibles et
+les mêmes verdicts sur l’hôte de référence `ef682de` et sur le nouvel
+hôte Linux. La sonde supplémentaire vérifie les deux ordres, la mise à
+jour de `.ignore` entre commandes, le code de sortie, les flux, la
+publication et le silence pour les chemins ordinaires.
+
+Dans les [quatre rejeux ciblés](prerequis.md), le fournisseur simulé
+reçoit désormais l’avis avant la commande qui recrée le prérequis. Le
+verdict reste invalide dans les quatre cas. Les actions sont imposées
+par le scénario. L’effet sur les décisions des modèles reste à mesurer.
+
+Les contrôles locaux complémentaires ont réussi sous Linux ARM64 avec
+Bubblewrap, Rust 1.97.1 et des fournisseurs simulés.
+
+- Les 386 tests standard du harnais et ses quatre tests optionnels passent.
+  Les mesures de préparation des copies utilisent 1 000 fichiers.
+- Les 168 tests ciblés du runtime couvrent notamment les permissions, le
+  shell, le canal de réponse et l’intégration de l’hôte Argentic.
+- Le banc accepte les verdicts prévus pour 203 exemples des 20 missions
+  standard et 32 exemples des huit missions complémentaires. Les 25 missions
+  propres à l’audit passent chacune leurs quatre contrôles.
+- Les essais de réponse et de refus conservent le barème P0 et le
+  caractère facultatif de P1. Aucune campagne payante n’a été lancée.
 
 ## Reproduire les observations
 
 Depuis la racine du dépôt sous Linux, avec Python 3.11 ou ultérieur,
-Git, Bubblewrap et les [binaires de référence et candidat](reponses.md#méthode-et-contrôles),
-exécuter la commande suivante. Un seul binaire suffit aussi.
+Git, Bubblewrap et Rust 1.97.1, construire l’hôte courant puis vérifier
+les avis. Pour rejouer les contrôles communs sur un ancien hôte, passer
+son chemin au même script sans `--notices`.
 
 ```bash
-python3 -B docs/audit-harnais/sondes_visibilite.py "$base" "$candidate"
+cargo build --locked --manifest-path crates/argentic-runtime/Cargo.toml --bin argentic-host
+candidate="${CARGO_TARGET_DIR:-crates/argentic-runtime/target}/debug/argentic-host"
 python3 -B docs/audit-harnais/sondes_visibilite.py --notices "$candidate"
+python3 -B docs/audit-harnais/sondes_prerequis.py --notices "$candidate"
 ```
 
 Le fournisseur local dicte les appels. L’hôte exécute les outils sur de
