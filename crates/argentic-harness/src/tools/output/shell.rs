@@ -27,7 +27,7 @@ impl StreamOffsets {
     fn page(self, page: Page) -> ModelPage {
         ModelPage {
             stream_offsets: (page.text.len() > 256).then_some(self),
-            page,
+            ..page.into()
         }
     }
 

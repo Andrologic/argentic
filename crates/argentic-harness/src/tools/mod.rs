@@ -889,7 +889,8 @@ impl Registry {
         let tracker = TaskTracker::new();
         let output = self
             .execute_read(call, cancel, &tracker, &ToolOutput::default(), false)
-            .await;
+            .await
+            .map(|result| result.page);
         tracker.close();
         tracker.wait().await;
         output
@@ -972,9 +973,7 @@ impl Registry {
             }
             return Err("Unknown tool".into());
         }
-        self.execute_read(call, cancel, tracker, output, true)
-            .await
-            .map(Into::into)
+        self.execute_read(call, cancel, tracker, output, true).await
     }
 
     pub(crate) async fn execute_read(
@@ -984,7 +983,7 @@ impl Registry {
         tracker: &TaskTracker,
         output: &ToolOutput,
         may_prompt: bool,
-    ) -> Result<Page, String> {
+    ) -> Result<ModelPage, String> {
         let (args, path) = self.read_arguments(&call)?;
         let root = &self.roots[args.root];
         let absolute = root.absolute(&path);
@@ -1024,7 +1023,14 @@ impl Registry {
         let output = output.clone();
         tracker
             .spawn_blocking(move || {
-                registry.read_sync(&call, args, &path, &cancel, &policy, &output)
+                let index = args.root;
+                let page = registry.read_sync(&call, args, &path, &cancel, &policy, &output)?;
+                let mut result = ModelPage::from(page);
+                if registry.toolbox.shell && call.name == "read" {
+                    // Track the requested name only, never a resolved link target.
+                    result.read_path = Some((index, path));
+                }
+                Ok(result)
             })
             .await
             .map_err(|e| e.to_string())?
@@ -1425,9 +1431,9 @@ impl Registry {
                     continue;
                 }
                 let hidden = recursive && name.starts_with('.');
-                match match_budget.ignored(rules.iter().rev(), &child, is_dir, hidden) {
-                    Ok(true) => continue,
-                    Ok(false) => {}
+                match match_budget.ignore_source(rules.iter().rev(), &child, is_dir, hidden) {
+                    Ok(Some(_)) => continue,
+                    Ok(None) => {}
                     Err(limit) => {
                         stopped = Some((limit.reason(), "entry"));
                         break;

@@ -96,7 +96,7 @@ vérifie directement les deux outils et le montage. Pour prendre en charge
 ce cas dans P2, il faudrait déclarer la racine, le chemin relatif et
 l’empreinte attendue de chaque entrée externe.
 
-## Changement recommandé dans le harnais
+## Avis de visibilité dans le harnais
 
 Le [contrôle de lecture](../../crates/argentic-harness/src/tools/mod.rs#L980)
 vérifie l’autorisation puis [ouvre le chemin demandé](../../crates/argentic-harness/src/tools/mod.rs#L1160).
@@ -109,27 +109,27 @@ Les [limites de taille et les contraintes sur les liens](../../crates/argentic-h
 peuvent aussi conduire à une omission.
 
 Le [message système](../../crates/argentic-runtime/src/agsdl_host_argentic030/prompt.rs#L130)
-prévient déjà que des dépendances peuvent manquer. Le problème concret
-est que la [préparation](../../crates/argentic-harness/src/tools/shell/workspace.rs#L250)
-omet silencieusement les chemins exclus, alors que la [publication](../../crates/argentic-harness/src/tools/shell/workspace.rs#L404)
-signale les écritures écartées. Un fichier temporaire retiré avant cette
-publication ne laisse aucun signal de ce type.
+prévient déjà que des dépendances peuvent manquer. Désormais, le
+[résultat du shell](../../crates/argentic-harness/src/tools/shell/mod.rs)
+précise aussi quels fichiers déjà lus ont été écartés lors de la copie.
+L’avis indique la racine, le chemin demandé et la source du filtre
+(exclusion intégrée, `shellExcludes`, `.ignore`, `.gitignore` ou
+`.git/info/exclude`). Il couvre un parent exclu, même si la commande
+recrée temporairement un fichier ou modifie les règles.
 
-Je recommande un **avis ciblé dans le résultat du shell**. Lors de la copie,
-conserver la catégorie du filtre pour quelques chemins que le même agent
-a déjà lus et qui demeurent autorisés. Traiter aussi l’exclusion d’un
-parent. Utiliser le [champ d’avis existant](../../crates/argentic-harness/src/tools/shell/mod.rs#L1084)
-pour indiquer par exemple « `.venv/rate.dat` était absent au démarrage
-de cette commande. Le shell exclut `.venv/` par défaut. »
+Le harnais conserve au plus 16 chemins distincts lus avec succès par
+l’agent, de 256 octets au maximum. Il vérifie de nouveau le droit de
+lecture à la préparation et à la publication. Il cite au plus trois
+chemins par commande, les plus récents en premier, sans révéler les
+motifs ni les autres entrées du répertoire. L’absence d’avis ne garantit
+donc pas la présence d’un fichier.
 
-Limiter ce diagnostic aux chemins connus, sans énumérer les entrées
-privées ni publier le contenu des règles. Ne déduire aucune autorisation
-de la lecture précédente. Si la commande précède la lecture, un avis lors
-de la lecture peut expliquer une exclusion intégrée certaine. Tester les
-deux ordres, un changement de règle entre appels et l’absence d’avis pour
-un fichier ordinaire. Le code de sortie, les flux et les fichiers publiés
-doivent rester inchangés. Cette proposition reste à mettre en œuvre
-et à évaluer auprès des modèles.
+Dans l’ordre inverse, après un résultat du shell, `read` peut ajouter
+le champ `shell_notice` pour une exclusion intégrée certaine. Il laisse
+intacts le texte du fichier et le curseur. La sonde vérifie les deux
+ordres, la mise à jour de `.ignore` entre commandes, le code de sortie,
+les flux, la publication et le silence pour les chemins ordinaires.
+L’effet de ces indications sur les décisions des modèles reste à mesurer.
 
 ## Reproduire les observations
 
@@ -139,6 +139,7 @@ exécuter la commande suivante. Un seul binaire suffit aussi.
 
 ```bash
 python3 -B docs/audit-harnais/sondes_visibilite.py "$base" "$candidate"
+python3 -B docs/audit-harnais/sondes_visibilite.py --notices "$candidate"
 ```
 
 Le fournisseur local dicte les appels. L’hôte exécute les outils sur de

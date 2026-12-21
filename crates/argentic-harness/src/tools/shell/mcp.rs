@@ -260,6 +260,7 @@ impl Registry {
                     root,
                     workspace::Admission {
                         staging_parent: Some(&parent),
+                        recent_reads: &[],
                         writable: false,
                         hash_for_git: false,
                         limits: &limits,

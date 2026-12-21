@@ -983,6 +983,18 @@ fixed generated-directory patterns, including `target/`, `node_modules/`,
 markers. `shellExcludes` adds gitignore-style patterns without negation.
 It accepts up to 1,024 patterns including the defaults, at most 1 KiB each.
 
+On a completed command, the model's shell header can identify up to three
+recently read files that staging excluded, including through a parent
+directory. It gives the root number, requested path and filter source.
+It never echoes the local rule. The harness keeps the last 16 distinct
+successful `read` paths of up to 256 bytes for this purpose and rechecks
+read access at staging and publication. A notice describes the initial
+copy even when the command changes an ignore file or recreates a path.
+After a shell result, a `read` below a built-in excluded directory can
+also return `shell_notice` alongside `text` and `next_cursor`. This leaves
+raw file content and pagination unchanged. Silence does not prove a file
+was staged.
+
 Excluded paths start absent. The shell can generate them in a writable copy
 for use during that call. Installations into `node_modules/` or `.venv/` are
 discarded when the call ends. The tool reports the number of excluded or

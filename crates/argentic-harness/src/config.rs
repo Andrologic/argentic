@@ -76,7 +76,7 @@ const DEFAULTS: &[(&str, u32)] = &[
     ("shellWorkStageMiB", 16_384),
 ];
 
-const SHELL_EXCLUDES: &[&str] = &[
+pub(crate) const SHELL_EXCLUDES: &[&str] = &[
     "target/",
     "node_modules/",
     ".venv/",

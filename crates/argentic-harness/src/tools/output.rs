@@ -3,7 +3,7 @@ pub(super) mod shell;
 
 use std::{
     io::{self, Write},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc, Mutex,
@@ -20,6 +20,8 @@ const MAX_BYTES: usize = 50 * 1024;
 const DEFAULT_GREP_LINES: usize = 64;
 const DEFAULT_GREP_BYTES: usize = 4 * 1024;
 const MAX_ARTIFACT_BYTES_PER_WORK: usize = 64 * 1024 * 1024;
+const MAX_RECENT_READS: usize = 16;
+const MAX_NOTICE_PATH_BYTES: usize = 256;
 
 const CONTINUED: &str =
     "[Page truncated. Pass next_cursor as cursor with the same query to continue.]";
@@ -70,6 +72,10 @@ pub(crate) struct ModelPage {
     pub(crate) page: Page,
     #[serde(skip_serializing_if = "Option::is_none")]
     stream_offsets: Option<shell::StreamOffsets>,
+    #[serde(skip)]
+    pub(super) read_path: Option<(usize, PathBuf)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shell_notice: Option<String>,
 }
 
 impl From<Page> for ModelPage {
@@ -77,6 +83,8 @@ impl From<Page> for ModelPage {
         Self {
             page,
             stream_offsets: None,
+            read_path: None,
+            shell_notice: None,
         }
     }
 }
@@ -157,6 +165,8 @@ pub struct ToolOutput {
     // own dispatch loop can establish that it has a shell observation.
     revision: Option<Arc<AtomicUsize>>,
     shell_revision: Option<usize>,
+    // Per receiving model, in dispatch order. Never used to grant access.
+    pub(super) recent_reads: Arc<Vec<(usize, PathBuf)>>,
 }
 
 #[derive(Debug, Default)]
@@ -209,6 +219,7 @@ impl ToolOutput {
             publication_failures: Some(Arc::default()),
             revision: Some(Arc::default()),
             shell_revision: None,
+            recent_reads: Arc::default(),
             work_resources: None,
             read_versions: Some(Arc::default()),
             guidance: Some(Arc::default()),
@@ -253,6 +264,35 @@ impl ToolOutput {
         self.shell_revision
             .zip(self.revision.as_ref())
             .is_some_and(|(seen, revision)| seen != revision.load(Ordering::Relaxed))
+    }
+
+    /// Record only accepted native reads, in order even for parallel batches.
+    /// Keep a notice separate from raw file text, cursors and artifacts.
+    pub(crate) fn observe_read(&mut self, result: &mut ModelPage) {
+        let Some(read) = result.read_path.take() else {
+            return;
+        };
+        let path = &read.1;
+        if self.shell_revision.is_some() {
+            // Only literal built-in directory exclusions are certain without
+            // another walk. Local rules can change between calls.
+            if let Some(pattern) = path.ancestors().skip(1).find_map(|dir| {
+                let name = dir.file_name()?.to_str()?;
+                crate::config::SHELL_EXCLUDES
+                    .iter()
+                    .find(|pattern| pattern.strip_suffix('/') == Some(name))
+            }) {
+                result.shell_notice = Some(format!(
+                    "Shell staging excludes {pattern} by default. This read used the original file."
+                ));
+            }
+        }
+        if path.as_os_str().len() <= MAX_NOTICE_PATH_BYTES {
+            let recent = Arc::make_mut(&mut self.recent_reads);
+            recent.retain(|entry| entry != &read);
+            recent.insert(0, read);
+            recent.truncate(MAX_RECENT_READS);
+        }
     }
 
     /// Return whether a separate reminder is needed. A completed command
@@ -681,6 +721,41 @@ fn fingerprint(scope: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_reads_are_bounded_and_distinguish_roots_and_directories() -> io::Result<()> {
+        fn read(output: &mut ToolOutput, root: usize, path: &str) -> io::Result<serde_json::Value> {
+            let mut result = ModelPage::from(Page::one_shot("bytes", "read")?);
+            result.read_path = Some((root, path.into()));
+            output.observe_read(&mut result);
+            Ok(serde_json::to_value(result)?)
+        }
+        let mut output = ToolOutput::for_work(None);
+        let plain = serde_json::json!({"text":"bytes","next_cursor":null});
+        assert_eq!(read(&mut output, 0, "nested/target/a")?, plain);
+        output.observe_publication(true);
+        assert_eq!(read(&mut output, 0, "target")?, plain);
+        assert_eq!(read(&mut output, 0, "targeted/a")?, plain);
+        for root in [1, 0, 0] {
+            let page = read(&mut output, root, "nested/target/a")?;
+            assert!(page["shell_notice"]
+                .as_str()
+                .is_some_and(|s| s.contains("target/")));
+            assert_eq!(page["text"], "bytes");
+        }
+        assert_eq!(output.recent_reads.len(), 4);
+        assert_eq!(output.recent_reads[0].0, 0);
+        assert_eq!(output.recent_reads[1].0, 1);
+        let worker = output.clone();
+        for i in 0..MAX_RECENT_READS {
+            read(&mut output, 0, &i.to_string())?;
+        }
+        read(&mut output, 0, &"x".repeat(MAX_NOTICE_PATH_BYTES + 1))?;
+        assert_eq!(output.recent_reads.len(), MAX_RECENT_READS);
+        assert_eq!(output.recent_reads[MAX_RECENT_READS - 1].1, Path::new("0"));
+        assert_eq!(worker.recent_reads.len(), 4);
+        Ok(())
+    }
 
     #[test]
     fn a_shell_worker_observes_earlier_results_without_invalidating_its_own_output() {

@@ -844,21 +844,33 @@ fn run(
                 && git::is_checkout(&root.directory);
             #[cfg(target_os = "macos")]
             let hash_for_git = false;
+            let ignore_files = super::ignore::IgnoreFiles::new(
+                &registry,
+                root,
+                admission.policy.as_slice(),
+                cancel,
+            );
+            let recent_reads: Vec<_> = output
+                .recent_reads
+                .iter()
+                .filter(|(index, path)| {
+                    *index == snapshots.len()
+                        && !admission.read_approval_required
+                        && ignore_files.can_read(path)
+                })
+                .map(|(_, path)| path.as_path())
+                .collect();
             let snapshot = workspace::Snapshot::new(
                 root,
                 workspace::Admission {
                     staging_parent: Some(&parent),
+                    recent_reads: &recent_reads,
                     writable: write,
                     hash_for_git,
                     limits,
                     cancel,
                 },
-                super::ignore::IgnoreFiles::new(
-                    &registry,
-                    root,
-                    admission.policy.as_slice(),
-                    cancel,
-                ),
+                ignore_files,
             )
             .map_err(|error| resources.staging_error(error).to_string())?;
             #[cfg(target_os = "linux")]
@@ -1035,6 +1047,22 @@ fn run(
             recheck_shell(&publication, &args.command, approved_by)?;
             let mut pending = Vec::new();
             let mut notices = String::new();
+            // Report the staging decision even if the command recreated the
+            // file or changed the rules. Check access again under the new lease.
+            let excluded = output.recent_reads.iter().filter_map(|(index, path)| {
+                let reason = snapshots.get(*index)?.snapshot.notices.excluded_reads.get(path)?;
+                let root = &registry.roots[*index];
+                (!publication.read_approval_required
+                    && registry.live_path_effect(&publication, root, Action::Read, &root.absolute(path)) == Effect::Allow)
+                    .then_some((index, path, reason))
+            });
+            for (index, path, reason) in excluded.take(3) {
+                use std::fmt::Write as _;
+                let _ = writeln!(
+                    notices,
+                    "Shell staging omitted previously read {path:?} in root {index} ({reason})."
+                );
+            }
             if in_memory {
                 notices.push_str(
                     "Shell staging is on a memory filesystem, tree budgets capped at 128 MiB and reusable scratch disabled.\n",
@@ -1462,6 +1490,7 @@ mod dispatch_tests {
         let root = dir.path();
         std::fs::create_dir_all(root.join(".git/info")).unwrap();
         std::fs::create_dir_all(root.join("nested/.git")).unwrap();
+        std::fs::create_dir_all(root.join("target")).unwrap();
         for (path, text) in [
             (".gitignore", "*.log\n.env*\n"),
             (".git/info/exclude", "local.txt\n"),
@@ -1474,6 +1503,8 @@ mod dispatch_tests {
             (".env.local", ""),
             ("nested/keep.log", ""),
             ("nested/local.txt", ""),
+            ("target/allowed", ""),
+            ("target/unread", ""),
         ] {
             std::fs::write(root.join(path), text).unwrap();
         }
@@ -1496,6 +1527,14 @@ mod dispatch_tests {
             &serde_json::json!({}),
         )
         .unwrap();
+        let mut observations = super::super::ToolOutput::for_work(None);
+        observations.recent_reads = Arc::new(vec![
+            (0, "target/allowed".into()),
+            (0, "keep.log".into()),
+            (0, ".env".into()),
+            (0, "drop.log".into()),
+            (0, ".env.local".into()),
+        ]);
         let output = registry
             .execute(
                 ToolCall {
@@ -1517,12 +1556,21 @@ mod dispatch_tests {
                 },
                 CancellationToken::new(),
                 &TaskTracker::new(),
-                &super::super::ToolOutput::default(),
+                &observations,
                 &settings,
             )
             .await
             .unwrap();
         assert!(output.text.starts_with("Exit status: 0"), "{}", output.text);
+        assert_eq!(output.text.matches("Shell staging omitted").count(), 3);
+        assert!(output
+            .text
+            .contains("\"target/allowed\" in root 0 (default shell exclusion)"));
+        assert!(output.text.contains("\"drop.log\" in root 0 (.gitignore)"));
+        assert!(output
+            .text
+            .contains("\".env.local\" in root 0 (shellExcludes)"));
+        assert!(!output.text.contains("target/unread"));
         assert!(
             output.text.contains("excluded from publication"),
             "{}",
@@ -1536,6 +1584,57 @@ mod dispatch_tests {
             std::fs::read_to_string(root.join(".ignore")).unwrap(),
             "edited\n"
         );
+    }
+
+    #[tokio::test]
+    async fn shell_notices_require_current_read_access_even_below_an_excluded_parent() {
+        if let Err(error) = preflight() {
+            assert_ne!(
+                std::env::var("ARGENTIC_REQUIRE_BWRAP").as_deref(),
+                Ok("1"),
+                "{error}"
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("target")).unwrap();
+        std::fs::write(root.join("target/blocked"), "").unwrap();
+        std::fs::write(root.join("target/allowed"), "").unwrap();
+        let rules = [Rule {
+            action: Action::Read,
+            pattern: Some("target/blocked".into()),
+            effect: Effect::Deny,
+        }];
+        let policy =
+            Policy::compile_rules(root, None, Some(Preset::Workspace), None, &rules).unwrap();
+        let registry = Arc::new(
+            Registry::new(&[root.to_owned()], policy, serde_json::json!(true))
+                .unwrap()
+                .with_shell(),
+        );
+        let mut observations = super::super::ToolOutput::for_work(None);
+        observations.recent_reads = Arc::new(vec![
+            (0, "target/blocked".into()),
+            (0, "target/allowed".into()),
+        ]);
+        let page = registry
+            .execute(
+                ToolCall {
+                    id: "visibility".into(),
+                    name: "shell".into(),
+                    arguments: serde_json::json!({"command":"test ! -e target"}).to_string(),
+                },
+                CancellationToken::new(),
+                &TaskTracker::new(),
+                &observations,
+                &crate::config::Settings::default(),
+            )
+            .await
+            .unwrap();
+        assert!(page.text.starts_with("Exit status: 0"));
+        assert!(page.text.contains("target/allowed"));
+        assert!(!page.text.contains("target/blocked"));
     }
 
     #[tokio::test]

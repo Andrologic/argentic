@@ -1463,7 +1463,6 @@ impl Instance<'_> {
                             .instrument(tracing::info_span!("argentic.tool", turn))
                     })
                     .buffered(batch.len())
-                    .map(|result| result.map(Into::into))
                     .collect::<Vec<_>>()
                     .await
             } else {
@@ -1495,6 +1494,7 @@ impl Instance<'_> {
                             file,
                         });
                     }
+                    self.output.observe_read(&mut result);
                     Ok(result)
                 }) {
                     Ok(page) => {

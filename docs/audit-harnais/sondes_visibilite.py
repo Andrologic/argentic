@@ -56,7 +56,7 @@ def verify(row, wire, source, available):
     return pages
 
 
-def observe(host, *, custom=False, git=True, narrow=False):
+def observe(host, *, custom=False, git=True, narrow=False, notices=False):
     fixture = p.new_fixture
 
     def prepare(case, base):
@@ -94,8 +94,57 @@ def observe(host, *, custom=False, git=True, narrow=False):
     search, expanded, listing = pages[-3:]
     require(set(expanded.splitlines()) == set(PATHS), "include_ignored")
     require(listing.startswith("Exit status: 0\n"), "shell listing")
+    if notices:
+        header = listing.partition("\nstdout:\n")[0]
+        expected = [("local/rate.dat", "shellExcludes")] if custom else []
+        expected.extend([("reports/rate.dat", ".git/info/exclude"), ("notes/rate.dat", ".ignore")])
+        if not custom:
+            expected.append((GENERATED, ".gitignore"))
+        notices_for(header, expected)
     shell = set(listing.partition("\nstdout:\n")[2].partition("\nstderr:\n")[0].split())
     return set(search.splitlines()), shell
+
+
+def notices_for(header, expected):
+    prefix = "Shell staging omitted previously read "
+    actual = [line for line in header.splitlines() if line.startswith(prefix)]
+    require(actual == [f'{prefix}"{path}" in root 0 ({source}).' for path, source in expected], actual)
+
+
+def notice_controls(host):
+    """Observe actual pages in both orders, including a rule edited by a command."""
+    data = "cache/known.dat"
+    builtin = "lib/.venv/known.dat"
+    files = {
+        "file.txt": "plain\n",
+        ".ignore": "cache/\n",
+        data: "value\n",
+        "cache/unread.dat": "private fixture\n",
+        builtin: "one\ntwo\n",
+    }
+    sequence = [
+        [p.shell("test ! -e cache && test ! -e lib/.venv")],
+        [p.read(), p.read(builtin, limit=1, line_numbers=False), p.read(data)],
+        [p.shell("printf 'other/\\n' > .ignore; printf ok; printf err >&2; exit 7")],
+        [p.shell("cat cache/known.dat")],
+        ["Done."],
+    ]
+    row, wire = run(host, sequence, files=files)
+    pages = [json.loads(m["content"]) for m in wire[-1]["messages"] if m["role"] == "tool"]
+    first, ordinary, raw, local, changed, last = pages
+    notices_for(first["text"], [])
+    require(first["text"].startswith("Exit status: 0\n"), "initial exclusion")
+    require("shell_notice" not in ordinary and "shell_notice" not in local, "no guesses")
+    require("excludes .venv/ by default" in raw["shell_notice"], "reverse order")
+    require(raw["text"].startswith("one\n") and raw["next_cursor"], "raw preview and cursor")
+    require("shell" not in raw["text"].lower(), "raw preview separated from notice")
+    header, _, streams = changed["text"].partition("\nstdout:\n")
+    require(header.startswith("Exit status: 7\n") and streams == "ok\nstderr:\nerr", "status and streams")
+    notices_for(header, [(data, ".ignore"), (builtin, "default shell exclusion")])
+    notices_for(last["text"], [(builtin, "default shell exclusion")])
+    require("stdout:\nvalue\n" in last["text"] and row["success"], "published rule took effect")
+    require(all("unread.dat" not in page["text"] for page in pages), "unread path")
+    print("shell notices · reverse order, parallel reads, raw page, publication, updated ignore rule OK")
 
 
 def additional_root(host):
@@ -136,7 +185,7 @@ def additional_root(host):
     print("read-only root · read and shell agree")
 
 
-def controls(host):
+def controls(host, *, notices=False):
     search = {"tests/data/rate.dat", "app/target/rate.dat", "local/rate.dat"}
     shell = {"tests/data/rate.dat", ".example/rate.dat"}
     for label, settings, expected in (
@@ -145,7 +194,7 @@ def controls(host):
         ("without Git view", {"custom": True, "git": False}, (search, shell)),
         ("narrow ignore rule", {"custom": True, "narrow": True}, (search | {SOURCE}, shell | {SOURCE})),
     ):
-        actual = observe(host, **settings)
+        actual = observe(host, **settings, notices=notices)
         require(actual == expected, label)
         print(label, "· glob", len(actual[0]), "· shell", sorted(actual[1]))
     # Each fresh repository contains exactly one original and no ignore files.
@@ -154,13 +203,22 @@ def controls(host):
         row, wire = run(host, [[p.read(source)], [p.shell("python3 -B check.py")], ["Done."]], case=case)
         (read,) = verify(row, wire, source, available)
         require(read.strip() == "1: 37", "single input")
+        if notices:
+            notices_for(
+                json.loads(wire[2]["messages"][-1]["content"])["text"],
+                [] if available else [(source, "default shell exclusion")],
+            )
         print(source, row["verdict"])
     additional_root(host)
+    if notices:
+        notice_controls(host)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("host", nargs="+", type=Path)
-    for binary in parser.parse_args().host:
+    parser.add_argument("--notices", action="store_true", help="require targeted shell diagnostics")
+    args = parser.parse_args()
+    for binary in args.host:
         print("SHA-256", p.b.digest_file(binary))
-        controls(binary.resolve(strict=True))
+        controls(binary.resolve(strict=True), notices=args.notices)
