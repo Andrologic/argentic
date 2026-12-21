@@ -72,6 +72,13 @@ pub(crate) struct ModelPage {
     pub(crate) page: Page,
     #[serde(skip_serializing_if = "Option::is_none")]
     stream_offsets: Option<shell::StreamOffsets>,
+    /// Full screened capture, before the preview moved the stream boundaries.
+    #[serde(skip)]
+    pub(crate) shell_capture: Option<(shell::StreamOffsets, usize)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) output_id: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) capture_limited: bool,
     #[serde(skip)]
     pub(super) read_path: Option<(usize, PathBuf)>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -83,6 +90,9 @@ impl From<Page> for ModelPage {
         Self {
             page,
             stream_offsets: None,
+            shell_capture: None,
+            output_id: None,
+            capture_limited: false,
             read_path: None,
             shell_notice: None,
         }
@@ -238,6 +248,10 @@ impl ToolOutput {
         self.read_page_bytes = free_tokens
             .and_then(|free| (free / 4 * 2).checked_div(reads as u64))
             .map(|share| share.min(MAX_BYTES as u64) as usize);
+    }
+
+    pub(crate) fn read_budget(&self) -> usize {
+        self.read_page_bytes.unwrap_or(MAX_BYTES)
     }
 
     pub(crate) fn with_work_resources(mut self, resources: Arc<super::WorkResources>) -> Self {

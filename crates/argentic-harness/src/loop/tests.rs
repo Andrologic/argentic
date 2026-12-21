@@ -10,6 +10,7 @@ use super::*;
 
 mod read_conflicts;
 mod read_cycle;
+mod shell_output;
 
 #[test]
 fn optional_result_hints_are_bounded_and_do_not_close_open_schemas() {

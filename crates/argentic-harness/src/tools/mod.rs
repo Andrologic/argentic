@@ -824,6 +824,10 @@ impl Registry {
         &self.toolbox.definitions
     }
 
+    pub(crate) fn shell_enabled(&self) -> bool {
+        self.toolbox.shell
+    }
+
     pub(crate) async fn prepare_extensions(
         &self,
         cancel: &CancellationToken,

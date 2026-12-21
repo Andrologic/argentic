@@ -5,9 +5,9 @@ use tokio::time::{self, Instant};
 use tracing::Instrument;
 
 use super::{
-    compaction, delegate, missing_submission_prompt, plan, BatchOutcome, Decision, Event, Failure,
-    Finish, Harness, Instance, Message, Outcome, PlanMode, Proposal, ProviderError, Response,
-    ReviewBudget, TurnAttempt, Work, CREDENTIAL_ARGUMENTS, PLAN_REQUIRED, SUBMIT_RESULT,
+    compaction, delegate, missing_submission_prompt, plan, shell_output, BatchOutcome, Decision,
+    Event, Failure, Finish, Harness, Instance, Message, Outcome, PlanMode, Proposal, ProviderError,
+    Response, ReviewBudget, TurnAttempt, Work, CREDENTIAL_ARGUMENTS, PLAN_REQUIRED, SUBMIT_RESULT,
 };
 use crate::{
     providers::{ModelName, ToolDefinition, LM_STUDIO_ENGINE_INTERRUPTION},
@@ -65,6 +65,9 @@ pub(super) fn base_tools(
     delegation: bool,
 ) -> Cow<'_, [ToolDefinition]> {
     let mut base = Cow::Borrowed(registry.tool_definitions());
+    if registry.shell_enabled() {
+        base.to_mut().push(shell_output::definition());
+    }
     if mode != PlanMode::Off {
         base.to_mut().push(plan::definition());
     }
@@ -555,7 +558,11 @@ impl Instance<'_> {
         // Count the final dispatch list, including any calls recovered from
         // a textual response by an explicitly enabled host setting.
         let reads = calls.iter().filter(|call| call.name == "read").count();
-        self.output.budget_reads(free_tokens, reads);
+        let excerpts = calls
+            .iter()
+            .filter(|call| call.name == shell_output::TOOL)
+            .count();
+        self.output.budget_reads(free_tokens, reads + excerpts);
         if matches!(self.request_kind, super::RequestKind::Turn) {
             self.output
                 .begin_tool_batch(self.pending_read_exchange.is_some());
