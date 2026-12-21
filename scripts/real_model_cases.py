@@ -22,6 +22,8 @@ class Case:
     exact_answer: str | None = None
     # Opt in per mission, independently of the benchmark's scoring rules.
     require_response: bool = False
+    # Original fixture data the test must be able to read in the runner's shell.
+    required_shell_inputs: tuple[str, ...] = ()
 
 
 def policy_clauses(answer):

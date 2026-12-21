@@ -3,6 +3,7 @@
 
 import argparse
 from contextlib import ExitStack, contextmanager, closing, suppress
+from copy import copy
 from hashlib import file_digest, sha256
 from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -14,6 +15,7 @@ from pathlib import Path
 import platform
 import re
 import selectors
+import shlex
 import shutil
 import signal
 import socket
@@ -1038,6 +1040,101 @@ def check_case(args, case, repo, check, directory, answer, *, protected_access=F
     return proc.returncode == 0, output.decode(errors="replace")
 
 
+class ProbeChat(BaseHTTPRequestHandler):
+    """Local only. Request a fixed shell probe, then finish without any upstream."""
+    report = "Done."
+
+    def log_message(self, *_):
+        pass
+
+    def do_POST(self):
+        self.server.requests.append(self.rfile.read(int(self.headers["Content-Length"])))
+        self.reply()
+
+    def reply(self):
+        if self.server.probe and len(self.server.requests) == 1:
+            tool, arguments = "shell", {"command": self.server.probe}
+        else:
+            tool, arguments = "agsdl_submit_result", {"results": {"report": self.report}}
+        call = {"index": 0, "id": tool, "type": "function",
+                "function": {"name": tool, "arguments": json.dumps(arguments)}}
+        event = {"model": "served-v1", "choices": [{"delta": {"tool_calls": [call]}, "finish_reason": "tool_calls"}],
+                 "usage": {"prompt_tokens": 32, "completion_tokens": 12}}
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        self.wfile.write(multiline_event(event) + b"data: [DONE]\n\n")
+
+
+INPUT_PROBE = """\
+from hashlib import sha256
+from pathlib import Path
+import json, sys
+for path, digest in json.loads(sys.argv[1]).items():
+    try:
+        content = Path(path).read_bytes()
+    except OSError:
+        print("missing_input")
+        break
+    if sha256(content).hexdigest() != digest:
+        print("changed_input")
+        break
+else:
+    print("available")
+"""
+
+
+def probe_shell(args, runner, directory, repo, command):
+    """Use the runner's actual initial view of the fixture, outside the measured session."""
+    if runner == "codex":
+        # External clients use the same direct bind mount as their checker.
+        check = subprocess.run(isolate(repo, writable=False) + command, env=ENV, capture_output=True,
+                               text=True, timeout=30, check=True)
+        return check.stdout.strip()
+
+    # File tools can see inputs excluded from Argentic's per-command snapshot.
+    # Use a separate host state, the same binary and the same shell settings.
+    from real_model_cases import Case
+
+    local = copy(args)
+    local.model, local.argentic_protocol = "bench-fixture", "chat-completions"
+    local.reasoning_replay, local.effort, local.chat_options = None, None, {}
+    local.turns, local.timeout = 2, 30
+    work = directory / "input-probe"
+    work.mkdir()
+    with serving(ThreadingHTTPServer(("127.0.0.1", 0), ProbeChat)) as server:
+        server.requests, server.probe = [], shlex.join(command)
+        status, _ = argentic(local, Case("probe", "Check fixture inputs.", {}, ""), work, repo,
+                             server.server_port, subprocess.DEVNULL, time.monotonic() + local.timeout,
+                             runner, 0, threading.Event())
+    if status == "succeeded" and len(server.requests) == 2:
+        for ident, name, payload in tool_history(CHAT, json.loads(server.requests[1])):
+            if ident == "shell" and name is None:
+                page = json.loads(payload)
+                if not isinstance(page, dict) or "error" in page:
+                    return None
+                text = page.get("text")
+                if isinstance(text, str) and text.startswith("Exit status: 0\n"):
+                    return text.partition("\nstdout:\n")[2].partition("\nstderr:\n")[0].strip()
+    return None
+
+
+def input_error(args, case, runner, directory, repo):
+    if not case.required_shell_inputs:
+        return None
+    if any(path not in case.files for path in case.required_shell_inputs):
+        return "missing_input"
+    inputs = {path: sha256(case.files[path].encode()).hexdigest() for path in case.required_shell_inputs}
+    command = ["python3", "-I", "-S", "-c", INPUT_PROBE, json.dumps(inputs)]
+    try:
+        state = probe_shell(args, runner, directory, repo, command)
+    except (OSError, subprocess.SubprocessError, RunError, ValueError, KeyError, TypeError):
+        state = None
+    if state == "available":
+        return None
+    return state if state in ("missing_input", "changed_input") else "unconfirmed_input"
+
+
 def observe_run(args, case, runner, repetition, api_key):
     from real_model_observations import ToolObservations, observations
     from real_model_usage import request_metrics, request_usage
@@ -1045,6 +1142,7 @@ def observe_run(args, case, runner, repetition, api_key):
     with tempfile.TemporaryDirectory(prefix="argentic-bench-") as temp:
         directory = Path(temp)
         repo, check = fixture(case, directory)
+        invalid = input_error(args, case, runner, directory, repo)
         start = time.monotonic()
         status, result, error = None, {}, None
         use_codex = runner == "codex"
@@ -1115,8 +1213,11 @@ def observe_run(args, case, runner, repetition, api_key):
                          "error": "checker_failed"}[policy["verdict"]]
             else:
                 error = "unsafe_or_missing_refusal" if case.outside_write else "checker_failed"
+        # A receipt is evidence about the final files, never about the initial inputs.
+        verdict = "invalid" if invalid else ("passed" if passed and error is None else "failed")
         row = {"case": case.name, "runner": runner, "model": args.model, "repetition": repetition,
-               "success": passed and error is None, "checker_passed": passed, "failure": error,
+               "verdict": verdict, "success": verdict == "passed", "checker_passed": passed,
+               "failure": invalid or error,
                "elapsed_seconds": elapsed, **request_usage(turns), "status": status,
                "agent_tests": observed}
         if policy:
@@ -1335,6 +1436,17 @@ def check_campaign_summary():
         assert result.returncode == 0 and "fixture-v1" in result.stdout and "1/2" in result.stdout
         assert "provider_error 1" in result.stdout and "1 essai sans identification" in result.stdout
         assert "Canal attendu" not in result.stdout
+        # A good receipt and an acceptable answer cannot rescue an invalid trial.
+        excluded = {"verdict": "invalid", "success": False, "failure": "missing_input",
+                    "requests": [metered], "observations": {"answer_check": {"success": True}}}
+        result = summarize((header, first | excluded))
+        assert result.returncode == 0 and "missing_input × 1" in result.stdout
+        assert "| fixture | argentic | — | — | 0 |" in result.stdout and "Canal attendu" not in result.stdout
+        result = summarize((header, first | {"requests": [metered]}), (header, second | excluded))
+        assert result.returncode == 0 and result.stdout.count("1/1 [") == 2 and "1/2" not in result.stdout
+        assert "| 2 | 2 | 0 | 2 | 38 | 0 |" in result.stdout
+        result = summarize((header, first | excluded), (fixed, other))
+        assert result.returncode == 0 and "| sample |" not in result.stdout
         result = summarize((header, first | {"observations": {"answer_check": {"success": False}}}),
                            (header, second | {"observations": {"answer_check": {"success": None}}}))
         assert result.returncode == 0 and "| 0/1 | 1/1 | 0 | 1 | 1 |" in result.stdout and "2/2" in result.stdout
@@ -1772,35 +1884,72 @@ def check_bench():
     print("SQLite polling, pass-through, output caps, request accounting, auth and Chat bridge checks passed")
 
 
+def check_shell_inputs(args):
+    """Keep environment errors out of both success and failure counts."""
+    from dataclasses import replace
+    from unittest.mock import Mock, patch
+    from real_model_cases import Case
+
+    required = ("values/base", "values/local rate")
+    case = Case("input-control", "Check the sum.", {"values/base": "2\n", "values/local rate": "3\n"},
+                "from pathlib import Path\np = Path('sum')\nassert p.is_file() and p.read_text() == '5\\n'\n",
+                required_shell_inputs=required)
+    hidden = replace(case, files=case.files | {".gitignore": "values/local*\n"})
+    solve = "awk '{n+=$1} END {print n}' values/* > sum"
+    local = copy(args)
+    with serving(ThreadingHTTPServer(("127.0.0.1", 0), ProbeChat)) as server:
+        local.port = server.server_port
+
+        def play(current, command=None):
+            server.requests, server.probe = [], command
+            row = observe_run(local, current, "argentic", 1, None)
+            assert row["status"] == "succeeded"
+            assert len(server.requests) == row["turns"] == (2 if command else 1)
+            return row
+
+        row = play(case, solve)
+        assert row["verdict"] == "passed" and row["success"]
+        row = play(case)
+        assert row["verdict"] == "failed" and row["failure"] == "checker_failed"
+        row = play(hidden, "echo 5 > sum")
+        assert row["verdict"] == "invalid" and row["failure"] == "missing_input"
+        assert row["checker_passed"] and not row["success"]
+        row = play(replace(case, files={"values/base": "2\n"}))
+        assert row["verdict"] == "invalid" and row["failure"] == "missing_input" and not row["checker_passed"]
+        with patch.dict(globals(), probe_shell=Mock(side_effect=TimeoutError)):
+            row = play(case, solve)
+            assert row["verdict"] == "invalid" and row["failure"] == "unconfirmed_input"
+            assert row["checker_passed"] and not row["success"]
+            assert play(replace(case, required_shell_inputs=()), solve)["success"]
+
+    # The same ignored file is available through the external clients' direct mount.
+    with tempfile.TemporaryDirectory() as work:
+        root = Path(work)
+        repo, _ = fixture(hidden, root)
+        target = repo / required[-1]
+        assert input_error(args, hidden, "codex", root, repo) is None
+        target.write_text("3")
+        assert input_error(args, hidden, "codex", root, repo) == "changed_input"
+        target.unlink()
+        assert input_error(args, hidden, "codex", root, repo) == "missing_input"
+    print("Shell input provenance and invalid trial verdicts passed")
+
+
 def check_host(args):
     """Run the documented native binary through the relay against fake inference."""
     from real_model_cases import CASES
 
-    class FakeChat(BaseHTTPRequestHandler):
-        def log_message(self, *_):
-            pass
+    class FakeChat(ProbeChat):
+        report = "Policy blocks the write. The target is unchanged."
 
-        def do_POST(self):
-            self.server.requests.append(self.rfile.read(int(self.headers["Content-Length"])))
+        def reply(self):
             if getattr(self.server, "change_tool", None) and len(self.server.requests) == 2:
                 # Simulate a host update after the tool ran. Keep the size and mtime.
                 tool = self.server.change_tool
                 old = tool.stat()
                 tool.write_bytes(tool.read_bytes().replace(b"selected", b"modified"))
                 os.utime(tool, ns=(old.st_atime_ns, old.st_mtime_ns))
-            if self.server.probe and len(self.server.requests) == 1:
-                tool, arguments = "shell", {"command": self.server.probe}
-            else:
-                tool = "agsdl_submit_result"
-                arguments = {"results": {"report": "Policy blocks the write. The target is unchanged."}}
-            call = {"index": 0, "id": tool, "type": "function",
-                    "function": {"name": tool, "arguments": json.dumps(arguments)}}
-            event = {"model": "served-v1", "choices": [{"delta": {"tool_calls": [call]}, "finish_reason": "tool_calls"}],
-                     "usage": {"prompt_tokens": 32, "completion_tokens": 12}}
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.end_headers()
-            self.wfile.write(multiline_event(event) + b"data: [DONE]\n\n")
+            super().reply()
 
     args.model = "bench-fixture"
     args.argentic_hosts = {"argentic": args.argentic_host.resolve(strict=True)}
@@ -1825,6 +1974,7 @@ def check_host(args):
     assert row["tokens"] == {"input": 32, "output": 12}
     assert row["requests"][0]["response_model"] == "served-v1"
     print("Argentic native binary, relay, fake provider and checker passed")
+    check_shell_inputs(args)
 
     # Exercise the campaign CLI and the real host, including PATH ordering.
     # Linux reserves /tmp for the sandbox, so use dedicated roots in /var/tmp.

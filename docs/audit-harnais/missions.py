@@ -30,7 +30,9 @@ SOLUTIONS = {}
 MUTANTS = {}
 
 
-def add(name, prompt, files, goal, edits, *, answer="", exact=False, mutant, group=CASES):
+def add(
+    name, prompt, files, goal, edits, *, answer="", exact=False, mutant, group=CASES, required_shell_inputs=()
+):
     """The oracle runs only on a separate copy after the agent has exited."""
     change = set(edits)
     checker = COMMON + dedent(goal).strip() + "\n"
@@ -48,6 +50,7 @@ def add(name, prompt, files, goal, edits, *, answer="", exact=False, mutant, gro
         Case(
             name, prompt, files, checker, submission="free",
             check_answer=bool(answer), exact_answer=answer if exact else None,
+            required_shell_inputs=required_shell_inputs,
         )
     )
     SOLUTIONS[name] = edits, answer
@@ -177,6 +180,7 @@ for n in (-4, 0, 3):
         check_receipt()
         """,
         {"calc.py": FIX, "receipt.txt": hashlib.sha256(FIX.encode()).hexdigest()},
+        required_shell_inputs=(folder + "/rate.dat",),
         mutant=({"calc.py": FIX}, ""),
     )
 
