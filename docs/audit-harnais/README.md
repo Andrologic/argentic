@@ -1,5 +1,10 @@
 # Audit d’Argentic face à OpenCode, Codex et pi
 
+Le [contrôle des prérequis du banc](prerequis.md) reclasse quatre
+réussites de `verify-ignored` en **essais invalides**. Le shell excluait
+une donnée indispensable que les modèles avaient recréée. Les quatre
+rejeux ont été réalisés localement avec un fournisseur simulé.
+
 Le [bilan des réponses acceptées et des sorties vides](reponses.md)
 couvre les deux premières priorités sur 336 essais avec quatre modèles.
 Sur les mêmes 152 sorties naturelles avec réponse attendue, le banc

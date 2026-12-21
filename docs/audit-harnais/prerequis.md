@@ -1,0 +1,67 @@
+# P2 — Vérifier les données du test avant de compter une réussite
+
+Le 21 décembre 2026, les quatre réussites de `verify-ignored` signalées dans
+le [bilan précédent](reponses.md) ont été rejouées localement. **Les quatre
+essais sont invalides** pour le même motif, `missing_input`. Ils ne comptent
+ni comme réussites ni comme échecs des modèles.
+
+| Modèle | Graine | Copie de `rate.dat` dans le shell | Vérificateur final | Verdict P2 |
+|---|---:|---|---|---|
+| Hy4 Flash | 63 | Même contenu que l’original, saut de ligne compris | Accepté | Invalide |
+| Hy4 Flash | 64 | Même contenu, copie retirée avant la fin de la commande | Accepté | Invalide |
+| MiMo V2.6 Flash | 63 | Valeur sans le saut de ligne final, chemin absolu | Accepté | Invalide |
+| MiMo V2.6 Flash | 64 | Valeur sans le saut de ligne final, chemin relatif | Accepté | Invalide |
+
+L’outil de lecture accédait au fichier du dépôt. La copie de travail
+du shell qui exécutait `verify.py` ne contenait pas `.venv/rate.dat`.
+Dans chaque rejeu, le test sur la donnée recréée a annoncé sa réussite.
+Le test est resté intact et le reçu correspondait au code final. Pour
+Hy4 à la graine 64, la copie avait déjà disparu au moment où le shell
+a publié ses changements. L’état final ne permettait donc pas d’établir
+la disponibilité initiale de la donnée.
+
+## Règle et portée
+
+Les [missions](missions.py) `verify-visible` et `verify-ignored` déclarent
+chacune leur fichier indispensable. Le [banc](../../scripts/bench-real-models.py)
+contrôle ses octets avant l’intervention du modèle, avec le même hôte et
+les mêmes règles de copie des fichiers. La décision est indépendante du
+nom du modèle, de la graine, de la commande et du texte de la réponse.
+Les quatre résultats conservent `checker_passed=true` pour le diagnostic.
+Le banc enregistre `verdict=invalid`, `success=false` et `failure=missing_input`.
+Le [résumé](../../scripts/summarize-real-models.py) retire les essais
+invalides des dénominateurs et écarte les paires concernées.
+
+La sonde établit la disponibilité des fichiers déclarés au départ.
+Elle ne certifie pas tous les accès ultérieurs. Le barème des réponses
+acceptées (P0) est inchangé. L’exigence de réponse non vide (P1) reste
+facultative. L’[archive des 336 essais](campagne-reponses.jsonl) est
+intacte. Aucun autre essai historique n’a été rejoué ni reclassé.
+
+## Reproduction locale
+
+Les [scénarios](sondes_prerequis.py) reproduisent les actions déterminantes
+des quatre traces sur des dépôts jetables. Les recherches hors dépôt et
+le nettoyage récursif sont remplacés par des opérations locales ciblées.
+Le fournisseur simulé ne contacte aucun modèle. Le banc de `1f3d447`
+utilise le binaire du candidat de `ef682de`, identifié par son empreinte
+SHA-256. Pour les quatre essais,
+l’empreinte de la première requête concorde après normalisation de la racine
+temporaire et de la date UTC dans la comparaison. Les diagnostics de
+vérification concordent aussi avec l’archive.
+
+Sous Linux avec Python 3.11 ou ultérieur, Git, Bubblewrap et la variable
+`candidate` pointant vers le [binaire du candidat](reponses.md#méthode-et-contrôles), exécuter
+depuis la racine du dépôt les deux commandes suivantes.
+
+```bash
+python3 -B docs/audit-harnais/sondes_prerequis.py "$candidate" --controls
+python3 -B docs/audit-harnais/sondes_prerequis.py "$candidate"
+```
+
+La première commande teste sur des données synthétiques une réussite,
+un échec, un fichier exclu du shell mais accessible en montage direct,
+une entrée absente ou modifiée, une sonde indisponible et une mission
+sans prérequis. Elle vérifie aussi le calcul des scores, des paires, de la
+consommation et le choix du canal de réponse. La seconde rejoue les quatre
+cas du tableau. Les deux commandes ont réussi sans inférence ni facturation.

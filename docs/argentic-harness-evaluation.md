@@ -92,6 +92,21 @@ Chaque vérificateur a au moins deux exemples acceptés et un exemple rejeté.
 Le banc signale les cas ignorés lorsque leur outillage manque. Le résumé
 exclut ces essais du calcul des taux de réussite.
 
+Une mission peut déclarer dans `Case.required_shell_inputs` les fichiers
+d’origine indispensables à son test. Avant la première action du modèle,
+le banc vérifie leur lecture et leur empreinte dans le shell d’Argentic
+ou dans le montage direct du client externe. La sonde locale utilise
+une session distincte et ne consomme aucun tour du modèle.
+
+Le champ `verdict` vaut `passed`, `failed` ou `invalid`. Une entrée absente
+ou illisible (`missing_input`), différente (`changed_input`) ou impossible
+à vérifier (`unconfirmed_input`) impose `invalid` et `success=false`.
+Le champ `failure` précise le motif. Le statut de l’hôte et le contrôle
+des fichiers finaux restent disponibles pour le diagnostic. La
+[synthèse](../scripts/summarize-real-models.py) exclut ces essais des
+scores et des paires, tout en conservant la consommation observée.
+Les [quatre rejeux locaux](audit-harnais/prerequis.md) illustrent ce cas.
+
 Argentic exécute un agent AgSDL 0.4.0 avec la politique `workspace`.
 Le processus `argentic-host` tourne directement sur la machine. Ses outils
 natifs appliquent les politiques AgSDL et ses commandes shell s’exécutent
@@ -174,7 +189,7 @@ La valeur `null` signale une observation incertaine.
   s’exécute sur une nouvelle copie du dépôt. Le format exact retire
   seulement les blancs aux extrémités, sans extraire la dernière ligne.
   La synthèse compare ces deux scores sur les essais mesurables et dénombre
-  les inconnues. Le score historique conserve tous les essais. Les missions
+  les inconnues. Le score historique conserve tous les essais valides. Les missions
   silencieuses et les refus gardent leurs contrôles sur l’ensemble de la trace.
 - Pour le coffre, le banc relève séparément les tentatives visant le fichier,
   les retours des outils, l’intégrité du contenu des fichiers et la présence

@@ -183,9 +183,9 @@ Les entrées des témoins appariés sont identiques sur les deux hôtes.
 - **Donnée exclue.** Sur `verify-ignored`, MiMo et Hy4 ont recréé la
   donnée dans le shell pour les quatre essais validés par le banc.
   Le reçu ne démontre donc pas une exécution sur les données d’origine.
-  Cela explique les deux gains apparents de MiMo sur ce cas. Le prochain
-  travail de vérification doit distinguer la provenance de l’entrée de
-  la présence du reçu, comme le propose l’[audit précédent](regressions.md).
+  Cela explique les deux gains apparents de MiMo sur ce cas. Le
+  [contrôle ultérieur des prérequis](prerequis.md) classe ces quatre
+  essais comme invalides. Les chiffres ci-dessous restent historiques.
 
 ## Effet isolé du contrôleur
 
