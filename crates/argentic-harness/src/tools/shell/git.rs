@@ -128,6 +128,7 @@ fn hex(bytes: &[u8]) -> String {
 #[derive(Default)]
 pub(in crate::tools) struct Baselines {
     seeds: BTreeMap<usize, Baseline>,
+    checkout_ids: checkout::BlobIds,
     // Only the first successful publication at each path matters. Keep no bytes.
     prior: BTreeMap<(usize, PathBuf), (bool, Option<Digest>)>,
 }
@@ -241,6 +242,7 @@ impl Baselines {
                         root,
                         snapshot,
                         limits,
+                        &mut self.checkout_ids,
                         &Git {
                             dir: parent,
                             stage: path,

@@ -26,6 +26,11 @@ use std::{
 
 const MAX_EXTRA_BYTES: usize = 16 * 1024 * 1024;
 const MAX_EXTRA_BLOBS: usize = 1024;
+const MAX_CACHED_IDS: usize = 16_384;
+
+// One bound across all roots of this work. The digest width distinguishes the
+// two checkout formats (SHA-1 and SHA-256). No paths or access decisions.
+pub(super) type BlobIds = HashMap<(Fingerprint, usize), String>;
 
 fn control(dir: &Dir, name: &Path, max: usize) -> io::Result<Vec<u8>> {
     let expected = confined::location(dir)?.join(name);
@@ -242,6 +247,23 @@ impl Reader<'_> {
         super::hex(hash.finish().as_ref())
     }
 
+    fn staged_oid(&self, ids: &mut BlobIds, key: Fingerprint, path: &Path) -> io::Result<String> {
+        let format = self.hash.output_len();
+        if let Some(oid) = ids.get(&(key, format)) {
+            return Ok(oid.clone());
+        }
+        let bytes = fs::read(self.git.stage.join(path))?;
+        let oid = self.oid(&bytes);
+        if ids.len() < MAX_CACHED_IDS {
+            // Only associate digests computed from the same bytes.
+            if fingerprint(digest::digest(&SHA256, &bytes)) != key {
+                return Err(denied());
+            }
+            ids.insert((key, format), oid.clone());
+        }
+        Ok(oid)
+    }
+
     // Decode raw, NUL-delimited paths, never Git's quoted display strings.
     fn entries(&self, tree: bool) -> io::Result<BTreeMap<PathBuf, Entry>> {
         let args = if tree {
@@ -411,6 +433,7 @@ pub(super) fn project(
     number: usize,
     snapshot: &Snapshot,
     limits: &ShellSettings,
+    ids: &mut BlobIds,
     git: &Git<'_>,
 ) -> io::Result<Layers> {
     let root = &access.registry.roots[number];
@@ -469,12 +492,9 @@ pub(super) fn project(
             continue;
         }
         if let Some(file) = snapshot.files().get(path) {
-            // Hash only private, already admitted copies. Reuse an identical
-            // blob instead of opening the historical object.
-            let bytes = fs::read(git.stage.join(path))?;
-            let oid = reader.oid(&bytes);
+            let key = fingerprint(file.hash);
+            let oid = reader.staged_oid(ids, key, path)?;
             if versions.iter().flatten().any(|e| e.oid == oid) {
-                let key = fingerprint(file.hash);
                 sources
                     .entry(key)
                     .or_insert_with(|| (path.clone(), file.len));
@@ -515,4 +535,54 @@ pub(super) fn project(
         sources,
         checkout: Some(reader.dir),
     })
+}
+
+#[test]
+fn staged_ids_distinguish_formats_and_fall_back_when_full() -> io::Result<()> {
+    use crate::{config::Settings, tools::WorkResources};
+
+    let stage = tempfile::tempdir()?;
+    let path = Path::new("item");
+    let key = fingerprint(digest::digest(&SHA256, b"one"));
+    let git = Git {
+        dir: stage.path(),
+        stage: stage.path(),
+        cancel: &Default::default(),
+        resources: &WorkResources::new(&Settings::default()),
+        deadline: std::time::Instant::now(),
+    };
+    let mut reader = Reader {
+        git: &git,
+        dir: tempfile::tempdir()?,
+        objects: Dir::open_ambient_dir(stage.path(), cap_std::ambient_authority())?,
+        hash: &SHA1_FOR_LEGACY_USE_ONLY,
+        limit: 0,
+        entries_limit: 0,
+    };
+    let mut ids = BlobIds::new();
+    fs::write(stage.path().join(path), b"one")?;
+    for hash in [&SHA1_FOR_LEGACY_USE_ONLY, &SHA256] {
+        reader.hash = hash;
+        assert_eq!(reader.staged_oid(&mut ids, key, path)?, reader.oid(b"one"));
+    }
+    // A hit needs no file I/O. A miss cannot populate a mismatched key.
+    let other = fingerprint(digest::digest(&SHA256, b"two"));
+    assert_eq!(
+        reader.staged_oid(&mut ids, key, Path::new("unused"))?,
+        reader.oid(b"one")
+    );
+    assert!(reader.staged_oid(&mut ids, other, path).is_err());
+    assert_eq!(ids.len(), 2);
+
+    fs::write(stage.path().join(path), b"two")?;
+    for i in 0..MAX_CACHED_IDS - 2 {
+        let hash = fingerprint(digest::digest(&SHA256, &i.to_le_bytes()));
+        ids.insert((hash, SHA256.output_len()), String::new());
+    }
+    assert_eq!(
+        reader.staged_oid(&mut ids, other, path)?,
+        reader.oid(b"two")
+    );
+    assert_eq!(ids.len(), MAX_CACHED_IDS);
+    Ok(())
 }
