@@ -5,9 +5,9 @@ use tokio::time::{self, Instant};
 use tracing::Instrument;
 
 use super::{
-    compaction, delegate, missing_submission_prompt, plan, BatchOutcome, Decision, Event, Failure,
-    Finish, Harness, Instance, Message, Outcome, PlanMode, Proposal, ProviderError, Response,
-    ReviewBudget, TurnAttempt, Work, CREDENTIAL_ARGUMENTS, PLAN_REQUIRED, SUBMIT_RESULT,
+    compaction, delegate, missing_submission_prompt, plan, shell_output, BatchOutcome, Decision,
+    Event, Failure, Finish, Harness, Instance, Message, Outcome, PlanMode, Proposal, ProviderError,
+    Response, ReviewBudget, TurnAttempt, Work, CREDENTIAL_ARGUMENTS, PLAN_REQUIRED, SUBMIT_RESULT,
 };
 use crate::{
     providers::{ModelName, ToolDefinition, LM_STUDIO_ENGINE_INTERRUPTION},
@@ -28,6 +28,8 @@ pub(super) const SUBMISSION_BUDGET_PROMPT: &str = "Few turns or requests remain.
 pub(super) const TEXTUAL_CALL_PROMPT: &str = "The last reply contained a tool call written as text. It did not run. Send the call using the actual tool interface.";
 
 const MAX_TEXTUAL_CALL_REMINDERS: u32 = 3;
+const REVIEW_ACTIONS: &str = "Result not submitted. Review the tool results first. Actions after the submission did not run. Complete any remaining actions, then submit separately or report a blocker.";
+const STALE_SHELL: &str = "Earlier shell results predate a workspace change. Rerun only checks affected by later edits, or report what remains unverified. A check's own output files do not invalidate it.";
 
 pub(super) fn settings_output_ceiling(harness: &Harness, model: &ModelName) -> u32 {
     let name = model.model().rsplit('/').next().unwrap_or_default();
@@ -51,6 +53,9 @@ struct TurnTools<'a> {
     base: Cow<'a, [ToolDefinition]>,
     dynamic: bool,
     ready: bool,
+    shell_output: bool,
+    // Both cached sizes exclude shell_output. Compaction can make the
+    // schema necessary after extension discovery, even during a retry.
     base_bytes: usize,
     revision: Option<u64>,
     active: Vec<ToolDefinition>,
@@ -79,6 +84,7 @@ impl<'a> TurnTools<'a> {
         Self {
             base,
             base_bytes,
+            shell_output: false,
             revision: None,
             active: Vec::new(),
             active_bytes: 0,
@@ -89,10 +95,7 @@ impl<'a> TurnTools<'a> {
         }
     }
 
-    async fn prepare(
-        &mut self,
-        instance: &Instance<'_>,
-    ) -> Result<(&[ToolDefinition], usize), Failure> {
+    async fn prepare(&mut self, instance: &Instance<'_>) -> Result<usize, Failure> {
         let registry = &instance.harness.registry;
         if !instance.plan_locked && !self.ready {
             registry
@@ -121,10 +124,30 @@ impl<'a> TurnTools<'a> {
                 self.revision = revision;
             }
             if !self.active.is_empty() {
-                return Ok((&self.active, self.active_bytes));
+                return Ok(self.active_bytes);
             }
         }
-        Ok((&self.base, self.base_bytes))
+        Ok(self.base_bytes)
+    }
+
+    fn definitions(&self) -> &[ToolDefinition] {
+        if self.active.is_empty() {
+            &self.base
+        } else {
+            &self.active
+        }
+    }
+
+    fn enable_shell_output(&mut self) {
+        if !self.shell_output {
+            let tool = shell_output::definition();
+            if !self.active.is_empty() {
+                // Keep the order identical when the extension revision changes.
+                self.active.insert(self.base.len(), tool.clone());
+            }
+            self.base.to_mut().push(tool);
+            self.shell_output = true;
+        }
     }
 }
 
@@ -147,7 +170,6 @@ impl Instance<'_> {
             if turn == 1 {
                 self.prune_start_history(work).await?;
             }
-            let (definitions, tool_bytes) = tools.prepare(self).await?;
             if !budget_reminded
                 && turn > 1
                 && work.submission_required
@@ -160,8 +182,9 @@ impl Instance<'_> {
                 self.remind(work, SUBMISSION_BUDGET_PROMPT);
             }
             let mut response = self
-                .request_turn(turn, work, (definitions, tool_bytes), remaining, max_output)
+                .request_turn(turn, work, &mut tools, remaining, max_output)
                 .await?;
+            let definitions = tools.definitions();
             let mut finish = response.finish;
             if finish == Finish::Length {
                 if truncated == MAX_LENGTH_RETRIES || !self.can_continue(turn)? {
@@ -219,7 +242,7 @@ impl Instance<'_> {
             self.port
                 .assistant_message(turn, &response.text, self.cancel)
                 .await?;
-            let dispatched = self.dispatch(turn, work, response).await?;
+            let dispatched = self.dispatch(turn, work, definitions, response).await?;
             for hook in &self.harness.hooks {
                 hook.finish_turn(turn, self.cancel).await?;
             }
@@ -330,13 +353,26 @@ impl Instance<'_> {
         &mut self,
         turn: u32,
         work: &mut Work,
-        tools: (&[ToolDefinition], usize),
+        tools: &mut TurnTools<'_>,
         remaining: Option<u64>,
         max_output: u32,
     ) -> Result<Response, Failure> {
-        let (definitions, tool_bytes) = tools;
-        let mut compaction_bytes =
-            tool_bytes.saturating_add(self.plan_context.as_ref().map_or(0, String::len));
+        let tool_bytes = tools.prepare(self).await?;
+        if matches!(self.request_kind, super::RequestKind::Turn) {
+            self.guidance_context = self
+                .harness
+                .registry
+                .guidance_context(
+                    &self.output,
+                    self.tracker,
+                    self.cancel,
+                    self.harness.context_window,
+                )
+                .await;
+        }
+        let mut compaction_bytes = tool_bytes
+            .saturating_add(self.plan_context.as_ref().map_or(0, String::len))
+            .saturating_add(self.guidance_context.as_ref().map_or(0, String::len));
         if self.delivery.preserve_parent_attempt {
             // A summary or a retry can make the next attempt the last one.
             compaction_bytes = compaction_bytes.saturating_add(delegate::FINAL_TURN.len() + 32);
@@ -372,8 +408,19 @@ impl Instance<'_> {
                 }
                 self.response_text_start = Some(self.text.len());
                 attempt.requested_output = 0;
+                let extra = self.shell_outputs.schema_bytes();
+                if extra > 0 {
+                    tools.enable_shell_output();
+                }
                 let response = self
-                    .request(turn, work, definitions, tool_bytes, remaining, &mut attempt)
+                    .request(
+                        turn,
+                        work,
+                        tools.definitions(),
+                        tool_bytes.saturating_add(extra),
+                        remaining,
+                        &mut attempt,
+                    )
                     .await;
                 self.persist_steer(&mut work.messages);
                 let lower = match &response {
@@ -525,9 +572,11 @@ impl Instance<'_> {
         &mut self,
         turn: u32,
         work: &mut Work,
+        definitions: &[ToolDefinition],
         response: Response,
     ) -> Result<Dispatched, Failure> {
         let Response {
+            free_tokens,
             calls,
             text,
             reasoning,
@@ -535,13 +584,22 @@ impl Instance<'_> {
             refused,
             ..
         } = response;
+        // Count the final dispatch list, including any calls recovered from
+        // a textual response by an explicitly enabled host setting.
+        let reads = calls.iter().filter(|call| call.name == "read").count();
+        let excerpts = calls
+            .iter()
+            .filter(|call| {
+                call.name == shell_output::TOOL
+                    && !refused.contains(&call.id)
+                    && self.shell_outputs.can_read(&call.arguments)
+            })
+            .count();
+        self.output.budget_reads(free_tokens, reads, excerpts);
         if matches!(self.request_kind, super::RequestKind::Turn) {
             self.output
                 .begin_tool_batch(self.pending_read_exchange.is_some());
-            self.pending_read_exchange = calls
-                .iter()
-                .any(|call| call.name == "read")
-                .then_some(work.messages.len());
+            self.pending_read_exchange = (reads > 0).then_some(work.messages.len());
         }
         if !calls.is_empty() {
             let budget = ReviewBudget {
@@ -566,13 +624,16 @@ impl Instance<'_> {
         let mut pending = calls.as_slice();
         let mut attempted_calls = calls.len();
         let mut accepted = None;
+        let mut stale_shell = false;
         while !pending.is_empty() {
             let read_count = pending
                 .iter()
                 .take_while(|call| call.name != SUBMIT_RESULT)
                 .count();
             let (reads, tail) = pending.split_at(read_count);
-            let batch = self.tool_batch(turn, reads, &refused, work).await?;
+            let batch = self
+                .tool_batch(turn, reads, &refused, work, &mut stale_shell)
+                .await?;
             let stop = match batch {
                 BatchOutcome::RevisePlan { remaining } => Some((
                     remaining + tail.len(),
@@ -608,6 +669,28 @@ impl Instance<'_> {
                 pending = tail;
                 continue;
             }
+            // A proposed result cannot incorporate a shell response from
+            // this same model turn. Do not silently drop an action after a
+            // submission, or execute it after the model tried to finish.
+            if stale_shell
+                || reads.iter().any(|action| action.name == "shell")
+                || tail.iter().any(|action| {
+                    action.name == "shell" || crate::tools::file_mutation(&action.name)
+                })
+            {
+                attempted_calls -= tail.len();
+                for skipped in std::iter::once(call).chain(tail) {
+                    self.publish_tool(
+                        turn,
+                        skipped,
+                        "Call not executed. Submit separately after reviewing the actions.",
+                        &mut work.messages,
+                    )
+                    .await?;
+                }
+                self.remind(work, REVIEW_ACTIONS);
+                break;
+            }
             let validation = if refused.contains(&call.id) {
                 Err(CREDENTIAL_ARGUMENTS.into())
             } else if self.port.validates_submission() {
@@ -640,7 +723,9 @@ impl Instance<'_> {
                 }
                 Some(error) => {
                     self.correction_start = Some(response_index);
-                    let error = if invalid {
+                    let error = if invalid && !work.submission_required {
+                        super::optional_submission_prompt(definitions, &error)
+                    } else if invalid {
                         format!("Correct the result arguments and call {SUBMIT_RESULT} again.\n\n{error}")
                     } else {
                         error
@@ -650,6 +735,9 @@ impl Instance<'_> {
                 }
             }
             pending = tail;
+        }
+        if stale_shell {
+            self.remind(work, STALE_SHELL);
         }
         self.history_end = work.messages.len();
         Ok(Dispatched {

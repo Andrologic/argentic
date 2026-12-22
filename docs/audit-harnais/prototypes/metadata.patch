@@ -1,0 +1,147 @@
+--- a/crates/argentic-harness/src/loop/mod.rs
++++ b/crates/argentic-harness/src/loop/mod.rs
+@@ -1463,7 +1463,6 @@
+                             .instrument(tracing::info_span!("argentic.tool", turn))
+                     })
+                     .buffered(batch.len())
+-                    .map(|result| result.map(Into::into))
+                     .collect::<Vec<_>>()
+                     .await
+             } else {
+--- a/crates/argentic-harness/src/tools/mod.rs
++++ b/crates/argentic-harness/src/tools/mod.rs
+@@ -889,7 +889,8 @@
+         let tracker = TaskTracker::new();
+         let output = self
+             .execute_read(call, cancel, &tracker, &ToolOutput::default(), false)
+-            .await;
++            .await
++            .map(|result| result.page);
+         tracker.close();
+         tracker.wait().await;
+         output
+@@ -972,9 +973,7 @@
+             }
+             return Err("Unknown tool".into());
+         }
+-        self.execute_read(call, cancel, tracker, output, true)
+-            .await
+-            .map(Into::into)
++        self.execute_read(call, cancel, tracker, output, true).await
+     }
+
+     pub(crate) async fn execute_read(
+@@ -984,7 +983,7 @@
+         tracker: &TaskTracker,
+         output: &ToolOutput,
+         may_prompt: bool,
+-    ) -> Result<Page, String> {
++    ) -> Result<ModelPage, String> {
+         let (args, path) = self.read_arguments(&call)?;
+         let root = &self.roots[args.root];
+         let absolute = root.absolute(&path);
+@@ -1138,7 +1137,7 @@
+         cancel: &CancellationToken,
+         policy: &DispatchPolicy,
+         output: &ToolOutput,
+-    ) -> Result<Page, String> {
++    ) -> Result<ModelPage, String> {
+         let root = &self.roots[args.root];
+         let scope = json!([
+             call.name,
+@@ -1157,6 +1156,7 @@
+         let mut grep_lines = None;
+         let mut read_size = None;
+         let mut observation = None;
++        let mut source_format = None;
+         let (text, numbers, notice) = if call.name == "read" {
+             let offset = args.offset.unwrap_or(1);
+             if offset == 0 {
+@@ -1205,6 +1205,9 @@
+                             .map_or(text.len(), |(index, _)| index + 1)
+                     };
+                     let past_end = offset > 1 && start == text.len();
++                    if !capped && !past_end && args.line_numbers.unwrap_or(true) {
++                        source_format = output::SourceFormat::detect(&text);
++                    }
+                     if let Some((versions, before)) = before {
+                         let after = file.metadata().map_err(|error| error.to_string())?;
+                         if !mutation::same_file(&before, &after)
+@@ -1299,7 +1302,9 @@
+             };
+             self.observe_directory(args.root, directory, policy, output);
+         }
+-        Ok(rendered.page)
++        let mut result = ModelPage::from(rendered.page);
++        result.source_format = source_format;
++        Ok(result)
+     }
+
+     fn read_open_file(
+--- a/crates/argentic-harness/src/tools/output/shell.rs
++++ b/crates/argentic-harness/src/tools/output/shell.rs
+@@ -27,7 +27,7 @@
+     fn page(self, page: Page) -> ModelPage {
+         ModelPage {
+             stream_offsets: (page.text.len() > 256).then_some(self),
+-            page,
++            ..page.into()
+         }
+     }
+
+--- a/crates/argentic-harness/src/tools/output.rs
++++ b/crates/argentic-harness/src/tools/output.rs
+@@ -62,7 +62,7 @@
+     pub overflow: Option<OverflowFile>,
+ }
+
+-/// Carry native stream boundaries through history and checkpoints without
++/// Carry native metadata through history and checkpoints without
+ /// changing the Page constructor used by extensions and standalone callers.
+ #[derive(Debug, Serialize)]
+ pub(crate) struct ModelPage {
+@@ -70,6 +70,36 @@
+     pub(crate) page: Page,
+     #[serde(skip_serializing_if = "Option::is_none")]
+     stream_offsets: Option<shell::StreamOffsets>,
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub(super) source_format: Option<SourceFormat>,
++}
++
++#[derive(Debug, Serialize)]
++pub(super) struct SourceFormat {
++    line_endings: &'static str,
++    final_newline: &'static str,
++}
++
++impl SourceFormat {
++    /// Only describe a transformation the numbered preview would otherwise hide.
++    pub(super) fn detect(text: &str) -> Option<Self> {
++        if !text.contains("\r\n") {
++            return None;
++        }
++        let mixed = text
++            .split_inclusive('\n')
++            .any(|line| line.ends_with('\n') && !line.ends_with("\r\n"));
++        Some(Self {
++            line_endings: if mixed { "CRLF+LF" } else { "CRLF" },
++            final_newline: if text.ends_with("\r\n") {
++                "CRLF"
++            } else if text.ends_with('\n') {
++                "LF"
++            } else {
++                "none"
++            },
++        })
++    }
+ }
+
+ impl From<Page> for ModelPage {
+@@ -77,6 +107,7 @@
+         Self {
+             page,
+             stream_offsets: None,
++            source_format: None,
+         }
+     }
+ }

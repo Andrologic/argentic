@@ -10,25 +10,31 @@ Argentic valide et exécute des workflows [AgSDL](https://github.com/Andrologic/
 
 Le cœur prend en charge les éditions AgSDL 0.3.0, 0.4.0 et 0.5.0, ainsi que le prototype d’entrée de flow. Consultez le profil natif de l’hôte pour les capacités disponibles selon l’édition et le fournisseur. [Profil natif](crates/argentic-runtime/HOST.md#support-matrix)
 
-## Version 0.2.0
+## Version 0.3.0
 
-Le cœur, le runtime et le harnais Rust passent ensemble en **0.2.0**.
-Les deux manifestes Argentic passent en **1.3.0** et décrivent les capacités
-de leur point d’entrée respectif. Les éditions AgSDL restent inchangées.
-Avant une mise à niveau, terminez les travaux en cours et sauvegardez les
-données privées de l’hôte à l’arrêt. [Changements et procédure de mise à niveau](docs/versions/0.2.0.md)
+Le cœur, le runtime et le harnais Rust passent ensemble en **0.3.0**.
+Le harnais peut relire une sortie du shell sans relancer la commande.
+Sous Linux, sa vue Git distingue les changements indexés de ceux de la
+copie de travail. L’API Rust de l’hôte permet de récupérer la réponse
+du tour accepté. Les deux manifestes Argentic passent en **1.4.0**.
+
+**Avant de passer de la 0.2.0 à la 0.3.0**, traitez les approbations en
+attente et terminez les exécutions. Arrêtez l’hôte et sauvegardez son répertoire
+privé complet. La 0.2.0 ne peut pas rouvrir une base migrée en
+`standalone-017`. [Compatibilité Rust, mise à niveau et retour arrière](docs/versions/0.3.0.md)
 
 ## Essayer l’hôte autonome
 
 Depuis la racine du dépôt, installez le binaire et ouvrez le scénario d’approbation fourni. Il fonctionne sans fournisseur de modèles.
 
 ```sh
-cargo install --locked --path crates/argentic-runtime
-argentic-host --version
+cargo install --locked --path crates/argentic-runtime --bin argentic-host --root ./target/host-0.3.0
+host="$PWD/target/host-0.3.0/bin/argentic-host"
+"$host" --version
 demo=$(mktemp -d)
 mkdir "$demo/workspace"
 fixtures="$PWD/crates/argentic-runtime/examples/fixtures"
-argentic-host --data "$demo/data" --workspace "$demo/workspace" \
+"$host" --data "$demo/data" --workspace "$demo/workspace" \
   --source "$fixtures/human-only.json" --policy "$fixtures/policy.json" \
   --approve-policy "$(sha256sum "$fixtures/policy.json" | cut -d ' ' -f 1)" \
   --stop-on-exit

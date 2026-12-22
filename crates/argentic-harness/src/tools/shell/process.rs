@@ -46,11 +46,14 @@ impl Capture {
         Ok(())
     }
 
-    /// Require EOF after the confined tree exits. A concurrent host fork can
-    /// still hold a close-on-exec copy of the writer until its exec.
+    /// Require EOF for every check that could deliver a result. A concurrent
+    /// host fork can still hold a close-on-exec writer after the tree exits.
+    /// Only a joined, cancelled check without an exit status can discard the
+    /// remaining bytes. It cannot publish changes or satisfy a check.
     pub(super) fn finish(
         &mut self,
         stream: &mut (impl Read + AsRawFd),
+        cancelled_without_status: bool,
         mut interrupted: impl FnMut() -> bool,
     ) -> io::Result<()> {
         loop {
@@ -70,6 +73,10 @@ impl Capture {
             // deadline at the shell's usual 5 ms cadence.
             loop {
                 if interrupted() {
+                    if cancelled_without_status {
+                        self.truncated = true;
+                        return Ok(());
+                    }
                     return Err(blocked);
                 }
                 // SAFETY: pipe is one initialized pollfd and stream owns its fd.
@@ -174,7 +181,7 @@ mod tests {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
         let mut capture = Capture::default();
         capture
-            .finish(&mut reader, || {
+            .finish(&mut reader, false, || {
                 // Release the last writer only once the reader hits WouldBlock.
                 // A trailing byte distinguishes draining to EOF from ignoring it.
                 if let Some(mut writer) = held.take() {
@@ -192,12 +199,24 @@ mod tests {
         nonblocking(reader.as_raw_fd()).unwrap();
         let mut checks = 0;
         let error = Capture::default()
-            .finish(&mut reader, || {
+            .finish(&mut reader, false, || {
                 checks += 1;
                 checks > 1
             })
             .unwrap_err();
         assert_eq!(checks, 2);
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn a_cancelled_check_with_a_joined_tree_marks_a_held_pipe_incomplete() {
+        let (mut reader, mut held) = io::pipe().unwrap();
+        nonblocking(reader.as_raw_fd()).unwrap();
+        held.write_all(b"before stop").unwrap();
+        let mut capture = Capture::for_command(true);
+        capture.finish(&mut reader, true, || true).unwrap();
+        assert!(capture.truncated);
+        assert_eq!(capture.bytes, b"before stop");
+        drop(held);
     }
 }

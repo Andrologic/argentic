@@ -48,6 +48,7 @@ pub(super) struct StagedFile {
 
 #[derive(Default)]
 pub(super) struct Notices {
+    pub(super) excluded_reads: BTreeMap<PathBuf, &'static str>,
     items: Vec<String>,
     ignore: Option<String>,
     staging_cutoff: Option<&'static str>,
@@ -131,6 +132,7 @@ pub(super) struct Snapshot {
 
 pub(super) struct Admission<'a> {
     pub staging_parent: Option<&'a Path>,
+    pub recent_reads: &'a [&'a Path],
     pub writable: bool,
     pub hash_for_git: bool,
     pub limits: &'a ShellSettings,
@@ -145,6 +147,7 @@ impl Snapshot {
     ) -> io::Result<Self> {
         let Admission {
             staging_parent,
+            recent_reads,
             writable,
             hash_for_git,
             limits,
@@ -247,7 +250,18 @@ impl Snapshot {
                     links.insert(path.to_owned(), target);
                     Ok(())
                 }
-                Entry::Excluded | Entry::Hidden => {
+                Entry::Excluded(reason, is_dir) => {
+                    // A directory exclusion prunes the walk. Retain only
+                    // previously requested names under that path.
+                    for &read in recent_reads {
+                        if read == path || (is_dir && read.starts_with(path)) {
+                            notices.excluded_reads.insert(read.to_owned(), reason);
+                        }
+                    }
+                    mark_incomplete(path, &mut incomplete_directories);
+                    Ok(())
+                }
+                Entry::Hidden => {
                     mark_incomplete(path, &mut incomplete_directories);
                     Ok(())
                 }
@@ -401,7 +415,7 @@ impl Snapshot {
                     }
                     return Ok(());
                 }
-                Entry::Excluded => {
+                Entry::Excluded(..) => {
                     skipped.insert(path.to_owned());
                     self.notices.discard(path, "excluded from publication");
                     return Ok(());
@@ -945,7 +959,7 @@ enum Entry<'a> {
     File(File, Metadata, &'a Metadata),
     Link(PathBuf),
     Skipped(&'static str),
-    Excluded,
+    Excluded(&'static str, bool),
     Hidden,
 }
 
@@ -1026,10 +1040,10 @@ impl Walk<'_, '_> {
                 continue;
             }
             let kind = entry.file_type()?;
-            match excludes.matches(&mut match_budget, &path, kind.is_dir()) {
-                Ok(false) => {}
-                Ok(true) => {
-                    visit(&path, Entry::Excluded)?;
+            match excludes.exclusion(&mut match_budget, &path, kind.is_dir()) {
+                Ok(None) => {}
+                Ok(Some(reason)) => {
+                    visit(&path, Entry::Excluded(reason, kind.is_dir()))?;
                     continue;
                 }
                 Err(limit) => {
@@ -1255,6 +1269,7 @@ mod tests {
             root,
             Admission {
                 staging_parent: None,
+                recent_reads: &[],
                 writable: true,
                 hash_for_git: false,
                 limits: &limits,
@@ -1350,6 +1365,7 @@ mod tests {
                 &root,
                 Admission {
                     staging_parent: None,
+                    recent_reads: &[],
                     writable,
                     hash_for_git: false,
                     limits: &limits,
@@ -1391,6 +1407,7 @@ mod tests {
             &root,
             Admission {
                 staging_parent: None,
+                recent_reads: &[],
                 writable: true,
                 hash_for_git: false,
                 limits: &limits,
@@ -1431,6 +1448,7 @@ mod tests {
             &root,
             Admission {
                 staging_parent: None,
+                recent_reads: &[],
                 writable: true,
                 hash_for_git: false,
                 limits: &limits,
@@ -1487,6 +1505,7 @@ mod tests {
                 &root,
                 Admission {
                     staging_parent: Some(storage.path()),
+                    recent_reads: &[],
                     writable: false,
                     hash_for_git,
                     limits: &limits,
@@ -1532,9 +1551,10 @@ mod tests {
                 &limits,
                 &cancel,
                 &crate::tools::WorkResources::new(&Settings::default()),
+                None,
             )
             .unwrap();
-        let old_objects = object_files(&first);
+        let old_objects = object_files(&first.objects);
         assert_eq!(old_objects.len(), 4);
         fs::remove_file(root.path.join("alias")).unwrap();
         fs::remove_file(root.path.join("switch")).unwrap();
@@ -1550,10 +1570,14 @@ mod tests {
                 &limits,
                 &cancel,
                 &crate::tools::WorkResources::new(&Settings::default()),
+                None,
             )
             .unwrap();
-        assert_eq!(updated, first, "retain the existing seed directory");
-        let objects = object_files(&updated);
+        assert_eq!(
+            updated.objects, first.objects,
+            "retain the existing seed directory"
+        );
+        let objects = object_files(&updated.objects);
         assert_eq!(objects.len(), 5);
         assert_eq!(objects.intersection(&old_objects).count(), 1);
         let index = std::process::Command::new("/usr/bin/git")
@@ -1578,10 +1602,11 @@ mod tests {
                 &limits,
                 &cancel,
                 &crate::tools::WorkResources::new(&Settings::default()),
+                None,
             )
             .unwrap();
-        assert_eq!(updated, first);
-        assert_eq!(object_files(&updated).len(), 2);
+        assert_eq!(updated.objects, first.objects);
+        assert_eq!(object_files(&updated.objects).len(), 2);
     }
 
     #[test]
@@ -1612,6 +1637,7 @@ mod tests {
                     &root,
                     Admission {
                         staging_parent: None,
+                        recent_reads: &[],
                         writable: true,
                         hash_for_git: cfg!(target_os = "linux"),
                         limits: &limits,
@@ -1630,6 +1656,7 @@ mod tests {
                             &limits,
                             &cancel,
                             &crate::tools::WorkResources::new(&Settings::default()),
+                            None,
                         )
                         .unwrap(),
                 );
@@ -1691,6 +1718,7 @@ mod tests {
                     &root,
                     Admission {
                         staging_parent: Some(storage.path()),
+                        recent_reads: &[],
                         writable: false,
                         hash_for_git: true,
                         limits: &limits,
@@ -1708,6 +1736,7 @@ mod tests {
                             &limits,
                             &cancel,
                             &crate::tools::WorkResources::new(&Settings::default()),
+                            None,
                         )
                         .unwrap(),
                 );

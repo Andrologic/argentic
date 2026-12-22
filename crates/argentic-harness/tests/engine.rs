@@ -22,6 +22,11 @@ use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot, Notify};
 use tokio_util::sync::CancellationToken;
 
+#[path = "engine/guidance.rs"]
+mod guidance;
+#[path = "engine/shell_output.rs"]
+mod shell_output;
+
 fn call(id: &str, name: &str, arguments: Value) -> Chunk {
     Chunk::ToolCall(ToolCall {
         id: id.into(),
@@ -75,13 +80,9 @@ fn fixture_with_settings(
     provider: Arc<dyn Provider>,
     settings: Settings,
 ) -> (tempfile::TempDir, Harness) {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("notes.txt"), "result is 42\n").unwrap();
-    let root = dir.path().canonicalize().unwrap();
-    let policy = ReadPolicy::compile(&root, None, Some(Preset::ReadOnly), None, &[]).unwrap();
-    let registry = Registry::new(
-        &[root],
-        policy,
+    fixture_with_schema(
+        provider,
+        settings,
         json!({
             "type": "object",
             "additionalProperties": false,
@@ -92,7 +93,18 @@ fn fixture_with_settings(
             }}
         }),
     )
-    .unwrap();
+}
+
+fn fixture_with_schema(
+    provider: Arc<dyn Provider>,
+    settings: Settings,
+    schema: Value,
+) -> (tempfile::TempDir, Harness) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("notes.txt"), "result is 42\n").unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let policy = ReadPolicy::compile(&root, None, Some(Preset::ReadOnly), None, &[]).unwrap();
+    let registry = Registry::new(&[root], policy, schema).unwrap();
     (dir, Harness::new(provider, Arc::new(registry), settings))
 }
 
@@ -203,6 +215,7 @@ async fn authorized_reads_overlap_while_asks_and_mutations_stay_ordered() {
             _: &[Approval<'_>],
         ) -> Result<Box<dyn Send + Sync>, String> {
             match call.id.as_str() {
+                "prior" => assert!(self.approved.lock().unwrap().is_empty()),
                 "early-a" | "early-b" => {
                     self.reads.wait().await;
                 }
@@ -236,6 +249,12 @@ async fn authorized_reads_overlap_while_asks_and_mutations_stay_ordered() {
             path: root.join("file"),
         }));
     let provider = scripted(vec![
+        // Establish a visible version before the parallel batch. A read
+        // authored alongside the replacement cannot authorize it alone.
+        vec![
+            call("prior", "read", json!({"path":"file"})),
+            end(Finish::ToolCalls),
+        ],
         vec![
             call("early-a", "read", json!({"path":"file"})),
             call("early-b", "list", json!({})),
@@ -268,10 +287,10 @@ async fn authorized_reads_overlap_while_asks_and_mutations_stay_ordered() {
         .collect();
     assert_eq!(
         ids,
-        ["early-a", "early-b", "ask-a", "ask-b", "write", "late"]
+        ["prior", "early-a", "early-b", "ask-a", "ask-b", "write", "late"]
     );
-    assert!(events[0].contains("before write"));
-    assert!(events[5].contains("after write"));
+    assert!(events[1].contains("before write"));
+    assert!(events[6].contains("after write"));
 }
 
 #[tokio::test]
@@ -361,14 +380,14 @@ async fn live_ask_waits_for_parallel_reads_then_requests_approval() {
     assert!(events[1].starts_with("ordinary "));
 }
 
-#[tokio::test]
-async fn dynamic_tool_definitions_are_reused_until_the_catalogue_changes() {
+mod catalogue {
+    use super::*;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
     #[derive(Default)]
-    struct Catalogue {
+    pub(super) struct Catalogue {
         revision: AtomicU64,
-        listings: AtomicUsize,
+        pub(super) listings: AtomicUsize,
     }
 
     #[async_trait]
@@ -404,11 +423,16 @@ async fn dynamic_tool_definitions_are_reused_until_the_catalogue_changes() {
             })
         }
     }
+}
+
+#[tokio::test]
+async fn dynamic_tool_definitions_are_reused_until_the_catalogue_changes() {
+    use std::sync::atomic::Ordering;
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let policy = ReadPolicy::compile(&root, None, Some(Preset::ReadOnly), None, &[]).unwrap();
-    let catalogue = Arc::new(Catalogue::default());
+    let catalogue = Arc::new(catalogue::Catalogue::default());
     let registry = Registry::new(&[root], policy, json!(true))
         .unwrap()
         .with_extensions(Vec::new(), catalogue.clone())
@@ -472,9 +496,90 @@ async fn invalid_submission_is_corrected_in_the_same_instance() {
     let requests = requests.0.lock().unwrap();
     assert_eq!(requests[0][0], requests[1][0]);
     assert!(matches!(&requests[1][1], Message::Assistant { calls, .. } if calls[0].id == "bad"));
-    assert!(
-        matches!(&requests[1][2], Message::Tool { call_id, content } if call_id == "bad" && content.contains("/results/answer"))
-    );
+    assert!(matches!(&requests[1][2], Message::Tool { call_id, content }
+        if call_id == "bad" && content.contains("/results/answer")
+            && content.starts_with("Correct the result arguments and call agsdl_submit_result again.\n\n")
+            && !content.contains("plain text")));
+}
+
+#[tokio::test]
+async fn optional_submission_correction_offers_text_and_the_declared_result_keys() {
+    for structured in [false, true] {
+        let fields = if structured {
+            json!({"note":{"type":"string"}, "rating":{"type":"integer"}})
+        } else {
+            json!({})
+        };
+        let schema = json!({"type":"object", "additionalProperties": false, "properties":{
+            "results":{"type":"object", "properties":fields, "additionalProperties":false}
+        }});
+        let retry = if structured {
+            vec![
+                submit("good", json!({"note":"Done."})),
+                end(Finish::ToolCalls),
+            ]
+        } else {
+            vec![Chunk::Text("Done.".into()), end(Finish::Stop)]
+        };
+        let provider = scripted(vec![
+            vec![
+                submit("bad", json!({"extra":"invented"})),
+                end(Finish::ToolCalls),
+            ],
+            retry,
+        ]);
+        let (_dir, harness) = fixture_with_schema(Arc::new(provider), Settings::default(), schema);
+        let requests = Arc::new(Requests::default());
+        let (_, steer) = mpsc::channel(1);
+        let outcome = harness
+            .with_hook(requests.clone())
+            .run(work(false), &(), steer, CancellationToken::new())
+            .await
+            .outcome
+            .unwrap();
+        let requests = requests.0.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let Some(Message::Tool { call_id, content }) = requests[1].last() else {
+            panic!("expected the submission error in the next request");
+        };
+        assert_eq!(call_id, "bad");
+        let (guidance, diagnostic) = content.split_once("\n\n").unwrap();
+        assert!(
+            guidance.contains("plain text") && guidance.contains("agsdl_submit_result"),
+            "{content}"
+        );
+        assert!(!guidance.contains("extra"));
+        assert!(diagnostic.contains("extra"), "{content}");
+        if structured {
+            assert!(guidance.contains(r#"["note","rating"]"#), "{guidance}");
+            assert_eq!(outcome.submission.unwrap()["results"]["note"], "Done.");
+        } else {
+            assert!(
+                guidance.contains("No keys are allowed in results"),
+                "{guidance}"
+            );
+            assert!(outcome.submission.is_none());
+            assert_eq!(outcome.text, "Done.");
+        }
+    }
+}
+
+#[tokio::test]
+async fn optional_submission_rejections_exhaust_the_same_correction_budget() {
+    let turns = (0..3)
+        .map(|id| {
+            vec![
+                submit(&id.to_string(), json!({"answer": 0})),
+                end(Finish::ToolCalls),
+            ]
+        })
+        .collect();
+    let (_dir, harness) = fixture(turns, json!({}));
+    let (_, steer) = mpsc::channel(1);
+    let report = harness
+        .run(work(false), &(), steer, CancellationToken::new())
+        .await;
+    assert!(matches!(report.outcome, Err(Failure::OutputInvalid(_))));
 }
 
 struct PauseTool {
@@ -591,6 +696,47 @@ async fn compaction_can_truncate_an_old_tool_result_without_a_summary_request() 
 }
 
 #[tokio::test]
+async fn parallel_reads_share_the_remaining_reported_window_before_compaction() {
+    let requests = Arc::new(Requests::default());
+    let provider = Arc::new(RecordingProvider {
+        requests: requests.clone(),
+        provider: scripted(vec![
+            vec![
+                call("one", "read", json!({"path":"a"})),
+                call("two", "read", json!({"path":"b", "line_numbers":false})),
+                end_with_prompt_usage(Finish::ToolCalls, 11_000),
+            ],
+            vec![submit("done", json!({"answer":42})), end(Finish::ToolCalls)],
+        ]),
+    });
+    let (dir, harness) = fixture_with_provider(provider, json!({"maxOutputTokens":4096}));
+    for path in ["a", "b"] {
+        std::fs::write(dir.path().join(path), "雪".repeat(20_000)).unwrap();
+    }
+    let trace = Trace::default();
+    let (_, steer) = mpsc::channel(1);
+    let report = harness
+        .with_context_window(Some(16_384))
+        .run(work(true), &trace, steer, CancellationToken::new())
+        .await;
+    assert!(report.outcome.is_ok(), "{:?}", report.outcome);
+    let requests = requests.0.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].len(), 4);
+    let events = trace.0.lock().unwrap();
+    for (event, message) in events.iter().zip(&requests[1][2..]) {
+        let Message::Tool { call_id, content } = message else {
+            panic!("missing page")
+        };
+        assert_eq!(event, &format!("{call_id} {content}"));
+        let page: Value = serde_json::from_str(content).unwrap();
+        let text = page["text"].as_str().unwrap();
+        assert!(text.contains('雪') && text.contains("grep") && page["next_cursor"].is_string());
+        assert!(text.len() <= (16_384 - 11_000 - 4096) / 4);
+    }
+}
+
+#[tokio::test]
 async fn context_pressure_keeps_the_latest_parallel_reads_and_their_cursors() {
     let requests = Arc::new(Requests::default());
     let mut reads: Vec<_> = (0..6)
@@ -605,9 +751,19 @@ async fn context_pressure_keeps_the_latest_parallel_reads_and_their_cursors() {
     reads.push(end(Finish::ToolCalls));
     let provider = Arc::new(RecordingProvider {
         requests: requests.clone(),
-        provider: scripted(vec![
-            reads,
-            vec![submit("done", json!({"answer":42})), end(Finish::ToolCalls)],
+        // An initially unknown server limit still requires compaction after
+        // the first rejection, even when known windows bound read pages.
+        provider: ScriptedProvider::new([
+            reads.into_iter().map(Ok).collect(),
+            vec![Err(ProviderError::ContextBudgetExceeded {
+                window: 8192,
+                input: Some(32_000),
+                requested: 4096,
+            })],
+            vec![
+                Ok(submit("done", json!({"answer":42}))),
+                Ok(end(Finish::ToolCalls)),
+            ],
         ]),
     });
     let (dir, harness) = fixture_with_provider(provider, json!({}));
@@ -624,13 +780,12 @@ async fn context_pressure_keeps_the_latest_parallel_reads_and_their_cursors() {
     let trace = Trace::default();
     let (_, steer) = mpsc::channel(1);
     let report = harness
-        .with_context_window(Some(8192))
         .run(work(true), &trace, steer, CancellationToken::new())
         .await;
     assert!(report.outcome.is_ok(), "{:?}", report.outcome);
     let requests = requests.0.lock().unwrap();
-    assert_eq!(requests.len(), 2);
-    let history = &requests[1];
+    assert_eq!(requests.len(), 3);
+    let history = &requests[2];
     assert_eq!(history.len(), 8, "one mission, one batch and six results");
     let Message::Assistant { calls, .. } = &history[1] else {
         panic!("lost the read batch");

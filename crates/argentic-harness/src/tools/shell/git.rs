@@ -1,6 +1,13 @@
-//! A Git baseline can only contain files admitted to this call's snapshot.
+//! Build a disposable Git repository. The shell can only see projected versions
+//! of admitted files, never the source repository, its refs, hooks or config.
+mod checkout;
+
 use super::{super::check_cancel, workspace::Snapshot};
-use crate::{config::ShellSettings, tools::WorkResources};
+use crate::{
+    config::ShellSettings,
+    tools::{mutation::Change, ResourceError, WorkResources},
+};
+use ring::digest::{Context, Digest, SHA256};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs,
@@ -18,6 +25,80 @@ pub(super) const MAX_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_INDEX_BYTES: usize = 32 * 1024 * 1024;
 const SETUP_TIMEOUT: Duration = Duration::from_secs(15);
 type Fingerprint = [u8; 32];
+type Files = BTreeMap<PathBuf, (Fingerprint, bool)>;
+type Sources = HashMap<Fingerprint, (PathBuf, u64)>;
+
+struct Layers {
+    head: Files,
+    index: Files,
+    sources: Sources,
+    // Keep privately extracted blobs alive only until hash-object finishes.
+    checkout: Option<tempfile::TempDir>,
+}
+
+impl Layers {
+    // Identify the three visible file sets, never refs or unfiltered hashes.
+    fn version(&self, snapshot: &Snapshot) -> String {
+        let mut hash = Context::new(&SHA256);
+        let mut entry = |layer: u8, path: &Path, digest: &[u8], executable: bool| {
+            hash.update(&[layer, u8::from(executable)]);
+            hash.update(path.as_os_str().as_bytes());
+            hash.update(&[0]);
+            hash.update(digest);
+        };
+        for (layer, files) in [(0, &self.head), (1, &self.index)] {
+            for (path, (digest, executable)) in files {
+                entry(layer, path, digest, *executable);
+            }
+        }
+        for (path, file) in snapshot.files() {
+            entry(2, path, file.hash.as_ref(), file.mode & 0o100 != 0);
+        }
+        hex(&hash.finish().as_ref()[..6])
+    }
+
+    fn snapshot(snapshot: &Snapshot) -> Self {
+        let mut sources = Sources::new();
+        let head: Files = snapshot
+            .files()
+            .iter()
+            .map(|(path, file)| {
+                let mut hash = [0; 32];
+                hash.copy_from_slice(file.hash.as_ref());
+                sources
+                    .entry(hash)
+                    .or_insert_with(|| (path.clone(), file.len));
+                (path.clone(), (hash, file.mode & 0o100 != 0))
+            })
+            .collect();
+        Self {
+            index: head.clone(),
+            head,
+            sources,
+            checkout: None,
+        }
+    }
+
+    fn check_budget(&self, limit: u64) -> io::Result<()> {
+        let size = |files: &Files| {
+            files
+                .keys()
+                .map(|path| path.as_os_str().len() + 144)
+                .sum::<usize>()
+        };
+        let index = size(&self.head).max(size(&self.index));
+        // Even a tiny loose object occupies filesystem blocks.
+        let blobs = self
+            .sources
+            .values()
+            .map(|(_, len)| len + 4096)
+            .sum::<u64>();
+        if index > MAX_INDEX_BYTES || blobs.saturating_add(index as u64) > limit {
+            return Err(over_budget());
+        }
+        Ok(())
+    }
+}
 
 pub(super) fn is_checkout(root: &cap_std::fs::Dir) -> bool {
     use cap_fs_ext::DirExt;
@@ -35,21 +116,103 @@ pub(super) fn is_checkout(root: &cap_std::fs::Dir) -> bool {
     })
 }
 
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut result = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(result, "{byte:02x}");
+    }
+    result
+}
+
 #[derive(Default)]
-pub(in crate::tools) struct Baselines(BTreeMap<usize, Baseline>);
+pub(in crate::tools) struct Baselines {
+    seeds: BTreeMap<usize, Baseline>,
+    checkout_ids: checkout::BlobIds,
+    // Only the first successful publication at each path matters. Keep no bytes.
+    prior: BTreeMap<(usize, PathBuf), (bool, Option<Digest>)>,
+}
+
+pub(in crate::tools) fn published<'a>(
+    resources: &WorkResources,
+    changes: impl Iterator<Item = (usize, &'a Change)>,
+) {
+    let Ok(mut baselines) = resources.shell_git_baselines.lock() else {
+        return;
+    };
+    for (number, change) in changes {
+        if baselines.prior.len() >= 1024 {
+            break;
+        }
+        if let Some(before) = change.original_file() {
+            baselines
+                .prior
+                .entry((number, change.path().to_owned()))
+                .or_insert(before);
+        }
+    }
+}
 
 struct Baseline {
     dir: tempfile::TempDir,
-    files: BTreeMap<PathBuf, (Fingerprint, bool)>,
+    files: Files,
+    index: Files,
     blobs: HashMap<Fingerprint, (String, u64)>,
     structural_objects: BTreeSet<String>,
     head: String,
     budget: (usize, u64),
 }
 
+pub(super) struct Prepared {
+    pub objects: PathBuf,
+    pub notice: String,
+}
+
+pub(super) struct Access<'a> {
+    pub registry: &'a super::Registry,
+    pub admission: &'a super::DispatchPolicy,
+    pub output: &'a crate::tools::ToolOutput,
+}
+
 impl Baselines {
     pub(super) fn remove(&mut self, root: usize) {
-        self.0.remove(&root);
+        self.seeds.remove(&root);
+    }
+
+    fn notice(&self, root: usize, layers: &Layers, snapshot: &Snapshot) -> String {
+        let version = layers.version(snapshot);
+        if layers.checkout.is_none() {
+            return format!("Git root {root}: checkout HEAD and index unavailable. Synthetic snapshot {version} of this call only. Do not infer prior changes from it.");
+        }
+        let mut notice = format!("Git root {root}: filtered checkout HEAD and index for allowed regular files (view {version}). History and IDs synthetic. Index writes stay local to this call.");
+        let mut samples = Vec::new();
+        for ((number, path), (existed, prior)) in &self.prior {
+            if *number != root
+                || (!snapshot.files().contains_key(path)
+                    && !layers.index.contains_key(path)
+                    && !layers.head.contains_key(path))
+            {
+                continue;
+            }
+            let note = match (existed, prior, layers.index.get(path)) {
+                (true, Some(hash), Some((index, _))) if hash.as_ref() != index => {
+                    " (already differed from current index)"
+                }
+                (true, _, None) => " (previously present, absent from current index)",
+                (false, _, _) => " (created)",
+                _ => "",
+            };
+            if samples.len() == 6 || path.as_os_str().len() > 160 {
+                samples.push("…".to_string());
+                break;
+            }
+            samples.push(format!("{path:?}{note}"));
+        }
+        if !samples.is_empty() {
+            notice.push_str("\nPreviously published by this work (sample): ");
+            notice.push_str(&samples.join(", "));
+        }
+        notice
     }
 
     pub(super) fn prepare(
@@ -59,67 +222,70 @@ impl Baselines {
         limits: &ShellSettings,
         cancel: &CancellationToken,
         resources: &WorkResources,
-    ) -> io::Result<PathBuf> {
+        access: Option<Access<'_>>,
+    ) -> io::Result<Prepared> {
         let path = snapshot.path();
         let local = path.join(".git");
         let result = (|| {
-            let staged = snapshot.files();
             let byte_limit = MAX_BYTES.min(limits.stage_bytes);
             let budget = (limits.stage_entries, byte_limit);
-            let changed = self.0.get(&root).is_none_or(|old| {
-                old.budget != budget
-                    || old.files.len() != staged.len()
-                    || old.files.iter().zip(staged).any(
-                        |((path, (hash, executable)), (new, file))| {
-                            path != new
-                                || hash != file.hash.as_ref()
-                                || *executable != (file.mode & 0o100 != 0)
+            let parent = path
+                .parent()
+                .ok_or_else(|| io::Error::other("Missing staging parent"))?;
+            let deadline = Instant::now() + SETUP_TIMEOUT;
+            let view = access
+                .as_ref()
+                .ok_or_else(super::super::denied)
+                .and_then(|access| {
+                    checkout::project(
+                        access,
+                        root,
+                        snapshot,
+                        limits,
+                        &mut self.checkout_ids,
+                        &Git {
+                            dir: parent,
+                            stage: path,
+                            cancel,
+                            resources,
+                            deadline,
                         },
                     )
+                });
+            check_cancel(cancel)?;
+            let layers = match view {
+                Ok(layers) => layers,
+                Err(error) if error.get_ref().is_some_and(|e| e.is::<ResourceError>()) => {
+                    return Err(error)
+                }
+                Err(_) => Layers::snapshot(snapshot),
+            };
+            layers.check_budget(byte_limit)?;
+            let notice = self.notice(root, &layers, snapshot);
+            let changed = self.seeds.get(&root).is_none_or(|old| {
+                old.budget != budget || old.files != layers.head || old.index != layers.index
             });
             if changed {
-                let index_bytes: usize =
-                    staged.keys().map(|path| path.as_os_str().len() + 144).sum();
-                if index_bytes > MAX_INDEX_BYTES || index_bytes as u64 > byte_limit {
-                    return Err(over_budget());
-                }
-                let mut unique = HashMap::new();
-                let files: BTreeMap<_, _> = staged
-                    .iter()
-                    .map(|(path, file)| {
-                        let mut hash = [0; 32];
-                        hash.copy_from_slice(file.hash.as_ref());
-                        unique.entry(hash).or_insert((path, file.len));
-                        (path.clone(), (hash, file.mode & 0o100 != 0))
-                    })
-                    .collect();
-                // Each loose object consumes filesystem blocks even if its
-                // compressed content is tiny.
-                let blob_bytes = unique.values().map(|(_, len)| len + 4096).sum::<u64>();
-                if blob_bytes.saturating_add(index_bytes as u64) > byte_limit {
-                    return Err(over_budget());
-                }
-                if let Some(baseline) = self.0.get_mut(&root) {
-                    baseline.update(path, files, unique, limits, cancel, resources, false)?;
-                } else {
-                    let parent = path
-                        .parent()
-                        .ok_or_else(|| io::Error::other("Missing staging parent"))?;
-                    let mut baseline = Baseline {
+                if let std::collections::btree_map::Entry::Vacant(slot) = self.seeds.entry(root) {
+                    slot.insert(Baseline {
                         dir: tempfile::tempdir_in(parent)?,
                         files: BTreeMap::new(),
+                        index: BTreeMap::new(),
                         blobs: HashMap::new(),
                         structural_objects: BTreeSet::new(),
                         head: String::new(),
                         budget,
-                    };
-                    baseline.update(path, files, unique, limits, cancel, resources, true)?;
-                    self.0.insert(root, baseline);
+                    });
                 }
+                let baseline = self.seeds.get_mut(&root).ok_or_else(over_budget)?;
+                baseline.update(path, layers, limits, cancel, resources, deadline)?;
             }
-            let baseline = self.0.get(&root).ok_or_else(over_budget)?;
+            let baseline = self.seeds.get(&root).ok_or_else(over_budget)?;
             baseline.install(&local, root)?;
-            Ok(baseline.dir.path().join("objects"))
+            Ok(Prepared {
+                objects: baseline.dir.path().join("objects"),
+                notice,
+            })
         })();
         if result.is_err() {
             self.remove(root);
@@ -134,25 +300,29 @@ impl Baselines {
 }
 
 impl Baseline {
-    #[allow(clippy::too_many_arguments)]
     fn update(
         &mut self,
         stage: &Path,
-        files: BTreeMap<PathBuf, (Fingerprint, bool)>,
-        unique: HashMap<Fingerprint, (&PathBuf, u64)>,
+        layers: Layers,
         limits: &ShellSettings,
         cancel: &CancellationToken,
         resources: &WorkResources,
-        initial: bool,
+        deadline: Instant,
     ) -> io::Result<()> {
+        let Layers {
+            head: files,
+            index,
+            sources: unique,
+            checkout,
+        } = layers;
         let git = Git {
             dir: self.dir.path(),
             stage,
             cancel,
             resources,
-            deadline: Instant::now() + SETUP_TIMEOUT,
+            deadline,
         };
-        if initial {
+        if self.head.is_empty() {
             git.run(
                 &["init", "--quiet", "--template=", "--object-format=sha256"],
                 &[],
@@ -175,7 +345,7 @@ impl Baseline {
             check_cancel(cancel)?;
             if !blobs.contains_key(&hash) {
                 paths_to_hash.push(hash);
-                quote_path(&mut input, path);
+                quote_path(&mut input, &path);
             }
         }
         if !paths_to_hash.is_empty() {
@@ -196,32 +366,8 @@ impl Baseline {
                 blobs.insert(hash, (oid, bytes));
             }
         }
-        input.clear();
-        // Remove paths first, including file-to-directory transitions, then
-        // add new paths and changes to content or executable mode.
-        let mut added = Vec::new();
-        let mut before = self.files.iter().peekable();
-        for (path, entry) in &files {
-            while let Some((old_path, _)) = before.next_if(|(old_path, _)| *old_path < path) {
-                write_index_entry(&mut input, old_path, "0", ZERO_OID)?;
-            }
-            if before
-                .next_if(|(old_path, _)| *old_path == path)
-                .map(|(_, old)| old)
-                != Some(entry)
-            {
-                let (hash, executable) = entry;
-                let mode = if *executable { "100755" } else { "100644" };
-                write_index_entry(&mut added, path, mode, &blobs[hash].0)?;
-            }
-        }
-        for (old_path, _) in before {
-            write_index_entry(&mut input, old_path, "0", ZERO_OID)?;
-        }
-        input.extend(added);
-        if !input.is_empty() {
-            git.run(&["update-index", "-z", "--index-info"], &input)?;
-        }
+        drop(checkout);
+        git.update_index(&self.index, &files, &blobs)?;
         let tree = parse_oid(git.run(&["write-tree"], &[])?.trim())?;
         let head = parse_oid(
             git.run(
@@ -230,6 +376,9 @@ impl Baseline {
             )?
             .trim(),
         )?;
+        // Commit just HEAD, then install the separately prepared index. Local
+        // git add/commit never change either input to the next call.
+        git.update_index(&files, &index, &blobs)?;
         let mut structural_objects = BTreeSet::from([tree.clone(), head.clone()]);
         for oid in git
             .run(&["ls-tree", "-r", "-d", "--object-only", &tree], &[])?
@@ -270,6 +419,7 @@ impl Baseline {
             .with_seed_objects(entries, bytes)
             .check(cancel, &|| git.deadline)?;
         self.files = files;
+        self.index = index;
         self.blobs = blobs;
         self.structural_objects = structural_objects;
         self.head = head;
@@ -364,16 +514,35 @@ struct Git<'a> {
 }
 
 impl Git<'_> {
+    fn update_index(
+        &self,
+        before: &Files,
+        after: &Files,
+        blobs: &HashMap<Fingerprint, (String, u64)>,
+    ) -> io::Result<()> {
+        let mut input = Vec::new();
+        // Remove first to handle both directions of a file/directory transition.
+        for path in before.keys().filter(|path| !after.contains_key(*path)) {
+            write_index_entry(&mut input, path, "0", ZERO_OID)?;
+        }
+        for (path, entry) in after {
+            if before.get(path) != Some(entry) {
+                let (hash, executable) = entry;
+                let mode = if *executable { "100755" } else { "100644" };
+                write_index_entry(&mut input, path, mode, &blobs[hash].0)?;
+            }
+        }
+        if !input.is_empty() {
+            self.run(&["update-index", "-z", "--index-info"], &input)?;
+        }
+        Ok(())
+    }
+
     fn object_path(&self, oid: &str) -> PathBuf {
         self.dir.join("objects").join(&oid[..2]).join(&oid[2..])
     }
 
     fn run(&self, args: &[&str], input: &[u8]) -> io::Result<String> {
-        check_cancel(self.cancel)?;
-        let mut stdin = tempfile::tempfile_in(self.dir)?;
-        let mut stdout = tempfile::tempfile_in(self.dir)?;
-        stdin.write_all(input)?;
-        stdin.rewind()?;
         let mut command = Command::new(GIT);
         command
             .current_dir(self.stage)
@@ -390,7 +559,24 @@ impl Git<'_> {
             .env("GIT_AUTHOR_DATE", "2000-01-01T00:00:00Z")
             .env("GIT_COMMITTER_DATE", "2000-01-01T00:00:00Z")
             .args(["-c", "core.looseCompression=1"])
-            .args(args)
+            .args(args);
+        String::from_utf8(self.run_bytes(command, args[0], input, MAX_INDEX_BYTES)?)
+            .map_err(io::Error::other)
+    }
+
+    fn run_bytes(
+        &self,
+        mut command: Command,
+        operation: &str,
+        input: &[u8],
+        limit: usize,
+    ) -> io::Result<Vec<u8>> {
+        check_cancel(self.cancel)?;
+        let mut stdin = tempfile::tempfile_in(self.dir)?;
+        let mut stdout = tempfile::tempfile_in(self.dir)?;
+        stdin.write_all(input)?;
+        stdin.rewind()?;
+        command
             .stdin(stdin)
             .stdout(Stdio::from(stdout.try_clone()?))
             .stderr(Stdio::null());
@@ -419,19 +605,20 @@ impl Git<'_> {
                 }
             }
         };
-        let resource = leaf.map(|mut leaf| leaf.check(self.resources)).transpose();
+        if let Some(mut leaf) = leaf {
+            leaf.check(self.resources)?;
+        }
         if !status.success() {
-            resource?;
             return Err(io::Error::other(format!(
-                "Git {} failed ({status})",
-                args[0]
+                "Git {operation} failed ({status})"
             )));
         }
-        let mut output = String::new();
+        let mut output = Vec::new();
         stdout.rewind()?;
-        stdout
-            .take(MAX_INDEX_BYTES as u64)
-            .read_to_string(&mut output)?;
+        stdout.take(limit as u64 + 1).read_to_end(&mut output)?;
+        if output.len() > limit {
+            return Err(over_budget());
+        }
         Ok(output)
     }
 }

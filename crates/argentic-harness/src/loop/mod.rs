@@ -6,6 +6,7 @@ mod delegate;
 mod output;
 mod plan;
 mod repetition;
+mod shell_output;
 mod telemetry;
 pub use telemetry::{ProviderUsage, RequestKind, RequestMeasurement, WorkUsage};
 #[cfg(test)]
@@ -372,6 +373,7 @@ pub struct Harness {
     context_window: Option<u32>,
     protected_prefix_len: Option<usize>,
     mission_message_count: usize,
+    project_instructions: Option<(&'static str, String)>,
     provider_credential: Option<String>,
     strip_inline_think: bool,
     plan: PlanMode,
@@ -390,6 +392,7 @@ impl Harness {
             context_window: None,
             protected_prefix_len: None,
             mission_message_count: 1,
+            project_instructions: None,
             provider_credential: None,
             strip_inline_think: false,
             plan: PlanMode::Off,
@@ -398,6 +401,15 @@ impl Harness {
             tool_choices: ToolChoiceCache::default(),
             run_requests: None,
         }
+    }
+
+    /// Root instructions already supplied in the protected prefix of this work.
+    pub fn with_project_instructions(
+        mut self,
+        instructions: Option<(&'static str, String)>,
+    ) -> Self {
+        self.project_instructions = instructions;
+        self
     }
 
     /// Share a request ceiling with other runs. Passing None disables that
@@ -493,6 +505,7 @@ impl Harness {
                 .work_resources()
                 .unwrap_or_else(|| Arc::new(crate::tools::WorkResources::new(settings))),
         );
+        output.seed_guidance(self.project_instructions.clone());
         self.run_with_budget(
             work,
             port,
@@ -544,6 +557,7 @@ impl Harness {
                 text: String::new(),
                 textual_call_nonce: NEXT_TEXTUAL_CALL_NONCE.fetch_add(1, Ordering::Relaxed),
                 artifacts: Vec::new(),
+                shell_outputs: Default::default(),
                 corrections: 0,
                 repetition: Default::default(),
                 force_submission: false,
@@ -567,6 +581,7 @@ impl Harness {
                 retry_output_cap: None,
                 plan_locked: self.plan.locked(),
                 plan_context: None,
+                guidance_context: None,
                 budget,
                 output,
                 turn_limit,
@@ -894,6 +909,7 @@ struct Instance<'a> {
     text: String,
     textual_call_nonce: u64,
     artifacts: Vec<Artifact>,
+    shell_outputs: shell_output::ShellOutputs,
     corrections: u32,
     repetition: repetition::Repetition,
     force_submission: bool,
@@ -918,6 +934,7 @@ struct Instance<'a> {
     retry_output_cap: Option<u32>,
     plan_locked: bool,
     plan_context: Option<String>,
+    guidance_context: Option<String>,
     budget: Arc<Mutex<Budget>>,
     output: ToolOutput,
     turn_limit: u32,
@@ -1016,6 +1033,9 @@ impl Instance<'_> {
             replaced => Some(replaced.into_owned()),
         };
         let messages = RequestMessages::new(owned.as_mut().unwrap_or(&mut work.messages));
+        if let Some(guidance) = &self.guidance_context {
+            messages.messages.push(Message::User(guidance.clone()));
+        }
         if let Some(plan) = &self.plan_context {
             messages.messages.push(Message::User(plan.clone()));
         }
@@ -1256,6 +1276,12 @@ impl Instance<'_> {
                                 return Err(Failure::Filtered);
                             }
                             return Ok(Response {
+                                free_tokens: self.remaining_context(
+                                    input,
+                                    observed_bytes,
+                                    max_output_tokens,
+                                    usage,
+                                ),
                                 text,
                                 reasoning,
                                 replay,
@@ -1301,6 +1327,32 @@ impl Instance<'_> {
         response
     }
 
+    fn remaining_context(
+        &self,
+        input: u64,
+        observed_bytes: usize,
+        max_output_tokens: u32,
+        usage: Option<Usage>,
+    ) -> Option<u64> {
+        let window = self
+            .harness
+            .context_window
+            .into_iter()
+            .chain(self.reported_window)
+            .min()?;
+        let prompt = input.max(usage.map_or(0, |u| u.prompt_tokens));
+        let completion =
+            (observed_bytes.div_ceil(2) as u64).max(usage.map_or(0, |u| u.completion_tokens));
+        // Use the same generation reserve as compaction. The request
+        // estimate already includes the tools, guidance and history.
+        let reserve = max_output_tokens.min(window / 4);
+        Some(
+            u64::from(window - reserve)
+                .saturating_sub(prompt)
+                .saturating_sub(completion),
+        )
+    }
+
     async fn visible_text(&mut self, turn: u32, text: &str) -> Result<(), Failure> {
         if !text.is_empty() {
             self.port
@@ -1326,11 +1378,12 @@ impl Instance<'_> {
         calls: &[ToolCall],
         refused: &HashSet<String>,
         work: &mut Work,
+        stale_shell: &mut bool,
     ) -> Result<BatchOutcome, Failure> {
         let parallelism = self.harness.settings.limit("maxParallelReads") as usize;
         let mut outcome = BatchOutcome::Complete;
-        let mut failed = |call: &ToolCall| {
-            if crate::tools::file_mutation(&call.name) {
+        let mut failed = |call: &ToolCall, deferred: bool| {
+            if deferred || crate::tools::file_mutation(&call.name) {
                 outcome = BatchOutcome::FileChangeFailed;
             }
         };
@@ -1338,7 +1391,7 @@ impl Instance<'_> {
         while !pending.is_empty() {
             self.check_review_budget()?;
             if refused.contains(&pending[0].id) {
-                failed(&pending[0]);
+                failed(&pending[0], false);
                 self.publish_tool(
                     turn,
                     &pending[0],
@@ -1380,13 +1433,29 @@ impl Instance<'_> {
                     "read" | "list" | "glob" | "grep" | crate::tools::SKILL
                 )
             {
-                failed(call);
+                failed(call, false);
                 self.publish_tool(turn, call, PLAN_REQUIRED, &mut work.messages)
                     .await?;
                 continue;
             }
             for call in batch {
                 self.before(turn, call).await?;
+            }
+            if call.name == shell_output::TOOL && self.harness.registry.shell_enabled() {
+                let result = self
+                    .shell_outputs
+                    .read(
+                        &call.arguments,
+                        &self.artifacts,
+                        self.output.excerpt_budget(),
+                        self.tracker,
+                    )
+                    .await
+                    .unwrap_or_else(|error| json!({"error":error}).to_string());
+                self.active()?;
+                self.publish_tool(turn, call, &result, &mut work.messages)
+                    .await?;
+                continue;
             }
             let outputs = if call.name == delegate::TOOL {
                 vec![match self
@@ -1413,7 +1482,6 @@ impl Instance<'_> {
                             .instrument(tracing::info_span!("argentic.tool", turn))
                     })
                     .buffered(batch.len())
-                    .map(|result| result.map(Into::into))
                     .collect::<Vec<_>>()
                     .await
             } else {
@@ -1428,25 +1496,40 @@ impl Instance<'_> {
                 {
                     output = self.execute_tool(call).await;
                 }
+                // Native shell pages carry the process status even for
+                // expected failures. Do not infer success by parsing stdout.
+                *stale_shell |= self
+                    .output
+                    .observe_publication(call.name == "shell" && output.is_ok());
                 let content = match output.and_then(|mut result| {
-                    if let Some(file) = self
+                    let file = self
                         .output
                         .accept(&mut result.page)
-                        .map_err(|e| e.to_string())?
-                    {
+                        .map_err(|e| e.to_string())?;
+                    self.shell_outputs.accept(
+                        work.messages.len(),
+                        &mut result,
+                        file.as_ref().map(|_| self.artifacts.len()),
+                    );
+                    if let Some(file) = file {
                         self.artifacts.push(Artifact {
                             turn,
                             call_id: call.id.clone(),
                             file,
                         });
                     }
+                    self.output.observe_read(&mut result);
                     Ok(result)
                 }) {
                     Ok(page) => {
                         serde_json::to_string(&page).map_err(|e| Failure::Port(e.to_string()))?
                     }
                     Err(error) => {
-                        failed(call);
+                        failed(
+                            call,
+                            call.name == "shell"
+                                && error.starts_with(crate::tools::GUIDANCE_DEFERRED),
+                        );
                         match crate::tools::ResourceError::from_message(&error) {
                             Some(limit) => json!({
                                 "error":error,
@@ -1689,6 +1772,34 @@ impl Instance<'_> {
     }
 }
 
+fn optional_submission_prompt(tools: &[ToolDefinition], details: &str) -> String {
+    const KEY_HINT_BYTES: usize = 256;
+    let mut prompt = format!(
+        "You can finish with a plain text reply. Prefer this when you have no structured results. Alternatively, correct the arguments and call {SUBMIT_RESULT} again."
+    );
+    // Enumerate only a closed set of names. The tool schema stays authoritative
+    // for open, dynamic or very large result objects.
+    let properties = tools
+        .iter()
+        .find(|tool| tool.name == SUBMIT_RESULT)
+        .map(|tool| &tool.parameters["properties"]["results"])
+        .filter(|schema| {
+            schema["additionalProperties"] == false && schema.get("patternProperties").is_none()
+        })
+        .and_then(|schema| schema["properties"].as_object());
+    if let Some(fields) = properties {
+        if fields.is_empty() {
+            prompt.push_str(" No keys are allowed in results.");
+        } else if fields.keys().map(String::len).sum::<usize>() <= KEY_HINT_BYTES {
+            let names = json!(fields.keys().collect::<Vec<_>>()).to_string();
+            if names.len() <= KEY_HINT_BYTES {
+                prompt.push_str(&format!(" The allowed keys in results are {names}."));
+            }
+        }
+    }
+    format!("{prompt}\n\n{details}")
+}
+
 fn missing_submission_prompt(tools: &[ToolDefinition], details: &str) -> String {
     let mut prompt = format!(
         "Your previous reply did not call the {SUBMIT_RESULT} tool. Use the tool interface to call {SUBMIT_RESULT} now. Follow its argument schema and leave the assistant text empty."
@@ -1710,6 +1821,7 @@ fn missing_submission_prompt(tools: &[ToolDefinition], details: &str) -> String 
 }
 
 struct Response {
+    free_tokens: Option<u64>,
     replay: Option<crate::providers::Replay>,
     text: String,
     reasoning: String,

@@ -103,7 +103,9 @@ impl Mutation {
                 )
             }
             "edit" => {
-                let args: EditArgs = serde_json::from_str(args).map_err(parse_error)?;
+                let args: EditArgs = serde_json::from_str(args).map_err(|_| {
+                    "Use edit with path, old_text and new_text for one replacement. Omit line numbers. For separate changes use apply_patch with patch_text."
+                })?;
                 if args.old_text.is_empty() {
                     return Err("old_text must be nonempty".into());
                 }
@@ -118,7 +120,12 @@ impl Mutation {
                 )
             }
             "apply_patch" => {
-                let args: PatchArgs = serde_json::from_str(args).map_err(parse_error)?;
+                let args: PatchArgs = serde_json::from_str(args).map_err(|_| {
+                    format!(
+                        "Use apply_patch with a patch_text string like this:\n{}",
+                        super::patch::EXAMPLE
+                    )
+                })?;
                 let ops = parse_apply_patch(&args.patch_text)?;
                 if ops.len() > 128 {
                     return Err("A patch may touch at most 128 source files".into());
@@ -201,22 +208,38 @@ impl Mutation {
 
     pub(super) fn run(
         self,
-        (index, root): (usize, &Root),
+        (index, registry): (usize, &super::Registry),
         directories: Directories,
         cancel: &CancellationToken,
-        read_versions: Option<&Arc<ReadVersions>>,
-        journal: Option<&dyn PublicationJournal>,
+        output: &super::ToolOutput,
+        policy: &super::DispatchPolicy,
         on_failure: impl FnOnce(FailedPublication) -> String,
     ) -> Result<String, String> {
+        let root = &registry.roots[index];
         let changes = self
-            .plan(root, directories, cancel, read_versions)
+            .plan(root, directories, cancel, output.read_versions.as_ref())
             .map_err(|e| e.to_string())?;
+        registry.check_guidance(
+            changes.iter().map(|change| (index, change)),
+            policy,
+            output,
+            cancel,
+            false,
+        )?;
         let applied = publish(
             changes.iter().map(|change| (index, root, change)),
             cancel,
-            journal,
+            output,
+            registry.publication_journal.as_deref(),
             on_failure,
         )?;
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ))]
+        if let Some(resources) = &output.work_resources {
+            super::shell::git::published(resources, changes.iter().map(|change| (index, change)));
+        }
         let kind = if changes.iter().any(|change| change.directory) {
             "workspace"
         } else {
@@ -252,7 +275,7 @@ impl Mutation {
                 new,
                 all,
             } => {
-                let target = Target::open(root, path)?;
+                let mut target = Target::open(root, path)?;
                 let text = target.read(root, cancel)?;
                 let updated = super::edit::replace(&text, &old, &new, all, cancel)?;
                 add(target.change(Some(updated)), None)?;
@@ -263,7 +286,7 @@ impl Mutation {
                 for op in ops {
                     check_cancel(cancel)?;
                     let relative = file_path(op.path()).map_err(io::Error::other)?;
-                    let target = if matches!(op, ParsedPatchOperation::Add { .. }) {
+                    let mut target = if matches!(op, ParsedPatchOperation::Add { .. }) {
                         directories.target(root, relative)?
                     } else {
                         Target::open(root, relative)?
@@ -534,7 +557,7 @@ impl Target {
         Ok(())
     }
 
-    fn read(&self, root: &Root, cancel: &CancellationToken) -> io::Result<String> {
+    fn read(&mut self, root: &Root, cancel: &CancellationToken) -> io::Result<String> {
         self.revalidate(root)?;
         let mut file = confined::file(&root.directory, &self.relative)?;
         root.verify_location(&self.relative, confined::location(&file)?)?;
@@ -546,6 +569,13 @@ impl Target {
         root.verify_location(&self.relative, confined::location(&file)?)?;
         if !same_file(before, &file.metadata()?)? {
             return Err(io::Error::other("Mutation target changed concurrently"));
+        }
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ))]
+        {
+            self.digest = Some(digest(&SHA256, text.as_bytes()));
         }
         Ok(text)
     }
@@ -774,6 +804,7 @@ impl FailedPublication {
 pub(super) fn publish<'a>(
     changes: impl ExactSizeIterator<Item = (usize, &'a Root, &'a Change)>,
     cancel: &CancellationToken,
+    output: &super::ToolOutput,
     journal: Option<&dyn PublicationJournal>,
     on_failure: impl FnOnce(FailedPublication) -> String,
 ) -> Result<usize, String> {
@@ -785,6 +816,11 @@ pub(super) fn publish<'a>(
         tokio::runtime::Handle::current().block_on(journal.begin(changes.len()))?;
     }
     let result = publish_changes(changes, cancel, journal);
+    // An error settling the journal cannot undo already visible effects.
+    output.note_publication(match &result {
+        Ok(applied) => *applied,
+        Err(failure) => failure.applied,
+    });
     let failure = result.as_ref().err().map(FailedPublication::summary);
     let durability_uncertain = result
         .as_ref()
@@ -912,6 +948,19 @@ thread_local! {
 }
 
 impl Change {
+    pub(super) fn path(&self) -> &Path {
+        &self.target.relative
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    pub(super) fn original_file(&self) -> Option<(bool, Option<Digest>)> {
+        (!self.directory && self.link.is_none())
+            .then_some((self.target.before.is_some(), self.target.digest))
+    }
+
     fn apply(
         &self,
         root: &Root,
@@ -1041,7 +1090,7 @@ impl Change {
             let prepared = if self
                 .read_update
                 .as_ref()
-                .is_some_and(|update| !update.stale)
+                .is_some_and(|update| !update.stale())
             {
                 #[cfg(windows)]
                 {
@@ -1079,7 +1128,7 @@ impl Change {
                         .ok()
                         .filter(|after| same_data_version(before, after).unwrap_or(false))
                 })
-                .map_or(Version::Stale, Version::File);
+                .map_or(Version::Stale, |metadata| update.published(metadata));
             update
                 .versions
                 .update(root.absolute(&target.relative), version);
@@ -1155,15 +1204,20 @@ mod tests {
                         .change(Some("later".into())),
                 ];
                 let journal = Journal::default();
+                let mut output = super::super::ToolOutput::for_work(None);
+                assert!(!output.observe_publication(true));
                 FAIL_DIRECTORY_SYNC.set(true);
                 let error = publish(
                     changes.iter().map(|change| (0, &root, change)),
                     &CancellationToken::new(),
+                    &output,
                     Some(&journal),
                     |failure| failure.detail,
                 )
                 .unwrap_err();
                 assert!(error.contains("Applied 1 of 2 file changes"));
+                assert!(output.observe_publication(false));
+                assert!(!output.observe_publication(false));
                 assert!(error.contains("publication durability is unconfirmed"));
                 assert!(journal.begun.load(Ordering::Relaxed));
                 assert!(!journal.settled.load(Ordering::Relaxed));

@@ -20,7 +20,10 @@ const AUDIT_ARCH: u32 = 0x800000b7;
 
 /// bwrap consumes native struct sock_filter records, then installs them after
 /// setup. Validate the syscall architecture before interpreting its numbers.
-pub(super) fn write_filter(file: &mut std::fs::File, network: bool) -> io::Result<()> {
+pub(in crate::tools::shell) fn write_filter(
+    file: &mut std::fs::File,
+    network: bool,
+) -> io::Result<()> {
     let mut emit = |code: u16, jt: u8, jf: u8, value: u32| {
         file.write_all(&code.to_ne_bytes())?;
         file.write_all(&[jt, jf])?;

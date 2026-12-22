@@ -5,6 +5,13 @@ use std::{collections::HashMap, ops::Range};
 
 use tokio_util::sync::CancellationToken;
 
+pub(super) const EXAMPLE: &str = "*** Begin Patch
+*** Update File: a.txt
+@@
+-old
++new
+*** End Patch";
+
 #[derive(Debug, Clone)]
 pub(crate) enum ParsedPatchOperation {
     Add {
@@ -42,15 +49,16 @@ pub(crate) struct PatchHunkLine {
 }
 
 pub(crate) fn parse_apply_patch(patch_text: &str) -> Result<Vec<ParsedPatchOperation>, String> {
-    let lines: Vec<&str> = patch_text.lines().collect();
-    if lines.first().copied() != Some("*** Begin Patch") {
-        return Err(String::from(
-            "Invalid apply_patch payload: missing '*** Begin Patch' header.",
-        ));
-    }
-    if lines.last().copied() != Some("*** End Patch") {
-        return Err(String::from(
-            "Invalid apply_patch payload: missing '*** End Patch' footer.",
+    let lines: Vec<&str> = patch_text.trim_matches(['\r', '\n']).lines().collect();
+    let missing = match (lines.first().copied(), lines.last().copied()) {
+        (Some("*** Begin Patch"), Some("*** End Patch")) => None,
+        (Some("*** Begin Patch"), _) => Some("'*** End Patch' footer"),
+        (_, Some("*** End Patch")) => Some("'*** Begin Patch' header"),
+        _ => Some("'*** Begin Patch' header and '*** End Patch' footer"),
+    };
+    if let Some(marker) = missing {
+        return Err(format!(
+            "Invalid apply_patch payload: missing {marker}. Wrap all files in one patch_text block like this:\n{EXAMPLE}"
         ));
     }
 

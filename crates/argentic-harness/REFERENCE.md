@@ -31,7 +31,7 @@ engine module. Missing values inherit the previous layer.
 | `compaction.enabled` | `true` | Allow proactive compaction and context recovery |
 | `compaction.threshold` | 0.8 | Proactive threshold as a fraction of the configured window. Strictly between zero and one. |
 | `compaction.keepRecentTurns` | 4 | Recent assistant turns kept verbatim |
-| `shellGit` | `true` | Synthetic Git metadata on Linux |
+| `shellGit` | `true` | Filtered Git view on Linux |
 | `shellStageEntries` | 50,000 | Entries per staged root or scratch tree |
 | `shellStageMiB` | 512 MiB | Staged and publishable data per root |
 | `shellStageFileMiB` | 32 MiB | Individual source and publishable files |
@@ -72,7 +72,7 @@ The native host file also accepts these top-level fields.
 | `personReviewAvailable` | `true` | Whether the host can present person reviews |
 | `shellStagingDirectory` | System temporary directory | Existing absolute staging path outside all admitted roots |
 | `shellNetwork` | `"blanket"` | Select the proxy's blanket or intercept mode |
-| `deferMcpTools` | Auto | Use `mcp_search` if direct MCP definitions, built-in tool schemas, and the system prompt together exceed a quarter of the configured context window. The estimate uses three bytes per token and a 32,768-token window when unset. `true` forces search and `false` forces direct exposure. |
+| `deferMcpTools` | Auto | Use `mcp_search` if direct MCP definitions, initial built-in tool schemas, and the system prompt together exceed a quarter of the configured context window. This initial estimate excludes the on-demand `shell_output` schema. It uses three bytes per token and a 32,768-token window when unset. `true` forces search and `false` forces direct exposure. |
 | `maxRunProviderRequests` | 512 | HTTP request cap shared by all Argentic activations in one run |
 
 ## Providers
@@ -316,9 +316,9 @@ history with previews of up to 4 KiB each. Native pages and errors keep
 valid JSON, a marked gap between the beginning and end, and their metadata
 when it fits. For resource errors, a short summary keeps the diagnostic
 and code ahead of the optional resource settings. A retained `next_cursor`
-continues after the original page. To revisit omitted lines, request a
-smaller range with `offset` and `limit`. Both count lines, so neither
-can select the middle of a single oversized line.
+continues after the original page. To revisit omitted file lines, request a
+smaller range with `read` using `offset` and `limit`. Both count lines.
+For shell results, `shell_output` can select text inside a single long line.
 For a batch of parallel reads, Argentic tries successively smaller previews
 down to 512 bytes before removing a complete exchange. It drops the oldest
 eligible exchanges first and inserts an omission notice. The original tool
@@ -377,10 +377,14 @@ steer breaks the cycle.
 ## Direct tools
 
 `read`, `list`, `glob` and `grep` take a zero-based `root` index and a
-relative `path`. The directory tools default to the root.
+relative `path`. The directory tools default to the root. Each tool rejects
+fields outside its own schema, null values and limits outside 1–2,000.
+Use `offset` only with `read`. For a single file in `grep`, set `path` to
+its parent directory and `include` to a glob matching its name.
 
 - `read` opens a UTF-8 file. Use the one-based `offset` and the line `limit`
-  to read a section. Lines have number and tab prefixes by default. Set
+  to read a section. The default prefix is the line number followed by
+  `: `, as in `12: contents`. Tabs in the file stay in the contents. Set
   `line_numbers: false` for plain text. Image and binary files return a
   notice. Read only examines the first 8 MiB. An offset beyond that prefix
   returns a notice without file text.
@@ -469,17 +473,51 @@ the reply. A scan that hits a limit returns the results it collected and
 explains which limit it hit. After the last page, narrow `path`, `pattern`
 or `include` to find items outside the scan.
 
+With a known context window, the harness shares a quarter of the estimated
+free tokens among `read` and `shell_output` calls in one reply. The estimate
+accounts for the request, the model's reply and a generation reserve capped
+at a quarter of the window. It budgets two bytes per free token allocated
+to a page, including its line numbers and notices. Each valid shell excerpt
+reserves at most its equal share or 512 bytes, whichever is smaller. File
+pages split the rest equally, regardless of call order. In a small window,
+the harness tries to leave 256 bytes per file for content and the continuation
+hint, and room for one UTF-8 character per excerpt. Unknown output IDs and
+malformed queries reserve no excerpt space. The estimate excludes JSON
+overhead and can underestimate a provider's token count. A smaller requested
+line limit still applies. If a page cannot fit, try fewer reads or a targeted
+`grep`.
+
 Read calls can run in parallel up to `maxParallelReads` when no reviewer is attached.
 Replies retain the provider's call order. Mutations, shell calls and submissions
 are barriers. An accepted submission ends work.
+
+If the controller rejects an optional submission, the tool reply offers
+plain text or a corrected call. It recommends text when there is no structured
+result. For a closed `results` object, the reply includes all allowed keys
+when their JSON list fits in 256 bytes. `Work.submission_required` determines
+whether text can finish the work. A route choice or a completion check can
+require submission even when the schema declares no result keys.
 
 If `write`, `edit` or `apply_patch` fails, the harness skips the next
 submission in that model reply and every call after it. The model can
 inspect the resulting files and correct the problem or report the blocker
 in a later turn. This uses the remaining work budget and consumes no AgSDL
 submission correction. Earlier successful changes stay in place. A repeated
-failed change still counts toward `toolLoop`. A successful change can
-share a reply with a submission.
+failed change still counts toward `toolLoop`. A successful native file
+change can share a reply with a submission when it leaves no earlier shell
+result to review.
+
+When a reply also requests a shell command, the model must review the tool
+results before submitting in a later turn. The harness also defers a
+submission followed by a native file mutation. It returns a result for each
+skipped call and leaves the trailing actions unexecuted. A later change
+published by this work can make earlier shell results stale, including
+when only part of a change was published. A command that publishes changes
+reports this in the header of its own tool result. A later native edit or
+a publication error after a partial change triggers a separate reminder.
+The model must submit in a later reply if it tried to finish with that change.
+This signal tracks publications by the work. It cannot detect external
+changes or establish which commands were tests.
 
 When the shell is available, the built-in coding prompt asks the model to
 run requested checks after the last relevant edit, then read the results
@@ -517,16 +555,43 @@ batch require a fresh read.
 
 The check is optimistic. It uses file identity, length, modification time
 and, on Unix, the change time. A change invisible to those fields can go
-undetected. A page establishes a version even if it shows only part of the
-file. Searches, shell commands and earlier works do not establish a version.
-Targeted edits and patches still match the current contents. After a move,
-the destination inherits the source's conflict, if any.
+undetected. A page establishes a version, but replacing the file with
+`write` also requires seeing the entire text of that version. Pages can
+overlap or arrive out of order. They must cover the file without gaps.
+A first read in the same model reply as the replacement cannot authorize
+it. A page shortened before delivery cannot complete the view.
+Use `edit` or `apply_patch` for targeted changes after a partial read.
+These operations preserve the restriction on replacement and invalidate
+the old page offsets. After a move the destination inherits the restriction.
+Searches, shell commands and earlier works do not establish a version.
 
 Each work retains metadata for 1,024 recently tracked paths, plus up to
 16,384 fingerprints of evicted paths. Writing an evicted path requires a
 fresh read. A fingerprint collision can also require a read. If that set
 fills, the guard treats every untracked path as evicted. Until then, a
 write-only workflow can still replace files it has never read.
+
+Pass a single string as `patch_text` to `apply_patch`. Put all file
+sections between one pair of boundary lines. For example, to replace
+`old` in two files in one call, use the following string.
+
+```text
+*** Begin Patch
+*** Update File: a.txt
+@@
+-old
++new
+*** Update File: b.txt
+@@
+-old
++new
+*** End Patch
+```
+
+Leading and trailing line breaks outside the block are ignored. Both
+boundary lines are required. If a boundary is missing, resend the whole
+patch with both boundaries. Inside a hunk, prefix unchanged lines with
+a space, removed lines with `-` and new lines with `+`.
 
 An `apply_patch` update uses `@@` to separate hunks. To locate a hunk
 after a particular source line, write `@@ ` followed by that exact line,
@@ -924,6 +989,20 @@ fixed generated-directory patterns, including `target/`, `node_modules/`,
 markers. `shellExcludes` adds gitignore-style patterns without negation.
 It accepts up to 1,024 patterns including the defaults, at most 1 KiB each.
 
+On a completed command, the model's shell header can identify up to three
+recently read files that staging excluded, including through a parent
+directory. It gives the root number, requested path and filter source.
+It never echoes the local rule. The harness keeps the last 16 distinct
+successful `read` paths of up to 256 bytes for this purpose and rechecks
+read access at staging and publication. A notice describes the initial
+copy even when the command changes an ignore file or recreates a path.
+When the shell is enabled, the first `read` below a built-in excluded
+directory also returns `shell_notice` alongside `text` and `next_cursor`.
+This warning can precede the first command. Further reads of that path
+in the same root omit the warning while it remains in the recent list.
+Raw file content and pagination are unchanged. Silence does not prove
+a file was staged.
+
 Excluded paths start absent. The shell can generate them in a writable copy
 for use during that call. Installations into `node_modules/` or `.venv/` are
 discarded when the call ends. The tool reports the number of excluded or
@@ -946,15 +1025,31 @@ the registry is dropped. On macOS, Seatbelt grants
 access through a host-side temporary path and retains its command allowlist
 and restrictions on executing staged programs.
 
-On Linux, ordinary Git checkouts and linked worktrees can get a synthetic
-`baseline` commit containing exactly the staged regular files. `git status`,
-`git diff` and `git diff --stat` compare against that snapshot. In a writable
-copy, `git add` and `git commit` work for the duration of the call. The host
-only publishes eligible workspace file changes. The project's Git history,
-index, configuration, refs and objects stay on the host. The baseline uses
-SHA-256 regardless of the host repository format. Argentic adds new blobs,
-drops obsolete objects and updates only changed index paths in the seed.
-Each call mounts the current seed's objects read-only. With `shellGit: false`,
+On Linux, look for a `filtered checkout` notice. The shell can compare
+admitted regular files in HEAD, the index and the working copy using
+`git status --short`, `git diff --cached` and `git diff`. Changes published
+by an earlier call remain visible. The view ID covers the paths, bytes and
+executable bits of those three file sets at setup. A bounded sample names
+paths previously published by this work and flags content known to have
+differed from the current index before the first publication. It cannot
+attribute individual lines or changes made by another process.
+
+The host runs fixed, offline Git queries in a separate namespace with a
+private copy of the index and read-only access to the object store. The
+shell gets a new SHA-256 `baseline` commit and an independent index.
+History, commit IDs, filters, config, hooks and refs are synthetic or
+absent. Local `git add` and `git commit` last one call. Only eligible
+workspace files are published. Obsolete objects are removed from the
+read-only seed. The host rechecks HEAD and index before installing a view.
+
+The projection excludes ignored, restricted, special and oversized files.
+Deletions require an accessible parent directory. Linked worktrees require
+the main checkout as an additional admitted root. The host reads at most
+32 MiB for each index or listing, and extracts up to 1,024 additional blobs
+within a 16 MiB batch and the file and staging limits. Unsupported or
+unavailable layers (including unmerged entries and out-of-scope worktree
+pointers) yield an explicit synthetic snapshot of the current call only.
+A clean snapshot says nothing about prior changes. With `shellGit: false`,
 Argentic skips Git setup and only hashes files for writable roots. Argentic
 also skips Git when the host checkout metadata is outside the read grant.
 Git setup errors, including storage limits or an unavailable binary, are
@@ -1078,7 +1173,8 @@ A preview contains up to 2,000 lines and 50 KiB of UTF-8 text. Use its
 page also saves the complete bounded output to a temporary file. The
 `RunReport` keeps that file available to the host for as long as it owns
 the artifact. Argentic reserves space before writing each file. A work and
-its delegated agents share a 64 MiB budget for these files. If `read`, `list`,
+its delegated agents share a 64 MiB budget for these files and the shell
+captures saved during history compaction. If `read`, `list`,
 `glob` or `grep` cannot save the first page's overflow artifact, the page
 reports the storage failure and you can still continue with the cursor.
 One-shot responses keep their preview with a note when the full output cannot
@@ -1102,6 +1198,36 @@ short summary inputs use one preview for the whole result. The artifact
 holds the screened capture, including any gap markers. A `completionCheck`
 keeps its separate prefix and combined-output rules.
 
+When a shell result is first shortened and its capture is available,
+the harness exposes an opaque `output_id`. It advertises `shell_output`
+starting with the same model request that delivers the first usable ID,
+including after a history reduction or on a retry. The schema then counts
+toward that work's request budget. A complete inline result, a failed
+reservation or an ID in restored history cannot activate the tool.
+
+An initial preview reuses the existing artifact. A complete result costs
+no extra storage until compaction first shortens or replaces it. At that
+point the loop saves its screened text in memory under the same byte
+budget. If storage fails, the result reports the loss. A process capture
+that already lost bytes sets `capture_limited` to
+`true`. Those bytes cannot be recovered.
+
+Call `shell_output` with that ID and a `stream` of `stdout`, `stderr` or
+`header`. The optional `offset` is a zero-based UTF-8 byte position within
+that screened stream. The optional `find` selects the first literal match
+(1–256 UTF-8 bytes) at or after that position. Each reply returns up to
+512 bytes of `text`, subject to the turn's shared read budget. For the next
+slice, pass `next_offset` as `offset` and omit `find`. A null `next_offset`
+means the end of the stream.
+
+History previews preserve the ID. Summaries and omission notices list up to
+eight IDs, newest first. Follow `previous_output_id` in an excerpt to reach
+older captures from the same group. Only the originating work can resolve
+these IDs. Its index and in-memory captures expire when it ends, even if a
+later work receives the same conversation or the host keeps the report.
+The tool reads saved output without executing commands or accessing the
+current workspace.
+
 ## Mapping to AgentExecutor030
 
 | Runtime boundary | Harness mapping |
@@ -1120,15 +1246,36 @@ The standalone host registers the adapter when configured and requires explicit
 opt-in. Shared and named instances keep their conversation in memory for the run.
 The native host builds a compact coding prompt with the current OS, UTC
 date, admitted roots, tool and shell guidance, authored agent instructions
-and the AgSDL submission contract. The prompt can show up to 12 root-zero
+and the AgSDL submission contract. The first request states whether
+`agsdl_submit_result` is required or a final reply is sufficient. A
+`completionCheck` can require submission even when the schema has no
+required fields. The prompt can show up to 12 root-zero
 names in 256 bytes using the list tool's confined scan, ignore rules and
 current read policy. It omits the overview if the scan is incomplete.
-Argentic uses the confined file tool to
-load up to 8 KiB from workspace root 0. It loads `AGENTS.md` first and
+Argentic uses confined reads to load up to 8 KiB from workspace root 0.
+It loads `AGENTS.md` first and
 falls back to `CLAUDE.md` if `AGENTS.md` is absent, blank, unreadable without
 approval or excluded by credential screening. The
-`argentic.projectInstructionsLoaded` event names the loaded file. The model
-reads nested instructions if present in directories it edits.
+`argentic.projectInstructionsLoaded` event names the loaded file.
+
+For writable work, successful file reads and directory queries discover
+guidance in the requested directory and its ancestors within the selected
+root. The same precedence applies at each level. The closest instructions
+win within their subtree. The host checks current read permissions again
+before adding scoped guidance to each model request, outside the system
+prompt and compacted history. At most 64 directories share 24 KiB or
+one quarter of the advertised window, whichever is smaller. Truncated
+blocks tell the model to read the remainder if needed.
+
+Before publishing an edit, the harness compares applicable excerpts with
+those presented to the model. New, changed or withdrawn guidance defers
+the whole operation, including both sides of a patch move. A read in the
+same response cannot authorize an edit. A shell command has already run
+in the private copy when its actual changes are checked. Deferral withholds
+workspace publication and any following submission in that response.
+It cannot undo external side effects. The model must decide whether to retry.
+This mechanism belongs to the model loop. A direct `Registry::read_tool`
+call or host completion check has no model request to defer to.
 
 Set top-level `systemPrompt` in `--argentic-config` to replace the built-in
 coding method, or `appendSystemPrompt` to add instructions to that method.
@@ -1216,6 +1363,21 @@ an explicit refusal as a filtered finish.
 
 The [Host's Argentic module](../argentic-core/assets/harnesses/argentic/module.json)
 declares native planning and reviewers and harness enforcement for delegation.
+
+For a work that needs a reply, the Host accepts the optional per-agent
+`harnessSettings.requiredResponse`. Set it to `"text"` to require visible
+text in the completing turn, even when the assistant calls the result tool.
+Earlier messages remain in the transcript. Alternatively, `"results.summary"`
+requires a non-blank `summary` field. Replace `summary` with the name of any
+declared required `text/*` result. The host rejects unknown, optional and
+non-text targets at admission. An omitted setting preserves silent work
+and empty text fields. The direct loop does not take this Host setting.
+
+The controller checks for non-whitespace content before any completion
+check, without altering the initial prompt or tool catalogue. It accepts
+`"0"`. Missing and blank replies draw from the existing `maxCorrections`
+budget. Exceeding it ends the work with `OUTPUT_INVALID`.
+
 For an agent with a `completionCheck`, the host requires a working shell
 sandbox and an unconditional shell grant for the declared command and its
 subcommands in both the agent and host policies. Before Start, the host
@@ -1229,6 +1391,12 @@ A zero exit status accepts the submission. A failed check sends the status and
 output back to the same conversation. The first failure beyond `maxFailures`
 ends the work with `CHECK_FAILED`. When the check lists `choices`, only
 submissions selecting one of those choices run it.
+
+When Stop cancels a running check, the host waits for its process tree to
+end. If another host process still holds a pipe writer, the cancelled check
+marks the capture incomplete. It has no exit status and cannot publish its
+staged files or satisfy the check. A timeout alone does not relax the
+requirement to drain the pipes.
 
 After a missing required submission, Argentic forces the result tool by name
 by default. If the provider rejects the named choice, Argentic retries with

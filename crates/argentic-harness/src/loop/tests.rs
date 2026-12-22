@@ -10,6 +10,30 @@ use super::*;
 
 mod read_conflicts;
 mod read_cycle;
+mod shell_output;
+
+#[test]
+fn optional_result_hints_are_bounded_and_do_not_close_open_schemas() {
+    let prompt = |results: Value| {
+        let tool = ToolDefinition {
+            name: SUBMIT_RESULT.into(),
+            description: String::new(),
+            parameters: json!({"properties":{"results":results}}),
+        };
+        optional_submission_prompt(&[tool], "details")
+    };
+    for results in [
+        json!({"properties":{}}),
+        json!({"additionalProperties":false,"properties":{},"patternProperties":{"x":{}}}),
+        json!({"additionalProperties":false,"properties":{("\n".repeat(150)): {}}}),
+    ] {
+        let guidance = prompt(results);
+        assert!(guidance.contains("plain text"));
+        assert!(!guidance.contains("keys") && guidance.ends_with("\n\ndetails"));
+    }
+    let escaped = prompt(json!({"additionalProperties":false,"properties":{"a\n\"":{}}}));
+    assert!(escaped.contains(r#"["a\n\""]"#));
+}
 
 struct RecordedRequest {
     messages: Vec<Message>,
@@ -1400,6 +1424,33 @@ async fn h14_compaction_preserves_history_when_it_only_exceeds_the_spend_limit()
     assert!(matches!(report.outcome, Err(Failure::TokenLimit)));
     assert_eq!(report.messages, messages);
     assert!(script.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn recovered_reads_obey_the_same_context_and_keep_the_original_data_columns() {
+    let raw = r#"<tool_call>{"name":"read","arguments":{"path":"ledger"}}</tool_call>"#;
+    let (dir, script, harness) = fixture(
+        [
+            vec![Ok(Chunk::Text(raw.into())), finish(Finish::Stop)],
+            vec![finish(Finish::Stop)],
+        ],
+        json!({"recoverTextualToolCalls":true, "maxOutputTokens":2048}),
+    );
+    std::fs::write(dir.path().join("ledger"), "left\tright\n".repeat(4_000)).unwrap();
+    let (_, inbox) = mpsc::channel(1);
+    let report = harness
+        .with_context_window(Some(16_384))
+        .run(work(false), &(), inbox, CancellationToken::new())
+        .await;
+    assert!(report.outcome.is_ok(), "{:?}", report.outcome);
+    let requests = script.requests.lock().unwrap();
+    let Some(Message::Tool { content, .. }) = requests[1].messages.last() else {
+        panic!("missing recovered read");
+    };
+    let page: Value = serde_json::from_str(content).unwrap();
+    let text = page["text"].as_str().unwrap();
+    assert!(page["next_cursor"].is_string() && text.len() <= (16_384 - 2048) / 2);
+    assert_eq!(text.lines().next(), Some("1: left\tright"));
 }
 
 #[tokio::test]

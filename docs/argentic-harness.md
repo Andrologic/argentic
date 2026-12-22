@@ -4,6 +4,8 @@
 contrôleur de travail AgSDL. Ce guide rassemble les décisions de conception
 et l’historique des lots. La [référence du harnais](../crates/argentic-harness/REFERENCE.md)
 décrit le comportement actuel et les limites des permissions.
+La [comparaison avec dix autres harnais](argentic-harness-comparaison.md)
+examine les appels et les consignes que le modèle peut réutiliser.
 
 L’hôte autonome accepte Codex et le harnais Argentic. Pour ce dernier,
 `--argentic-config FILE` charge la configuration des fournisseurs et
@@ -112,7 +114,7 @@ crates/argentic-harness/src/
                  Les lectures soumises à approbation et les mutations restent ordonnées.
   providers/     Chat Completions, Anthropic Messages et OpenAI Responses.
   tools/         read, list, glob, grep, write, edit, apply_patch, agsdl_submit_result.
-  tools/shell/   Bash, copie filtrée, publication, bac à sable et proxy réseau.
+  tools/shell/   Bash, vue Git filtrée, publication, bac à sable et proxy réseau.
   policy/        Règles de chemin, de shell et de réseau. La règle applicable
                  la plus restrictive prime, puis le preset fixe le défaut.
 crates/argentic-runtime/src/
@@ -120,16 +122,37 @@ crates/argentic-runtime/src/
   engine/agent_mcp.rs      Sessions MCP stdio et Streamable HTTP, inventaire et appels.
   standalone/              Hôte autonome et protocole JSON sur stdio.
 crates/argentic-core/assets/harnesses/argentic/module.json
-                            Module Argentic 1.3.0 pour AgSDL 0.4.0.
+                            Module Argentic 1.4.0 pour AgSDL 0.4.0.
 ```
 
-La boucle fournit `plan` et `delegate`. L’adaptateur fournit `skill` et, en
+La boucle fournit `plan` et `delegate`. Dès qu’une sortie du shell raccourcie
+dispose d’un `output_id`, elle propose `shell_output` pour retrouver un extrait
+sans réexécuter la commande. L’adaptateur fournit `skill` et, en
 mode différé, `mcp_search`. La prise en charge d’`ast_grep`, de `web_fetch`
 et d’un protocole stdio autonome propre au harnais reste sur la feuille de route.
 
 Les `harnessSettings` règlent les plafonds de tours et de jetons, la
 compaction et les ressources du harnais. La configuration garde la provenance
 de chaque valeur. Une couche de projet ne peut qu’abaisser les plafonds.
+
+Sur l’hôte Argentic, l’appelant peut exiger une réponse non vide pour un
+agent précis. Définir `harnessSettings.requiredResponse` sur cet agent.
+
+| Valeur | Condition de fin |
+|---|---|
+| Absente | Comportement habituel. Une mission peut se terminer sans texte et un résultat texte obligatoire peut contenir une chaîne vide. |
+| `"text"` | Le tour qui termine le travail doit contenir du texte visible. Si une soumission est nécessaire, le texte doit l’accompagner dans le même tour. Les messages d’avancement précédents restent dans l’historique. |
+| `"results.report"` | Le champ `report` doit être déclaré avec `required: true` et un `mediaType` de type `text/*`. Le texte visible ne remplace jamais ce champ. Remplacer `report` par le nom du résultat attendu. |
+
+Un blanc, y compris une tabulation ou un saut de ligne, ne constitue pas
+une réponse. La chaîne `"0"` est valable. Le contrôleur vérifie le canal
+avant de lancer un éventuel `completionCheck`. Les omissions et les
+réponses blanches consomment le même budget `maxCorrections` que les
+autres erreurs de soumission. Une fois ce budget épuisé, le travail
+échoue avec `OUTPUT_INVALID`. Le réglage laisse les autres résultats
+inchangés et ne vérifie ni le sens ni le format de la réponse.
+Le banc peut l’activer mission par mission avec `Case.require_response`.
+La [mesure du canal attendu](argentic-harness-evaluation.md) reste indépendante.
 
 La configuration hôte `--argentic-config` accepte `systemPrompt` pour
 remplacer la méthode de travail par défaut et `appendSystemPrompt` pour la
@@ -141,8 +164,27 @@ exclu, il essaie `CLAUDE.md`. L’événement
 `argentic.projectInstructionsLoaded` indique le fichier chargé. Les consignes
 arrivent dans un message utilisateur distinct qui nomme le fichier source.
 Elles guident les conventions et les commandes locales. La mission, le
-contrat AgSDL, les permissions et les règles de soumission priment. L’agent
-lit les consignes présentes dans les répertoires qu’il modifie.
+contrat AgSDL, les permissions et les règles de soumission priment.
+
+Pour une mission modifiable, les outils de lecture déclenchent la recherche
+de consignes entre la racine sélectionnée et le dossier consulté. Le harnais
+applique la même priorité à chaque niveau et indique au modèle que la règle
+la plus proche prime dans son dossier. Il vérifie à nouveau les fichiers
+avant de les inclure dans la requête suivante. Les consignes locales restent
+distinctes du prompt système et de l’historique à compacter. Elles occupent
+au plus 24 Kio par requête et un quart de la fenêtre annoncée, selon
+l’estimation de trois octets par jeton. Jusqu’à 64 dossiers se partagent
+cette limite. Les extraits tronqués sont signalés.
+
+Avant de publier une écriture, le harnais vérifie les dossiers de toutes
+les cibles, y compris les deux côtés d’un déplacement. Une règle nouvelle,
+modifiée ou retirée diffère la publication de cet appel jusqu’à une nouvelle
+requête au modèle. Une lecture et une écriture groupées ne valent donc pas
+prise de connaissance. Le modèle peut ajuster son action et la redemander.
+Pour le shell, la commande a déjà tourné dans la copie privée lorsque les
+chemins modifiés sont connus. Le harnais peut écarter la publication de
+l’ensemble de ces fichiers. Il ne rejoue jamais la commande et ne peut pas
+annuler d’éventuels effets externes déjà autorisés.
 
 `maxTurns` vaut 96 par défaut pour laisser de la place aux cycles de
 lecture, modification et vérification. La limite de sortie par réponse,
@@ -195,6 +237,14 @@ qu’Argentic puisse réduire la réponse ou compacter l’historique. Cette
 tentative compte dans `maxProviderRequests`.
 L’historique retenu a un plafond de 32 Mio, même si la compaction est désactivée.
 L’événement `argentic.contextCompaction` indique la réduction obtenue.
+
+Si le contrôleur rejette une soumission facultative, le retour de l’outil
+indique que le modèle peut répondre en texte libre ou corriger les arguments.
+Il recommande le texte en l’absence de données structurées. Pour un objet
+`results` fermé, il précise les clés admises, champs facultatifs compris,
+si la liste JSON tient dans 256 octets. Un choix de route ou un contrôle de
+fin peut imposer une soumission même sans clé de résultat. Le contrat AgSDL
+détermine si la soumission est obligatoire.
 
 Lorsqu’un tour se termine sans la soumission requise, Argentic demande au modèle
 d’appeler `agsdl_submit_result` et impose cet outil sur la requête de correction.
@@ -538,14 +588,26 @@ privé hors de l’espace de travail publié. Linux le monte sur `/scratch`.
 `CARGO_TARGET_DIR` désigne son sous-répertoire `target`. Les fichiers copiés
 gardent leur date de modification pour les compilations incrémentales.
 
-Sur Linux, un dépôt ou worktree dont les métadonnées Git sont lisibles peut
-recevoir un commit `baseline` synthétique en SHA-256. Ce commit contient
-les fichiers ordinaires admis dans la copie. Le dépôt hôte, son historique
-et sa configuration restent privés. `git status` et `git diff` comparent la
-copie à cette référence. Dans une copie modifiable, l’index de l’appel est
-modifiable. L’index de référence réutilise les objets courants, retire les
-objets obsolètes et met à jour les chemins modifiés. Le shell monte les
-objets de la référence en lecture seule. `shellGit: false` désactive cette
+Sur Linux, la mention `filtered checkout` confirme que le shell distingue
+le contenu de HEAD, l’index et le répertoire de travail pour les fichiers
+ordinaires autorisés. On peut les comparer avec `git status --short`,
+`git diff --cached` et `git diff`. Le résultat indique la version de ces
+trois ensembles au début de l’appel. Il donne un échantillon des chemins
+publiés par la mission et signale les contenus qui différaient déjà de
+l’index actuel avant leur première modification, lorsque ce fait est connu.
+
+L’hôte lit les données Git dans un espace isolé sans réseau, sans hooks ni
+configuration du dépôt. Le shell reçoit une référence SHA-256 synthétique
+et un index privé. Un `git add` ou un commit reste local à l’appel. Les
+éditions publiées restent visibles dans les diffs suivants. La projection
+exclut les chemins ignorés et privés. Une suppression exige un dossier
+parent accessible. Un worktree lié exige que le dépôt principal fasse
+également partie des racines autorisées. La lecture se limite à 32 Mio
+par index ou liste et à 1 024 objets supplémentaires dans un lot de
+16 Mio, sous réserve des limites du shell. Si les données sont indisponibles,
+incomplètes ou incompatibles, un avis précise que l’instantané synthétique
+ne permet pas de déduire les changements antérieurs.
+`shellGit: false` désactive cette
 préparation et évite le calcul d’empreintes sur les racines en lecture seule.
 Une limite de stockage atteinte ou un binaire Git indisponible laisse la
 copie utilisable et produit un avis.

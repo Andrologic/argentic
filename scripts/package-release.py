@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import tarfile
@@ -83,11 +84,43 @@ def package_crates(work, dist, version, commit):
     return list(local_dependencies(work, f"-{version}"))
 
 
-def install(work, version, patches):
+def build_environment(work, target, stamp):
+    # Rust embeds source locations in panic messages even in optimized builds.
+    # Use Cargo's argument separator so checkout paths can contain spaces.
+    env = os.environ.copy()
+    if "CARGO_ENCODED_RUSTFLAGS" in env:
+        flags = env["CARGO_ENCODED_RUSTFLAGS"].split("\x1f")
+    else:
+        flags = env.get("RUSTFLAGS", env.get("CARGO_BUILD_RUSTFLAGS", "")).split()
+    cargo_home = Path(env.get("CARGO_HOME", Path.home() / ".cargo"))
+    registry = cargo_home.resolve() / "registry" / "src"
+    env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(
+        [
+            *filter(None, flags),
+            f"--remap-path-prefix={work}=/argentic/src",
+            f"--remap-path-prefix={target}=/argentic/target",
+            f"--remap-path-prefix={registry}=/cargo/registry/src",
+        ]
+    )
+    if os.name == "posix":
+        # Tree-sitter also includes the path to its C sources via __FILE__.
+        flag = shlex.quote(f"-ffile-prefix-map={registry}=/cargo/registry/src")
+        env["CC_SHELL_ESCAPED_FLAGS"] = "1"
+        env["CFLAGS"] = f"{env.get('CFLAGS', '')} {flag}".strip()
+    env["SOURCE_DATE_EPOCH"] = str(stamp)
+    return env
+
+
+def install(work, target, version, patches, stamp):
     crate = work / f"argentic-runtime-{version}"
-    target = Path(
-        os.environ.get("CARGO_TARGET_DIR", ROOT / "target" / "build")
-    ).resolve()
+    # Cargo hashes absolute paths for dependencies outside the workspace.
+    # Give all three extracted crates a common root, keeping the runtime's
+    # lockfile and excluding the other crates' development dependencies.
+    (work / "Cargo.toml").write_text(
+        f'[workspace]\nresolver = "2"\nmembers = ["{crate.name}"]\n',
+        encoding="utf-8",
+    )
+    shutil.copyfile(crate / "Cargo.lock", work / "Cargo.lock")
     subprocess.run(
         [
             "cargo",
@@ -104,6 +137,7 @@ def install(work, version, patches):
             *patches,
         ],
         cwd=work,
+        env=build_environment(work, target, stamp),
         check=True,
     )
     exe = (
@@ -171,7 +205,13 @@ def archive_host(work, dist, version, host, exe, stamp):
 
 
 def main():
-    argparse.ArgumentParser(description=__doc__).parse_args()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--verify-reproducible",
+        action="store_true",
+        help="Rebuild in a fresh directory and compare every distribution file.",
+    )
+    args = parser.parse_args()
     commit = revision()
     with (ROOT / "crates/argentic-runtime/Cargo.toml").open("rb") as stream:
         version = tomllib.load(stream)["package"]["version"]
@@ -184,8 +224,9 @@ def main():
     release = base / f"argentic-{version}-{host}-{commit[:12]}"
     if release.exists():
         raise SystemExit(f"Refusing to overwrite {release}")
-    with tempfile.TemporaryDirectory(dir=base) as tmp:
-        work = Path(tmp)
+    stamp = int(output("git", "show", "-s", "--format=%ct", commit))
+
+    def build_dist(work, target):
         dist = work / "dist"
         dist.mkdir()
         patches = package_crates(work, dist, version, commit)
@@ -196,7 +237,7 @@ def main():
         module = json.loads(direct.read_bytes())["version"]
         if json.loads(embedded.read_bytes())["version"] != module:
             raise SystemExit("Argentic module versions differ.")
-        exe = install(work, version, patches)
+        exe = install(work, target, version, patches, stamp)
         build = {
             "version": version,
             "argentic_module": module,
@@ -210,7 +251,6 @@ def main():
         (dist / "BUILD.json").write_text(
             json.dumps(build, indent=2) + "\n", encoding="utf-8"
         )
-        stamp = int(output("git", "show", "-s", "--format=%ct", commit))
         archive_host(work, dist, version, host, exe, stamp)
         source = dist / f"argentic-{version}-src.tar.gz"
         subprocess.run(
@@ -226,8 +266,26 @@ def main():
             cwd=ROOT,
             check=True,
         )
-        sums = "".join(f"{sha256(f)}  {f.name}\n" for f in sorted(dist.iterdir()))
+        hashes = {f.name: sha256(f) for f in sorted(dist.iterdir())}
+        sums = "".join(f"{digest}  {name}\n" for name, digest in hashes.items())
         (dist / "SHA256SUMS").write_bytes(sums.encode())
+        return dist, hashes
+
+    target = Path(
+        os.environ.get("CARGO_TARGET_DIR", ROOT / "target" / "build")
+    ).resolve()
+    with tempfile.TemporaryDirectory(dir=base) as tmp:
+        dist, hashes = build_dist(Path(tmp), target)
+        if args.verify_reproducible:
+            with tempfile.TemporaryDirectory(dir=base) as second:
+                _, rebuilt = build_dist(Path(second), Path(second) / "build")
+                changed = sorted(
+                    name
+                    for name in hashes.keys() | rebuilt.keys()
+                    if hashes.get(name) != rebuilt.get(name)
+                )
+                if changed:
+                    raise SystemExit("Non-reproducible files: " + ", ".join(changed))
         if revision() != commit:
             raise SystemExit("Checkout changed while building.")
         dist.rename(release)

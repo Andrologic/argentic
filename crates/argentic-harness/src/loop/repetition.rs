@@ -97,8 +97,16 @@ impl Repetition {
         }
         let call_key = batch.finish();
         let call_streak = self.calls.record(Some(call_key));
-        for result in results {
+        for (call, result) in calls.iter().zip(results) {
             if let Message::Tool { content, .. } = result {
+                // A new handle for the same shell preview is not progress.
+                if call.name == "shell" && content.contains("\"output_id\"") {
+                    if let Ok(Value::Object(mut page)) = serde_json::from_str(content) {
+                        page.remove("output_id");
+                        Value::Object(page).hash(&mut batch);
+                        continue;
+                    }
+                }
                 content.hash(&mut batch);
             }
         }
@@ -145,7 +153,7 @@ impl Repetition {
         if calls.iter().all(|call| {
             matches!(
                 call.name.as_str(),
-                "read" | "list" | "glob" | "grep" | crate::tools::SKILL
+                "read" | "list" | "glob" | "grep" | crate::tools::SKILL | super::shell_output::TOOL
             )
         }) {
             self.reads.record(call_key, exchange_key, warn)

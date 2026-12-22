@@ -21,13 +21,18 @@ pub use shell::{
 
 mod confined;
 mod edit;
+mod guidance;
+pub(crate) use guidance::DEFERRED as GUIDANCE_DEFERRED;
 pub(crate) mod ignore;
 mod output;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
 mod read_versions_tests;
 mod resource;
 mod submission;
-pub(crate) use output::{shell::StreamOffsets, ModelPage, PublicationReportStore};
+pub(crate) use output::{
+    shell::{ShellCapture, StreamOffsets},
+    ModelPage, PublicationReportStore,
+};
 pub use output::{
     OverflowFile, Page, PublicationFailure, PublicationFailures, PublicationSummary, ToolOutput,
 };
@@ -107,6 +112,7 @@ pub struct Registry {
     work_resources: Option<Arc<WorkResources>>,
     direct_resources: Arc<std::sync::OnceLock<Arc<WorkResources>>>,
     shell_network: ShellNetwork,
+    repository_credentials: Arc<[String]>,
     root_gates: Vec<Arc<tokio::sync::RwLock<()>>>,
 }
 
@@ -137,7 +143,7 @@ impl Toolbox {
         let mut definitions = vec![
             file_tool(
                 "read",
-                "Read UTF-8 text up to 8 MiB.",
+                "Read UTF-8 files up to 8 MiB. Use list for directories.",
                 &["path"],
                 json!({
                     "path": {"type":"string","description":"Root-relative file."},
@@ -148,7 +154,7 @@ impl Toolbox {
             ),
             file_tool(
                 "list",
-                "List immediate readable entries.",
+                "List readable entries one level deep.",
                 &[],
                 directory_properties(),
                 true,
@@ -167,7 +173,7 @@ impl Toolbox {
             ),
             file_tool(
                 "grep",
-                "Find UTF-8 lines by regex. Returns path:line:text. Compact pages by default. Set limit for more lines.",
+                "Search a directory by regex. Returns path:line:text. Use include to filter files.",
                 &["pattern"],
                 with_properties(
                     directory_properties(),
@@ -211,7 +217,7 @@ impl Toolbox {
             ),
             file_tool(
                 "edit",
-                "Replace text in a UTF-8 file. If exact matching fails, try unique whole lines with different edge whitespace.",
+                "Replace one unique block. Falls back to whole lines with different edge whitespace.",
                 &["path", "old_text", "new_text"],
                 json!({
                     "path": {"type":"string"},
@@ -223,7 +229,10 @@ impl Toolbox {
             ),
             file_tool(
                 "apply_patch",
-                "*** Begin Patch … *** End Patch. Add/Update/Delete File, Move to. Use @@ or @@ <exact preceding line> and unique source context.",
+                &format!(
+                    "Add/Update/Delete File, Move to. One block with both boundary lines:\n{}",
+                    patch::EXAMPLE
+                ),
                 &["patch_text"],
                 json!({"patch_text":{"type":"string"}}),
                 false,
@@ -239,7 +248,7 @@ impl Toolbox {
             description: format!("{} {}", if cfg!(target_os = "macos") {
                 "Run Bash with the staged workspace as the current directory. Additional roots are in ARGENTIC_DIRECTORY_<index>."
             } else {
-                "Run Bash in a sandbox with the staged workspace at /workspace and additional roots under /directories."
+                "Run Bash in a sandbox with a workspace copy at /workspace and additional roots under /directories. Only a filtered checkout notice confirms HEAD and index data. Git metadata changes never publish."
             }, "Ignored build and dependency paths such as node_modules and .venv start absent and generated writes there are discarded and reported. Use $ARGENTIC_SCRATCH when available for reusable build output. Scratch never publishes. Output is capped."),
             parameters: json!({"type":"object","required":["command"],"additionalProperties":false,
                 "properties":{"command":{"type":"string"},"timeout_ms":{"type":"integer","minimum":1,"maximum":300000}}}),
@@ -250,8 +259,8 @@ impl Toolbox {
 
 fn directory_properties() -> Value {
     json!({
-        "path": {"type":"string","description":"Root-relative directory (default .)."},
-        "include_ignored": {"type":"boolean","description":"Include ignored and hidden paths and generated directories."}
+        "path": {"type":"string","description":"Directory (default .)."},
+        "include_ignored": {"type":"boolean","description":"Include ignored, hidden and generated paths."}
     })
 }
 
@@ -489,6 +498,7 @@ impl Registry {
             work_resources: None,
             direct_resources: Arc::default(),
             shell_network: ShellNetwork::default(),
+            repository_credentials: Arc::default(),
             root_gates,
         })
     }
@@ -563,6 +573,22 @@ impl Registry {
         self
     }
 
+    /// Also screen automatically discovered repository data for credentials
+    /// held by the embedding host (for example its approval reviewer).
+    pub fn with_repository_credentials(mut self, values: &[&str]) -> Self {
+        self.repository_credentials = values.iter().map(|s| s.to_string()).collect();
+        self
+    }
+
+    fn screened(&self, output: &ToolOutput, text: &str) -> bool {
+        output
+            .credential
+            .iter()
+            .map(AsRef::as_ref)
+            .chain(self.repository_credentials.iter().map(String::as_str))
+            .any(|key| crate::providers::contains_credential(text, key))
+    }
+
     pub(crate) fn has_authorizer(&self) -> bool {
         self.approval_prompts
             && self
@@ -582,7 +608,48 @@ impl Registry {
     }
 
     fn read_arguments(&self, call: &ToolCall) -> Result<(Arguments, PathBuf), String> {
-        let args: Arguments = serde_json::from_str(&call.arguments).map_err(|e| e.to_string())?;
+        // The shared decoder also knows fields belonging to the other read tools.
+        // Check the advertised keys before an irrelevant option can be ignored.
+        let name = call.name.as_str();
+        let definition = self
+            .tool_definitions()
+            .iter()
+            .find(|tool| tool.name == name)
+            .ok_or("Unknown read tool")?;
+        let properties = &definition.parameters["properties"];
+        let usage = match name {
+            "read" => "Use path for a file, offset for the first line (starts at 1).",
+            "grep" => {
+                "Use pattern for the regex, path for a directory and include for a file glob."
+            }
+            "glob" => "Use pattern for the glob and path for a directory.",
+            _ => "Use path for a directory or {} for the workspace root.",
+        };
+        let invalid = || format!("Invalid {name} arguments. {usage}");
+        let value = crate::json::value(&call.arguments).map_err(|_| invalid())?;
+        let fields = value.as_object().ok_or_else(invalid)?;
+        for (key, value) in fields {
+            if properties.get(key).is_none() {
+                let hint = match key.as_str() {
+                    "next_cursor" | "offset" => "Pass next_cursor as cursor with the same query.",
+                    "glob" if name == "grep" => "Use include instead of glob.",
+                    "file_path" | "filePath" => "Use path for the file or directory.",
+                    _ => "Use only the fields in the tool schema.",
+                };
+                let key = &key[..key.floor_char_boundary(64)];
+                return Err(format!("{name}: unsupported field {key:?}. {hint}"));
+            }
+            if value.is_null() {
+                return Err(format!("{name}: {key} cannot be null. {usage}"));
+            }
+        }
+        let args: Arguments = serde_json::from_value(value).map_err(|_| invalid())?;
+        if args.limit.is_some_and(|limit| !(1..=2000).contains(&limit)) {
+            return Err(format!("{name} limit must be between 1 and 2000."));
+        }
+        if name == "read" && args.path.is_none() {
+            return Err(invalid());
+        }
         if args.root >= self.roots.len() {
             return Err("Unknown workspace root".into());
         }
@@ -744,6 +811,7 @@ impl Registry {
         policies.push(child_policy);
         let mut registry = Self::with_open_roots(roots, policies, json!(false))?;
         registry.authorizer = self.authorizer.clone();
+        registry.repository_credentials = self.repository_credentials.clone();
         registry.approval_prompts = false;
         Arc::make_mut(&mut registry.toolbox.definitions).retain(|tool| tool.name != SUBMIT_RESULT);
         Ok(registry)
@@ -757,6 +825,10 @@ impl Registry {
 
     pub(crate) fn tool_definitions(&self) -> &[ToolDefinition] {
         &self.toolbox.definitions
+    }
+
+    pub(crate) fn shell_enabled(&self) -> bool {
+        self.toolbox.shell
     }
 
     pub(crate) async fn prepare_extensions(
@@ -798,14 +870,14 @@ impl Registry {
         cancel: CancellationToken,
     ) -> Result<Page, String> {
         let tracker = TaskTracker::new();
+        let settings = crate::config::Settings::default();
+        let output = if self.toolbox.shell && file_mutation(&call.name) {
+            ToolOutput::default().with_work_resources(self.direct_resources(&settings))
+        } else {
+            ToolOutput::default()
+        };
         let output = self
-            .execute(
-                call,
-                cancel,
-                &tracker,
-                &ToolOutput::default(),
-                &crate::config::Settings::default(),
-            )
+            .execute(call, cancel, &tracker, &output, &settings)
             .await;
         tracker.close();
         tracker.wait().await;
@@ -824,7 +896,8 @@ impl Registry {
         let tracker = TaskTracker::new();
         let output = self
             .execute_read(call, cancel, &tracker, &ToolOutput::default(), false)
-            .await;
+            .await
+            .map(|result| result.page);
         tracker.close();
         tracker.wait().await;
         output
@@ -907,9 +980,7 @@ impl Registry {
             }
             return Err("Unknown tool".into());
         }
-        self.execute_read(call, cancel, tracker, output, true)
-            .await
-            .map(Into::into)
+        self.execute_read(call, cancel, tracker, output, true).await
     }
 
     pub(crate) async fn execute_read(
@@ -919,7 +990,7 @@ impl Registry {
         tracker: &TaskTracker,
         output: &ToolOutput,
         may_prompt: bool,
-    ) -> Result<Page, String> {
+    ) -> Result<ModelPage, String> {
         let (args, path) = self.read_arguments(&call)?;
         let root = &self.roots[args.root];
         let absolute = root.absolute(&path);
@@ -959,7 +1030,14 @@ impl Registry {
         let output = output.clone();
         tracker
             .spawn_blocking(move || {
-                registry.read_sync(&call, args, &path, &cancel, &policy, &output)
+                let index = args.root;
+                let page = registry.read_sync(&call, args, &path, &cancel, &policy, &output)?;
+                let mut result = ModelPage::from(page);
+                if registry.toolbox.shell && call.name == "read" {
+                    // Track the requested name only, never a resolved link target.
+                    result.read_path = Some((index, path));
+                }
+                Ok(result)
             })
             .await
             .map_err(|e| e.to_string())?
@@ -1048,13 +1126,13 @@ impl Registry {
         let output = output.clone();
         tracker
             .spawn_blocking(move || {
-                let (_guards, _workspace, _policy) = (guards, workspace, policy);
+                let (_guards, _workspace) = (guards, workspace);
                 let text = mutation.run(
-                    (index, &registry.roots[index]),
+                    (index, &registry),
                     directories,
                     &cancel,
-                    output.read_versions.as_ref(),
-                    registry.publication_journal.as_deref(),
+                    &output,
+                    &policy,
                     |error| output.publication_error(&call.id, error),
                 )?;
                 output
@@ -1090,11 +1168,9 @@ impl Registry {
         ])
         .to_string();
         let mut grep_lines = None;
+        let mut read_size = None;
         let mut observation = None;
         let (text, numbers, notice) = if call.name == "read" {
-            if args.path.is_none() {
-                return Err("read requires path".into());
-            }
             let offset = args.offset.unwrap_or(1);
             if offset == 0 {
                 return Err("read offset starts at 1".into());
@@ -1103,7 +1179,13 @@ impl Registry {
             let (resolved, mut file) = match file {
                 Ok(file) => (path.to_path_buf(), file),
                 Err(_) => {
-                    let (resolved, _) = self.resolve_read(root, path, policy)?;
+                    let (resolved, is_dir) = self.resolve_read(root, path, policy)?;
+                    if is_dir {
+                        return Err(
+                            "read expects a file. Use list with this path to read the directory."
+                                .into(),
+                        );
+                    }
                     let file =
                         confined::file(&root.directory, &resolved).map_err(|e| e.to_string())?;
                     (resolved, file)
@@ -1123,6 +1205,11 @@ impl Registry {
                 .map_err(|error| error.to_string())?
             {
                 TextFile::Text(text, capped) => {
+                    read_size = Some(if capped {
+                        file.metadata().map_err(|error| error.to_string())?.len()
+                    } else {
+                        text.len() as u64
+                    });
                     let start = if offset == 1 {
                         0
                     } else {
@@ -1131,14 +1218,23 @@ impl Registry {
                             .map_or(text.len(), |(index, _)| index + 1)
                     };
                     let past_end = offset > 1 && start == text.len();
-                    if let Some((versions, before)) = before.filter(|_| !past_end) {
+                    if let Some((versions, before)) = before {
                         let after = file.metadata().map_err(|error| error.to_string())?;
                         if !mutation::same_file(&before, &after)
                             .map_err(|error| error.to_string())?
                         {
                             return Err("File changed during read. Read it again.".into());
                         }
-                        observation = Some((versions, root.absolute(&resolved), before));
+                        // Cursors advance through normalized text. Keep offsets in
+                        // those same units, including across independent line reads.
+                        let prefix = start - text[..start].matches("\r\n").count();
+                        observation = Some((
+                            versions,
+                            root.absolute(&resolved),
+                            before,
+                            prefix,
+                            capped || past_end,
+                        ));
                     }
                     let notice = if capped && past_end {
                         "[Read offset is past the 8 MiB file limit.]"
@@ -1186,16 +1282,37 @@ impl Registry {
             )
         };
         check_cancel(cancel).map_err(|error| error.to_string())?;
-        let page = output
-            .paginate_file(&text, &scope, &args, numbers, grep_lines, &notice)
+        let rendered = output
+            .paginate_file(
+                &text,
+                &scope,
+                &args,
+                output::FilePreview {
+                    first_line: numbers,
+                    read_size,
+                    grep_lines,
+                    notice: &notice,
+                },
+            )
             .map_err(|error| error.to_string())?;
         // A rejected cursor must not make an unseen revision current.
-        if let Some((versions, path, metadata)) = observation {
+        if let Some((versions, path, metadata, prefix, incomplete)) = observation {
+            let shown = prefix + rendered.shown.start..prefix + rendered.shown.end;
+            // Neither the file cap nor an out-of-range offset shows EOF.
+            let total = prefix + text.len() + usize::from(incomplete);
             versions
-                .record(path, metadata, args.cursor.is_some())
+                .record(path, metadata, args.cursor.is_some(), shown, total)
                 .map_err(|error| error.to_string())?;
         }
-        Ok(page)
+        if self.toolbox.writes {
+            let directory = if call.name == "read" {
+                path.parent().unwrap_or(Path::new(""))
+            } else {
+                path
+            };
+            self.observe_directory(args.root, directory, policy, output);
+        }
+        Ok(rendered.page)
     }
 
     fn read_open_file(
@@ -1241,9 +1358,15 @@ impl Registry {
         let (start, directory) = match confined::directory(&root.directory, path) {
             Ok(directory) => (path.to_path_buf(), directory),
             Err(_) => {
-                let (resolved, _) = self
+                let (resolved, is_dir) = self
                     .resolve_read(root, path, policy)
                     .map_err(io::Error::other)?;
+                if !is_dir {
+                    return Err(io::Error::other(match search {
+                        Search::Grep(_) => "grep path must be a directory. Use its parent as path and the file name as include.",
+                        Search::List | Search::Glob(_) => "path must be a directory. Use read for a file.",
+                    }));
+                }
                 let directory = confined::directory(&root.directory, &resolved)?;
                 (resolved, directory)
             }
@@ -1315,9 +1438,9 @@ impl Registry {
                     continue;
                 }
                 let hidden = recursive && name.starts_with('.');
-                match match_budget.ignored(rules.iter().rev(), &child, is_dir, hidden) {
-                    Ok(true) => continue,
-                    Ok(false) => {}
+                match match_budget.ignore_source(rules.iter().rev(), &child, is_dir, hidden) {
+                    Ok(Some(_)) => continue,
+                    Ok(None) => {}
                     Err(limit) => {
                         stopped = Some((limit.reason(), "entry"));
                         break;

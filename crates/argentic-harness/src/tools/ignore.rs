@@ -445,34 +445,35 @@ impl MatchBudget {
         Ok(result)
     }
 
-    pub fn ignored<'r>(
+    /// Return the winning source only. Ignore patterns can contain private text.
+    pub fn ignore_source<'r>(
         &mut self,
         closest_first: impl Iterator<Item = &'r DirectoryRules> + Clone,
         path: &Path,
         is_dir: bool,
         hidden: bool,
-    ) -> Result<bool, MatchLimit> {
+    ) -> Result<Option<&'static str>, MatchLimit> {
         // Closest rules win within each source. .ignore precedes Git rules.
         for rule in closest_first.clone() {
             let result = self.matched(rule.ignore.as_ref(), path, is_dir)?;
             if !result.is_none() {
-                return Ok(result.is_ignore());
+                return Ok(result.is_ignore().then_some(".ignore"));
             }
         }
         for rule in closest_first {
             let result = self.matched(rule.git.as_ref(), path, is_dir)?;
             if !result.is_none() {
-                return Ok(result.is_ignore());
+                return Ok(result.is_ignore().then_some(".gitignore"));
             }
             if rule.repository {
                 let result = self.matched(rule.exclude.as_ref(), path, is_dir)?;
                 if !result.is_none() {
-                    return Ok(result.is_ignore());
+                    return Ok(result.is_ignore().then_some(".git/info/exclude"));
                 }
                 break;
             }
         }
-        Ok(hidden)
+        Ok(hidden.then_some("hidden entry"))
     }
 }
 

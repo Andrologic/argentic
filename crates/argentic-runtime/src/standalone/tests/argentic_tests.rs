@@ -18,6 +18,8 @@ mod linux_mcp_stdio;
 #[path = "argentic_completion.rs"]
 mod completion;
 mod delegation;
+#[path = "argentic_response.rs"]
+mod response;
 
 fn opt_in() -> BTreeSet<String> {
     BTreeSet::from(["argentic".into()])
@@ -659,6 +661,15 @@ async fn stop_joins_the_stream_and_records_replayable_physical_end() {
         .unwrap();
         let state = finish(&host, &run).await;
         assert_eq!(state["verdict"], "cancelled", "{state}");
+        assert_eq!(
+            host.read_argentic_response(
+                &id.system_start_id,
+                state["activations"][0]["id"].as_str().unwrap(),
+            )
+            .await
+            .unwrap(),
+            None
+        );
         let physical: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM engine_flow030_events WHERE
                 json_extract(event_json,'$.kind.PhysicalEnded.evidence.descendants_joined')=1
@@ -5572,19 +5583,19 @@ async fn additional_directory_is_indexed_and_enforces_read_rules() {
 #[cfg(unix)]
 #[tokio::test]
 async fn agent_mcp_stops_discovery_when_the_combined_catalogue_is_too_large() {
-    agent_mcp_large_catalogue(550_000, false, None, false).await;
+    agent_mcp_large_catalogue(550_000, false, None, false, None).await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn agent_mcp_uses_a_large_admitted_catalogue_across_turns() {
-    agent_mcp_large_catalogue(300_000, true, Some(false), false).await;
+    agent_mcp_large_catalogue(300_000, true, Some(false), false, None).await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn agent_mcp_defers_a_large_admitted_catalogue_until_search() {
-    agent_mcp_large_catalogue(300_000, true, Some(true), true).await;
+    agent_mcp_large_catalogue(300_000, true, Some(true), true, None).await;
 }
 
 #[cfg(unix)]
@@ -5592,7 +5603,27 @@ async fn agent_mcp_defers_a_large_admitted_catalogue_until_search() {
 async fn agent_mcp_automatically_defers_when_builtin_tools_and_prompt_fill_small_window() {
     // Three 1,400-byte descriptions fit in a quarter of an 8k window
     // on their own. The built-in tools and host prompt push it over.
-    agent_mcp_large_catalogue(1_400, true, None, true).await;
+    agent_mcp_large_catalogue(1_400, true, None, true, None).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unused_shell_output_keeps_the_direct_mcp_catalogue_near_the_threshold() {
+    if !completion::shell_available() {
+        return;
+    }
+    // Measure the direct request first. Its system prompt includes the
+    // platform's shell instructions and the temporary workspace path.
+    const DESCRIPTION: usize = 2_950;
+    let bytes = agent_mcp_large_catalogue(DESCRIPTION, true, None, false, Some(32_768))
+        .await
+        .unwrap();
+    // One quarter of the window at three bytes per token. Charging even
+    // the unused shell_output schema would defer the first case.
+    let minimum = u32::try_from(bytes.div_ceil(3) * 4).unwrap();
+    for (window, deferred) in [(minimum, false), (minimum - 1, true)] {
+        agent_mcp_large_catalogue(DESCRIPTION, true, None, deferred, Some(window)).await;
+    }
 }
 
 #[cfg(unix)]
@@ -5671,7 +5702,8 @@ async fn agent_mcp_large_catalogue(
     fits: bool,
     defer_setting: Option<bool>,
     deferred: bool,
-) {
+    shell_window: Option<u32>,
+) -> Option<usize> {
     use axum::response::IntoResponse;
     use std::sync::Mutex;
 
@@ -5712,7 +5744,12 @@ async fn agent_mcp_large_catalogue(
     });
     doc["agents"]["worker"]["planFirst"] = json!("auto");
     doc["agents"]["worker"]["mcpServers"] = json!(["first", "second", "third"]);
-    doc["agents"]["worker"]["permissions"] = json!({"preset":"read-only","rules":[
+    let preset = if shell_window.is_some() {
+        "workspace"
+    } else {
+        "read-only"
+    };
+    doc["agents"]["worker"]["permissions"] = json!({"preset":preset,"rules":[
         {"action":"mcp","match":"*/check","effect":"allow"}
     ]});
     let f = Fixture::new(&doc.to_string());
@@ -5720,7 +5757,7 @@ async fn agent_mcp_large_catalogue(
     if let Some(defer) = defer_setting {
         provider["deferMcpTools"] = json!(defer);
     } else {
-        provider["providers"]["local"]["contextWindowTokens"] = json!(8192);
+        provider["providers"]["local"]["contextWindowTokens"] = json!(shell_window.unwrap_or(8192));
     }
     let mut host = open(&f, false)
         .await
@@ -5749,9 +5786,14 @@ async fn agent_mcp_large_catalogue(
         .contains("Present a plan"));
     assert!(admitted.lock().unwrap().is_empty());
     send_plan(blocked, "Check both servers");
+    let mut direct_bytes = None;
     if fits {
         let equipped = chat.next().await;
         bytes.push(measure(&equipped));
+        if shell_window.is_some() {
+            assert!(has_tool(&equipped, "shell"));
+            assert!(!has_tool(&equipped, "shell_output"));
+        }
         let callable = if deferred {
             assert!(has_tool(&equipped, "mcp_search"));
             assert!(!has_tool(&equipped, "mcp__second__check"));
@@ -5766,6 +5808,8 @@ async fn agent_mcp_large_catalogue(
             for server in ["first", "second", "third"] {
                 assert!(has_tool(&equipped, &format!("mcp__{server}__check")));
             }
+            let system = equipped.body["messages"][0]["content"].as_str().unwrap();
+            direct_bytes = Some(system.len() + estimated_chat_tool_bytes(&equipped.body));
             equipped
         };
         let tool_bytes = callable.body["tools"].to_string().len();
@@ -5806,6 +5850,7 @@ async fn agent_mcp_large_catalogue(
     }
     close(&host).await;
     upstream.abort();
+    direct_bytes
 }
 
 #[cfg(unix)]
@@ -7237,7 +7282,12 @@ fn estimated_chat_input(body: &Value) -> u64 {
             32 + len(&message["content"]) + len(&message["tool_call_id"]) + calls
         })
         .sum();
-    let tools: usize = body["tools"]
+    (messages + estimated_chat_tool_bytes(body)).div_ceil(3) as u64
+}
+
+fn estimated_chat_tool_bytes(body: &Value) -> usize {
+    let len = |value: &Value| value.as_str().unwrap_or_default().len();
+    body["tools"]
         .as_array()
         .into_iter()
         .flatten()
@@ -7247,16 +7297,20 @@ fn estimated_chat_input(body: &Value) -> u64 {
                 + len(&function["description"])
                 + function["parameters"].to_string().len()
         })
-        .sum();
-    (messages + tools).div_ceil(3) as u64
+        .sum()
 }
 
 #[tokio::test]
 async fn argentic_review_reserves_and_charges_shared_tokens() {
-    for first_charge in [8192, 7942, 20] {
+    const TOTAL: u32 = 8192;
+    for first_charge in [TOTAL, TOTAL - 250, 20] {
         let mut server = Server::start().await;
         let (mut doc, cfg) = reviewer_fixture(&server);
-        doc["agents"]["worker"]["harnessSettings"]["maxTotalTokens"] = json!(8192);
+        let settings = &mut doc["agents"]["worker"]["harnessSettings"];
+        settings["maxTotalTokens"] = json!(TOTAL);
+        // Let the shared budget cap each reply. The prompt includes the
+        // workspace path, whose length varies across runners.
+        settings["maxOutputTokens"] = json!(TOTAL);
         let f = Fixture::new(&doc.to_string());
         let host = open(&f, true)
             .await
@@ -7281,18 +7335,32 @@ async fn argentic_review_reserves_and_charges_shared_tokens() {
             };
             assert_eq!(state["verdict"], "failed");
         } else {
-            let review = server.next().await;
+            let review = server.next_for("the model review").await;
             assert_eq!(review.body["model"], "reviewer");
             let reply = json!({"choices":[{"index":0,"delta":{"content":"{\"verdict\":\"DENY\"}"},"finish_reason":"stop"}]});
-            send_with_usage(review, format!("data: {reply}\n\ndata: [DONE]\n\n"), 200);
-            let read = Request::tool_response("list", json!({}));
-            let remaining = 2480;
-            send_with_usage(server.next().await, read, 8192 - 20 - 200 - remaining);
-            let next = server.next().await;
+            let review_charge = 200;
+            send_with_usage(
+                review,
+                format!("data: {reply}\n\ndata: [DONE]\n\n"),
+                review_charge,
+            );
+            let after_review = server.next_for("the turn after review").await;
+            let remaining = TOTAL - first_charge - review_charge;
+            assert_eq!(
+                after_review.body["max_completion_tokens"],
+                u64::from(remaining) - estimated_chat_input(&after_review.body)
+            );
+            let list_charge = 50;
+            send_with_usage(
+                after_review,
+                Request::tool_response("list", json!({})),
+                list_charge,
+            );
+            let next = server.next_for("the turn after list").await;
             assert_eq!(next.body["model"], "gpt-5.5");
             assert_eq!(
                 next.body["max_completion_tokens"],
-                u64::from(remaining) - estimated_chat_input(&next.body)
+                u64::from(remaining - list_charge) - estimated_chat_input(&next.body)
             );
             send_with_usage(
                 next,

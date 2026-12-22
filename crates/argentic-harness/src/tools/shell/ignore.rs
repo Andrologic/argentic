@@ -38,6 +38,15 @@ impl Excludes {
         path: &Path,
         is_dir: bool,
     ) -> Result<bool, MatchLimit> {
+        Ok(self.exclusion(budget, path, is_dir)?.is_some())
+    }
+
+    pub(super) fn exclusion(
+        &self,
+        budget: &mut MatchBudget,
+        path: &Path,
+        is_dir: bool,
+    ) -> Result<Option<&'static str>, MatchLimit> {
         let cost = self.max_chain_cost + rule_count(&self.configured) + 1;
         // Excluded paths also consume matching work. Leave room for them
         // without allowing a large rule chain to raise the hard ceiling.
@@ -46,11 +55,16 @@ impl Excludes {
                 .saturating_mul(2 * cost)
                 .min(MAX_SHELL_MATCH_WORK),
         );
-        if budget
-            .matched(Some(&self.configured), path, is_dir)?
-            .is_ignore()
+        if let ::ignore::Match::Ignore(rule) =
+            budget.matched(Some(&self.configured), path, is_dir)?
         {
-            return Ok(true);
+            return Ok(Some(
+                if crate::config::SHELL_EXCLUDES.contains(&rule.original()) {
+                    "default shell exclusion"
+                } else {
+                    "shellExcludes"
+                },
+            ));
         }
         // Common local configuration is part of the readable workspace even
         // when Git ignores it. Explicit shell exclusions still take precedence.
@@ -60,9 +74,9 @@ impl Excludes {
                 .and_then(|name| name.to_str())
                 .is_some_and(|name| name == ".env" || name.starts_with(".env."))
         {
-            return Ok(false);
+            return Ok(None);
         }
-        budget.ignored(self.ancestors(path), path, is_dir, false)
+        budget.ignore_source(self.ancestors(path), path, is_dir, false)
     }
 
     pub(super) fn load(&mut self, source: &mut IgnoreFiles<'_>, path: &Path) -> io::Result<()> {

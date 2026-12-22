@@ -97,10 +97,17 @@ impl Instance<'_> {
             .iter()
             .map(|s| s.message.len() + s.reference.as_ref().map_or(0, String::len) + 32)
             .sum();
-        let fixed_bytes = tool_bytes.saturating_add(steer_bytes);
-        let estimate =
-            |messages: &[Message]| estimated_input_tokens(history_bytes(messages), fixed_bytes);
-        let before = estimate(&work.messages);
+        // A preview, summary or omission may issue this work's first
+        // shell output ID. Charge its schema from that change onward.
+        let fixed = |instance: &Self| {
+            tool_bytes
+                .saturating_add(steer_bytes)
+                .saturating_add(instance.shell_outputs.schema_bytes())
+        };
+        let estimate = |instance: &Self, messages: &[Message]| {
+            estimated_input_tokens(history_bytes(messages), fixed(instance))
+        };
+        let before = estimate(self, &work.messages);
         // Keep room for generation without compacting every turn just because
         // the configured output ceiling is large relative to the window.
         let mut threshold = window.map_or(usize::MAX, |window| {
@@ -117,6 +124,11 @@ impl Instance<'_> {
             return Ok(());
         }
 
+        // A shortened tool reply omits bytes even if its cursor survives.
+        // Never promote such a batch to a complete first-hand file view.
+        let pending_bytes = self
+            .pending_read_exchange
+            .map(|index| history_bytes(&work.messages[index..]));
         let ranges = older_ranges(
             &work.messages,
             self.protected_prefix,
@@ -131,16 +143,22 @@ impl Instance<'_> {
         let preview_fits = before > threshold
             && estimated_input_tokens(
                 preview::bytes(&work.messages, &ranges, preview::DEFAULT),
-                fixed_bytes,
+                fixed(self),
             ) <= threshold;
         let mut truncated = if preview_fits {
-            preview::apply(&mut work.messages, &ranges, preview::DEFAULT)
+            preview::apply(
+                &mut work.messages,
+                &ranges,
+                preview::DEFAULT,
+                &mut self.shell_outputs,
+                &self.output,
+            )
         } else {
             0
         };
         let mut summarized = 0;
         let mut dropped = 0;
-        let mut next_input = estimate(&work.messages);
+        let mut next_input = estimate(self, &work.messages);
         let mut candidates: Vec<_> = ranges
             .into_iter()
             .filter(|range| {
@@ -201,20 +219,22 @@ impl Instance<'_> {
             };
             attempts += 1;
             let replacement = Message::User(format!("{SUMMARY_PREFIX}{summary}"));
-            if summary.is_empty() || message_bytes(&replacement) >= old_bytes {
+            if summary.is_empty()
+                || message_bytes(&replacement) + self.shell_outputs.notice_bytes(range.clone())
+                    >= old_bytes
+            {
                 break;
             }
             summarized += range.len();
-            work.messages.splice(range.clone(), [replacement]);
             let removed = range.len() - 1;
-            self.replaced_history(range.clone());
+            self.replace_history(work, range.clone(), replacement);
             for (_, later) in &mut candidates[candidate + 1..] {
                 if later.start >= range.end {
                     later.start -= removed;
                     later.end -= removed;
                 }
             }
-            next_input = estimate(&work.messages);
+            next_input = estimate(self, &work.messages);
         }
         let spend_fit = self
             .budget()?
@@ -232,7 +252,8 @@ impl Instance<'_> {
         } else {
             context_fit
         };
-        if next_input as u64 > target {
+        while next_input as u64 > target {
+            let fixed_bytes = fixed(self);
             let mut eligible = older_ranges(
                 &work.messages,
                 self.protected_prefix,
@@ -245,7 +266,8 @@ impl Instance<'_> {
             // space as possible after any older exchanges have been dropped.
             let mut bytes = preview::bytes(&work.messages, &eligible, preview::MIN);
             let savings = if estimated_input_tokens(bytes, fixed_bytes) as u64 > target {
-                let savings = preview::minimum_savings(&work.messages, &eligible);
+                let savings =
+                    preview::minimum_savings(&work.messages, &eligible, &self.shell_outputs);
                 bytes = history_bytes(&work.messages) - savings.values().sum::<usize>();
                 savings
             } else {
@@ -268,7 +290,8 @@ impl Instance<'_> {
                         || (matches!(message, Message::Assistant { .. } | Message::Tool { .. })
                             && !matches!(work.messages[index + 1], Message::Tool { .. }));
                     if boundary {
-                        let marker_bytes = message_bytes(&omission_marker(index + 1 - range.start));
+                        let marker_bytes = message_bytes(&omission_marker(index + 1 - range.start))
+                            + self.shell_outputs.notice_bytes(range.start..index + 1);
                         if estimated_input_tokens(bytes + marker_bytes, fixed_bytes) as u64
                             <= target
                         {
@@ -278,14 +301,11 @@ impl Instance<'_> {
                     }
                 }
                 let removed = cut - range.start;
-                let marker = omission_marker(removed);
-                bytes += message_bytes(&marker);
-                work.messages.splice(range.start..cut, [marker]);
-                self.replaced_history(range.start..cut);
+                bytes += self.replace_history(work, range.start..cut, omission_marker(removed));
                 shifted += removed - 1;
                 dropped += removed;
             }
-            if estimate(&work.messages) as u64 > target {
+            if estimate(self, &work.messages) as u64 > target {
                 if dropped > 0 {
                     eligible = older_ranges(
                         &work.messages,
@@ -295,17 +315,35 @@ impl Instance<'_> {
                         0,
                     );
                 }
-                truncated += preview::fit(&mut work.messages, &eligible, fixed_bytes, target);
+                truncated += preview::fit(
+                    &mut work.messages,
+                    &eligible,
+                    fixed(self),
+                    target,
+                    &mut self.shell_outputs,
+                    &self.output,
+                );
             }
+            // Only the first usable ID can change the catalogue. In that
+            // case recheck the fit once without requesting another summary.
+            if fixed(self) == fixed_bytes {
+                break;
+            }
+            next_input = estimate(self, &work.messages);
         }
         self.history_end = work.messages.len();
+        if let (Some(index), Some(bytes)) = (self.pending_read_exchange, pending_bytes) {
+            if truncated > 0 && history_bytes(&work.messages[index..]) < bytes {
+                self.pending_read_exchange = None;
+            }
+        }
         if truncated > 0 || summarized > 0 || dropped > 0 {
             self.port
                 .event(
                     Event::Compaction {
                         turn,
                         before_tokens: before,
-                        after_tokens: estimate(&work.messages),
+                        after_tokens: estimate(self, &work.messages),
                         truncated_tool_results: truncated,
                         summarized_messages: summarized,
                         dropped_messages: dropped,
@@ -314,7 +352,7 @@ impl Instance<'_> {
                 )
                 .await?;
         }
-        if estimate(&work.messages) as u64 > spend_fit {
+        if estimate(self, &work.messages) as u64 > spend_fit {
             return Err(Failure::TokenLimit);
         }
         // The summary request cannot deliver steering. Collect arrivals from
@@ -325,7 +363,19 @@ impl Instance<'_> {
 
     // Both summaries and omission markers replace whole exchanges with
     // one message. A summary cannot establish that the agent saw a page.
-    fn replaced_history(&mut self, range: Range<usize>) {
+    fn replace_history(
+        &mut self,
+        work: &mut Work,
+        range: Range<usize>,
+        mut replacement: Message,
+    ) -> usize {
+        let Message::User(text) = &mut replacement else {
+            unreachable!()
+        };
+        self.shell_outputs
+            .replace(&work.messages, range.clone(), &self.output, text);
+        let bytes = message_bytes(&replacement);
+        work.messages.splice(range.clone(), [replacement]);
         let end = range.end;
         let removed = range.len() - 1;
         if let Some(index) = self.pending_read_exchange {
@@ -346,6 +396,7 @@ impl Instance<'_> {
         {
             *index -= removed;
         }
+        bytes
     }
 
     async fn summarize(

@@ -12,6 +12,8 @@ from real_model_usage import counter, request_usage
 
 
 def interval(accepted, total):
+    if not total:
+        return "—"
     proportion = accepted / total
     z = 1.959963984540054
     denominator = 1 + z * z / total
@@ -83,9 +85,45 @@ def display(models, responses, unconfirmed):
         print(f"Modèle déclaré en réponse pour {model} — {label} "
               f"({unconfirmed[model]} {unit} sans identification complète)")
     print()
+    # Keep every request in usage totals, but only compare trials with valid inputs.
+    eligible = defaultdict(dict)
+    invalid = Counter()
+    for model, runners in models.items():
+        for runner, attempts in runners.items():
+            eligible[model][runner] = {}
+            for key, row in attempts.items():
+                if row.get("verdict") == "invalid":
+                    invalid[model, runner, row["failure"]] += 1
+                else:
+                    eligible[model][runner][key] = row
+    if invalid:
+        print("Essais invalides exclus des scores et des paires.\n")
+        for (model, runner, reason), count in sorted(invalid.items()):
+            print(f"- {model} · {runner} · {reason} × {count}")
+        print()
+    scores = []
+    for model, runners in eligible.items():
+        for runner, attempts in runners.items():
+            answers = [(row["success"], check["success"]) for row in attempts.values()
+                       if (check := (row.get("observations") or {}).get("answer_check")) is not None]
+            if not answers:
+                continue
+            known = [(old, new) for old, new in answers if new is not None]
+            historical = sum(old for old, _ in known)
+            accepted = sum(new for _, new in known)
+            gains = sum(new and not old for old, new in known)
+            losses = sum(old and not new for old, new in known)
+            comparison = f"{accepted}/{len(known)} | {historical}/{len(known)}" if known else "— | —"
+            scores.append(f"| {model} | {runner} | {comparison} | {gains} | {losses} | {len(answers) - len(known)} |")
+    if scores:
+        print("Réponses demandées, sur les mêmes essais mesurables.\n")
+        print("| Modèle | Harnais | Canal attendu | Historique | Gains | Pertes | Inconnues |")
+        print("| --- | --- | ---: | ---: | ---: | ---: | ---: |")
+        print(*scores, sep="\n")
+        print("\nScore historique sur les essais valides.\n")
     print("| Modèle | Harnais | Réussite, IC 95 % | Vérificateur, IC 95 % | Échecs |")
     print("| --- | --- | --- | --- | --- |")
-    for model, runners in models.items():
+    for model, runners in eligible.items():
         for runner, attempts in runners.items():
             success = interval(sum(row["success"] for row in attempts.values()), len(attempts))
             checked = interval(sum(row["checker_passed"] for row in attempts.values()), len(attempts))
@@ -100,10 +138,10 @@ def display(models, responses, unconfirmed):
             usage = " | ".join(map(str, usage_cells(attempts.values())))
             print(f"| {model} | {runner} | {usage} |")
     print("\nLe signe ≥ indique un minimum observé. Un tiret indique une donnée indisponible.")
-    if not any(len(runners) > 1 for runners in models.values()):
+    if not any(len(runners) > 1 for runners in eligible.values()):
         return
     print("\nChaque cellule appariée donne les succès de A seul, de B seul et le nombre d’égalités.")
-    for model, runners in models.items():
+    for model, runners in eligible.items():
         for (name_a, a), (name_b, b) in combinations(runners.items(), 2):
             by_case = defaultdict(list)
             for key in sorted(a.keys() & b.keys()):

@@ -1,6 +1,6 @@
 use super::*;
 
-fn shell_available() -> bool {
+pub(super) fn shell_available() -> bool {
     if let Err(error) = argentic_harness::tools::shell_preflight() {
         assert_ne!(
             std::env::var("ARGENTIC_REQUIRE_BWRAP").as_deref(),
@@ -22,6 +22,81 @@ fn check_document(command: &str, failures: usize) -> Value {
 }
 
 #[tokio::test]
+async fn initial_prompt_and_correction_use_the_work_contract_even_without_result_keys() {
+    if !shell_available() {
+        return;
+    }
+    let mut schemas = Vec::new();
+    for (check, choice) in [(false, false), (true, false), (false, true)] {
+        let required = check || choice;
+        let mut server = Server::start().await;
+        let mut doc = check_document("true", 0);
+        let worker = doc["agents"]["worker"].as_object_mut().unwrap();
+        worker.remove("results");
+        worker.insert("maxCorrections".into(), json!(1));
+        if !check {
+            worker.remove("completionCheck");
+        }
+        if choice {
+            doc["flow"]["steps"]["read"]["next"] = json!({"done":[], "blocked":[]});
+        }
+        doc["flow"]["steps"]["read"]["prompt"] = json!("Finish this task.");
+        let f = Fixture::new(&doc.to_string());
+        let host = open(&f, false)
+            .await
+            .with_argentic(server.config(None))
+            .unwrap();
+        let run = start(&host).await;
+        let request = server.next().await;
+        let system = request.body["messages"][0]["content"].as_str().unwrap();
+        assert_eq!(
+            system.contains("Finish by calling agsdl_submit_result"),
+            required
+        );
+        assert_eq!(
+            system.contains("Calling agsdl_submit_result is optional"),
+            !required
+        );
+        let tool = request.body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["function"]["name"] == "agsdl_submit_result")
+            .unwrap();
+        schemas.push(tool["function"]["parameters"].clone());
+        request.tool("agsdl_submit_result", json!({"results":{"unknown":true}}));
+        let request = server.next().await;
+        let reply = request.body["messages"].as_array().unwrap().last().unwrap();
+        assert_eq!(reply["role"], "tool");
+        let feedback = reply["content"].as_str().unwrap();
+        assert_eq!(feedback.contains("plain text"), !required, "{feedback}");
+        assert_eq!(
+            feedback.starts_with("Correct the result arguments"),
+            required,
+            "{feedback}"
+        );
+        assert!(feedback.contains("/results/unknown"), "{feedback}");
+        if choice {
+            request.tool("agsdl_submit_result", json!({"choice":"done"}));
+        } else if check {
+            request.tool("agsdl_submit_result", json!({}));
+        } else {
+            assert!(feedback.contains("No keys are allowed in results"));
+            assert!(request.body.get("tool_choice").is_none());
+            send_text(request, "Done.");
+        }
+        completed(&finish(&host, &run).await);
+        let checks: i64 = sqlx::query_scalar("SELECT count(*) FROM engine_flow030_work_checks")
+            .fetch_one(&host.pool)
+            .await
+            .unwrap();
+        assert_eq!(checks, i64::from(check));
+        close(&host).await;
+    }
+    assert_eq!(schemas[0], schemas[1]);
+}
+
+#[tokio::test]
 async fn completion_check_corrects_then_accepts_the_new_submission() {
     if !shell_available() {
         return;
@@ -34,7 +109,12 @@ async fn completion_check_corrects_then_accepts_the_new_submission() {
         .with_argentic(server.config(None))
         .unwrap();
     let run = start(&host).await;
-    submit_done(server.next().await);
+    super::response::with_text(
+        server.next().await,
+        "Rejected",
+        "agsdl_submit_result",
+        json!({"results":{"report":{"body":"first"}}}),
+    );
     let correction = server.next().await;
     let feedback = correction.body["messages"]
         .as_array()
@@ -44,12 +124,31 @@ async fn completion_check_corrects_then_accepts_the_new_submission() {
         .as_str()
         .unwrap();
     assert!(feedback.contains("missing file"), "{feedback}");
+    assert!(!feedback.contains("plain text") && !feedback.contains("Correct the result arguments"));
     correction.tool("write", json!({"path":"fixed","content":"ready"}));
-    server.next().await.tool(
+    super::response::with_text(
+        server.next().await,
+        "coast-37",
         "agsdl_submit_result",
         json!({"results":{"report":{"body":"corrected"}}}),
     );
-    let output = completed(&finish(&host, &run).await);
+    let state = finish(&host, &run).await;
+    let output = completed(&state);
+    assert_eq!(output["text"], "Rejected\ncoast-37");
+    let response = host
+        .read_argentic_response(
+            &run.receipt.identity.system_start_id,
+            state["activations"][0]["id"].as_str().unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.text.as_deref(), Some("coast-37"));
+    assert_eq!(response.finished_by, ArgenticFinish::Submit);
+    assert_eq!(
+        response.results["report"].as_str(),
+        r#"{"body":"corrected"}"#
+    );
     assert_eq!(output["results"]["report"]["body"], "corrected");
     let checks: Vec<String> =
         sqlx::query_scalar("SELECT status FROM engine_flow030_work_checks ORDER BY rowid")

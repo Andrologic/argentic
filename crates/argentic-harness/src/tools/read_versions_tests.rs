@@ -34,6 +34,234 @@ async fn invoke(
 }
 
 #[tokio::test]
+async fn redaction_and_an_out_of_range_offset_do_not_count_as_full_views() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("notes");
+    let registry = Arc::new(registry(dir.path(), &[]));
+    let credential = "synthetic-provider-credential";
+    let output = ToolOutput::for_work(Some(credential));
+    fs::write(&file, credential).unwrap();
+    let page = invoke(&registry, &output, "read", json!({"path":"notes"}))
+        .await
+        .unwrap();
+    assert!(page.text.contains("[redacted]") && !page.text.contains(credential));
+    let write = json!({"path":"notes","content":"new"});
+    assert!(invoke(&registry, &output, "write", write.clone())
+        .await
+        .is_err());
+    fs::write(&file, "").unwrap();
+    invoke(
+        &registry,
+        &output,
+        "read",
+        json!({"path":"notes","offset":3}),
+    )
+    .await
+    .unwrap();
+    assert!(invoke(&registry, &output, "write", write.clone())
+        .await
+        .is_err());
+    invoke(&registry, &output, "read", json!({"path":"notes"}))
+        .await
+        .unwrap();
+    invoke(&registry, &output, "write", write).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_full_read_must_reach_the_model_before_the_first_overwrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("notes");
+    fs::write(&file, "original").unwrap();
+    let registry = Arc::new(registry(dir.path(), &[]));
+    let output = ToolOutput::for_work(None);
+    let read = json!({"path":"notes"});
+    let write = json!({"path":"notes","content":"new"});
+    output.begin_tool_batch(false);
+    invoke(&registry, &output, "read", read.clone())
+        .await
+        .unwrap();
+    let error = invoke(&registry, &output, "write", write.clone())
+        .await
+        .unwrap_err();
+    assert!(error.contains("later turn"), "{error}");
+    output.begin_tool_batch(false); // The first exchange was omitted before delivery.
+    assert!(invoke(&registry, &output, "write", write.clone())
+        .await
+        .is_err());
+    assert_eq!(fs::read_to_string(&file).unwrap(), "original");
+    invoke(&registry, &output, "read", read).await.unwrap();
+    output.begin_tool_batch(true);
+    invoke(&registry, &output, "write", write).await.unwrap();
+    assert_eq!(fs::read_to_string(file).unwrap(), "new");
+}
+
+#[tokio::test]
+async fn exhausted_reads_neither_create_a_first_view_nor_refresh_an_existing_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = Arc::new(registry(dir.path(), &[]));
+    let mut output = ToolOutput::for_work(None);
+    let known = dir.path().join("known");
+    fs::write(&known, "original").unwrap();
+    output.begin_tool_batch(false);
+    invoke(&registry, &output, "read", json!({"path":"known"}))
+        .await
+        .unwrap();
+    output.begin_tool_batch(true);
+    output.budget_reads(Some(0), 2, 0);
+    for path in ["known", "unseen"] {
+        fs::write(dir.path().join(path), "external change").unwrap();
+        let error = invoke(&registry, &output, "read", json!({"path":path}))
+            .await
+            .unwrap_err();
+        assert!(error.contains("Read budget exhausted"), "{error}");
+    }
+
+    output.begin_tool_batch(true);
+    let write = |path: &str| json!({"path":path, "content":"replacement"});
+    let error = invoke(&registry, &output, "write", write("known"))
+        .await
+        .unwrap_err();
+    assert!(error.contains("changed since the last read"), "{error}");
+    assert_eq!(fs::read_to_string(known).unwrap(), "external change");
+    // The existing contract permits a write when no revision was ever seen.
+    invoke(&registry, &output, "write", write("unseen"))
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(dir.path().join("unseen")).unwrap(),
+        "replacement"
+    );
+}
+
+#[tokio::test]
+async fn parallel_and_overlapping_pages_cannot_hide_a_gap_or_a_new_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("notes");
+    fs::write(&file, "α\r\nβ\r\nγ\r\nδ").unwrap();
+    let registry = Arc::new(registry(dir.path(), &[]));
+    let output = ToolOutput::for_work(None);
+    let read = |offset, limit| json!({"path":"notes","offset":offset,"limit":limit});
+    let write = json!({"path":"notes","content":"new"});
+    output.begin_tool_batch(false);
+    for (offset, limit) in [(4, 1), (1, 2), (2, 1)] {
+        invoke(&registry, &output, "read", read(offset, limit))
+            .await
+            .unwrap();
+    }
+    output.begin_tool_batch(true);
+    assert!(invoke(&registry, &output, "write", write.clone())
+        .await
+        .is_err());
+    // Completing a gap with a different revision must not unlock either file.
+    fs::write(&file, "alpha\r\nβ\r\nγ\r\nδ").unwrap();
+    invoke(&registry, &output, "read", read(3, 1))
+        .await
+        .unwrap();
+    output.begin_tool_batch(true);
+    assert!(invoke(&registry, &output, "write", write.clone())
+        .await
+        .is_err());
+    for (offset, limit) in [(4, 1), (1, 2)] {
+        invoke(&registry, &output, "read", read(offset, limit))
+            .await
+            .unwrap();
+    }
+    assert!(invoke(&registry, &output, "write", write.clone())
+        .await
+        .is_err());
+    output.begin_tool_batch(true);
+    invoke(&registry, &output, "write", write).await.unwrap();
+    assert_eq!(fs::read_to_string(file).unwrap(), "new");
+}
+
+#[tokio::test]
+async fn targeted_changes_preserve_unseen_lines_and_do_not_grant_an_overwrite() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a"), "first\nunseen\n").unwrap();
+    let registry = Arc::new(registry(dir.path(), &[]));
+    let output = ToolOutput::for_work(None);
+    invoke(&registry, &output, "read", json!({"path":"a","limit":1}))
+        .await
+        .unwrap();
+    invoke(
+        &registry,
+        &output,
+        "edit",
+        json!({"path":"a","old_text":"first","new_text":"second"}),
+    )
+    .await
+    .unwrap();
+    assert!(invoke(
+        &registry,
+        &output,
+        "write",
+        json!({"path":"a","content":"lost"})
+    )
+    .await
+    .is_err());
+    let patch =
+        "*** Begin Patch\n*** Update File: a\n*** Move to: b\n@@\n-second\n+third\n*** End Patch";
+    invoke(
+        &registry,
+        &output,
+        "apply_patch",
+        json!({"patch_text":patch}),
+    )
+    .await
+    .unwrap();
+    let write = json!({"path":"b","content":"final"});
+    let error = invoke(&registry, &output, "write", write.clone())
+        .await
+        .unwrap_err();
+    assert!(error.contains("apply_patch"), "{error}");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("b")).unwrap(),
+        "third\nunseen\n"
+    );
+    invoke(&registry, &output, "read", json!({"path":"b"}))
+        .await
+        .unwrap();
+    invoke(&registry, &output, "write", write).await.unwrap();
+}
+
+#[tokio::test]
+async fn bounded_cursor_pages_cover_a_long_utf8_line_exactly_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = "🌱é漢".repeat(2200);
+    fs::write(dir.path().join("notes"), &original).unwrap();
+    let registry = Arc::new(registry(dir.path(), &[]));
+    let mut output = ToolOutput::for_work(None);
+    let mut read = json!({"path":"notes","line_numbers":false});
+    let write = json!({"path":"notes","content":"final"});
+    let mut seen = String::new();
+    for index in 0..64 {
+        output.begin_tool_batch(index != 0);
+        output.budget_reads(Some(4096), 2, 0);
+        let page = invoke(&registry, &output, "read", read.clone())
+            .await
+            .unwrap();
+        assert!(page.text.len() <= 1024);
+        let Some(cursor) = page.next_cursor else {
+            seen.push_str(&page.text);
+            break;
+        };
+        let (body, notice) = page.text.split_once("\n[Page truncated.").unwrap();
+        assert!(
+            notice.contains("19800 bytes") && notice.contains("grep") && notice.contains("include")
+        );
+        assert!(!body.is_empty());
+        seen.push_str(body);
+        read["cursor"] = cursor.into();
+        assert!(invoke(&registry, &output, "write", write.clone())
+            .await
+            .is_err());
+    }
+    assert_eq!(seen, original);
+    output.begin_tool_batch(true);
+    invoke(&registry, &output, "write", write).await.unwrap();
+}
+
+#[tokio::test]
 async fn two_revisions_in_one_read_batch_need_an_unambiguous_follow_up_read() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("notes");
@@ -85,6 +313,8 @@ async fn overflowing_the_observation_cache_requires_a_reread_only_for_evicted_pa
                 root.join(format!("another-{index}")),
                 metadata.clone(),
                 false,
+                0..0,
+                0,
             )
             .unwrap();
     }
@@ -136,8 +366,19 @@ async fn write_rejects_an_external_replacement_until_a_successful_reread() {
         .await
         .is_err());
 
-    let page = invoke(&registry, &output, "read", read).await.unwrap();
+    let page = invoke(&registry, &output, "read", read.clone())
+        .await
+        .unwrap();
     assert!(page.text.contains("third"));
+    let partial = invoke(&registry, &output, "write", write.clone())
+        .await
+        .unwrap_err();
+    assert!(partial.contains("edit"), "{partial}");
+    let mut continuation = read;
+    continuation["cursor"] = page.next_cursor.unwrap().into();
+    invoke(&registry, &output, "read", continuation)
+        .await
+        .unwrap();
     invoke(&registry, &output, "write", write).await.unwrap();
     assert_eq!(fs::read_to_string(&file).unwrap(), "revised");
     assert_eq!(

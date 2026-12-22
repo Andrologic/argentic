@@ -42,6 +42,7 @@ struct PortState {
     controller_ended: AtomicBool,
     sources: Arc<Mutex<Sources030>>,
     sequence: AtomicU64,
+    require_final_text: bool,
     credential: Option<String>,
     approvals: Option<Arc<dyn crate::harness::CommandApprovals030>>,
     plan_lock: Option<Arc<crate::harness::NativePlanLock030>>,
@@ -75,6 +76,7 @@ impl Port {
         Failure::Cancelled
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         events: WorkEventSink030,
         work: &AgentWork030,
@@ -83,6 +85,7 @@ impl Port {
         sources: Arc<Mutex<Sources030>>,
         credential: Option<String>,
         usage: Arc<UsageJournal>,
+        require_final_text: bool,
     ) -> Self {
         Self(
             Arc::new(PortState {
@@ -97,6 +100,7 @@ impl Port {
                 controller_ended: AtomicBool::new(false),
                 sources,
                 sequence: AtomicU64::new(0),
+                require_final_text,
                 credential,
             }),
             None,
@@ -628,7 +632,11 @@ impl WorkPort for Port {
                 } else {
                     &call.arguments
                 };
-                json!({"kind":"submit","callId":format!("turn-{turn}-{}", self.0.sequence.fetch_add(1, Ordering::Relaxed)), "argumentsJson":arguments})
+                let mut event = json!({"kind":"submit","callId":format!("turn-{turn}-{}", self.0.sequence.fetch_add(1, Ordering::Relaxed)), "argumentsJson":arguments});
+                if self.0.require_final_text {
+                    event["turnId"] = format!("turn-{turn}").into();
+                }
+                event
             }
             Proposal::EndTurn { turn } => {
                 json!({"kind":"turnEnded","turnId":format!("turn-{turn}")})

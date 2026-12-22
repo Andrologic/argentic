@@ -46,7 +46,11 @@ pub(crate) fn requires_submission(contract: &Value) -> Result<bool> {
             required
         })
 }
-pub(crate) fn validate_submission(contract: &Value, raw: &Value) -> Result<Value> {
+pub(crate) fn validate_submission(
+    contract: &Value,
+    raw: &Value,
+    required_text_result: &Value,
+) -> Result<Value> {
     let mut diagnostics = vec![];
     let argument_text = if matches!(raw, Value::Undefined) {
         Text::default()
@@ -154,12 +158,22 @@ pub(crate) fn validate_submission(contract: &Value, raw: &Value) -> Result<Value
                     );
                 }
             } else if media.starts_with("text/") {
-                if value.as_str().is_none() {
-                    diagnostics.push(diagnostic(
+                match value.as_str() {
+                    None => diagnostics.push(diagnostic(
                         &p,
                         "TEXT_RESULT",
                         "A text result must be a string.",
-                    ));
+                    )),
+                    Some(text) if required_text_result.eq_str(name) => {
+                        if Text::from(text).trimmed_empty() {
+                            diagnostics.push(diagnostic(
+                                &p,
+                                "NONEMPTY_TEXT_RESULT",
+                                "Provide the requested answer in this text result. It cannot be empty or whitespace.",
+                            ));
+                        }
+                    }
+                    Some(_) => (),
                 }
             } else if value.as_str().is_none_or(|v| !absolute_uri(v)) {
                 diagnostics.push(diagnostic(
@@ -310,7 +324,29 @@ mod tests {
             ))
             .unwrap();
         let arguments = format!(r#"{{"results":{{"data":{value}}}}}"#);
-        validate_submission(&contract, &s(arguments)).unwrap()
+        validate_submission(&contract, &s(arguments), &Value::Undefined).unwrap()
+    }
+
+    #[test]
+    fn nonblank_validation_targets_only_the_selected_text_result() {
+        let decoder = Decoder(|raw| Ok(raw.to_owned()));
+        let contract = decoder.parse(&Text::from(
+            r#"{"agentJson":"{\"results\":{\"answer\":{\"required\":true,\"mediaType\":\"text/plain\"},\"notes\":{\"required\":true,\"mediaType\":\"text/markdown\"}}}","choices":null,"instructionsByChoice":{},"defaultInstructions":"none","completionCheck":null}"#,
+        )).unwrap();
+        let validate = |answer: &str, required: &Value| {
+            let args = serde_json::json!({"results":{"answer":answer,"notes":""}});
+            validate_submission(&contract, &s(args.to_string()), required).unwrap()
+        };
+        for blank in ["", "  \t\n", "\u{a0}\u{feff}"] {
+            assert!(validate(blank, &Value::Undefined)
+                .get("kind")
+                .eq_str("candidate"));
+            let rejected = validate(blank, &s("answer"));
+            let issue = &rejected.get("diagnostics").array().unwrap()[0];
+            assert!(issue.get("pointer").eq_str("/results/answer"));
+            assert!(issue.get("rule").eq_str("NONEMPTY_TEXT_RESULT"));
+        }
+        assert!(validate("0", &s("answer")).get("kind").eq_str("candidate"));
     }
 
     #[test]

@@ -160,6 +160,46 @@ mod tests {
     }
 
     #[test]
+    fn required_response_selects_only_visible_text_or_a_required_text_result() {
+        let adapter =
+            ArgenticAdapter030::new(serde_json::from_value(responses_config()).unwrap()).unwrap();
+        let mut agent = json!({
+            "permissions":"read-only",
+            "results":{
+                "note":{"mediaType":"text/markdown","required":true},
+                "extra":{"mediaType":"text/plain","required":false},
+                "data":{"mediaType":"application/json","required":true},
+                "file":{"mediaType":"image/png","required":true}
+            },
+            "harnessSettings":{"maxTurns":5}
+        });
+        for channel in ["text", "results.note"] {
+            agent["harnessSettings"]["requiredResponse"] = json!(channel);
+            adapter.qualify_agent(&agent, "/agents/worker").unwrap();
+            assert_eq!(settings(&agent), json!({"maxTurns":5}));
+        }
+        for channel in [
+            json!(true),
+            json!(null),
+            json!(""),
+            json!("results."),
+            json!("note"),
+            json!("results.missing"),
+            json!("results.extra"),
+            json!("results.data"),
+            json!("results.file"),
+        ] {
+            agent["harnessSettings"]["requiredResponse"] = channel;
+            let error = adapter.qualify_agent(&agent, "/agents/worker").unwrap_err();
+            assert_eq!(error.code, "HARNESS_SETTINGS");
+            assert_eq!(
+                error.pointer,
+                "/agents/worker/harnessSettings/requiredResponse"
+            );
+        }
+    }
+
+    #[test]
     fn h14_project_cannot_enable_textual_tool_recovery() {
         let mut config = responses_config();
         config["settings"]["recoverTextualToolCalls"] = json!(true);
@@ -570,12 +610,13 @@ impl AgentExecutor030 for Executor {
         {
             completion::qualify_command(work.policy(), &policies, command, &pointer)?;
         }
-        AttestedWorkPolicy030::new(
+        AttestedWorkPolicy030::new_with_response(
             work,
             ADAPTER,
             30_000.try_into().unwrap(),
             65_536.try_into().unwrap(),
             contract["planFirst"] == "ask",
+            admission::required_response(&definition, &pointer)?,
         )
     }
 
@@ -896,6 +937,7 @@ impl Executor {
             sources.clone(),
             credential.clone(),
             usage,
+            definition["harnessSettings"]["requiredResponse"] == "text",
         );
         let context = self.host.clone();
         let work_store = work.operator.work_store();
@@ -996,6 +1038,7 @@ impl Executor {
                 self.config.shell_network,
             ),
             plan_mode,
+            submission_required,
             submission: &guidance,
         }
         .render();
@@ -1022,8 +1065,13 @@ impl Executor {
             self.config.defer_mcp_tools,
             mcp_budget,
         ));
+        let mut credentials = credential.iter().map(String::as_str).collect::<Vec<_>>();
+        if let Some(reviewer) = &model_reviewer {
+            credentials.extend(reviewer.credentials.iter().map(String::as_str));
+        }
         let registry = Arc::new(
             registry
+                .with_repository_credentials(&credentials)
                 .with_extensions(skill_definitions, tools.clone())
                 .map_err(|_| missing("toolRegistry"))?,
         );
@@ -1043,10 +1091,6 @@ impl Executor {
                 }),
             None => None,
         };
-        let mut credentials = credential.iter().map(String::as_str).collect::<Vec<_>>();
-        if let Some(reviewer) = &model_reviewer {
-            credentials.extend(reviewer.credentials.iter().map(String::as_str));
-        }
         let check_workers = (!contract["completionCheck"].is_null()).then(|| {
             let shell = CompletionShell::new(
                 registry.clone(),
@@ -1058,14 +1102,7 @@ impl Executor {
             port.set_completion_shell(shell);
             workers
         });
-        let project = prompt::project_instructions(
-            &registry,
-            &policies,
-            &workspace,
-            &credentials,
-            &work_cancel,
-        )
-        .await;
+        let project = registry.project_instructions(&work_cancel).await;
         if let Some((file, _)) = &project {
             port.event(Event::ProjectInstructionsLoaded { file }, &work_cancel)
                 .await
@@ -1076,7 +1113,7 @@ impl Executor {
             .map(|names| prompt::workspace_overview(names, &credentials));
         let mission_messages = 1 + usize::from(reference.is_some());
         let repository_context =
-            prompt::repository_context(project, workspace_overview).map(Message::User);
+            prompt::repository_context(project.clone(), workspace_overview).map(Message::User);
         let initial_context = 1 + usize::from(repository_context.is_some());
         let mut messages = Vec::with_capacity(history.len() + initial_context + mission_messages);
         messages.push(Message::System(system));
@@ -1088,6 +1125,7 @@ impl Executor {
         messages.push(Message::User(mission));
         let (_send, steer) = tokio::sync::mpsc::channel(1);
         let mut harness = Harness::new(provider, registry, settings)
+            .with_project_instructions(project)
             .with_run_request_budget(Some(self.run_requests.clone()))
             .with_inline_think_stripping(self.config.strip_inline_think(&model))
             .with_tool_choice_cache(self.tool_choices.clone())
@@ -1373,10 +1411,15 @@ fn registry_agent<'a>(agents: &'a Value, agent: &str) -> Result<&'a Value> {
 }
 
 fn settings(agent: &Value) -> Value {
-    agent
+    let mut settings = agent
         .get("harnessSettings")
         .cloned()
-        .unwrap_or_else(|| json!({}))
+        .unwrap_or_else(|| json!({}));
+    // This per-agent contract is enforced by the host controller, not a loop setting.
+    if let Some(fields) = settings.as_object_mut() {
+        fields.remove("requiredResponse");
+    }
+    settings
 }
 
 fn required<'a>(value: &'a Value, name: &str) -> Result<&'a str> {

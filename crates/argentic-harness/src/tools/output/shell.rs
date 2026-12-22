@@ -18,6 +18,12 @@ pub(in crate::tools) fn shell_text(header: &str, stdout: &str, stderr: &str) -> 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct StreamOffsets(usize, usize);
 
+#[derive(Debug)]
+pub(crate) enum ShellCapture {
+    Complete(StreamOffsets),
+    Truncated(StreamOffsets, usize),
+}
+
 impl StreamOffsets {
     fn new(header: &str, stdout: &str) -> Self {
         let out = header.len() + STDOUT.len();
@@ -27,15 +33,19 @@ impl StreamOffsets {
     fn page(self, page: Page) -> ModelPage {
         ModelPage {
             stream_offsets: (page.text.len() > 256).then_some(self),
-            page,
+            ..page.into()
         }
+    }
+
+    pub(crate) fn parts(self, text: &str) -> Option<[&str; 3]> {
+        let (prefix, err) = text.split_at_checked(self.1)?;
+        let (header, out) = prefix.split_at_checked(self.0)?;
+        Some([header.strip_suffix(STDOUT)?, out.strip_suffix(STDERR)?, err])
     }
 
     /// `room` counts bytes inside the JSON string, excluding the quotes.
     pub(crate) fn compact(self, text: &str, room: usize) -> Option<(Self, String)> {
-        let (prefix, err) = text.split_at_checked(self.1)?;
-        let (header, out) = prefix.split_at_checked(self.0)?;
-        let parts = [header.strip_suffix(STDOUT)?, out.strip_suffix(STDERR)?, err];
+        let parts = self.parts(text)?;
         let encoded = |s: &str| serde_json::to_string(s).ok().map(|json| json.len() - 2);
         let room = room.checked_sub(encoded(STDOUT)? + encoded(STDERR)?)?;
         // Below this size (short summary inputs), prefer the generic preview.
@@ -66,22 +76,20 @@ impl StreamOffsets {
 }
 
 impl ToolOutput {
-    pub(in crate::tools) fn shell_page(
-        &self,
-        header: &str,
-        stdout: &str,
-        stderr: &str,
-    ) -> ModelPage {
+    pub(crate) fn shell_page(&self, header: &str, stdout: &str, stderr: &str) -> ModelPage {
         // Screen each complete section before selecting the ends. Stream labels
         // can also occur in command output, so never parse the rendered result.
         let parts = [header, stdout, stderr].map(|text| self.screen_text(text));
         let full = shell_text(&parts[0], &parts[1], &parts[2]);
+        let offsets = StreamOffsets::new(&parts[0], &parts[1]);
         if preview_end(&full, MAX_LINES, MAX_BYTES) == full.len() {
-            return StreamOffsets::new(&parts[0], &parts[1]).page(Page {
+            let mut result = offsets.page(Page {
                 text: full,
                 next_cursor: None,
                 overflow: None,
             });
+            result.shell_capture = Some(ShellCapture::Complete(offsets));
+            return result;
         }
 
         // Leave room for an artifact failure even if it happens at acceptance.
@@ -106,7 +114,9 @@ impl ToolOutput {
             Ok(file) => page.overflow = Some(file),
             Err(error) => page.note_artifact_loss(&error),
         }
-        StreamOffsets::new(&header, &out).page(page)
+        let mut result = StreamOffsets::new(&header, &out).page(page);
+        result.shell_capture = Some(ShellCapture::Truncated(offsets, full.len()));
+        result
     }
 }
 

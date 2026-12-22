@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 pub(super) mod launcher;
 #[cfg(test)]
 mod sandbox_compatibility;
-mod seccomp;
+pub(super) mod seccomp;
 pub(in crate::tools::shell) mod toolchains;
 use super::{
     process::{nonblocking, Capture},
@@ -241,8 +241,9 @@ fn run_inner<Guard>(
         }
     }
     if filesystem.check_ended.is_some() {
-        out.finish(&mut stdout, interrupted)?;
-        err.finish(&mut stderr, interrupted)?;
+        let stopped = status.is_none() && cancel.is_cancelled();
+        out.finish(&mut stdout, stopped, interrupted)?;
+        err.finish(&mut stderr, stopped, interrupted)?;
     } else {
         out.pump(&mut stdout)?;
         err.pump(&mut stderr)?;
