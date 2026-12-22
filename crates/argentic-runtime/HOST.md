@@ -189,6 +189,9 @@ contained text. An activation still in progress returns `Ok(None)`, as
 does a failed or cancelled activation. Check the activation's phase in
 the run projection to decide whether to read again after completion.
 
+Clients of `argentic-host` read the same response with the
+[`response` command](#commands).
+
 Read the response before changing the workspace scope, permissions or
 approved host policy. A mismatch with the Start capture returns
 `CAPTURE_CHANGED`. Handle that error separately from an absent response.
@@ -1243,11 +1246,26 @@ snapshot identities, human request ids, revisions or decisions.
 
 ```text
 {"op":"inspect","query":{"systemStartId":"SYSTEM","source":SOURCE_OBJECT,"snapshotId":null}}
+{"op":"response","systemStartId":"SYSTEM","activationId":"ACTIVATION"}
 {"op":"humans","scope":{"systemStartId":"SYSTEM","source":SOURCE_OBJECT}}
 {"op":"answer","input":{"scope":{"systemStartId":"SYSTEM","source":SOURCE_OBJECT},"requestId":"ACTUAL_REQUEST","expectedRevision":"ACTUAL_REVISION","answerId":"review-1","answer":{"kind":"decision","decision":"yes","comment":"Reviewed the exact command and file grant."}}}
 {"op":"stop","systemStartId":"SYSTEM","requestId":"stop-1"}
 {"op":"quit","approved":["SYSTEM"]}
 ```
+
+`response` returns the final reply of an Argentic activation without its
+progress messages. Take `ACTIVATION` from the `id` of an `activation` item in
+`inspect`, whose `workText` joins every visible message of the work.
+
+```json
+{"result":{"response":{"finishedBy":"turnEnded","results":{},"text":"coast-37"}}}
+```
+
+`finishedBy` is `turnEnded` or `submit`. Each value in `results` is a JSON
+document encoded as a string, so parse it separately. `text` is null when the
+accepted turn was silent. `response` itself is null while the activation is
+unfinished, and after a failure or a cancellation. The conditions and errors
+are those of [`read_argentic_response`](#reading-the-accepted-argentic-response).
 
 Read every human request before answering. Native action approvals use `decision`
 with `yes` or `no`; ordinary flow choices use `{"kind":"approval","choice":"yes","comment":"..."}`.

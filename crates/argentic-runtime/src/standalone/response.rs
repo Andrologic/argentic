@@ -12,12 +12,14 @@ use crate::{
     },
 };
 use argentic_core::durable_json;
-use serde::Deserialize;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
 /// How the accepted Argentic turn proposed completion.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
 pub enum ArgenticFinish {
     /// The assistant ended its turn without a submission.
     TurnEnded,
@@ -26,7 +28,8 @@ pub enum ArgenticFinish {
 }
 
 /// The accepted turn of one successful Argentic activation.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ArgenticResponse {
     /// Visible message on that turn only, verbatim. Absent for a silent turn.
     pub text: Option<String>,

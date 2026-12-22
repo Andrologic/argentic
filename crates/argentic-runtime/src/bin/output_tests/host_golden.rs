@@ -1,4 +1,4 @@
-use super::{execute, reopen_host, serve, write_wire_line, Host};
+use super::{execute, reopen_host, serve, write_wire_line, Host, Reply};
 use regex::Regex;
 use serde_json::{json, Value};
 use std::{
@@ -12,14 +12,26 @@ use tokio::{
     sync::{mpsc, oneshot},
 };
 
-struct Session {
+pub(super) struct Session {
     input: DuplexStream,
     output: mpsc::UnboundedReceiver<String>,
     lines: Vec<String>,
 }
 
 impl Session {
-    async fn read(&mut self, keep: bool) -> Value {
+    /// Return the client side, the host's input and its output writer.
+    pub(super) fn new() -> (Self, DuplexStream, impl FnMut(Reply) -> bool + Send) {
+        let (read, input) = tokio::io::duplex(8192);
+        let (send, output) = mpsc::unbounded_channel();
+        let session = Self {
+            input,
+            output,
+            lines: Vec::new(),
+        };
+        (session, read, record(send))
+    }
+
+    pub(super) async fn read(&mut self, keep: bool) -> Value {
         let line = self.output.recv().await.expect("host closed stdout");
         let value = serde_json::from_str(&line).unwrap();
         if keep {
@@ -28,7 +40,7 @@ impl Session {
         value
     }
 
-    async fn send(&mut self, command: Value) -> Value {
+    pub(super) async fn send(&mut self, command: Value) -> Value {
         self.send_line(&command.to_string(), true).await
     }
 
@@ -36,6 +48,14 @@ impl Session {
         self.input.write_all(line.as_bytes()).await.unwrap();
         self.input.write_all(b"\n").await.unwrap();
         self.read(keep).await
+    }
+}
+
+fn record(send: mpsc::UnboundedSender<String>) -> impl FnMut(Reply) -> bool + Send {
+    move |value| {
+        let mut line = Vec::new();
+        write_wire_line(&mut line, &value).unwrap();
+        send.send(String::from_utf8(line).unwrap()).is_ok()
     }
 }
 
@@ -169,27 +189,14 @@ fn normalize(lines: &[String]) -> Vec<String> {
 }
 
 async fn transcript(edition: &str) -> Vec<String> {
-    let record = |send: mpsc::UnboundedSender<String>| {
-        move |value| {
-            let mut line = Vec::new();
-            write_wire_line(&mut line, &value).unwrap();
-            send.send(String::from_utf8(line).unwrap()).is_ok()
-        }
-    };
     let dir = tempfile::tempdir().unwrap();
     let host = open(dir.path(), edition).await;
     let allowed = BTreeSet::new();
-    let (read, input) = tokio::io::duplex(8192);
-    let (send, output) = mpsc::unbounded_channel();
-    let mut session = Session {
-        input,
-        output,
-        lines: Vec::new(),
-    };
+    let (mut session, read, write) = Session::new();
     let serving = serve(
         &host,
         tokio::io::BufReader::new(read),
-        record(send),
+        write,
         std::future::pending(),
         |command| execute(&host, command, &allowed),
     );

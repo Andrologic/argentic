@@ -20,3 +20,6 @@
 {"drained":true}
 {"result":{"attestation":"The executor administrator confirmed that the request ended.","operator":"ops@example.test","stopRequestId":"stop-1","systemStartId":"sys"}}
 {"result":{"kind":"operatorAttested","requestId":"stop-1"}}
+{"result":{"response":{"finishedBy":"submit","results":{"amount":"9007199254740993123456789.0012300e+99","report":"\"0\""},"text":"coast-37"}}}
+{"result":{"response":{"finishedBy":"turnEnded","results":{},"text":null}}}
+{"result":{"response":null}}

@@ -1,4 +1,4 @@
-use super::{RunInventoryEntry, RunInventoryPage, RunRecord};
+use super::{ArgenticResponse, RunInventoryEntry, RunInventoryPage, RunRecord};
 use crate::{
     api::{
         DeliveryReceipt030, DeliveryRequest030, EngineEntry, EngineSourceRevision, HumanSubmission,
@@ -49,6 +49,15 @@ pub enum Command {
         query: RuntimeProjectionQuery030,
         /// Cursor received from the previous page.
         continuation: Option<RuntimeProjectionContinuation030>,
+    },
+    /// Read the accepted turn of a successful Argentic activation.
+    Response {
+        /// Run identifier returned by Start.
+        #[serde(rename = "systemStartId")]
+        system_start_id: String,
+        /// Activation identifier from the run projection.
+        #[serde(rename = "activationId")]
+        activation_id: String,
     },
     /// Read a page of attested human requests.
     Humans {
@@ -107,6 +116,9 @@ impl Command {
             Self::Inspect { query, .. } => {
                 (Operation::Inspect, Some(&query.system_start_id), None, None)
             }
+            Self::Response {
+                system_start_id, ..
+            } => (Operation::Response, Some(system_start_id), None, None),
             Self::Humans { scope, .. } => {
                 (Operation::Humans, Some(&scope.system_start_id), None, None)
             }
@@ -170,6 +182,8 @@ pub enum Operation {
     Runs,
     /// Read a page of a retained run projection.
     Inspect,
+    /// Read the accepted turn of a successful Argentic activation.
+    Response,
     /// Read a page of attested human requests.
     Humans,
     /// Submit an answer from a person.
@@ -225,6 +239,14 @@ pub struct StartResult {
     pub source: EngineSourceRevision,
 }
 
+/// The accepted turn of an Argentic activation.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ResponseResult {
+    /// Accepted turn, or null while the activation is unfinished, failed or cancelled.
+    pub response: Option<ArgenticResponse>,
+}
+
 /// Notification that retirement finished.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -273,7 +295,7 @@ fn interrupt_correlation_schema() -> Vec<schemars::schema::Schema> {
     let cases: [(&[Operation], &[&str]); 5] = [
         (&[Preflight, Runs, Shutdown, Quit], &[]),
         (&[Start], &["requestId"]),
-        (&[Inspect, Humans], &["systemStartId"]),
+        (&[Inspect, Response, Humans], &["systemStartId"]),
         (
             &[Answer, ControlRun, Stop, ResolveStop],
             &["systemStartId", "requestId"],
@@ -372,6 +394,8 @@ pub enum CommandResult {
     RunsPage(RunInventoryPage),
     /// Retained runtime state.
     Inspect(RuntimeProjectionPage030),
+    /// Accepted turn of an Argentic activation.
+    Response(ResponseResult),
     /// Attested human requests.
     Humans(HumanPage030),
     /// Durable answer receipt.
@@ -521,6 +545,10 @@ mod tests {
             json!({"result":{"runs":[],"nextPage":null,"extra":true}}),
             json!({"result":{"kind":"confirmed","requestId":"stop-1","extra":true}}),
             json!({"result":{"drained":false}}),
+            json!({"result":{"response":{"text":"done","finishedBy":"other","results":{}}}}),
+            json!({"result":{"response":{"text":"done","finishedBy":"submit","results":{"n":1}}}}),
+            json!({"result":{"response":null,"text":"done"}}),
+            json!({"interrupted":{"op":"response","outcome":"uncertain"}}),
             json!({"interrupted":{"op":"start","outcome":"uncertain"}}),
             json!({"interrupted":{"op":"start","outcome":"uncertain","requestId":"r","deliveryId":"d"}}),
             json!({"interrupted":{"op":"deliver","outcome":"uncertain","systemStartId":"run","deliveryId":null}}),

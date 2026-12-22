@@ -10,6 +10,58 @@
     }
   ],
   "definitions": {
+    "ArgenticFinish": {
+      "description": "How the accepted Argentic turn proposed completion.",
+      "oneOf": [
+        {
+          "description": "The assistant ended its turn without a submission.",
+          "type": "string",
+          "enum": [
+            "turnEnded"
+          ]
+        },
+        {
+          "description": "The assistant called `agsdl_submit_result`, possibly alongside text.",
+          "type": "string",
+          "enum": [
+            "submit"
+          ]
+        }
+      ]
+    },
+    "ArgenticResponse": {
+      "description": "The accepted turn of one successful Argentic activation.",
+      "type": "object",
+      "required": [
+        "finishedBy",
+        "results"
+      ],
+      "properties": {
+        "finishedBy": {
+          "description": "Original proposal, even when acceptance came from a completion check.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/ArgenticFinish"
+            }
+          ]
+        },
+        "results": {
+          "description": "Named results as exact JSON fragments, including string quotes.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "text": {
+          "description": "Visible message on that turn only, verbatim. Absent for a silent turn.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
     "Branch030": {
       "type": "object",
       "required": [
@@ -181,6 +233,32 @@
                   "$ref": "#/definitions/RuntimeProjectionQuery030"
                 }
               ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Read the accepted turn of a successful Argentic activation.",
+          "type": "object",
+          "required": [
+            "activationId",
+            "op",
+            "systemStartId"
+          ],
+          "properties": {
+            "activationId": {
+              "description": "Activation identifier from the run projection.",
+              "type": "string"
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "response"
+              ]
+            },
+            "systemStartId": {
+              "description": "Run identifier returned by Start.",
+              "type": "string"
             }
           },
           "additionalProperties": false
@@ -436,6 +514,14 @@
           "allOf": [
             {
               "$ref": "#/definitions/RuntimeProjectionPage030"
+            }
+          ]
+        },
+        {
+          "description": "Accepted turn of an Argentic activation.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/ResponseResult"
             }
           ]
         },
@@ -1577,6 +1663,7 @@
             "op": {
               "enum": [
                 "inspect",
+                "response",
                 "humans"
               ]
             },
@@ -1844,6 +1931,13 @@
           "type": "string",
           "enum": [
             "inspect"
+          ]
+        },
+        {
+          "description": "Read the accepted turn of a successful Argentic activation.",
+          "type": "string",
+          "enum": [
+            "response"
           ]
         },
         {
@@ -2490,6 +2584,24 @@
           ]
         }
       ]
+    },
+    "ResponseResult": {
+      "description": "The accepted turn of an Argentic activation.",
+      "type": "object",
+      "properties": {
+        "response": {
+          "description": "Accepted turn, or null while the activation is unfinished, failed or cancelled.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ArgenticResponse"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
     },
     "Route030": {
       "type": "object",

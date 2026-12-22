@@ -12,6 +12,12 @@
   Works on dense data no longer stop because `read` runs out of room before
   compaction starts, or repeat requests that the provider rejects.
   [Limits and fallback order](crates/argentic-harness/REFERENCE.md#running-a-work)
+- `argentic-host` accepts a `response` command that returns the final reply of
+  an Argentic activation without its progress messages. The cumulative text is
+  unchanged. In Rust, the public enums `Command`, `Operation` and
+  `CommandResult` in `standalone::stdio` gain a `Response` variant. Update
+  exhaustive matches.
+  [Command reference](crates/argentic-runtime/HOST.md#commands)
 
 ## 0.3.0
 
