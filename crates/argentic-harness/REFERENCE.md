@@ -304,12 +304,20 @@ the session. The native host shares the fallback across a run's activations.
 The host's `maxRunProviderRequests` defaults to 512 and counts every HTTP
 attempt across activations. Summary calls share both ceilings. Compaction
 leaves a main wire attempt available and may spend at most eight summary
-attempts per work. Summary timeouts scale at one second per 1,024 estimated
-input tokens with a floor of 60 seconds for local and 15 seconds for hosted,
-subject to `maxTurnMs` and any remaining recovery deadline. A summary that
-exceeds its token allowance or output cap ends the work with `tokenLimit`
-and incurs the reported usage. If a summary is interrupted or truncated,
-the harness keeps the conversation when it fits.
+attempts per work. A summary may use up to 8,192 output tokens, reasoning
+included, within `maxOutputTokens`, a quarter of the window and the remaining
+token budget. Its timeout allows 256 estimated input tokens and 32 output
+tokens per second for local, or 1,024 and 64 for hosted. The floor is
+60 seconds for local and 15 seconds for hosted. `maxTurnMs` and any remaining
+recovery deadline still apply. A summary that exceeds its token allowance or
+output cap ends the work with `tokenLimit` and incurs the reported usage. If
+a summary is interrupted or truncated, the harness keeps the conversation when
+it fits and allows one more attempt on a later turn with twice the output.
+After two failures in a row it stops asking for summaries in that work.
+
+A summary covers whole messages when they fit. Otherwise the longest ones lose
+their middle. The request is sized from the prompt tokens the provider last
+reported, when they exceed the estimate below.
 
 When a context window is tight, Argentic can replace tool results in
 history with previews of up to 4 KiB each. Native pages and errors keep
@@ -321,8 +329,11 @@ smaller range with `read` using `offset` and `limit`. Both count lines.
 For shell results, `shell_output` can select text inside a single long line.
 For a batch of parallel reads, Argentic tries successively smaller previews
 down to 512 bytes before removing a complete exchange. It drops the oldest
-eligible exchanges first and inserts an omission notice. The original tool
-events and retained artifacts are unchanged.
+eligible exchanges first, after an earlier summary if that one still fits, and
+inserts an omission notice. This frees room for a useful reply: 4,096 tokens,
+or less when half of `maxOutputTokens` or a quarter of the window is smaller.
+If that would shorten the latest exchange, a quarter of that room is enough.
+The original tool events and retained artifacts are unchanged.
 If the remaining spend would require discarding more context, the work ends
 with `TokenLimit`.
 

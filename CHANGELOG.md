@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Long Argentic works keep earlier findings when their history is summarized.
+  Summaries can use 8,192 output tokens instead of 1,024, with a longer
+  timeout, and cover whole messages when they fit. After two failures in a
+  row, the work stops asking for them.
+- When a full context forces Argentic to drop old exchanges, it keeps room for
+  a useful reply and drops the exchanges after an earlier summary first.
+  [Limits and fallback order](crates/argentic-harness/REFERENCE.md#running-a-work)
+
 ## 0.3.0
 
 The three Rust crates ship together at 0.3.0. Both Argentic modules use

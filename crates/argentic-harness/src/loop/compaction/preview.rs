@@ -53,6 +53,27 @@ pub(super) fn bytes(messages: &[Message], ranges: &[Range<usize>], limit: usize)
     history_bytes(messages).saturating_sub(savings)
 }
 
+/// History left once the `older` ranges are gone and the tool replies in the
+/// `shortened` ranges, which include them, are cut to their minimum.
+pub(super) fn latest_bytes(
+    messages: &[Message],
+    older: &[Range<usize>],
+    shortened: &[Range<usize>],
+) -> usize {
+    let removed = older
+        .iter()
+        .map(|range| {
+            bytes(
+                &messages[range.clone()],
+                std::slice::from_ref(&(0..range.len())),
+                MIN,
+            )
+        })
+        .sum::<usize>();
+    bytes(messages, shortened, MIN) - removed
+        + older.len() * super::message_bytes(&super::omission_marker(usize::MAX))
+}
+
 pub(super) fn fit(
     messages: &mut [Message],
     ranges: &[Range<usize>],

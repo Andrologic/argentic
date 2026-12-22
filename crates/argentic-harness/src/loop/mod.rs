@@ -579,6 +579,8 @@ impl Harness {
                 output_ceiling: turn::settings_output_ceiling(self, &work.model),
                 reported_window: None,
                 retry_output_cap: None,
+                failed_summaries: 0,
+                input_scale: 1.0,
                 plan_locked: self.plan.locked(),
                 plan_context: None,
                 guidance_context: None,
@@ -932,6 +934,11 @@ struct Instance<'a> {
     // One-shot output cap for the retry after a provider reported that the
     // prompt and the requested output exceed its window.
     retry_output_cap: Option<u32>,
+    // Consecutive summary requests that returned nothing usable.
+    failed_summaries: u32,
+    // Real prompt tokens per estimated token, never below one. Only the
+    // size of summary requests uses it.
+    input_scale: f64,
     plan_locked: bool,
     plan_context: Option<String>,
     guidance_context: Option<String>,
@@ -960,6 +967,11 @@ impl Instance<'_> {
             return Err(Failure::TokenLimit);
         }
         Ok(())
+    }
+
+    fn observe_input(&mut self, estimated: u64, reported: u64) {
+        self.input_scale =
+            (reported as f64 / estimated.max(1) as f64).clamp(1.0, compaction::MAX_INPUT_SCALE);
     }
 
     // Settle before publishing usage. A budget violation is fatal even when
@@ -1305,6 +1317,17 @@ impl Instance<'_> {
             _ = cancel.cancelled() => Err(Failure::Cancelled),
             response = stream => response.unwrap_or(Err(ProviderError::TurnTimeout.into())),
         };
+        match (&response, measurement.usage()) {
+            (
+                Err(Failure::Provider(ProviderError::ContextBudgetExceeded {
+                    input: Some(reported),
+                    ..
+                })),
+                _,
+            ) => self.observe_input(input, u64::from(*reported)),
+            (Ok(_), Some(usage)) => self.observe_input(input, usage.prompt_tokens),
+            _ => {}
+        }
         let estimate = if measurement.finish_reason() == Some(Finish::ContextWindowExceeded)
             || matches!(
                 response,

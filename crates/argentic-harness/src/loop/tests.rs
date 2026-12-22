@@ -8,6 +8,7 @@ use crate::{
 
 use super::*;
 
+mod long_mission;
 mod read_conflicts;
 mod read_cycle;
 mod shell_output;
@@ -1275,6 +1276,36 @@ async fn summary_overrun_charges_reported_usage_once_and_stops_before_fallback()
 }
 
 #[tokio::test]
+async fn a_tight_token_budget_shrinks_the_summary_instead_of_skipping_it() {
+    for (budget, summarized) in [(45_000, true), (42_000, false)] {
+        let (_, script, harness) = fixture(
+            [
+                vec![Ok(Chunk::Text("Findings".into())), finish(Finish::Stop)],
+                vec![finish(Finish::Stop)],
+            ],
+            json!({"maxTotalTokens":budget,"compaction":{"keepRecentTurns":1}}),
+        );
+        let (_, inbox) = mpsc::channel(1);
+        let report = harness
+            .with_context_window(Some(24_000))
+            .run(
+                history_with_old_text(60_000),
+                &(),
+                inbox,
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(report.outcome.is_ok(), "{:?}", report.outcome);
+        let requests = script.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1 + usize::from(summarized));
+        if summarized {
+            assert!((1_024..6_000).contains(&requests[0].max_output));
+            assert!(summary_estimate(&requests[0]) <= 21_000);
+        }
+    }
+}
+
+#[tokio::test]
 async fn cancelled_summary_stops_before_replacing_history_or_retrying() {
     struct StopOnUsage;
     #[async_trait]
@@ -1337,7 +1368,7 @@ async fn h14_failed_summary_accounts_for_delivery_and_keeps_fitting_history() {
     ] {
         let (_, script, harness) = fixture(
             [vec![finish(Finish::Stop)]],
-            json!({"maxTotalTokens":12_000,"maxOutputTokens":2048,"maxProviderRequests":2,
+            json!({"maxTotalTokens":12_000,"maxOutputTokens":512,"maxProviderRequests":2,
                    "compaction":{"threshold":0.6,"keepRecentTurns":1}}),
         );
         script.open_errors.lock().unwrap().insert(
