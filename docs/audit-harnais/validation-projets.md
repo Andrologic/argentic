@@ -9,6 +9,9 @@ taux de réussite des modèles reste à mesurer.**
 ## Ce que les contrôles locaux vérifient
 
 - Le [cache Git](performance-shell.md) est limité au travail en cours.
+  Après intégration, la médiane des commandes répétées sur 10 000 fichiers
+  baisse de 11,55 %. Le premier appel reste dans la tolérance de 5 % pour
+  chacune des trois tailles mesurées.
   Les huit dépôts témoins et les deux cas de repli conservent les mêmes
   réponses que la référence. Le contrôle fait varier le contenu, l’index,
   les exclusions et le format des identifiants Git.
@@ -30,6 +33,32 @@ taux de réussite des modèles reste à mesurer.**
   la recherche sans `rust_type`. La CI y couvre les deux configurations.
   Une copie temporaire réunissant les quatre projets permet de vérifier
   leur compatibilité sans activer l’option dans la branche de travail.
+
+## Bilan local du 22 décembre
+
+Essais sous Linux ARM64 avec Cargo hors ligne, Bubblewrap et des
+fournisseurs simulés sur la machine. Les trois intégrations successives
+sont `9267445`, `7079cbe` et `15eae63`. L’annonce différée du schéma
+est dans `291dd14`. La branche Rust à `0a794f7` partage le test de conflit
+de `6390cc9`. Une fusion virtuelle sans conflit reproduit exactement les
+sources Rust de la copie testée.
+
+| Vérification | Résultat |
+| --- | --- |
+| Harnais intégré | 399 tests réussis, puis les quatre contrôles facultatifs réussis séparément |
+| Copie réunissant les quatre projets | 399 tests réussis sans l’option et 403 avec elle. Les quatre contrôles facultatifs passent aussi avec elle |
+| Runtime avec `agsdl-engine-qa` | 922 tests réussis, lecture native validée et deux exemples de documentation compilés |
+| Hôte avec recherche Rust | 15 tests ciblés sur les réponses et la vérification de fin, cinq sur MCP et 21 recherches de méthodes réussies |
+| Banc | 203 exemples de vérification sur 20 missions, avec les adaptateurs Chat, Messages et Responses testés localement |
+| Prérequis | Les quatre anciens faux positifs restent invalides. Chaque avis précède la création de la copie |
+
+Les quatre contrôles facultatifs du harnais couvrent Node/npm hors ligne
+et trois mesures de performance. La suite ordinaire du runtime ignore
+18 tests, dont des profils privés, des corpus externes, des contrôles
+propres à une plateforme et des mesures longues. Deux contrôles
+supplémentaires ont réussi séparément, celui des approbations avec
+`dev-support` et la mesure `host_observation_report`. Le formatage et
+Clippy avec les avertissements traités comme des erreurs passent.
 
 ## Missions réservées
 

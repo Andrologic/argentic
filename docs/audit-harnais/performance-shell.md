@@ -1,13 +1,50 @@
 # Coût du shell isolé sous Linux
 
-**À 10 000 fichiers, la médiane des appels répétés passe de 711,8 à
-616,1 ms, soit 13,45 % de gain.** Je retiens le cache d’identifiants
-Git borné au travail et la recherche par table de hachage dans l’ensemble
-des chemins admis pour l’appel. Sur cet hôte, la version `d17b740`
-atteint l’objectif de 10 % face à `abb206d` et respecte la tolérance de
-5 % sur le premier appel et le petit dépôt.
+**Sur la version intégrée, le temps médian des appels répétés à
+10 000 fichiers baisse de 11,55 %, de 715,0 à 632,4 ms.** La version
+isolée du cache avait donné un gain de 13,45 % lors de la première
+mesure. Les deux séries utilisent des dépôts neufs et leur propre
+passage de référence.
+
+## Après intégration, le 22 décembre 2026
+
+La [validation des projets](validation-projets.md) reprend le binaire
+de référence de `abb206d` après contrôle de son empreinte. Le candidat
+contient le code du harnais et du runtime de `291dd14`, compilé en
+`release` sans instrumentation et sans l’option Rust. Le témoin exécute
+une seconde fois la référence sur un autre dépôt neuf. Un gain positif
+indique un temps plus court. Les temps sont des médianes en millisecondes.
+
+| Fichiers | Appels | Référence | Intégration | Témoin | Gain de l’intégration | Blocs gagnés |
+|---:|:---|---:|---:|---:|---:|---:|
+| 1 | Premier | 75,59 | 76,01 | 76,18 | −0,55 % | 14/32 |
+| 1 | Suivants | 57,82 | 57,34 | 57,74 | +0,83 % | 18/32 |
+| 1 000 | Premier | 213,69 | 215,04 | 212,67 | −0,63 % | 14/32 |
+| 1 000 | Suivants | 117,13 | 110,58 | 114,54 | +5,59 % | 29/32 |
+| 10 000 | Premier | 1 473,22 | 1 441,25 | 1 457,97 | +2,17 % | 7/8 |
+| 10 000 | Suivants | 714,96 | 632,37 | 725,67 | +11,55 % | 8/8 |
+
+Les [huit blocs initiaux](mesures-shell/integration.jsonl) couvrent les
+trois tailles. Le protocole ajoute [24 blocs à un fichier](mesures-shell/integration-petit.jsonl).
+À 1 000 fichiers, les huit premiers blocs indiquaient un ralentissement
+de 7,55 % au démarrage. Le témoin ralentissait de 4,68 %. Ce dépassement
+de la tolérance a motivé [24 blocs supplémentaires](mesures-shell/integration-moyen.jsonl).
+Ces blocs seuls indiquent un gain de 2,27 % au premier appel. Le tableau
+conserve tous les blocs, y compris les huit premiers.
+
+Au total, 216 dépôts et 1 080 commandes ont été mesurés. La charge
+moyenne sur une minute variait de 3,1 à 7,6. À 10 000 fichiers, le
+gain sur les appels répétés reste entre 11,44 et 12,36 %
+en retirant successivement chacun des huit blocs. Le gain face au
+témoin atteint 12,86 %. Les [seuils du cadrage](projets-independants.md)
+sont respectés sur cette machine. Chaque bloc alterne l’ordre des
+versions et mesure un premier appel puis quatre appels répétés.
 
 ## Mesure de bout en bout du 21 décembre 2026
+
+La version `d17b740` réunit le cache d’identifiants Git limité au travail
+et la recherche par table de hachage dans les chemins admis pour l’appel.
+La référence est `abb206d`.
 
 Médianes en millisecondes sur [huit blocs sans instrumentation](mesures-shell/total.jsonl)
 en mode `release`. Chaque colonne regroupe huit premiers appels ou
@@ -230,6 +267,20 @@ for file in "$runs"/*.jsonl; do
 done
 python3 -B "$audit/performance_shell.py" --summary "$runs/total.jsonl" "$runs/petit.jsonl"
 python3 -B "$audit/performance_shell.py" --summary "$runs/cache-total.jsonl" "$runs/cache-petit.jsonl"
+python3 -B "$audit/performance_shell.py" --summary "$runs/integration.jsonl" \
+    "$runs/integration-petit.jsonl" "$runs/integration-moyen.jsonl"
+```
+
+Pour refaire la vérification d’intégration, compiler aussi l’hôte de
+`291dd14` avec `build_host` et lancer les trois séries sans instrumentation.
+
+```bash
+mkdir "$tmp/integre"
+git archive 291dd14 crates | tar -xm -C "$tmp/integre"
+build_host integre integre-host
+measure_shell "$tmp/A-host" "$tmp/integre-host" --rounds 8 > "$tmp/integration.jsonl"
+measure_shell "$tmp/A-host" "$tmp/integre-host" --rounds 24 --sizes 1 > "$tmp/integration-petit.jsonl"
+measure_shell "$tmp/A-host" "$tmp/integre-host" --rounds 24 --sizes 1000 > "$tmp/integration-moyen.jsonl"
 ```
 
 ### Contrôles fonctionnels
