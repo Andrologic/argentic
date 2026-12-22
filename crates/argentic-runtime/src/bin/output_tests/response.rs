@@ -57,8 +57,10 @@ async fn stdio_returns_only_the_accepted_turn() {
     let workspace = dir.path().join("workspace");
     std::fs::create_dir(&workspace).unwrap();
     std::fs::write(workspace.join("memo.txt"), "coast-37").unwrap();
+    // Windows has no Argentic shell.
+    let permissions = json!({"preset":"workspace","rules":[{"action":"shell","effect":"deny"}]});
     let source = json!({"contract":"agsdl-0.4.0","id":"response",
-        "agents":{"worker":{"harness":"argentic","model":{"name":"local/m"},"permissions":"workspace"}},
+        "agents":{"worker":{"harness":"argentic","model":{"name":"local/m"},"permissions":permissions}},
         "flow":{"entry":"work","steps":{"work":{"type":"agent","agent":"worker","instance":"new",
             "prompt":"Read memo.txt and reply with its code.","next":[]}}}});
     std::fs::write(dir.path().join("source.json"), source.to_string()).unwrap();
