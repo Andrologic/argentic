@@ -2,9 +2,9 @@
   "$schema": "https://raw.githubusercontent.com/Andrologic/AgSDL/v0.4.0/schema/harness-module.schema.json",
   "name": "argentic",
   "title": "Argentic",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "contract": "agsdl-0.4.0",
-  "harnessVersions": ">=0.2.0 <0.3.0",
+  "harnessVersions": ">=0.3.0 <0.4.0",
   "properties": {
     "resources": {
       "support": "native",

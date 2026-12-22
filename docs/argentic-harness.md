@@ -122,7 +122,7 @@ crates/argentic-runtime/src/
   engine/agent_mcp.rs      Sessions MCP stdio et Streamable HTTP, inventaire et appels.
   standalone/              Hôte autonome et protocole JSON sur stdio.
 crates/argentic-core/assets/harnesses/argentic/module.json
-                            Module Argentic 1.3.0 pour AgSDL 0.4.0.
+                            Module Argentic 1.4.0 pour AgSDL 0.4.0.
 ```
 
 La boucle fournit `plan` et `delegate`. L’adaptateur fournit `skill` et, en
