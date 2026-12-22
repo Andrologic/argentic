@@ -109,7 +109,12 @@ async fn completion_check_corrects_then_accepts_the_new_submission() {
         .with_argentic(server.config(None))
         .unwrap();
     let run = start(&host).await;
-    submit_done(server.next().await);
+    super::response::with_text(
+        server.next().await,
+        "Rejected",
+        "agsdl_submit_result",
+        json!({"results":{"report":{"body":"first"}}}),
+    );
     let correction = server.next().await;
     let feedback = correction.body["messages"]
         .as_array()
@@ -121,11 +126,29 @@ async fn completion_check_corrects_then_accepts_the_new_submission() {
     assert!(feedback.contains("missing file"), "{feedback}");
     assert!(!feedback.contains("plain text") && !feedback.contains("Correct the result arguments"));
     correction.tool("write", json!({"path":"fixed","content":"ready"}));
-    server.next().await.tool(
+    super::response::with_text(
+        server.next().await,
+        "coast-37",
         "agsdl_submit_result",
         json!({"results":{"report":{"body":"corrected"}}}),
     );
-    let output = completed(&finish(&host, &run).await);
+    let state = finish(&host, &run).await;
+    let output = completed(&state);
+    assert_eq!(output["text"], "Rejected\ncoast-37");
+    let response = host
+        .read_argentic_response(
+            &run.receipt.identity.system_start_id,
+            state["activations"][0]["id"].as_str().unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.text.as_deref(), Some("coast-37"));
+    assert_eq!(response.finished_by, ArgenticFinish::Submit);
+    assert_eq!(
+        response.results["report"].as_str(),
+        r#"{"body":"corrected"}"#
+    );
     assert_eq!(output["results"]["report"]["body"], "corrected");
     let checks: Vec<String> =
         sqlx::query_scalar("SELECT status FROM engine_flow030_work_checks ORDER BY rowid")
