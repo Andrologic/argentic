@@ -1,5 +1,9 @@
 # Évaluation du harnais Argentic
 
+[Version 0.3.0 — vérifications de la distribution et de la migration](versions/0.3.0.md#vérifications)
+
+[Cache Git, réponse acceptée et relecture des sorties du shell](audit-harnais/validation-projets.md)
+
 [Vue Git et consignes locales, essais avant et après sur quatre modèles](audit-harnais/validation.md)
 
 [Audit croisé d’Argentic, OpenCode, Codex et pi sur 17 missions](audit-harnais/README.md)

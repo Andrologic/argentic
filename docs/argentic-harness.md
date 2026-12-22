@@ -114,7 +114,7 @@ crates/argentic-harness/src/
                  Les lectures soumises à approbation et les mutations restent ordonnées.
   providers/     Chat Completions, Anthropic Messages et OpenAI Responses.
   tools/         read, list, glob, grep, write, edit, apply_patch, agsdl_submit_result.
-  tools/shell/   Bash, copie filtrée, publication, bac à sable et proxy réseau.
+  tools/shell/   Bash, vue Git filtrée, publication, bac à sable et proxy réseau.
   policy/        Règles de chemin, de shell et de réseau. La règle applicable
                  la plus restrictive prime, puis le preset fixe le défaut.
 crates/argentic-runtime/src/
@@ -125,7 +125,9 @@ crates/argentic-core/assets/harnesses/argentic/module.json
                             Module Argentic 1.4.0 pour AgSDL 0.4.0.
 ```
 
-La boucle fournit `plan` et `delegate`. L’adaptateur fournit `skill` et, en
+La boucle fournit `plan` et `delegate`. Dès qu’une sortie du shell raccourcie
+dispose d’un `output_id`, elle propose `shell_output` pour retrouver un extrait
+sans réexécuter la commande. L’adaptateur fournit `skill` et, en
 mode différé, `mcp_search`. La prise en charge d’`ast_grep`, de `web_fetch`
 et d’un protocole stdio autonome propre au harnais reste sur la feuille de route.
 

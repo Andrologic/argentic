@@ -1,14 +1,62 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
+
+The three Rust crates ship together at 0.3.0. Both Argentic modules use
+version 1.4.0 and cover harness versions `>=0.3.0 <0.4.0`. The supported
+AgSDL editions are unchanged. [Upgrade and rollback guide](docs/versions/0.3.0.md)
+
+### Compatibility
+
+- Finish pending work before upgrading. An Argentic activation saved under
+  0.2.0 can be interrupted when the linked harness version changes.
+  Back up the entire private data directory while the host is stopped.
+  The standalone host migrates SQLite from `standalone-016` to
+  `standalone-017`. The 0.2.0 host refuses the upgraded database.
+- The public Rust type `api::McpServerQualification` gains
+  `private_call_steps`. Update struct literals and exhaustive patterns.
+  On the wire, the host omits `privateCallSteps` when the list is empty.
+- `read`, `list`, `glob` and `grep` reject arguments outside their own schemas.
+  The default `read` prefix now uses a colon and a space after the line number.
+  After a partial read, replacing that version with `write` requires seeing
+  the remaining text. Use `edit` or `apply_patch` for targeted changes.
+
+### Host and integrations
 
 - The Argentic host can require a nonblank reply per agent with
   `harnessSettings.requiredResponse`. Select `"text"` for the completing
   turn or `"results.<name>"` for a declared, required text result. Missing
   replies use the existing correction budget. Omitting the setting
   preserves silent completion.
+- [`Host::read_argentic_response`](crates/argentic-runtime/HOST.md#reading-the-accepted-argentic-response)
+  returns the accepted turn's text, finish mode and named results separately
+  from progress messages. A silent success has a distinct representation.
+- Embedded hosts can handle [private MCP requests](crates/argentic-runtime/HOST.md#private-bearer-prompts-for-direct-calls)
+  for eligible AgSDL 0.5 HTTPS calls using `mcp.requestSecret`. The host
+  checks the endpoint, tool and project policy. The standalone JSON-lines
+  protocol does not accept tokens for those requests.
+
+### Harness and tools
+
+- On Linux the shell can show a filtered view of HEAD, the index and
+  the working tree. A bounded cache reuses unchanged Git objects during
+  the current task. The shell reports a fallback to a synthetic snapshot. A read
+  can warn that the file will be absent from the shell.
+- The host supplies directory-specific project instructions and distinguishes
+  optional submissions from required results. Patch errors identify missing
+  boundaries and suggest how to retry.
+- The harness offers `shell_output` with the first usable capture ID.
+  It can search retained output and return an excerpt without repeating
+  the command. Excerpts and file reads share the context budget.
+
+### Distribution and evaluation
+
+- The release script builds the extracted packages under a common Cargo
+  workspace and remaps build paths. `--verify-reproducible` compares the
+  distribution files across two builds before keeping the result.
 - The real-model benchmark can score the accepted reply separately from
-  progress messages and keep the original score for comparison.
+  progress messages and keep the original score for comparison. Missing,
+  changed or unverifiable required inputs invalidate a trial.
 
 ## 0.2.0
 
