@@ -409,6 +409,7 @@ async fn interrupted_turn_respects_retry_and_budget_limits() {
     let input = compaction::estimated_input_tokens(
         compaction::history_bytes(&work(false).messages),
         compaction::tool_bytes(harness.registry.tool_definitions()),
+        1.0,
     );
     for (settings, limit) in [
         (json!({}), 3),
@@ -938,8 +939,11 @@ async fn context_pressure_measures_escaped_pages_before_omitting_an_exchange() {
     // The preview fits in the remaining 400 bytes once the escaped text
     // is serialized, even though its upper bound is 512.
     let fixed = Harness::base_tool_bytes(&harness.registry, PlanMode::Off, false);
-    let input =
-        compaction::estimated_input_tokens(history_bytes(&work.messages) - page.len() + 400, fixed);
+    let input = compaction::estimated_input_tokens(
+        history_bytes(&work.messages) - page.len() + 400,
+        fixed,
+        1.0,
+    );
     let (_, inbox) = mpsc::channel(1);
     let report = harness
         .with_context_window(Some(input as u32 + 1))
@@ -1623,6 +1627,7 @@ async fn h14_inline_think_counts_toward_interrupted_turn_charge() {
     let input = compaction::estimated_input_tokens(
         compaction::history_bytes(&work.messages),
         compaction::tool_bytes(harness.registry.tool_definitions()),
+        1.0,
     );
     let port = H14Events::default();
     let (_, inbox) = mpsc::channel(1);

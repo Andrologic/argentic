@@ -78,13 +78,15 @@ pub(super) fn fit(
     messages: &mut [Message],
     ranges: &[Range<usize>],
     fixed_bytes: usize,
+    scale: f64,
     target: u64,
     shell: &mut ShellOutputs,
     output: &ToolOutput,
 ) -> usize {
     let mut limit = DEFAULT;
     while limit > MIN
-        && estimated_input_tokens(bytes(messages, ranges, limit), fixed_bytes) as u64 > target
+        && estimated_input_tokens(bytes(messages, ranges, limit), fixed_bytes, scale) as u64
+            > target
     {
         limit /= 2;
     }

@@ -464,7 +464,7 @@ async fn check_omitted_reads(window_delta: i32) {
     // Keep room for both reads but not the search results, independently
     // of the catalogue. The generation reserve is a quarter of the window.
     let tools = Harness::base_tool_bytes(&harness.registry, PlanMode::Off, false);
-    let input = compaction::estimated_input_tokens(0, tools) + 1_900;
+    let input = compaction::estimated_input_tokens(0, tools, 1.0) + 1_900;
     let window = ((input * 4 / 3) as u32)
         .checked_add_signed(window_delta)
         .unwrap();
