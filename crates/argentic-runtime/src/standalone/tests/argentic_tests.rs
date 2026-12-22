@@ -5612,10 +5612,17 @@ async fn unused_shell_output_keeps_the_direct_mcp_catalogue_near_the_threshold()
     if !completion::shell_available() {
         return;
     }
-    // At 24k, three 2,950-byte descriptions fit with the workspace tools
-    // and plan. Charging the unused shell_output schema would defer them.
-    for (size, deferred) in [(2_950, false), (3_100, true)] {
-        agent_mcp_large_catalogue(size, true, None, deferred, Some(24_576)).await;
+    // Measure the direct request first. Its system prompt includes the
+    // platform's shell instructions and the temporary workspace path.
+    const DESCRIPTION: usize = 2_950;
+    let bytes = agent_mcp_large_catalogue(DESCRIPTION, true, None, false, Some(32_768))
+        .await
+        .unwrap();
+    // One quarter of the window at three bytes per token. Charging even
+    // the unused shell_output schema would defer the first case.
+    let minimum = u32::try_from(bytes.div_ceil(3) * 4).unwrap();
+    for (window, deferred) in [(minimum, false), (minimum - 1, true)] {
+        agent_mcp_large_catalogue(DESCRIPTION, true, None, deferred, Some(window)).await;
     }
 }
 
@@ -5696,7 +5703,7 @@ async fn agent_mcp_large_catalogue(
     defer_setting: Option<bool>,
     deferred: bool,
     shell_window: Option<u32>,
-) {
+) -> Option<usize> {
     use axum::response::IntoResponse;
     use std::sync::Mutex;
 
@@ -5779,6 +5786,7 @@ async fn agent_mcp_large_catalogue(
         .contains("Present a plan"));
     assert!(admitted.lock().unwrap().is_empty());
     send_plan(blocked, "Check both servers");
+    let mut direct_bytes = None;
     if fits {
         let equipped = chat.next().await;
         bytes.push(measure(&equipped));
@@ -5800,6 +5808,8 @@ async fn agent_mcp_large_catalogue(
             for server in ["first", "second", "third"] {
                 assert!(has_tool(&equipped, &format!("mcp__{server}__check")));
             }
+            let system = equipped.body["messages"][0]["content"].as_str().unwrap();
+            direct_bytes = Some(system.len() + estimated_chat_tool_bytes(&equipped.body));
             equipped
         };
         let tool_bytes = callable.body["tools"].to_string().len();
@@ -5840,6 +5850,7 @@ async fn agent_mcp_large_catalogue(
     }
     close(&host).await;
     upstream.abort();
+    direct_bytes
 }
 
 #[cfg(unix)]
@@ -7271,7 +7282,12 @@ fn estimated_chat_input(body: &Value) -> u64 {
             32 + len(&message["content"]) + len(&message["tool_call_id"]) + calls
         })
         .sum();
-    let tools: usize = body["tools"]
+    (messages + estimated_chat_tool_bytes(body)).div_ceil(3) as u64
+}
+
+fn estimated_chat_tool_bytes(body: &Value) -> usize {
+    let len = |value: &Value| value.as_str().unwrap_or_default().len();
+    body["tools"]
         .as_array()
         .into_iter()
         .flatten()
@@ -7281,8 +7297,7 @@ fn estimated_chat_input(body: &Value) -> u64 {
                 + len(&function["description"])
                 + function["parameters"].to_string().len()
         })
-        .sum();
-    (messages + tools).div_ceil(3) as u64
+        .sum()
 }
 
 #[tokio::test]

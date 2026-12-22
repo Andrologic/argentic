@@ -147,12 +147,19 @@ relecture. L’annonce permanente le portait à 5 911 dès le premier tour.
 Avec une sortie de 75 000 octets, le catalogue passe de 5 394 à 5 911
 au moment où la première page livre l’identifiant.
 
-La [sonde MCP](../../crates/argentic-runtime/src/standalone/tests/argentic_tests.rs)
-utilise trois serveurs locaux et une fenêtre de 24 576 jetons. Avec
-trois descriptions de 2 950 octets, le catalogue reste direct et la
-mission prend quatre requêtes au fournisseur. L’annonce permanente
+Lors de la mesure initiale sous Linux, la [sonde MCP](../../crates/argentic-runtime/src/standalone/tests/argentic_tests.rs)
+utilisait trois serveurs locaux et une fenêtre de 24 576 jetons. Avec
+trois descriptions de 2 950 octets, le catalogue restait direct et la
+mission prenait quatre requêtes au fournisseur. L’annonce permanente
 déclenchait une recherche supplémentaire. Avec 3 100 octets par
-description, le passage par `mcp_search` reste actif.
+description, le passage par `mcp_search` restait actif.
+
+Les consignes du shell et le chemin de travail font varier la taille du
+prompt selon la machine. Le test de régression mesure donc le prompt
+système et les définitions des outils dans une requête qui contient le
+catalogue complet. Il vérifie ensuite que le catalogue reste direct dans
+la plus petite fenêtre qui peut l’accueillir et que `mcp_search` apparaît
+avec un jeton de moins.
 
 Au-delà de 256 Kio par flux, la capture du processus garde les extrémités.
 Dans le dernier essai, `capture_limited` signale la perte et la recherche
