@@ -7287,10 +7287,15 @@ fn estimated_chat_input(body: &Value) -> u64 {
 
 #[tokio::test]
 async fn argentic_review_reserves_and_charges_shared_tokens() {
-    for first_charge in [8192, 7942, 20] {
+    const TOTAL: u32 = 8192;
+    for first_charge in [TOTAL, TOTAL - 250, 20] {
         let mut server = Server::start().await;
         let (mut doc, cfg) = reviewer_fixture(&server);
-        doc["agents"]["worker"]["harnessSettings"]["maxTotalTokens"] = json!(8192);
+        let settings = &mut doc["agents"]["worker"]["harnessSettings"];
+        settings["maxTotalTokens"] = json!(TOTAL);
+        // Let the shared budget cap each reply. The prompt includes the
+        // workspace path, whose length varies across runners.
+        settings["maxOutputTokens"] = json!(TOTAL);
         let f = Fixture::new(&doc.to_string());
         let host = open(&f, true)
             .await
@@ -7315,18 +7320,32 @@ async fn argentic_review_reserves_and_charges_shared_tokens() {
             };
             assert_eq!(state["verdict"], "failed");
         } else {
-            let review = server.next().await;
+            let review = server.next_for("the model review").await;
             assert_eq!(review.body["model"], "reviewer");
             let reply = json!({"choices":[{"index":0,"delta":{"content":"{\"verdict\":\"DENY\"}"},"finish_reason":"stop"}]});
-            send_with_usage(review, format!("data: {reply}\n\ndata: [DONE]\n\n"), 200);
-            let read = Request::tool_response("list", json!({}));
-            let remaining = 2480;
-            send_with_usage(server.next().await, read, 8192 - 20 - 200 - remaining);
-            let next = server.next().await;
+            let review_charge = 200;
+            send_with_usage(
+                review,
+                format!("data: {reply}\n\ndata: [DONE]\n\n"),
+                review_charge,
+            );
+            let after_review = server.next_for("the turn after review").await;
+            let remaining = TOTAL - first_charge - review_charge;
+            assert_eq!(
+                after_review.body["max_completion_tokens"],
+                u64::from(remaining) - estimated_chat_input(&after_review.body)
+            );
+            let list_charge = 50;
+            send_with_usage(
+                after_review,
+                Request::tool_response("list", json!({})),
+                list_charge,
+            );
+            let next = server.next_for("the turn after list").await;
             assert_eq!(next.body["model"], "gpt-5.5");
             assert_eq!(
                 next.body["max_completion_tokens"],
-                u64::from(remaining) - estimated_chat_input(&next.body)
+                u64::from(remaining - list_charge) - estimated_chat_input(&next.body)
             );
             send_with_usage(
                 next,
