@@ -8,6 +8,9 @@
   row, the work stops asking for them.
 - When a full context forces Argentic to drop old exchanges, it keeps room for
   a useful reply and drops the exchanges after an earlier summary first.
+- Compaction follows the provider's token count when it exceeds the estimate.
+  Works on dense data no longer stop because `read` runs out of room before
+  compaction starts, or repeat requests that the provider rejects.
   [Limits and fallback order](crates/argentic-harness/REFERENCE.md#running-a-work)
 
 ## 0.3.0

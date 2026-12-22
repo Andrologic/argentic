@@ -936,8 +936,8 @@ struct Instance<'a> {
     retry_output_cap: Option<u32>,
     // Consecutive summary requests that returned nothing usable.
     failed_summaries: u32,
-    // Real prompt tokens per estimated token, never below one. Only the
-    // size of summary requests uses it.
+    // Prompt tokens the provider last counted per estimated token, never
+    // below one.
     input_scale: f64,
     plan_locked: bool,
     plan_context: Option<String>,
@@ -969,9 +969,14 @@ impl Instance<'_> {
         Ok(())
     }
 
-    fn observe_input(&mut self, estimated: u64, reported: u64) {
+    fn input_tokens(&self, message_bytes: usize, tool_bytes: usize) -> usize {
+        compaction::estimated_input_tokens(message_bytes, tool_bytes, self.input_scale)
+    }
+
+    fn observe_input(&mut self, bytes: usize, reported: u64) {
+        let estimated = compaction::estimated_input_tokens(bytes, 0, 1.0).max(1);
         self.input_scale =
-            (reported as f64 / estimated.max(1) as f64).clamp(1.0, compaction::MAX_INPUT_SCALE);
+            (reported as f64 / estimated as f64).clamp(1.0, compaction::MAX_INPUT_SCALE);
     }
 
     // Settle before publishing usage. A budget violation is fatal even when
@@ -1097,7 +1102,7 @@ impl Instance<'_> {
             return Err(Failure::HistoryLimit);
         }
         let min_output_tokens = self.harness.provider.min_output_tokens();
-        let input = compaction::estimated_input_tokens(message_bytes, tool_bytes) as u64;
+        let input = self.input_tokens(message_bytes, tool_bytes) as u64;
         let mut max_output_tokens =
             self.output_limit(remaining.map(|limit| limit.saturating_sub(input)));
         if let Some(window) = self.harness.context_window {
@@ -1289,7 +1294,7 @@ impl Instance<'_> {
                             }
                             return Ok(Response {
                                 free_tokens: self.remaining_context(
-                                    input,
+                                    message_bytes + tool_bytes,
                                     observed_bytes,
                                     max_output_tokens,
                                     usage,
@@ -1324,8 +1329,10 @@ impl Instance<'_> {
                     ..
                 })),
                 _,
-            ) => self.observe_input(input, u64::from(*reported)),
-            (Ok(_), Some(usage)) => self.observe_input(input, usage.prompt_tokens),
+            ) => self.observe_input(message_bytes + tool_bytes, u64::from(*reported)),
+            (Ok(_), Some(usage)) => {
+                self.observe_input(message_bytes + tool_bytes, usage.prompt_tokens);
+            }
             _ => {}
         }
         let estimate = if measurement.finish_reason() == Some(Finish::ContextWindowExceeded)
@@ -1352,7 +1359,7 @@ impl Instance<'_> {
 
     fn remaining_context(
         &self,
-        input: u64,
+        prompt_bytes: usize,
         observed_bytes: usize,
         max_output_tokens: u32,
         usage: Option<Usage>,
@@ -1363,7 +1370,13 @@ impl Instance<'_> {
             .into_iter()
             .chain(self.reported_window)
             .min()?;
-        let prompt = input.max(usage.map_or(0, |u| u.prompt_tokens));
+        let prompt = usage.map_or_else(
+            || self.input_tokens(prompt_bytes, 0) as u64,
+            |usage| {
+                let estimated = compaction::estimated_input_tokens(prompt_bytes, 0, 1.0);
+                usage.prompt_tokens.max(estimated as u64)
+            },
+        );
         let completion =
             (observed_bytes.div_ceil(2) as u64).max(usage.map_or(0, |u| u.completion_tokens));
         // Use the same generation reserve as compaction. The request

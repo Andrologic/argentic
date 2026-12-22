@@ -5,7 +5,7 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
     },
 };
@@ -17,6 +17,8 @@ use super::{mutation::FailedPublication, Arguments};
 
 const MAX_LINES: usize = 2000;
 const MAX_BYTES: usize = 50 * 1024;
+// A file page cut below this size asks the loop to free some context.
+const USEFUL_PAGE_BYTES: usize = 1024;
 const DEFAULT_GREP_LINES: usize = 64;
 const DEFAULT_GREP_BYTES: usize = 4 * 1024;
 const MAX_ARTIFACT_BYTES_PER_WORK: usize = 64 * 1024 * 1024;
@@ -176,6 +178,8 @@ pub struct ToolOutput {
     pub(super) credential: Option<Arc<str>>,
     available: Option<Arc<AtomicUsize>>,
     read_budget: Option<ReadBudget>,
+    // Set by the current batch, for the receiving model only.
+    cramped_read: Arc<AtomicBool>,
     publication_failures: Option<Arc<PublicationReportStore>>,
     // Publication workers share the counter. Only the receiving model's
     // own dispatch loop can establish that it has a shell observation.
@@ -236,6 +240,7 @@ impl ToolOutput {
             credential: credential.map(Arc::from),
             available: Some(Arc::new(AtomicUsize::new(MAX_ARTIFACT_BYTES_PER_WORK))),
             read_budget: None,
+            cramped_read: Arc::default(),
             publication_failures: Some(Arc::default()),
             revision: Some(Arc::default()),
             shell_revision: None,
@@ -255,6 +260,7 @@ impl ToolOutput {
     /// Share a quarter of free tokens at two bytes per token. Calculate the
     /// whole batch up front so dispatch order cannot affect page sizes.
     pub(crate) fn budget_reads(&mut self, free_tokens: Option<u64>, files: usize, excerpts: usize) {
+        self.cramped_read = Arc::default();
         self.read_budget = free_tokens.and_then(|free| {
             let bytes = free / 4 * 2;
             let fair = bytes.checked_div((files + excerpts) as u64)?;
@@ -281,6 +287,11 @@ impl ToolOutput {
                 excerpt: excerpt as usize,
             })
         });
+    }
+
+    /// Whether the last batch cut a file to a page too short to be useful.
+    pub(crate) fn take_cramped_read(&self) -> bool {
+        self.cramped_read.swap(false, Ordering::Relaxed)
     }
 
     pub(crate) fn excerpt_budget(&self) -> usize {
@@ -603,6 +614,9 @@ impl ToolOutput {
                 page_bytes.saturating_sub(note_bytes),
             );
             if end < suffix.len() {
+                if page_bytes < USEFUL_PAGE_BYTES {
+                    self.cramped_read.store(true, Ordering::Relaxed);
+                }
                 let hint = read_size.map(|size| {
                     format!(
                         "[Page truncated. {size} bytes in file. Continue with next_cursor as cursor, or grep with the parent directory as path and file name as include.]"

@@ -316,8 +316,7 @@ it fits and allows one more attempt on a later turn with twice the output.
 After two failures in a row it stops asking for summaries in that work.
 
 A summary covers whole messages when they fit. Otherwise the longest ones lose
-their middle. The request is sized from the prompt tokens the provider last
-reported, when they exceed the estimate below.
+their middle.
 
 When a context window is tight, Argentic can replace tool results in
 history with previews of up to 4 KiB each. Native pages and errors keep
@@ -496,7 +495,9 @@ hint, and room for one UTF-8 character per excerpt. Unknown output IDs and
 malformed queries reserve no excerpt space. The estimate excludes JSON
 overhead and can underestimate a provider's token count. A smaller requested
 line limit still applies. If a page cannot fit, try fewer reads or a targeted
-`grep`.
+`grep`. When a file is cut to a page under 1 KiB, the next turn compacts older
+exchanges first, provided they hold at least a quarter of the context. If no
+summary is available, it omits the oldest ones.
 
 Read calls can run in parallel up to `maxParallelReads` when no reviewer is attached.
 Replies retain the provider's call order. Mutations, shell calls and submissions
@@ -1301,7 +1302,10 @@ window for that exact model variant. For Ollama, match the effective
 `num_ctx` on the server. A smaller server setting can silently clip history.
 
 Argentic estimates the assembled prompt, including tool definitions, plan
-context and admitted steer, at one token per three UTF-8 bytes. A configured
+context and admitted steer, at one token per three UTF-8 bytes. When the
+provider counts more prompt tokens, in its usage or in a context rejection,
+the same work scales its next estimates by that ratio, up to four times.
+Dense data can need twice the default estimate. A configured
 window lets Argentic reduce the requested output to fit. With an unknown
 window, a provider rejection without token counts can prompt one retry
 at 4,096 output tokens if the requested allowance was higher. This cap

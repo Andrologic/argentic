@@ -113,7 +113,7 @@ impl Instance<'_> {
                 .saturating_add(instance.shell_outputs.schema_bytes())
         };
         let estimate = |instance: &Self, messages: &[Message]| {
-            estimated_input_tokens(history_bytes(messages), fixed(instance))
+            instance.input_tokens(history_bytes(messages), fixed(instance))
         };
         let before = estimate(self, &work.messages);
         // Keep room for generation without compacting every turn just because
@@ -123,7 +123,19 @@ impl Instance<'_> {
             ((f64::from(window) * settings.compaction.threshold) as usize)
                 .min(window.saturating_sub(reserve) as usize)
         });
-        if recovering {
+        // Reads share what is left below this threshold. Once a file is cut
+        // to scraps, waiting for the last tokens only makes the model page
+        // through more of them or give up. Older exchanges must be able to
+        // free a quarter of the context, or compaction would not help.
+        let starved = self.output.take_cramped_read() && {
+            let older = self.older_ranges(work, settings.compaction.keep_recent_turns);
+            let bytes = older
+                .into_iter()
+                .map(|range| history_bytes(&work.messages[range]))
+                .sum();
+            self.input_tokens(bytes, 0) >= before / 4
+        };
+        if recovering || starved {
             threshold = threshold.min(before.saturating_mul(3) / 4);
         }
         let min_output = u64::from(self.harness.provider.min_output_tokens().max(1));
@@ -146,7 +158,7 @@ impl Instance<'_> {
             },
         );
         let preview_fits = before > threshold
-            && estimated_input_tokens(
+            && self.input_tokens(
                 preview::bytes(&work.messages, &ranges, preview::DEFAULT),
                 fixed(self),
             ) <= threshold;
@@ -261,7 +273,7 @@ impl Instance<'_> {
                 let older = self.older_ranges(work, 1);
                 let fits = |shortened: &[Range<usize>], room: u32| {
                     let latest = preview::latest_bytes(&work.messages, &older, shortened);
-                    estimated_input_tokens(latest, fixed(self)) <= (window - room) as usize
+                    self.input_tokens(latest, fixed(self)) <= (window - room) as usize
                 };
                 if fits(&older, reply_room) {
                     u64::from(reply_room)
@@ -275,10 +287,17 @@ impl Instance<'_> {
         let context_fit = window
             .map_or(u64::MAX, u64::from)
             .saturating_sub(reply_room);
-        // Discard raw history only to fit the context window or recover
-        // from the provider's context rejection. A tighter spend ceiling
-        // must not buy another request by losing more mission context.
-        let target = if recovering {
+        // Discard raw history only to fit the context window, recover from
+        // the provider's context rejection, or let reads continue once no
+        // summary can help. A tighter spend ceiling must not buy another
+        // request by losing more mission context.
+        let no_summary = self.failed_summaries == MAX_FAILED_SUMMARIES
+            || self
+                .budget()?
+                .summary_allowance
+                .load(std::sync::atomic::Ordering::Relaxed)
+                == 0;
+        let target = if recovering || (starved && no_summary) {
             context_fit.min(threshold as u64)
         } else {
             context_fit
@@ -295,7 +314,7 @@ impl Instance<'_> {
                 .sum();
             let latest =
                 preview::latest_bytes(&work.messages, &self.older_ranges(work, 1), &eligible);
-            if estimated_input_tokens(latest + summarized_bytes, fixed_bytes) as u64 <= target {
+            if self.input_tokens(latest + summarized_bytes, fixed_bytes) as u64 <= target {
                 for range in &mut eligible {
                     range.start +=
                         usize::from(range.len() > 1 && is_summary(&work.messages[range.start]));
@@ -305,7 +324,7 @@ impl Instance<'_> {
             // batches if they can fit, then give surviving pages as much
             // space as possible after any older exchanges have been dropped.
             let mut bytes = preview::bytes(&work.messages, &eligible, preview::MIN);
-            let savings = if estimated_input_tokens(bytes, fixed_bytes) as u64 > target {
+            let savings = if self.input_tokens(bytes, fixed_bytes) as u64 > target {
                 let savings =
                     preview::minimum_savings(&work.messages, &eligible, &self.shell_outputs);
                 bytes = history_bytes(&work.messages) - savings.values().sum::<usize>();
@@ -315,7 +334,7 @@ impl Instance<'_> {
             };
             let mut shifted = 0;
             for range in &eligible {
-                if estimated_input_tokens(bytes, fixed_bytes) as u64 <= target {
+                if self.input_tokens(bytes, fixed_bytes) as u64 <= target {
                     break;
                 }
                 // Count whole exchanges, including the user messages that
@@ -332,9 +351,7 @@ impl Instance<'_> {
                     if boundary {
                         let marker_bytes = message_bytes(&omission_marker(index + 1 - range.start))
                             + self.shell_outputs.notice_bytes(range.start..index + 1);
-                        if estimated_input_tokens(bytes + marker_bytes, fixed_bytes) as u64
-                            <= target
-                        {
+                        if self.input_tokens(bytes + marker_bytes, fixed_bytes) as u64 <= target {
                             cut = index + 1;
                             break;
                         }
@@ -353,6 +370,7 @@ impl Instance<'_> {
                     &mut work.messages,
                     &eligible,
                     fixed(self),
+                    self.input_scale,
                     target,
                     &mut self.shell_outputs,
                     &self.output,
@@ -468,8 +486,8 @@ impl Instance<'_> {
         ) else {
             return Ok(None);
         };
-        let prompt_tokens =
-            (transcript.len() + SUMMARY_PROMPT.len() + 64).div_ceil(BYTES_PER_TOKEN) as u64;
+        let prompt_bytes = transcript.len() + SUMMARY_PROMPT.len() + 64;
+        let prompt_tokens = self.input_tokens(prompt_bytes, 0) as u64;
         let affordable = tokens.saturating_sub(prompt_tokens);
         if affordable < u64::from(output_tokens.min(MIN_SUMMARY_OUTPUT_TOKENS)) {
             return Ok(None);
@@ -583,7 +601,7 @@ impl Instance<'_> {
                 match error {
                     ProviderError::ContextBudgetExceeded {
                         input: Some(input), ..
-                    } => self.observe_input(prompt_tokens, u64::from(input)),
+                    } => self.observe_input(prompt_bytes, u64::from(input)),
                     ProviderError::ContextBudgetExceeded { .. }
                     | ProviderError::ContextWindowExceeded => {
                         self.input_scale = (self.input_scale * 2.0).min(MAX_INPUT_SCALE);
@@ -926,10 +944,12 @@ pub fn history_bytes(messages: &[Message]) -> usize {
     messages.iter().map(message_bytes).sum()
 }
 
-pub(super) fn estimated_input_tokens(message_bytes: usize, tool_bytes: usize) -> usize {
-    message_bytes
+/// `scale` corrects the average with the provider's own count.
+pub(super) fn estimated_input_tokens(message_bytes: usize, tool_bytes: usize, scale: f64) -> usize {
+    let tokens = message_bytes
         .saturating_add(tool_bytes)
-        .div_ceil(BYTES_PER_TOKEN)
+        .div_ceil(BYTES_PER_TOKEN);
+    (tokens as f64 * scale).ceil() as usize
 }
 
 pub(super) fn tool_bytes(definitions: &[ToolDefinition]) -> usize {
