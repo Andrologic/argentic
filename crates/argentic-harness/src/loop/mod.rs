@@ -6,6 +6,7 @@ mod delegate;
 mod output;
 mod plan;
 mod repetition;
+mod shell_output;
 mod telemetry;
 pub use telemetry::{ProviderUsage, RequestKind, RequestMeasurement, WorkUsage};
 #[cfg(test)]
@@ -556,6 +557,7 @@ impl Harness {
                 text: String::new(),
                 textual_call_nonce: NEXT_TEXTUAL_CALL_NONCE.fetch_add(1, Ordering::Relaxed),
                 artifacts: Vec::new(),
+                shell_outputs: Default::default(),
                 corrections: 0,
                 repetition: Default::default(),
                 force_submission: false,
@@ -907,6 +909,7 @@ struct Instance<'a> {
     text: String,
     textual_call_nonce: u64,
     artifacts: Vec<Artifact>,
+    shell_outputs: shell_output::ShellOutputs,
     corrections: u32,
     repetition: repetition::Repetition,
     force_submission: bool,
@@ -1438,6 +1441,22 @@ impl Instance<'_> {
             for call in batch {
                 self.before(turn, call).await?;
             }
+            if call.name == shell_output::TOOL && self.harness.registry.shell_enabled() {
+                let result = self
+                    .shell_outputs
+                    .read(
+                        &call.arguments,
+                        &self.artifacts,
+                        self.output.excerpt_budget(),
+                        self.tracker,
+                    )
+                    .await
+                    .unwrap_or_else(|error| json!({"error":error}).to_string());
+                self.active()?;
+                self.publish_tool(turn, call, &result, &mut work.messages)
+                    .await?;
+                continue;
+            }
             let outputs = if call.name == delegate::TOOL {
                 vec![match self
                     .delegate(work, call)
@@ -1483,11 +1502,16 @@ impl Instance<'_> {
                     .output
                     .observe_publication(call.name == "shell" && output.is_ok());
                 let content = match output.and_then(|mut result| {
-                    if let Some(file) = self
+                    let file = self
                         .output
                         .accept(&mut result.page)
-                        .map_err(|e| e.to_string())?
-                    {
+                        .map_err(|e| e.to_string())?;
+                    self.shell_outputs.accept(
+                        work.messages.len(),
+                        &mut result,
+                        file.as_ref().map(|_| self.artifacts.len()),
+                    );
+                    if let Some(file) = file {
                         self.artifacts.push(Artifact {
                             turn,
                             call_id: call.id.clone(),

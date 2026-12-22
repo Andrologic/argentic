@@ -2,6 +2,7 @@
 //! distinguish an error from a page or to request the next page.
 
 use super::{estimated_input_tokens, history_bytes, truncate, Message, Range};
+use crate::{r#loop::shell_output::ShellOutputs, tools::ToolOutput};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
@@ -20,6 +21,7 @@ fn saving(message: &Message, limit: usize) -> usize {
 pub(super) fn minimum_savings(
     messages: &[Message],
     ranges: &[Range<usize>],
+    shell: &ShellOutputs,
 ) -> HashMap<usize, usize> {
     let mut savings = HashMap::new();
     for index in ranges.iter().cloned().flatten() {
@@ -27,6 +29,11 @@ pub(super) fn minimum_savings(
             continue;
         };
         if content.len() > MIN {
+            if shell.needs_metadata(index) {
+                // The first actual cut will add a handle or a storage notice.
+                savings.insert(index, content.len() - MIN);
+                continue;
+            }
             let size = envelope(content, MIN).map_or_else(
                 || super::retained_prefix(content, MIN) + super::OMITTED.len(),
                 |preview| preview.len(),
@@ -51,6 +58,8 @@ pub(super) fn fit(
     ranges: &[Range<usize>],
     fixed_bytes: usize,
     target: u64,
+    shell: &mut ShellOutputs,
+    output: &ToolOutput,
 ) -> usize {
     let mut limit = DEFAULT;
     while limit > MIN
@@ -58,18 +67,26 @@ pub(super) fn fit(
     {
         limit /= 2;
     }
-    apply(messages, ranges, limit)
+    apply(messages, ranges, limit, shell, output)
 }
 
-pub(super) fn apply(messages: &mut [Message], ranges: &[Range<usize>], limit: usize) -> usize {
+pub(super) fn apply(
+    messages: &mut [Message],
+    ranges: &[Range<usize>],
+    limit: usize,
+    shell: &mut ShellOutputs,
+    output: &ToolOutput,
+) -> usize {
     let mut count = 0;
     for range in ranges {
-        for message in &mut messages[range.clone()] {
+        for (i, message) in messages[range.clone()].iter_mut().enumerate() {
             let Message::Tool { content, .. } = message else {
                 continue;
             };
             if content.len() > limit {
-                if let Some(preview) = envelope(content, limit) {
+                if let Some(preview) = shorten(content, limit, |reply, text| {
+                    shell.preview(range.start + i, output, reply, text);
+                }) {
                     *content = preview;
                 } else {
                     // Embedders may supply free-form results in the history.
@@ -83,6 +100,10 @@ pub(super) fn apply(messages: &mut [Message], ranges: &[Range<usize>], limit: us
 }
 
 pub(super) fn envelope(content: &str, limit: usize) -> Option<String> {
+    shorten(content, limit, |_, _| {})
+}
+
+fn shorten(content: &str, limit: usize, prepare: impl FnOnce(&mut Value, &str)) -> Option<String> {
     if limit < 32 || content.len() <= limit || !content.starts_with('{') {
         return None;
     }
@@ -95,6 +116,9 @@ pub(super) fn envelope(content: &str, limit: usize) -> Option<String> {
     let Value::String(text) = reply.get_mut(field)?.take() else {
         return None;
     };
+    if field == "text" {
+        prepare(&mut reply, &text);
+    }
     if field == "text" && reply.get("stream_offsets").is_some() {
         let offsets =
             serde_json::from_value::<crate::tools::StreamOffsets>(reply["stream_offsets"].take())
@@ -159,6 +183,103 @@ pub(super) fn envelope(content: &str, limit: usize) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn only_the_first_real_cut_reserves_the_screened_native_page(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        const KEY: &str = "test-provider-credential";
+        let output = ToolOutput::for_work(Some(KEY));
+        let mut shell = ShellOutputs::default();
+        let side = "🍎".repeat(1800);
+        let out = format!("{side}\nstderr:\nlog=48 {KEY}{side}");
+        let err = format!("{side}\nstdout:\nerr=52 {KEY}{side}");
+        let mut page = output.shell_page("Exit status: 1\n", &out, &err);
+        let bytes = page.page.text.len();
+        shell.accept(1, &mut page, None);
+        assert!(page.output_id.is_none());
+        let tool = Message::Tool {
+            call_id: "reused".into(),
+            content: serde_json::to_string(&page)?,
+        };
+        // A restored message can have the same provider ID and identical JSON.
+        let mut messages = [tool.clone(), tool];
+        let ranges = [0..1, 1..2];
+        assert_eq!(minimum_savings(&messages, &ranges, &shell).len(), 2);
+        output.reserve(64 * 1024 * 1024 - bytes - 1)?;
+        let mut previous = None;
+        for limit in [DEFAULT, MIN] {
+            assert_eq!(apply(&mut messages, &ranges, limit, &mut shell, &output), 2);
+            for (index, message) in messages.iter().enumerate() {
+                let Message::Tool { content, .. } = message else {
+                    unreachable!()
+                };
+                assert!(
+                    content.len() <= limit
+                        && !content.contains("log=48")
+                        && !content.contains("err=52")
+                );
+                let page = crate::json::value(content)?;
+                assert!(page["stream_offsets"].is_array());
+                if index == 0 {
+                    assert!(page.get("output_id").is_none());
+                    continue;
+                }
+                let id = page["output_id"].as_str().ok_or("lost output_id")?;
+                if let Some(first) = previous.replace(id.to_owned()) {
+                    assert_eq!(id, first);
+                }
+                for (stream, find) in [("stdout", "log="), ("stderr", "err=")] {
+                    let query = json!({"output_id":id,"stream":stream,"find":find}).to_string();
+                    let result = shell
+                        .read(&query, &[], 512, &tokio_util::task::TaskTracker::new())
+                        .await?;
+                    assert!(result.contains("[redacted]") && !result.contains(KEY));
+                    assert!(result.contains(if stream == "stdout" {
+                        "log=48"
+                    } else {
+                        "err=52"
+                    }));
+                }
+            }
+        }
+        output.reserve(1)?;
+        assert!(output.reserve(1).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn storage_loss_survives_preview_without_advertising_a_partial_capture(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let output = ToolOutput::for_work(None);
+        output.reserve(64 * 1024 * 1024)?;
+        for size in [8_000, 72_000] {
+            let mut shell = ShellOutputs::default();
+            let mut page = output.shell_page("Exit status: 4\n", "", &"a".repeat(size));
+            assert!(page.page.overflow.is_none());
+            assert_eq!(page.page.text.contains("budget exhausted"), size > 51_200);
+            shell.accept(0, &mut page, None);
+            let mut messages = [Message::Tool {
+                call_id: "failed".into(),
+                content: serde_json::to_string(&page)?,
+            }];
+            for limit in [DEFAULT, MIN] {
+                apply(
+                    &mut messages,
+                    std::slice::from_ref(&(0..1)),
+                    limit,
+                    &mut shell,
+                    &output,
+                );
+                let Message::Tool { content, .. } = &messages[0] else {
+                    unreachable!()
+                };
+                assert!(content.len() <= limit && content.contains("Exit status: 4"));
+                let page = crate::json::value(content)?;
+                assert!(page["output_error"].is_string() && page.get("output_id").is_none());
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn successive_shell_previews_preserve_offsets_across_escapes_and_fake_labels(

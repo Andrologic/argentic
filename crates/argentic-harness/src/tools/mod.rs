@@ -29,7 +29,10 @@ mod output;
 mod read_versions_tests;
 mod resource;
 mod submission;
-pub(crate) use output::{shell::StreamOffsets, ModelPage, PublicationReportStore};
+pub(crate) use output::{
+    shell::{ShellCapture, StreamOffsets},
+    ModelPage, PublicationReportStore,
+};
 pub use output::{
     OverflowFile, Page, PublicationFailure, PublicationFailures, PublicationSummary, ToolOutput,
 };
@@ -822,6 +825,10 @@ impl Registry {
 
     pub(crate) fn tool_definitions(&self) -> &[ToolDefinition] {
         &self.toolbox.definitions
+    }
+
+    pub(crate) fn shell_enabled(&self) -> bool {
+        self.toolbox.shell
     }
 
     pub(crate) async fn prepare_extensions(

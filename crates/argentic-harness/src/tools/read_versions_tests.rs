@@ -107,7 +107,7 @@ async fn exhausted_reads_neither_create_a_first_view_nor_refresh_an_existing_one
         .await
         .unwrap();
     output.begin_tool_batch(true);
-    output.budget_reads(Some(0), 2);
+    output.budget_reads(Some(0), 2, 0);
     for path in ["known", "unseen"] {
         fs::write(dir.path().join(path), "external change").unwrap();
         let error = invoke(&registry, &output, "read", json!({"path":path}))
@@ -236,7 +236,7 @@ async fn bounded_cursor_pages_cover_a_long_utf8_line_exactly_once() {
     let mut seen = String::new();
     for index in 0..64 {
         output.begin_tool_batch(index != 0);
-        output.budget_reads(Some(4096), 2);
+        output.budget_reads(Some(4096), 2, 0);
         let page = invoke(&registry, &output, "read", read.clone())
             .await
             .unwrap();

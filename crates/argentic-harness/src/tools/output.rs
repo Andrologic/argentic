@@ -72,6 +72,13 @@ pub(crate) struct ModelPage {
     pub(crate) page: Page,
     #[serde(skip_serializing_if = "Option::is_none")]
     stream_offsets: Option<shell::StreamOffsets>,
+    /// Full screened capture, before the preview moved the stream boundaries.
+    #[serde(skip)]
+    pub(crate) shell_capture: Option<shell::ShellCapture>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) output_id: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) capture_limited: bool,
     #[serde(skip)]
     pub(super) read_path: Option<(usize, PathBuf)>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -83,6 +90,9 @@ impl From<Page> for ModelPage {
         Self {
             page,
             stream_offsets: None,
+            shell_capture: None,
+            output_id: None,
+            capture_limited: false,
             read_path: None,
             shell_notice: None,
         }
@@ -151,6 +161,12 @@ impl From<NamedTempFile> for OverflowFile {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ReadBudget {
+    file: usize,
+    excerpt: usize,
+}
+
 /// Screens output and reserves space for overflow files before creating them.
 #[derive(Clone, Default)]
 pub struct ToolOutput {
@@ -159,7 +175,7 @@ pub struct ToolOutput {
     pub(super) guidance: Option<Arc<super::guidance::Guidance>>,
     pub(super) credential: Option<Arc<str>>,
     available: Option<Arc<AtomicUsize>>,
-    read_page_bytes: Option<usize>,
+    read_budget: Option<ReadBudget>,
     publication_failures: Option<Arc<PublicationReportStore>>,
     // Publication workers share the counter. Only the receiving model's
     // own dispatch loop can establish that it has a shell observation.
@@ -211,11 +227,15 @@ pub struct PublicationSummary {
 }
 
 impl ToolOutput {
+    // Even six-byte JSON escapes leave room for continuation metadata in
+    // the default 4 KiB history preview.
+    pub(crate) const MAX_SHELL_EXCERPT_BYTES: usize = 512;
+
     pub(crate) fn for_work(credential: Option<&str>) -> Self {
         Self {
             credential: credential.map(Arc::from),
             available: Some(Arc::new(AtomicUsize::new(MAX_ARTIFACT_BYTES_PER_WORK))),
-            read_page_bytes: None,
+            read_budget: None,
             publication_failures: Some(Arc::default()),
             revision: Some(Arc::default()),
             shell_revision: None,
@@ -232,12 +252,40 @@ impl ToolOutput {
         }
     }
 
-    /// Split one quarter of the free context equally between this response's
-    /// reads, conservatively estimating two bytes per token for file data.
-    pub(crate) fn budget_reads(&mut self, free_tokens: Option<u64>, reads: usize) {
-        self.read_page_bytes = free_tokens
-            .and_then(|free| (free / 4 * 2).checked_div(reads as u64))
-            .map(|share| share.min(MAX_BYTES as u64) as usize);
+    /// Share a quarter of free tokens at two bytes per token. Calculate the
+    /// whole batch up front so dispatch order cannot affect page sizes.
+    pub(crate) fn budget_reads(&mut self, free_tokens: Option<u64>, files: usize, excerpts: usize) {
+        self.read_budget = free_tokens.and_then(|free| {
+            let bytes = free / 4 * 2;
+            let fair = bytes.checked_div((files + excerpts) as u64)?;
+            // A paginated file needs room for its continuation hint and data.
+            // In a small batch budget, prefer a useful file page while still
+            // allowing one UTF-8 character per excerpt when possible.
+            const MIN_FILE_PAGE: u64 = 256;
+            let file_reserve = (files as u64).saturating_mul(MIN_FILE_PAGE);
+            let excerpt = bytes
+                .saturating_sub(file_reserve)
+                .checked_div(excerpts as u64)
+                .map_or(0, |share| {
+                    share.clamp(
+                        char::MAX.len_utf8() as u64,
+                        Self::MAX_SHELL_EXCERPT_BYTES as u64,
+                    )
+                })
+                .min(fair);
+            let file = (bytes - excerpt * excerpts as u64)
+                .checked_div(files as u64)
+                .unwrap_or(0);
+            Some(ReadBudget {
+                file: file.min(MAX_BYTES as u64) as usize,
+                excerpt: excerpt as usize,
+            })
+        });
+    }
+
+    pub(crate) fn excerpt_budget(&self) -> usize {
+        self.read_budget
+            .map_or(Self::MAX_SHELL_EXCERPT_BYTES, |budget| budget.excerpt)
     }
 
     pub(crate) fn with_work_resources(mut self, resources: Arc<super::WorkResources>) -> Self {
@@ -379,7 +427,7 @@ impl ToolOutput {
             .map(|rendered| rendered.page)
     }
 
-    fn reserve(&self, bytes: usize) -> io::Result<()> {
+    pub(crate) fn reserve(&self, bytes: usize) -> io::Result<()> {
         if let Some(available) = &self.available {
             available
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
@@ -545,7 +593,9 @@ impl ToolOutput {
                 notice.len() + 1
             };
             let note_lines = notice.lines().count();
-            let page_bytes = read_size.and(self.read_page_bytes).unwrap_or(MAX_BYTES);
+            let page_bytes = read_size
+                .and(self.read_budget)
+                .map_or(MAX_BYTES, |budget| budget.file);
             let (mut end, mut preview) = file_preview(
                 suffix,
                 first,
@@ -721,6 +771,35 @@ fn fingerprint(scope: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_budgets_bound_each_batch_and_reset_without_a_window() -> Result<(), &'static str> {
+        let mut output = ToolOutput::default();
+        for (files, excerpts) in [(1, 0), (0, 3), (2, 0), (2, 3), (3, 7)] {
+            for free in [0, 1, 7, 64, 512, 2_049, 8_192, 65_536, u64::MAX] {
+                output.budget_reads(Some(free), files, excerpts);
+                let budget = output
+                    .read_budget
+                    .ok_or("missing budget for a batch of reads")?;
+                let used = files * budget.file + excerpts * budget.excerpt;
+                let bytes = free / 4 * 2;
+                assert!(used as u64 <= bytes);
+                assert!(budget.file <= MAX_BYTES && budget.excerpt <= 512);
+                if files > 0 {
+                    let minimum = bytes.saturating_sub(512 * excerpts as u64) / files as u64;
+                    assert!(budget.file as u64 >= minimum.min(MAX_BYTES as u64));
+                }
+            }
+        }
+        output.budget_reads(Some(3), 0, 0);
+        assert!(output.read_budget.is_none());
+        output.budget_reads(Some(0), 0, 1);
+        assert_eq!(output.excerpt_budget(), 0);
+        output.budget_reads(None, 1, 1);
+        assert!(output.read_budget.is_none());
+        assert_eq!(output.excerpt_budget(), 512);
+        Ok(())
+    }
 
     #[test]
     fn shell_reads_are_bounded_and_distinguish_roots_and_directories() -> io::Result<()> {

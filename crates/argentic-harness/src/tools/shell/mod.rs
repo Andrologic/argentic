@@ -317,7 +317,10 @@ impl Registry {
                         "Earlier shell results predate changes published by this command.\n",
                     );
                 }
-                output.shell_page(&outcome.tool_header(), &outcome.stdout, &outcome.stderr)
+                let mut page =
+                    output.shell_page(&outcome.tool_header(), &outcome.stdout, &outcome.stderr);
+                page.capture_limited = outcome.truncated;
+                page
             },
         )
         .await
