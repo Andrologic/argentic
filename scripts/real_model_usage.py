@@ -23,6 +23,10 @@ def request_metrics(request):
               "request_bytes", "started_ms", "headers_ms", "first_data_ms", "elapsed_ms",
               "output_limit_exceeded", "unmetered_output")
     metrics = {key: request[key] for key in fields if key in request}
+    # Pair trials on the sampling seed actually sent to the provider.
+    seed = request.get("request_shape", {}).get("sampling", {}).get("seed")
+    if type(seed) is int and -(2**63) <= seed < 2**63:
+        metrics["seed"] = seed
     if type(request.get("shell_output_offered")) is bool:
         metrics["shell_output_offered"] = request["shell_output_offered"]
     if "provider_error" in request:

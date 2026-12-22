@@ -1453,6 +1453,8 @@ def check_campaign_summary():
             "tool_choice": {"type": "function", "function": {"name": "agsdl_submit_result"}},
         })
         assert sample == {"tool_counts": {"edit": 2, "other": 1}, "named_submission": True}
+        assert request_metrics({"request_shape": request_shape({"seed": 137})}) == {"seed": 137}
+        assert request_metrics({"request_shape": request_shape({"seed": "omitted"})}) == {}
         definition = {"name": "shell_output", "description": "omitted"}
         for tool in ({"type": "function", "function": definition}, {"type": "function", **definition},
                      {**definition, "input_schema": {}}):

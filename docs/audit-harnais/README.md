@@ -1,5 +1,11 @@
 # Audit d’Argentic face à OpenCode, Codex et pi
 
+La [validation des quatre projets](validation-projets.md) décrit les
+contrôles locaux et réserve cinq missions inédites pour la prochaine
+comparaison par famille de modèles. Le cache Git, l’API du tour accepté
+et la relecture du shell sont intégrés. La recherche de méthodes Rust
+reste expérimentale.
+
 Les [quatre projets indépendants proposés](projets-independants.md)
 portent sur la relecture des diagnostics, la réponse finale destinée
 aux clients, le coût des commandes répétées et la recherche de méthodes
