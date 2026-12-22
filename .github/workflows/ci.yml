@@ -11,7 +11,7 @@ on:
         description: Platform to test
         type: choice
         default: Linux ARM64
-        options: [Linux ARM64, Windows x64, macOS ARM64, all]
+        options: [Linux ARM64, Linux x86-64, Windows x64, macOS ARM64, all]
       suite:
         description: Test suite to run
         type: choice
@@ -57,6 +57,7 @@ jobs:
     name: ${{ matrix.lane == 'runtime' && 'Cargo' || 'Cargo support' }} (${{ matrix.platform }})
     runs-on: >-
       ${{ matrix.platform == 'Linux ARM64' && 'ubuntu-24.04-arm'
+          || matrix.platform == 'Linux x86-64' && 'ubuntu-24.04'
           || matrix.platform == 'macOS ARM64' && 'macos-15'
           || 'windows-2025' }}
     timeout-minutes: 35
@@ -69,13 +70,13 @@ jobs:
         lane: ${{ fromJSON(inputs.suite == 'reader' && '["runtime"]' || '["runtime", "support"]') }}
         platform: >-
           ${{ fromJSON((!inputs.platform || inputs.platform == 'all')
-              && '["Linux ARM64", "macOS ARM64", "Windows x64"]'
+              && '["Linux ARM64", "Linux x86-64", "macOS ARM64", "Windows x64"]'
               || format('["{0}"]', inputs.platform)) }}
     env:
       RUSTUP_TOOLCHAIN: '1.97.1'
       CARGO_INCREMENTAL: '0'
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
-      CARGO_PROFILE_DEV_DEBUG: ${{ matrix.platform != 'Linux ARM64' && inputs.suite != 'reader' && '0' || '2' }}
+      CARGO_PROFILE_DEV_DEBUG: ${{ !startsWith(matrix.platform, 'Linux') && inputs.suite != 'reader' && '0' || '2' }}
       ARGENTIC_REQUIRE_NATIVE_READER: '1'
 
     steps:
@@ -173,7 +174,7 @@ jobs:
 
           libc = ctypes.CDLL(None, use_errno=True)
           libc.syscall.restype = ctypes.c_long
-          # landlock_create_ruleset(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION) on ARM64.
+          # landlock_create_ruleset(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION) on ARM64 and x86-64.
           abi = libc.syscall(ctypes.c_long(444), None, ctypes.c_size_t(0), 1)
           error = ctypes.get_errno()
           if abi >= 1:
