@@ -2151,6 +2151,84 @@ async fn shell_git_preserves_partial_index_and_identifies_edits_from_this_work()
     any(target_arch = "aarch64", target_arch = "x86_64")
 ))]
 #[tokio::test]
+async fn shell_git_rechecks_admission_and_content_in_the_same_work() {
+    use argentic_harness::{config::Settings, tools::WorkResources};
+
+    if !sandbox_present() {
+        return;
+    }
+    async fn inspect(registry: &Arc<Registry>, command: &str) {
+        let page = call(registry, "shell", json!({"command": command}))
+            .await
+            .unwrap();
+        assert!(
+            page.starts_with("Exit status: 0") && page.contains("filtered checkout"),
+            "{page}"
+        );
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fixture_git(root, &["init", "-q", "--object-format=sha1"]);
+    let path = root.join("item");
+    fs::write(&path, "old").unwrap();
+    fs::write(root.join("local"), "ignored later").unwrap();
+    fs::write(root.join("restricted"), "denied later").unwrap();
+    fixture_git(root, &["add", "-A"]);
+    fixture_git(root, &["commit", "-qm", "Fixture"]);
+    let index = fs::read(root.join(".git/index")).unwrap();
+    let mtime = path.metadata().unwrap().modified().unwrap();
+    let resources = Arc::new(WorkResources::new(&Settings::default()));
+    let view = |rules: &[Rule]| {
+        Arc::new(
+            registry(root, Some(Preset::Workspace), rules)
+                .with_shell()
+                .with_work_resources(resources.clone()),
+        )
+    };
+    let full = view(&[]);
+    let list = r#"test "$(git ls-files)" = "$(printf 'item\nlocal\nrestricted')""#;
+    inspect(&full, list).await;
+
+    fs::write(&path, "ext").unwrap();
+    fs::File::open(&path).unwrap().set_modified(mtime).unwrap();
+    fs::write(root.join(".ignore"), "local\n").unwrap();
+    let limited = view(&[Rule {
+        action: Action::Read,
+        pattern: Some("restricted".into()),
+        effect: Effect::Deny,
+    }]);
+    inspect(
+        &limited,
+        r#"
+        set -eu
+        test ! -e local
+        test ! -e restricted
+        test "$(git ls-tree -r --name-only HEAD)" = item
+        test "$(git ls-files)" = item
+        test "$(git cat-file --batch-all-objects --batch-check='%(objecttype)' | grep -c '^blob$')" = 1
+        test "$(git show :item)" = old
+        test "$(cat item)" = ext
+        if (printf blocked > item) 2>/dev/null; then exit 1; fi
+    "#,
+    )
+    .await;
+    assert_eq!(fs::read(&path).unwrap(), b"ext");
+    fs::remove_file(root.join(".ignore")).unwrap();
+    inspect(
+        &full,
+        &format!(r#"{list} && test "$(git show :item)" = old && test "$(cat item)" = ext && printf new > item"#),
+    )
+    .await;
+    assert_eq!(fs::read(path).unwrap(), b"new");
+    assert_eq!(fs::read(root.join(".git/index")).unwrap(), index);
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+#[tokio::test]
 async fn shell_git_falls_back_when_checkout_layers_are_unavailable_or_screened() {
     if !sandbox_present() {
         return;

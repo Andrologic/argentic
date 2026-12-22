@@ -42,6 +42,7 @@ def simulate(binary, case, prepare, profile, observe=None):
 
     if not row["success"] or len(svc.data) != len(svc.profile):
         raise RuntimeError(f"Unfinished probe: {case.name}, {binary.name}, {row['failure']}")
+    svc.stderr = row["stderr"]
     return svc
 
 
@@ -56,7 +57,7 @@ def shell_results(svc, count):
 CHECK_FILE = 'from pathlib import Path\nassert Path("job.ini").read_bytes() == b"capacity=71\\n"\n'
 
 
-def measure(binary, version, files, rep, kind="regular"):
+def timed_calls(binary, version, files, kind="regular"):
     def prepare(case, directory):
         repo, checker = fixture(case, directory)
         if kind == "absent":
@@ -91,6 +92,11 @@ def measure(binary, version, files, rep, kind="regular"):
             )
         if not ok:
             raise RuntimeError(f"Unexpected shell view: {kind}, {files}, {version}")
+    return svc
+
+
+def measure(binary, version, files, rep, kind="regular"):
+    svc = timed_calls(binary, version, files, kind)
     ms = [round((end - start) / 1_000_000, 1) for start, end in zip(svc.samples, svc.samples[1:])]
     print(
         json.dumps(dict(type="shell_probe", kind=kind, files=files, version=version, rep=rep, ms=ms)),

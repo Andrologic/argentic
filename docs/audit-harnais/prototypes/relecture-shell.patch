@@ -1,0 +1,37 @@
+--- a/crates/argentic-harness/src/tools/shell/git/checkout.rs
++++ b/crates/argentic-harness/src/tools/shell/git/checkout.rs
+@@ -447,6 +447,11 @@
+     }
+
++    let start = std::time::Instant::now();
+     let mut head = reader.entries(true)?;
+     let mut staged = reader.entries(false)?;
++    let listing = start.elapsed();
++    let start = std::time::Instant::now();
++    let mut reread = std::time::Duration::ZERO;
++    let mut count = 0;
+     let mut budget = MatchBudget::default();
+     let mut sources = Sources::new();
+@@ -472,6 +477,9 @@
+             // Hash only private, already admitted copies. Reuse an identical
+             // blob instead of opening the historical object.
++            let read = std::time::Instant::now();
+             let bytes = fs::read(git.stage.join(path))?;
+             let oid = reader.oid(&bytes);
++            reread += read.elapsed();
++            count += 1;
+             if versions.iter().flatten().any(|e| e.oid == oid) {
+                 let key = fingerprint(file.hash);
+@@ -494,4 +502,5 @@
+         .filter(|oid| !hashes.contains_key(*oid))
+         .collect();
++    let matching = start.elapsed();
+     reader.extract(
+         access,
+@@ -510,4 +519,6 @@
+             .collect()
+     };
++    eprintln!("checkout_us {} {} {} {count}", listing.as_micros(),
++        matching.as_micros(), reread.as_micros());
+     Ok(Layers {
+         head: convert(head),
