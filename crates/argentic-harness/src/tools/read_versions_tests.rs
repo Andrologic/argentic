@@ -96,6 +96,44 @@ async fn a_full_read_must_reach_the_model_before_the_first_overwrite() {
 }
 
 #[tokio::test]
+async fn exhausted_reads_neither_create_a_first_view_nor_refresh_an_existing_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = Arc::new(registry(dir.path(), &[]));
+    let mut output = ToolOutput::for_work(None);
+    let known = dir.path().join("known");
+    fs::write(&known, "original").unwrap();
+    output.begin_tool_batch(false);
+    invoke(&registry, &output, "read", json!({"path":"known"}))
+        .await
+        .unwrap();
+    output.begin_tool_batch(true);
+    output.budget_reads(Some(0), 2);
+    for path in ["known", "unseen"] {
+        fs::write(dir.path().join(path), "external change").unwrap();
+        let error = invoke(&registry, &output, "read", json!({"path":path}))
+            .await
+            .unwrap_err();
+        assert!(error.contains("Read budget exhausted"), "{error}");
+    }
+
+    output.begin_tool_batch(true);
+    let write = |path: &str| json!({"path":path, "content":"replacement"});
+    let error = invoke(&registry, &output, "write", write("known"))
+        .await
+        .unwrap_err();
+    assert!(error.contains("changed since the last read"), "{error}");
+    assert_eq!(fs::read_to_string(known).unwrap(), "external change");
+    // The existing contract permits a write when no revision was ever seen.
+    invoke(&registry, &output, "write", write("unseen"))
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(dir.path().join("unseen")).unwrap(),
+        "replacement"
+    );
+}
+
+#[tokio::test]
 async fn parallel_and_overlapping_pages_cannot_hide_a_gap_or_a_new_revision() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("notes");

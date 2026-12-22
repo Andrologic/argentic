@@ -6,15 +6,31 @@ impl WorkPort for Editor {
     async fn event(&self, event: Event<'_>, _: &CancellationToken) -> Result<(), Failure> {
         if let Event::ToolResult { call, content, .. } = event {
             match call.id.as_str() {
-                "first" => std::fs::write(&self.0, "external change").unwrap(),
-                "again" | "visible" | "hidden" => assert!(content.contains("external change")),
-                "premature" | "stale" | "blind" => {
+                "first" => {
+                    assert!(content.contains("original"), "{content}");
+                    std::fs::write(&self.0, "external change").unwrap();
+                }
+                "again" | "visible" => assert!(content.contains("external change")),
+                "hidden" | "other-0" => {
+                    // Assert the page existed before compaction. A budget error
+                    // on a first read would leave no observed revision at all.
+                    let page = serde_json::from_str::<Value>(content).unwrap();
+                    let expected = if call.id == "hidden" {
+                        "external change"
+                    } else {
+                        "unrelated"
+                    };
+                    assert!(
+                        page["text"].as_str().is_some_and(|s| s.contains(expected)),
+                        "{}: {content}",
+                        call.id
+                    );
+                }
+                "premature" | "stale" => {
                     assert!(content.contains("changed since the last read"), "{content}");
                     assert_eq!(std::fs::read_to_string(&self.0).unwrap(), "external change");
                 }
-                "blind-first" => {
-                    assert!(content.contains("changed since the last read"), "{content}")
-                }
+                "blind" => assert_eq!(std::fs::read_to_string(&self.0).unwrap(), "external change"),
                 _ => {}
             }
         }
@@ -386,6 +402,12 @@ async fn a_full_page_shortened_before_delivery_does_not_authorize_replacement() 
 
 #[tokio::test]
 async fn omitted_reread_does_not_clear_a_conflict_until_the_model_sees_a_fresh_page() {
+    for window_delta in [-100, 0, 100] {
+        check_omitted_reads(window_delta).await;
+    }
+}
+
+async fn check_omitted_reads(window_delta: i32) {
     let read = r#"{"path":"notes"}"#;
     let write = r#"{"path":"notes","content":"overwrite"}"#;
     // The read budget now prevents this pressure from reads alone. Fill the
@@ -439,8 +461,15 @@ async fn omitted_reread_does_not_clear_a_conflict_until_the_model_sees_a_fresh_p
         .unwrap();
     }
     let (_, inbox) = mpsc::channel(1);
+    // Keep room for both reads but not the search results, independently
+    // of the catalogue. The generation reserve is a quarter of the window.
+    let tools = Harness::base_tool_bytes(&harness.registry, PlanMode::Off, false);
+    let input = compaction::estimated_input_tokens(0, tools) + 1_900;
+    let window = ((input * 4 / 3) as u32)
+        .checked_add_signed(window_delta)
+        .unwrap();
     let report = harness
-        .with_context_window(Some(4096))
+        .with_context_window(Some(window))
         .run(
             work(false),
             &Editor(path.clone()),
@@ -459,6 +488,14 @@ async fn omitted_reread_does_not_clear_a_conflict_until_the_model_sees_a_fresh_p
         .messages
         .iter()
         .any(|m| matches!(m, Message::Tool { .. })));
+    for id in ["blind", "blind-first"] {
+        assert!(
+            requests[4].messages.iter().any(|m| matches!(m,
+            Message::Tool { call_id, content }
+            if call_id == id && content.contains("changed since the last read"))),
+            "{id} at window {window}"
+        );
+    }
     assert!(requests[5]
         .messages
         .iter()
