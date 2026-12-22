@@ -10,6 +10,8 @@ enum Cut {
     Both,
     Summary,
     Omission,
+    Retry,
+    Catalogue,
     CaptureLimit,
 }
 
@@ -50,20 +52,33 @@ impl Provider for Probe {
             .stream(request, cancel)
             .await;
         }
+        let step = self.step.fetch_add(1, Ordering::Relaxed);
+        let delay = match self.cut {
+            Cut::History => 4,
+            Cut::Both | Cut::Summary | Cut::Retry => 1,
+            _ => 0,
+        };
+        let visible = step > delay || (step > 0 && self.cut == Cut::Both);
         assert_eq!(
             request
                 .tools
                 .iter()
                 .filter(|t| t.name == "shell_output")
                 .count(),
-            1
+            usize::from(visible),
+            "{:?} step {step}",
+            self.cut
         );
-        let step = self.step.fetch_add(1, Ordering::Relaxed);
-        let delay = match self.cut {
-            Cut::History => 4,
-            Cut::Both | Cut::Summary => 1,
-            _ => 0,
-        };
+        if self.cut == Cut::Catalogue {
+            // The first ID augments a cached extension catalogue. A later
+            // revision must retain the tool exactly once in the same slot.
+            let last = request.tools.last().unwrap();
+            assert_eq!(last.name, "discover");
+            assert_eq!(last.parameters["title"], u32::from(step >= 2));
+            if visible {
+                assert_eq!(request.tools[request.tools.len() - 2].name, "shell_output");
+            }
+        }
         let mut reply = Vec::new();
         if step == 0 {
             if self.cut == Cut::Omission {
@@ -78,6 +93,17 @@ impl Provider for Probe {
             let text = page["text"].as_str().unwrap();
             assert_eq!(text.contains(self.prefix), self.cut != Cut::Both);
             assert_eq!(page["output_id"].is_string(), self.cut == Cut::Both);
+            if self.cut == Cut::Retry {
+                // The provider reveals a smaller window after seeing a complete
+                // result. The retry must advertise the first ID immediately.
+                return ScriptedProvider::new([vec![Err(ProviderError::ContextBudgetExceeded {
+                    window: 8192,
+                    input: Some(12_000),
+                    requested: request.max_output_tokens,
+                })]])
+                .stream(request, cancel)
+                .await;
+            }
             reply.push(call(
                 &format!("delay{step}"),
                 "read",
@@ -104,7 +130,7 @@ impl Provider for Probe {
                 let page = tool(messages, "once");
                 let text = page["text"].as_str().unwrap();
                 assert!(text.starts_with("Exit status: 1\n") && !text.contains(self.prefix));
-                if matches!(self.cut, Cut::History | Cut::Both) {
+                if matches!(self.cut, Cut::History | Cut::Both | Cut::Retry) {
                     assert!(page.to_string().len() <= 4096);
                 }
                 assert_eq!(
@@ -121,6 +147,9 @@ impl Provider for Probe {
                     "output_id":id, "stream":self.stream, "find":self.prefix
                 }),
             ));
+            if self.cut == Cut::Catalogue {
+                reply.push(call("refresh", "discover", json!({})));
+            }
             if self.cut == Cut::CaptureLimit {
                 reply.push(call(
                     "lost",
@@ -154,14 +183,12 @@ impl Provider for Probe {
     }
 }
 
-fn shell_registry(root: &std::path::Path) -> Arc<Registry> {
+fn shell_registry(root: &std::path::Path) -> Registry {
     let policy = ReadPolicy::compile(root, None, Some(Preset::Workspace), None, &[]).unwrap();
-    Arc::new(
-        Registry::new(&[root.to_path_buf()], policy, json!(true))
-            .unwrap()
-            .with_writes()
-            .with_shell(),
-    )
+    Registry::new(&[root.to_path_buf()], policy, json!(true))
+        .unwrap()
+        .with_writes()
+        .with_shell()
 }
 
 async fn probe(cut: Cut, stream: &'static str, prefix: &'static str, answer: &str, data: &str) {
@@ -171,11 +198,18 @@ async fn probe(cut: Cut, stream: &'static str, prefix: &'static str, answer: &st
     for i in 1..=4 {
         std::fs::write(root.join(format!("note-{i}")), format!("note {i}\n")).unwrap();
     }
-    let registry = shell_registry(&root);
+    let mut registry = shell_registry(&root);
+    if cut == Cut::Catalogue {
+        registry = registry
+            .with_extensions(Vec::new(), Arc::new(catalogue::Catalogue::default()))
+            .unwrap();
+    }
+    let registry = Arc::new(registry);
     let (window, threshold, keep) = match cut {
         Cut::History => (22_000, 0.2, 4),
         Cut::Summary => (22_000, 0.1, 1),
         Cut::Omission => (8192, 0.8, 4),
+        Cut::Retry => (32_768, 0.8, 1),
         _ => (32_768, 0.2, 1),
     };
     let settings = Settings::resolve(
@@ -211,7 +245,10 @@ async fn probe(cut: Cut, stream: &'static str, prefix: &'static str, answer: &st
         .iter()
         .find_map(|e| e.strip_prefix("recover "))
         .unwrap();
-    let file = matches!(cut, Cut::Initial | Cut::Both | Cut::CaptureLimit);
+    let file = matches!(
+        cut,
+        Cut::Initial | Cut::Both | Cut::CaptureLimit | Cut::Catalogue
+    );
     assert_eq!(report.artifacts.len(), usize::from(file));
     let page = tool(&report.messages, "recover");
     assert_eq!(initial.contains(answer), !file);
@@ -308,9 +345,11 @@ async fn shell_output_recovers_diagnostics_without_reexecution() {
     }
     let lines = format!("{}invalid=87\n{}", "ok\n".repeat(1500), "ok\n".repeat(1500));
     probe(Cut::Initial, "stdout", "invalid=", "invalid=87", &lines).await;
+    probe(Cut::Catalogue, "stdout", "invalid=", "invalid=87", &lines).await;
     let log = format!("{}reason=583|{KEY}{}", "q".repeat(6000), "w".repeat(6000));
     probe(Cut::Summary, "stderr", "reason=", "reason=583", &log).await;
     probe(Cut::Omission, "stdout", "reason=", "reason=583", &log).await;
+    probe(Cut::Retry, "stdout", "reason=", "reason=583", &log).await;
     let log = format!(
         "{}code=713|{}discarded{}",
         "a".repeat(90_000),
@@ -409,7 +448,7 @@ async fn shell_output_redistributes_unused_bytes_to_files_in_both_orders() {
                 excerpts,
                 file_first,
             });
-            let harness = Harness::new(provider, shell_registry(&root), settings)
+            let harness = Harness::new(provider, Arc::new(shell_registry(&root)), settings)
                 .with_context_window(Some(window));
             let report = harness
                 .run(

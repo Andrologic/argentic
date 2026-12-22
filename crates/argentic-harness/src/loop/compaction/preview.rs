@@ -205,10 +205,12 @@ mod tests {
         let mut messages = [tool.clone(), tool];
         let ranges = [0..1, 1..2];
         assert_eq!(minimum_savings(&messages, &ranges, &shell).len(), 2);
+        assert_eq!(shell.schema_bytes(), 0);
         output.reserve(64 * 1024 * 1024 - bytes - 1)?;
         let mut previous = None;
         for limit in [DEFAULT, MIN] {
             assert_eq!(apply(&mut messages, &ranges, limit, &mut shell, &output), 2);
+            assert!(shell.schema_bytes() > 0);
             for (index, message) in messages.iter().enumerate() {
                 let Message::Tool { content, .. } = message else {
                     unreachable!()
@@ -276,6 +278,7 @@ mod tests {
                 assert!(content.len() <= limit && content.contains("Exit status: 4"));
                 let page = crate::json::value(content)?;
                 assert!(page["output_error"].is_string() && page.get("output_id").is_none());
+                assert_eq!(shell.schema_bytes(), 0);
             }
         }
         Ok(())

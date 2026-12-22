@@ -72,7 +72,7 @@ The native host file also accepts these top-level fields.
 | `personReviewAvailable` | `true` | Whether the host can present person reviews |
 | `shellStagingDirectory` | System temporary directory | Existing absolute staging path outside all admitted roots |
 | `shellNetwork` | `"blanket"` | Select the proxy's blanket or intercept mode |
-| `deferMcpTools` | Auto | Use `mcp_search` if direct MCP definitions, built-in tool schemas, and the system prompt together exceed a quarter of the configured context window. The estimate uses three bytes per token and a 32,768-token window when unset. `true` forces search and `false` forces direct exposure. |
+| `deferMcpTools` | Auto | Use `mcp_search` if direct MCP definitions, initial built-in tool schemas, and the system prompt together exceed a quarter of the configured context window. This initial estimate excludes the on-demand `shell_output` schema. It uses three bytes per token and a 32,768-token window when unset. `true` forces search and `false` forces direct exposure. |
 | `maxRunProviderRequests` | 512 | HTTP request cap shared by all Argentic activations in one run |
 
 ## Providers
@@ -1198,12 +1198,18 @@ short summary inputs use one preview for the whole result. The artifact
 holds the screened capture, including any gap markers. A `completionCheck`
 keeps its separate prefix and combined-output rules.
 
-When a shell result is first shortened, the harness exposes an opaque
-`output_id` for `shell_output`. An initial preview reuses the existing
-artifact. A complete result costs no extra storage until compaction first
-shortens or replaces it. At that point the loop saves its screened text in
-memory under the same byte budget. If storage fails, the result reports the
-loss. A process capture that already lost bytes sets `capture_limited` to
+When a shell result is first shortened and its capture is available,
+the harness exposes an opaque `output_id`. It advertises `shell_output`
+starting with the same model request that delivers the first usable ID,
+including after a history reduction or on a retry. The schema then counts
+toward that work's request budget. A complete inline result, a failed
+reservation or an ID in restored history cannot activate the tool.
+
+An initial preview reuses the existing artifact. A complete result costs
+no extra storage until compaction first shortens or replaces it. At that
+point the loop saves its screened text in memory under the same byte
+budget. If storage fails, the result reports the loss. A process capture
+that already lost bytes sets `capture_limited` to
 `true`. Those bytes cannot be recovered.
 
 Call `shell_output` with that ID and a `stream` of `stdout`, `stderr` or

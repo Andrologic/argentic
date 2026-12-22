@@ -97,10 +97,17 @@ impl Instance<'_> {
             .iter()
             .map(|s| s.message.len() + s.reference.as_ref().map_or(0, String::len) + 32)
             .sum();
-        let fixed_bytes = tool_bytes.saturating_add(steer_bytes);
-        let estimate =
-            |messages: &[Message]| estimated_input_tokens(history_bytes(messages), fixed_bytes);
-        let before = estimate(&work.messages);
+        // A preview, summary or omission may issue this work's first
+        // shell output ID. Charge its schema from that change onward.
+        let fixed = |instance: &Self| {
+            tool_bytes
+                .saturating_add(steer_bytes)
+                .saturating_add(instance.shell_outputs.schema_bytes())
+        };
+        let estimate = |instance: &Self, messages: &[Message]| {
+            estimated_input_tokens(history_bytes(messages), fixed(instance))
+        };
+        let before = estimate(self, &work.messages);
         // Keep room for generation without compacting every turn just because
         // the configured output ceiling is large relative to the window.
         let mut threshold = window.map_or(usize::MAX, |window| {
@@ -136,7 +143,7 @@ impl Instance<'_> {
         let preview_fits = before > threshold
             && estimated_input_tokens(
                 preview::bytes(&work.messages, &ranges, preview::DEFAULT),
-                fixed_bytes,
+                fixed(self),
             ) <= threshold;
         let mut truncated = if preview_fits {
             preview::apply(
@@ -151,7 +158,7 @@ impl Instance<'_> {
         };
         let mut summarized = 0;
         let mut dropped = 0;
-        let mut next_input = estimate(&work.messages);
+        let mut next_input = estimate(self, &work.messages);
         let mut candidates: Vec<_> = ranges
             .into_iter()
             .filter(|range| {
@@ -227,7 +234,7 @@ impl Instance<'_> {
                     later.end -= removed;
                 }
             }
-            next_input = estimate(&work.messages);
+            next_input = estimate(self, &work.messages);
         }
         let spend_fit = self
             .budget()?
@@ -245,7 +252,8 @@ impl Instance<'_> {
         } else {
             context_fit
         };
-        if next_input as u64 > target {
+        while next_input as u64 > target {
+            let fixed_bytes = fixed(self);
             let mut eligible = older_ranges(
                 &work.messages,
                 self.protected_prefix,
@@ -297,7 +305,7 @@ impl Instance<'_> {
                 shifted += removed - 1;
                 dropped += removed;
             }
-            if estimate(&work.messages) as u64 > target {
+            if estimate(self, &work.messages) as u64 > target {
                 if dropped > 0 {
                     eligible = older_ranges(
                         &work.messages,
@@ -310,12 +318,18 @@ impl Instance<'_> {
                 truncated += preview::fit(
                     &mut work.messages,
                     &eligible,
-                    fixed_bytes,
+                    fixed(self),
                     target,
                     &mut self.shell_outputs,
                     &self.output,
                 );
             }
+            // Only the first usable ID can change the catalogue. In that
+            // case recheck the fit once without requesting another summary.
+            if fixed(self) == fixed_bytes {
+                break;
+            }
+            next_input = estimate(self, &work.messages);
         }
         self.history_end = work.messages.len();
         if let (Some(index), Some(bytes)) = (self.pending_read_exchange, pending_bytes) {
@@ -329,7 +343,7 @@ impl Instance<'_> {
                     Event::Compaction {
                         turn,
                         before_tokens: before,
-                        after_tokens: estimate(&work.messages),
+                        after_tokens: estimate(self, &work.messages),
                         truncated_tool_results: truncated,
                         summarized_messages: summarized,
                         dropped_messages: dropped,
@@ -338,7 +352,7 @@ impl Instance<'_> {
                 )
                 .await?;
         }
-        if estimate(&work.messages) as u64 > spend_fit {
+        if estimate(self, &work.messages) as u64 > spend_fit {
             return Err(Failure::TokenLimit);
         }
         // The summary request cannot deliver steering. Collect arrivals from

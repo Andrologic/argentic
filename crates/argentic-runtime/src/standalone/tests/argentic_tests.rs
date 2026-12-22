@@ -5583,19 +5583,19 @@ async fn additional_directory_is_indexed_and_enforces_read_rules() {
 #[cfg(unix)]
 #[tokio::test]
 async fn agent_mcp_stops_discovery_when_the_combined_catalogue_is_too_large() {
-    agent_mcp_large_catalogue(550_000, false, None, false).await;
+    agent_mcp_large_catalogue(550_000, false, None, false, None).await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn agent_mcp_uses_a_large_admitted_catalogue_across_turns() {
-    agent_mcp_large_catalogue(300_000, true, Some(false), false).await;
+    agent_mcp_large_catalogue(300_000, true, Some(false), false, None).await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn agent_mcp_defers_a_large_admitted_catalogue_until_search() {
-    agent_mcp_large_catalogue(300_000, true, Some(true), true).await;
+    agent_mcp_large_catalogue(300_000, true, Some(true), true, None).await;
 }
 
 #[cfg(unix)]
@@ -5603,7 +5603,20 @@ async fn agent_mcp_defers_a_large_admitted_catalogue_until_search() {
 async fn agent_mcp_automatically_defers_when_builtin_tools_and_prompt_fill_small_window() {
     // Three 1,400-byte descriptions fit in a quarter of an 8k window
     // on their own. The built-in tools and host prompt push it over.
-    agent_mcp_large_catalogue(1_400, true, None, true).await;
+    agent_mcp_large_catalogue(1_400, true, None, true, None).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unused_shell_output_keeps_the_direct_mcp_catalogue_near_the_threshold() {
+    if !completion::shell_available() {
+        return;
+    }
+    // At 24k, three 2,950-byte descriptions fit with the workspace tools
+    // and plan. Charging the unused shell_output schema would defer them.
+    for (size, deferred) in [(2_950, false), (3_100, true)] {
+        agent_mcp_large_catalogue(size, true, None, deferred, Some(24_576)).await;
+    }
 }
 
 #[cfg(unix)]
@@ -5682,6 +5695,7 @@ async fn agent_mcp_large_catalogue(
     fits: bool,
     defer_setting: Option<bool>,
     deferred: bool,
+    shell_window: Option<u32>,
 ) {
     use axum::response::IntoResponse;
     use std::sync::Mutex;
@@ -5723,7 +5737,12 @@ async fn agent_mcp_large_catalogue(
     });
     doc["agents"]["worker"]["planFirst"] = json!("auto");
     doc["agents"]["worker"]["mcpServers"] = json!(["first", "second", "third"]);
-    doc["agents"]["worker"]["permissions"] = json!({"preset":"read-only","rules":[
+    let preset = if shell_window.is_some() {
+        "workspace"
+    } else {
+        "read-only"
+    };
+    doc["agents"]["worker"]["permissions"] = json!({"preset":preset,"rules":[
         {"action":"mcp","match":"*/check","effect":"allow"}
     ]});
     let f = Fixture::new(&doc.to_string());
@@ -5731,7 +5750,7 @@ async fn agent_mcp_large_catalogue(
     if let Some(defer) = defer_setting {
         provider["deferMcpTools"] = json!(defer);
     } else {
-        provider["providers"]["local"]["contextWindowTokens"] = json!(8192);
+        provider["providers"]["local"]["contextWindowTokens"] = json!(shell_window.unwrap_or(8192));
     }
     let mut host = open(&f, false)
         .await
@@ -5763,6 +5782,10 @@ async fn agent_mcp_large_catalogue(
     if fits {
         let equipped = chat.next().await;
         bytes.push(measure(&equipped));
+        if shell_window.is_some() {
+            assert!(has_tool(&equipped, "shell"));
+            assert!(!has_tool(&equipped, "shell_output"));
+        }
         let callable = if deferred {
             assert!(has_tool(&equipped, "mcp_search"));
             assert!(!has_tool(&equipped, "mcp__second__check"));

@@ -53,6 +53,9 @@ struct TurnTools<'a> {
     base: Cow<'a, [ToolDefinition]>,
     dynamic: bool,
     ready: bool,
+    shell_output: bool,
+    // Both cached sizes exclude shell_output. Compaction can make the
+    // schema necessary after extension discovery, even during a retry.
     base_bytes: usize,
     revision: Option<u64>,
     active: Vec<ToolDefinition>,
@@ -65,9 +68,6 @@ pub(super) fn base_tools(
     delegation: bool,
 ) -> Cow<'_, [ToolDefinition]> {
     let mut base = Cow::Borrowed(registry.tool_definitions());
-    if registry.shell_enabled() {
-        base.to_mut().push(shell_output::definition());
-    }
     if mode != PlanMode::Off {
         base.to_mut().push(plan::definition());
     }
@@ -84,6 +84,7 @@ impl<'a> TurnTools<'a> {
         Self {
             base,
             base_bytes,
+            shell_output: false,
             revision: None,
             active: Vec::new(),
             active_bytes: 0,
@@ -94,10 +95,7 @@ impl<'a> TurnTools<'a> {
         }
     }
 
-    async fn prepare(
-        &mut self,
-        instance: &Instance<'_>,
-    ) -> Result<(&[ToolDefinition], usize), Failure> {
+    async fn prepare(&mut self, instance: &Instance<'_>) -> Result<usize, Failure> {
         let registry = &instance.harness.registry;
         if !instance.plan_locked && !self.ready {
             registry
@@ -126,10 +124,30 @@ impl<'a> TurnTools<'a> {
                 self.revision = revision;
             }
             if !self.active.is_empty() {
-                return Ok((&self.active, self.active_bytes));
+                return Ok(self.active_bytes);
             }
         }
-        Ok((&self.base, self.base_bytes))
+        Ok(self.base_bytes)
+    }
+
+    fn definitions(&self) -> &[ToolDefinition] {
+        if self.active.is_empty() {
+            &self.base
+        } else {
+            &self.active
+        }
+    }
+
+    fn enable_shell_output(&mut self) {
+        if !self.shell_output {
+            let tool = shell_output::definition();
+            if !self.active.is_empty() {
+                // Keep the order identical when the extension revision changes.
+                self.active.insert(self.base.len(), tool.clone());
+            }
+            self.base.to_mut().push(tool);
+            self.shell_output = true;
+        }
     }
 }
 
@@ -152,7 +170,6 @@ impl Instance<'_> {
             if turn == 1 {
                 self.prune_start_history(work).await?;
             }
-            let (definitions, tool_bytes) = tools.prepare(self).await?;
             if !budget_reminded
                 && turn > 1
                 && work.submission_required
@@ -165,8 +182,9 @@ impl Instance<'_> {
                 self.remind(work, SUBMISSION_BUDGET_PROMPT);
             }
             let mut response = self
-                .request_turn(turn, work, (definitions, tool_bytes), remaining, max_output)
+                .request_turn(turn, work, &mut tools, remaining, max_output)
                 .await?;
+            let definitions = tools.definitions();
             let mut finish = response.finish;
             if finish == Finish::Length {
                 if truncated == MAX_LENGTH_RETRIES || !self.can_continue(turn)? {
@@ -335,11 +353,11 @@ impl Instance<'_> {
         &mut self,
         turn: u32,
         work: &mut Work,
-        tools: (&[ToolDefinition], usize),
+        tools: &mut TurnTools<'_>,
         remaining: Option<u64>,
         max_output: u32,
     ) -> Result<Response, Failure> {
-        let (definitions, tool_bytes) = tools;
+        let tool_bytes = tools.prepare(self).await?;
         if matches!(self.request_kind, super::RequestKind::Turn) {
             self.guidance_context = self
                 .harness
@@ -390,8 +408,19 @@ impl Instance<'_> {
                 }
                 self.response_text_start = Some(self.text.len());
                 attempt.requested_output = 0;
+                let extra = self.shell_outputs.schema_bytes();
+                if extra > 0 {
+                    tools.enable_shell_output();
+                }
                 let response = self
-                    .request(turn, work, definitions, tool_bytes, remaining, &mut attempt)
+                    .request(
+                        turn,
+                        work,
+                        tools.definitions(),
+                        tool_bytes.saturating_add(extra),
+                        remaining,
+                        &mut attempt,
+                    )
                     .await;
                 self.persist_steer(&mut work.messages);
                 let lower = match &response {

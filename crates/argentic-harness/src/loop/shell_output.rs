@@ -61,6 +61,9 @@ struct Query {
 pub(super) struct ShellOutputs {
     random: RandomState,
     captures: Vec<Capture>,
+    // This work has issued at least one usable ID. Restored history, a
+    // complete inline result or a failed reservation cannot enable the tool.
+    available: bool,
 }
 
 struct Capture {
@@ -130,6 +133,16 @@ impl Capture {
 }
 
 impl ShellOutputs {
+    pub(super) fn schema_bytes(&self) -> usize {
+        static BYTES: std::sync::LazyLock<usize> =
+            std::sync::LazyLock::new(|| definition().estimated_bytes());
+        if self.available {
+            *BYTES
+        } else {
+            0
+        }
+    }
+
     pub(super) fn accept(&mut self, message: usize, page: &mut ModelPage, artifact: Option<usize>) {
         let (offsets, source) = match page.shell_capture.take() {
             None => return,
@@ -148,6 +161,7 @@ impl ShellOutputs {
         let id = format!("{:016x}{index:04x}", self.random.hash_one(index));
         if matches!(source, Source::Artifact { .. }) {
             page.output_id = Some(id.clone());
+            self.available = true;
         }
         self.captures.push(Capture {
             message,
@@ -190,6 +204,7 @@ impl ShellOutputs {
             reply["output_error"] = json!(reason);
         } else {
             reply["output_id"] = json!(entry.id);
+            self.available = true;
         }
     }
 
@@ -251,6 +266,7 @@ impl ShellOutputs {
             for entry in ids.by_ref().take(NOTICE_IDS) {
                 replacement.push(' ');
                 replacement.push_str(&entry.id);
+                self.available = true;
             }
             if ids.next().is_some() {
                 replacement.push_str(MORE);
@@ -267,7 +283,7 @@ impl ShellOutputs {
     // Validate the request without opening the capture. A missing handle or
     // malformed query should not consume another read's share of the batch.
     pub(super) fn can_read(&self, arguments: &str) -> bool {
-        self.resolve(arguments).is_ok()
+        self.available && self.resolve(arguments).is_ok()
     }
 
     fn resolve(&self, arguments: &str) -> Result<(Query, usize), &'static str> {

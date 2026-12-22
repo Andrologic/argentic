@@ -1,6 +1,6 @@
 use super::*;
 
-fn shell_available() -> bool {
+pub(super) fn shell_available() -> bool {
     if let Err(error) = argentic_harness::tools::shell_preflight() {
         assert_ne!(
             std::env::var("ARGENTIC_REQUIRE_BWRAP").as_deref(),

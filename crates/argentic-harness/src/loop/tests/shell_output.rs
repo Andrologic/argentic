@@ -4,7 +4,7 @@ use crate::r#loop::shell_output::ShellOutputs;
 const HEADER: &str = "Exit status: 9\n";
 
 #[test]
-fn shell_output_schema_is_charged_only_with_shell() {
+fn shell_output_schema_costs_nothing_before_a_usable_id() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let policy = Policy::compile(&root, None, Some(Preset::Workspace), None, &[]).unwrap();
@@ -18,9 +18,16 @@ fn shell_output_schema_is_charged_only_with_shell() {
     );
     let registry = registry.with_shell();
     let native = compaction::tool_bytes(registry.tool_definitions());
-    let added = base(&registry) - native;
-    let tools = turn::base_tools(&registry, PlanMode::Off, false);
-    let tool = tools.iter().find(|t| t.name == "shell_output").unwrap();
+    assert_eq!(base(&registry), native);
+    let output = ToolOutput::for_work(None);
+    let mut store = ShellOutputs::default();
+    let mut page = output.shell_page(HEADER, &"a".repeat(75_000), "");
+    let _capture = output.accept(&mut page.page).unwrap().unwrap();
+    assert_eq!(store.schema_bytes(), 0);
+    store.accept(0, &mut page, Some(0));
+    assert!(page.output_id.is_some());
+    let added = store.schema_bytes();
+    let tool = crate::r#loop::shell_output::definition();
     assert_eq!(added, tool.estimated_bytes());
     // Same compact JSON wrappers as the provider adapters, including the
     // separator in an existing array of tools.
@@ -33,7 +40,7 @@ fn shell_output_schema_is_charged_only_with_shell() {
     let messages =
         json!({"name":tool.name,"description":tool.description,"input_schema":tool.parameters});
     eprintln!("shell_output: {} parameters, {native} -> {} estimated bytes (+{added}), Chat +{}, Responses +{}, Messages +{}",
-        tool.parameters.to_string().len(), base(&registry),
+        tool.parameters.to_string().len(), native + added,
         chat.to_string().len()+1, responses.to_string().len()+1, messages.to_string().len()+1);
 }
 
@@ -45,6 +52,7 @@ fn short_shell_output_keeps_the_wire_format() {
         let mut page = output.shell_page(HEADER, &stdout, "err");
         assert!(output.accept(&mut page.page).unwrap().is_none());
         store.accept(index, &mut page, None);
+        assert_eq!(store.schema_bytes(), 0);
         let mut original = format!(
             r#"{{"text":{},"next_cursor":null"#,
             json!(format!("{HEADER}stdout:\n{stdout}\nstderr:\nerr"))

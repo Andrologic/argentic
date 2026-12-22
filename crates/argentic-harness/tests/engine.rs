@@ -380,14 +380,14 @@ async fn live_ask_waits_for_parallel_reads_then_requests_approval() {
     assert!(events[1].starts_with("ordinary "));
 }
 
-#[tokio::test]
-async fn dynamic_tool_definitions_are_reused_until_the_catalogue_changes() {
+mod catalogue {
+    use super::*;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
     #[derive(Default)]
-    struct Catalogue {
+    pub(super) struct Catalogue {
         revision: AtomicU64,
-        listings: AtomicUsize,
+        pub(super) listings: AtomicUsize,
     }
 
     #[async_trait]
@@ -423,11 +423,16 @@ async fn dynamic_tool_definitions_are_reused_until_the_catalogue_changes() {
             })
         }
     }
+}
+
+#[tokio::test]
+async fn dynamic_tool_definitions_are_reused_until_the_catalogue_changes() {
+    use std::sync::atomic::Ordering;
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let policy = ReadPolicy::compile(&root, None, Some(Preset::ReadOnly), None, &[]).unwrap();
-    let catalogue = Arc::new(Catalogue::default());
+    let catalogue = Arc::new(catalogue::Catalogue::default());
     let registry = Registry::new(&[root], policy, json!(true))
         .unwrap()
         .with_extensions(Vec::new(), catalogue.clone())
