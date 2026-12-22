@@ -5,7 +5,7 @@ import json
 
 # Only report fixed categories. Never persist arbitrary tool names from model output.
 BENCH_TOOLS = frozenset(("read", "list", "glob", "grep", "write", "edit", "apply_patch",
-                         "shell", "agsdl_submit_result"))
+                         "shell", "shell_output", "agsdl_submit_result"))
 BENCH_FIELDS = {
     "grep": ("cursor", "next_cursor", "offset", "include", "glob"),
     "edit": ("old_text", "new_text", "old_string", "new_string", "oldString", "newString"),
@@ -23,6 +23,8 @@ def request_metrics(request):
               "request_bytes", "started_ms", "headers_ms", "first_data_ms", "elapsed_ms",
               "output_limit_exceeded", "unmetered_output")
     metrics = {key: request[key] for key in fields if key in request}
+    if type(request.get("shell_output_offered")) is bool:
+        metrics["shell_output_offered"] = request["shell_output_offered"]
     if "provider_error" in request:
         metrics["provider_error"] = bool(request["provider_error"])
     if request.get("tool_choice") == {"type": "function", "function": {"name": "agsdl_submit_result"}}:

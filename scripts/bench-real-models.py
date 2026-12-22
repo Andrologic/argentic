@@ -162,6 +162,19 @@ def request_shape(request):
     }
 
 
+def offers_shell_output(request):
+    """Look only at the tools sent to the provider, never at the conversation."""
+    tools = request.get("tools")
+    if not isinstance(tools, list):
+        return False
+    for tool in tools:
+        if isinstance(tool, dict):
+            definition = tool.get("function", tool)
+            if isinstance(definition, dict) and definition.get("name") == "shell_output":
+                return True
+    return False
+
+
 def output_cap(request, ceiling):
     limits = request_shape(request)["output_limits"]
     if any(type(value) is not int or value < 1 for value in limits.values()):
@@ -372,6 +385,7 @@ class Gateway(BaseHTTPRequestHandler):
             turn_config = {"path": path, "client_path": self.path, "output_cap": cap,
                            "relay_mode": mode, "request_shape": request_shape(request),
                            "tool_choice": request.get("tool_choice"),
+                           "shell_output_offered": offers_shell_output(request),
                            "effort": request.get("reasoning_effort") or (request.get("reasoning") or {}).get("effort")}
             if mode != "passthrough":
                 turn_config["client_request_shape"] = client_shape
@@ -1439,6 +1453,16 @@ def check_campaign_summary():
             "tool_choice": {"type": "function", "function": {"name": "agsdl_submit_result"}},
         })
         assert sample == {"tool_counts": {"edit": 2, "other": 1}, "named_submission": True}
+        definition = {"name": "shell_output", "description": "omitted"}
+        for tool in ({"type": "function", "function": definition}, {"type": "function", **definition},
+                     {**definition, "input_schema": {}}):
+            assert offers_shell_output({"tools": [tool]})
+        assert not offers_shell_output({"messages": [{"content": "shell_output"}], "tools": [{"name": "shell"}]})
+        assert request_metrics({"shell_output_offered": False}) == {"shell_output_offered": False}
+        assert request_metrics({"shell_output_offered": True, "tool_calls": {
+            0: {"name": "shell_output", "arguments": {"find": "omitted", "output_id": "omitted"}},
+            1: {"name": "shell_output", "arguments": "omitted"},
+        }}) == {"shell_output_offered": True, "tool_counts": {"shell_output": 2}}
         sample = request_metrics({"tool_calls": {
             0: {"name": "grep", "arguments": '{"cursor":"omitted","omitted":42}'},
             1: {"name": "grep", "arguments": {"cursor": "omitted"}},
@@ -2247,6 +2271,7 @@ def check_streaming_host(args, protocol):
                 turn, = row["requests"]
                 assert turn["response_model"] == "served-v1"
                 assert turn["path"] == turn["client_path"] == route and turn["relay_mode"] == "passthrough"
+                assert turn["shell_output_offered"] is False
                 assert turn["tool_calls"]["0"]["arguments"] == arguments
                 if messages:
                     assert turn["finish"] == "tool_use"
