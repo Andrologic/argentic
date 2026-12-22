@@ -356,7 +356,7 @@ vérifie la soumission par fragments, les compteurs d’entrée et de sortie,
 l’arrêt à 129 jetons de sortie pour une limite de 128 et l’arrêt en cas de
 compteur de sortie manquant. Ces essais fonctionnent sans modèle chargé.
 
-En CI, la suite complète Linux ARM64 exécute les vingt vérificateurs avec
+En CI, les suites complètes Linux ARM64 et x86-64 exécutent les vingt vérificateurs avec
 Rust 1.97.1 et pytest 8.4.2, puis contrôle le relais et le binaire avec
 les trois fournisseurs simulés. L’étape échoue si un cas est ignoré ou si
 moins de vingt cas passent. Les exemples des vérificateurs sont préparés
