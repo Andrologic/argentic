@@ -7757,3 +7757,52 @@ async fn stop_joins_the_child_before_recording_physical_end() {
         .is_err());
     close(&host).await;
 }
+
+#[tokio::test]
+async fn host_credentials_reach_only_the_intended_worker_and_reviewer() {
+    use crate::harness::{ArgenticAdapter030, ProviderCredentials030};
+    struct Vault;
+    impl ProviderCredentials030 for Vault {
+        fn credential<'a>(
+            &'a self,
+            model: &'a str,
+            _: &'a url::Url,
+        ) -> futures::future::BoxFuture<'a, Option<zeroize::Zeroizing<String>>> {
+            Box::pin(async move {
+                let key = match model {
+                    "local/gpt-5.5#fixture" => "fixture-worker-key",
+                    "local/reviewer" => "fixture-reviewer-key",
+                    _ => return None,
+                };
+                Some(zeroize::Zeroizing::new(key.to_owned()))
+            })
+        }
+    }
+
+    let mut server = Server::start().await;
+    let (doc, config) = reviewer_fixture(&server);
+    let fixture = Fixture::new(&doc.to_string());
+    let host = open(&fixture, true).await;
+    let mut registry = host.context.harnesses().clone();
+    let adapter = ArgenticAdapter030::with_credentials(
+        serde_json::from_value(config).unwrap(),
+        std::sync::Arc::new(Vault),
+    )
+    .unwrap();
+    registry.register(std::sync::Arc::new(adapter)).unwrap();
+    let host = host.with_harnesses(registry);
+    let run = start(&host).await;
+    let worker = server.next().await;
+    assert!(worker.headers["authorization"] == "Bearer fixture-worker-key");
+    write_memo(worker);
+    let review = server.next().await;
+    assert!(review.headers["authorization"] == "Bearer fixture-reviewer-key");
+    assert!(!review.body.to_string().contains("fixture-worker-key"));
+    send_text(review, r#"{"verdict":"DENY"}"#);
+    let last = server.next().await;
+    assert!(last.headers["authorization"] == "Bearer fixture-worker-key");
+    assert!(!last.body.to_string().contains("fixture-reviewer-key"));
+    submit_done(last);
+    completed(&finish(&host, &run).await);
+    assert!(!fixture.workspace.join("memo.txt").exists());
+}

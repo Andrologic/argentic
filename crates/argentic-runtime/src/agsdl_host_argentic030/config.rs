@@ -14,10 +14,24 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, num::NonZeroU32, path::PathBuf, sync::Arc, time::Duration};
 use url::Url;
+use zeroize::Zeroizing;
+
+/// Trusted host lookup, repeated for each session, reviewer and recovery.
+/// The model includes its provider and optional variant. The URL is the final
+/// protocol endpoint. None refuses the request without any environment fallback.
+pub trait ProviderCredentials030: Send + Sync {
+    fn credential<'a>(
+        &'a self,
+        model: &'a str,
+        endpoint: &'a Url,
+    ) -> futures::future::BoxFuture<'a, Option<Zeroizing<String>>>;
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ArgenticConfig030 {
+    #[serde(skip)]
+    pub(super) credentials: Option<Arc<dyn ProviderCredentials030>>,
     providers: BTreeMap<String, ProviderConfig>,
     pub(super) default_model: Option<String>,
     pub(super) system_prompt: Option<String>,
@@ -165,7 +179,7 @@ impl ProviderConfig {
         }
     }
 
-    fn endpoint(&self) -> Result<Url> {
+    fn endpoint(&self, host_credentials: bool) -> Result<Url> {
         let mut endpoint =
             Url::parse(&self.base_url).map_err(|_| config_error("Invalid provider base URL"))?;
         if !matches!(endpoint.scheme(), "http" | "https")
@@ -179,7 +193,7 @@ impl ProviderConfig {
                 "Expected an HTTP(S) base URL without credentials, query or fragment",
             ));
         }
-        if self.api_key_env.is_some() {
+        if host_credentials || self.api_key_env.is_some() {
             argentic_harness::providers::validate_credential_endpoint(&endpoint)
                 .map_err(|error| config_error(&error.to_string()))?;
         }
@@ -220,7 +234,12 @@ impl ArgenticConfig030 {
             return Err(config_error("Configure at least one Argentic provider"));
         }
         for (id, provider) in &self.providers {
-            provider.endpoint()?;
+            if self.credentials.is_some() && provider.api_key_env.is_some() {
+                return Err(config_error(
+                    "Host credentials cannot be combined with apiKeyEnv",
+                ));
+            }
+            provider.endpoint(self.credentials.is_some())?;
             if provider.prompt_caching == Some(true)
                 && !matches!(provider.protocol, Protocol::AnthropicMessages)
             {
@@ -399,6 +418,13 @@ impl ArgenticConfig030 {
         } else {
             bytes
         };
+        // Preserve existing fingerprints and distinguish authenticated host
+        // sessions from identical configurations that send no credential.
+        let bytes = if self.credentials.is_some() {
+            serde_json::to_vec(&(bytes, "hostCredentials"))?
+        } else {
+            bytes
+        };
         let bytes = match self.defer_mcp_tools {
             Some(true) => serde_json::to_vec(&(bytes, "deferMcpTools"))?,
             Some(false) => serde_json::to_vec(&(bytes, "directMcpTools"))?,
@@ -474,30 +500,38 @@ impl ArgenticConfig030 {
         Ok(settings)
     }
 
-    pub(super) fn provider(
+    pub(super) async fn provider(
         &self,
         model: &ModelName,
         http: HttpClient,
-    ) -> Result<(Arc<dyn Provider>, Option<String>)> {
+    ) -> Result<(Arc<dyn Provider>, Option<Zeroizing<String>>)> {
         let provider = self
             .providers
             .get(model.provider())
             .ok_or_else(|| invalid_model("model"))?;
-        let key = provider
-            .api_key_env
-            .as_ref()
-            .map(|name| {
-                std::env::var(name)
-                    .ok()
-                    .filter(|key| !key.trim().is_empty())
-                    .ok_or_else(|| {
-                        config_error("The configured provider credential is unavailable")
-                    })
-            })
-            .transpose()?;
-        let endpoint = provider.endpoint()?;
+        let endpoint = provider.endpoint(self.credentials.is_some())?;
+        let key = match (&self.credentials, &provider.api_key_env) {
+            (Some(source), None) => {
+                let name = configured_model_name(model);
+                if !provider.models.iter().any(|entry| entry == name.as_ref()) {
+                    return Err(invalid_model("model"));
+                }
+                let full_name = format!("{}/{}", model.provider(), name);
+                source.credential(&full_name, &endpoint).await
+            }
+            (None, Some(name)) => std::env::var(name).ok().map(Zeroizing::new),
+            (None, None) => None,
+            (Some(_), Some(_)) => return Err(config_error("Ambiguous provider credentials")),
+        };
+        if (self.credentials.is_some() || provider.api_key_env.is_some())
+            && key.as_deref().is_none_or(|value| value.trim().is_empty())
+        {
+            return Err(config_error(
+                "The configured provider credential is unavailable",
+            ));
+        }
         let id = model.provider();
-        let credential = key.as_deref();
+        let credential = key.as_deref().map(String::as_str);
         let map_error = |_| config_error("Cannot initialize the configured provider or credential");
         let idle_timeout = provider
             .stream_idle_timeout_ms
@@ -597,6 +631,78 @@ fn validate_responses_limits(settings: &Settings, pointer: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Vault(std::sync::Mutex<Option<String>>);
+
+    impl ProviderCredentials030 for Vault {
+        fn credential<'a>(
+            &'a self,
+            model: &'a str,
+            endpoint: &'a Url,
+        ) -> futures::future::BoxFuture<'a, Option<Zeroizing<String>>> {
+            Box::pin(async move {
+                assert_eq!(model, "local/model#fast");
+                assert_eq!(
+                    endpoint.as_str(),
+                    "https://provider.test/v1/chat/completions"
+                );
+                self.0.lock().unwrap().clone().map(Zeroizing::new)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn host_credentials_are_scoped_refreshed_and_required() {
+        let config: ArgenticConfig030 = serde_json::from_value(json!({"providers":{"local":{
+            "protocol":"chat-completions","baseUrl":"https://provider.test/v1",
+            "models":["model#fast"]
+        }}}))
+        .unwrap();
+        let public = config.fingerprint().unwrap();
+        let vault = Arc::new(Vault(Default::default()));
+        let adapter =
+            super::super::ArgenticAdapter030::with_credentials(config, vault.clone()).unwrap();
+        let config = &adapter.0;
+        let fingerprint = config.fingerprint().unwrap();
+        assert_ne!(public, fingerprint);
+        let http = HttpClient::for_counted_run().unwrap();
+        let model = "local/model#fast".parse().unwrap();
+        for value in [
+            Some("fixture-first"),
+            Some("fixture-renewed"),
+            None,
+            Some(" "),
+        ] {
+            *vault.0.lock().unwrap() = value.map(String::from);
+            let result = config.provider(&model, http.clone()).await;
+            if value.is_some_and(|v| !v.trim().is_empty()) {
+                assert_eq!(result.unwrap().1.as_deref().map(String::as_str), value);
+            } else {
+                assert!(result.is_err());
+            }
+            assert_eq!(config.fingerprint().unwrap(), fingerprint);
+        }
+        let other = "local/model".parse().unwrap();
+        assert!(config.provider(&other, http).await.is_err());
+    }
+
+    #[test]
+    fn host_credentials_reject_mixed_sources_and_insecure_destinations() {
+        for (url, env) in [
+            ("http://provider.test", None),
+            ("https://provider.test", Some("TEST_KEY")),
+        ] {
+            let config = serde_json::from_value(json!({"providers":{"local":{
+                "protocol":"chat-completions","baseUrl":url,"models":["model"],"apiKeyEnv":env
+            }}}))
+            .unwrap();
+            assert!(super::super::ArgenticAdapter030::with_credentials(
+                config,
+                Arc::new(Vault(Default::default()))
+            )
+            .is_err());
+        }
+    }
 
     #[test]
     fn provider_credentials_require_encrypted_or_loopback_transport() {

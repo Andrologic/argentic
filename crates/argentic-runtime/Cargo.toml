@@ -29,6 +29,7 @@ uuid = { version = "1", features = ["v4", "serde"] }
 base64 = "0.22"
 thiserror = "2"
 url = "2"
+zeroize = "1"
 # Maintained successor of the deprecated serde_yaml, kept under its old name.
 serde_yaml = { package = "yaml_serde", version = "0.10.7" }
 # Scan skill front matter with the same tokenizer before deserializing it.

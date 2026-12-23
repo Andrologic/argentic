@@ -262,7 +262,7 @@ pub(crate) async fn restart_checkpoint(
 }
 
 impl RestartCheckpoint {
-    pub(crate) fn restore(
+    pub(crate) async fn restore(
         self,
         executor: &mut dyn crate::harness::AgentExecutor030,
         capture: &StartCapture030,
@@ -283,10 +283,13 @@ impl RestartCheckpoint {
         let model = super::required(frozen, "modelName")?
             .parse()
             .map_err(|_| unavailable())?;
-        let (_, key) = executor.config.provider(&model, executor.http.clone())?;
+        let (_, key) = executor
+            .config
+            .provider(&model, executor.http.clone())
+            .await?;
         let provider = ProviderCredential {
             root: executor.host.root(),
-            value: key.as_deref(),
+            value: key.as_deref().map(String::as_str),
         };
         let (history, budget) = decode_checkpoint(
             &self.raw,

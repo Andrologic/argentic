@@ -41,27 +41,26 @@ impl Host {
         {
             return Ok(None);
         }
-        let prepared = self
-            .engine
-            .prepare_executors030(
+        let prepared = async {
+            let mut executors = self.engine.prepare_executors030(
                 &self.pool,
                 &self.context,
                 &self.tasks,
                 owner,
                 capture,
                 Arc::new(self.policies.clone()),
-            )
-            .and_then(|mut executors| {
-                if let Some(checkpoint) = checkpoint {
-                    let executor = executors
-                        .agents
-                        .get_mut("argentic")
-                        .and_then(Arc::get_mut)
-                        .ok_or_else(unavailable)?;
-                    checkpoint.restore(executor, capture)?;
-                }
-                Ok(executors)
-            });
+            )?;
+            if let Some(checkpoint) = checkpoint {
+                let executor = executors
+                    .agents
+                    .get_mut("argentic")
+                    .and_then(Arc::get_mut)
+                    .ok_or_else(unavailable)?;
+                checkpoint.restore(executor, capture).await?;
+            }
+            Ok::<_, crate::persistence::dto::EngineFailure>(executors)
+        }
+        .await;
         match prepared {
             Ok(executors) => Ok(Some(executors)),
             Err(error) if error.code == "STORAGE" => Err(error),
