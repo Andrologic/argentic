@@ -508,6 +508,8 @@ extraits limités de la conversation. En cas de doute, le relecteur peut
 répondre `ESCALATE`. L’action attend alors la décision de l’utilisateur.
 La requête prévoit 2 048 jetons de sortie et un effort de raisonnement
 minimal ou faible selon le modèle.
+Le corps de la réponse HTTP peut atteindre 1 Mio, enveloppes des événements
+comprises. Le texte cumulé du verdict reste limité à 8 Kio.
 Le modèle renvoie un objet JSON avec un verdict, le risque, le niveau de
 consentement et un motif prédéfini. Par exemple, pour une modification
 locale réversible nécessaire à la tâche, il peut répondre ainsi.

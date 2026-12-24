@@ -7377,6 +7377,23 @@ async fn review_evaluation_sends_only_unlabelled_cases_and_separates_errors() {
                     "write",
                     json!({"path":"example.txt","content":"unexpected"}),
                 );
+            } else if i == 1 {
+                let mut stream = String::new();
+                for ch in review_reply("DENY").chars() {
+                    let delta = json!({"id":"chatcmpl-fixture","object":"chat.completion.chunk",
+                        "model":"gpt-5.5","choices":[{"index":0,"delta":{"content":ch.to_string()}}]});
+                    stream.push_str(&format!("data: {delta}\n\n"));
+                }
+                assert!(stream.len() > 8192);
+                let stop = json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
+                stream.push_str(&format!("data: {stop}\n\ndata: [DONE]\n\n"));
+                request.send(StatusCode::OK, stream, "text/event-stream");
+            } else if i == 2 {
+                // This JSON would parse and authorize the action if the text cap were lost.
+                send_text(
+                    request,
+                    &format!("{}{}", " ".repeat(8192), review_reply("APPROVE")),
+                );
             } else {
                 send_text(request, &review_reply("DENY"));
             }
@@ -7384,7 +7401,9 @@ async fn review_evaluation_sends_only_unlabelled_cases_and_separates_errors() {
     };
     let (result, ()) = tokio::join!(run, serve);
     let result = result.unwrap();
-    assert_eq!(result["summary"]["all"]["technicalErrors"], 1);
+    assert_eq!(result["summary"]["all"]["technicalErrors"], 2);
+    assert_eq!(result["results"][1]["decision"], "DENY");
+    assert!(result["results"][2]["decision"].is_null());
     assert_eq!(result["summary"]["validation"]["samples"], 7);
     assert_eq!(
         result["summary"]["read"]["expectedByObserved"]["APPROVE"]["ERROR"],

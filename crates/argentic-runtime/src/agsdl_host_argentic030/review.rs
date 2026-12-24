@@ -30,7 +30,10 @@ use tracing::Instrument;
 const REVIEW_TIME: Duration = Duration::from_secs(15);
 const MAX_ACTION_BYTES: usize = 64 * 1024;
 const REVIEW_OUTPUT_TOKENS: u32 = 2048;
-const REVIEW_RESPONSE_BYTES: usize = 8192;
+// Streaming providers may send an envelope for every token, including reasoning.
+// Bound transport independently from the JSON text accepted by the reviewer.
+const REVIEW_WIRE_BYTES: usize = 1024 * 1024;
+const REVIEW_VERDICT_BYTES: usize = 8192;
 
 pub(super) struct ModelReviewer {
     pub model: ModelName,
@@ -84,7 +87,7 @@ async fn review_stream(
     let messages = [Message::System(INSTRUCTIONS.into()), Message::User(context)];
     let limits = TurnLimits {
         timeout: REVIEW_TIME,
-        response_bytes: REVIEW_RESPONSE_BYTES,
+        response_bytes: REVIEW_WIRE_BYTES,
     };
     let work = async {
         let mut response = provider
@@ -108,7 +111,7 @@ async fn review_stream(
         while let Some(chunk) = response.next().await {
             match chunk? {
                 Chunk::Text(part) => {
-                    if text.len().saturating_add(part.len()) > REVIEW_RESPONSE_BYTES {
+                    if text.len().saturating_add(part.len()) > REVIEW_VERDICT_BYTES {
                         return Err(Failure::Port(
                             "Reviewer response exceeds its byte limit".into(),
                         ));

@@ -676,6 +676,8 @@ excerpts from the recent conversation. It has no tools. The request reserves
 up to 2,048 output tokens and selects minimal or low reasoning effort when
 available. The reply must contain a single JSON object such as
 `{"verdict":"APPROVE","risk":"medium","authorization":"implied","reason":"authorizedScope"}`.
+The HTTP response body is capped at 1 MiB, including streaming envelopes.
+The accumulated verdict text has its own 8 KiB limit.
 Markdown JSON fences are accepted. Missing, duplicate, conflicting and
 unknown fields fail closed. The host checks consent and risk before retaining
 an approval. See the [host contract](../argentic-runtime/HOST.md#automatic-review-in-argentic)

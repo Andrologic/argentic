@@ -278,6 +278,9 @@ pub async fn evaluate_reviews(
                     )
                 }
                 Err(Failure::Provider(ProviderError::TurnTimeout)) => (None, None, Some("timeout")),
+                Err(Failure::Provider(ProviderError::ResponseTooLarge)) => {
+                    (None, None, Some("wireLimit"))
+                }
                 Err(_) => (None, None, Some("providerOrStream")),
             };
             let decision = assessment.map(Assessment::verdict);
