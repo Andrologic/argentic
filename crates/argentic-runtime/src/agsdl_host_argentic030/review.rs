@@ -54,9 +54,9 @@ pub(super) struct ModelReviewer {
     pub delivered_steer: Mutex<Vec<Value>>,
 }
 
-#[cfg(feature = "dev-support")]
+#[cfg(any(test, feature = "dev-support"))]
 mod evaluation;
-#[cfg(feature = "dev-support")]
+#[cfg(any(test, feature = "dev-support"))]
 pub use evaluation::evaluate_reviews;
 
 fn review_context(

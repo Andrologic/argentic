@@ -7361,12 +7361,15 @@ async fn model_reviewer_uses_the_active_model_in_isolation_and_respects_human_re
     close(&host).await;
 }
 
-#[cfg(feature = "dev-support")]
 #[tokio::test]
 async fn review_evaluation_sends_only_unlabelled_cases_and_separates_errors() {
     let mut server = Server::start().await;
     let host_config = config(&server.base_url, None).to_string();
-    let run = crate::evaluate_reviews(Some(host_config.as_bytes()), "local/gpt-5.5#fixture", 1);
+    let run = crate::agsdl_host_argentic030::evaluate_reviews(
+        Some(host_config.as_bytes()),
+        "local/gpt-5.5#fixture",
+        1,
+    );
     let serve = async {
         for i in 0..28 {
             let request = server.next().await;
