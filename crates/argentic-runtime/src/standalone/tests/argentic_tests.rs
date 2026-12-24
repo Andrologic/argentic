@@ -6698,6 +6698,7 @@ async fn model_review_binds_mcp_delivery_to_the_current_tool_and_policy() {
         (false, "DENY", "none", false),
         (true, "ESCALATE", "none", false),
         (true, "APPROVE", "schema", false),
+        (false, "APPROVE", "schema", false),
         (false, "APPROVE", "person", false),
         (true, "APPROVE", "deny", false),
     ] {
@@ -6758,12 +6759,16 @@ async fn model_review_binds_mcp_delivery_to_the_current_tool_and_policy() {
         assert_eq!(
             peer.calls().len(),
             usize::from(allowed),
-            "{verdict} {change}"
+            "deferred={deferred} {verdict} {change}"
         );
         if change == "schema" {
-            assert!(next.body["messages"]
-                .to_string()
-                .contains("catalogue changed"));
+            let messages = next.body["messages"].to_string();
+            assert!(messages.contains("catalogue changed"));
+            assert!(messages.contains(if deferred {
+                "Search again"
+            } else {
+                "Restart the work"
+            }));
         }
         submit_done(next);
         completed(&finish(&host, &run).await);

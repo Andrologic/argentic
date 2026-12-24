@@ -542,6 +542,12 @@ la provenance de l’accord par destination pour la durée de la commande shell.
 Une exigence humaine ultérieure invalide un accord du modèle. Chaque connexion
 d’un serveur MCP local sous Linux fait l’objet de son propre contrôle.
 
+En revue automatique, après un accord du modèle ou une escalade acceptée
+par une personne, le moteur compare la définition MCP courante à celle
+présentée à l’agent. Si elle a changé ou si le catalogue est indisponible,
+l’appel est bloqué. En mode différé, relancez `mcp_search`. En mode direct,
+redémarrez le travail pour charger le nouveau catalogue.
+
 Trois refus de politique consécutifs ou dix sur le même travail arrêtent
 ce travail avec `REVIEW_DENIAL_LIMIT`. Le compteur est partagé avec les
 délégations synchrones. Une approbation ou une escalade remet la série à

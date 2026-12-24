@@ -1032,11 +1032,19 @@ impl Bridge {
                 "method":"mcp/tool/requestApproval",
                 "params":{"reason":format!("Allow MCP tool {server}/{tool}?"),"server":server,"tool":tool,"arguments":arguments}
             }});
-            // The preparation and delivery callbacks share this owned session.
-            // Only a successful refresh unlocks a selected tool for delivery.
-            let needs_prepare = self.captured_policy.reviewer()
-                == Some(crate::permissions::Reviewer::Model)
-                || selected.is_some()
+            // Direct tools were advertised from the startup catalogue. Bind
+            // automatic review (including escalation) to that definition just
+            // as deferred calls are bound to the latest search result.
+            let direct_stale = AtomicBool::new(false);
+            let reviewed_tool = match selected {
+                None if self.captured_policy.reviewer()
+                    == Some(crate::permissions::Reviewer::Model) =>
+                {
+                    Some((&upstream.tools.get(tool)?.1, &direct_stale))
+                }
+                _ => selected,
+            };
+            let needs_prepare = reviewed_tool.is_some()
                 || session
                     .wire
                     .as_ref()
@@ -1062,7 +1070,7 @@ impl Bridge {
                             return false;
                         }
                         drop(leases);
-                        let ready = match selected {
+                        let ready = match reviewed_tool {
                             Some(selection) => {
                                 self.matches_selection(
                                     upstream,
@@ -1076,7 +1084,7 @@ impl Bridge {
                             None => true,
                         };
                         // The catalogue refresh can itself outlive a policy change.
-                        if ready && selected.is_some() && source == ApprovalSource::Model {
+                        if ready && source == ApprovalSource::Model {
                             let Ok((live, leases)) = current_policy().await else {
                                 return false;
                             };
@@ -1135,6 +1143,11 @@ impl Bridge {
             answer.ok()?;
             if selected.is_some_and(|(_, stale)| stale.load(Ordering::Relaxed)) {
                 return Some(stale_selection());
+            }
+            if direct_stale.load(Ordering::Relaxed) {
+                return Some(mcp_tool_error(
+                    "MCP tool catalogue changed or is unavailable. Restart the work to refresh the catalogue.",
+                ));
             }
             let (_session, reply) = received?;
             return reply;
