@@ -442,7 +442,7 @@ impl ModelReviewer {
                 event["risk"] = json!(assessment.risk);
                 event["authorization"] = json!(assessment.authorization);
                 event["reasonCode"] = json!(assessment.reason);
-                event["missionOrigin"] = json!(self.mission_origin);
+                event["missionOrigin"] = json!(assessment.mission_origin);
             }
             let receipt = self.events.emit(event, cancel).await?;
             let receipt: Value = argentic_core::durable_json::value(&receipt.receipt_json)?;

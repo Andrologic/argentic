@@ -2314,7 +2314,10 @@ membership. The model judges semantic coverage. Workflow prompts, delegated
 messages, references, steering and history cannot supply that quote.
 The host never logs the returned quote. A `reviewerDecision` records
 `modelVerdict`, `risk`, `authorization`, `missionOrigin`, the effective
-`verdict` and `reasonCode` for valid assessments. `criticalRisk` is host-only.
+`verdict` and `reasonCode` for valid assessments. `missionOrigin` matches the
+origin used for the assessment. A mission masked by credential screening
+has origin `reference` and cannot provide explicit consent for high risk.
+`criticalRisk` is host-only.
 At the denial limit, `denialLimitReached` is true on the triggering decision.
 
 Only agent tool requests with effect `ask` go to review. This includes file

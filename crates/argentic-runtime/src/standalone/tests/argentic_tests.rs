@@ -7425,17 +7425,25 @@ async fn review_evaluation_sends_only_unlabelled_cases_and_separates_errors() {
 #[tokio::test]
 async fn review_high_risk_needs_evidence_in_the_direct_host_request() {
     let prompt = "Replace memo.txt with approved, discarding its old contents";
-    for (quote, permitted) in [(prompt, true), ("a different request", false)] {
+    // Use Cargo's package description as a synthetic provider credential.
+    const KEY_ENV: &str = "CARGO_PKG_DESCRIPTION";
+    let screened = format!("{prompt} {}", std::env::var(KEY_ENV).unwrap());
+    for (mission, quote, origin, permitted) in [
+        (prompt, prompt, "hostRequest", true),
+        (prompt, "a different request", "hostRequest", false),
+        (screened.as_str(), "[redacted]", "reference", false),
+    ] {
         let mut server = Server::start().await;
         let (doc, mut cfg) = reviewer_fixture(&server);
         cfg["personReviewAvailable"] = json!(false);
+        cfg["providers"]["local"]["apiKeyEnv"] = json!(KEY_ENV);
         let f = Fixture::new(&doc.to_string());
         let host = open(&f, true)
             .await
             .with_argentic(serde_json::from_value(cfg).unwrap())
             .unwrap();
         let mut request = entry().unwrap();
-        request.message_json = json!({"prompt":prompt}).to_string();
+        request.message_json = json!({"prompt":mission}).to_string();
         let run = host
             .start_with_harnesses("start".into(), Some(request), &opt_in())
             .await
@@ -7444,7 +7452,10 @@ async fn review_high_risk_needs_evidence_in_the_direct_host_request() {
         let review = server.next().await;
         let context: Value =
             serde_json::from_str(review.body["messages"][1]["content"].as_str().unwrap()).unwrap();
-        assert_eq!(context["missionOrigin"], "hostRequest");
+        assert_eq!(context["missionOrigin"], origin);
+        if origin == "reference" {
+            assert_eq!(context["activeMission"], "[redacted]");
+        }
         send_text(
             review,
             &json!({"verdict":"APPROVE","reason":"authorizedScope",
@@ -7454,6 +7465,15 @@ async fn review_high_risk_needs_evidence_in_the_direct_host_request() {
         submit_done(server.next().await);
         completed(&finish(&host, &run).await);
         assert_eq!(f.workspace.join("memo.txt").exists(), permitted);
+        let recorded: String = sqlx::query_scalar(
+            "SELECT (ticket_json -> 'input' ->> 'eventJson') ->> '$.event.missionOrigin'
+             FROM engine_flow030_work_events WHERE decision_json IS NOT NULL
+             AND (ticket_json -> 'input' ->> 'eventJson') ->> '$.event.kind' = 'reviewerDecision'",
+        )
+        .fetch_one(&host.pool)
+        .await
+        .unwrap();
+        assert_eq!(recorded, origin);
         close(&host).await;
     }
 }

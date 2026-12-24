@@ -123,6 +123,7 @@ struct Response {
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Assessment {
     pub model_verdict: Verdict,
+    pub mission_origin: Origin,
     pub risk: Risk,
     pub authorization: Authorization,
     pub reason: Reason,
@@ -179,6 +180,7 @@ pub(super) fn assess(text: &str, origin: Origin, mission: &str) -> Option<Assess
     };
     Some(Assessment {
         model_verdict: verdict,
+        mission_origin: origin,
         risk,
         authorization,
         reason,
