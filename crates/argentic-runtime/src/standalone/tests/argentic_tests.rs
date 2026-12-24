@@ -5385,9 +5385,12 @@ async fn shell_executes_and_stop_reaps_the_namespace_before_physical_end() {
     close(&host).await;
 }
 
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "aarch64", target_arch = "x86_64")
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ),
+    all(target_os = "macos", target_arch = "aarch64")
 ))]
 mod shell_network_interactions {
     use super::*;
@@ -5438,41 +5441,105 @@ mod shell_network_interactions {
     }
 
     #[tokio::test]
-    async fn proxy_network_ask_bypasses_the_model_reviewer() {
-        let mut server = Server::start().await;
-        let (_f, host, run) = fixture(&server, false).await;
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let scope = scope(&run);
-        let request = server.next().await;
-        assert!(has_tool(&request, "shell"));
-        curl(request, &listener);
-        let ask = tokio::select! {
-            ask = pending_ask(&host, &scope) => ask,
-            request = server.next() => panic!("Unexpected provider request: {}", request.body),
-            _ = listener.accept() => panic!("Proxy connected before person approval"),
-        };
-        let facts: Value = serde_json::from_str(ask.flow_json.as_deref().unwrap()).unwrap();
-        assert_eq!(facts["content"]["kind"], "actionApproval");
-        assert_eq!(facts["content"]["title"], "Connect to 127.0.0.1");
-        host.submit_person(HumanSubmission {
-            answer_id: None,
-            scope,
-            request_id: ask.id,
-            expected_revision: ask.revision,
-            answer: api::HumanAnswer030::Decision {
-                decision: "no".into(),
-                comment: String::new(),
-            },
-        })
-        .await
-        .unwrap();
-        let next = tokio::select! {
-            request = server.next() => request,
-            _ = listener.accept() => panic!("Proxy connected after person denial"),
-        };
-        assert_eq!(next.body["model"], "gpt-5.5");
-        assert!(next.body["messages"].to_string().contains("403"));
-        let decisions: i64 = sqlx::query_scalar(
+    async fn proxy_network_ask_respects_model_and_live_policy() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for (verdict, require_person) in [("APPROVE", false), ("DENY", false), ("APPROVE", true)] {
+            let mut server = Server::start().await;
+            let (_f, host, run) = fixture(&server, false).await;
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            curl(server.next().await, &listener);
+            let review = tokio::select! {
+                request = server.next() => request,
+                _ = listener.accept() => panic!("Connection before review"),
+            };
+            assert_eq!(review.body["model"], "reviewer", "{}", review.body);
+            let context: Value =
+                serde_json::from_str(review.body["messages"][1]["content"].as_str().unwrap())
+                    .unwrap();
+            let params = &context["action"]["nativeRequest"]["params"];
+            assert_eq!(
+                params["actions"],
+                json!([{"action":"network","host":"127.0.0.1"}])
+            );
+            assert!(params["reviewArguments"].as_str().unwrap().contains("curl"));
+            if require_person {
+                host.policies.0.write().await.policy.permissions =
+                    serde_json::from_value(json!({"preset":"full","reviewer":"person"})).unwrap();
+            }
+            send_text(review, &json!({"verdict":verdict}).to_string());
+            let next = tokio::select! {
+                request = server.next() => request,
+                connection = listener.accept() => {
+                    assert!(verdict == "APPROVE" && !require_person);
+                    let (mut socket, _) = connection.unwrap();
+                    let mut buf = [0; 1024];
+                    assert!(socket.read(&mut buf).await.unwrap() > 0);
+                    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nreviewed").await.unwrap();
+                    server.next().await
+                }
+            };
+            let expected = if verdict == "APPROVE" && !require_person {
+                "reviewed"
+            } else {
+                "403"
+            };
+            assert!(
+                next.body["messages"].to_string().contains(expected),
+                "{}",
+                next.body
+            );
+            submit_done(next);
+            completed(&finish(&host, &run).await);
+            close(&host).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_network_escalation_waits_for_a_person() {
+        for require_person in [false, true] {
+            let mut server = Server::start().await;
+            let (_f, host, run) = fixture(&server, false).await;
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let scope = scope(&run);
+            let request = server.next().await;
+            assert!(has_tool(&request, "shell"));
+            if require_person {
+                host.policies.0.write().await.policy.permissions =
+                    serde_json::from_value(json!({"preset":"full","reviewer":"person"})).unwrap();
+            }
+            curl(request, &listener);
+            if !require_person {
+                let review = server.next().await;
+                assert_eq!(review.body["model"], "reviewer");
+                send_text(review, r#"{"verdict":"ESCALATE"}"#);
+            }
+            let ask = tokio::select! {
+                ask = pending_ask(&host, &scope) => ask,
+                request = server.next() => panic!("Unexpected provider request: {}", request.body),
+                _ = listener.accept() => panic!("Proxy connected before person approval"),
+            };
+            let facts: Value = serde_json::from_str(ask.flow_json.as_deref().unwrap()).unwrap();
+            assert_eq!(facts["content"]["kind"], "actionApproval");
+            assert_eq!(facts["content"]["title"], "Connect to 127.0.0.1");
+            host.submit_person(HumanSubmission {
+                answer_id: None,
+                scope,
+                request_id: ask.id,
+                expected_revision: ask.revision,
+                answer: api::HumanAnswer030::Decision {
+                    decision: "no".into(),
+                    comment: String::new(),
+                },
+            })
+            .await
+            .unwrap();
+            let next = tokio::select! {
+                request = server.next() => request,
+                _ = listener.accept() => panic!("Proxy connected after person denial"),
+            };
+            assert_eq!(next.body["model"], "gpt-5.5");
+            assert!(next.body["messages"].to_string().contains("403"));
+            let decisions: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM engine_flow030_work_events
              WHERE decision_json IS NOT NULL
                AND (ticket_json -> 'input' ->> 'eventJson') ->> '$.event.kind' = 'reviewerDecision'",
@@ -5480,10 +5547,11 @@ mod shell_network_interactions {
         .fetch_one(&host.pool)
         .await
         .unwrap();
-        assert_eq!(decisions, 0);
-        submit_done(next);
-        completed(&finish(&host, &run).await);
-        close(&host).await;
+            assert_eq!(decisions, i64::from(!require_person));
+            submit_done(next);
+            completed(&finish(&host, &run).await);
+            close(&host).await;
+        }
     }
 
     #[tokio::test]

@@ -16,7 +16,17 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc,
 };
+use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
+
+// Proxy tasks cannot write to the work journal. Only send a destination
+// and its originating tool call to the owning agent for review.
+pub(super) struct NetworkReview {
+    call: ToolCall,
+    host: String,
+    cancel: CancellationToken,
+    reply: oneshot::Sender<Result<Option<ApprovalSource>, String>>,
+}
 
 pub(super) struct ToolApprovals {
     pub approvals: Option<Arc<dyn CommandApprovals030>>,
@@ -26,6 +36,7 @@ pub(super) struct ToolApprovals {
     pub sequence: AtomicU64,
     pub credential: Option<String>,
     pub model: bool,
+    pub network: mpsc::Sender<NetworkReview>,
 }
 
 fn file_request(path: &Path, write: bool) -> Result<(String, ActionRequest), String> {
@@ -49,6 +60,115 @@ fn dispatch_policy(mut lease: ActionPolicyLease) -> EngineResult<DispatchPolicy>
 }
 
 impl ToolApprovals {
+    pub(super) async fn serve_network(
+        &self,
+        mut requests: mpsc::Receiver<NetworkReview>,
+        done: CancellationToken,
+    ) {
+        loop {
+            let request = tokio::select! {
+                biased;
+                _ = done.cancelled() => return,
+                Some(request) = requests.recv() => request,
+            };
+            let result = self
+                .review(
+                    &request.call,
+                    Approval::Network(&request.host),
+                    &request.cancel,
+                )
+                .await;
+            let _ = request.reply.send(result);
+        }
+    }
+
+    async fn review(
+        &self,
+        call: &ToolCall,
+        action: Approval<'_>,
+        cancel: &CancellationToken,
+    ) -> Result<Option<ApprovalSource>, String> {
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
+        let (title, actions) = match action {
+            Approval::Read(path) | Approval::Write(path) => {
+                let (title, action) = file_request(path, matches!(action, Approval::Write(_)))?;
+                (title, vec![action])
+            }
+            Approval::Delegate => {
+                let args: serde_json::Value = serde_json::from_str(&call.arguments)
+                    .map_err(|_| "Invalid delegation arguments")?;
+                let task = args["task"].as_str().ok_or("Missing delegation task")?;
+                (
+                    format!("Delegate read-only task: {task}"),
+                    vec![ActionRequest::Delegate {}],
+                )
+            }
+            Approval::Network(host) => (
+                format!("Connect to {host}"),
+                vec![ActionRequest::Network { host: host.into() }],
+            ),
+            Approval::Shell(command) => {
+                let actions = argentic_harness::policy::subcommands(command)?
+                    .into_iter()
+                    .map(|command| ActionRequest::Shell {
+                        command: command.into(),
+                    })
+                    .collect();
+                (format!("Run shell command: {command}"), actions)
+            }
+        };
+        if self.credential.as_deref().is_some_and(|key| {
+            contains_credential(&title, key) || contains_credential(&call.arguments, key)
+        }) {
+            return Ok(None);
+        }
+        let mut payload = self.payload(call, title, actions);
+        // A live policy can require a person even if the capture chose a model.
+        // Release this lease before review. Delivery always takes a fresh one.
+        let person_required = if self.model {
+            let Some(lease) = self
+                .live_policy
+                .lock_argentic_dispatch(&self.attempt, &payload)
+                .await
+                .map_err(|error| error.code)?
+            else {
+                return Ok(None);
+            };
+            lease.argentic.is_some_and(|(policy, _)| {
+                policy.reviewer() == Some(crate::permissions::Reviewer::Person)
+            })
+        } else {
+            false
+        };
+        let approvals = if person_required {
+            self.person.as_ref()
+        } else {
+            self.approvals.as_ref().or(self.person.as_ref())
+        };
+        let Some(approvals) = approvals else {
+            return Ok(None);
+        };
+        if self.model && !person_required && permits_model_review(&payload["nativeRequest"]) {
+            payload["nativeRequest"]["params"]["reviewArguments"] = json!(call.arguments);
+        }
+        let mut source = None;
+        approvals
+            .answer_argentic(
+                &self.attempt,
+                payload,
+                cancel,
+                Box::new(|granted| {
+                    source = granted;
+                    Box::pin(async { Ok(()) })
+                }),
+            )
+            .await
+            .map_err(|error| error.code)?;
+        Ok(source.filter(|_| !cancel.is_cancelled()))
+    }
+
     pub(super) async fn workspace_policy(
         &self,
         capture: &StartCapture030,
@@ -115,68 +235,22 @@ impl Authorizer for ToolApprovals {
         action: Approval<'_>,
         cancel: &CancellationToken,
     ) -> Result<Option<ApprovalSource>, String> {
-        // Proxy connections run outside the agent task that owns reviewer
-        // journal events. The human broker owns the connection's approval
-        // and can also handle a new live Ask when no reviewer was configured.
-        let approvals = if matches!(action, Approval::Network(_)) {
-            self.person.as_ref()
-        } else {
-            self.approvals.as_ref().or(self.person.as_ref())
-        };
-        let Some(approvals) = approvals else {
-            return Ok(None);
-        };
-        let (title, actions) = match action {
-            Approval::Read(path) | Approval::Write(path) => {
-                let (title, action) = file_request(path, matches!(action, Approval::Write(_)))?;
-                (title, vec![action])
-            }
-            Approval::Delegate => {
-                let args: serde_json::Value = serde_json::from_str(&call.arguments)
-                    .map_err(|_| "Invalid delegation arguments")?;
-                let task = args["task"].as_str().ok_or("Missing delegation task")?;
-                (
-                    format!("Delegate read-only task: {task}"),
-                    vec![ActionRequest::Delegate {}],
-                )
-            }
-            Approval::Network(host) => (
-                format!("Connect to {host}"),
-                vec![ActionRequest::Network { host: host.into() }],
-            ),
-            Approval::Shell(command) => {
-                let actions = argentic_harness::policy::subcommands(command)?
-                    .into_iter()
-                    .map(|command| ActionRequest::Shell {
-                        command: command.into(),
+        if let Approval::Network(host) = action {
+            if self.model {
+                let (reply, result) = oneshot::channel();
+                self.network
+                    .send(NetworkReview {
+                        call: call.clone(),
+                        host: host.into(),
+                        cancel: cancel.clone(),
+                        reply,
                     })
-                    .collect();
-                (format!("Run shell command: {command}"), actions)
+                    .await
+                    .map_err(|_| "Network review stopped")?;
+                return result.await.map_err(|_| "Network review stopped")?;
             }
-        };
-        if self.credential.as_deref().is_some_and(|key| {
-            contains_credential(&title, key) || contains_credential(&call.arguments, key)
-        }) {
-            return Ok(None);
         }
-        let mut payload = self.payload(call, title, actions);
-        if self.model && permits_model_review(&payload["nativeRequest"]) {
-            payload["nativeRequest"]["params"]["reviewArguments"] = json!(call.arguments);
-        }
-        let mut source = None;
-        approvals
-            .answer_argentic(
-                &self.attempt,
-                payload,
-                cancel,
-                Box::new(|granted| {
-                    source = granted;
-                    Box::pin(async { Ok(()) })
-                }),
-            )
-            .await
-            .map_err(|error| error.code)?;
-        Ok(source.filter(|_| !cancel.is_cancelled()))
+        self.review(call, action, cancel).await
     }
 
     async fn revalidate_dispatch(

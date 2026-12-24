@@ -108,6 +108,7 @@ impl PathGlob {
 
 #[derive(Clone, Debug)]
 pub struct Policy {
+    pub(crate) person_required: bool,
     rules: Vec<(Action, Option<Matcher>, Effect)>,
     preset: Option<Preset>,
     outside_read: Option<bool>,
@@ -233,8 +234,15 @@ impl Policy {
             rules,
             preset,
             outside_read,
+            person_required: false,
             directories: Vec::new(),
         })
+    }
+
+    /// Keep a human review requirement when a policy is refreshed during dispatch.
+    pub fn with_person_required(mut self, required: bool) -> Self {
+        self.person_required = required;
+        self
     }
 
     pub fn with_directories(mut self, directories: Vec<(PathBuf, Zone)>) -> Self {

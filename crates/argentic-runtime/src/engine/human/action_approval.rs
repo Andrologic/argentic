@@ -33,7 +33,7 @@ pub(crate) fn permits_model_review(native: &serde_json::Value) -> bool {
                     && actions.iter().all(|action| {
                         matches!(
                             action["action"].as_str(),
-                            Some("read" | "write" | "delegate" | "shell")
+                            Some("read" | "write" | "delegate" | "shell" | "network")
                         )
                     })
             })

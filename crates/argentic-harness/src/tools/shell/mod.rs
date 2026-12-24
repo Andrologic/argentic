@@ -484,6 +484,14 @@ fn recheck_shell(
     command: &str,
     approved_by: Option<ApprovalSource>,
 ) -> Result<(), String> {
+    if approved_by == Some(ApprovalSource::Model)
+        && policy
+            .policy
+            .as_ref()
+            .is_some_and(|layer| layer.person_required)
+    {
+        return Err("Shell requires human approval under the current policy".into());
+    }
     match policy
         .policy
         .as_ref()

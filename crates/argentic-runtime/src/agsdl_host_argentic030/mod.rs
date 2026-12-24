@@ -907,7 +907,9 @@ impl Executor {
                 registry = registry.with_shell_staging_directory(directory.clone());
             }
         }
+        let (network, network_requests) = tokio::sync::mpsc::channel(1);
         let tool_approvals = Arc::new(approval::ToolApprovals {
+            network,
             approvals: approvals.clone(),
             person: person.clone(),
             live_policy: self.approvals.clone(),
@@ -1154,6 +1156,13 @@ impl Executor {
                 steer,
                 work_cancel,
             );
+            let done = CancellationToken::new();
+            let reviews = tool_approvals.serve_network(network_requests, done.clone());
+            let run = async {
+                let _done = done.drop_guard();
+                run.await
+            };
+            let run = async { tokio::join!(run, reviews).0 };
             tokio::pin!(run);
             tokio::select! {
                 biased;

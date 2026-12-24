@@ -39,7 +39,7 @@
     },
     "reviewer.model": {
       "support": "native",
-      "note": "Requires a host-configured reviewer model. Shell, proxy network and MCP asks require a person. Model errors deny the action."
+      "note": "Requires a host-configured reviewer model. MCP asks require a person. Model errors deny the action."
     },
     "directories": {
       "support": "native",

@@ -679,8 +679,7 @@ The Host records `APPROVE`, `DENY` or `ESCALATE` as a `reviewerDecision` work
 event, with a reason for denial or escalation.
 The Host rechecks policy before delivering an approval and records the final
 outcome as a `reviewerAuthorization` event with the same request ID. Provider
-errors, invalid replies and a 15-second deadline yield denial. Shell, proxy
-network and MCP asks require a person.
+errors, invalid replies and a 15-second deadline yield denial. MCP asks require a person.
 
 Model reviews are limited to four requests per agent turn and 32 per work.
 With `maxTotalTokens`, the host reserves prompt and output tokens before a
@@ -919,10 +918,11 @@ close within roughly one refresh interval plus scheduling and policy lookup
 time. Bytes already handed to the socket may still arrive. The proxy resolves
 names on the host and connects to checked IP addresses.
 Private, loopback and link-local addresses need an exact IP grant. Unspecified
-addresses are always blocked. In intercept mode an `ask` requires a person's
-decision. The proxy remembers each answer for that host for the lifetime of
-the invocation while the current policy calls for approval. A current denial
-overrides a remembered approval. The proxy withdraws pending requests when the
+addresses are always blocked. In intercept mode an `ask` goes to the configured
+reviewer. The proxy remembers the decision and its source for that host only
+during the shell invocation. Local MCP connections each require a new decision.
+A current denial overrides any approval. Requiring a person invalidates a
+cached model approval. The proxy withdraws pending requests when the
 client or shell exits.
 Human wait time pauses the shell and proxy machine deadlines.
 
