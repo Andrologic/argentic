@@ -26,7 +26,7 @@ use hyper::{
 use hyper_util::rt::{TokioIo, TokioTimer};
 use std::{
     borrow::Cow,
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     future::Future,
     io::{self, Read},
     net::{IpAddr, SocketAddr},
@@ -312,7 +312,7 @@ struct Egress {
 
 #[derive(Default)]
 struct NetworkApprovals {
-    decisions: HashMap<String, bool>,
+    decisions: HashMap<String, Option<ApprovalSource>>,
     requests: usize,
 }
 
@@ -508,7 +508,7 @@ struct Target {
 struct Dialed {
     stream: TcpStream,
     address: SocketAddr,
-    approved: HashSet<String>,
+    approved: HashMap<String, ApprovalSource>,
 }
 
 impl Target {
@@ -809,8 +809,22 @@ impl Egress {
         live: &[Policy],
         host: &'a str,
         address: Option<SocketAddr>,
-        approved: &HashSet<String>,
+        approved: &HashMap<String, ApprovalSource>,
     ) -> Result<Option<Cow<'a, str>>, Failure> {
+        // The same proofs are checked before dialing, after the handshake
+        // and on each policy refresh of an open tunnel.
+        if approved
+            .values()
+            .any(|source| *source == ApprovalSource::Model)
+            && self
+                .registry
+                .policy
+                .iter()
+                .chain(live)
+                .any(|p| p.person_required)
+        {
+            return Err(DENIED);
+        }
         let effect = self.effect(live, host);
         if effect == Effect::Deny {
             return Err(DENIED);
@@ -835,12 +849,12 @@ impl Egress {
             }
             if restriction == Some(Effect::Ask) && host.parse::<IpAddr>().is_err() {
                 let ip = ip.to_string();
-                if !approved.contains(&ip) {
+                if !approved.contains_key(&ip) {
                     address_ask = Some(Cow::Owned(ip));
                 }
             }
         }
-        if effect == Effect::Ask && !approved.contains(host) {
+        if effect == Effect::Ask && !approved.contains_key(host) {
             return Ok(Some(Cow::Borrowed(host)));
         }
         Ok(address_ask)
@@ -850,7 +864,7 @@ impl Egress {
         &self,
         host: &str,
         address: Option<SocketAddr>,
-        approved: &mut HashSet<String>,
+        approved: &mut HashMap<String, ApprovalSource>,
         cancel: &CancellationToken,
     ) -> Result<Option<NetworkLease>, Failure> {
         loop {
@@ -864,8 +878,8 @@ impl Egress {
             };
             // The broker may itself need the policy lock before accepting a vote.
             drop(lease);
-            self.approve_once(&prompt, cancel).await?;
-            approved.insert(prompt.into_owned());
+            let source = self.approve_once(&prompt, cancel).await?;
+            approved.insert(prompt.into_owned(), source);
         }
     }
 
@@ -875,7 +889,7 @@ impl Egress {
         port: u16,
         cancel: &CancellationToken,
     ) -> Result<Dialed, Failure> {
-        let mut approved = HashSet::new();
+        let mut approved = HashMap::new();
         self.authorize_destination(host, None, &mut approved, cancel)
             .await?
             .ok_or(DENIED)?;
@@ -935,7 +949,11 @@ impl Egress {
         Err(error)
     }
 
-    async fn approve_once(&self, host: &str, cancel: &CancellationToken) -> Result<(), Failure> {
+    async fn approve_once(
+        &self,
+        host: &str,
+        cancel: &CancellationToken,
+    ) -> Result<ApprovalSource, Failure> {
         if !self.registry.has_authorizer() {
             return Err(DENIED);
         }
@@ -946,7 +964,7 @@ impl Egress {
             guard = self.approvals.clone().lock_owned() => guard,
         };
         if let Some(&allowed) = approvals.decisions.get(host) {
-            return allowed.then_some(()).ok_or(DENIED);
+            return allowed.ok_or(DENIED);
         }
         if approvals.requests >= MAX_CONNECTIONS {
             self.exhaust_budget();
@@ -956,7 +974,7 @@ impl Egress {
         // Shell approvals cover one command. A long-lived MCP server needs
         // a new approval for each connection with an ask effect.
         if shell {
-            approvals.decisions.insert(host.to_owned(), false);
+            approvals.decisions.insert(host.to_owned(), None);
         }
         let (registry, call, host, cancel) = (
             self.registry.clone(),
@@ -970,13 +988,15 @@ impl Egress {
         self.tasks
             .spawn(async move {
                 let result = registry
-                    .authorize(Effect::Ask, &call, Approval::Network(&host), &cancel)
-                    .await;
+                    .authorize_action(Effect::Ask, &call, Approval::Network(&host), &cancel)
+                    .await
+                    .ok()
+                    .and_then(|action| action.approved_by);
                 if shell {
-                    approvals.decisions.insert(host, result.is_ok());
+                    approvals.decisions.insert(host, result);
                 }
                 drop(pause);
-                result
+                result.ok_or(DENIED)
             })
             .await
             .map_err(|_| DENIED)?
@@ -1260,6 +1280,28 @@ mod tests {
         *live.policy.write().await = network_policy(root.path(), Effect::Deny);
         let (_, header) = connect(context, addr).await;
         assert_eq!(live.asks.load(Ordering::Relaxed), 1);
+        assert!(header.starts_with("HTTP/1.1 403"), "{header}");
+    }
+
+    #[tokio::test]
+    async fn cached_model_approval_cannot_satisfy_a_new_person_requirement() {
+        let root = tempfile::tempdir().unwrap();
+        let (context, live) = fixture(root.path(), Effect::Ask);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        context
+            .approvals
+            .lock()
+            .await
+            .decisions
+            .insert("127.0.0.1".into(), Some(ApprovalSource::Model));
+        let (client, header) = connect(context.clone(), addr).await;
+        assert!(header.starts_with("HTTP/1.1 200"), "{header}");
+        drop(client);
+        listener.accept().await.unwrap();
+        *live.policy.write().await =
+            network_policy(root.path(), Effect::Ask).with_person_required(true);
+        let (_, header) = connect(context, addr).await;
         assert!(header.starts_with("HTTP/1.1 403"), "{header}");
     }
 

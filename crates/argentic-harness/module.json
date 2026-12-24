@@ -41,7 +41,7 @@
     },
     "reviewer.model": {
       "support": "native",
-      "note": "The embedding host supplies the model reviewer. Shell, proxy network and MCP asks require a person."
+      "note": "The embedding host supplies the model reviewer. An explicit human approval requirement takes precedence."
     },
     "directories": {
       "support": "absent"

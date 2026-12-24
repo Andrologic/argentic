@@ -166,6 +166,7 @@ fn failure_kind(error: &Failure) -> &'static str {
         Failure::HistoryLimit => "historyLimit",
         Failure::Filtered => "filtered",
         Failure::ToolLoop => "toolLoop",
+        Failure::ReviewDenialLimit => "reviewDenialLimit",
         Failure::PlanRejected => "planRejected",
         Failure::OutputInvalid(_) => "outputInvalid",
         Failure::Port(_) => "port",

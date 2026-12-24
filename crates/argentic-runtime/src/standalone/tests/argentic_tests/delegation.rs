@@ -200,7 +200,7 @@ async fn delegation_rechecks_requests_after_model_approval() {
     delegate_task(server.next().await);
     let reviewer = server.next().await;
     assert_eq!(reviewer.body["model"], "reviewer");
-    send_text(reviewer, r#"{"verdict":"APPROVE"}"#);
+    send_text(reviewer, &review_reply("APPROVE"));
     let parent = server.next().await;
     assert_submission_reserved(&parent);
     submit_done(parent);

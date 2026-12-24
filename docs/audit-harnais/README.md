@@ -1,5 +1,10 @@
 # Audit d’Argentic face à OpenCode, Codex et pi
 
+L’[audit de la revue automatique des permissions](revue-automatique.md)
+compare les contrôles d’Argentic à ceux de Codex et de Claude Code.
+Il distingue les garanties vérifiées par les tests du moteur de la qualité
+des décisions qu’il reste à mesurer sur des modèles réels.
+
 La [validation des quatre projets](validation-projets.md) décrit les
 contrôles locaux et réserve cinq missions inédites pour la prochaine
 comparaison par famille de modèles. Le cache Git, l’API du tour accepté

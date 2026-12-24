@@ -17,10 +17,10 @@ use crate::{
     persistence::{failure, Result},
 };
 use crate::{
-    engine::human::action_approval::{CommandApprovals030, PrepareAction030, Respond030},
+    engine::human::action_approval::{CommandApprovals030, PrepareMcp030, Respond030},
     harness::AgentWork030,
 };
-use argentic_harness::providers::ToolCall;
+use argentic_harness::{providers::ToolCall, tools::ApprovalSource};
 use axum::{
     body::to_bytes,
     extract::{Path, Request, State},
@@ -1021,6 +1021,7 @@ impl Bridge {
         if effect == Effect::Ask {
             // The broker reacquires current policy before delivery. Drop these
             // guards before invoking it or waiting on a person.
+            let person_required = requires_person(&policy);
             drop(policy);
             let approvals = self.approvals.as_ref()?;
             let (handed_off, dispatched) = oneshot::channel();
@@ -1031,17 +1032,27 @@ impl Bridge {
                 "method":"mcp/tool/requestApproval",
                 "params":{"reason":format!("Allow MCP tool {server}/{tool}?"),"server":server,"tool":tool,"arguments":arguments}
             }});
-            // The preparation and delivery callbacks share this owned session.
-            // Only a successful refresh unlocks a selected tool for delivery.
-            let needs_prepare = selected.is_some()
+            // Direct tools were advertised from the startup catalogue. Bind
+            // automatic review (including escalation) to that definition just
+            // as deferred calls are bound to the latest search result.
+            let direct_stale = AtomicBool::new(false);
+            let reviewed_tool = match selected {
+                None if self.captured_policy.reviewer()
+                    == Some(crate::permissions::Reviewer::Model) =>
+                {
+                    Some((&upstream.tools.get(tool)?.1, &direct_stale))
+                }
+                _ => selected,
+            };
+            let needs_prepare = reviewed_tool.is_some()
                 || session
                     .wire
                     .as_ref()
                     .is_some_and(raw_mcp::Session::is_linux_stdio);
             let session = std::sync::Mutex::new(Some((session, !needs_prepare)));
             let slot = &session;
-            let prepare = needs_prepare.then(|| -> PrepareAction030<'_> {
-                Box::new(move || {
+            let prepare = needs_prepare.then(|| -> PrepareMcp030<'_> {
+                Box::new(move |source| {
                     Box::pin(async move {
                         let Some((mut session, _)) = slot.lock().unwrap().take() else {
                             return false;
@@ -1049,14 +1060,17 @@ impl Bridge {
                         let Ok((live, leases)) = current_policy().await else {
                             return false;
                         };
-                        if live == Effect::Deny || !session.check_read_scope(&leases, &self.paths) {
+                        if live == Effect::Deny
+                            || (source == ApprovalSource::Model && requires_person(&leases))
+                            || !session.check_read_scope(&leases, &self.paths)
+                        {
                             if let Some((_, stale)) = selected {
                                 stale.store(true, Ordering::Relaxed);
                             }
                             return false;
                         }
                         drop(leases);
-                        let ready = match selected {
+                        let ready = match reviewed_tool {
                             Some(selection) => {
                                 self.matches_selection(
                                     upstream,
@@ -1069,6 +1083,18 @@ impl Bridge {
                             }
                             None => true,
                         };
+                        // The catalogue refresh can itself outlive a policy change.
+                        if ready && source == ApprovalSource::Model {
+                            let Ok((live, leases)) = current_policy().await else {
+                                return false;
+                            };
+                            if live == Effect::Deny
+                                || requires_person(&leases)
+                                || !session.check_read_scope(&leases, &self.paths)
+                            {
+                                return false;
+                            }
+                        }
                         *slot.lock().unwrap() = Some((session, ready));
                         ready
                     })
@@ -1090,12 +1116,14 @@ impl Bridge {
                     Ok(())
                 })
             });
-            let answer = match prepare {
-                Some(prepare) => {
-                    approvals.answer_prepared(&self.work, payload, &self.stop, prepare, respond)
-                }
-                None => approvals.answer(&self.work, payload, &self.stop, respond),
-            };
+            let answer = approvals.answer_mcp(
+                &self.work,
+                payload,
+                &self.stop,
+                person_required,
+                prepare,
+                respond,
+            );
             #[cfg(test)]
             let answer = async {
                 let result = answer.await;
@@ -1115,6 +1143,11 @@ impl Bridge {
             answer.ok()?;
             if selected.is_some_and(|(_, stale)| stale.load(Ordering::Relaxed)) {
                 return Some(stale_selection());
+            }
+            if direct_stale.load(Ordering::Relaxed) {
+                return Some(mcp_tool_error(
+                    "MCP tool catalogue changed or is unavailable. Restart the work to refresh the catalogue.",
+                ));
             }
             let (_session, reply) = received?;
             return reply;
@@ -1301,6 +1334,13 @@ fn stale_selection() -> Value {
     mcp_tool_error(
         "MCP tool catalogue changed or is unavailable. Search again before calling this tool.",
     )
+}
+
+fn requires_person(leases: &(HostPolicyLease, ProjectPolicyLease)) -> bool {
+    use crate::permissions::{RequestedPermissions, Reviewer};
+    [leases.0.permissions(), &leases.1.agsdl_host_permissions].iter().any(|layer| {
+        matches!(layer, RequestedPermissions::Object(object) if object.reviewer == Some(Reviewer::Person))
+    })
 }
 
 async fn lock_tool_policy(

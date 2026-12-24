@@ -68,7 +68,7 @@ The native host file also accepts these top-level fields.
 | `defaultModel` | Unset | Model for agents that omit `model.name` |
 | `systemPrompt` | Built-in coding method | Replace the coding method |
 | `appendSystemPrompt` | Unset | Add to the coding method |
-| `reviewerModel` | Unset | Configured model to review eligible approvals |
+| `reviewerModel` | Active agent model | Optional provider/model override for eligible approvals |
 | `personReviewAvailable` | `true` | Whether the host can present person reviews |
 | `shellStagingDirectory` | System temporary directory | Existing absolute staging path outside all admitted roots |
 | `shellNetwork` | `"blanket"` | Select the proxy's blanket or intercept mode |
@@ -666,23 +666,33 @@ action in one call. Refused or expired requests return tool errors. The engine
 excludes the human wait from step machine time and closes pending requests on
 Stop.
 
-For `"reviewer": "model"`, set `"reviewerModel": "local/reviewer-model"` at the
-top level of the Host's provider configuration and list `reviewer-model` in
-that provider's `models`. The reviewer receives the exact action and arguments,
+For `"reviewer": "model"`, each review runs in a separate request using the
+agent's resolved model by default. To override it, set
+`"reviewerModel": "local/reviewer-model"` at the top level of the Host's
+provider configuration and list `reviewer-model` in that provider's `models`.
+The reviewer receives the exact action and arguments,
 the policy context, the active mission, delivered steer messages and bounded
 excerpts from the recent conversation. It has no tools. The request reserves
 up to 2,048 output tokens and selects minimal or low reasoning effort when
 available. The reply must contain a single JSON object such as
-`{"verdict":"APPROVE"}`. A Markdown code fence and extra fields are accepted
-when the fields agree with the verdict.
-The Host records `APPROVE`, `DENY` or `ESCALATE` as a `reviewerDecision` work
-event, with a reason for denial or escalation.
+`{"verdict":"APPROVE","risk":"medium","authorization":"implied","reason":"authorizedScope"}`.
+The HTTP response body is capped at 1 MiB, including streaming envelopes.
+The accumulated verdict text has its own 8 KiB limit.
+Markdown JSON fences are accepted. Missing, duplicate, conflicting and
+unknown fields fail closed. The host checks consent and risk before retaining
+an approval. See the [host contract](../argentic-runtime/HOST.md#automatic-review-in-argentic)
+for the schema. The `reviewerDecision` work event distinguishes the proposed
+`modelVerdict` from the effective `verdict` and includes a bounded reason.
 The Host rechecks policy before delivering an approval and records the final
 outcome as a `reviewerAuthorization` event with the same request ID. Provider
-errors, invalid replies and a 15-second deadline yield denial. Shell, proxy
-network and MCP asks require a person.
+errors, invalid replies and a 15-second deadline yield denial. Any effective
+`reviewer: "person"` takes priority over model review.
 
 Model reviews are limited to four requests per agent turn and 32 per work.
+Three consecutive policy denials or ten policy denials in one work stop
+that work with `REVIEW_DENIAL_LIMIT`, including its synchronous delegates.
+An approval or escalation resets the consecutive count. Transport, budget
+and response errors block the action without changing either denial count.
 With `maxTotalTokens`, the host reserves prompt and output tokens before a
 review and charges the reported usage to the work. A review that cannot fit
 is refused. If usage is missing, the reservation stays charged and the
@@ -919,10 +929,11 @@ close within roughly one refresh interval plus scheduling and policy lookup
 time. Bytes already handed to the socket may still arrive. The proxy resolves
 names on the host and connects to checked IP addresses.
 Private, loopback and link-local addresses need an exact IP grant. Unspecified
-addresses are always blocked. In intercept mode an `ask` requires a person's
-decision. The proxy remembers each answer for that host for the lifetime of
-the invocation while the current policy calls for approval. A current denial
-overrides a remembered approval. The proxy withdraws pending requests when the
+addresses are always blocked. In intercept mode an `ask` goes to the configured
+reviewer. The proxy remembers the decision and its source for that host only
+during the shell invocation. Local MCP connections each require a new decision.
+A current denial overrides any approval. Requiring a person invalidates a
+cached model approval. The proxy withdraws pending requests when the
 client or shell exits.
 Human wait time pauses the shell and proxy machine deadlines.
 
@@ -1345,8 +1356,8 @@ an explicit refusal as a filtered finish.
   exchange in the conversation.
 - The Host discovers tools from selected MCP servers and exposes them with
   provider-safe names, typically `mcp__server__tool`. Permissions apply to the
-  original `server/tool` name. An `ask` requires a person and never grants
-  lasting access. MCP arguments containing the provider credential are refused
+  original `server/tool` name. An `ask` covers one call with its exact arguments. The host
+  rechecks the selection for deferred tools before dispatch. MCP arguments containing the provider credential are refused
   before approval or dispatch. Remote servers use the Host's authorized
   Streamable HTTP transport. Stop closes admission and
   joins local sessions. A dispatched remote call whose termination cannot be

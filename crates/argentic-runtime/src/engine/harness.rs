@@ -11,7 +11,7 @@ pub use crate::agsdl_host_argentic030::{ArgenticAdapter030, ArgenticConfig030};
 pub use crate::engine::flow::operator::AgentOperator030;
 pub use crate::engine::flow::FlowWorkAttempt030;
 pub use crate::engine::human::action_approval::{
-    CommandApprovals030, PrepareAction030, Respond030, RespondArgentic030,
+    CommandApprovals030, PrepareAction030, PrepareMcp030, Respond030, RespondArgentic030,
 };
 pub use crate::engine::runtime::{AgentExecutor030, AgentWork030, WorkEventSink030};
 pub use crate::engine::steer::{SteerDelivery030, SteerInbox030};

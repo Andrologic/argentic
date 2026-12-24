@@ -72,6 +72,8 @@ pub enum Failure {
     Cancelled,
     #[error("The model kept repeating tool calls without making progress")]
     ToolLoop,
+    #[error("Automatic review stopped this work after repeated policy denials")]
+    ReviewDenialLimit,
     #[error("Turn limit reached")]
     TurnLimit,
     #[error("Token limit reached")]
@@ -728,9 +730,16 @@ struct Budget {
     review_turn: u32,
     reviews_this_turn: u32,
     review_overrun: bool,
+    consecutive_denials: u32,
+    policy_denials: u32,
 }
 
 impl Budget {
+    // A work is bounded to 32 reviews, including its synchronous delegates.
+    fn denial_limit(&self) -> bool {
+        self.consecutive_denials >= 3 || self.policy_denials >= 10
+    }
+
     fn delivery(&self) -> DeliveryProgress {
         let mut delivery = DeliveryProgress::with_attempts(
             self.requests.clone(),
@@ -792,6 +801,25 @@ pub struct ReviewBudget {
 }
 
 impl ReviewBudget {
+    /// Record a completed policy decision. Transport or formatting errors
+    /// provide no evidence about the action and must not affect these counts.
+    pub fn record_decision(&self, denied: bool) -> Result<bool, Failure> {
+        let mut budget = self
+            .shared
+            .lock()
+            .map_err(|_| Failure::Port("Work budget unavailable".into()))?;
+        if budget.denial_limit() {
+            return Err(Failure::ReviewDenialLimit);
+        }
+        if denied {
+            budget.consecutive_denials += 1;
+            budget.policy_denials += 1;
+        } else {
+            budget.consecutive_denials = 0;
+        }
+        Ok(budget.denial_limit())
+    }
+
     pub fn turn(&self) -> u32 {
         self.turn
     }
@@ -806,6 +834,9 @@ impl ReviewBudget {
             .lock()
             .map_err(|_| Failure::Port("Work budget unavailable".into()))?;
         let tokens = prompt_tokens.saturating_add(u64::from(max_output));
+        if budget.denial_limit() {
+            return Err(Failure::ReviewDenialLimit);
+        }
         if budget.review_overrun
             || self.turn < budget.review_turn
             || budget.reviews >= MAX_REVIEWS_PER_WORK
@@ -963,7 +994,11 @@ impl Instance<'_> {
     }
 
     fn check_review_budget(&self) -> Result<(), Failure> {
-        if self.budget()?.review_overrun {
+        let budget = self.budget()?;
+        if budget.denial_limit() {
+            return Err(Failure::ReviewDenialLimit);
+        }
+        if budget.review_overrun {
             return Err(Failure::TokenLimit);
         }
         Ok(())

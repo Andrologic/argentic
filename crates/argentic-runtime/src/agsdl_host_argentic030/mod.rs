@@ -13,6 +13,8 @@ mod port;
 mod prompt;
 pub(crate) mod publication;
 mod review;
+#[cfg(any(test, feature = "dev-support"))]
+pub use review::evaluate_reviews;
 pub(crate) mod session;
 mod tools;
 
@@ -308,11 +310,6 @@ impl HarnessAdapter030 for ArgenticAdapter030 {
 
     fn qualify_agent(&self, agent: &Value, pointer: &str) -> Result<()> {
         admission::qualify(agent, pointer, self.0.shell_network)?;
-        if agent["permissions"]["reviewer"] == "model" && self.0.reviewer_model.is_none() {
-            return Err(config::invalid_model(&format!(
-                "{pointer}/permissions/reviewer"
-            )));
-        }
         let name = match agent.pointer("/model/name") {
             Some(name) => name.as_str(),
             None => self.0.default_model.as_deref(),
@@ -402,6 +399,7 @@ impl HarnessAdapter030 for ArgenticAdapter030 {
                 "delivery.steer",
                 "harness-settings",
                 "reviewer.person",
+                "reviewer.model",
                 "plan",
                 "planFirst.auto",
                 "planFirst.ask",
@@ -414,9 +412,6 @@ impl HarnessAdapter030 for ArgenticAdapter030 {
             .into_iter()
             .map(|name| json!({"name":name,"support":"native","evidenceJson":evidence.to_string()}))
             .collect();
-            if self.0.reviewer_model.is_some() {
-                capabilities.push(json!({"name":"reviewer.model","support":"native","evidenceJson":evidence.to_string()}));
-            }
             capabilities.push(json!({"name":"model.effort","support":"approximate","evidenceJson":evidence.to_string()}));
             Ok(HarnessObservation030 {
                 version: VERSION.into(),
@@ -581,15 +576,11 @@ impl AgentExecutor030 for Executor {
         ArgenticAdapter030(self.config.clone()).qualify_agent(&definition, &pointer)?;
         admission::validate_document(work.document(), work.document_location())?;
         let reviewer = work.policy().reviewer();
-        if reviewer == Some(Reviewer::Model) && self.config.reviewer_model.is_none() {
-            return Err(config::invalid_model(&format!(
-                "{pointer}/permissions/reviewer"
-            )));
-        }
         let policies = self.policies(work.policy())?;
         let shell = admission::admit_shell(
             &policies,
-            reviewer.is_some() && self.config.person_review_available,
+            reviewer == Some(Reviewer::Model)
+                || reviewer == Some(Reviewer::Person) && self.config.person_review_available,
             &pointer,
             self.config.shell_network,
         )?;
@@ -647,7 +638,8 @@ impl Executor {
             .find(|entry| entry["agentName"] == agent)
             .ok_or_else(|| missing("agent"))?;
         self.verify_evidence(frozen)?;
-        let model: ModelName = required(frozen, "modelName")?
+        let agent_model_name = required(frozen, "modelName")?;
+        let model: ModelName = agent_model_name
             .parse()
             .map_err(|_| config::invalid_model("model"))?;
         let (provider, api_key) = self.config.provider(&model, self.http.clone())?;
@@ -729,6 +721,11 @@ impl Executor {
             .get("prompt")
             .or_else(|| declaration.get("prompt"))
             .or_else(|| message.is_null().then(|| input.get("prompt")).flatten());
+        let mission_origin = review::Origin::from_prompt(
+            mission,
+            sender.is_some(),
+            message.get("prompt").is_none() && declaration.get("prompt").is_some(),
+        );
         let mission = port::mission_text(mission, sender.as_ref())?;
         let reference = port::reference_text([
             ("agent", &definition),
@@ -781,18 +778,20 @@ impl Executor {
             .then(|| self.approvals.clone());
         let shell = admission::admit_shell(
             &policies,
-            reviewer.is_some() && person.is_some(),
+            reviewer == Some(Reviewer::Model)
+                || reviewer == Some(Reviewer::Person) && person.is_some(),
             &admission::agent_pointer(agent),
             self.config.shell_network,
         )?;
         let (usage, usage_writer) = port::UsageJournal::new(&work);
         let usage = Arc::new(usage);
         let model_reviewer = if reviewer == Some(Reviewer::Model) {
+            // The compiled name includes the host default or a run-specific override.
             let name = self
                 .config
                 .reviewer_model
                 .as_deref()
-                .ok_or_else(|| missing("reviewerModel"))?;
+                .unwrap_or(agent_model_name);
             let model = name
                 .parse()
                 .map_err(|_| config::invalid_model("/reviewerModel"))?;
@@ -823,6 +822,7 @@ impl Executor {
                 recent: Mutex::default(),
                 budget: Mutex::default(),
                 mission: mission.clone(),
+                mission_origin,
                 delivered_steer: Mutex::default(),
             }))
         } else {
@@ -905,7 +905,9 @@ impl Executor {
                 registry = registry.with_shell_staging_directory(directory.clone());
             }
         }
+        let (network, network_requests) = tokio::sync::mpsc::channel(1);
         let tool_approvals = Arc::new(approval::ToolApprovals {
+            network,
             approvals: approvals.clone(),
             person: person.clone(),
             live_policy: self.approvals.clone(),
@@ -1152,6 +1154,13 @@ impl Executor {
                 steer,
                 work_cancel,
             );
+            let done = CancellationToken::new();
+            let reviews = tool_approvals.serve_network(network_requests, done.clone());
+            let run = async {
+                let _done = done.drop_guard();
+                run.await
+            };
+            let run = async { tokio::join!(run, reviews).0 };
             tokio::pin!(run);
             tokio::select! {
                 biased;
@@ -1297,6 +1306,9 @@ impl Executor {
                 "Execution storage operation failed",
             )),
             Err(Failure::Provider(error)) => Err(provider_failure(protocol, error)),
+            Err(error @ Failure::ReviewDenialLimit) => {
+                Err(failure("REVIEW_DENIAL_LIMIT", "work", &error.to_string()))
+            }
             Err(error) => Err(failure("ARGENTIC_WORK_FAILED", "work", &error.to_string())),
         }
     }

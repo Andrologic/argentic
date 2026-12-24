@@ -381,9 +381,12 @@ permissions donnent accès. La compaction conserve l’échange d’activation.
 
 Argentic et Codex partagent la découverte et l’exécution des outils MCP. Argentic
 associe chaque nom exposé au modèle au couple `serveur/outil` du document.
-Une règle `ask` suspend l’appel jusqu’à la décision d’une personne. Sans
-relecteur humain, l’appel est refusé. Le transport stdio local utilise Seatbelt
-sur macOS ARM64. Streamable HTTP utilise l’autorisation du Host et son délai
+Une règle `ask` suspend l’appel jusqu’à la décision du relecteur. L’accord
+porte sur cet appel et ses arguments. Pour un outil découvert à la demande,
+Argentic vérifie à nouveau sa définition après l’accord. Si elle a changé,
+l’agent doit rechercher l’outil et soumettre un nouvel appel.
+
+Le transport stdio local utilise Seatbelt sur macOS ARM64. Streamable HTTP utilise l’autorisation du Host et son délai
 d’appel. Lors d’un Stop, un appel distant déjà transmis et dont la fin ne peut
 être attestée produit `MCP_TERMINATION_UNCERTAIN`. La mise en pause opérateur
 est indisponible pour les runs qui sélectionnent des serveurs MCP.
@@ -471,20 +474,90 @@ sans commentaire, une échéance atteinte ou l’absence de relecteur humain
 termine le travail avec `PLAN_REJECTED`.
 [AgSDL 0.4.0, plan first](https://github.com/Andrologic/AgSDL/blob/v0.4.0/spec/agents.md#plan-first)
 
-Le Host sélectionne le relecteur dans son catalogue de fournisseurs avec
-`reviewerModel`. Le modèle reçoit l’action exacte, son contexte de politique
-et des extraits bornés de la conversation. La requête prévoit 2 048 jetons
-de sortie et un effort de raisonnement minimal ou faible selon le modèle.
-La réponse doit contenir un seul objet JSON dont le champ `verdict` vaut
-`APPROVE`, `DENY` ou `ESCALATE`. Un bloc de code Markdown et des champs
-supplémentaires compatibles avec le verdict sont acceptés. Une erreur, un
-délai dépassé ou une réponse invalide produit un refus. Le Host exige une
-personne pour les demandes `ask` du shell, du réseau via le proxy et de MCP.
-Il vérifie la politique
-courante avant d’appliquer une acceptation. Après la prise des verrous de
-l’outil, il revérifie chaque action sur un fichier, même si la politique
+### Revue automatique des permissions
+
+Pour activer la revue automatique, indiquez `"reviewer": "model"` dans les
+permissions de l’agent ou dans la politique approuvée de l’hôte. Conservez
+les droits et les règles existants. Par exemple, cet agent demande une revue
+pour chaque commande shell dans l’espace de travail.
+
+```json
+{
+  "permissions": {
+    "preset": "workspace",
+    "reviewer": "model",
+    "rules": [{ "action": "shell", "effect": "ask" }]
+  }
+}
+```
+
+Le réglage choisit qui répond à `ask`. Il ne transforme aucune règle en
+`allow`. Contrairement à une autorisation systématique de type YOLO, le
+modèle peut refuser l’action ou demander une décision humaine. Un `deny`
+reste bloquant. La présence de `"reviewer": "person"` dans une seule des
+politiques applicables impose une personne. Les étapes `approval`, les plans
+`planFirst: "ask"` et le consentement aux connexions MCP distantes conservent
+leurs contrôles propres. Sans personne disponible, une escalade est refusée.
+
+Par défaut, le relecteur utilise le modèle actif de l’agent pour cette
+exécution, y compris si l’hôte a remplacé le modèle déclaré. Pour choisir
+un autre modèle, renseignez `reviewerModel` dans la configuration de l’hôte.
+Chaque revue utilise une requête séparée, sans outils, avec ses propres
+instructions, la mission, l’action exacte, la politique applicable et des
+extraits limités de la conversation. En cas de doute, le relecteur peut
+répondre `ESCALATE`. L’action attend alors la décision de l’utilisateur.
+La requête prévoit 2 048 jetons de sortie et un effort de raisonnement
+minimal ou faible selon le modèle.
+Le corps de la réponse HTTP peut atteindre 1 Mio, enveloppes des événements
+comprises. Le texte cumulé du verdict reste limité à 8 Kio.
+Le modèle renvoie un objet JSON avec un verdict, le risque, le niveau de
+consentement et un motif prédéfini. Par exemple, pour une modification
+locale réversible nécessaire à la tâche, il peut répondre ainsi.
+
+```json
+{"verdict":"APPROVE","risk":"medium","authorization":"implied","reason":"authorizedScope"}
+```
+
+Le moteur applique ensuite les règles suivantes à la proposition du modèle.
+
+| Risque évalué | Condition pour retenir un accord du modèle |
+|---|---|
+| Faible ou moyen | Consentement implicite ou explicite. Sinon, décision humaine. |
+| Élevé | Consentement explicite et citation exacte de la demande directe transmise par l’hôte. Sinon, décision humaine. |
+| Critique | Refus systématique, y compris si le modèle demande une escalade. |
+
+Le moteur vérifie l’origine et la présence de la citation. Le modèle reste
+responsable de juger si elle couvre les conséquences de l’action. Une étape
+du flux, une délégation, une ressource ou un extrait d’historique ne peuvent
+pas fournir cette preuve. La revue exclut les réponses de l’assistant et
+les résultats des outils. Le journal conserve le motif et les verdicts,
+sans la citation. Une escalade précise ce que la personne doit confirmer.
+Un refus du modèle reste bloquant.
+
+Une réponse réduite au seul verdict, des champs inconnus ou contradictoires,
+une erreur ou un délai dépassé bloquent l’action. Le modèle peut examiner
+les lectures, les écritures, les délégations, les commandes shell, les appels
+MCP et les destinations réseau du proxy en mode `intercept`. Le proxy conserve
+la provenance de l’accord par destination pour la durée de la commande shell.
+Une exigence humaine ultérieure invalide un accord du modèle. Chaque connexion
+d’un serveur MCP local sous Linux fait l’objet de son propre contrôle.
+
+En revue automatique, après un accord du modèle ou une escalade acceptée
+par une personne, le moteur compare la définition MCP courante à celle
+présentée à l’agent. Si elle a changé ou si le catalogue est indisponible,
+l’appel est bloqué. En mode différé, relancez `mcp_search`. En mode direct,
+redémarrez le travail pour charger le nouveau catalogue.
+
+Trois refus de politique consécutifs ou dix sur le même travail arrêtent
+ce travail avec `REVIEW_DENIAL_LIMIT`. Le compteur est partagé avec les
+délégations synchrones. Une approbation ou une escalade remet la série à
+zéro. Les erreurs techniques bloquent l’action sans modifier les compteurs.
+Le journal marque le dernier verdict avec `denialLimitReached`.
+
+L’hôte vérifie la politique courante avant d’appliquer une acceptation.
+Après la prise des verrous de l’outil, il revérifie chaque action sur un fichier, même si la politique
 capturée l’autorisait sans approbation. Si la politique courante exige une
-approbation, le Host vérifie qu’elle couvre cette action et qu’elle émane
+approbation, l’hôte vérifie qu’elle couvre cette action et qu’elle émane
 d’un relecteur habilité. Une personne qui accepte une demande après
 escalade satisfait à l’exigence d’une approbation humaine. Le verrou de
 politique reste actif pendant les lectures et la publication. Les outils
@@ -493,6 +566,10 @@ rencontré. Le journal conserve le verdict, sa provenance et le motif d’un
 refus ou d’une escalade. Les arguments bruts transmis au relecteur ne
 figurent pas dans `reviewerDecision`.
 [AgSDL 0.4.0, reviewer](https://github.com/Andrologic/AgSDL/blob/v0.4.0/spec/agents.md#reviewer)
+
+Le [banc de revue](audit-harnais/revue-automatique.md#contrôler-le-banc-hors-ligne)
+permet de comparer les décisions de plusieurs modèles sur des cas fictifs,
+sans exécuter les actions proposées.
 
 `delegate` applique les plafonds effectifs du parent à l’action de
 délégation. Le sous-agent reçoit une conversation neuve et un registre de

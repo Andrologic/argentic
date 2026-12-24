@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- Argentic policies with `"reviewer": "model"` now also send shell, proxy
+  network and MCP tool requests with effect `ask` to automatic review.
+  The reviewer uses the active agent model in a separate request unless
+  the host sets `reviewerModel`. Explicit human approvals, denials and
+  sandbox limits still apply. Use `"reviewer": "person"` to require a
+  person for all approval requests.
+- Reviewers must return a structured verdict with risk, authorization and
+  reason. A bare verdict or a failed review blocks the action. Critical
+  risk forces denial. High-risk approvals require an exact quote from
+  the user's direct request. An escalation requires a human decision.
+  [Automatic review contract](crates/argentic-runtime/HOST.md#automatic-review-in-argentic)
+- Three consecutive policy denials or ten in one work, including synchronous
+  delegates, stop that work with `REVIEW_DENIAL_LIMIT`. Rust clients that
+  match `argentic_harness::r#loop::Failure` exhaustively must handle the
+  new `ReviewDenialLimit` variant.
 - Long Argentic works keep earlier findings when their history is summarized.
   Summaries can use 8,192 output tokens instead of 1,024, with a longer
   timeout, and cover whole messages when they fit. After two failures in a

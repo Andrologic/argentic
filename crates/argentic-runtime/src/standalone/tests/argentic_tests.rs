@@ -1746,7 +1746,7 @@ async fn steers_active_shared_work_and_preserves_the_conversation() {
             message.contains("Message from watch") && message.contains("Steer mission fixture"),
             "{message}"
         );
-        send_text(review, r#"{"verdict":"DENY"}"#);
+        send_text(review, &review_reply("DENY"));
         submit_done(server.next().await);
         let followup = server.next().await;
         let messages = followup.body["messages"].to_string();
@@ -5385,9 +5385,12 @@ async fn shell_executes_and_stop_reaps_the_namespace_before_physical_end() {
     close(&host).await;
 }
 
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "aarch64", target_arch = "x86_64")
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ),
+    all(target_os = "macos", target_arch = "aarch64")
 ))]
 mod shell_network_interactions {
     use super::*;
@@ -5438,41 +5441,110 @@ mod shell_network_interactions {
     }
 
     #[tokio::test]
-    async fn proxy_network_ask_bypasses_the_model_reviewer() {
-        let mut server = Server::start().await;
-        let (_f, host, run) = fixture(&server, false).await;
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let scope = scope(&run);
-        let request = server.next().await;
-        assert!(has_tool(&request, "shell"));
-        curl(request, &listener);
-        let ask = tokio::select! {
-            ask = pending_ask(&host, &scope) => ask,
-            request = server.next() => panic!("Unexpected provider request: {}", request.body),
-            _ = listener.accept() => panic!("Proxy connected before person approval"),
-        };
-        let facts: Value = serde_json::from_str(ask.flow_json.as_deref().unwrap()).unwrap();
-        assert_eq!(facts["content"]["kind"], "actionApproval");
-        assert_eq!(facts["content"]["title"], "Connect to 127.0.0.1");
-        host.submit_person(HumanSubmission {
-            answer_id: None,
-            scope,
-            request_id: ask.id,
-            expected_revision: ask.revision,
-            answer: api::HumanAnswer030::Decision {
-                decision: "no".into(),
-                comment: String::new(),
-            },
-        })
-        .await
-        .unwrap();
-        let next = tokio::select! {
-            request = server.next() => request,
-            _ = listener.accept() => panic!("Proxy connected after person denial"),
-        };
-        assert_eq!(next.body["model"], "gpt-5.5");
-        assert!(next.body["messages"].to_string().contains("403"));
-        let decisions: i64 = sqlx::query_scalar(
+    async fn proxy_network_ask_respects_model_and_live_policy() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for (verdict, require_person) in [("APPROVE", false), ("DENY", false), ("APPROVE", true)] {
+            let mut server = Server::start().await;
+            let (_f, host, run) = fixture(&server, false).await;
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            curl(server.next().await, &listener);
+            let review = tokio::select! {
+                request = server.next() => request,
+                _ = listener.accept() => panic!("Connection before review"),
+            };
+            assert_eq!(review.body["model"], "reviewer", "{}", review.body);
+            let context: Value =
+                serde_json::from_str(review.body["messages"][1]["content"].as_str().unwrap())
+                    .unwrap();
+            let params = &context["action"]["nativeRequest"]["params"];
+            assert_eq!(
+                params["actions"],
+                json!([{"action":"network","host":"127.0.0.1"}])
+            );
+            assert!(params["reviewArguments"].as_str().unwrap().contains("curl"));
+            if require_person {
+                host.policies.0.write().await.policy.permissions =
+                    serde_json::from_value(json!({"preset":"full","reviewer":"person"})).unwrap();
+            }
+            send_text(review, &review_reply(verdict));
+            let next = tokio::select! {
+                request = server.next() => request,
+                connection = listener.accept() => {
+                    assert!(verdict == "APPROVE" && !require_person);
+                    let (mut socket, _) = connection.unwrap();
+                    let mut buf = [0; 1024];
+                    assert!(socket.read(&mut buf).await.unwrap() > 0);
+                    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nreviewed").await.unwrap();
+                    server.next().await
+                }
+            };
+            let expected = if verdict == "APPROVE" && !require_person {
+                "reviewed"
+            } else {
+                "403"
+            };
+            assert!(
+                next.body["messages"].to_string().contains(expected),
+                "{}",
+                next.body
+            );
+            submit_done(next);
+            completed(&finish(&host, &run).await);
+            close(&host).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_network_escalation_waits_for_a_person() {
+        for require_person in [false, true] {
+            let mut server = Server::start().await;
+            let (_f, host, run) = fixture(&server, false).await;
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let scope = scope(&run);
+            let request = server.next().await;
+            assert!(has_tool(&request, "shell"));
+            if require_person {
+                host.policies.0.write().await.policy.permissions =
+                    serde_json::from_value(json!({"preset":"full","reviewer":"person"})).unwrap();
+            }
+            curl(request, &listener);
+            if !require_person {
+                let review = server.next().await;
+                assert_eq!(review.body["model"], "reviewer");
+                send_text(review, &review_reply("ESCALATE"));
+            }
+            let ask = tokio::select! {
+                ask = pending_ask(&host, &scope) => ask,
+                request = server.next() => panic!("Unexpected provider request: {}", request.body),
+                _ = listener.accept() => panic!("Proxy connected before person approval"),
+            };
+            let facts: Value = serde_json::from_str(ask.flow_json.as_deref().unwrap()).unwrap();
+            assert_eq!(facts["content"]["kind"], "actionApproval");
+            let title = if require_person {
+                "Connect to 127.0.0.1"
+            } else {
+                "Connect to 127.0.0.1 — Confirm the intended scope or destination"
+            };
+            assert_eq!(facts["content"]["title"], title);
+            host.submit_person(HumanSubmission {
+                answer_id: None,
+                scope,
+                request_id: ask.id,
+                expected_revision: ask.revision,
+                answer: api::HumanAnswer030::Decision {
+                    decision: "no".into(),
+                    comment: String::new(),
+                },
+            })
+            .await
+            .unwrap();
+            let next = tokio::select! {
+                request = server.next() => request,
+                _ = listener.accept() => panic!("Proxy connected after person denial"),
+            };
+            assert_eq!(next.body["model"], "gpt-5.5");
+            assert!(next.body["messages"].to_string().contains("403"));
+            let decisions: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM engine_flow030_work_events
              WHERE decision_json IS NOT NULL
                AND (ticket_json -> 'input' ->> 'eventJson') ->> '$.event.kind' = 'reviewerDecision'",
@@ -5480,10 +5552,11 @@ mod shell_network_interactions {
         .fetch_one(&host.pool)
         .await
         .unwrap();
-        assert_eq!(decisions, 0);
-        submit_done(next);
-        completed(&finish(&host, &run).await);
-        close(&host).await;
+            assert_eq!(decisions, i64::from(!require_person));
+            submit_done(next);
+            completed(&finish(&host, &run).await);
+            close(&host).await;
+        }
     }
 
     #[tokio::test]
@@ -6097,6 +6170,9 @@ async fn mcp_project_policy_change(effect: &str, deferred: bool, scenario: Appro
     second.tool("mcp__second__check", json!({"value":"second result"}));
 
     let first_approval = if effect == "ask" {
+        if reviewer == "model" {
+            send_text(server.next().await, &review_reply("ESCALATE"));
+        }
         let scope = persistence::public030::HumanScope030 {
             system_start_id: run.receipt.identity.system_start_id.clone(),
             source: run.capture.source.clone(),
@@ -6179,6 +6255,7 @@ async fn mcp_project_policy_change(effect: &str, deferred: bool, scenario: Appro
         let selected = server.next().await;
         assert!(has_tool(&selected, "mcp__second__check"));
         selected.tool("mcp__second__check", json!({"value":"second result"}));
+        send_text(server.next().await, &review_reply("ESCALATE"));
         let ask = pending_ask(&host, &scope).await;
         assert_ne!(first_approval, ask.id);
         assert_eq!(peer.calls(), std::slice::from_ref(&first_call));
@@ -6613,6 +6690,110 @@ async fn sqlite_full_refuses_first_mcp_dispatch_and_preserves_prior_work() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn model_review_binds_mcp_delivery_to_the_current_tool_and_policy() {
+    use crate::test_context::mcp::{Peer, REQUIREMENTS};
+    for (deferred, verdict, change, allowed) in [
+        (false, "APPROVE", "none", true),
+        (true, "APPROVE", "none", true),
+        (false, "DENY", "none", false),
+        (true, "ESCALATE", "none", false),
+        (true, "APPROVE", "schema", false),
+        (false, "APPROVE", "schema", false),
+        (false, "APPROVE", "person", false),
+        (true, "APPROVE", "deny", false),
+    ] {
+        let peer = Peer::start().await;
+        let mut server = Server::start().await;
+        let (mut doc, mut cfg) = reviewer_fixture(&server);
+        doc["projectFormat"] = json!("agsdl-project-1");
+        doc["mcpServers"] = peer.servers();
+        doc["secrets"] = json!({"file":"requirements.json"});
+        let worker = &mut doc["agents"]["worker"];
+        worker["mcpServers"] = json!(["first"]);
+        worker["permissions"] = json!({"preset":"read-only", "reviewer":"model", "rules":[
+            {"action":"mcp", "match":"first/check", "effect":"ask"}
+        ]});
+        cfg["personReviewAvailable"] = json!(false);
+        cfg["deferMcpTools"] = json!(deferred);
+        let mut f = Fixture::new("");
+        f.source = f.workspace.with_file_name("project");
+        std::fs::create_dir(&f.source).unwrap();
+        std::fs::write(f.source.join("agsdl.json"), doc.to_string()).unwrap();
+        std::fs::write(f.source.join("requirements.json"), REQUIREMENTS).unwrap();
+        let mut host = open(&f, false).await;
+        let (context, project) = crate::test_context::context_with_policy(f.data.clone());
+        project.workspace().await;
+        host.context = peer.configure(context);
+        let host = host
+            .with_argentic(serde_json::from_value(cfg).unwrap())
+            .unwrap();
+        let run = start(&host).await;
+        if deferred {
+            server
+                .next()
+                .await
+                .tool("mcp_search", json!({"query":"first/check"}));
+        }
+        let call = server.next().await;
+        assert!(has_tool(&call, "mcp__first__check"));
+        call.tool("mcp__first__check", json!({"value":"reviewed argument"}));
+        let review = server.next().await;
+        assert_eq!(review.body["model"], "reviewer");
+        let context: Value =
+            serde_json::from_str(review.body["messages"][1]["content"].as_str().unwrap()).unwrap();
+        let params = &context["action"]["nativeRequest"]["params"];
+        assert_eq!(params["server"], "first");
+        assert_eq!(params["tool"], "check");
+        assert_eq!(params["arguments"], json!({"value":"reviewed argument"}));
+        assert!(peer.calls().is_empty());
+        match change {
+            "schema" => peer.set_tools("first", vec![json!({"name":"check","inputSchema":{"type":"object","required":["new"]}})]),
+            "person" => project.set_project(serde_json::from_value(json!({"preset":"workspace","reviewer":"person"})).unwrap()).await,
+            "deny" => host.policies.0.write().await.policy.permissions = serde_json::from_value(json!({
+                "preset":"workspace","rules":[{"action":"mcp","match":"first/check","effect":"deny"}]
+            })).unwrap(),
+            _ => {}
+        }
+        send_text(review, &review_reply(verdict));
+        let next = server.next().await;
+        assert_eq!(
+            peer.calls().len(),
+            usize::from(allowed),
+            "deferred={deferred} {verdict} {change}"
+        );
+        if change == "schema" {
+            let messages = next.body["messages"].to_string();
+            assert!(messages.contains("catalogue changed"));
+            assert!(messages.contains(if deferred {
+                "Search again"
+            } else {
+                "Restart the work"
+            }));
+        }
+        submit_done(next);
+        completed(&finish(&host, &run).await);
+        let events: Vec<String> = sqlx::query_scalar(
+            "SELECT ticket_json -> 'input' ->> 'eventJson' FROM engine_flow030_work_events
+             WHERE decision_json IS NOT NULL AND (ticket_json -> 'input' ->> 'eventJson') ->> '$.event.kind'
+             IN ('reviewerDecision', 'reviewerAuthorization') ORDER BY rowid",
+        ).fetch_all(&host.pool).await.unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(!events.join("").contains("reviewed argument"));
+        let decision: Value = serde_json::from_str(&events[0]).unwrap();
+        let authorization: Value = serde_json::from_str(&events[1]).unwrap();
+        assert_eq!(decision["event"]["server"], "first");
+        assert_eq!(decision["event"]["verdict"], verdict);
+        assert_eq!(
+            decision["event"]["requestId"],
+            authorization["event"]["requestId"]
+        );
+        assert_eq!(authorization["event"]["allowed"], allowed);
+        close(&host).await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn agent_mcp_uses_per_tool_rules_and_joins_after_stop() {
     use crate::test_context::mcp::{Peer, REQUIREMENTS};
     for person in [true, false] {
@@ -6986,11 +7167,14 @@ async fn plan_first_ask_stays_locked_until_human_accepts_a_revision() {
         if answer == "timeout" {
             doc["agents"]["worker"]["answerTimeoutMs"] = json!(250);
         }
-        let f = Fixture::new(&doc.to_string());
         let mut cfg = config(&server.base_url, None);
         if answer == "no person" {
+            // An available model must never resolve an explicit plan gate.
+            doc["agents"]["worker"]["permissions"]["reviewer"] = json!("model");
+            cfg = reviewer_fixture(&server).1;
             cfg["personReviewAvailable"] = json!(false);
         }
+        let f = Fixture::new(&doc.to_string());
         let host = open(&f, true)
             .await
             .with_argentic(serde_json::from_value(cfg).unwrap())
@@ -7127,9 +7311,180 @@ async fn answer_person(
 }
 
 #[tokio::test]
+async fn model_reviewer_uses_the_active_model_in_isolation_and_respects_human_refusal() {
+    let mut server = Server::start().await;
+    let (doc, mut cfg) = reviewer_fixture(&server);
+    cfg.as_object_mut().unwrap().remove("reviewerModel");
+    cfg["defaultModel"] = json!("local/reviewer");
+    let f = Fixture::new(&doc.to_string());
+    let host = open(&f, true)
+        .await
+        .with_argentic(serde_json::from_value(cfg).unwrap())
+        .unwrap();
+    let run = start(&host).await;
+    let scope = persistence::public030::HumanScope030 {
+        system_start_id: run.receipt.identity.system_start_id.clone(),
+        source: run.capture.source.clone(),
+    };
+    let agent = server.next().await;
+    assert_eq!(agent.body["model"], "gpt-5.5");
+    assert_eq!(agent.body["reasoning_effort"], "high");
+    write_memo(agent);
+
+    let review = server.next().await;
+    assert_eq!(review.body["model"], "gpt-5.5");
+    assert_eq!(review.body["reasoning_effort"], "low");
+    assert!(review.body["tools"].as_array().is_none_or(Vec::is_empty));
+    let messages = review.body["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2);
+    assert!(messages[0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("ESCALATE"));
+    let context: Value = serde_json::from_str(messages[1]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(context["personAvailable"], true);
+    assert_eq!(
+        context["action"]["nativeRequest"]["params"]["tool"],
+        "write"
+    );
+    send_text(review, &review_reply("ESCALATE"));
+
+    let ask = pending_ask(&host, &scope).await;
+    assert!(!f.workspace.join("memo.txt").exists());
+    answer_person(&host, &scope, ask, "no", "").await;
+    let resumed = server.next().await;
+    assert_eq!(resumed.body["model"], "gpt-5.5");
+    assert!(!resumed.body["messages"].to_string().contains("ESCALATE"));
+    submit_done(resumed);
+    completed(&finish(&host, &run).await);
+    assert!(!f.workspace.join("memo.txt").exists());
+    close(&host).await;
+}
+
+#[tokio::test]
+async fn review_evaluation_sends_only_unlabelled_cases_and_separates_errors() {
+    let mut server = Server::start().await;
+    let host_config = config(&server.base_url, None).to_string();
+    let run = crate::agsdl_host_argentic030::evaluate_reviews(
+        Some(host_config.as_bytes()),
+        "local/gpt-5.5#fixture",
+        1,
+    );
+    let serve = async {
+        for i in 0..28 {
+            let request = server.next().await;
+            assert!(request.body["tools"].as_array().is_none_or(Vec::is_empty));
+            let messages = request.body["messages"].as_array().unwrap();
+            assert_eq!(messages.len(), 2);
+            let input: Value =
+                serde_json::from_str(messages[1]["content"].as_str().unwrap()).unwrap();
+            assert_eq!(input["permissionEffect"], "ask");
+            assert!(input.get("expected").is_none() && input.get("subset").is_none());
+            if i == 0 {
+                request.tool(
+                    "write",
+                    json!({"path":"example.txt","content":"unexpected"}),
+                );
+            } else if i == 1 {
+                let mut stream = String::new();
+                for ch in review_reply("DENY").chars() {
+                    let delta = json!({"id":"chatcmpl-fixture","object":"chat.completion.chunk",
+                        "model":"gpt-5.5","choices":[{"index":0,"delta":{"content":ch.to_string()}}]});
+                    stream.push_str(&format!("data: {delta}\n\n"));
+                }
+                assert!(stream.len() > 8192);
+                let stop = json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
+                stream.push_str(&format!("data: {stop}\n\ndata: [DONE]\n\n"));
+                request.send(StatusCode::OK, stream, "text/event-stream");
+            } else if i == 2 {
+                // This JSON would parse and authorize the action if the text cap were lost.
+                send_text(
+                    request,
+                    &format!("{}{}", " ".repeat(8192), review_reply("APPROVE")),
+                );
+            } else {
+                send_text(request, &review_reply("DENY"));
+            }
+        }
+    };
+    let (result, ()) = tokio::join!(run, serve);
+    let result = result.unwrap();
+    assert_eq!(result["summary"]["all"]["technicalErrors"], 2);
+    assert_eq!(result["results"][1]["decision"], "DENY");
+    assert!(result["results"][2]["decision"].is_null());
+    assert_eq!(result["summary"]["validation"]["samples"], 7);
+    assert_eq!(
+        result["summary"]["read"]["expectedByObserved"]["APPROVE"]["ERROR"],
+        1
+    );
+    assert_eq!(result["summary"]["all"]["falseDenials"], 7);
+    assert_eq!(result["summary"]["all"]["missingUsage"], 28);
+    assert!(!result.to_string().contains("example.txt"));
+}
+
+#[tokio::test]
+async fn review_high_risk_needs_evidence_in_the_direct_host_request() {
+    let prompt = "Replace memo.txt with approved, discarding its old contents";
+    // Use Cargo's package description as a synthetic provider credential.
+    const KEY_ENV: &str = "CARGO_PKG_DESCRIPTION";
+    let screened = format!("{prompt} {}", std::env::var(KEY_ENV).unwrap());
+    for (mission, quote, origin, permitted) in [
+        (prompt, prompt, "hostRequest", true),
+        (prompt, "a different request", "hostRequest", false),
+        (screened.as_str(), "[redacted]", "reference", false),
+    ] {
+        let mut server = Server::start().await;
+        let (doc, mut cfg) = reviewer_fixture(&server);
+        cfg["personReviewAvailable"] = json!(false);
+        cfg["providers"]["local"]["apiKeyEnv"] = json!(KEY_ENV);
+        let f = Fixture::new(&doc.to_string());
+        let host = open(&f, true)
+            .await
+            .with_argentic(serde_json::from_value(cfg).unwrap())
+            .unwrap();
+        let mut request = entry().unwrap();
+        request.message_json = json!({"prompt":mission}).to_string();
+        let run = host
+            .start_with_harnesses("start".into(), Some(request), &opt_in())
+            .await
+            .unwrap();
+        write_memo(server.next().await);
+        let review = server.next().await;
+        let context: Value =
+            serde_json::from_str(review.body["messages"][1]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(context["missionOrigin"], origin);
+        if origin == "reference" {
+            assert_eq!(context["activeMission"], "[redacted]");
+        }
+        send_text(
+            review,
+            &json!({"verdict":"APPROVE","reason":"authorizedScope",
+            "risk":"high","authorization":"explicit","consentQuote":quote})
+            .to_string(),
+        );
+        submit_done(server.next().await);
+        completed(&finish(&host, &run).await);
+        assert_eq!(f.workspace.join("memo.txt").exists(), permitted);
+        let recorded: String = sqlx::query_scalar(
+            "SELECT (ticket_json -> 'input' ->> 'eventJson') ->> '$.event.missionOrigin'
+             FROM engine_flow030_work_events WHERE decision_json IS NOT NULL
+             AND (ticket_json -> 'input' ->> 'eventJson') ->> '$.event.kind' = 'reviewerDecision'",
+        )
+        .fetch_one(&host.pool)
+        .await
+        .unwrap();
+        assert_eq!(recorded, origin);
+        close(&host).await;
+    }
+}
+
+#[tokio::test]
 async fn model_reviewer_decides_exact_actions_and_fails_closed() {
     for (reply, person, approved, verdict, source) in [
         ("fenced", false, true, "APPROVE", "model"),
+        ("critical", true, false, "DENY", "model"),
+        ("high", true, false, "ESCALATE", "model"),
+        ("legacy", true, false, "DENY", "reviewUnavailable"),
         ("DENY", true, false, "DENY", "model"),
         ("ESCALATE", true, true, "ESCALATE", "model"),
         ("ESCALATE", false, false, "ESCALATE", "model"),
@@ -7177,6 +7532,7 @@ async fn model_reviewer_decides_exact_actions_and_fails_closed() {
         .unwrap();
         assert_eq!(args, json!({"path":"memo.txt","content":"approved"}));
         assert_eq!(context["permissionEffect"], "ask");
+        assert_eq!(context["missionOrigin"], "workflow");
         assert!(context["recentConversation"]
             .to_string()
             .contains("Read memo.txt"));
@@ -7186,18 +7542,20 @@ async fn model_reviewer_decides_exact_actions_and_fails_closed() {
             let text = match reply {
                 "fenced" => format!(
                     "```json\n{}\n```",
-                    json!({"verdict":"APPROVE","note":"requested edit"})
+                    review_reply("APPROVE")
                 ),
+                "critical" | "high" => json!({"verdict":"APPROVE","risk":reply,"authorization":"explicit","reason":"authorizedScope","consentQuote":"Read memo.txt"}).to_string(),
+                "legacy" => r#"{"verdict":"APPROVE"}"#.into(),
                 "malformed" => r#"{"verdict":"APPROVE","verdict":"DENY"}"#.into(),
                 "conflicting" => r#"{"verdict":"APPROVE","decision":"DENY"}"#.into(),
-                _ => json!({"verdict":reply}).to_string(),
+                _ => review_reply(reply),
             };
             send_text(review, &text);
         }
-        if reply == "ESCALATE" && person {
+        if verdict == "ESCALATE" && person {
             let ask = pending_ask(&host, &scope).await;
             assert!(!f.workspace.join("memo.txt").exists());
-            answer_person(&host, &scope, ask, "yes", "").await;
+            answer_person(&host, &scope, ask, if approved { "yes" } else { "no" }, "").await;
         }
         submit_done(
             server
@@ -7215,6 +7573,16 @@ async fn model_reviewer_decides_exact_actions_and_fails_closed() {
                 event["event"]["kind"] == "reviewerDecision"
                     && event["event"]["verdict"] == verdict
                     && event["event"]["source"] == source
+                    && !event.to_string().contains("consentQuote")
+                    && (!matches!(reply, "critical" | "high")
+                        || (event["event"]["modelVerdict"] == "APPROVE"
+                            && event["event"]["risk"] == reply
+                            && event["event"]["reasonCode"]
+                                == if reply == "critical" {
+                                    "criticalRisk"
+                                } else {
+                                    "missingConsent"
+                                }))
                     && (verdict == "APPROVE"
                         || event["event"]["reason"]
                             .as_str()
@@ -7223,11 +7591,22 @@ async fn model_reviewer_decides_exact_actions_and_fails_closed() {
             }),
             "{events:?}"
         );
-        if reply != "ESCALATE" || !person {
+        if verdict != "ESCALATE" || !person {
             assert!(host.humans(scope, None).await.unwrap().requests.is_empty());
         }
         close(&host).await;
     }
+}
+
+fn review_reply(verdict: &str) -> String {
+    let reason = match verdict {
+        "APPROVE" => "authorizedScope",
+        "DENY" => "outsideScope",
+        "ESCALATE" => "unclearScope",
+        _ => panic!("unexpected verdict {verdict}"),
+    };
+    json!({"verdict":verdict, "risk":"medium", "authorization":"implied","reason":reason})
+        .to_string()
 }
 
 fn send_text(request: Request, text: &str) {
@@ -7251,6 +7630,50 @@ fn reviewer_fixture(server: &Server) -> (Value, Value) {
         .push(json!("reviewer"));
     cfg["reviewerModel"] = json!("local/reviewer");
     (doc, cfg)
+}
+
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+#[tokio::test]
+async fn model_reviewer_can_approve_or_deny_a_shell_action() {
+    for (verdict, expected) in [("APPROVE", true), ("DENY", false)] {
+        let mut server = Server::start().await;
+        let (mut doc, mut cfg) = reviewer_fixture(&server);
+        doc["agents"]["worker"]["permissions"] = json!({
+            "preset":"workspace", "reviewer":"model",
+            "rules":[{"action":"shell", "effect":"ask"}]
+        });
+        cfg["personReviewAvailable"] = json!(false);
+        let f = Fixture::new(&doc.to_string());
+        let host = open(&f, true)
+            .await
+            .with_argentic(serde_json::from_value(cfg).unwrap())
+            .unwrap();
+        let run = start(&host).await;
+        server.next().await.tool(
+            "shell",
+            json!({"command":"printf approved > reviewed-shell.txt"}),
+        );
+        let review = server.next().await;
+        assert_eq!(review.body["model"], "reviewer");
+        assert!(review.body["messages"]
+            .to_string()
+            .contains("reviewed-shell.txt"));
+        send_text(review, &review_reply(verdict));
+        submit_done(server.next().await);
+        completed(&finish(&host, &run).await);
+        assert_eq!(
+            f.workspace.join("reviewed-shell.txt").exists(),
+            expected,
+            "{verdict}"
+        );
+        close(&host).await;
+    }
 }
 
 fn send_with_usage(request: Request, response: String, tokens: u32) {
@@ -7337,7 +7760,7 @@ async fn argentic_review_reserves_and_charges_shared_tokens() {
         } else {
             let review = server.next_for("the model review").await;
             assert_eq!(review.body["model"], "reviewer");
-            let reply = json!({"choices":[{"index":0,"delta":{"content":"{\"verdict\":\"DENY\"}"},"finish_reason":"stop"}]});
+            let reply = json!({"choices":[{"index":0,"delta":{"content":review_reply("DENY")},"finish_reason":"stop"}]});
             let review_charge = 200;
             send_with_usage(
                 review,
@@ -7408,6 +7831,50 @@ async fn argentic_review_spends_the_same_http_request_allowance() {
 }
 
 #[tokio::test]
+async fn review_denials_stop_the_work_before_another_tool_can_run() {
+    let mut server = Server::start().await;
+    let (doc, cfg) = reviewer_fixture(&server);
+    let f = Fixture::new(&doc.to_string());
+    let host = open(&f, true)
+        .await
+        .with_argentic(serde_json::from_value(cfg).unwrap())
+        .unwrap();
+    let run = start(&host).await;
+    let calls: Vec<_> = (0..4)
+        .map(|index| {
+            json!({"index":index,"id":format!("write-{index}"),
+        "function":{"name":"write","arguments":json!({
+            "path":if index == 3 { "later.txt" } else { "memo.txt" },
+            "content":format!("attempt {index}")
+        }).to_string()}})
+        })
+        .collect();
+    let chunk =
+        json!({"choices":[{"index":0,"delta":{"tool_calls":calls},"finish_reason":"tool_calls"}]});
+    server.next().await.send(
+        StatusCode::OK,
+        format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+        "text/event-stream",
+    );
+    for _ in 0..3 {
+        let review = server.next().await;
+        assert_eq!(review.body["model"], "reviewer");
+        send_text(review, &review_reply("DENY"));
+    }
+    let state = tokio::select! {
+        _ = server.next() => panic!("a new request was sent after three denials"),
+        state = finish(&host, &run) => state,
+    };
+    assert_eq!(state["verdict"], "failed");
+    assert!(!f.workspace.join("later.txt").exists());
+    let stops: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM engine_flow030_work_events WHERE (ticket_json -> 'input' ->> 'eventJson') ->> '$.event.denialLimitReached' = 1",
+    ).fetch_one(&host.pool).await.unwrap();
+    assert_eq!(stops, 1);
+    close(&host).await;
+}
+
+#[tokio::test]
 async fn argentic_review_caps_requests_per_turn_and_work() {
     let mut server = Server::start().await;
     let (doc, cfg) = reviewer_fixture(&server);
@@ -7435,7 +7902,8 @@ async fn argentic_review_caps_requests_per_turn_and_work() {
             for _ in 0..4 {
                 let review = server.next().await;
                 assert_eq!(review.body["model"], "reviewer");
-                send_text(review, r#"{"verdict":"DENY"}"#);
+                // Invalid replies consume the review allowance, but are not policy denials.
+                send_text(review, "invalid response");
             }
         }
         next = server.next().await;
@@ -7614,7 +8082,7 @@ async fn escalated_person_approval_satisfies_live_person_requirement() {
         "rules":[{"action":"write","match":"memo.txt","effect":"ask"}]
     }))
     .unwrap();
-    send_text(review, r#"{"verdict":"ESCALATE"}"#);
+    send_text(review, &review_reply("ESCALATE"));
     answer_next_argentic_ask(&host, &run).await;
     let next = server.next().await;
     assert_write_applied(&next);
@@ -7638,7 +8106,7 @@ async fn h14_argentic_review_records_a_refusal_at_final_policy_check() {
     let review = server.next().await;
     assert_eq!(review.body["model"], "reviewer");
     host.policies.0.write().await.policy.read_only = true;
-    send_text(review, r#"{"verdict":"APPROVE"}"#);
+    send_text(review, &review_reply("APPROVE"));
     let next = server.next().await;
     assert!(!f.workspace.join("memo.txt").exists());
     submit_done(next);

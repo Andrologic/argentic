@@ -216,6 +216,7 @@ pub(crate) fn fixed_code(error: &EngineFailure) -> &'static str {
         "ARGENTIC_PROVIDER",
         "ARGENTIC_PROVIDER_CONFIG",
         "ARGENTIC_WORK_FAILED",
+        "REVIEW_DENIAL_LIMIT",
         "ARGENTIC_STOP_CLEANUP_UNCERTAIN",
         "WORK_RESOURCE_UNAVAILABLE",
         "WORK_MEMORY_LIMIT",

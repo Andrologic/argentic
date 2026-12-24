@@ -14,6 +14,31 @@ mod read_cycle;
 mod shell_output;
 
 #[test]
+fn review_denial_limit_counts_across_turns_and_latches_until_work_ends() {
+    let shared = Arc::new(Mutex::new(Budget::default()));
+    for turn in 1..=5 {
+        let review = ReviewBudget {
+            shared: shared.clone(),
+            turn,
+        };
+        assert!(!review.record_decision(true).unwrap());
+        assert_eq!(review.record_decision(true).unwrap(), turn == 5);
+        if turn < 5 {
+            assert!(!review.record_decision(false).unwrap());
+        } else {
+            assert!(matches!(
+                review.record_decision(false),
+                Err(Failure::ReviewDenialLimit)
+            ));
+            assert!(matches!(
+                review.reserve(1, 1),
+                Err(Failure::ReviewDenialLimit)
+            ));
+        }
+    }
+}
+
+#[test]
 fn optional_result_hints_are_bounded_and_do_not_close_open_schemas() {
     let prompt = |results: Value| {
         let tool = ToolDefinition {

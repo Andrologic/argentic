@@ -192,11 +192,14 @@ fn read_conflict(
 
 pub(super) fn admit_shell(
     policies: &[Policy],
-    person: bool,
+    has_reviewer: bool,
     pointer: &str,
     mode: ShellNetwork,
 ) -> Result<bool> {
-    if !policies.iter().all(|policy| policy.may_run_shell(person)) {
+    if !policies
+        .iter()
+        .all(|policy| policy.may_run_shell(has_reviewer))
+    {
         return Ok(false);
     }
     if mode == ShellNetwork::Blanket
@@ -340,19 +343,21 @@ pub(super) fn compile_layer(layer: &NormalizedPolicy) -> Result<Policy> {
         &rules,
     )
     .map(|policy| {
-        policy.with_directories(
-            layer
-                .directories()
-                .iter()
-                .map(|directory| {
-                    let zone = match directory.access {
-                        DirectoryAccess::Read => Zone::ReadDirectory,
-                        DirectoryAccess::Write => Zone::WriteDirectory,
-                    };
-                    (directory.canonical.clone(), zone)
-                })
-                .collect(),
-        )
+        policy
+            .with_person_required(layer.reviewer() == Some(crate::permissions::Reviewer::Person))
+            .with_directories(
+                layer
+                    .directories()
+                    .iter()
+                    .map(|directory| {
+                        let zone = match directory.access {
+                            DirectoryAccess::Read => Zone::ReadDirectory,
+                            DirectoryAccess::Write => Zone::WriteDirectory,
+                        };
+                        (directory.canonical.clone(), zone)
+                    })
+                    .collect(),
+            )
     })
     .map_err(|error| failure("PERMISSION", "/permissions", &error))
 }

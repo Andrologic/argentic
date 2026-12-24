@@ -484,13 +484,21 @@ fn recheck_shell(
     command: &str,
     approved_by: Option<ApprovalSource>,
 ) -> Result<(), String> {
+    if approved_by == Some(ApprovalSource::Model)
+        && policy
+            .policy
+            .as_ref()
+            .is_some_and(|layer| layer.person_required)
+    {
+        return Err("Shell requires human approval under the current policy".into());
+    }
     match policy
         .policy
         .as_ref()
         .map(|policy| policy.shell_effect(command))
     {
         Some(Effect::Deny) => Err("Shell permission denied by current policy".into()),
-        Some(Effect::Ask) if approved_by != Some(ApprovalSource::Person) => {
+        Some(Effect::Ask) if approved_by.is_none() => {
             Err("Shell permission denied by current policy".into())
         }
         _ => Ok(()),
