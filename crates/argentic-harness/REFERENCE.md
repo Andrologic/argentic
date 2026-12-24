@@ -685,6 +685,10 @@ errors, invalid replies and a 15-second deadline yield denial. Any effective
 `reviewer: "person"` takes priority over model review.
 
 Model reviews are limited to four requests per agent turn and 32 per work.
+Three consecutive policy denials or ten policy denials in one work stop
+that work with `REVIEW_DENIAL_LIMIT`, including its synchronous delegates.
+An approval or escalation resets the consecutive count. Transport, budget
+and response errors block the action without changing either denial count.
 With `maxTotalTokens`, the host reserves prompt and output tokens before a
 review and charges the reported usage to the work. A review that cannot fit
 is refused. If usage is missing, the reservation stays charged and the

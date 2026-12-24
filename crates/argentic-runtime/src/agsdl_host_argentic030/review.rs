@@ -156,7 +156,7 @@ impl ModelReviewer {
         &self,
         action: &Value,
         cancel: &CancellationToken,
-    ) -> std::result::Result<Verdict, String> {
+    ) -> std::result::Result<(Verdict, bool), String> {
         let provider = self
             .provider
             .as_ref()
@@ -308,11 +308,15 @@ impl ModelReviewer {
         };
         self.usage
             .provider(measurement.complete(&delivery, charged, verdict.as_ref().err()));
-        verdict.map_err(|error| match error {
+        let decision = verdict.map_err(|error| match error {
             Failure::Provider(error) => super::provider_failure("Reviewer provider", error).message,
             Failure::Port(message) => message,
             other => other.to_string(),
-        })
+        })?;
+        let stopped = work_budget
+            .record_decision(decision == Verdict::Deny)
+            .map_err(|error| error.to_string())?;
+        Ok((decision, stopped))
     }
 
     fn secret(&self, text: &str) -> bool {
@@ -434,14 +438,15 @@ impl ModelReviewer {
         Box::pin(async move {
             let native = &payload["nativeRequest"];
             let method = native["method"].as_str().unwrap_or_default();
-            let (decision, source, reason) = if person_required || !permits_model_review(native) {
-                (Verdict::Escalate, "personFloor", None)
-            } else {
-                match self.verdict(&payload, cancel).await {
-                    Ok(verdict) => (verdict, "model", None),
-                    Err(reason) => (Verdict::Deny, "reviewUnavailable", Some(reason)),
-                }
-            };
+            let (decision, source, reason, stopped) =
+                if person_required || !permits_model_review(native) {
+                    (Verdict::Escalate, "personFloor", None, false)
+                } else {
+                    match self.verdict(&payload, cancel).await {
+                        Ok((verdict, stopped)) => (verdict, "model", None, stopped),
+                        Err(reason) => (Verdict::Deny, "reviewUnavailable", Some(reason), false),
+                    }
+                };
             if cancel.is_cancelled() {
                 return respond(None).await;
             }
@@ -471,6 +476,7 @@ impl ModelReviewer {
                 "tool":native["params"]["tool"],
                 "argumentsDigest":native["params"]["argumentsDigest"],
                 "verdict":verdict,
+                "denialLimitReached":stopped,
                 "personAvailable":self.person.is_some(),
                 "source":source,
             });

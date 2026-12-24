@@ -1298,6 +1298,9 @@ impl Executor {
                 "Execution storage operation failed",
             )),
             Err(Failure::Provider(error)) => Err(provider_failure(protocol, error)),
+            Err(error @ Failure::ReviewDenialLimit) => {
+                Err(failure("REVIEW_DENIAL_LIMIT", "work", &error.to_string()))
+            }
             Err(error) => Err(failure("ARGENTIC_WORK_FAILED", "work", &error.to_string())),
         }
     }

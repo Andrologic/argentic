@@ -518,7 +518,13 @@ la provenance de l’accord par destination pour la durée de la commande shell.
 Une exigence humaine ultérieure invalide un accord du modèle. Chaque connexion
 d’un serveur MCP local sous Linux fait l’objet de son propre contrôle.
 
-Le Host vérifie la politique courante avant d’appliquer une acceptation.
+Trois refus de politique consécutifs ou dix sur le même travail arrêtent
+ce travail avec `REVIEW_DENIAL_LIMIT`. Le compteur est partagé avec les
+délégations synchrones. Une approbation ou une escalade remet la série à
+zéro. Les erreurs techniques bloquent l’action sans modifier les compteurs.
+Le journal marque le dernier verdict avec `denialLimitReached`.
+
+L’hôte vérifie la politique courante avant d’appliquer une acceptation.
 Après la prise des verrous de l’outil, il revérifie chaque action sur un fichier, même si la politique
 capturée l’autorisait sans approbation. Si la politique courante exige une
 approbation, le Host vérifie qu’elle couvre cette action et qu’elle émane

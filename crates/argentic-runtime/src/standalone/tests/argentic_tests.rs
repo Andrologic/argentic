@@ -7677,6 +7677,50 @@ async fn argentic_review_spends_the_same_http_request_allowance() {
 }
 
 #[tokio::test]
+async fn review_denials_stop_the_work_before_another_tool_can_run() {
+    let mut server = Server::start().await;
+    let (doc, cfg) = reviewer_fixture(&server);
+    let f = Fixture::new(&doc.to_string());
+    let host = open(&f, true)
+        .await
+        .with_argentic(serde_json::from_value(cfg).unwrap())
+        .unwrap();
+    let run = start(&host).await;
+    let calls: Vec<_> = (0..4)
+        .map(|index| {
+            json!({"index":index,"id":format!("write-{index}"),
+        "function":{"name":"write","arguments":json!({
+            "path":if index == 3 { "later.txt" } else { "memo.txt" },
+            "content":format!("attempt {index}")
+        }).to_string()}})
+        })
+        .collect();
+    let chunk =
+        json!({"choices":[{"index":0,"delta":{"tool_calls":calls},"finish_reason":"tool_calls"}]});
+    server.next().await.send(
+        StatusCode::OK,
+        format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+        "text/event-stream",
+    );
+    for _ in 0..3 {
+        let review = server.next().await;
+        assert_eq!(review.body["model"], "reviewer");
+        send_text(review, r#"{"verdict":"DENY"}"#);
+    }
+    let state = tokio::select! {
+        _ = server.next() => panic!("a new request was sent after three denials"),
+        state = finish(&host, &run) => state,
+    };
+    assert_eq!(state["verdict"], "failed");
+    assert!(!f.workspace.join("later.txt").exists());
+    let stops: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM engine_flow030_work_events WHERE (ticket_json -> 'input' ->> 'eventJson') ->> '$.event.denialLimitReached' = 1",
+    ).fetch_one(&host.pool).await.unwrap();
+    assert_eq!(stops, 1);
+    close(&host).await;
+}
+
+#[tokio::test]
 async fn argentic_review_caps_requests_per_turn_and_work() {
     let mut server = Server::start().await;
     let (doc, cfg) = reviewer_fixture(&server);
@@ -7704,7 +7748,8 @@ async fn argentic_review_caps_requests_per_turn_and_work() {
             for _ in 0..4 {
                 let review = server.next().await;
                 assert_eq!(review.body["model"], "reviewer");
-                send_text(review, r#"{"verdict":"DENY"}"#);
+                // Invalid replies consume the review allowance, but are not policy denials.
+                send_text(review, "invalid response");
             }
         }
         next = server.next().await;
