@@ -75,6 +75,10 @@ path = "src/bin/argentic-host.rs"
 name = "approval_boundary"
 required-features = ["dev-support"]
 
+[[example]]
+name = "review-eval"
+required-features = ["dev-support"]
+
 [[test]]
 name = "content_reader"
 harness = false

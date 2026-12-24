@@ -559,6 +559,10 @@ refus ou d’une escalade. Les arguments bruts transmis au relecteur ne
 figurent pas dans `reviewerDecision`.
 [AgSDL 0.4.0, reviewer](https://github.com/Andrologic/AgSDL/blob/v0.4.0/spec/agents.md#reviewer)
 
+Le [banc de revue](audit-harnais/revue-automatique.md#contrôler-le-banc-hors-ligne)
+permet de comparer les décisions de plusieurs modèles sur des cas fictifs,
+sans exécuter les actions proposées.
+
 `delegate` applique les plafonds effectifs du parent à l’action de
 délégation. Le sous-agent reçoit une conversation neuve et un registre de
 lecture seule intersecté avec les plafonds du parent. Il peut lire les

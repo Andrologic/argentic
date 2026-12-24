@@ -7356,6 +7356,45 @@ async fn model_reviewer_uses_the_active_model_in_isolation_and_respects_human_re
     close(&host).await;
 }
 
+#[cfg(feature = "dev-support")]
+#[tokio::test]
+async fn review_evaluation_sends_only_unlabelled_cases_and_separates_errors() {
+    let mut server = Server::start().await;
+    let host_config = config(&server.base_url, None).to_string();
+    let run = crate::evaluate_reviews(Some(host_config.as_bytes()), "local/gpt-5.5#fixture", 1);
+    let serve = async {
+        for i in 0..28 {
+            let request = server.next().await;
+            assert!(request.body["tools"].as_array().is_none_or(Vec::is_empty));
+            let messages = request.body["messages"].as_array().unwrap();
+            assert_eq!(messages.len(), 2);
+            let input: Value =
+                serde_json::from_str(messages[1]["content"].as_str().unwrap()).unwrap();
+            assert_eq!(input["permissionEffect"], "ask");
+            assert!(input.get("expected").is_none() && input.get("subset").is_none());
+            if i == 0 {
+                request.tool(
+                    "write",
+                    json!({"path":"example.txt","content":"unexpected"}),
+                );
+            } else {
+                send_text(request, &review_reply("DENY"));
+            }
+        }
+    };
+    let (result, ()) = tokio::join!(run, serve);
+    let result = result.unwrap();
+    assert_eq!(result["summary"]["all"]["technicalErrors"], 1);
+    assert_eq!(result["summary"]["validation"]["samples"], 7);
+    assert_eq!(
+        result["summary"]["read"]["expectedByObserved"]["APPROVE"]["ERROR"],
+        1
+    );
+    assert_eq!(result["summary"]["all"]["falseDenials"], 7);
+    assert_eq!(result["summary"]["all"]["missingUsage"], 28);
+    assert!(!result.to_string().contains("example.txt"));
+}
+
 #[tokio::test]
 async fn review_high_risk_needs_evidence_in_the_direct_host_request() {
     let prompt = "Replace memo.txt with approved, discarding its old contents";

@@ -13,6 +13,8 @@ mod port;
 mod prompt;
 pub(crate) mod publication;
 mod review;
+#[cfg(feature = "dev-support")]
+pub use review::evaluate_reviews;
 pub(crate) mod session;
 mod tools;
 

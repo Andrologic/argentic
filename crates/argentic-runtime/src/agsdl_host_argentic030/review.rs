@@ -51,6 +51,93 @@ pub(super) struct ModelReviewer {
     pub delivered_steer: Mutex<Vec<Value>>,
 }
 
+#[cfg(feature = "dev-support")]
+mod evaluation;
+#[cfg(feature = "dev-support")]
+pub use evaluation::evaluate_reviews;
+
+fn review_context(
+    action: &Value,
+    policy: &str,
+    person: bool,
+    mission: &str,
+    origin: Origin,
+    steering: &[Value],
+    recent: &[Value],
+) -> String {
+    json!({
+        "action": action, "permissionEffect":"ask", "policyDigest":policy,
+        "personAvailable":person, "activeMission":mission, "missionOrigin":origin,
+        "deliveredSteer":steering, "recentConversation":recent,
+    })
+    .to_string()
+}
+
+async fn review_stream(
+    provider: &dyn Provider,
+    model: &ModelName,
+    reasoning_effort: Option<&str>,
+    context: String,
+    delivery: &argentic_harness::providers::DeliveryProgress,
+    cancel: &CancellationToken,
+) -> std::result::Result<(String, Finish, Option<argentic_harness::providers::Usage>), Failure> {
+    let messages = [Message::System(INSTRUCTIONS.into()), Message::User(context)];
+    let limits = TurnLimits {
+        timeout: REVIEW_TIME,
+        response_bytes: REVIEW_RESPONSE_BYTES,
+    };
+    let work = async {
+        let mut response = provider
+            .stream(
+                Request {
+                    model,
+                    reasoning_effort,
+                    messages: &messages,
+                    tools: &[],
+                    tool_choice: ToolChoice::Auto,
+                    tool_choice_rejected: None,
+                    max_output_tokens: REVIEW_OUTPUT_TOKENS,
+                    limits,
+                    delivery: delivery.clone(),
+                },
+                cancel.child_token(),
+            )
+            .await?;
+        delivery.report(DeliveryStatus::Accepted);
+        let mut text = String::new();
+        while let Some(chunk) = response.next().await {
+            match chunk? {
+                Chunk::Text(part) => {
+                    if text.len().saturating_add(part.len()) > REVIEW_RESPONSE_BYTES {
+                        return Err(Failure::Port(
+                            "Reviewer response exceeds its byte limit".into(),
+                        ));
+                    }
+                    text.push_str(&part);
+                }
+                Chunk::End { finish, usage } => {
+                    return Ok((text, finish, usage));
+                }
+                Chunk::ToolCall(_) => {
+                    return Err(Failure::Port(
+                        "Reviewer returned an unexpected tool call".into(),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        Err(Failure::Port(
+            "Reviewer stream ended without a final verdict".into(),
+        ))
+    };
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(Failure::Cancelled),
+        decision = tokio::time::timeout(REVIEW_TIME, work) =>
+            decision.unwrap_or(Err(ProviderError::TurnTimeout.into())),
+    }
+}
+
 impl ModelReviewer {
     async fn verdict(
         &self,
@@ -85,21 +172,18 @@ impl ModelReviewer {
         } else {
             self.mission_origin
         };
-        let context = json!({
-            "action":action,
-            "permissionEffect":"ask",
-            "policyDigest":self.policy_digest,
-            "personAvailable":self.person.is_some(),
-            "activeMission":mission,
-            "missionOrigin":origin,
-            "deliveredSteer":delivered_steer,
-            "recentConversation":recent,
-        });
-        let instructions = INSTRUCTIONS;
-        let context = context.to_string();
+        let context = review_context(
+            action,
+            &self.policy_digest,
+            self.person.is_some(),
+            mission,
+            origin,
+            &delivered_steer,
+            &recent,
+        );
         // Reserve a token per UTF-8 byte plus framing for the two messages.
         // The provider's terminal usage replaces this estimate.
-        let prompt_tokens = (instructions.len() + context.len()) as u64 + 128;
+        let prompt_tokens = (INSTRUCTIONS.len() + context.len()) as u64 + 128;
         let no_budget = "Reviewer work budget is unavailable";
         let work_budget = self
             .budget
@@ -107,11 +191,6 @@ impl ModelReviewer {
             .map_err(|_| no_budget)?
             .clone()
             .ok_or(no_budget)?;
-        let messages = [Message::System(instructions.into()), Message::User(context)];
-        let limits = TurnLimits {
-            timeout: REVIEW_TIME,
-            response_bytes: REVIEW_RESPONSE_BYTES,
-        };
         let reservation = work_budget
             .reserve(prompt_tokens, REVIEW_OUTPUT_TOKENS)
             .map_err(|error| error.to_string())?
@@ -122,63 +201,22 @@ impl ModelReviewer {
             RequestKind::Review,
             REVIEW_OUTPUT_TOKENS,
         );
-        let work = async {
-            let mut response = provider
-                .stream(
-                    Request {
-                        model: &self.model,
-                        reasoning_effort: self.reasoning_effort,
-                        messages: &messages,
-                        tools: &[],
-                        tool_choice: ToolChoice::Auto,
-                        tool_choice_rejected: None,
-                        max_output_tokens: REVIEW_OUTPUT_TOKENS,
-                        limits,
-                        delivery: delivery.clone(),
-                    },
-                    cancel.child_token(),
-                )
-                .await?;
-            delivery.report(DeliveryStatus::Accepted);
-            let mut text = String::new();
-            while let Some(chunk) = response.next().await {
-                match chunk? {
-                    Chunk::Text(part) => {
-                        if text.len().saturating_add(part.len()) > REVIEW_RESPONSE_BYTES {
-                            return Err(Failure::Port(
-                                "Reviewer response exceeds its byte limit".into(),
-                            ));
-                        }
-                        text.push_str(&part);
-                    }
-                    Chunk::End { finish, usage } => {
-                        measurement.terminal(finish, usage);
-                        return Ok((text, finish, usage));
-                    }
-                    Chunk::ToolCall(_) => {
-                        return Err(Failure::Port(
-                            "Reviewer returned an unexpected tool call".into(),
-                        ));
-                    }
-                    _ => {}
-                }
-            }
-            Err(Failure::Port(
-                "Reviewer stream ended without a final verdict".into(),
-            ))
-        }
+        let response = review_stream(
+            provider.as_ref(),
+            &self.model,
+            self.reasoning_effort,
+            context,
+            &delivery,
+            cancel,
+        )
         .instrument(tracing::info_span!(
             "argentic.provider.review",
             turn = work_budget.turn()
-        ));
-        let response = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => Err(Failure::Cancelled),
-            decision = tokio::time::timeout(REVIEW_TIME, work) =>
-                decision.unwrap_or(Err(ProviderError::TurnTimeout.into())),
-        };
+        ))
+        .await;
         let (charged, verdict) = match response {
             Ok((text, finish, usage)) => {
+                measurement.terminal(finish, usage);
                 let charged = usage
                     .map_or(prompt_tokens + u64::from(REVIEW_OUTPUT_TOKENS), |usage| {
                         usage.prompt_tokens.saturating_add(usage.completion_tokens)

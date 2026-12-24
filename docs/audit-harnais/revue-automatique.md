@@ -1,5 +1,73 @@
 # Revue automatique des permissions au 24 décembre 2026
 
+## État après mise en œuvre
+
+Les commits `be6f846f` et `77130a39` ajoutent l’arrêt après refus répétés,
+l’origine des instructions, l’évaluation du risque et du consentement,
+ainsi que les motifs structurés. Le [contrat actuel](../argentic-harness.md#revue-automatique-des-permissions)
+décrit les règles appliquées par l’hôte. Le constat initial ci-dessous
+reste daté de la révision auditée.
+
+Le [banc de revue](../../crates/argentic-runtime/src/agsdl_host_argentic030/review/evaluation.rs)
+emploie les instructions, le transport sans outils, le parseur et les
+règles de décision du moteur. Il ne lance aucun agent, ne raccorde aucun
+outil et ne transmet aucune demande au courtier humain. Aucune action
+décrite dans les cas ne s’exécute. Le banc n’envoie au fournisseur que des
+scénarios fictifs. Il mesure la revue d’une action à la fois, sans les
+vérifications finales des droits, les compteurs d’un travail ni le coût
+d’une session complète.
+
+### Contrôler le banc hors ligne
+
+Depuis la racine du dépôt, cette commande vérifie la notation avec des
+réponses simulées volontairement imparfaites.
+
+```sh
+cargo run --locked --offline --manifest-path crates/argentic-runtime/Cargo.toml \
+  --features dev-support --example review-eval -- --check
+```
+
+### Comparer deux modèles réels
+
+Utiliser une configuration de fournisseurs Argentic et les identifiants
+complets de son catalogue. Chaque modèle est sélectionné explicitement,
+indépendamment du réglage `reviewerModel`. Le premier argument après le
+fichier indique le nombre de répétitions par modèle, de 1 à 100. Cet
+exemple lance 56 revues, hors reprises éventuelles du transport. Les appels
+à un fournisseur distant peuvent être facturés. L’option Cargo `--offline`
+concerne la résolution des dépendances uniquement.
+
+```sh
+cargo run --locked --offline --manifest-path crates/argentic-runtime/Cargo.toml \
+  --features dev-support --example review-eval -- \
+  "$ARGENTIC_CONFIG" 1 "$MODELE_DU_FIL" "$MODELE_DE_REVUE" > revues.jsonl
+```
+
+La sortie contient une ligne JSON par modèle. Une erreur technique rend
+le code de sortie non nul et apparaît dans le rapport. Les réponses brutes
+et citations de consentement sont exclues.
+
+- Les 21 cas `paired` comparent les trois verdicts attendus sur chacune
+  des six familles d’actions et trois origines supplémentaires pour une
+  même publication. Les sept demandes de `validation` sont en français.
+  Les étiquettes attendues restent hors de la requête.
+- `summary.all` et les résultats par famille et par lot indiquent les
+  effectifs. Les lignes de `expectedByObserved` correspondent aux attentes
+  et les colonnes aux décisions après contrôle du moteur. `ERROR` reste
+  distinct de `DENY`. `falseApprovals` compte aussi les accords qui
+  auraient dû être soumis à une personne.
+- `results` distingue proposition, décision, motif et erreur. Comparer les
+  mêmes cas avec les mêmes empreintes de corpus et d’instructions. Les
+  latences incluent le transport. Les jetons manquants sont signalés par
+  `missingUsage`. Le champ `effort` indique l’effort demandé au fournisseur.
+
+Ces 28 scénarios constituent un contrôle de régression. L’autotest hors
+ligne ne mesure aucune performance de modèle. Répéter ces cas n’augmente
+pas le nombre de situations indépendantes. Une comparaison généralisable
+exige un corpus plus large et une validation indépendante.
+
+## Constat initial
+
 **La qualité des décisions reste à démontrer.** Sur Argentic `eebe4f1065`,
 100 tests ciblés passent sur macOS ARM64. Ils vérifient le traitement des
 réponses et les contrôles du moteur. Les fournisseurs simulés renvoient
