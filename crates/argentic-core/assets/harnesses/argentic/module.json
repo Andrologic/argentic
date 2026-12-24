@@ -39,7 +39,7 @@
     },
     "reviewer.model": {
       "support": "native",
-      "note": "Requires a host-configured reviewer model. MCP asks require a person. Model errors deny the action."
+      "note": "The host configures the model for agent tool asks. Human requirements take precedence. Model errors deny the action."
     },
     "directories": {
       "support": "native",
@@ -83,7 +83,7 @@
       "allow": "harness",
       "ask": "harness",
       "deny": "harness",
-      "note": "Each tool is evaluated by server/tool across the effective policy. MCP asks require a person and are denied without one."
+      "note": "Each tool is evaluated by server/tool across the effective policy. An ask covers one call with its exact arguments and requires an eligible reviewer."
     },
     "delegate": {
       "allow": "harness",

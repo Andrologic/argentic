@@ -476,7 +476,9 @@ impl ActionPolicyLease {
             _guard: Box::new(guard),
         }
     }
-    /// Supply the locked policy for Argentic to apply to dynamically discovered paths.
+    /// Supply the locked policy for dynamic paths, proxy destinations and
+    /// model-reviewed MCP calls. Keep the underlying guards until delivery.
+    /// A model verdict alone cannot authorize an MCP call without this policy.
     pub fn with_argentic_policy(
         mut self,
         policy: crate::permissions::NormalizedPolicy,

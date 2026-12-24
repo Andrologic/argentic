@@ -381,9 +381,12 @@ permissions donnent accès. La compaction conserve l’échange d’activation.
 
 Argentic et Codex partagent la découverte et l’exécution des outils MCP. Argentic
 associe chaque nom exposé au modèle au couple `serveur/outil` du document.
-Une règle `ask` suspend l’appel jusqu’à la décision d’une personne. Sans
-relecteur humain, l’appel est refusé. Le transport stdio local utilise Seatbelt
-sur macOS ARM64. Streamable HTTP utilise l’autorisation du Host et son délai
+Une règle `ask` suspend l’appel jusqu’à la décision du relecteur. L’accord
+porte sur cet appel et ses arguments. Pour un outil découvert à la demande,
+Argentic vérifie à nouveau sa définition après l’accord. Si elle a changé,
+l’agent doit rechercher l’outil et soumettre un nouvel appel.
+
+Le transport stdio local utilise Seatbelt sur macOS ARM64. Streamable HTTP utilise l’autorisation du Host et son délai
 d’appel. Lors d’un Stop, un appel distant déjà transmis et dont la fin ne peut
 être attestée produit `MCP_TERMINATION_UNCERTAIN`. La mise en pause opérateur
 est indisponible pour les runs qui sélectionnent des serveurs MCP.
@@ -471,6 +474,31 @@ sans commentaire, une échéance atteinte ou l’absence de relecteur humain
 termine le travail avec `PLAN_REJECTED`.
 [AgSDL 0.4.0, plan first](https://github.com/Andrologic/AgSDL/blob/v0.4.0/spec/agents.md#plan-first)
 
+### Revue automatique des permissions
+
+Pour activer la revue automatique, indiquez `"reviewer": "model"` dans les
+permissions de l’agent ou dans la politique approuvée de l’hôte. Conservez
+les droits et les règles existants. Par exemple, cet agent demande une revue
+pour chaque commande shell dans l’espace de travail.
+
+```json
+{
+  "permissions": {
+    "preset": "workspace",
+    "reviewer": "model",
+    "rules": [{ "action": "shell", "effect": "ask" }]
+  }
+}
+```
+
+Le réglage choisit qui répond à `ask`. Il ne transforme aucune règle en
+`allow`. Contrairement à une autorisation systématique de type YOLO, le
+modèle peut refuser l’action ou demander une décision humaine. Un `deny`
+reste bloquant. La présence de `"reviewer": "person"` dans une seule des
+politiques applicables impose une personne. Les étapes `approval`, les plans
+`planFirst: "ask"` et le consentement aux connexions MCP distantes conservent
+leurs contrôles propres. Sans personne disponible, une escalade est refusée.
+
 Le Host sélectionne le relecteur dans son catalogue de fournisseurs avec
 `reviewerModel`. Le modèle reçoit l’action exacte, son contexte de politique
 et des extraits bornés de la conversation. La requête prévoit 2 048 jetons
@@ -479,11 +507,14 @@ La réponse doit contenir un seul objet JSON dont le champ `verdict` vaut
 `APPROVE`, `DENY` ou `ESCALATE`. Un bloc de code Markdown et des champs
 supplémentaires compatibles avec le verdict sont acceptés. Une erreur, un
 délai dépassé ou une réponse invalide produit un refus. Le modèle peut examiner
-les commandes shell et les destinations réseau soumises à `ask` en mode
-`intercept`. Les demandes MCP exigent encore une personne.
-Il vérifie la politique
-courante avant d’appliquer une acceptation. Après la prise des verrous de
-l’outil, il revérifie chaque action sur un fichier, même si la politique
+les lectures, les écritures, les délégations, les commandes shell, les appels
+MCP et les destinations réseau du proxy en mode `intercept`. Le proxy conserve
+la provenance de l’accord par destination pour la durée de la commande shell.
+Une exigence humaine ultérieure invalide un accord du modèle. Chaque connexion
+d’un serveur MCP local sous Linux fait l’objet de son propre contrôle.
+
+Le Host vérifie la politique courante avant d’appliquer une acceptation.
+Après la prise des verrous de l’outil, il revérifie chaque action sur un fichier, même si la politique
 capturée l’autorisait sans approbation. Si la politique courante exige une
 approbation, le Host vérifie qu’elle couvre cette action et qu’elle émane
 d’un relecteur habilité. Une personne qui accepte une demande après

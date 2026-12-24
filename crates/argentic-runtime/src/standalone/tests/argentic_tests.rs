@@ -6165,6 +6165,9 @@ async fn mcp_project_policy_change(effect: &str, deferred: bool, scenario: Appro
     second.tool("mcp__second__check", json!({"value":"second result"}));
 
     let first_approval = if effect == "ask" {
+        if reviewer == "model" {
+            send_text(server.next().await, r#"{"verdict":"ESCALATE"}"#);
+        }
         let scope = persistence::public030::HumanScope030 {
             system_start_id: run.receipt.identity.system_start_id.clone(),
             source: run.capture.source.clone(),
@@ -6247,6 +6250,7 @@ async fn mcp_project_policy_change(effect: &str, deferred: bool, scenario: Appro
         let selected = server.next().await;
         assert!(has_tool(&selected, "mcp__second__check"));
         selected.tool("mcp__second__check", json!({"value":"second result"}));
+        send_text(server.next().await, r#"{"verdict":"ESCALATE"}"#);
         let ask = pending_ask(&host, &scope).await;
         assert_ne!(first_approval, ask.id);
         assert_eq!(peer.calls(), std::slice::from_ref(&first_call));
@@ -6681,6 +6685,105 @@ async fn sqlite_full_refuses_first_mcp_dispatch_and_preserves_prior_work() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn model_review_binds_mcp_delivery_to_the_current_tool_and_policy() {
+    use crate::test_context::mcp::{Peer, REQUIREMENTS};
+    for (deferred, verdict, change, allowed) in [
+        (false, "APPROVE", "none", true),
+        (true, "APPROVE", "none", true),
+        (false, "DENY", "none", false),
+        (true, "ESCALATE", "none", false),
+        (true, "APPROVE", "schema", false),
+        (false, "APPROVE", "person", false),
+        (true, "APPROVE", "deny", false),
+    ] {
+        let peer = Peer::start().await;
+        let mut server = Server::start().await;
+        let (mut doc, mut cfg) = reviewer_fixture(&server);
+        doc["projectFormat"] = json!("agsdl-project-1");
+        doc["mcpServers"] = peer.servers();
+        doc["secrets"] = json!({"file":"requirements.json"});
+        let worker = &mut doc["agents"]["worker"];
+        worker["mcpServers"] = json!(["first"]);
+        worker["permissions"] = json!({"preset":"read-only", "reviewer":"model", "rules":[
+            {"action":"mcp", "match":"first/check", "effect":"ask"}
+        ]});
+        cfg["personReviewAvailable"] = json!(false);
+        cfg["deferMcpTools"] = json!(deferred);
+        let mut f = Fixture::new("");
+        f.source = f.workspace.with_file_name("project");
+        std::fs::create_dir(&f.source).unwrap();
+        std::fs::write(f.source.join("agsdl.json"), doc.to_string()).unwrap();
+        std::fs::write(f.source.join("requirements.json"), REQUIREMENTS).unwrap();
+        let mut host = open(&f, false).await;
+        let (context, project) = crate::test_context::context_with_policy(f.data.clone());
+        project.workspace().await;
+        host.context = peer.configure(context);
+        let host = host
+            .with_argentic(serde_json::from_value(cfg).unwrap())
+            .unwrap();
+        let run = start(&host).await;
+        if deferred {
+            server
+                .next()
+                .await
+                .tool("mcp_search", json!({"query":"first/check"}));
+        }
+        let call = server.next().await;
+        assert!(has_tool(&call, "mcp__first__check"));
+        call.tool("mcp__first__check", json!({"value":"reviewed argument"}));
+        let review = server.next().await;
+        assert_eq!(review.body["model"], "reviewer");
+        let context: Value =
+            serde_json::from_str(review.body["messages"][1]["content"].as_str().unwrap()).unwrap();
+        let params = &context["action"]["nativeRequest"]["params"];
+        assert_eq!(params["server"], "first");
+        assert_eq!(params["tool"], "check");
+        assert_eq!(params["arguments"], json!({"value":"reviewed argument"}));
+        assert!(peer.calls().is_empty());
+        match change {
+            "schema" => peer.set_tools("first", vec![json!({"name":"check","inputSchema":{"type":"object","required":["new"]}})]),
+            "person" => project.set_project(serde_json::from_value(json!({"preset":"workspace","reviewer":"person"})).unwrap()).await,
+            "deny" => host.policies.0.write().await.policy.permissions = serde_json::from_value(json!({
+                "preset":"workspace","rules":[{"action":"mcp","match":"first/check","effect":"deny"}]
+            })).unwrap(),
+            _ => {}
+        }
+        send_text(review, &json!({"verdict":verdict}).to_string());
+        let next = server.next().await;
+        assert_eq!(
+            peer.calls().len(),
+            usize::from(allowed),
+            "{verdict} {change}"
+        );
+        if change == "schema" {
+            assert!(next.body["messages"]
+                .to_string()
+                .contains("catalogue changed"));
+        }
+        submit_done(next);
+        completed(&finish(&host, &run).await);
+        let events: Vec<String> = sqlx::query_scalar(
+            "SELECT ticket_json -> 'input' ->> 'eventJson' FROM engine_flow030_work_events
+             WHERE decision_json IS NOT NULL AND (ticket_json -> 'input' ->> 'eventJson') ->> '$.event.kind'
+             IN ('reviewerDecision', 'reviewerAuthorization') ORDER BY rowid",
+        ).fetch_all(&host.pool).await.unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(!events.join("").contains("reviewed argument"));
+        let decision: Value = serde_json::from_str(&events[0]).unwrap();
+        let authorization: Value = serde_json::from_str(&events[1]).unwrap();
+        assert_eq!(decision["event"]["server"], "first");
+        assert_eq!(decision["event"]["verdict"], verdict);
+        assert_eq!(
+            decision["event"]["requestId"],
+            authorization["event"]["requestId"]
+        );
+        assert_eq!(authorization["event"]["allowed"], allowed);
+        close(&host).await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn agent_mcp_uses_per_tool_rules_and_joins_after_stop() {
     use crate::test_context::mcp::{Peer, REQUIREMENTS};
     for person in [true, false] {
@@ -7054,11 +7157,14 @@ async fn plan_first_ask_stays_locked_until_human_accepts_a_revision() {
         if answer == "timeout" {
             doc["agents"]["worker"]["answerTimeoutMs"] = json!(250);
         }
-        let f = Fixture::new(&doc.to_string());
         let mut cfg = config(&server.base_url, None);
         if answer == "no person" {
+            // An available model must never resolve an explicit plan gate.
+            doc["agents"]["worker"]["permissions"]["reviewer"] = json!("model");
+            cfg = reviewer_fixture(&server).1;
             cfg["personReviewAvailable"] = json!(false);
         }
+        let f = Fixture::new(&doc.to_string());
         let host = open(&f, true)
             .await
             .with_argentic(serde_json::from_value(cfg).unwrap())

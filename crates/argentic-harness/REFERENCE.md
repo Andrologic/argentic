@@ -679,7 +679,8 @@ The Host records `APPROVE`, `DENY` or `ESCALATE` as a `reviewerDecision` work
 event, with a reason for denial or escalation.
 The Host rechecks policy before delivering an approval and records the final
 outcome as a `reviewerAuthorization` event with the same request ID. Provider
-errors, invalid replies and a 15-second deadline yield denial. MCP asks require a person.
+errors, invalid replies and a 15-second deadline yield denial. Any effective
+`reviewer: "person"` takes priority over model review.
 
 Model reviews are limited to four requests per agent turn and 32 per work.
 With `maxTotalTokens`, the host reserves prompt and output tokens before a
@@ -1345,8 +1346,8 @@ an explicit refusal as a filtered finish.
   exchange in the conversation.
 - The Host discovers tools from selected MCP servers and exposes them with
   provider-safe names, typically `mcp__server__tool`. Permissions apply to the
-  original `server/tool` name. An `ask` requires a person and never grants
-  lasting access. MCP arguments containing the provider credential are refused
+  original `server/tool` name. An `ask` covers one call with its exact arguments. The host
+  rechecks the selection for deferred tools before dispatch. MCP arguments containing the provider credential are refused
   before approval or dispatch. Remote servers use the Host's authorized
   Streamable HTTP transport. Stop closes admission and
   joins local sessions. A dispatched remote call whose termination cannot be

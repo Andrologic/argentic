@@ -18,6 +18,10 @@ pub(crate) struct AgentActionHumans030 {
 pub type Respond030<'a> = Box<dyn FnOnce(bool) -> BoxFuture<'a, Result<()>> + Send + 'a>;
 pub type PrepareAction030<'a> = Box<dyn FnOnce() -> BoxFuture<'a, bool> + Send + 'a>;
 
+/// Refresh the selected tool and check the reviewer against current policy.
+pub type PrepareMcp030<'a> =
+    Box<dyn FnOnce(argentic_harness::tools::ApprovalSource) -> BoxFuture<'a, bool> + Send + 'a>;
+
 pub type RespondArgentic030<'a> = Box<
     dyn FnOnce(Option<argentic_harness::tools::ApprovalSource>) -> BoxFuture<'a, Result<()>>
         + Send
@@ -25,6 +29,12 @@ pub type RespondArgentic030<'a> = Box<
 >;
 
 pub(crate) fn permits_model_review(native: &serde_json::Value) -> bool {
+    if native["method"] == "mcp/tool/requestApproval" {
+        let params = &native["params"];
+        return params["server"].as_str().is_some_and(|s| !s.is_empty())
+            && params["tool"].as_str().is_some_and(|s| !s.is_empty())
+            && params["arguments"].is_object();
+    }
     native["method"] == "argentic/tool/requestApproval"
         && native["params"]["actions"]
             .as_array()
@@ -114,6 +124,29 @@ pub trait CommandApprovals030: Send + Sync {
         respond: Respond030<'a>,
     ) -> BoxFuture<'a, Result<()>>;
 
+    /// MCP approvals default to the human broker. A model reviewer must
+    /// preserve the source of the decision through catalogue preparation.
+    fn answer_mcp<'a>(
+        &'a self,
+        work: &'a flow::FlowWorkAttempt030,
+        payload: serde_json::Value,
+        cancel: &'a CancellationToken,
+        _person_required: bool,
+        prepare: Option<PrepareMcp030<'a>>,
+        respond: Respond030<'a>,
+    ) -> BoxFuture<'a, Result<()>> {
+        match prepare {
+            Some(prepare) => self.answer_prepared(
+                work,
+                payload,
+                cancel,
+                Box::new(move || prepare(argentic_harness::tools::ApprovalSource::Person)),
+                respond,
+            ),
+            None => self.answer(work, payload, cancel, respond),
+        }
+    }
+
     /// Run preparation after a positive human resolution and before taking
     /// the delivery guards. A failed preparation must refuse the delivery.
     fn answer_prepared<'a>(
@@ -162,13 +195,30 @@ impl CommandApprovals030 for AgentActionHumans030 {
         respond: Respond030<'a>,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            if !permits_model_review(&payload["nativeRequest"]) {
+            if payload["reviewer"] != "model" || !permits_model_review(&payload["nativeRequest"]) {
                 return respond(false).await;
             }
             let view =
                 flow::inspect_run(self.host.flow030(), &self.host, &self.pool, attempt.owner())
                     .await?;
             let policy = self.policy.lock_current(&view.capture, &payload).await?;
+            // Older embedded MCP brokers only screened requests for human
+            // delivery. Require a live Argentic policy for a model verdict.
+            if payload["nativeRequest"]["method"] == "mcp/tool/requestApproval" {
+                use crate::permissions::{evaluate_requested, ActionRequest, Effect, Reviewer};
+                let params = &payload["nativeRequest"]["params"];
+                let request = ActionRequest::Mcp {
+                    server: params["server"].as_str().unwrap_or_default().into(),
+                    tool: params["tool"].as_str().map(str::to_owned),
+                };
+                if !policy.argentic.as_ref().is_some_and(|(layer, _)| {
+                    layer.reviewer() != Some(Reviewer::Person)
+                        && evaluate_requested(layer, &request)
+                            .is_ok_and(|effect| effect != Effect::Deny)
+                }) {
+                    return respond(false).await;
+                }
+            }
             let admission = operator.admit_turn().await?;
             let allowed = policy.allows() && admission.is_some() && !cancel.is_cancelled();
             respond(allowed).await

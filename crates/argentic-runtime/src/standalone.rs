@@ -350,7 +350,13 @@ impl ActionPolicySource for Policies {
                         )
                         .is_ok_and(|effect| effect != Effect::Deny)
                     });
-                return Ok(ActionPolicyLease::new(allowed, guard));
+                let read_only = guard.policy.read_only;
+                let allowed = allowed
+                    && !(payload["reviewer"] == "model"
+                        && policy.reviewer() == Some(Reviewer::Person));
+                return Ok(
+                    ActionPolicyLease::new(allowed, guard).with_argentic_policy(policy, read_only)
+                );
             }
             if native["method"] == "argentic/tool/requestApproval" {
                 let requests: Vec<ActionRequest> =

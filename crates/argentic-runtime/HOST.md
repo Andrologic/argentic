@@ -2281,11 +2281,36 @@ Local relative content URIs resolve from the source file's directory. The
 content reader supports Linux, Windows and macOS ARM64 14.4 or later. Files
 must be readable under the approved workspace and agent policies. On Windows,
 the reader is available to runtime embedders.
-The Codex profile refuses model reviewers and broader write grants. With
-Argentic, `permissions.reviewer: "model"` and a configured `reviewerModel`
-allow model review of file, shell, proxy network and delegation actions subject
-to `ask`. MCP requests subject to `ask` require human approval.
-[Argentic reviewer configuration and limits](../../docs/argentic-harness.md)
+The Codex profile refuses model reviewers and broader write grants.
+
+### Automatic review in Argentic
+
+Set `reviewerModel` to a configured provider/model in `ArgenticConfig030`.
+Select `"reviewer": "model"` on the agent's permission object or the
+approved host ceiling, keeping the preset, directories and rules intact.
+A client can select the reviewer for a run by supplying the approved policy
+at host creation. The standalone host binds the exact policy bytes to the
+approved digest. Provider configuration alone never enables automatic review.
+
+Only agent tool requests with effect `ask` go to review. This includes file
+operations, shell commands, delegation, proxy destinations in intercept mode
+and MCP tools. A person requirement in any effective layer takes precedence.
+`allow`, `deny`, sandbox limits, endpoint consent, approval steps and human
+plan gates keep their existing semantics. Do not map automatic review to an
+unconditional grant or increase the preset. An unavailable reviewer, a failed
+review or an escalation without a person cannot authorize an action.
+
+Embedded hosts must check the exact action and reviewer in
+`ActionPolicySource::lock_current` under the current host and project guards.
+A model-approved request carries top-level `"reviewer": "model"`. For
+`mcp/tool/requestApproval`, check the original server, tool and arguments,
+then supply the current normalized policy with
+`ActionPolicyLease::with_argentic_policy`. A bare boolean lease cannot
+authorize model-reviewed MCP dispatch. Keep the guards through handoff.
+Correlate the verdict in `reviewerDecision` with `reviewerAuthorization` by
+`requestId`. A positive verdict can still fail the final checks. Neither
+event proves the tool completed.
+[Argentic reviewer configuration and limits](../../docs/argentic-harness.md#revue-automatique-des-permissions)
 
 An accepted version string, a synthetic scenario or a successful build
 does not qualify a new provider version or platform. Use the bounded
