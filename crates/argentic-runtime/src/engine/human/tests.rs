@@ -819,6 +819,7 @@ async fn mcp_question_rejects_unsupported_schema_before_opening() {
     let f = fixture("call", Some(60000), Some(600000)).await;
     let identity = f.attempt.identity().clone();
     let port = CallHumans030 {
+        agent: None,
         app: f.host.clone(),
         pool: f.broker.pool.clone(),
         identity: identity.clone(),

@@ -1007,6 +1007,7 @@ impl Executor {
         } else {
             None
         };
+        let questions = self.config.person_review_available;
         let setup = Box::pin(async move {
             crate::agsdl_host_agent_mcp030::Equipment::discover(
                 &context,
@@ -1017,6 +1018,7 @@ impl Executor {
                 !writable,
                 authored_budget,
                 approvals,
+                questions,
                 crate::agsdl_host_agent_mcp030::MissingApproval::OmitTool,
                 &equipment_cancel,
                 #[cfg(all(

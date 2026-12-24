@@ -276,6 +276,10 @@ impl AgentOperator030 {
         self.host.flow030().argentic_reapers.clone()
     }
 
+    pub(crate) fn human_host(&self) -> HostState {
+        self.host.clone()
+    }
+
     pub(crate) fn work_store(&self) -> sqlx::SqlitePool {
         self.pool.clone()
     }

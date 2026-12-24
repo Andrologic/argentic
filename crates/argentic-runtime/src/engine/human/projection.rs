@@ -286,7 +286,13 @@ pub(crate) async fn read(
             } else {
                 json!({"kind":"resolved","receiptId":receipt,"resolution":resolved})
             };
-        } else if interrupted || stopping || ended {
+        } else if interrupted
+            || stopping
+            || ended
+            || (kind == "question"
+                && payload["providerAttemptId"].is_string()
+                && work_ids.iter().any(|id| physical.contains(id)))
+        {
             status = json!({"kind":"cancelled","resolution":{"receiptId":format!("human:{id}:closed"),"resolvedAtMs":observed,"accepted":false,"reason":if interrupted {"revocation"} else if stopping {"stop"} else {"workEnded"},"answer":null}});
         } else if let (Some(receipt), Some(answer)) = (receipt_id, &human_answer) {
             status = json!({"kind":"submitted","receiptId":receipt,"answer":answer});

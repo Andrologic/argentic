@@ -800,9 +800,34 @@ Implement `ActionPolicySource::lock_current` for requests with
 before returning the policy lease. A person answers through the existing
 decision submission API. Argentic holds the current policy lease and the
 same admission gate used by whole-run Stop through the tool handoff. It
-releases both before waiting for the tool result. Agent equipment supports
-per-tool permission approval. Server-initiated forms are supported for direct
-call steps.
+releases both before waiting for the tool result.
+
+During an admitted agent `tools/call`, the server may send one
+`elicitation/create` on the call's response stream. The Argentic adapter
+advertises this capability when `personReviewAvailable` is true (the default).
+The Codex bridge needs a person approval port. The tool still needs its own
+permission, including any required approval. Read-only agents can use this
+path without granting direct call authority.
+
+The host receives an ordinary human `question`. Read the field name and
+constraints from `flowJson.content.answerContract.value.schemaJson` after
+decoding both JSON strings. Only a form with one string property is supported.
+Submit a `HumanAnswer030::Question` for the same scope, request ID and revision.
+For a field named `day`, the `answerJson` string contains one of the following
+JSON objects.
+
+```jsonl
+{"action":"accept","content":{"day":"lundi"}}
+{"action":"decline"}
+{"action":"cancel"}
+```
+
+Acceptance requires the field even if the service omitted `required`.
+The agent's `answerTimeoutMs` expires to a decline. The remote tool budget
+continues during the wait, so allow enough time for delivery. A disconnected
+call loses its live validator. Do not retry the tool or resend an answer
+after uncertain delivery. Discovery and unrelated server streams cannot
+open agent questions.
 
 Direct-call forms use JSON Schema 2020-12, the MCP default. The host rejects
 other declared dialects when opening the question. The form schema must

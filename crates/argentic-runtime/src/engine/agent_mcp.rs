@@ -89,6 +89,7 @@ struct Bridge {
     captured_policy: EffectivePolicy,
     remote_tool_budget: Option<Duration>,
     approvals: Option<Arc<dyn CommandApprovals030>>,
+    questions: bool,
     admission: crate::engine::flow::operator::AgentOperator030,
     upstreams: BTreeMap<String, Upstream>,
 }
@@ -266,6 +267,7 @@ impl Equipment {
         read_only: bool,
         authored_budget: bool,
         approvals: Option<Arc<dyn CommandApprovals030>>,
+        questions: bool,
         missing_approval: MissingApproval,
         cancel: &CancellationToken,
         #[cfg(all(
@@ -283,6 +285,7 @@ impl Equipment {
             cancel,
             String::new(),
         );
+        state.questions = questions;
         let result = async {
             let mut budget = CatalogueBudget::default();
             for name in agent["mcpServers"].as_array().into_iter().flatten() {
@@ -358,7 +361,7 @@ impl Equipment {
                 let mut session = upstream.session.lock().await;
                 let session = session.wire.as_mut().expect("owned discovery session");
                 session
-                    .initialize(Arc::new(NoHuman), &upstream.identity, &control)
+                    .initialize_agent(questions, &upstream.identity, &control)
                     .await
                     .map_err(transport_error)?;
                 let listed = session
@@ -516,6 +519,7 @@ impl Equipment {
         cancel: &CancellationToken,
     ) -> Result<Self> {
         let token = uuid::Uuid::new_v4().to_string();
+        let questions = approvals.is_some();
         let mut equipment = Self::discover(
             context,
             work,
@@ -525,6 +529,7 @@ impl Equipment {
             read_only,
             authored_budget,
             approvals,
+            questions,
             MissingApproval::FailDiscovery,
             cancel,
             #[cfg(all(
@@ -703,6 +708,7 @@ impl Bridge {
             captured_policy: work.policy.clone(),
             remote_tool_budget,
             approvals,
+            questions: false,
             admission: work.operator.clone(),
             upstreams: BTreeMap::new(),
         }
@@ -1165,6 +1171,53 @@ impl Bridge {
             .await
     }
 
+    fn question_port(
+        &self,
+        (server, tool, effect): (&str, &str, Effect),
+    ) -> crate::engine::human::executor::CallHumans030 {
+        use crate::engine::calls::native::CallError;
+        let host = self.host.clone();
+        let project = self.project_id.clone();
+        let paths = self.paths.clone();
+        let operator = self.admission.clone();
+        let server = server.to_owned();
+        let tool = tool.to_owned();
+        // An answer is a new outbound message. Recheck the admitted tool and
+        // hold the live leases only through handoff, never across human input.
+        let admission: raw_mcp::ToolAdmission = Arc::new(move |_| {
+            let (host, project, paths, operator, server, tool) = (
+                host.clone(),
+                project.clone(),
+                paths.clone(),
+                operator.clone(),
+                server.clone(),
+                tool.clone(),
+            );
+            Box::pin(async move {
+                let refused = || CallError::new("MCP_POLICY", "MCP answer is no longer authorized");
+                let (live, leases) =
+                    lock_tool_policy(&host, &project, &paths, &server, &tool, effect)
+                        .await
+                        .map_err(|_| refused())?;
+                if live > effect {
+                    return Err(refused());
+                }
+                let gate = operator
+                    .admit_turn()
+                    .await
+                    .map_err(|_| refused())?
+                    .ok_or_else(refused)?;
+                Ok(Box::new((leases, gate)) as Box<dyn Send>)
+            })
+        });
+        crate::engine::human::executor::CallHumans030 {
+            app: self.admission.human_host(),
+            pool: self.admission.work_store(),
+            identity: self.work.identity().clone(),
+            agent: Some((self.work.clone(), admission)),
+        }
+    }
+
     async fn finish(
         &self,
         session: &mut UpstreamSession,
@@ -1213,7 +1266,17 @@ impl Bridge {
             return Some(self.budget_expired(wire));
         }
         let linux = wire.is_linux_stdio();
-        let result = wire.finish_tool_call(pending, &NoHuman, &upstream.identity, control);
+        let mut identity = upstream.identity.clone();
+        identity.native_call_id = intent
+            .clone()
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        identity.provider_attempt_id = Some(self.work.provider_attempt_id().into());
+        let humans = self.questions.then(|| self.question_port(admitted));
+        let port = humans.as_ref().map_or(
+            &NoHuman as &dyn crate::engine::calls::native::HostPort,
+            |port| port,
+        );
+        let result = wire.finish_tool_call(pending, port, &identity, control);
         let receipt = if let Some(deadline) = deadline {
             match tokio::time::timeout_at(deadline, result).await {
                 Ok(result) if Instant::now() < deadline => result,

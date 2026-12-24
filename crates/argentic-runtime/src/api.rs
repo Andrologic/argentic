@@ -786,6 +786,7 @@ impl HostState {
                             config: context.clone(),
                             humans: Some(Arc::new(
                                 crate::agsdl_host_human_executor030::CallHumans030 {
+                                    agent: None,
                                     app: self.clone(),
                                     pool: pool.clone(),
                                     identity: capture.identity.clone(),
