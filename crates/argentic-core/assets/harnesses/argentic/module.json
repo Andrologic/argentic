@@ -39,7 +39,7 @@
     },
     "reviewer.model": {
       "support": "native",
-      "note": "The host configures the model for agent tool asks. Human requirements take precedence. Model errors deny the action."
+      "note": "Agent tool asks use the active agent model in a separate request unless the host selects another reviewer model. Human requirements take precedence. Model errors deny the action."
     },
     "directories": {
       "support": "native",

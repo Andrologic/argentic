@@ -7301,6 +7301,57 @@ async fn answer_person(
 }
 
 #[tokio::test]
+async fn model_reviewer_uses_the_active_model_in_isolation_and_respects_human_refusal() {
+    let mut server = Server::start().await;
+    let (doc, mut cfg) = reviewer_fixture(&server);
+    cfg.as_object_mut().unwrap().remove("reviewerModel");
+    cfg["defaultModel"] = json!("local/reviewer");
+    let f = Fixture::new(&doc.to_string());
+    let host = open(&f, true)
+        .await
+        .with_argentic(serde_json::from_value(cfg).unwrap())
+        .unwrap();
+    let run = start(&host).await;
+    let scope = persistence::public030::HumanScope030 {
+        system_start_id: run.receipt.identity.system_start_id.clone(),
+        source: run.capture.source.clone(),
+    };
+    let agent = server.next().await;
+    assert_eq!(agent.body["model"], "gpt-5.5");
+    assert_eq!(agent.body["reasoning_effort"], "high");
+    write_memo(agent);
+
+    let review = server.next().await;
+    assert_eq!(review.body["model"], "gpt-5.5");
+    assert_eq!(review.body["reasoning_effort"], "low");
+    assert!(review.body["tools"].as_array().is_none_or(Vec::is_empty));
+    let messages = review.body["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2);
+    assert!(messages[0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("ESCALATE"));
+    let context: Value = serde_json::from_str(messages[1]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(context["personAvailable"], true);
+    assert_eq!(
+        context["action"]["nativeRequest"]["params"]["tool"],
+        "write"
+    );
+    send_text(review, r#"{"verdict":"ESCALATE"}"#);
+
+    let ask = pending_ask(&host, &scope).await;
+    assert!(!f.workspace.join("memo.txt").exists());
+    answer_person(&host, &scope, ask, "no", "").await;
+    let resumed = server.next().await;
+    assert_eq!(resumed.body["model"], "gpt-5.5");
+    assert!(!resumed.body["messages"].to_string().contains("ESCALATE"));
+    submit_done(resumed);
+    completed(&finish(&host, &run).await);
+    assert!(!f.workspace.join("memo.txt").exists());
+    close(&host).await;
+}
+
+#[tokio::test]
 async fn model_reviewer_decides_exact_actions_and_fails_closed() {
     for (reply, person, approved, verdict, source) in [
         ("fenced", false, true, "APPROVE", "model"),

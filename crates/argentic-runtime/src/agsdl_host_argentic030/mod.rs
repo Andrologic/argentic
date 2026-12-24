@@ -308,11 +308,6 @@ impl HarnessAdapter030 for ArgenticAdapter030 {
 
     fn qualify_agent(&self, agent: &Value, pointer: &str) -> Result<()> {
         admission::qualify(agent, pointer, self.0.shell_network)?;
-        if agent["permissions"]["reviewer"] == "model" && self.0.reviewer_model.is_none() {
-            return Err(config::invalid_model(&format!(
-                "{pointer}/permissions/reviewer"
-            )));
-        }
         let name = match agent.pointer("/model/name") {
             Some(name) => name.as_str(),
             None => self.0.default_model.as_deref(),
@@ -402,6 +397,7 @@ impl HarnessAdapter030 for ArgenticAdapter030 {
                 "delivery.steer",
                 "harness-settings",
                 "reviewer.person",
+                "reviewer.model",
                 "plan",
                 "planFirst.auto",
                 "planFirst.ask",
@@ -414,9 +410,6 @@ impl HarnessAdapter030 for ArgenticAdapter030 {
             .into_iter()
             .map(|name| json!({"name":name,"support":"native","evidenceJson":evidence.to_string()}))
             .collect();
-            if self.0.reviewer_model.is_some() {
-                capabilities.push(json!({"name":"reviewer.model","support":"native","evidenceJson":evidence.to_string()}));
-            }
             capabilities.push(json!({"name":"model.effort","support":"approximate","evidenceJson":evidence.to_string()}));
             Ok(HarnessObservation030 {
                 version: VERSION.into(),
@@ -581,11 +574,6 @@ impl AgentExecutor030 for Executor {
         ArgenticAdapter030(self.config.clone()).qualify_agent(&definition, &pointer)?;
         admission::validate_document(work.document(), work.document_location())?;
         let reviewer = work.policy().reviewer();
-        if reviewer == Some(Reviewer::Model) && self.config.reviewer_model.is_none() {
-            return Err(config::invalid_model(&format!(
-                "{pointer}/permissions/reviewer"
-            )));
-        }
         let policies = self.policies(work.policy())?;
         let shell = admission::admit_shell(
             &policies,
@@ -648,7 +636,8 @@ impl Executor {
             .find(|entry| entry["agentName"] == agent)
             .ok_or_else(|| missing("agent"))?;
         self.verify_evidence(frozen)?;
-        let model: ModelName = required(frozen, "modelName")?
+        let agent_model_name = required(frozen, "modelName")?;
+        let model: ModelName = agent_model_name
             .parse()
             .map_err(|_| config::invalid_model("model"))?;
         let (provider, api_key) = self.config.provider(&model, self.http.clone())?;
@@ -790,11 +779,12 @@ impl Executor {
         let (usage, usage_writer) = port::UsageJournal::new(&work);
         let usage = Arc::new(usage);
         let model_reviewer = if reviewer == Some(Reviewer::Model) {
+            // The compiled name includes the host default or a run-specific override.
             let name = self
                 .config
                 .reviewer_model
                 .as_deref()
-                .ok_or_else(|| missing("reviewerModel"))?;
+                .unwrap_or(agent_model_name);
             let model = name
                 .parse()
                 .map_err(|_| config::invalid_model("/reviewerModel"))?;

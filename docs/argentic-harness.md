@@ -499,10 +499,15 @@ politiques applicables impose une personne. Les étapes `approval`, les plans
 `planFirst: "ask"` et le consentement aux connexions MCP distantes conservent
 leurs contrôles propres. Sans personne disponible, une escalade est refusée.
 
-Le Host sélectionne le relecteur dans son catalogue de fournisseurs avec
-`reviewerModel`. Le modèle reçoit l’action exacte, son contexte de politique
-et des extraits bornés de la conversation. La requête prévoit 2 048 jetons
-de sortie et un effort de raisonnement minimal ou faible selon le modèle.
+Par défaut, le relecteur utilise le modèle actif de l’agent pour cette
+exécution, y compris si l’hôte a remplacé le modèle déclaré. Pour choisir
+un autre modèle, renseignez `reviewerModel` dans la configuration de l’hôte.
+Chaque revue utilise une requête séparée, sans outils, avec ses propres
+instructions, la mission, l’action exacte, la politique applicable et des
+extraits limités de la conversation. En cas de doute, le relecteur peut
+répondre `ESCALATE`. L’action attend alors la décision de l’utilisateur.
+La requête prévoit 2 048 jetons de sortie et un effort de raisonnement
+minimal ou faible selon le modèle.
 La réponse doit contenir un seul objet JSON dont le champ `verdict` vaut
 `APPROVE`, `DENY` ou `ESCALATE`. Un bloc de code Markdown et des champs
 supplémentaires compatibles avec le verdict sont acceptés. Une erreur, un

@@ -68,7 +68,7 @@ The native host file also accepts these top-level fields.
 | `defaultModel` | Unset | Model for agents that omit `model.name` |
 | `systemPrompt` | Built-in coding method | Replace the coding method |
 | `appendSystemPrompt` | Unset | Add to the coding method |
-| `reviewerModel` | Unset | Configured model to review eligible approvals |
+| `reviewerModel` | Active agent model | Optional provider/model override for eligible approvals |
 | `personReviewAvailable` | `true` | Whether the host can present person reviews |
 | `shellStagingDirectory` | System temporary directory | Existing absolute staging path outside all admitted roots |
 | `shellNetwork` | `"blanket"` | Select the proxy's blanket or intercept mode |
@@ -666,9 +666,11 @@ action in one call. Refused or expired requests return tool errors. The engine
 excludes the human wait from step machine time and closes pending requests on
 Stop.
 
-For `"reviewer": "model"`, set `"reviewerModel": "local/reviewer-model"` at the
-top level of the Host's provider configuration and list `reviewer-model` in
-that provider's `models`. The reviewer receives the exact action and arguments,
+For `"reviewer": "model"`, each review runs in a separate request using the
+agent's resolved model by default. To override it, set
+`"reviewerModel": "local/reviewer-model"` at the top level of the Host's
+provider configuration and list `reviewer-model` in that provider's `models`.
+The reviewer receives the exact action and arguments,
 the policy context, the active mission, delivered steer messages and bounded
 excerpts from the recent conversation. It has no tools. The request reserves
 up to 2,048 output tokens and selects minimal or low reasoning effort when

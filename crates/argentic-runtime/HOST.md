@@ -2285,9 +2285,12 @@ The Codex profile refuses model reviewers and broader write grants.
 
 ### Automatic review in Argentic
 
-Set `reviewerModel` to a configured provider/model in `ArgenticConfig030`.
 Select `"reviewer": "model"` on the agent's permission object or the
 approved host ceiling, keeping the preset, directories and rules intact.
+By default, the reviewer uses the agent's resolved model for this work,
+including any run override, in a separate request with its own instructions
+and no tools. To pin a different reviewer, set `reviewerModel` to a configured
+provider/model in `ArgenticConfig030`. An invalid explicit model fails validation.
 A client can select the reviewer for a run by supplying the approved policy
 at host creation. The standalone host binds the exact policy bytes to the
 approved digest. Provider configuration alone never enables automatic review.
