@@ -1746,7 +1746,7 @@ async fn steers_active_shared_work_and_preserves_the_conversation() {
             message.contains("Message from watch") && message.contains("Steer mission fixture"),
             "{message}"
         );
-        send_text(review, r#"{"verdict":"DENY"}"#);
+        send_text(review, &review_reply("DENY"));
         submit_done(server.next().await);
         let followup = server.next().await;
         let messages = followup.body["messages"].to_string();
@@ -5466,7 +5466,7 @@ mod shell_network_interactions {
                 host.policies.0.write().await.policy.permissions =
                     serde_json::from_value(json!({"preset":"full","reviewer":"person"})).unwrap();
             }
-            send_text(review, &json!({"verdict":verdict}).to_string());
+            send_text(review, &review_reply(verdict));
             let next = tokio::select! {
                 request = server.next() => request,
                 connection = listener.accept() => {
@@ -5511,7 +5511,7 @@ mod shell_network_interactions {
             if !require_person {
                 let review = server.next().await;
                 assert_eq!(review.body["model"], "reviewer");
-                send_text(review, r#"{"verdict":"ESCALATE"}"#);
+                send_text(review, &review_reply("ESCALATE"));
             }
             let ask = tokio::select! {
                 ask = pending_ask(&host, &scope) => ask,
@@ -5520,7 +5520,12 @@ mod shell_network_interactions {
             };
             let facts: Value = serde_json::from_str(ask.flow_json.as_deref().unwrap()).unwrap();
             assert_eq!(facts["content"]["kind"], "actionApproval");
-            assert_eq!(facts["content"]["title"], "Connect to 127.0.0.1");
+            let title = if require_person {
+                "Connect to 127.0.0.1"
+            } else {
+                "Connect to 127.0.0.1 — Confirm the intended scope or destination"
+            };
+            assert_eq!(facts["content"]["title"], title);
             host.submit_person(HumanSubmission {
                 answer_id: None,
                 scope,
@@ -6166,7 +6171,7 @@ async fn mcp_project_policy_change(effect: &str, deferred: bool, scenario: Appro
 
     let first_approval = if effect == "ask" {
         if reviewer == "model" {
-            send_text(server.next().await, r#"{"verdict":"ESCALATE"}"#);
+            send_text(server.next().await, &review_reply("ESCALATE"));
         }
         let scope = persistence::public030::HumanScope030 {
             system_start_id: run.receipt.identity.system_start_id.clone(),
@@ -6250,7 +6255,7 @@ async fn mcp_project_policy_change(effect: &str, deferred: bool, scenario: Appro
         let selected = server.next().await;
         assert!(has_tool(&selected, "mcp__second__check"));
         selected.tool("mcp__second__check", json!({"value":"second result"}));
-        send_text(server.next().await, r#"{"verdict":"ESCALATE"}"#);
+        send_text(server.next().await, &review_reply("ESCALATE"));
         let ask = pending_ask(&host, &scope).await;
         assert_ne!(first_approval, ask.id);
         assert_eq!(peer.calls(), std::slice::from_ref(&first_call));
@@ -6748,7 +6753,7 @@ async fn model_review_binds_mcp_delivery_to_the_current_tool_and_policy() {
             })).unwrap(),
             _ => {}
         }
-        send_text(review, &json!({"verdict":verdict}).to_string());
+        send_text(review, &review_reply(verdict));
         let next = server.next().await;
         assert_eq!(
             peer.calls().len(),
@@ -7337,7 +7342,7 @@ async fn model_reviewer_uses_the_active_model_in_isolation_and_respects_human_re
         context["action"]["nativeRequest"]["params"]["tool"],
         "write"
     );
-    send_text(review, r#"{"verdict":"ESCALATE"}"#);
+    send_text(review, &review_reply("ESCALATE"));
 
     let ask = pending_ask(&host, &scope).await;
     assert!(!f.workspace.join("memo.txt").exists());
@@ -7352,9 +7357,48 @@ async fn model_reviewer_uses_the_active_model_in_isolation_and_respects_human_re
 }
 
 #[tokio::test]
+async fn review_high_risk_needs_evidence_in_the_direct_host_request() {
+    let prompt = "Replace memo.txt with approved, discarding its old contents";
+    for (quote, permitted) in [(prompt, true), ("a different request", false)] {
+        let mut server = Server::start().await;
+        let (doc, mut cfg) = reviewer_fixture(&server);
+        cfg["personReviewAvailable"] = json!(false);
+        let f = Fixture::new(&doc.to_string());
+        let host = open(&f, true)
+            .await
+            .with_argentic(serde_json::from_value(cfg).unwrap())
+            .unwrap();
+        let mut request = entry().unwrap();
+        request.message_json = json!({"prompt":prompt}).to_string();
+        let run = host
+            .start_with_harnesses("start".into(), Some(request), &opt_in())
+            .await
+            .unwrap();
+        write_memo(server.next().await);
+        let review = server.next().await;
+        let context: Value =
+            serde_json::from_str(review.body["messages"][1]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(context["missionOrigin"], "hostRequest");
+        send_text(
+            review,
+            &json!({"verdict":"APPROVE","reason":"authorizedScope",
+            "risk":"high","authorization":"explicit","consentQuote":quote})
+            .to_string(),
+        );
+        submit_done(server.next().await);
+        completed(&finish(&host, &run).await);
+        assert_eq!(f.workspace.join("memo.txt").exists(), permitted);
+        close(&host).await;
+    }
+}
+
+#[tokio::test]
 async fn model_reviewer_decides_exact_actions_and_fails_closed() {
     for (reply, person, approved, verdict, source) in [
         ("fenced", false, true, "APPROVE", "model"),
+        ("critical", true, false, "DENY", "model"),
+        ("high", true, false, "ESCALATE", "model"),
+        ("legacy", true, false, "DENY", "reviewUnavailable"),
         ("DENY", true, false, "DENY", "model"),
         ("ESCALATE", true, true, "ESCALATE", "model"),
         ("ESCALATE", false, false, "ESCALATE", "model"),
@@ -7402,6 +7446,7 @@ async fn model_reviewer_decides_exact_actions_and_fails_closed() {
         .unwrap();
         assert_eq!(args, json!({"path":"memo.txt","content":"approved"}));
         assert_eq!(context["permissionEffect"], "ask");
+        assert_eq!(context["missionOrigin"], "workflow");
         assert!(context["recentConversation"]
             .to_string()
             .contains("Read memo.txt"));
@@ -7411,18 +7456,20 @@ async fn model_reviewer_decides_exact_actions_and_fails_closed() {
             let text = match reply {
                 "fenced" => format!(
                     "```json\n{}\n```",
-                    json!({"verdict":"APPROVE","note":"requested edit"})
+                    review_reply("APPROVE")
                 ),
+                "critical" | "high" => json!({"verdict":"APPROVE","risk":reply,"authorization":"explicit","reason":"authorizedScope","consentQuote":"Read memo.txt"}).to_string(),
+                "legacy" => r#"{"verdict":"APPROVE"}"#.into(),
                 "malformed" => r#"{"verdict":"APPROVE","verdict":"DENY"}"#.into(),
                 "conflicting" => r#"{"verdict":"APPROVE","decision":"DENY"}"#.into(),
-                _ => json!({"verdict":reply}).to_string(),
+                _ => review_reply(reply),
             };
             send_text(review, &text);
         }
-        if reply == "ESCALATE" && person {
+        if verdict == "ESCALATE" && person {
             let ask = pending_ask(&host, &scope).await;
             assert!(!f.workspace.join("memo.txt").exists());
-            answer_person(&host, &scope, ask, "yes", "").await;
+            answer_person(&host, &scope, ask, if approved { "yes" } else { "no" }, "").await;
         }
         submit_done(
             server
@@ -7440,6 +7487,16 @@ async fn model_reviewer_decides_exact_actions_and_fails_closed() {
                 event["event"]["kind"] == "reviewerDecision"
                     && event["event"]["verdict"] == verdict
                     && event["event"]["source"] == source
+                    && !event.to_string().contains("consentQuote")
+                    && (!matches!(reply, "critical" | "high")
+                        || (event["event"]["modelVerdict"] == "APPROVE"
+                            && event["event"]["risk"] == reply
+                            && event["event"]["reasonCode"]
+                                == if reply == "critical" {
+                                    "criticalRisk"
+                                } else {
+                                    "missingConsent"
+                                }))
                     && (verdict == "APPROVE"
                         || event["event"]["reason"]
                             .as_str()
@@ -7448,11 +7505,22 @@ async fn model_reviewer_decides_exact_actions_and_fails_closed() {
             }),
             "{events:?}"
         );
-        if reply != "ESCALATE" || !person {
+        if verdict != "ESCALATE" || !person {
             assert!(host.humans(scope, None).await.unwrap().requests.is_empty());
         }
         close(&host).await;
     }
+}
+
+fn review_reply(verdict: &str) -> String {
+    let reason = match verdict {
+        "APPROVE" => "authorizedScope",
+        "DENY" => "outsideScope",
+        "ESCALATE" => "unclearScope",
+        _ => panic!("unexpected verdict {verdict}"),
+    };
+    json!({"verdict":verdict, "risk":"medium", "authorization":"implied","reason":reason})
+        .to_string()
 }
 
 fn send_text(request: Request, text: &str) {
@@ -7510,7 +7578,7 @@ async fn model_reviewer_can_approve_or_deny_a_shell_action() {
         assert!(review.body["messages"]
             .to_string()
             .contains("reviewed-shell.txt"));
-        send_text(review, &json!({"verdict":verdict}).to_string());
+        send_text(review, &review_reply(verdict));
         submit_done(server.next().await);
         completed(&finish(&host, &run).await);
         assert_eq!(
@@ -7606,7 +7674,7 @@ async fn argentic_review_reserves_and_charges_shared_tokens() {
         } else {
             let review = server.next_for("the model review").await;
             assert_eq!(review.body["model"], "reviewer");
-            let reply = json!({"choices":[{"index":0,"delta":{"content":"{\"verdict\":\"DENY\"}"},"finish_reason":"stop"}]});
+            let reply = json!({"choices":[{"index":0,"delta":{"content":review_reply("DENY")},"finish_reason":"stop"}]});
             let review_charge = 200;
             send_with_usage(
                 review,
@@ -7705,7 +7773,7 @@ async fn review_denials_stop_the_work_before_another_tool_can_run() {
     for _ in 0..3 {
         let review = server.next().await;
         assert_eq!(review.body["model"], "reviewer");
-        send_text(review, r#"{"verdict":"DENY"}"#);
+        send_text(review, &review_reply("DENY"));
     }
     let state = tokio::select! {
         _ = server.next() => panic!("a new request was sent after three denials"),
@@ -7928,7 +7996,7 @@ async fn escalated_person_approval_satisfies_live_person_requirement() {
         "rules":[{"action":"write","match":"memo.txt","effect":"ask"}]
     }))
     .unwrap();
-    send_text(review, r#"{"verdict":"ESCALATE"}"#);
+    send_text(review, &review_reply("ESCALATE"));
     answer_next_argentic_ask(&host, &run).await;
     let next = server.next().await;
     assert_write_applied(&next);
@@ -7952,7 +8020,7 @@ async fn h14_argentic_review_records_a_refusal_at_final_policy_check() {
     let review = server.next().await;
     assert_eq!(review.body["model"], "reviewer");
     host.policies.0.write().await.policy.read_only = true;
-    send_text(review, r#"{"verdict":"APPROVE"}"#);
+    send_text(review, &review_reply("APPROVE"));
     let next = server.next().await;
     assert!(!f.workspace.join("memo.txt").exists());
     submit_done(next);

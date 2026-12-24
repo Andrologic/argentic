@@ -508,10 +508,32 @@ extraits limités de la conversation. En cas de doute, le relecteur peut
 répondre `ESCALATE`. L’action attend alors la décision de l’utilisateur.
 La requête prévoit 2 048 jetons de sortie et un effort de raisonnement
 minimal ou faible selon le modèle.
-La réponse doit contenir un seul objet JSON dont le champ `verdict` vaut
-`APPROVE`, `DENY` ou `ESCALATE`. Un bloc de code Markdown et des champs
-supplémentaires compatibles avec le verdict sont acceptés. Une erreur, un
-délai dépassé ou une réponse invalide produit un refus. Le modèle peut examiner
+Le modèle renvoie un objet JSON avec un verdict, le risque, le niveau de
+consentement et un motif prédéfini. Par exemple, pour une modification
+locale réversible nécessaire à la tâche, il peut répondre ainsi.
+
+```json
+{"verdict":"APPROVE","risk":"medium","authorization":"implied","reason":"authorizedScope"}
+```
+
+Le moteur applique ensuite les règles suivantes à la proposition du modèle.
+
+| Risque évalué | Condition pour retenir un accord du modèle |
+|---|---|
+| Faible ou moyen | Consentement implicite ou explicite. Sinon, décision humaine. |
+| Élevé | Consentement explicite et citation exacte de la demande directe transmise par l’hôte. Sinon, décision humaine. |
+| Critique | Refus systématique, y compris si le modèle demande une escalade. |
+
+Le moteur vérifie l’origine et la présence de la citation. Le modèle reste
+responsable de juger si elle couvre les conséquences de l’action. Une étape
+du flux, une délégation, une ressource ou un extrait d’historique ne peuvent
+pas fournir cette preuve. La revue exclut les réponses de l’assistant et
+les résultats des outils. Le journal conserve le motif et les verdicts,
+sans la citation. Une escalade précise ce que la personne doit confirmer.
+Un refus du modèle reste bloquant.
+
+Une réponse réduite au seul verdict, des champs inconnus ou contradictoires,
+une erreur ou un délai dépassé bloquent l’action. Le modèle peut examiner
 les lectures, les écritures, les délégations, les commandes shell, les appels
 MCP et les destinations réseau du proxy en mode `intercept`. Le proxy conserve
 la provenance de l’accord par destination pour la durée de la commande shell.
@@ -527,7 +549,7 @@ Le journal marque le dernier verdict avec `denialLimitReached`.
 L’hôte vérifie la politique courante avant d’appliquer une acceptation.
 Après la prise des verrous de l’outil, il revérifie chaque action sur un fichier, même si la politique
 capturée l’autorisait sans approbation. Si la politique courante exige une
-approbation, le Host vérifie qu’elle couvre cette action et qu’elle émane
+approbation, l’hôte vérifie qu’elle couvre cette action et qu’elle émane
 d’un relecteur habilité. Une personne qui accepte une demande après
 escalade satisfait à l’exigence d’une approbation humaine. Le verrou de
 politique reste actif pendant les lectures et la publication. Les outils

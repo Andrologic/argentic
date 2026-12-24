@@ -675,10 +675,12 @@ the policy context, the active mission, delivered steer messages and bounded
 excerpts from the recent conversation. It has no tools. The request reserves
 up to 2,048 output tokens and selects minimal or low reasoning effort when
 available. The reply must contain a single JSON object such as
-`{"verdict":"APPROVE"}`. A Markdown code fence and extra fields are accepted
-when the fields agree with the verdict.
-The Host records `APPROVE`, `DENY` or `ESCALATE` as a `reviewerDecision` work
-event, with a reason for denial or escalation.
+`{"verdict":"APPROVE","risk":"medium","authorization":"implied","reason":"authorizedScope"}`.
+Markdown JSON fences are accepted. Missing, duplicate, conflicting and
+unknown fields fail closed. The host checks consent and risk before retaining
+an approval. See the [host contract](../argentic-runtime/HOST.md#automatic-review-in-argentic)
+for the schema. The `reviewerDecision` work event distinguishes the proposed
+`modelVerdict` from the effective `verdict` and includes a bounded reason.
 The Host rechecks policy before delivering an approval and records the final
 outcome as a `reviewerAuthorization` event with the same request ID. Provider
 errors, invalid replies and a 15-second deadline yield denial. Any effective

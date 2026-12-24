@@ -2295,6 +2295,28 @@ A client can select the reviewer for a run by supplying the approved policy
 at host creation. The standalone host binds the exact policy bytes to the
 approved digest. Provider configuration alone never enables automatic review.
 
+The reviewer returns a single JSON object. A verdict alone is no longer valid.
+Required fields are `risk` (low, medium, high, critical), `authorization`
+(unknown, weak, implied, explicit), `verdict` and a matching `reason`.
+
+| Verdict | Allowed reason codes |
+|---|---|
+| `APPROVE` | `authorizedScope` |
+| `DENY` | `outsideScope`, `policyConflict`, `untrustedInstruction` |
+| `ESCALATE` | `unclearScope`, `missingConsent`, `sensitiveTransfer`, `irreversibleChange` |
+
+Critical risk forces denial. Unknown or weak authorization routes an approval
+to a person. High risk also requires explicit authorization and a nonempty
+`consentQuote` string copied from a direct inline host request. The host must
+reserve direct entry prompts for actual user input. Do not pass untrusted
+content as the user's instruction. The engine checks provenance and substring
+membership. The model judges semantic coverage. Workflow prompts, delegated
+messages, references, steering and history cannot supply that quote.
+The host never logs the returned quote. A `reviewerDecision` records
+`modelVerdict`, `risk`, `authorization`, `missionOrigin`, the effective
+`verdict` and `reasonCode` for valid assessments. `criticalRisk` is host-only.
+At the denial limit, `denialLimitReached` is true on the triggering decision.
+
 Only agent tool requests with effect `ask` go to review. This includes file
 operations, shell commands, delegation, proxy destinations in intercept mode
 and MCP tools. A person requirement in any effective layer takes precedence.

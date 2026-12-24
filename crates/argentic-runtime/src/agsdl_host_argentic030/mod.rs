@@ -719,6 +719,11 @@ impl Executor {
             .get("prompt")
             .or_else(|| declaration.get("prompt"))
             .or_else(|| message.is_null().then(|| input.get("prompt")).flatten());
+        let mission_origin = review::Origin::from_prompt(
+            mission,
+            sender.is_some(),
+            message.get("prompt").is_none() && declaration.get("prompt").is_some(),
+        );
         let mission = port::mission_text(mission, sender.as_ref())?;
         let reference = port::reference_text([
             ("agent", &definition),
@@ -815,6 +820,7 @@ impl Executor {
                 recent: Mutex::default(),
                 budget: Mutex::default(),
                 mission: mission.clone(),
+                mission_origin,
                 delivered_steer: Mutex::default(),
             }))
         } else {
