@@ -589,7 +589,8 @@ impl AgentExecutor030 for Executor {
         let policies = self.policies(work.policy())?;
         let shell = admission::admit_shell(
             &policies,
-            reviewer.is_some() && self.config.person_review_available,
+            reviewer == Some(Reviewer::Model)
+                || reviewer == Some(Reviewer::Person) && self.config.person_review_available,
             &pointer,
             self.config.shell_network,
         )?;
@@ -781,7 +782,8 @@ impl Executor {
             .then(|| self.approvals.clone());
         let shell = admission::admit_shell(
             &policies,
-            reviewer.is_some() && person.is_some(),
+            reviewer == Some(Reviewer::Model)
+                || reviewer == Some(Reviewer::Person) && person.is_some(),
             &admission::agent_pointer(agent),
             self.config.shell_network,
         )?;

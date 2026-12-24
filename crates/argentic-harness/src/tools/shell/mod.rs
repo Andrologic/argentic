@@ -490,7 +490,7 @@ fn recheck_shell(
         .map(|policy| policy.shell_effect(command))
     {
         Some(Effect::Deny) => Err("Shell permission denied by current policy".into()),
-        Some(Effect::Ask) if approved_by != Some(ApprovalSource::Person) => {
+        Some(Effect::Ask) if approved_by.is_none() => {
             Err("Shell permission denied by current policy".into())
         }
         _ => Ok(()),

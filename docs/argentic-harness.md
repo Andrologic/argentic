@@ -478,8 +478,9 @@ de sortie et un effort de raisonnement minimal ou faible selon le modèle.
 La réponse doit contenir un seul objet JSON dont le champ `verdict` vaut
 `APPROVE`, `DENY` ou `ESCALATE`. Un bloc de code Markdown et des champs
 supplémentaires compatibles avec le verdict sont acceptés. Une erreur, un
-délai dépassé ou une réponse invalide produit un refus. Le Host exige une
-personne pour les demandes `ask` du shell, du réseau via le proxy et de MCP.
+délai dépassé ou une réponse invalide produit un refus. Le modèle peut examiner
+les commandes shell soumises à `ask` ; les demandes `ask` du réseau via le
+proxy et de MCP exigent encore une personne.
 Il vérifie la politique
 courante avant d’appliquer une acceptation. Après la prise des verrous de
 l’outil, il revérifie chaque action sur un fichier, même si la politique

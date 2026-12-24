@@ -2283,8 +2283,8 @@ must be readable under the approved workspace and agent policies. On Windows,
 the reader is available to runtime embedders.
 The Codex profile refuses model reviewers and broader write grants. With
 Argentic, `permissions.reviewer: "model"` and a configured `reviewerModel`
-allow model review of file and delegation actions subject to `ask`. Shell, proxy network
-and MCP requests subject to `ask` require human approval.
+allow model review of file, shell and delegation actions subject to `ask`. Proxy
+network and MCP requests subject to `ask` require human approval.
 [Argentic reviewer configuration and limits](../../docs/argentic-harness.md)
 
 An accepted version string, a synthetic scenario or a successful build

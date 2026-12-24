@@ -7253,6 +7253,50 @@ fn reviewer_fixture(server: &Server) -> (Value, Value) {
     (doc, cfg)
 }
 
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+#[tokio::test]
+async fn model_reviewer_can_approve_or_deny_a_shell_action() {
+    for (verdict, expected) in [("APPROVE", true), ("DENY", false)] {
+        let mut server = Server::start().await;
+        let (mut doc, mut cfg) = reviewer_fixture(&server);
+        doc["agents"]["worker"]["permissions"] = json!({
+            "preset":"workspace", "reviewer":"model",
+            "rules":[{"action":"shell", "effect":"ask"}]
+        });
+        cfg["personReviewAvailable"] = json!(false);
+        let f = Fixture::new(&doc.to_string());
+        let host = open(&f, true)
+            .await
+            .with_argentic(serde_json::from_value(cfg).unwrap())
+            .unwrap();
+        let run = start(&host).await;
+        server.next().await.tool(
+            "shell",
+            json!({"command":"printf approved > reviewed-shell.txt"}),
+        );
+        let review = server.next().await;
+        assert_eq!(review.body["model"], "reviewer");
+        assert!(review.body["messages"]
+            .to_string()
+            .contains("reviewed-shell.txt"));
+        send_text(review, &json!({"verdict":verdict}).to_string());
+        submit_done(server.next().await);
+        completed(&finish(&host, &run).await);
+        assert_eq!(
+            f.workspace.join("reviewed-shell.txt").exists(),
+            expected,
+            "{verdict}"
+        );
+        close(&host).await;
+    }
+}
+
 fn send_with_usage(request: Request, response: String, tokens: u32) {
     let usage = json!({"choices":[],"usage":{"prompt_tokens":tokens - 5,"completion_tokens":5}});
     request.send(
