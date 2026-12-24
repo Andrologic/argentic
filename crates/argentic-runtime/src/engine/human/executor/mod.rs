@@ -151,8 +151,15 @@ pub(crate) struct CallHumans030 {
     pub app: HostState,
     pub pool: SqlitePool,
     pub identity: FlowIdentity030,
+    pub agent: Option<(
+        flow::FlowWorkAttempt030,
+        crate::engine::calls::native::raw_mcp::ToolAdmission,
+    )>,
 }
-struct McpAnswer030(jsonschema::Validator);
+struct McpAnswer030 {
+    schema: jsonschema::Validator,
+    agent: bool,
+}
 
 fn strings(value: &Value) -> bool {
     value
@@ -313,7 +320,10 @@ impl McpAnswer030 {
             .with_keyword("pattern", pattern::compile)
             .should_validate_formats(true)
             .build(&Value::Object(fields))
-            .map(Self)
+            .map(|schema| Self {
+                schema,
+                agent: false,
+            })
             .map_err(|error| {
                 let path = error.schema_path();
                 let message = if error.kind().keyword() == "pattern" {
@@ -343,8 +353,21 @@ impl crate::engine::human::QuestionValidator030 for McpAnswer030 {
                 "MCP form field /action must be accept, decline, or cancel",
             ));
         }
+        if self.agent
+            && value.as_object().is_some_and(|fields| {
+                fields.keys().any(|key| {
+                    key != "action" && !(key == "content" && value["action"] == "accept")
+                })
+            })
+        {
+            return Err(failure(
+                "INPUT_CONSTRAINT",
+                "answer",
+                "Unexpected MCP answer fields",
+            ));
+        }
         if value["action"] == "accept" {
-            self.0.validate(&value["content"]).map_err(|error| {
+            self.schema.validate(&value["content"]).map_err(|error| {
                 let path = error.instance_path();
                 let path = match error.kind() {
                     jsonschema::error::ValidationErrorKind::Required { property } => property
@@ -367,6 +390,43 @@ impl crate::engine::human::QuestionValidator030 for McpAnswer030 {
         Ok(())
     }
 }
+
+// The agent UI accepts one explicit text answer, even when the service
+// omitted "required". Retain the original request separately for correlation.
+fn agent_text_schema(request: &Value) -> Result<Value> {
+    let invalid = || {
+        failure(
+            "HOST_CAPABILITY",
+            "requestedSchema",
+            "Agent MCP questions require one text field",
+        )
+    };
+    let params = &request["params"];
+    let mut schema = params["requestedSchema"].clone();
+    let properties = schema["properties"].as_object().ok_or_else(invalid)?;
+    let (name, field) = properties.iter().next().ok_or_else(invalid)?;
+    if properties.len() != 1
+        || name.is_empty()
+        || field["type"] != "string"
+        || !params["message"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty())
+        || params.get("mode").is_some_and(|mode| mode != "form")
+        || !matches!(&request["id"], Value::String(_) | Value::Number(_))
+        || schema
+            .get("required")
+            .is_some_and(|r| r != &serde_json::json!([]) && r != &serde_json::json!([name]))
+        || schema
+            .get("additionalProperties")
+            .is_some_and(|v| !v.is_boolean())
+    {
+        return Err(invalid());
+    }
+    schema["required"] = serde_json::json!([name]);
+    schema["additionalProperties"] = false.into();
+    Ok(schema)
+}
+
 fn transport_error(
     error: crate::persistence::dto::EngineFailure,
 ) -> crate::engine::calls::native::CallError {
@@ -374,6 +434,12 @@ fn transport_error(
 }
 #[async_trait::async_trait]
 impl crate::engine::calls::native::HostPort for CallHumans030 {
+    fn agent_reply_admission(
+        &self,
+    ) -> Option<&crate::engine::calls::native::raw_mcp::ToolAdmission> {
+        self.agent.as_ref().map(|(_, admission)| admission)
+    }
+
     fn supports_human_requests(&self) -> bool {
         true
     }
@@ -437,8 +503,13 @@ impl crate::engine::calls::native::HostPort for CallHumans030 {
                 "Only MCP form questions are supported",
             ));
         }
-        let validator = McpAnswer030::compile(&request["params"]["requestedSchema"])
-            .map_err(transport_error)?;
+        let schema = if self.agent.is_some() {
+            agent_text_schema(&request).map_err(transport_error)?
+        } else {
+            request["params"]["requestedSchema"].clone()
+        };
+        let mut validator = McpAnswer030::compile(&schema).map_err(transport_error)?;
+        validator.agent = self.agent.is_some();
         let host = self.app.clone();
         let broker = host
             .flow030()
@@ -447,11 +518,43 @@ impl crate::engine::calls::native::HostPort for CallHumans030 {
             .await
             .map_err(transport_error)?;
         let _operation = broker.operation.lock().await;
-        let work = broker
-            .owned_work(&call.work_id)
-            .await
-            .map_err(transport_error)?;
-        let payload = serde_json::json!({"nativeCallId":call.native_call_id,"protocolReceiptId":uuid::Uuid::new_v4().to_string(),"server":server,"question":request["params"]["message"],"expectedResponse":"","schema":{"type":"object","required":["action"],"properties":{"action":{"enum":["accept","decline","cancel"]},"content":request["params"]["requestedSchema"]}},"protocolRequest":request});
+        let work = if let Some((attempt, _)) = &self.agent {
+            if call.system_id != self.identity.system_start_id
+                || call.run_id != self.identity.flow_invocation_id
+                || call.work_id != attempt.work().activation_id
+                || call.effect_id != attempt.start_effect_id()
+                || call.epoch != attempt.owner().owner_epoch
+                || call.provider_attempt_id.as_deref() != Some(attempt.provider_attempt_id())
+            {
+                return Err(crate::engine::calls::native::CallError::new(
+                    "CORRELATION",
+                    "Foreign agent MCP question",
+                ));
+            }
+            broker.admit_agent(&host, attempt).await
+        } else {
+            broker.owned_work(&call.work_id).await
+        }
+        .map_err(transport_error)?;
+        let mut contract = serde_json::json!({
+            "type":"object", "required":["action"],
+            "properties":{"action":{"enum":["accept","decline","cancel"]},"content":schema}
+        });
+        if self.agent.is_some() {
+            contract["additionalProperties"] = false.into();
+            contract["if"] = serde_json::json!({"properties":{"action":{"const":"accept"}}});
+            contract["then"] = serde_json::json!({"required":["content"]});
+            contract["else"] = serde_json::json!({"not":{"required":["content"]}});
+        }
+        let mut payload = serde_json::json!({
+            "nativeCallId":call.native_call_id,
+            "protocolReceiptId":uuid::Uuid::new_v4().to_string(),
+            "server":server, "question":request["params"]["message"],
+            "expectedResponse":"", "schema":contract, "protocolRequest":request
+        });
+        if let Some((attempt, _)) = &self.agent {
+            payload["providerAttemptId"] = attempt.provider_attempt_id().into();
+        }
         let ticket = broker
             .open_question(&host, &work, payload, Arc::new(validator))
             .await
@@ -534,6 +637,19 @@ mod tests {
             .unwrap()
             .extend(constraints.as_object().unwrap().clone());
         json!({"type":"object","properties":{"value":field}})
+    }
+
+    #[test]
+    fn agent_mcp_rejects_complex_or_non_text_questions() {
+        for properties in [
+            json!({}),
+            json!({"a":{"type":"string"},"b":{"type":"string"}}),
+            json!({"a":{"type":"boolean"}}),
+            json!({"a":{"type":"object"}}),
+        ] {
+            let request = json!({"id":1,"params":{"message":"Question","requestedSchema":{"type":"object","properties":properties}}});
+            assert!(agent_text_schema(&request).is_err());
+        }
     }
 
     #[test]

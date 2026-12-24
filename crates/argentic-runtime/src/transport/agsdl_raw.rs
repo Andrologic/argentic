@@ -871,7 +871,27 @@ impl Session {
         control: &Control,
     ) -> Result<()> {
         discovery(
-            self.initialize_session(host, identity, control),
+            self.initialize_session(host, identity, control, false),
+            INITIALIZATION_TIMEOUT_MESSAGE,
+        )
+        .await
+    }
+
+    // Agent questions belong exclusively to an in-flight tools/call. Never
+    // attach a session-wide GET listener or accept questions during discovery.
+    pub(crate) async fn initialize_agent(
+        &mut self,
+        questions: bool,
+        identity: &CallIdentity,
+        control: &Control,
+    ) -> Result<()> {
+        discovery(
+            self.initialize_session(
+                std::sync::Arc::new(crate::engine::calls::executor::NoHuman),
+                identity,
+                control,
+                questions,
+            ),
             INITIALIZATION_TIMEOUT_MESSAGE,
         )
         .await
@@ -882,6 +902,7 @@ impl Session {
         host: std::sync::Arc<dyn HostPort>,
         identity: &CallIdentity,
         control: &Control,
+        agent_questions: bool,
     ) -> Result<()> {
         tokio::select! {
             biased;
@@ -890,7 +911,7 @@ impl Session {
         }
         let startup = match self.protocol {
             Protocol::Legacy => {
-                let capabilities = if host.supports_human_requests() {
+                let capabilities = if agent_questions || host.supports_human_requests() {
                     r#"{"elicitation":{"form":{}}}"#
                 } else {
                     "{}"
@@ -1274,8 +1295,9 @@ impl Session {
                 } => {
                     continuations += 1;
                     if requests.is_some() {
-                        human =
-                            Some(wait_human(host, identity, &self.server, &raw, control).await?);
+                        human = Some(
+                            wait_human(host, identity, &self.server, &raw, control, None).await?,
+                        );
                     }
                     let base = &pending.base;
                     let params = (|| {
@@ -1324,12 +1346,21 @@ impl Session {
             .await
     }
 
-    async fn send_human_reply(&mut self, message: String, control: &Control) -> Result<()> {
+    async fn send_human_reply(
+        &mut self,
+        message: String,
+        control: &Control,
+        agent: Option<&ToolAdmission>,
+    ) -> Result<()> {
         let Wire::Http(http) = &mut self.wire else {
+            let _guard = match agent {
+                Some(admit) => Some(admit(None).await?),
+                None => None,
+            };
             return self.send_stdio_handoff(&message, control, None).await;
         };
         let delivery = HttpDelivery {
-            admission: self.tool_admission.as_ref(),
+            admission: agent.or(self.tool_admission.as_ref()),
             control,
             listener_failure: http.listener_failure.as_ref(),
             budget_deadline: None,
@@ -1453,12 +1484,19 @@ impl Session {
         control: &Control,
     ) -> Result<String> {
         let listener = self.wire.listener_failure();
+        let mut queued = None;
+        let mut questioned = false;
         loop {
             let raw = tokio::select! {
                 biased;
                 error = control.cancelled() => return Err(error),
                 error = listener_error(listener.as_ref()) => return Err(error),
-                raw = self.wire.receive() => raw?,
+                raw = async {
+                    match queued.take() {
+                        Some(frame) => Ok(frame),
+                        None => self.wire.receive_frame(!questioned).await,
+                    }
+                } => raw?,
             };
             let fields = object(&raw)?;
             if fields
@@ -1485,7 +1523,20 @@ impl Session {
                         if !self.secret_values.is_empty() {
                             reject_secret_echo(&raw, &self.secret_values)?;
                         }
-                        Some(wait_human(host, identity, &self.server, &raw, control).await?)
+                        let monitor = if host.agent_reply_admission().is_some() {
+                            if questioned {
+                                return Err(CallError::transport("Repeated agent MCP question"));
+                            }
+                            questioned = true;
+                            Some((&mut self.wire, &mut queued))
+                        } else {
+                            None
+                        };
+                        match wait_human(host, identity, &self.server, &raw, control, monitor).await
+                        {
+                            Err(error) if questioned && error.code == "HOST_CAPABILITY" => None,
+                            result => Some(result?),
+                        }
                     } else {
                         None
                     };
@@ -1500,7 +1551,12 @@ impl Session {
                                 request_id.get()
                             );
                             if human.is_some() {
-                                self.send_human_reply(message, control).await
+                                self.send_human_reply(
+                                    message,
+                                    control,
+                                    host.agent_reply_admission(),
+                                )
+                                .await
                             } else if matches!(self.wire, Wire::Stdio { .. }) {
                                 // An automatic reply is not a tool dispatch. Keep
                                 // the dispatch state unless the write failed and
@@ -1717,12 +1773,31 @@ async fn wait_human(
     server: &str,
     raw: &str,
     control: &Control,
+    monitor: Option<(&mut Wire, &mut Option<String>)>,
 ) -> Result<PendingHuman> {
     control.check()?;
     let ticket = host.human_open(identity, server, raw).await?;
     let answer = tokio::select! {
         biased;
         error = control.cancelled() => Err(error),
+        error = async {
+            if let Some((wire, queued)) = monitor {
+                // A server can include the final tool frame in the same SSE
+                // batch. Preserve it, but stop waiting on a broken stream.
+                match wire {
+                    Wire::Http(_) => match wire.receive_frame(false).await {
+                        Ok(frame) => *queued = Some(frame),
+                        Err(error) => return error,
+                    },
+                    Wire::Stdio { stdout, .. } => {
+                        if !matches!(stdout.fill_buf().await, Ok(bytes) if !bytes.is_empty()) {
+                            return CallError::transport("MCP stdio closed during question");
+                        }
+                    }
+                }
+            }
+            std::future::pending().await
+        } => Err(error),
         answer = host.human_answer(&ticket.id) => answer,
     };
     match answer {
@@ -2073,7 +2148,7 @@ async fn process_listener_message(
         return Ok(());
     };
     let human = if method == "elicitation/create" {
-        Some(wait_human(host, identity, server, raw, control).await?)
+        Some(wait_human(host, identity, server, raw, control, None).await?)
     } else {
         None
     };
@@ -2296,7 +2371,12 @@ impl Wire {
         }
     }
 
+    #[cfg(test)]
     async fn receive(&mut self) -> Result<String> {
+        self.receive_frame(true).await
+    }
+
+    async fn receive_frame(&mut self, resume: bool) -> Result<String> {
         match self {
             Wire::Stdio { stdout, .. } => {
                 let mut bytes = Vec::new();
@@ -2325,7 +2405,7 @@ impl Wire {
                         "MCP HTTP has no response stream; effect will not be retried",
                     )
                 })?;
-                let can_resume = !http.private && http.version != Some("2026-07-28");
+                let can_resume = resume && !http.private && http.version != Some("2026-07-28");
                 if let Some(value) = body.next(can_resume).await? {
                     return Ok(value);
                 }

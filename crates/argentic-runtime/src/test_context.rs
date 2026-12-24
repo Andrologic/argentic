@@ -149,7 +149,10 @@ printf '{"jsonrpc":"2.0","id":"%s","result":{"content":[]}}\n' "$id"
     type ToolListings = Arc<Mutex<BTreeMap<String, Vec<Value>>>>;
     type StalledListings = Arc<Mutex<BTreeMap<String, tokio::sync::oneshot::Sender<()>>>>;
 
+    type Messages = Arc<Mutex<Vec<Value>>>;
+
     pub struct Peer {
+        pub messages: Messages,
         pub addr: std::net::SocketAddr,
         calls: Calls,
         tool_listings: ToolListings,
@@ -161,10 +164,12 @@ printf '{"jsonrpc":"2.0","id":"%s","result":{"content":[]}}\n' "$id"
         pub async fn start() -> Self {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
+            let messages = Messages::default();
             let calls = Calls::default();
             let tool_listings = ToolListings::default();
             let stalled_listings = StalledListings::default();
             let app = Router::new().route("/{server}", post(reply)).with_state((
+                messages.clone(),
                 calls.clone(),
                 tool_listings.clone(),
                 stalled_listings.clone(),
@@ -172,6 +177,7 @@ printf '{"jsonrpc":"2.0","id":"%s","result":{"content":[]}}\n' "$id"
             let task = tokio::spawn(async move { axum::serve(listener, app).await });
             Self {
                 addr,
+                messages,
                 calls,
                 tool_listings,
                 stalled_listings,
@@ -255,7 +261,8 @@ printf '{"jsonrpc":"2.0","id":"%s","result":{"content":[]}}\n' "$id"
     }
 
     async fn reply(
-        State((calls, tool_listings, stalled_listings)): State<(
+        State((messages, calls, tool_listings, stalled_listings)): State<(
+            Messages,
             Calls,
             ToolListings,
             StalledListings,
@@ -279,6 +286,13 @@ printf '{"jsonrpc":"2.0","id":"%s","result":{"content":[]}}\n' "$id"
         };
         if !authorized {
             return StatusCode::UNAUTHORIZED.into_response();
+        }
+        messages.lock().unwrap().push(request.clone());
+        if request["method"].is_null() && request["id"] == "question-day" {
+            if request["result"]["content"]["day"] == "lost" {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+            return StatusCode::ACCEPTED.into_response();
         }
         if request["method"].is_null() && request["id"] == "synthetic-form" {
             assert_eq!(request["result"]["action"], "accept");
@@ -306,6 +320,23 @@ printf '{"jsonrpc":"2.0","id":"%s","result":{"content":[]}}\n' "$id"
                 calls.lock().unwrap().push((server.clone(), tool.into()));
                 if tool == "blocked" {
                     std::future::pending::<()>().await;
+                }
+                if tool == "ask-day" {
+                    let question = json!({"jsonrpc":"2.0","id":"question-day","method":"elicitation/create",
+                        "params":{"message":"Quel jour ?","requestedSchema":{"type":"object","properties":{"day":{"type":"string","minLength":2}}}}});
+                    if request["params"]["arguments"]["disconnect"] == true {
+                        return (
+                            [("content-type", "text/event-stream")],
+                            format!("data: {question}\n\n"),
+                        )
+                            .into_response();
+                    }
+                    let done = json!({"jsonrpc":"2.0","id":request["id"],"result":{"content":[]}});
+                    return (
+                        [("content-type", "text/event-stream")],
+                        format!("data: {question}\n\ndata: {done}\n\n"),
+                    )
+                        .into_response();
                 }
                 if tool == "form" || tool == "form-lost" {
                     use futures::StreamExt;
