@@ -11,7 +11,7 @@ use axum::{
     Json, Router,
 };
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::{borrow::Cow, collections::BTreeMap, sync::Arc};
 use tokio::{
     net::TcpListener,
     sync::{mpsc, oneshot},
@@ -34,8 +34,24 @@ pub(super) struct Bridge {
 struct Endpoint {
     authorization: String,
     catalogue: Value,
+    names: BTreeMap<String, String>,
     requests: mpsc::Sender<RequestCall>,
     stop: CancellationToken,
+}
+
+// Leave space for the longer client prefix inside 64-byte model tool names.
+// The mapping is per work, so neither the shortened ID nor an unlisted tool
+// can be passed directly to the host's extension dispatcher.
+pub(super) fn wire_name(name: &str) -> Cow<'_, str> {
+    if name.len() + "mcp__argentic__".len() <= 64 {
+        return Cow::Borrowed(name);
+    }
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    use sha2::{Digest, Sha256};
+    Cow::Owned(format!(
+        "mcp_{}",
+        URL_SAFE_NO_PAD.encode(Sha256::digest(name))
+    ))
 }
 
 impl Bridge {
@@ -53,14 +69,23 @@ impl Bridge {
             .local_addr()
             .map_err(|_| cli_error("No private tool server address"))?;
         let token = uuid::Uuid::new_v4().simple().to_string();
-        let tools = registry.definitions().map(|(_, def)| {
-            json!({"name":def.name,"description":def.description,"inputSchema":def.parameters})
-        }).collect::<Vec<_>>();
+        let mut names = BTreeMap::new();
+        let mut tools = Vec::new();
+        for (_, def) in registry.definitions() {
+            let name = wire_name(&def.name);
+            tools.push(
+                json!({"name":name,"description":def.description,"inputSchema":def.parameters}),
+            );
+            if names.insert(name.into_owned(), def.name.clone()).is_some() {
+                return Err(cli_error("Ambiguous CLI tool name"));
+            }
+        }
         let (send, requests) = mpsc::channel(8);
         let stop = cancel.child_token();
         let state = Endpoint {
             authorization: format!("Bearer {token}"),
             catalogue: json!({"tools":tools}),
+            names,
             requests: send,
             stop: stop.clone(),
         };
@@ -145,6 +170,9 @@ async fn dispatch(state: &Endpoint, request: Request) -> Response {
             let Some(name) = params["name"].as_str() else {
                 return error(-32602, "Missing tool name");
             };
+            let Some(name) = state.names.get(name) else {
+                return Json(json!({"jsonrpc":"2.0","id":id,"result":tool_result("Tool request refused",true)})).into_response();
+            };
             let args = params
                 .get("arguments")
                 .cloned()
@@ -154,7 +182,7 @@ async fn dispatch(state: &Endpoint, request: Request) -> Response {
             }
             let call = ToolCall {
                 id: uuid::Uuid::new_v4().to_string(),
-                name: name.into(),
+                name: name.clone(),
                 arguments: args.to_string(),
             };
             let (reply, result) = oneshot::channel();

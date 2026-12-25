@@ -2,6 +2,7 @@
 //! the CLI resumes an existing conversation.
 mod bridge;
 mod config;
+mod equipment;
 mod protocol;
 mod run;
 #[cfg(test)]
@@ -49,6 +50,13 @@ impl CliHarness030 {
             Self::OpenCode => "opencode-run-v2",
         }
     }
+
+    fn versions(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => ">=2.1.358 <2.2.0",
+            Self::OpenCode => ">=2.6.7 <2.7.0",
+        }
+    }
 }
 
 fn cli_error(message: &str) -> EngineFailure {
@@ -78,15 +86,14 @@ impl CliAdapter030 {
         let native: Value = serde_json::from_str(
             argentic_core::harness_module("argentic").expect("bundled Argentic module"),
         )?;
-        for action in ["read", "write", "shell", "network"] {
+        module["harnessVersions"] = json!(kind.versions());
+        for action in ["read", "write", "shell", "network", "mcp"] {
             module["permissions"][action] = native["permissions"][action].clone();
         }
-        for property in ["directories", "reviewer.person"] {
+        for property in ["directories", "reviewer.person", "skills", "mcpServers"] {
             module["properties"][property] = native["properties"][property].clone();
         }
         for property in [
-            "skills",
-            "mcpServers",
             "plan",
             "planFirst.auto",
             "planFirst.ask",
@@ -164,14 +171,6 @@ impl HarnessAdapter030 for CliAdapter030 {
     }
 
     fn qualify_agent(&self, agent: &Value, pointer: &str) -> Result<()> {
-        for field in ["skills", "mcpServers"] {
-            if agent[field]
-                .as_array()
-                .is_some_and(|items| !items.is_empty())
-            {
-                return Err(admission::unsupported(&format!("{pointer}/{field}"), field));
-            }
-        }
         if agent["plan"] == true || matches!(agent["planFirst"].as_str(), Some("auto" | "ask")) {
             return Err(admission::unsupported(
                 pointer,
@@ -228,6 +227,19 @@ impl HarnessAdapter030 for CliAdapter030 {
         admission::validate_document(document, location)
     }
 
+    fn validate_observation(
+        &self,
+        document: &Value,
+        scope: &Value,
+        _: &HarnessObservation030,
+    ) -> Result<()> {
+        crate::agsdl_host_content030::qualify_harness_skill_folders(document, scope, self.id())
+    }
+
+    fn supports_mcp_equipment(&self) -> bool {
+        true
+    }
+
     fn observe<'a>(
         &'a self,
         _: &'a HostContext,
@@ -246,6 +258,8 @@ impl HarnessAdapter030 for CliAdapter030 {
                 "response-attribution",
                 "instructions",
                 "resources",
+                "skills",
+                "mcpServers",
                 "model.name",
                 "model.effort",
                 "instance.new",

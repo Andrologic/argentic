@@ -826,10 +826,7 @@ pub(crate) async fn prepare_effective_agent_work030(
     {
         return Err(failure("CORRELATION", "agent", "Agent permissions changed"));
     }
-    let project_policy = if matches!(
-        work.agent_harness.as_str(),
-        "argentic" | "claude-code" | "opencode"
-    ) {
+    let project_policy = if crate::agsdl_host_argentic030::uses_native_tools(&work.agent_harness) {
         crate::permissions::normalize_requested(
             work.leases.project.agsdl_host_permissions.clone(),
             context,

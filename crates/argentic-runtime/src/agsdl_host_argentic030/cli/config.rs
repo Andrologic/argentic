@@ -265,13 +265,10 @@ impl CliAdapter030 {
                     "Cannot verify the CLI version",
                 )
             })?;
-        let range = match self.kind {
-            CliHarness030::ClaudeCode => ">=2.1.358, <2.2.0",
-            CliHarness030::OpenCode => ">=2.6.7, <2.7.0",
-        };
-        if !semver::Version::parse(&version)
-            .is_ok_and(|v| semver::VersionReq::parse(range).unwrap().matches(&v))
-        {
+        let range = self.kind.versions();
+        let supported =
+            semver::VersionReq::parse(&range.replace(' ', ", ")).expect("CLI version requirement");
+        if !semver::Version::parse(&version).is_ok_and(|v| supported.matches(&v)) {
             return Err(failure(
                 "HARNESS_VERSION",
                 "harness",

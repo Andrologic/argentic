@@ -440,3 +440,103 @@ async fn cli_shell_publishes_only_through_the_native_sandbox() {
     );
     close(&host).await;
 }
+
+#[tokio::test]
+async fn cli_mcp_exposes_only_permitted_tools_and_keeps_server_credentials_in_the_host() {
+    use crate::test_context::mcp::{Peer, REQUIREMENTS};
+    let upstream = Peer::start().await;
+    let mut doc = workflow(OpenCode);
+    doc["projectFormat"] = json!("agsdl-project-1");
+    doc["mcpServers"] = upstream.servers();
+    doc["secrets"] = json!({"file":"requirements.json"});
+    doc["agents"]["worker"]["mcpServers"] = json!(["first"]);
+    doc["agents"]["worker"]["permissions"] = json!({"preset":"read-only","rules":[
+        {"action":"mcp","match":"first/*","effect":"allow"},
+        {"action":"mcp","match":"first/approve","effect":"ask"},
+        {"action":"mcp","match":"first/echo","effect":"deny"}
+    ]});
+    doc["flow"]["steps"]["read"]["prompt"] = json!("Use equipment");
+    let mut f = Fixture::new("");
+    f.source = f.workspace.with_file_name("project");
+    std::fs::create_dir(&f.source).unwrap();
+    std::fs::write(f.source.join("agsdl.json"), doc.to_string()).unwrap();
+    std::fs::write(f.source.join("requirements.json"), REQUIREMENTS).unwrap();
+    let mut host = f
+        .open()
+        .await
+        .unwrap()
+        .with_cli(OpenCode, peer(&f, OpenCode))
+        .unwrap();
+    host.context = upstream.configure(host.context);
+    let run = start_cli(&host, &[OpenCode]).await;
+    completed(&finish(&host, &run).await);
+    assert_eq!(upstream.calls(), [("first".into(), "check".into())]);
+    close(&host).await;
+}
+
+#[tokio::test]
+async fn a_missing_submission_is_corrected_in_the_same_cli_session() {
+    let mut doc = workflow(OpenCode);
+    doc["agents"]["worker"]["maxCorrections"] = json!(1);
+    doc["flow"]["steps"]["read"]["prompt"] = json!("Omit submission");
+    let f = Fixture::new(&doc.to_string());
+    let host = f
+        .open()
+        .await
+        .unwrap()
+        .with_cli(OpenCode, peer(&f, OpenCode))
+        .unwrap();
+    let run = start_cli(&host, &[OpenCode]).await;
+    let state = finish(&host, &run).await;
+    assert_eq!(completed(&state)["text"], "Incomplete.\nReady.");
+    let reply = host
+        .read_argentic_response(
+            &run.receipt.identity.system_start_id,
+            state["activations"][0]["id"].as_str().unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply.text.as_deref(), Some("Ready."));
+    assert_eq!(reply.finished_by, ArgenticFinish::Submit);
+    close(&host).await;
+}
+
+#[tokio::test]
+async fn binary_replacement_after_start_is_refused_before_cli_launch() {
+    let mut doc = workflow(ClaudeCode);
+    doc["flow"]["entry"] = json!("review");
+    doc["flow"]["steps"]["review"] = json!({"type":"approval","title":"Proceed?","timeoutMs":60000,"next":{"yes":"read","no":[]}});
+    let f = Fixture::new(&doc.to_string());
+    let config = peer(&f, ClaudeCode);
+    let path = config.executable.clone().unwrap();
+    let host = f
+        .open()
+        .await
+        .unwrap()
+        .with_cli(ClaudeCode, config)
+        .unwrap();
+    let run = start_cli(&host, &[ClaudeCode]).await;
+    let scope = persistence::public030::HumanScope030 {
+        system_start_id: run.receipt.identity.system_start_id.clone(),
+        source: run.capture.source.clone(),
+    };
+    let request = pending_ask(&host, &scope).await;
+    std::fs::write(&path,"#!/usr/bin/python3 -I\nfrom pathlib import Path\nPath(__file__).with_suffix('.launched').touch()\n").unwrap();
+    host.submit_person(HumanSubmission {
+        answer_id: Some("proceed".into()),
+        scope,
+        request_id: request.id,
+        expected_revision: request.revision,
+        answer: api::HumanAnswer030::Approval {
+            choice: "yes".into(),
+            comment: String::new(),
+        },
+    })
+    .await
+    .unwrap();
+    let state = finish(&host, &run).await;
+    assert_eq!(state["verdict"], "failed", "{state}");
+    assert!(!path.with_extension("launched").exists());
+    close(&host).await;
+}

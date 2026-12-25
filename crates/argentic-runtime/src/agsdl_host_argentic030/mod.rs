@@ -51,6 +51,11 @@ use tokio_util::sync::CancellationToken;
 const ADAPTER: &str = "argentic-chat-completions";
 const VERSION: &str = argentic_harness::VERSION;
 
+/// These adapters share the native registry's policy and skill file checks.
+pub(crate) fn uses_native_tools(harness: &str) -> bool {
+    matches!(harness, "argentic" | "claude-code" | "opencode")
+}
+
 pub struct ArgenticAdapter030(Arc<ArgenticConfig030>);
 
 #[cfg(test)]

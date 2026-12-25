@@ -101,3 +101,13 @@ async fn the_operator_binary_must_be_outside_the_workspace() {
         "HARNESS_CONFIG"
     );
 }
+
+#[test]
+fn the_cli_prefix_fits_even_when_equipment_uses_full_length_mcp_aliases() {
+    let first = format!("mcp__tools__{}1", "x".repeat(51));
+    let second = format!("mcp__tools__{}2", "x".repeat(51));
+    let short = bridge::wire_name(&first);
+    assert!(short.len() + "mcp__argentic__".len() <= 64);
+    assert_ne!(short, bridge::wire_name(&second));
+    assert_eq!(bridge::wire_name("read"), "read");
+}

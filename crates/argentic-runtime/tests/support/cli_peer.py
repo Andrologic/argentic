@@ -50,7 +50,7 @@ else:
     headers = server["headers"]
     resume = "--session"
 
-if "Continue instance" in data:
+if "Continue instance" in data or data.startswith("Correct the result"):
     assert flag(resume) == session and (home / "prior").is_file()
 else:
     assert resume not in sys.argv and not (home / "prior").exists()
@@ -64,8 +64,8 @@ def rpc(method, params=None, auth=True):
         return json.load(stream)["result"]
 
 
-def tool(name, expected_error=False, **arguments):
-    result = rpc("tools/call", dict(name=name, arguments=arguments))
+def tool(tool_name, expected_error=False, **arguments):
+    result = rpc("tools/call", dict(name=tool_name, arguments=arguments))
     assert result["isError"] == expected_error, result
     return result["content"][0]["text"]
 
@@ -89,6 +89,18 @@ else:
 if "Wait here" in data:
     Path(__file__).with_suffix(".ready").write_text(json.dumps([os.getpid(), str(home), server["url"]]))
     time.sleep(120)
+if "Use skill" in data:
+    assert "skill" in names and "Skill body" not in data
+    tool("skill", True, name="unselected")
+    tool("skill", True, name="review", path="notes.txt")
+    assert "Skill body" in tool("skill", name="review")
+    assert "Skill notes" in tool("skill", name="review", path="notes.txt")
+if "Use equipment" in data:
+    assert "argentic-fixture-mcp-" not in str([os.environ.copy(), data, rpc("tools/list")])
+    assert "mcp__first__check" in names
+    assert "mcp__first__echo" not in names and "mcp__first__approve" not in names
+    tool("mcp__first__echo", True, value="denied")
+    assert "allowed value" in tool("mcp__first__check", value="allowed value")
 if "Run command" in data:
     assert "shell" in names
     tool("shell", command="printf '%s' checked > shell.txt")
@@ -101,11 +113,13 @@ else:
     if "Read memo" in data:
         assert "handoff text" in tool("read", path="memo.txt")
         assert "restricted" not in tool("read", True, path="private.txt")
-tool("agsdl_submit_result", True, results={"report": {}})
-tool("agsdl_submit_result", results={"report": {"body": "verified"}})
-tool("read", True, path="memo.txt")
-
-text = "argentic-runtime" if "Echo credential" in data else "Ready."
+if "Omit submission" in data:
+    text = "Incomplete."
+else:
+    tool("agsdl_submit_result", True, results={"report": {}})
+    tool("agsdl_submit_result", results={"report": {"body": "verified"}})
+    tool("read", True, path="memo.txt")
+    text = "argentic-runtime" if "Echo credential" in data else "Ready."
 if "Wrong session" in data:
     session = "different"
 if claude:

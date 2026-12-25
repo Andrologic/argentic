@@ -1,25 +1,19 @@
 use super::{
-    super::{
-        approval::ToolApprovals, config::screened_credential, open_extra_root, publication,
-        submission_schema, WorkInput,
-    },
+    super::{config::screened_credential, WorkInput},
     admission,
     bridge::{tool_result, Bridge, RequestCall},
-    cli_error, config, missing,
+    cli_error, config,
+    equipment::WorkTools,
+    missing,
     protocol::{Launch, Output, Session},
-    required, stopped, AgentWork030, Executor, Result, ShellNetwork, WorkEventSink030,
+    required, stopped, AgentWork030, Executor, Result, WorkEventSink030,
 };
 use crate::{
-    agsdl_host_content030::Sources030, persistence::flow030::FlowPlan030,
-    process::ContainedBackgroundProcess, tasks::OwnedProcess,
+    persistence::flow030::FlowPlan030, process::ContainedBackgroundProcess, tasks::OwnedProcess,
 };
-use argentic_harness::{
-    providers::contains_credential,
-    tools::{Registry, SUBMIT_RESULT},
-};
+use argentic_harness::{providers::contains_credential, tools::SUBMIT_RESULT};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::sync::{atomic::AtomicU64, Arc};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio_util::sync::CancellationToken;
 
@@ -48,8 +42,7 @@ fn prompt(input: &WorkInput) -> String {
 
 struct Turn<'a> {
     work: &'a AgentWork030,
-    sources: &'a Sources030,
-    registry: &'a Arc<Registry>,
+    tools: &'a WorkTools,
     launch: Launch<'a>,
 }
 
@@ -76,18 +69,13 @@ impl Turn<'_> {
         if cancel.is_cancelled() {
             return Ok(());
         }
-        self.sources.check_ceiling().await?;
+        self.tools.check_ceiling().await?;
         let result = if proposal.is_some() {
             tool_result("A result is already pending. Finish this turn.", true)
-        } else if self.screened(&call.arguments, token)
-            || !self
-                .registry
-                .definitions()
-                .any(|(_, def)| def.name == call.name)
-        {
+        } else if self.screened(&call.arguments, token) {
             tool_result("Tool request refused", true)
         } else if call.name == SUBMIT_RESULT {
-            match self.registry.validate_submission(&call.arguments) {
+            match self.tools.registry.validate_submission(&call.arguments) {
                 Ok(_) => {
                     *proposal = Some(call.arguments);
                     tool_result("Result received for validation. Finish this turn.", false)
@@ -97,7 +85,7 @@ impl Turn<'_> {
         } else {
             // The same registry as the native harness owns the directory handles,
             // live permission checks, approvals, staging and publication journal.
-            match self.registry.read_tool(call, cancel).await {
+            match self.tools.registry.read_tool(call, cancel).await {
                 Ok(page) => tool_result(&serde_json::to_string(&page)?, false),
                 Err(message) => tool_result(&message, true),
             }
@@ -117,13 +105,13 @@ impl Turn<'_> {
         input: &str,
         cancel: &CancellationToken,
     ) -> Result<(String, Option<String>)> {
-        self.sources.check_ceiling().await?;
+        self.tools.check_ceiling().await?;
         let parent = format!(
             "flow030:{}:{}",
             self.work.attempt.identity().system_start_id,
             self.work.attempt.start_effect_id()
         );
-        let mut bridge = Bridge::start(self.work, &parent, self.registry, cancel).await?;
+        let mut bridge = Bridge::start(self.work, &parent, &self.tools.registry, cancel).await?;
         if self.screened(input, &bridge.token) {
             return Err(cli_error("CLI input contains a protected credential"));
         }
@@ -248,44 +236,13 @@ impl Executor {
         let definition = document["agents"][agent].clone();
         let pointer = admission::agent_pointer(agent);
         let turns = self.adapter.turns(&definition, &pointer)?;
-        let policy = self.tool_policy(&work.policy, &pointer)?;
         let input = WorkInput::resolve(&self.host, &work, &plan, definition, &cancel).await?;
         let mut message = prompt(&input);
-        let schema = submission_schema(&input.definition, &input.contract);
         let workspace = input.root.0.clone();
-        let mut roots = vec![input.root];
-        for path in policy.extra {
-            let directory = open_extra_root(&path)?;
-            roots.push((path, directory));
-        }
-        let mut registry = Registry::with_open_roots(roots, policy.layers, schema)
-            .map_err(|_| missing("toolRegistry"))?;
-        if input.writable && policy.writes {
-            registry = registry.with_writes().with_publication_journal(Arc::new(
-                publication::Journal::new(&work, cancel.clone()),
-            ));
-        }
-        if policy.shell {
-            registry = registry
-                .with_shell()
-                .with_shell_network(ShellNetwork::Intercept);
-        }
-        let registry = Arc::new(
-            registry
-                .with_repository_credentials(&credential.as_deref().into_iter().collect::<Vec<_>>())
-                .with_authorizer(Arc::new(ToolApprovals {
-                    approvals: None,
-                    person: Some(self.approvals.clone()),
-                    live_policy: self.approvals.clone(),
-                    attempt: work.attempt.clone(),
-                    sequence: AtomicU64::new(0),
-                    credential,
-                    model: false,
-                    network: tokio::sync::mpsc::channel(1).0,
-                })),
-        );
-        let previous = if input.continuous {
-            self.sessions.lock().unwrap().remove(&input.instance)
+        let continuous = input.continuous;
+        let instance = input.instance.clone();
+        let previous = if continuous {
+            self.sessions.lock().unwrap().remove(&instance)
         } else {
             None
         };
@@ -294,73 +251,94 @@ impl Executor {
             Some(_) => return Err(config::changed()),
             None => Session::new(digest)?,
         };
-        let mut sequence = 0u32;
-        loop {
-            sequence = sequence.checked_add(1).ok_or_else(|| missing("turn"))?;
-            let binary = self.adapter.binary(&workspace).await?;
-            if evidence["binaryDigest"] != binary.digest {
-                return Err(config::changed());
-            }
-            let launch = Launch {
-                kind: self.adapter.kind,
-                executable: &binary.path,
-                model: required(frozen, "modelName")?,
-                effort: frozen["modelEffort"].as_str(),
-                version,
-                endpoint: self.adapter.config.base_url.as_deref(),
-                key: key.as_deref(),
-                turns,
-                tools: Launch::tool_names(self.adapter.kind, &registry),
-            };
-            let turn = Turn {
-                work: &work,
-                registry: &registry,
-                sources: &input.sources,
-                launch,
-            };
-            let (text, proposal) = turn.drive(&mut session, &message, &cancel).await?;
-            input.sources.check_ceiling().await?;
-            let turn_id = format!("turn-{sequence}");
-            if !text.is_empty() {
-                let receipt = events
-                    .emit(
-                        json!({"kind":"visibleText","messageId":turn_id,"textParts":[text]}),
-                        &cancel,
-                    )
-                    .await?;
-                let receipt = argentic_core::durable_json::value(&receipt.receipt_json)?;
-                if matches!(
-                    receipt["decision"]["kind"].as_str(),
-                    Some("stopping" | "finished")
-                ) {
-                    return Ok(());
+        let cancel = cancel.child_token();
+        let tools = self
+            .equip(&work, &plan, &document, input, credential, &cancel)
+            .await?;
+        let outcome = async {
+            let mut sequence = 0u32;
+            loop {
+                sequence = sequence.checked_add(1).ok_or_else(|| missing("turn"))?;
+                let binary = self.adapter.binary(&workspace).await?;
+                if evidence["binaryDigest"] != binary.digest {
+                    return Err(config::changed());
                 }
-            }
-            let proposal = match proposal {
-                Some(arguments) => {
-                    json!({"kind":"submit","callId":format!("{turn_id}-0"),"argumentsJson":arguments})
-                }
-                None => json!({"kind":"turnEnded","turnId":turn_id}),
-            };
-            let receipt = events.emit(proposal, &cancel).await?;
-            let receipt = argentic_core::durable_json::value(&receipt.receipt_json)?;
-            let decision = &receipt["decision"];
-            match decision["kind"].as_str() {
-                Some("accepted") => {
-                    if input.continuous {
-                        self.sessions
-                            .lock()
-                            .unwrap()
-                            .insert(input.instance, session);
+                let launch = Launch {
+                    kind: self.adapter.kind,
+                    executable: &binary.path,
+                    model: required(frozen, "modelName")?,
+                    effort: frozen["modelEffort"].as_str(),
+                    version,
+                    endpoint: self.adapter.config.base_url.as_deref(),
+                    key: key.as_deref(),
+                    turns,
+                    tools: Launch::tool_names(self.adapter.kind, &tools.registry),
+                };
+                let turn = Turn {
+                    work: &work,
+                    tools: &tools,
+                    launch,
+                };
+                let (text, proposal) = turn.drive(&mut session, &message, &cancel).await?;
+                tools.check_ceiling().await?;
+                match propose(&events, sequence, text, proposal, &cancel).await? {
+                    Decision::Accepted => return Ok(true),
+                    Decision::Stopped => return Ok(false),
+                    Decision::Correct(feedback) => {
+                        message = format!(
+                            "Correct the result and call agsdl_submit_result again.\n{feedback}"
+                        );
                     }
-                    return Ok(());
                 }
-                Some("correction") => {
-                    message = format!("Correct the result using this feedback and call agsdl_submit_result again.\n{decision}");
-                }
-                Some("stopping" | "finished") => return Ok(()),
-                _ => return Err(missing("decision")),
             }
         }
+        .await;
+        tools.close().await?;
+        if outcome? && continuous {
+            self.sessions.lock().unwrap().insert(instance, session);
+        }
+        Ok(())
+    }
+}
+
+enum Decision {
+    Accepted,
+    Correct(String),
+    Stopped,
+}
+
+async fn propose(
+    events: &WorkEventSink030,
+    sequence: u32,
+    text: String,
+    submission: Option<String>,
+    cancel: &CancellationToken,
+) -> Result<Decision> {
+    let turn = format!("turn-{sequence}");
+    if !text.is_empty() {
+        let message = json!({"kind":"visibleText","messageId":turn,"textParts":[text]});
+        let receipt = events.emit(message, cancel).await?;
+        let receipt = argentic_core::durable_json::value(&receipt.receipt_json)?;
+        if matches!(
+            receipt["decision"]["kind"].as_str(),
+            Some("stopping" | "finished")
+        ) {
+            return Ok(Decision::Stopped);
+        }
+    }
+    let proposal = match submission {
+        Some(arguments) => {
+            json!({"kind":"submit","callId":format!("{turn}-0"),"argumentsJson":arguments})
+        }
+        None => json!({"kind":"turnEnded","turnId":turn}),
+    };
+    let receipt = events.emit(proposal, cancel).await?;
+    let receipt = argentic_core::durable_json::value(&receipt.receipt_json)?;
+    let decision = &receipt["decision"];
+    match decision["kind"].as_str() {
+        Some("accepted") => Ok(Decision::Accepted),
+        Some("correction") => Ok(Decision::Correct(decision.to_string())),
+        Some("stopping" | "finished") => Ok(Decision::Stopped),
+        _ => Err(missing("decision")),
     }
 }

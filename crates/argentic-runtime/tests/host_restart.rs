@@ -68,9 +68,11 @@ impl Process {
         ] {
             command.arg(flag).arg(root.join(name));
         }
-        let config = root.join("argentic.json");
-        if config.exists() {
-            command.arg("--argentic-config").arg(config);
+        for name in ["argentic", "claude-code", "opencode"] {
+            let config = root.join(format!("{name}.json"));
+            if config.exists() {
+                command.arg(format!("--{name}-config")).arg(config);
+            }
         }
         if resume {
             command.arg("--resume-after-restart");
@@ -1173,4 +1175,63 @@ async fn restart_fences_approvals_above_the_new_work_limit() {
     assert!(host.active_runs().await.unwrap().is_empty());
     host.shutdown(&[]).await.unwrap();
     host.close().await.unwrap();
+}
+
+// File-backed AgSDL skills require a host binary that registers the confined
+// content reader before starting Tokio. Exercise both stdio CLI options here.
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+#[tokio::test]
+async fn cli_skills_are_selected_and_activated_through_the_registered_host_reader() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = fixture(json!({}));
+    let root = temp.path();
+    let mut doc = mock_chat::document();
+    doc["contract"] = json!("agsdl-0.5.0");
+    doc["skills"] = json!({"review":{"uri":"workspace/review/SKILL.md"}});
+    let worker = &mut doc["agents"]["worker"];
+    worker["skills"] = json!(["review"]);
+    worker["harness"] = json!("claude-code");
+    worker["harnessSettings"] = json!({"maxTurns":5});
+    worker.as_object_mut().unwrap().remove("model");
+    doc["agents"]["other"] = doc["agents"]["worker"].clone();
+    doc["agents"]["other"]["harness"] = json!("opencode");
+    doc["agents"]["other"]["harnessSettings"] = json!({"steps":5});
+    let steps = &mut doc["flow"]["steps"];
+    steps["read"]["prompt"] = json!("Use skill");
+    steps["check"] = steps["read"].clone();
+    steps["check"]["agent"] = json!("other");
+    steps["read"]["next"] = json!("check");
+    std::fs::write(root.join("source.json"), doc.to_string()).unwrap();
+    let skill = root.join("workspace/review");
+    std::fs::create_dir(&skill).unwrap();
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: review\ndescription: Check a patch\n---\nSkill body\n",
+    )
+    .unwrap();
+    std::fs::write(skill.join("notes.txt"), "Skill notes").unwrap();
+    for (name, binary, model) in [
+        ("claude-code", "claude", "claude-sonnet-4-6"),
+        ("opencode", "opencode", "local/fixture"),
+    ] {
+        let path = root.join(binary);
+        std::fs::write(&path, include_str!("support/cli_peer.py")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let config = json!({"models":[model],"executable":path,"apiKeyEnv":"CARGO_PKG_NAME"});
+        std::fs::write(root.join(format!("{name}.json")), config.to_string()).unwrap();
+    }
+    let mut process = Process::open(root, POLICY, false).await;
+    let entry = json!({"deliveryId":"entry","messageJson":"{}"});
+    let report = process
+        .result(json!({"op":"preflight","entry":entry}))
+        .await;
+    assert_eq!(report["runtime"]["supported"], true, "{report}");
+    let run = process
+        .result(json!({"op":"start","requestId":"skills","entry":entry}))
+        .await;
+    let identity = &run["receipt"]["identity"];
+    let scope = json!({"systemStartId":identity["systemStartId"],"source":run["source"]});
+    assert_eq!(verdict(&mut process, &scope, identity).await, "succeeded");
+    process.result(json!({"op":"quit","approved":[]})).await;
+    assert!(process.child.wait().await.unwrap().success());
 }

@@ -1,6 +1,9 @@
 //! Only terminal events from the selected session can complete a work.
 //! Intermediate assistant messages, tool output and reasoning never become the reply.
-use super::{bridge::Bridge, cli_error, CliHarness030, Result};
+use super::{
+    bridge::{wire_name, Bridge},
+    cli_error, CliHarness030, Result,
+};
 use crate::engine::harness_config::{isolated_command, private_home};
 use argentic_harness::tools::Registry;
 use serde_json::{json, Value};
@@ -43,8 +46,8 @@ impl Launch<'_> {
         registry
             .definitions()
             .map(|(_, tool)| match kind {
-                CliHarness030::ClaudeCode => format!("mcp__argentic__{}", tool.name),
-                CliHarness030::OpenCode => format!("argentic_{}", tool.name),
+                CliHarness030::ClaudeCode => format!("mcp__argentic__{}", wire_name(&tool.name)),
+                CliHarness030::OpenCode => format!("argentic_{}", wire_name(&tool.name)),
             })
             .collect()
     }
@@ -325,5 +328,22 @@ impl Output {
         }
         session.id = self.session;
         Ok(self.text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::claude_model_matches;
+
+    #[test]
+    fn only_a_family_alias_can_expand_to_a_different_claude_id() {
+        assert!(claude_model_matches("sonnet", "claude-sonnet-5-6"));
+        assert!(claude_model_matches("opus[1m]", "claude-opus-4-7[1m]"));
+        assert!(!claude_model_matches("sonnet", "claude-opus-5-6"));
+        assert!(!claude_model_matches("sonnet", "claude-sonnet-something"));
+        assert!(!claude_model_matches(
+            "claude-sonnet-4-6",
+            "claude-sonnet-5-6"
+        ));
     }
 }

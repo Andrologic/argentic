@@ -410,7 +410,10 @@ impl Sources030 {
                 "Selected skills exceed the work's content bound",
             ));
         }
-        for skill in selected.iter().filter(|_| agent["harness"] != "argentic") {
+        let native_tools = agent["harness"]
+            .as_str()
+            .is_some_and(crate::agsdl_host_argentic030::uses_native_tools);
+        for skill in selected.iter().filter(|_| !native_tools) {
             let root = Path::new(&skill.path)
                 .parent()
                 .ok_or_else(|| missing("skillRoot"))?;
@@ -605,7 +608,10 @@ fn qualify_agent_skill_folders(
                 "Selected skill is outside the approved project data scope",
             ));
         }
-        if agent["harness"] == "argentic" {
+        if agent["harness"]
+            .as_str()
+            .is_some_and(crate::agsdl_host_argentic030::uses_native_tools)
+        {
             if !path.is_file() {
                 return Err(failure(
                     "CONTENT_SOURCE_UNSUPPORTED",
