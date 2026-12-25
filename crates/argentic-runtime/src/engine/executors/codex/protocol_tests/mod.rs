@@ -226,17 +226,32 @@ for line in sys.stdin:
       call=http.client.HTTPConnection(url.hostname,url.port,timeout=12)
       call.request('POST',url.path,json.dumps({'jsonrpc':'2.0','id':7,'method':'tools/call','params':{'name':'ask-day','arguments':{}}}),headers)
       while not os.path.exists(trace+'.cancel'): time.sleep(.01)
-      def cancel(request_id):
+      def cancel(request_id, endpoint=config['url'], auth=headers):
        notification={'jsonrpc':'2.0','method':'notifications/cancelled','params':{'requestId':request_id}}
-       with urllib.request.urlopen(urllib.request.Request(config['url'],json.dumps(notification).encode(),headers),timeout=5) as response:
+       with urllib.request.urlopen(urllib.request.Request(endpoint,json.dumps(notification).encode(),auth),timeout=5) as response:
         assert response.status==202
-      cancel('7')
-      assert rpc('ping',{})=={}
-      open(trace+'.wrong-id','w').close()
-      while not os.path.exists(trace+'.matched'): time.sleep(.01)
-      cancel(7)
-      # Do not close the POST or finish the turn. Only the matching
-      # notification can cause the host to withdraw this question.
+      scenario=checks['cancelQuestion']
+      if scenario=='bad-token':
+       try:
+        cancel(7,auth={**headers,'Authorization':'Bearer invalid-test-token'})
+       except urllib.error.HTTPError as error:
+        assert error.code==401
+       else:
+        raise AssertionError('unauthenticated cancellation was accepted')
+      elif scenario=='wrong-server':
+       cancel(7,endpoint=servers['second']['url'])
+      elif scenario=='wrong-type':
+       cancel('7')
+      else:
+       cancel(7)
+      if scenario=='matching':
+       # Leave the POST open and the turn running.
+       break
+      open(trace+'.notified','w').close()
+      response=call.getresponse()
+      assert response.status==200
+      assert not json.load(response)['result'].get('isError')
+      call.close()
      for tool, expected in checks['calls'].items():
       result=rpc('tools/call', {'name':tool,'arguments':{'value':9007199254740993}})
       if expected is None: assert result['isError']

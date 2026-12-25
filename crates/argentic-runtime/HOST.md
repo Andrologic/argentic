@@ -840,8 +840,11 @@ With agent questions enabled, Codex can cancel an active tool call on
 the same bridge endpoint using `notifications/cancelled` with the original
 `params.requestId` (including its JSON type). The original HTTP request
 may remain open. Cancellation withdraws the question without answering it.
-If remote termination cannot be confirmed, the normal
-`MCP_TERMINATION_UNCERTAIN` safeguard still stops the turn.
+Argentic does not forward the cancellation to the remote MCP server.
+When Codex cancels while a remote question is open, the tool is still
+in flight. Argentic stops the turn with `MCP_TERMINATION_UNCERTAIN` and
+keeps the HTTP intent because the remote operation may still be running.
+Do not retry it automatically.
 
 Direct-call forms use JSON Schema 2020-12, the MCP default. The host rejects
 other declared dialects when opening the question. The form schema must
