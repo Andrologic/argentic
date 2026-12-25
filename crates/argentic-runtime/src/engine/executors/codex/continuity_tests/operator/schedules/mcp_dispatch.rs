@@ -644,7 +644,7 @@ async fn cancellation_scenario(scenario: &str) {
                             system_start_id: f.identity.system_start_id.clone(),
                             source: operator_scope(&f).await.source,
                         },
-                        request_id: request_id.unwrap(),
+                        request_id: request_id.clone().unwrap(),
                         expected_revision: "0".into(),
                         answer: crate::api::HumanAnswer030::Question {
                             answer_json: json!({"action":"decline"}).to_string(),
@@ -674,9 +674,30 @@ async fn cancellation_scenario(scenario: &str) {
         .cloned()
         .collect();
     if matching {
+        // A client crash closing the POST can also interrupt the turn.
+        // Require evidence that Codex received the cancellation's HTTP 202.
+        assert!(
+            trace.with_extension("jsonl.notified").exists(),
+            "Codex did not observe HTTP 202"
+        );
         assert_eq!(outcome.unwrap_err().code, "MCP_TERMINATION_UNCERTAIN");
-        let withdrawn:bool=sqlx::query_scalar("SELECT json_extract(resolution_json,'$.withdrawn') FROM engine_flow030_human_requests WHERE kind='question'").fetch_one(&f.pool).await.unwrap();
+        let (withdrawn, retained): (bool, bool) = sqlx::query_as(
+            "SELECT json_extract(q.resolution_json, '$.withdrawn'), EXISTS(
+                SELECT 1 FROM engine_flow030_agent_mcp_http_intents i
+                WHERE i.system_id=q.system_id AND i.invocation_id=q.invocation_id
+                  AND i.activation_id=json_extract(q.work_ids_json, '$[0]')
+                  AND i.attempt_id=json_extract(q.payload_json, '$.nativeCallId')
+             ) FROM engine_flow030_human_requests q
+             WHERE q.system_id=? AND q.invocation_id=? AND q.request_id=? AND q.kind='question'",
+        )
+        .bind(&f.identity.system_start_id)
+        .bind(&f.identity.flow_invocation_id)
+        .bind(request_id.unwrap())
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
         assert!(withdrawn);
+        assert!(retained, "missing HTTP intent for the cancelled tool call");
         assert!(replies.is_empty());
     } else {
         outcome.unwrap();

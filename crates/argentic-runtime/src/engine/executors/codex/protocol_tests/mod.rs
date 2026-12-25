@@ -244,10 +244,10 @@ for line in sys.stdin:
        cancel('7')
       else:
        cancel(7)
+      open(trace+'.notified','w').close()
       if scenario=='matching':
        # Leave the POST open and the turn running.
        break
-      open(trace+'.notified','w').close()
       response=call.getresponse()
       assert response.status==200
       assert not json.load(response)['result'].get('isError')
