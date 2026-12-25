@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Workflows can mix Claude Code and OpenCode with Codex and Argentic on the
+  0.4.0, 0.5.0 and run-input prototype editions. The new `--claude-code-config`
+  and `--opencode-config` options select private CLI profiles. Both adapters
+  use Argentic's tool permissions and approvals and expose the accepted turn
+  through `response`. [Setup and example](crates/argentic-runtime/HOST.md#claude-code-and-opencode)
 - Codex 0.180.0 on macOS ARM64 can run with the read-only profile and a
   private login. The profile receipt identifies the exact read-only release.
   [Codex setup](crates/argentic-runtime/HOST.md#build-and-open)
@@ -32,8 +37,8 @@
   compaction starts, or repeat requests that the provider rejects.
   [Limits and fallback order](crates/argentic-harness/REFERENCE.md#running-a-work)
 - `argentic-host` accepts a `response` command that returns the final reply of
-  an Argentic activation without its progress messages. The cumulative text is
-  unchanged. In Rust, the public enums `Command`, `Operation` and
+  an Argentic, Claude Code or OpenCode activation without its progress messages.
+  The cumulative text is unchanged. In Rust, the public enums `Command`, `Operation` and
   `CommandResult` in `standalone::stdio` gain a `Response` variant. Update
   exhaustive matches.
   [Command reference](crates/argentic-runtime/HOST.md#commands)

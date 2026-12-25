@@ -74,7 +74,9 @@ attestations and source verification. `human` owns answers and deadlines, while
 diagnostics read those results. `executors/codex` owns the Codex adapter's
 admission, session, turn handling and steer receipts. It uses the Codex
 app-server client and profile code in `src/agsdl_host_codex`. The Argentic
-adapter lives beside the engine tree. Both register through `harness`. The
+adapter and the [Claude Code and OpenCode adapters](HOST.md#claude-code-and-opencode)
+share the input resolver and native tool registry in `src/agsdl_host_argentic030`.
+All adapters register through `harness`. The
 `030` suffix on existing Rust types and persisted identifiers is shared by
 several AgSDL editions.
 
@@ -99,7 +101,7 @@ configuration/command tests and TypeScript wire assertions live in Macro.
 [HOST.md](HOST.md) documents the standalone JSON-lines executable, the small
 `standalone::Host` API, exact policy approval, real Codex write-review inputs,
 human answers, Stop/drain and restart behavior. Its fixtures contain no registry,
-authority or credentials. Codex execution is an explicit operator action.
+authority or credentials. Each executable harness requires explicit operator opt-in.
 
 From the repository root, install the executable with
 `cargo install --locked --path crates/argentic-runtime`. `sqlite::open_file`

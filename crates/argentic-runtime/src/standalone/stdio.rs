@@ -50,7 +50,7 @@ pub enum Command {
         /// Cursor received from the previous page.
         continuation: Option<RuntimeProjectionContinuation030>,
     },
-    /// Read the accepted turn of a successful Argentic activation.
+    /// Read the accepted turn of a successful Argentic, Claude Code or OpenCode activation.
     Response {
         /// Run identifier returned by Start.
         #[serde(rename = "systemStartId")]
@@ -182,7 +182,7 @@ pub enum Operation {
     Runs,
     /// Read a page of a retained run projection.
     Inspect,
-    /// Read the accepted turn of a successful Argentic activation.
+    /// Read the accepted turn of a successful Argentic, Claude Code or OpenCode activation.
     Response,
     /// Read a page of attested human requests.
     Humans,
@@ -239,7 +239,7 @@ pub struct StartResult {
     pub source: EngineSourceRevision,
 }
 
-/// The accepted turn of an Argentic activation.
+/// The accepted turn of an Argentic, Claude Code or OpenCode activation.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ResponseResult {
@@ -394,7 +394,7 @@ pub enum CommandResult {
     RunsPage(RunInventoryPage),
     /// Retained runtime state.
     Inspect(RuntimeProjectionPage030),
-    /// Accepted turn of an Argentic activation.
+    /// Accepted turn of an Argentic, Claude Code or OpenCode activation.
     Response(ResponseResult),
     /// Attested human requests.
     Humans(HumanPage030),

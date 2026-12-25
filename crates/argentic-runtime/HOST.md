@@ -6,6 +6,11 @@ provider. Codex preflight and Start require both `--codex` and an explicit comma
 The host offers no HTTP fallback, automatically approved action or fabricated
 native receipt. Default tests use synthetic inputs only.
 
+Use `--claude-code-config FILE` for `harness: "claude-code"` and
+`--opencode-config FILE` for `harness: "opencode"`. You can combine them
+with each other, `--codex` and `--argentic-config FILE` in the same process.
+See [Claude Code and OpenCode](#claude-code-and-opencode) for a two-agent example.
+
 For documents with `harness: "argentic"`, pass `--argentic-config FILE` to
 register the Argentic harness with a provider configuration and opt into it
 for preflight and Start. Follow the [Argentic configuration recipe](../argentic-harness/README.md#try-it).
@@ -33,9 +38,9 @@ project and archive markers in the table have the prefix `agsdl-`.
 | Document edition | Accepted input formats | Rust Host API executors | `argentic-host` stdio executors |
 | --- | --- | --- | --- |
 | `agsdl-0.3.0` | JSON document | Codex, human | Codex, human |
-| `agsdl-0.4.0` | JSON document, `project-1`, `project-2`, `archive-1` wrapping `project-1`, `archive-2`, legacy host-settings project or archive | Codex, Argentic, human | Codex, Argentic, human |
-| `agsdl-0.5.0` | JSON document, `project-2`, `archive-2` | Codex, Argentic, human | Codex, Argentic, human |
-| `agsdl-prototype-run-input` | JSON document, `project-prototype-run-input`, `archive-prototype-run-input` without history, `archive-2` re-export | Codex, Argentic, human | Codex, Argentic, human |
+| `agsdl-0.4.0` | JSON document, `project-1`, `project-2`, `archive-1` wrapping `project-1`, `archive-2`, legacy host-settings project or archive | Codex, Claude Code, OpenCode, Argentic, human | Codex, Claude Code, OpenCode, Argentic, human |
+| `agsdl-0.5.0` | JSON document, `project-2`, `archive-2` | Codex, Claude Code, OpenCode, Argentic, human | Codex, Claude Code, OpenCode, Argentic, human |
+| `agsdl-prototype-run-input` | JSON document, `project-prototype-run-input`, `archive-prototype-run-input` without history, `archive-2` re-export | Codex, Claude Code, OpenCode, Argentic, human | Codex, Claude Code, OpenCode, Argentic, human |
 
 - Every other edition and format combination is refused. The legacy
   `archive-prototype-host-settings` marker accepts
@@ -48,6 +53,9 @@ project and archive markers in the table have the prefix `agsdl-`.
 - Codex needs a qualified app-server, platform and policy. Stdio requires
   `--codex`. Codex action approvals have platform restrictions, and
   `planFirst: "ask"` is refused. See [Codex qualification and setup](#build-and-open).
+- Claude Code and OpenCode require a compatible local CLI and an operator
+  configuration. Preflight checks the installation and model selection
+  without sending a model request.
 - Argentic needs a configured provider, native capability qualification and
   explicit opt-in. Use `Host::with_argentic` plus the allowed harness set in
   Rust, or `--argentic-config FILE` in stdio. Argentic uses the 0.4 flow
@@ -60,6 +68,117 @@ project and archive markers in the table have the prefix `agsdl-`.
 - The [0.4.0 scenario tests](src/engine/host/conformance/mod.rs) record the
   scope of the native profile, including the skipped live Call restart
   and adapted steer-message expectations.
+
+## Claude Code and OpenCode
+
+The [review workflow](examples/fixtures/cli-review.json) runs two read-only
+agents. Claude Code summarizes a memo. OpenCode reads the same file to
+identify the deadline and any missing owner. Each agent has its own session.
+
+| AgSDL `harness` | Supported CLI versions on macOS and Linux | Example operator configuration |
+| --- | --- | --- |
+| `claude-code` | `claude` 2.1.x starting at 2.1.358 | [claude-code.json](examples/fixtures/claude-code.json) |
+| `opencode` | `opencode` 2.6.x starting at 2.6.7 | [opencode.json](examples/fixtures/opencode.json) |
+
+Install the [host](#build-and-open) and both trusted CLIs. Review the
+[policy](examples/fixtures/cli-policy.json) and profiles before running the
+example. The Claude profile reads `ANTHROPIC_API_KEY` from the host environment
+and sends the task and selected file content to Anthropic. The OpenCode
+profile expects an OpenAI-compatible Chat Completions server with tool
+calling at `http://127.0.0.1:8000/v1` serving the model `coder`. Adjust a
+private copy of the profile if your endpoint or model differs. Run from
+the repository root with the key already available to the host.
+
+```sh
+fixtures="$PWD/crates/argentic-runtime/examples/fixtures"
+demo=$(mktemp -d)
+mkdir "$demo/workspace"
+printf '%s\n' 'Publish the report by Friday. The owner is still undecided.' > "$demo/workspace/memo.txt"
+policy="$fixtures/cli-policy.json"
+argentic-host --data "$demo/data" --workspace "$demo/workspace" \
+  --source "$fixtures/cli-review.json" --policy "$policy" \
+  --approve-policy "$(shasum -a 256 "$policy" | cut -d ' ' -f 1)" \
+  --claude-code-config "$fixtures/claude-code.json" \
+  --opencode-config "$fixtures/opencode.json" --stop-on-exit
+```
+
+Send each command on its own line. Check the preflight response before
+starting. Keep stdin open until the run finishes.
+
+```jsonl
+{"op":"preflight","entry":{"deliveryId":"entry-1","messageJson":"{}"}}
+{"op":"start","requestId":"review-1","entry":{"deliveryId":"entry-1","messageJson":"{}"}}
+```
+
+Use [`inspect` and `response`](#commands) to read both replies. When no
+runs remain active, send `{"op":"quit","approved":[]}`.
+
+To include Codex, add an agent with `"harness": "codex"` and
+`"permissions": "read-only"`, then route a step to that agent. Use
+`--codex` alongside both configuration options and follow the
+[private login procedure](#build-and-open) for the chosen data directory.
+The read-only policy in this example is compatible with Codex 0.180.0
+on macOS ARM64.
+
+### CLI profile fields
+
+Keep the profile outside the workflow workspace. Only the operator chooses
+the executable, endpoint, credential source and model catalogue.
+
+| Field | Meaning |
+| --- | --- |
+| `executable` | Optional absolute path to the executable outside the workspace. Otherwise the host searches absolute directories on `PATH`. |
+| `models` | Nonempty list of unique Claude model IDs or aliases, or OpenCode `provider/model` names without variants. The operator must verify that the provider serves them. |
+| `defaultModel` | Model used when the agent omits `model.name`. A single configured model is the implicit default. |
+| `modelEfforts` | Map of model names to permitted `model.effort` values. Omit for no explicit effort. Claude accepts `low`, `medium`, `high`, `xhigh` and `max` where supported. OpenCode uses the level as a model variant. |
+| `apiKeyEnv` | Name of a host environment variable containing the key. Required for Claude Code. OpenCode can omit it for an endpoint that needs no key. |
+| `baseUrl` | Optional HTTPS or loopback HTTP endpoint without credentials, query or fragment. Claude uses the Anthropic API root. OpenCode uses an OpenAI-compatible base URL, typically ending in `/v1`. Omit to use the CLI's built-in provider. An OpenCode key or endpoint binds the profile to one provider. |
+| `maxTurns` | Positive CLI turn limit per invocation, default 40. An agent may lower it with `harnessSettings.maxTurns` for Claude Code or `harnessSettings.steps` for OpenCode. Other harness settings are refused. |
+
+In Rust, deserialize each profile as `harness::CliConfig030`. Register the
+adapters on the opened host and explicitly allow the names at both
+`preflight_with_harnesses` and `start_with_harnesses`.
+
+```rust
+use argentic_runtime::harness::CliHarness030;
+use std::collections::BTreeSet;
+
+let host = host
+    .with_cli(CliHarness030::ClaudeCode, claude_config)?
+    .with_cli(CliHarness030::OpenCode, opencode_config)?;
+let allowed_harnesses = BTreeSet::from(["claude-code".to_owned(), "opencode".to_owned()]);
+```
+
+### Sessions and tool access
+
+The adapter design follows the provider and session boundaries in
+[T3 Code at cfb8b77f](https://github.com/pingdotgg/t3code/tree/cfb8b77f1fdb48f6babaded43c1e034411747373).
+Argentic starts Claude Code in bare print mode and OpenCode in standalone
+JSON mode. It binds the configuration, version and executable digest to
+Start. The host checks the executable digest again before launch.
+Each instance gets a private temporary home and working directory.
+The host supplies the selected provider key and ignores personal CLI logins,
+project configuration and built-in file and shell tools.
+
+The CLI calls a private, authenticated MCP service on loopback. Argentic
+checks each tool call against the work's permissions. It owns file access,
+the sandboxed shell on supported platforms, publication, person approvals,
+selected skills and permitted MCP servers. The tool list stays fixed for
+the work. External MCP servers still require the [host's MCP permissions
+and setup](#remote-endpoints-and-codex-equipment). Tool requests have a
+1 MiB body limit. CLI output is limited to 32 MiB per invocation.
+
+Instructions and reference data are labeled separately. The controller
+validates named results from `agsdl_submit_result` after the selected
+session reports success and the process exits cleanly. A correction reuses
+that session. Continuous instances can resume within the run. Use
+`instance: "new"` for a fresh conversation. The private CLI session does
+not survive a host restart. Accepted responses remain in the journal.
+
+Use queued delivery and a person for approval requests. These profiles
+do not implement mid-turn steering, `plan`, `planFirst` with `auto` or
+`ask`, `completionCheck` or model-based approval. An authored step
+timeout can bound the entire work, including corrections.
 
 ## Integrating from Rust
 
@@ -124,10 +243,10 @@ receipt IDs, revisions and cursors as opaque.
 | `active_runs`, `shutdown_started` | No arguments | Run IDs that need shutdown consent or whether admission has closed |
 | `shutdown`, `drain_on_disconnect`, `close` | An approved run-ID list for shutdown. Disconnect drainage uses the caller's prior consent. | Completion or failure |
 | `read_argentic_session_checkpoint`, `read_argentic_publication_summary` | Run and activation IDs | Optional eligible checkpoint or publication summary |
-| `read_argentic_response` | Run and activation IDs | Accepted turn's text, finish mode and named results for Argentic |
+| `read_argentic_response` | Run and activation IDs | Accepted turn's text, finish mode and named results for Argentic, Claude Code or OpenCode |
 | `read_argentic_publication_intents`, `read_agent_mcp_http_intents` | Run ID | Unsettled publication or HTTP intent records |
 | `with_max_in_flight_starts`, `with_max_active_runs`, `with_max_active_work_per_run`, `with_delivery_backlog_limits` | Positive admission, work or backlog limits | Configured host |
-| `with_harnesses`, `with_argentic`, `with_codex_auth_file` | Harness registry, Argentic configuration or native auth-file path | Configured host |
+| `with_harnesses`, `with_argentic`, `with_cli`, `with_codex_auth_file` | Harness registry, Argentic configuration, CLI kind and configuration or native auth-file path | Configured host |
 | `with_mcp_secrets`, `with_mcp_http`, `with_agent_mcp_questions`, `with_argentic_publication_reports`, `with_argentic_session_checkpoints` | Secret provider, endpoint authorizer, report channel or explicit checkpoint opt-in | Configured host |
 
 | Lower-level Rust host | Input | Result |
@@ -162,6 +281,9 @@ callers can use `JsonText::fragment()` for exact inspection without decoding
 numbers to floating point.
 
 ### Reading the accepted Argentic response
+
+The same API covers the Argentic, Claude Code and OpenCode adapters. Read
+Codex messages through the run projection.
 
 Use the Start receipt's `identity.system_start_id` and the activation ID from
 the run projection. The same IDs work after reopening the database with
@@ -1296,9 +1418,10 @@ snapshot identities, human request ids, revisions or decisions.
 {"op":"quit","approved":["SYSTEM"]}
 ```
 
-`response` returns the final reply of an Argentic activation without its
-progress messages. Take `ACTIVATION` from the `id` of an `activation` item in
-`inspect`, whose `workText` joins every visible message of the work.
+`response` returns the final reply of an Argentic, Claude Code or OpenCode
+activation without its progress messages. Take `ACTIVATION` from the `id` of
+an `activation` item in `inspect`, whose `workText` joins every visible message
+of the work.
 
 ```json
 {"result":{"response":{"finishedBy":"turnEnded","results":{},"text":"coast-37"}}}
@@ -2316,8 +2439,8 @@ Codex supports 0.167.x on macOS ARM64 and Linux ARM64. The exact 0.171.0
 release also supports the read-only profile with private login on both
 platforms. The same profile supports 0.180.0 on macOS ARM64 only.
 Documents combining Codex and approval steps require macOS
-ARM64. The standalone JSON-lines operator supports the Codex and Argentic
-harnesses with their respective opt-ins. Direct host calls and network content
+ARM64. The standalone JSON-lines operator supports Codex, Claude Code, OpenCode
+and Argentic with their respective opt-ins. Direct host calls and network content
 fetches are unavailable. The Rust `Host` builder accepts
 `with_mcp_http` and `with_mcp_secrets`; Codex agent equipment and Argentic MCP
 discovery both use these callbacks for endpoint consent and secrets.

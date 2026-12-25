@@ -1,4 +1,4 @@
-//! Read a single Argentic response from a verified controller journal.
+//! Read a single response from a verified controller journal.
 use super::{previous_scope_matches, Host};
 use crate::{
     api::JsonText,
@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-/// How the accepted Argentic turn proposed completion.
+/// How the accepted turn proposed completion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum ArgenticFinish {
@@ -27,7 +27,7 @@ pub enum ArgenticFinish {
     Submit,
 }
 
-/// The accepted turn of one successful Argentic activation.
+/// The accepted turn of a successful Argentic, Claude Code or OpenCode activation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ArgenticResponse {
@@ -43,7 +43,7 @@ fn incomplete() -> EngineFailure {
     failure(
         "ARGENTIC_RESPONSE_INCOMPLETE",
         "work",
-        "The journal does not confirm a unique accepted Argentic turn",
+        "The journal does not confirm a unique accepted turn",
     )
 }
 
@@ -51,13 +51,14 @@ fn unrelated() -> EngineFailure {
     failure(
         "CORRELATION",
         "work",
-        "No matching Argentic activation for this run and source",
+        "No matching Argentic, Claude Code or OpenCode activation for this run and source",
     )
 }
 
 impl Host {
-    /// Read a successful Argentic activation under the current source, workspace
-    /// and approved policy. This may return private workspace content.
+    /// Read a successful Argentic, Claude Code or OpenCode activation under the
+    /// current source, workspace and approved policy. This may return private
+    /// workspace content.
     ///
     /// `Ok(None)` covers ongoing, failed and cancelled activations. Consult
     /// the run projection to distinguish them. A silent success has a

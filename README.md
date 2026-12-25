@@ -10,6 +10,19 @@ Argentic valide et exécute des workflows [AgSDL](https://github.com/Andrologic/
 
 Le cœur prend en charge les éditions AgSDL 0.3.0, 0.4.0 et 0.5.0, ainsi que le prototype d’entrée de flow. Consultez le profil natif de l’hôte pour les capacités disponibles selon l’édition et le fournisseur. [Profil natif](crates/argentic-runtime/HOST.md#support-matrix)
 
+## Choisir un harnais
+
+Chaque agent déclare son `harness` dans le workflow. L’opérateur active les harnais nécessaires au lancement d’`argentic-host`. Les options se cumulent.
+
+| Harnais | Valeur de `harness` | Option de l’hôte |
+| --- | --- | --- |
+| [Codex](crates/argentic-runtime/HOST.md#build-and-open) | `codex` | `--codex` |
+| [Claude Code](crates/argentic-runtime/HOST.md#claude-code-and-opencode) | `claude-code` | `--claude-code-config FILE` |
+| [OpenCode](crates/argentic-runtime/HOST.md#claude-code-and-opencode) | `opencode` | `--opencode-config FILE` |
+| [Argentic](crates/argentic-harness/README.md#try-it) | `argentic` | `--argentic-config FILE` |
+
+L’[exemple de relecture](crates/argentic-runtime/examples/fixtures/cli-review.json) fait travailler Claude Code puis OpenCode sur un même fichier en lecture seule. Les deux utilisent les outils et les permissions d’Argentic. Ces profils nécessitent AgSDL 0.4.0, 0.5.0 ou le prototype d’entrée de flow. Le [guide de configuration](crates/argentic-runtime/HOST.md#claude-code-and-opencode) détaille les versions compatibles, l’accès aux modèles et les limites de chaque profil.
+
 ## Version 0.3.0
 
 Le cœur, le runtime et le harnais Rust passent ensemble en **0.3.0**.

@@ -7,11 +7,17 @@ décrit le comportement actuel et les limites des permissions.
 La [comparaison avec dix autres harnais](argentic-harness-comparaison.md)
 examine les appels et les consignes que le modèle peut réutiliser.
 
-L’hôte autonome accepte Codex et le harnais Argentic. Pour ce dernier,
-`--argentic-config FILE` charge la configuration des fournisseurs et
-autorise le harnais pour `preflight` et `start`. Les modules Claude Code,
-opencode et pi restent descriptifs.
-[Recette de configuration](../crates/argentic-harness/README.md#try-it)
+L’hôte autonome peut exécuter Codex, Claude Code, OpenCode et le harnais
+Argentic dans un même workflow. L’opérateur active chaque harnais pour
+`preflight` et `start` avec son option de lancement. Le module pi reste
+descriptif. [Configuration d’Argentic](../crates/argentic-harness/README.md#try-it) ·
+[Versions et profils de l’hôte](../crates/argentic-runtime/HOST.md#support-matrix)
+
+Les [profils de Claude Code et d’OpenCode](../crates/argentic-runtime/HOST.md#claude-code-and-opencode)
+utilisent un répertoire privé par instance et reçoivent les outils autorisés
+par Argentic via un serveur MCP local. Leur catalogue d’outils reste fixe
+pendant le travail. Les réglages de recherche différée ci-dessous concernent
+le harnais Argentic.
 
 Par défaut, le harnais expose les outils MCP via `mcp_search` si leurs
 définitions occupent plus du quart de la fenêtre de contexte estimée. Si la

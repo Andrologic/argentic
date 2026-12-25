@@ -11,7 +11,7 @@
   ],
   "definitions": {
     "ArgenticFinish": {
-      "description": "How the accepted Argentic turn proposed completion.",
+      "description": "How the accepted turn proposed completion.",
       "oneOf": [
         {
           "description": "The assistant ended its turn without a submission.",
@@ -30,7 +30,7 @@
       ]
     },
     "ArgenticResponse": {
-      "description": "The accepted turn of one successful Argentic activation.",
+      "description": "The accepted turn of a successful Argentic, Claude Code or OpenCode activation.",
       "type": "object",
       "required": [
         "finishedBy",
@@ -238,7 +238,7 @@
           "additionalProperties": false
         },
         {
-          "description": "Read the accepted turn of a successful Argentic activation.",
+          "description": "Read the accepted turn of a successful Argentic, Claude Code or OpenCode activation.",
           "type": "object",
           "required": [
             "activationId",
@@ -518,7 +518,7 @@
           ]
         },
         {
-          "description": "Accepted turn of an Argentic activation.",
+          "description": "Accepted turn of an Argentic, Claude Code or OpenCode activation.",
           "allOf": [
             {
               "$ref": "#/definitions/ResponseResult"
@@ -1934,7 +1934,7 @@
           ]
         },
         {
-          "description": "Read the accepted turn of a successful Argentic activation.",
+          "description": "Read the accepted turn of a successful Argentic, Claude Code or OpenCode activation.",
           "type": "string",
           "enum": [
             "response"
@@ -2586,7 +2586,7 @@
       ]
     },
     "ResponseResult": {
-      "description": "The accepted turn of an Argentic activation.",
+      "description": "The accepted turn of an Argentic, Claude Code or OpenCode activation.",
       "type": "object",
       "properties": {
         "response": {
