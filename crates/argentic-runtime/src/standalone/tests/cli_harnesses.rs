@@ -1,0 +1,442 @@
+use super::*;
+use crate::harness::{CliConfig030, CliHarness030};
+use CliHarness030::{ClaudeCode, OpenCode};
+
+fn profile(kind: CliHarness030, url: &str) -> CliConfig030 {
+    let (model, endpoint) = match kind {
+        ClaudeCode => ("claude-sonnet-4-6", url.trim_end_matches("/v1")),
+        OpenCode => ("local/fixture", url),
+    };
+    serde_json::from_value(json!({
+        "models":[model],"maxTurns":8,"baseUrl":endpoint,
+        "apiKeyEnv":"CARGO_PKG_NAME",
+    }))
+    .unwrap()
+}
+
+fn workflow(kind: CliHarness030) -> Value {
+    let mut doc = document();
+    let worker = &mut doc["agents"]["worker"];
+    worker["harness"] = json!(kind.name());
+    worker.as_object_mut().unwrap().remove("model");
+    worker["harnessSettings"] = match kind {
+        ClaudeCode => json!({"maxTurns":5}),
+        OpenCode => json!({"steps":5}),
+    };
+    doc
+}
+
+async fn start_cli(host: &Host, kinds: &[CliHarness030]) -> RetainedStart030 {
+    let allowed = kinds.iter().map(|kind| kind.name().to_owned()).collect();
+    host.start_with_harnesses("start".into(), entry(), &allowed)
+        .await
+        .unwrap_or_else(|error| {
+            if let Ok(report) = serde_json::from_str::<Value>(&error.message) {
+                panic!(
+                    "{} {}: static {}, runtime {}",
+                    error.code,
+                    error.pointer,
+                    report["static"]["diagnostics"],
+                    report["runtime"]["diagnostics"]
+                );
+            }
+            panic!("{error:?}");
+        })
+}
+
+fn claude_reply(step: usize, tool: Option<(&str, Value)>) -> String {
+    let event = |name: &str, mut data: Value| {
+        data["type"] = name.into();
+        format!("event: {name}\ndata: {data}\n\n")
+    };
+    let message = json!({"id":format!("msg_{step}"),"type":"message","role":"assistant",
+        "model":"claude-sonnet-4-6","content":[],"stop_reason":null,"stop_sequence":null,
+        "usage":{"input_tokens":120,"output_tokens":0}});
+    let (reason, content, delta) = match tool {
+        Some((name, args)) => (
+            "tool_use",
+            json!({"type":"tool_use","id":format!("toolu_{step}"),"name":name,"input":{}}),
+            json!({"type":"input_json_delta","partial_json":args.to_string()}),
+        ),
+        None => (
+            "end_turn",
+            json!({"type":"text","text":""}),
+            json!({"type":"text_delta","text":"Work complete."}),
+        ),
+    };
+    [
+        event("message_start",json!({"message":message})),
+        event("content_block_start",json!({"index":0,"content_block":content})),
+        event("content_block_delta",json!({"index":0,"delta":delta})),
+        event("content_block_stop",json!({"index":0})),
+        event("message_delta",json!({"delta":{"stop_reason":reason,"stop_sequence":null},"usage":{"output_tokens":12}})),
+        event("message_stop",json!({})),
+    ].concat()
+}
+
+fn opencode_reply(step: usize, tool: Option<(&str, Value)>) -> String {
+    let chunk = |delta: Value, stop: Option<&str>| {
+        let data = json!({"id":format!("chatcmpl-{step}"),"object":"chat.completion.chunk","created":1770000000,
+            "model":"fixture","choices":[{"index":0,"delta":delta,"finish_reason":stop}]});
+        format!("data: {data}\n\n")
+    };
+    let (content, stop) = match tool {
+        Some((name, args)) => (
+            json!({"tool_calls":[{"index":0,"id":format!("call_{step}"),"type":"function",
+            "function":{"name":name,"arguments":args.to_string()}}]}),
+            "tool_calls",
+        ),
+        None => (json!({"content":"Work complete."}), "stop"),
+    };
+    [
+        chunk(json!({"role":"assistant"}), None),
+        chunk(content, None),
+        chunk(json!({}), Some(stop)),
+        "data: [DONE]\n\n".into(),
+    ]
+    .concat()
+}
+
+// Exercise the installed binaries without sending a request to a remote model
+// or passing credentials from an operator's CLI installation.
+async fn physical(kind: CliHarness030) {
+    assert_eq!(std::env::var("CARGO_PKG_NAME").unwrap(), "argentic-runtime");
+    let (path, prefix) = match kind {
+        ClaudeCode => ("/v1/messages", "mcp__argentic__"),
+        OpenCode => ("/v1/chat/completions", "argentic_"),
+    };
+    let mut server = Server::start_at(path).await;
+    let mut doc = workflow(kind);
+    let steps = &mut doc["flow"]["steps"];
+    steps["read"]["instance"] = json!("shared");
+    steps["review"] = steps["read"].clone();
+    steps["review"]["prompt"] = json!("Confirm the previous result.");
+    steps["read"]["next"] = json!("review");
+    let f = Fixture::new(&doc.to_string());
+    std::fs::write(f.workspace.join("memo.txt"), "controlled-test-content").unwrap();
+    let host = f
+        .open()
+        .await
+        .unwrap()
+        .with_cli(kind, profile(kind, &server.base_url))
+        .unwrap();
+    let run = start_cli(&host, &[kind]).await;
+    let interact = async {
+        let read = format!("{prefix}read");
+        let submit = format!("{prefix}agsdl_submit_result");
+        for (step, tool) in [
+            Some((read.as_str(), json!({"path":"memo.txt"}))),
+            Some((
+                submit.as_str(),
+                json!({"results":{"report":{"body":"received"}}}),
+            )),
+            None,
+            Some((
+                submit.as_str(),
+                json!({"results":{"report":{"body":"confirmed"}}}),
+            )),
+            None,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let req = server.next().await;
+            let tools = req.body["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| {
+                    t["name"]
+                        .as_str()
+                        .or_else(|| t["function"]["name"].as_str())
+                        .unwrap()
+                })
+                .collect::<Vec<_>>();
+            assert!(
+                tools.contains(&read.as_str()) && tools.contains(&submit.as_str()),
+                "{tools:?}"
+            );
+            assert!(
+                tools.iter().all(|tool| tool.starts_with(prefix)),
+                "{tools:?}"
+            );
+            assert!(!tools
+                .iter()
+                .any(|tool| tool.ends_with("_write") || tool.ends_with("_shell")));
+            let messages = req.body["messages"].to_string();
+            assert!(messages.contains("Read memo.txt"), "{messages}");
+            if step == 1 {
+                assert!(messages.contains("controlled-test-content"), "{messages}");
+            }
+            if step == 2 {
+                assert!(messages.contains("Result received"), "{messages}");
+            }
+            if step == 3 {
+                assert!(
+                    messages.contains("Confirm the previous result."),
+                    "{messages}"
+                );
+                assert!(messages.contains("controlled-test-content"), "{messages}");
+            }
+            let response = match kind {
+                ClaudeCode => claude_reply(step, tool),
+                OpenCode => opencode_reply(step, tool),
+            };
+            req.send(StatusCode::OK, response, "text/event-stream");
+        }
+    };
+    tokio::select! {
+        () = interact => {},
+        state = finish(&host, &run) => panic!("CLI ended before final reply: {state}"),
+    }
+    let state = finish(&host, &run).await;
+    assert_eq!(completed(&state)["results"]["report"]["body"], "received");
+    let response = host
+        .read_argentic_response(
+            &run.receipt.identity.system_start_id,
+            state["activations"][0]["id"].as_str().unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.finished_by, ArgenticFinish::Submit);
+    assert_eq!(response.text.as_deref(), Some("Work complete."));
+    let next = host
+        .read_argentic_response(
+            &run.receipt.identity.system_start_id,
+            state["activations"][1]["id"].as_str().unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.results["report"].as_str(), r#"{"body":"confirmed"}"#);
+    close(&host).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a qualified Claude Code binary on PATH"]
+async fn physical_claude_code_against_local_model() {
+    physical(ClaudeCode).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a qualified OpenCode v2 binary on PATH"]
+async fn physical_opencode_against_local_model() {
+    physical(OpenCode).await;
+}
+
+fn peer(f: &Fixture, kind: CliHarness030) -> CliConfig030 {
+    use std::os::unix::fs::PermissionsExt;
+    let path = f._temp.path().join(if kind == ClaudeCode {
+        "claude"
+    } else {
+        "opencode"
+    });
+    std::fs::write(&path, include_str!("../../../tests/support/cli_peer.py")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut config = profile(kind, "http://127.0.0.1:1/v1");
+    config.executable = Some(path);
+    config
+}
+
+#[tokio::test]
+async fn mixed_cli_workflow_routes_instances_tools_and_verified_results() {
+    let mut doc = workflow(ClaudeCode);
+    let mut writer = workflow(OpenCode)["agents"]["worker"].clone();
+    writer["permissions"] = json!({"preset":"workspace","reviewer":"person",
+        "rules":[forbid_shell(),{"action":"write","effect":"ask","match":"memo.txt"}]});
+    doc["agents"]["writer"] = writer;
+    doc["agents"]["worker"]["permissions"] = json!({"preset":"read-only","rules":[{"action":"read","effect":"deny","match":"private.txt"}]});
+    doc["flow"]["entry"] = json!("write");
+    let steps = &mut doc["flow"]["steps"];
+    steps["write"] = json!({"type":"agent","agent":"writer","prompt":"Write memo","next":"read"});
+    steps["read"]["instance"] = json!("shared");
+    steps["read"]["next"] = json!("resume");
+    steps["resume"] = json!({"type":"agent","agent":"worker","instance":"shared","prompt":"Continue instance","next":"fresh"});
+    steps["fresh"] = json!({"type":"agent","agent":"worker","instance":"new","prompt":"Fresh instance","next":[]});
+    let f = Fixture::new(&doc.to_string());
+    std::fs::write(f.workspace.join("private.txt"), "restricted").unwrap();
+    let host = f
+        .open()
+        .await
+        .unwrap()
+        .with_cli(ClaudeCode, peer(&f, ClaudeCode))
+        .unwrap()
+        .with_cli(OpenCode, peer(&f, OpenCode))
+        .unwrap();
+    let partial = BTreeSet::from(["claude-code".to_owned()]);
+    let refusal = host
+        .preflight_with_harnesses(entry().as_ref(), &partial)
+        .await
+        .unwrap_err()
+        .into_failure();
+    assert_eq!(refusal.code, "HARNESS_OPT_IN_REQUIRED");
+    let approval = host
+        .engine
+        .flow030()
+        .install_operator_test_hook("argentic.approval.open");
+    let run = start_cli(&host, &[ClaudeCode, OpenCode]).await;
+    let scope = persistence::public030::HumanScope030 {
+        system_start_id: run.receipt.identity.system_start_id.clone(),
+        source: run.capture.source.clone(),
+    };
+    tokio::time::timeout(WAIT_FOR, approval.reached())
+        .await
+        .unwrap();
+    let request = open_approval(&host, &scope).await.unwrap();
+    approval.release();
+    assert!(!f.workspace.join("memo.txt").exists());
+    host.submit_person(HumanSubmission {
+        answer_id: None,
+        scope,
+        request_id: request.id,
+        expected_revision: request.revision,
+        answer: api::HumanAnswer030::Decision {
+            decision: "yes".into(),
+            comment: String::new(),
+        },
+    })
+    .await
+    .unwrap();
+    let state = finish(&host, &run).await;
+    assert_eq!(state["verdict"], "succeeded", "{state}");
+    assert_eq!(
+        std::fs::read_to_string(f.workspace.join("memo.txt")).unwrap(),
+        "handoff text"
+    );
+    assert_eq!(state["activations"].as_array().unwrap().len(), 4);
+    for activation in state["activations"].as_array().unwrap() {
+        let response = host
+            .read_argentic_response(
+                &run.receipt.identity.system_start_id,
+                activation["id"].as_str().unwrap(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.text.as_deref(), Some("Ready."));
+        assert_eq!(
+            response.results["report"].as_str(),
+            r#"{"body":"verified"}"#
+        );
+    }
+    close(&host).await;
+}
+
+#[tokio::test]
+async fn submitted_cli_results_need_correlated_success_and_screened_output() {
+    for (kind, task) in [
+        (OpenCode, "Wrong session"),
+        (ClaudeCode, "Late failure"),
+        (OpenCode, "Echo credential"),
+    ] {
+        let mut doc = workflow(kind);
+        doc["flow"]["steps"]["read"]["prompt"] = task.into();
+        let f = Fixture::new(&doc.to_string());
+        let host = f
+            .open()
+            .await
+            .unwrap()
+            .with_cli(kind, peer(&f, kind))
+            .unwrap();
+        let run = start_cli(&host, &[kind]).await;
+        let state = finish(&host, &run).await;
+        assert_eq!(state["verdict"], "failed", "{state}");
+        assert!(!state.to_string().contains("argentic-runtime"));
+        let response = host
+            .read_argentic_response(
+                &run.receipt.identity.system_start_id,
+                state["activations"][0]["id"].as_str().unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response, None);
+        assert!(!decisions(&host)
+            .await
+            .iter()
+            .any(|receipt| receipt.contains("verified")));
+        close(&host).await;
+    }
+}
+
+#[tokio::test]
+async fn stopping_a_cli_agent_joins_the_process_and_retires_its_tool_server() {
+    let mut doc = workflow(ClaudeCode);
+    doc["flow"]["steps"]["read"]["prompt"] = json!("Wait here");
+    let f = Fixture::new(&doc.to_string());
+    let config = peer(&f, ClaudeCode);
+    let ready = config.executable.as_ref().unwrap().with_extension("ready");
+    let host = f
+        .open()
+        .await
+        .unwrap()
+        .with_cli(ClaudeCode, config)
+        .unwrap();
+    let run = start_cli(&host, &[ClaudeCode]).await;
+    until(async || {
+        std::fs::read(&ready)
+            .ok()
+            .is_some_and(|s| serde_json::from_slice::<Value>(&s).is_ok())
+    })
+    .await;
+    let (pid, home, url): (u32, PathBuf, String) =
+        serde_json::from_slice(&std::fs::read(&ready).unwrap()).unwrap();
+    host.stop(EngineStopRequest {
+        request_id: "stop".into(),
+        system_start_id: run.receipt.identity.system_start_id.clone(),
+        activation_id: None,
+    })
+    .await
+    .unwrap();
+    let state = finish(&host, &run).await;
+    assert_eq!(state["verdict"], "cancelled", "{state}");
+    assert!(!std::process::Command::new("/bin/kill")
+        .arg("-0")
+        .arg(pid.to_string())
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(!home.exists());
+    assert!(tokio::net::TcpStream::connect((
+        "127.0.0.1",
+        url::Url::parse(&url).unwrap().port().unwrap()
+    ))
+    .await
+    .is_err());
+    close(&host).await;
+}
+
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )
+))]
+#[tokio::test]
+async fn cli_shell_publishes_only_through_the_native_sandbox() {
+    #[cfg(target_os = "linux")]
+    if argentic_harness::tools::shell_preflight().is_err() {
+        assert_ne!(std::env::var("ARGENTIC_REQUIRE_BWRAP").as_deref(), Ok("1"));
+        return;
+    }
+    let mut doc = workflow(OpenCode);
+    doc["agents"]["worker"]["permissions"] = json!("workspace");
+    doc["flow"]["steps"]["read"]["prompt"] = json!("Run command");
+    let f = Fixture::new(&doc.to_string());
+    let host = f
+        .open()
+        .await
+        .unwrap()
+        .with_cli(OpenCode, peer(&f, OpenCode))
+        .unwrap();
+    let run = start_cli(&host, &[OpenCode]).await;
+    let state = finish(&host, &run).await;
+    assert_eq!(state["verdict"], "succeeded", "{state}");
+    assert_eq!(
+        std::fs::read_to_string(f.workspace.join("shell.txt")).unwrap(),
+        "checked"
+    );
+    close(&host).await;
+}

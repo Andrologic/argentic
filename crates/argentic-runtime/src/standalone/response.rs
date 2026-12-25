@@ -122,7 +122,10 @@ impl Host {
             .ok_or_else(unrelated)?;
         let agent = activation.agent.as_deref().ok_or_else(unrelated)?;
         let doc = durable_json::value(&capture.authored_source)?;
-        if doc["agents"][agent]["harness"] != "argentic" {
+        if !matches!(
+            doc["agents"][agent]["harness"].as_str(),
+            Some("argentic" | "claude-code" | "opencode")
+        ) {
             return Err(unrelated());
         }
 
@@ -199,8 +202,8 @@ impl Entry {
     }
 }
 
-// Replay has checked the controller protocol. Only the Argentic adapter knows
-// the turn numbering convention that links a proposal to its visible message.
+// The Argentic, Claude Code and OpenCode adapters share this turn numbering
+// convention. Replay has already checked the controller protocol.
 fn project(journal: &str, output_json: &str) -> Option<ArgenticResponse> {
     let journal: Journal = serde_json::from_str(journal).ok()?;
     let (history, [acceptance, end]) = journal.events.split_last_chunk()?;

@@ -251,8 +251,19 @@ impl CleanupOwner {
         self,
         process: ContainedBackgroundProcess,
     ) -> Result<OwnedProcess, String> {
+        self.own_process_with_guard(process, ())
+    }
+
+    pub(crate) fn own_process_with_guard(
+        self,
+        process: ContainedBackgroundProcess,
+        guard: impl Send + 'static,
+    ) -> Result<OwnedProcess, String> {
         let (owned, cleanup) = StreamTasks::prepare_owned_process(process);
-        self.spawn(cleanup)?;
+        self.spawn(async move {
+            let _guard = guard;
+            cleanup.await
+        })?;
         Ok(owned)
     }
 }

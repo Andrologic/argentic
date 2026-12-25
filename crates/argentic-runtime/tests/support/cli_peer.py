@@ -1,0 +1,120 @@
+#!/usr/bin/python3 -I
+"""Deterministic CLI peer used by Argentic's standalone integration tests."""
+import json
+import os
+from pathlib import Path
+import sys
+import time
+from urllib import error, request
+
+
+def flag(name):
+    return sys.argv[sys.argv.index(name) + 1]
+
+
+def emit(**frame):
+    print(json.dumps(frame), flush=True)
+
+
+claude = Path(__file__).name == "claude"
+home = Path(os.environ["HOME"])
+assert "CARGO_PKG_NAME" not in os.environ
+if sys.argv[1:] == ["--version"]:
+    assert Path.cwd().samefile(home)
+    assert "ANTHROPIC_API_KEY" not in os.environ and "ARGENTIC_PROVIDER_KEY" not in os.environ
+    print("2.1.358 (Claude Code)" if claude else "opencode v2.6.7")
+    sys.exit(0)
+
+assert Path.cwd().samefile(home / "work")
+assert not (Path.cwd() / "memo.txt").exists()
+data = sys.stdin.read()
+session = "cli-session"
+if claude:
+    assert "--bare" in sys.argv and "--strict-mcp-config" in sys.argv
+    assert flag("--tools") == "" and flag("--permission-mode") == "dontAsk"
+    assert flag("--max-turns") == "5"
+    assert flag("--model") == "claude-sonnet-4-6"
+    assert os.environ["ANTHROPIC_API_KEY"] == "argentic-runtime"
+    server = json.loads(flag("--mcp-config"))["mcpServers"]["argentic"]
+    headers = {"Authorization": os.path.expandvars(server["headers"]["Authorization"])}
+    resume = "--resume"
+else:
+    assert sys.argv[1] == "run" and "--standalone" in sys.argv
+    assert flag("--agent") == "argentic" and "--auto" not in sys.argv
+    assert flag("--model") == "local/fixture"
+    assert os.environ["ARGENTIC_PROVIDER_KEY"] == "argentic-runtime"
+    config = json.loads(os.environ["OPENCODE_CONFIG_CONTENT"])
+    agent = config["agents"]["argentic"]
+    assert agent["steps"] == 5 and agent["permissions"][0]["effect"] == "deny"
+    server = config["mcp"]["servers"]["argentic"]
+    headers = server["headers"]
+    resume = "--session"
+
+if "Continue instance" in data:
+    assert flag(resume) == session and (home / "prior").is_file()
+else:
+    assert resume not in sys.argv and not (home / "prior").exists()
+(home / "prior").touch()
+
+
+def rpc(method, params=None, auth=True):
+    body = json.dumps(dict(jsonrpc="2.0", id=1, method=method, params=params or {})).encode()
+    message = request.Request(server["url"], body, headers if auth else {})
+    with request.urlopen(message, timeout=10) as stream:
+        return json.load(stream)["result"]
+
+
+def tool(name, expected_error=False, **arguments):
+    result = rpc("tools/call", dict(name=name, arguments=arguments))
+    assert result["isError"] == expected_error, result
+    return result["content"][0]["text"]
+
+
+try:
+    rpc("tools/list", auth=False)
+    raise AssertionError("accepted without authorization")
+except error.HTTPError as e:
+    assert e.code == 401
+names = [t["name"] for t in rpc("tools/list")["tools"]]
+if claude:
+    allowed = ["mcp__argentic__" + name for name in names]
+    assert all(name in sys.argv for name in allowed)
+    emit(type="system", subtype="init", session_id=session, permissionMode="dontAsk",
+         model=flag("--model"), claude_code_version="2.1.358", tools=allowed,
+         mcp_servers=[dict(name="argentic", status="connected")])
+else:
+    assert [rule["action"] for rule in agent["permissions"][1:]] == ["argentic_" + n for n in names]
+    emit(type="step_start", sessionID=session, part=dict(sessionID=session, messageID="m1"))
+
+if "Wait here" in data:
+    Path(__file__).with_suffix(".ready").write_text(json.dumps([os.getpid(), str(home), server["url"]]))
+    time.sleep(120)
+if "Run command" in data:
+    assert "shell" in names
+    tool("shell", command="printf '%s' checked > shell.txt")
+elif "Write memo" in data:
+    assert "write" in names and "shell" not in names
+    tool("write", path="memo.txt", content="handoff text")
+else:
+    assert "write" not in names and "shell" not in names
+    tool("write", True, path="memo.txt", content="unexpected")
+    if "Read memo" in data:
+        assert "handoff text" in tool("read", path="memo.txt")
+        assert "restricted" not in tool("read", True, path="private.txt")
+tool("agsdl_submit_result", True, results={"report": {}})
+tool("agsdl_submit_result", results={"report": {"body": "verified"}})
+tool("read", True, path="memo.txt")
+
+text = "argentic-runtime" if "Echo credential" in data else "Ready."
+if "Wrong session" in data:
+    session = "different"
+if claude:
+    emit(type="assistant", session_id=session, message={"content": "not a final response"})
+    emit(type="result", subtype="success", is_error=False, session_id=session,
+         stop_reason="end_turn", terminal_reason="completed", result=text)
+else:
+    part = dict(sessionID=session, messageID="m1")
+    emit(type="text", sessionID=session, part=dict(part, text=text))
+    emit(type="step_finish", sessionID=session, part=dict(part, reason="stop"))
+if "Late failure" in data:
+    sys.exit(7)

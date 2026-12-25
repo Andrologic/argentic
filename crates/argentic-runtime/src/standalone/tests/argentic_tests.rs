@@ -15,6 +15,9 @@ use tokio::sync::oneshot;
 #[path = "argentic_mcp_stdio_linux.rs"]
 mod linux_mcp_stdio;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "cli_harnesses.rs"]
+mod cli_harnesses;
 #[path = "argentic_completion.rs"]
 mod completion;
 mod delegation;

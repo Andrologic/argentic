@@ -1,6 +1,7 @@
 //! The native controller owns admission, result validation and physical joins.
 mod admission;
 mod approval;
+mod cli;
 mod completion;
 mod config;
 mod input;
@@ -20,6 +21,7 @@ pub use review::evaluate_reviews;
 pub(crate) mod session;
 mod tools;
 
+pub use cli::{CliAdapter030, CliConfig030, CliHarness030};
 pub use config::ArgenticConfig030;
 
 use crate::{

@@ -7,7 +7,9 @@ use futures::future::BoxFuture;
 use serde_json::Value;
 use std::{collections::BTreeMap, sync::Arc};
 
-pub use crate::agsdl_host_argentic030::{ArgenticAdapter030, ArgenticConfig030};
+pub use crate::agsdl_host_argentic030::{
+    ArgenticAdapter030, ArgenticConfig030, CliAdapter030, CliConfig030, CliHarness030,
+};
 pub use crate::engine::flow::operator::AgentOperator030;
 pub use crate::engine::flow::FlowWorkAttempt030;
 pub use crate::engine::human::action_approval::{

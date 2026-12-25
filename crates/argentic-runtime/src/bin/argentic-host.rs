@@ -1,6 +1,7 @@
 //! Explicit JSON-lines operator for the standalone host. See ../../HOST.md.
 #![deny(clippy::undocumented_unsafe_blocks)]
 use argentic_runtime::{
+    harness::{CliConfig030, CliHarness030},
     persistence::{self, dto::EngineStopRequest},
     standalone::{stdio::*, Host, HostOptions},
 };
@@ -93,6 +94,21 @@ async fn execute(
     };
     Ok((result, false))
 }
+fn load_config<T: serde::de::DeserializeOwned>(
+    path: PathBuf,
+    label: &str,
+) -> Result<T, Box<dyn std::error::Error>> {
+    let bytes = std::fs::read(path)?;
+    serde_json::from_slice(&bytes).map_err(|error| {
+        format!(
+            "Invalid {label} configuration at line {}, column {}",
+            error.line(),
+            error.column()
+        )
+        .into()
+    })
+}
+
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     if args == ["--schema"] {
@@ -100,7 +116,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     if args.is_empty() || args.iter().any(|a| a == "--help") {
-        println!("argentic-host --data DIR --workspace DIR --source FILE_OR_PROJECT --policy FILE --approve-policy SHA256 --stop-on-exit [--resume-after-restart] [--codex] [--codex-auth-file FILE] [--argentic-config FILE]\nJSON-lines commands: preflight, start, runs, inspect, response, humans, answer, controlRun, deliver, stop, resolveStop, shutdown, quit.\n--version or -V prints the host, core and harness versions.\n--schema prints the JSON-lines protocol schema.\n--codex opts into the Codex harness for preflight and start.\n--argentic-config FILE loads the Argentic provider configuration and opts into the Argentic harness for preflight and start.\n--codex-auth-file opts into native, memory-only reuse of an existing ChatGPT file session, without its configuration or refresh writes.\n--stop-on-exit consents to native Stop/drain of this process's runs on EOF, Ctrl-C, Unix SIGTERM or output disconnection.\n--resume-after-restart retains private checkpoints for continuous Argentic sessions and resumes eligible unfinished runs after an unexpected host exit.");
+        println!("argentic-host --data DIR --workspace DIR --source FILE_OR_PROJECT --policy FILE --approve-policy SHA256 --stop-on-exit [--resume-after-restart] [--codex] [--codex-auth-file FILE] [--argentic-config FILE] [--claude-code-config FILE] [--opencode-config FILE]\nJSON-lines commands: preflight, start, runs, inspect, response, humans, answer, controlRun, deliver, stop, resolveStop, shutdown, quit.\n--version or -V prints the host, core and harness versions.\n--schema prints the JSON-lines protocol schema.\n--codex opts into the Codex harness for preflight and start.\n--argentic-config FILE loads the Argentic provider configuration and opts into the Argentic harness for preflight and start.\n--claude-code-config FILE and --opencode-config FILE opt into isolated CLI profiles for preflight and start.\n--codex-auth-file opts into native, memory-only reuse of an existing ChatGPT file session, without its configuration or refresh writes.\n--stop-on-exit consents to native Stop/drain of this process's runs on EOF, Ctrl-C, Unix SIGTERM or output disconnection.\n--resume-after-restart retains private checkpoints for continuous Argentic sessions and resumes eligible unfinished runs after an unexpected host exit.");
         return Ok(());
     }
     let mut data = None;
@@ -110,6 +126,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut approved = None;
     let mut allowed = BTreeSet::new();
     let mut argentic_config = None;
+    let mut cli_configs = Vec::new();
     let mut stop_on_exit = false;
     let mut resume_after_restart = false;
     let mut auth_file = None;
@@ -121,8 +138,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--stop-on-exit" => stop_on_exit = true,
             "--resume-after-restart" => resume_after_restart = true,
-            name @ ("--data" | "--workspace" | "--source" | "--policy" | "--approve-policy"
-            | "--codex-auth-file" | "--argentic-config") => {
+            name @ ("--data"
+            | "--workspace"
+            | "--source"
+            | "--policy"
+            | "--approve-policy"
+            | "--codex-auth-file"
+            | "--argentic-config"
+            | "--claude-code-config"
+            | "--opencode-config") => {
                 i += 1;
                 let value = args.get(i).ok_or("Missing option value")?.clone();
                 match name {
@@ -132,6 +156,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     "--policy" => policy = Some(PathBuf::from(value)),
                     "--codex-auth-file" => auth_file = Some(PathBuf::from(value)),
                     "--argentic-config" => argentic_config = Some(PathBuf::from(value)),
+                    "--claude-code-config" | "--opencode-config" => {
+                        let kind = if name == "--claude-code-config" {
+                            CliHarness030::ClaudeCode
+                        } else {
+                            CliHarness030::OpenCode
+                        };
+                        let config: CliConfig030 = load_config(PathBuf::from(value), kind.name())?;
+                        cli_configs.push((kind, config));
+                        allowed.insert(kind.name().to_owned());
+                    }
                     _ => approved = Some(value),
                 }
             }
@@ -143,14 +177,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Err("Explicit --stop-on-exit consent is required".into());
     }
     let argentic_config = if let Some(path) = argentic_config {
-        let bytes = std::fs::read(path)?;
-        let config = serde_json::from_slice(&bytes).map_err(|error| {
-            format!(
-                "Invalid Argentic provider configuration at line {}, column {}",
-                error.line(),
-                error.column()
-            )
-        })?;
+        let config = load_config(path, "Argentic provider")?;
         allowed.insert("argentic".into());
         Some(config)
     } else {
@@ -161,10 +188,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             Some(path) => host.with_codex_auth_file(path),
             None => host,
         };
-        match argentic_config {
-            Some(config) => host.with_argentic(config),
-            None => Ok(host),
+        let mut host = match argentic_config {
+            Some(config) => host.with_argentic(config)?,
+            None => host,
+        };
+        for (kind, config) in cli_configs {
+            host = host.with_cli(kind, config)?;
         }
+        Ok(host)
     };
     let (data, workspace, source, policy, approved) = (
         data.ok_or("Missing --data")?,

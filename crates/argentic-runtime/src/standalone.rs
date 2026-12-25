@@ -654,6 +654,19 @@ impl Host {
         Ok(self)
     }
 
+    /// Register a CLI profile before preflight/Start. The caller must also
+    /// include the harness name in its explicit opt-in set.
+    pub fn with_cli(
+        mut self,
+        kind: crate::harness::CliHarness030,
+        config: crate::harness::CliConfig030,
+    ) -> Result<Self> {
+        let mut registry = self.context.harnesses().clone();
+        registry.register(Arc::new(crate::harness::CliAdapter030::new(kind, config)?))?;
+        self.context = self.context.with_harnesses(registry);
+        Ok(self)
+    }
+
     /// Enable memory-only reuse of the native Codex authentication file.
     pub fn with_codex_auth_file(mut self, path: PathBuf) -> Self {
         self.context = self.context.with_codex_auth_file(path);
