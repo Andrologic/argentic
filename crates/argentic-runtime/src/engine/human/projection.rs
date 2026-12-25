@@ -151,6 +151,13 @@ pub(crate) async fn read(
          SELECT r.rowid AS request_rowid,r.request_id,r.kind,r.payload_json,r.work_ids_json,
             r.resolution_json,r.delivery,r.deadline_json,r.revision,
             s.receipt_id,s.received_ms,s.origin,s.answer_json,s.accepted,
+            CASE WHEN r.kind='question' AND r.delivery='reserved' THEN EXISTS(
+                SELECT 1 FROM engine_flow030_clock_events e
+                WHERE e.system_id=r.system_id AND e.invocation_id=r.invocation_id
+                    AND e.output_json IS NOT NULL
+                    AND json_extract(e.ticket_json ->> '$.eventJson', '$.event.kind')='withdrawQuestion'
+                    AND json_extract(e.ticket_json ->> '$.eventJson', '$.event.requestId')=r.request_id
+            ) ELSE 0 END AS abandoned,
             (SELECT json_group_array(json_object(
                  'snapshot',w.snapshot_json,'timeout',w.timeout_json
              ) ORDER BY ids.key)
@@ -274,7 +281,8 @@ pub(crate) async fn read(
                 json!({"kind":"cancelled","resolution":{"receiptId":format!("human:{id}:closed"),"resolvedAtMs":resolution["resolvedAtMs"],"accepted":false,"reason":"workEnded","answer":null}})
             } else if kind == "question"
                 && delivery == "reserved"
-                && work_ids.iter().any(|id| physical.contains(id))
+                && (work_ids.iter().any(|id| physical.contains(id))
+                    || row.try_get::<bool, _>("abandoned")?)
             {
                 // The AgSDL run UI contract (Macro) names this state
                 // `uncertain` after resolution.
@@ -286,7 +294,13 @@ pub(crate) async fn read(
             } else {
                 json!({"kind":"resolved","receiptId":receipt,"resolution":resolved})
             };
-        } else if interrupted || stopping || ended {
+        } else if interrupted
+            || stopping
+            || ended
+            || (kind == "question"
+                && payload["providerAttemptId"].is_string()
+                && work_ids.iter().any(|id| physical.contains(id)))
+        {
             status = json!({"kind":"cancelled","resolution":{"receiptId":format!("human:{id}:closed"),"resolvedAtMs":observed,"accepted":false,"reason":if interrupted {"revocation"} else if stopping {"stop"} else {"workEnded"},"answer":null}});
         } else if let (Some(receipt), Some(answer)) = (receipt_id, &human_answer) {
             status = json!({"kind":"submitted","receiptId":receipt,"answer":answer});

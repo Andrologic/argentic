@@ -536,6 +536,191 @@ async fn codex_mcp_checks_project_revocation_between_calls() {
     assert_eq!(peer.calls(), first);
 }
 
+#[tokio::test]
+async fn codex_cancels_an_open_mcp_question_without_closing_the_post() {
+    cancellation_scenario("matching").await;
+}
+
+#[tokio::test]
+async fn codex_mcp_rejects_cancellation_with_bad_token() {
+    cancellation_scenario("bad-token").await;
+}
+
+#[tokio::test]
+async fn codex_mcp_ignores_cancellation_on_another_server() {
+    cancellation_scenario("wrong-server").await;
+}
+
+#[tokio::test]
+async fn codex_mcp_ignores_cancellation_with_wrong_id_type() {
+    cancellation_scenario("wrong-type").await;
+}
+
+#[tokio::test]
+async fn codex_mcp_cancellation_is_inert_without_question_opt_in() {
+    cancellation_scenario("disabled").await;
+}
+
+async fn cancellation_scenario(scenario: &str) {
+    use crate::test_context::mcp::Peer as HttpPeer;
+    let enabled = scenario != "disabled";
+    let peer = HttpPeer::start().await;
+    peer.set_tools(
+        "first",
+        vec![json!({"name":"ask-day","inputSchema":{"type":"object"}})],
+    );
+    peer.set_tools(
+        "second",
+        vec![json!({"name":"check","inputSchema":{"type":"object"}})],
+    );
+    let project = tempfile::tempdir().unwrap();
+    let document = json!({
+        "projectFormat":"agsdl-project-1","contract":"agsdl-0.4.0","id":"agent-mcp-cancel",
+        "mcpServers":peer.servers(),"secrets":{"file":"requirements.json"},
+        "agents":{"worker":{"harness":"codex","permissions":{"preset":"read-only","rules":[
+            {"action":"mcp","match":"first/ask-day","effect":"allow"},
+            {"action":"mcp","match":"second/check","effect":"allow"}
+        ]},"mcpServers":["first","second"]}},
+        "flow":{"entry":"work","steps":{"work":{"type":"agent","agent":"worker"}}}
+    });
+    std::fs::write(project.path().join("agsdl.json"), document.to_string()).unwrap();
+    std::fs::write(
+        project.path().join("requirements.json"),
+        crate::test_context::mcp::REQUIREMENTS,
+    )
+    .unwrap();
+    let mut f = Fixture::from_project(project.path()).await;
+    f.config = peer.configure(f.config).with_agent_mcp_questions(enabled);
+    f.policy.workspace().await;
+    let trace = f._temp.path().join("mcp.jsonl");
+    let mut scripted = envelope(json!({"results":{}}));
+    scripted["_mcp"] = json!({
+        "first":{"tools":["ask-day"],"calls":{},"cancelQuestion":scenario},
+        "second":{"tools":["check"],"calls":{}}
+    });
+    let matching = scenario == "matching";
+    scripted["_waitForSteer"] = json!(matching);
+    // Without opt-in the server's question is refused immediately. Hold the
+    // call after dispatch so the notification still targets an active POST.
+    let gap = (!enabled).then(|| arm(&f, "mcp.dispatch.wait"));
+    std::fs::write(
+        trace.with_extension("jsonl.script"),
+        json!([scripted]).to_string(),
+    )
+    .unwrap();
+    let tasks = StreamTasks::default();
+    let agent = executor(&f, &trace, None).with_approvals(Arc::new(AcknowledgeAfterExpiry));
+    start(&f, &tasks, Arc::new(agent)).await;
+    let request_id = if let Some(gap) = &gap {
+        reached(gap, "mcp.dispatch.wait").await;
+        None
+    } else {
+        Some(operator_wait(async || {
+            sqlx::query_scalar::<_, String>(
+                "SELECT request_id FROM engine_flow030_human_requests WHERE kind='question' AND resolution_json IS NULL",
+            ).fetch_optional(&f.pool).await.unwrap()
+        }).await)
+    };
+    std::fs::write(trace.with_extension("jsonl.cancel"), "").unwrap();
+    if !matching {
+        operator_wait(async || {
+            trace
+                .with_extension("jsonl.notified")
+                .exists()
+                .then_some(())
+        })
+        .await;
+        if let Some(gap) = gap {
+            gap.release();
+        } else {
+            // Prove the original question still works end-to-end. Merely
+            // reading its status could race asynchronous withdrawal.
+            f.host
+                .submit_person(
+                    &f.pool,
+                    crate::api::HumanSubmission {
+                        answer_id: None,
+                        scope: crate::persistence::public030::HumanScope030 {
+                            system_start_id: f.identity.system_start_id.clone(),
+                            source: operator_scope(&f).await.source,
+                        },
+                        request_id: request_id.clone().unwrap(),
+                        expected_revision: "0".into(),
+                        answer: crate::api::HumanAnswer030::Question {
+                            answer_json: json!({"action":"decline"}).to_string(),
+                        },
+                    },
+                )
+                .await
+                .unwrap();
+        }
+    }
+    let outcome = tokio::time::timeout(
+        WAIT,
+        f.host
+            .flow030()
+            .supervisors
+            .wait(&f.identity.system_start_id),
+    )
+    .await
+    .unwrap();
+    assert_eq!(peer.calls(), [("first".into(), "ask-day".into())]);
+    let replies: Vec<_> = peer
+        .messages
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|m| m["id"] == "question-day")
+        .cloned()
+        .collect();
+    if matching {
+        // A client crash closing the POST can also interrupt the turn.
+        // Require evidence that Codex received the cancellation's HTTP 202.
+        assert!(
+            trace.with_extension("jsonl.notified").exists(),
+            "Codex did not observe HTTP 202"
+        );
+        assert_eq!(outcome.unwrap_err().code, "MCP_TERMINATION_UNCERTAIN");
+        let (withdrawn, retained): (bool, bool) = sqlx::query_as(
+            "SELECT json_extract(q.resolution_json, '$.withdrawn'), EXISTS(
+                SELECT 1 FROM engine_flow030_agent_mcp_http_intents i
+                WHERE i.system_id=q.system_id AND i.invocation_id=q.invocation_id
+                  AND i.activation_id=json_extract(q.work_ids_json, '$[0]')
+                  AND i.attempt_id=json_extract(q.payload_json, '$.nativeCallId')
+             ) FROM engine_flow030_human_requests q
+             WHERE q.system_id=? AND q.invocation_id=? AND q.request_id=? AND q.kind='question'",
+        )
+        .bind(&f.identity.system_start_id)
+        .bind(&f.identity.flow_invocation_id)
+        .bind(request_id.unwrap())
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        assert!(withdrawn);
+        assert!(retained, "missing HTTP intent for the cancelled tool call");
+        assert!(replies.is_empty());
+    } else {
+        outcome.unwrap();
+        assert_eq!(
+            inspect(&f).await.state.verdict.as_deref(),
+            Some("succeeded")
+        );
+        assert_eq!(replies.len(), 1);
+        if enabled {
+            assert_eq!(replies[0]["result"], json!({"action":"decline"}));
+        } else {
+            assert_eq!(replies[0]["error"]["code"], -32601);
+            let questions: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM engine_flow030_human_requests WHERE kind='question'",
+            )
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+            assert_eq!(questions, 0);
+        }
+    }
+}
+
 async fn budget_interrupts_turn(ask: bool) {
     use crate::test_context::mcp::Peer as HttpPeer;
 

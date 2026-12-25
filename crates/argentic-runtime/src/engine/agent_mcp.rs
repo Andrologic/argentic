@@ -89,11 +89,51 @@ struct Bridge {
     captured_policy: EffectivePolicy,
     remote_tool_budget: Option<Duration>,
     approvals: Option<Arc<dyn CommandApprovals030>>,
+    questions: bool,
     admission: crate::engine::flow::operator::AgentOperator030,
     upstreams: BTreeMap<String, Upstream>,
 }
 
+// Scoped to one upstream of one agent attempt. JSON encoding distinguishes
+// a numeric request ID from a string with the same spelling.
+#[derive(Default)]
+struct ActiveCalls(std::sync::Mutex<BTreeMap<String, CancellationToken>>);
+
+struct CallRegistration<'a> {
+    calls: &'a ActiveCalls,
+    key: String,
+}
+
+impl ActiveCalls {
+    fn register(&self, id: &Value, stop: CancellationToken) -> Option<CallRegistration<'_>> {
+        let key = id.to_string();
+        let mut calls = self.0.lock().unwrap();
+        if calls.contains_key(&key) {
+            return None;
+        }
+        calls.insert(key.clone(), stop);
+        Some(CallRegistration { calls: self, key })
+    }
+
+    fn cancel(&self, id: &Value) {
+        if !(id.is_string() || id.is_number()) {
+            return;
+        }
+        let stop = self.0.lock().unwrap().get(&id.to_string()).cloned();
+        if let Some(stop) = stop {
+            stop.cancel();
+        }
+    }
+}
+
+impl Drop for CallRegistration<'_> {
+    fn drop(&mut self) {
+        self.calls.0.lock().unwrap().remove(&self.key);
+    }
+}
+
 struct Upstream {
+    active: ActiveCalls,
     session: Mutex<UpstreamSession>,
     tools: ToolCatalogue,
     identity: CallIdentity,
@@ -190,6 +230,19 @@ struct UpstreamSession {
     cleanup: Option<JoinHandle<bool>>,
 }
 
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+fn read_scope_matches(
+    expected: &Value,
+    guards: &mcp_stdio::PolicyGuards,
+    paths: &PathContext,
+) -> bool {
+    mcp_stdio::live_layers(guards, paths)
+        .is_ok_and(|layers| mcp_stdio::read_scope(&layers) == *expected)
+}
+
 impl UpstreamSession {
     fn check_read_scope(
         &mut self,
@@ -205,9 +258,7 @@ impl UpstreamSession {
             .as_ref()
             .and_then(raw_mcp::Session::linux_read_scope)
         {
-            if !mcp_stdio::live_layers(_guards, _paths)
-                .is_ok_and(|layers| mcp_stdio::read_scope(&layers) == *expected)
-            {
+            if !read_scope_matches(expected, _guards, _paths) {
                 self.retire_wire();
                 return false;
             }
@@ -266,6 +317,7 @@ impl Equipment {
         read_only: bool,
         authored_budget: bool,
         approvals: Option<Arc<dyn CommandApprovals030>>,
+        questions: bool,
         missing_approval: MissingApproval,
         cancel: &CancellationToken,
         #[cfg(all(
@@ -283,6 +335,7 @@ impl Equipment {
             cancel,
             String::new(),
         );
+        state.questions = context.agent_mcp_questions && questions;
         let result = async {
             let mut budget = CatalogueBudget::default();
             for name in agent["mcpServers"].as_array().into_iter().flatten() {
@@ -358,7 +411,7 @@ impl Equipment {
                 let mut session = upstream.session.lock().await;
                 let session = session.wire.as_mut().expect("owned discovery session");
                 session
-                    .initialize(Arc::new(NoHuman), &upstream.identity, &control)
+                    .initialize_agent(state.questions, &upstream.identity, &control)
                     .await
                     .map_err(transport_error)?;
                 let listed = session
@@ -499,6 +552,7 @@ impl Equipment {
                 &json!({"name":tool,"arguments":arguments}),
                 selected,
                 Some(model_call),
+                self.state.control(),
             )
             .await
     }
@@ -516,6 +570,7 @@ impl Equipment {
         cancel: &CancellationToken,
     ) -> Result<Self> {
         let token = uuid::Uuid::new_v4().to_string();
+        let questions = approvals.is_some();
         let mut equipment = Self::discover(
             context,
             work,
@@ -525,6 +580,7 @@ impl Equipment {
             read_only,
             authored_budget,
             approvals,
+            questions,
             MissingApproval::FailDiscovery,
             cancel,
             #[cfg(all(
@@ -667,6 +723,7 @@ impl Upstream {
             native_call_id: uuid::Uuid::new_v4().to_string(),
         };
         Self {
+            active: ActiveCalls::default(),
             session: Mutex::new(UpstreamSession {
                 wire: Some(session),
                 cleanup: None,
@@ -703,6 +760,7 @@ impl Bridge {
             captured_policy: work.policy.clone(),
             remote_tool_budget,
             approvals,
+            questions: false,
             admission: work.operator.clone(),
             upstreams: BTreeMap::new(),
         }
@@ -943,8 +1001,8 @@ impl Bridge {
         params: &Value,
         selected: Option<(&Value, &AtomicBool)>,
         model_call: Option<&ToolCall>,
+        control: Control,
     ) -> Option<Value> {
-        let control = self.control();
         control.check().ok()?;
         let tool = params["name"].as_str()?;
         let effect = if selected.is_some() {
@@ -969,7 +1027,7 @@ impl Bridge {
         let arguments_json = arguments.to_string();
         let mut session = tokio::select! {
             biased;
-            _ = self.stop.cancelled() => return None,
+            _ = control.stop.cancelled() => return None,
             lock = upstream.session.lock() => lock,
         };
         let Some(wire) = session.wire.as_mut() else {
@@ -991,7 +1049,7 @@ impl Bridge {
         if let Some(selection @ (_, stale)) = selected {
             let (live, leases) = tokio::select! {
                 biased;
-                _ = self.stop.cancelled() => return None,
+                _ = control.stop.cancelled() => return None,
                 policy = current_policy() => policy.ok()?,
             };
             if live == Effect::Deny
@@ -1011,7 +1069,7 @@ impl Bridge {
         }
         let (effect, policy) = tokio::select! {
             biased;
-            _ = self.stop.cancelled() => return None,
+            _ = control.stop.cancelled() => return None,
             policy = current_policy() => policy.ok()?,
         };
         if effect == Effect::Deny || !session.check_read_scope(&policy, &self.paths) {
@@ -1119,7 +1177,7 @@ impl Bridge {
             let answer = approvals.answer_mcp(
                 &self.work,
                 payload,
-                &self.stop,
+                &control.stop,
                 person_required,
                 prepare,
                 respond,
@@ -1163,6 +1221,82 @@ impl Bridge {
         drop(policy);
         self.finish(&mut session, upstream, sent.ok()?, &control, admitted)
             .await
+    }
+
+    fn question_port(
+        &self,
+        _wire: &raw_mcp::Session,
+        (server, tool, effect): (&str, &str, Effect),
+        deadline: tokio::sync::watch::Sender<Option<Instant>>,
+    ) -> crate::engine::human::executor::CallHumans030 {
+        use crate::engine::calls::native::CallError;
+        let host = self.host.clone();
+        let project = self.project_id.clone();
+        let paths = self.paths.clone();
+        let operator = self.admission.clone();
+        let server = server.to_owned();
+        let tool = tool.to_owned();
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ))]
+        let scope = _wire.linux_read_scope().cloned().map(Arc::new);
+        // An answer is a new outbound message. Recheck the admitted tool and
+        // hold the live leases only through handoff, never across human input.
+        let admission: raw_mcp::ToolAdmission = Arc::new(move |_| {
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            ))]
+            let scope = scope.clone();
+            let (host, project, paths, operator, server, tool) = (
+                host.clone(),
+                project.clone(),
+                paths.clone(),
+                operator.clone(),
+                server.clone(),
+                tool.clone(),
+            );
+            Box::pin(async move {
+                let refused = || CallError::new("MCP_POLICY", "MCP answer is no longer authorized");
+                let (live, leases) =
+                    lock_tool_policy(&host, &project, &paths, &server, &tool, effect)
+                        .await
+                        .map_err(|_| refused())?;
+                if live > effect {
+                    return Err(refused());
+                }
+                #[cfg(all(
+                    target_os = "linux",
+                    any(target_arch = "aarch64", target_arch = "x86_64")
+                ))]
+                if scope
+                    .as_ref()
+                    .is_some_and(|expected| !read_scope_matches(expected, &leases, &paths))
+                {
+                    // A failed handoff retires the Linux process in finish.
+                    return Err(refused());
+                }
+                let gate = operator
+                    .admit_turn()
+                    .await
+                    .map_err(|_| refused())?
+                    .ok_or_else(refused)?;
+                Ok(Box::new((leases, gate)) as Box<dyn Send>)
+            })
+        });
+        crate::engine::human::executor::CallHumans030 {
+            app: self.admission.human_host(),
+            pool: self.admission.work_store(),
+            identity: self.work.identity().clone(),
+            agent: Some(crate::engine::human::executor::AgentQuestion {
+                attempt: self.work.clone(),
+                admission,
+                deadline,
+                withdrawn: Default::default(),
+                opened: Default::default(),
+            }),
+        }
     }
 
     async fn finish(
@@ -1213,30 +1347,66 @@ impl Bridge {
             return Some(self.budget_expired(wire));
         }
         let linux = wire.is_linux_stdio();
-        let result = wire.finish_tool_call(pending, &NoHuman, &upstream.identity, control);
-        let receipt = if let Some(deadline) = deadline {
-            match tokio::time::timeout_at(deadline, result).await {
-                Ok(result) if Instant::now() < deadline => result,
-                _ => return Some(self.budget_expired(wire)),
-            }
-        } else if linux {
-            let result = tokio::time::timeout(LINUX_STDIO_TOOL_TIMEOUT, result);
-            #[cfg(test)]
+        let mut identity = upstream.identity.clone();
+        identity.native_call_id = intent
+            .clone()
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        identity.provider_attempt_id = Some(self.work.provider_attempt_id().into());
+        let limit = deadline.or_else(|| linux.then(|| Instant::now() + LINUX_STDIO_TOOL_TIMEOUT));
+        let (clock, mut observed) = tokio::sync::watch::channel(limit);
+        let humans = self
+            .questions
+            .then(|| self.question_port(wire, admitted, clock.clone()));
+        let port = humans.as_ref().map_or(
+            &NoHuman as &dyn crate::engine::calls::native::HostPort,
+            |port| port,
+        );
+        let result = wire.finish_tool_call(pending, port, &identity, control);
+        #[cfg(test)]
+        if linux {
             self.admission
                 .test_yield("mcp.dispatch.timeout_armed")
                 .await;
-            tokio::select! {
-                biased;
-                _ = exhausted.cancelled() => Err(crate::engine::calls::native::CallError::new(
-                    "MCP_NETWORK_BUDGET", NETWORK_BUDGET_EXHAUSTED,
-                )),
-                result = result => result
-                    .unwrap_or_else(|_| Err(crate::engine::calls::native::CallError::new(
-                        "TIMEOUT", "Local MCP tool timed out",
-                    ))),
+        }
+        let timeout = async {
+            loop {
+                let current = *observed.borrow_and_update();
+                tokio::select! {
+                    biased;
+                    _ = observed.changed() => continue,
+                    _ = async { match current {
+                        Some(at) => tokio::time::sleep_until(at).await,
+                        None => std::future::pending().await,
+                    }} => break,
+                }
             }
+        };
+        let outcome = tokio::select! {
+            biased;
+            _ = exhausted.cancelled(), if linux => Some(Err(crate::engine::calls::native::CallError::new(
+                "MCP_NETWORK_BUDGET", NETWORK_BUDGET_EXHAUSTED,
+            ))),
+            _ = timeout, if limit.is_some() => None,
+            result = result => Some(result),
+        };
+        let timed_out = outcome.is_none() || clock.borrow().is_some_and(|at| Instant::now() >= at);
+        if timed_out || matches!(outcome, Some(Err(_))) {
+            if let Some(port) = &humans {
+                if let Err(error) = port.withdraw_open_question().await {
+                    tracing::warn!(code = %error.code, "Cannot withdraw MCP question");
+                }
+            }
+        }
+        let receipt = if timed_out {
+            if deadline.is_some() {
+                return Some(self.budget_expired(wire));
+            }
+            Err(crate::engine::calls::native::CallError::new(
+                "TIMEOUT",
+                "Local MCP tool timed out",
+            ))
         } else {
-            result.await
+            outcome.expect("completed tool call")
         };
         #[cfg(all(
             target_os = "linux",
@@ -1403,6 +1573,10 @@ async fn handle(
         return StatusCode::BAD_REQUEST.into_response();
     }
     let method = message["method"].as_str().unwrap_or("");
+    if method == "notifications/cancelled" && message.get("id").is_none() {
+        upstream.active.cancel(&message["params"]["requestId"]);
+        return StatusCode::ACCEPTED.into_response();
+    }
     let Some(id) = message
         .get("id")
         .filter(|id| id.is_number() || id.is_string())
@@ -1416,15 +1590,53 @@ async fn handle(
                 "2025-03-26" | "2025-06-18" | "2025-11-25" => requested,
                 _ => "2025-11-25",
             };
-            Some(json!({"protocolVersion":version,"capabilities":{"tools":{}},"serverInfo":{"name":"Argentic","version":"1"}}))
+            Some(
+                json!({"protocolVersion":version,"capabilities":{"tools":{}},"serverInfo":{"name":"Argentic","version":"1"}}),
+            )
         }
         "ping" => Some(json!({})),
-        "tools/list" => Some(json!({"tools":upstream.tools.values().map(|(_,tool)| tool).collect::<Vec<_>>()})),
+        "tools/list" => {
+            Some(json!({"tools":upstream.tools.values().map(|(_,tool)| tool).collect::<Vec<_>>()}))
+        }
         "resources/list" => Some(json!({"resources":[]})),
         "resources/templates/list" => Some(json!({"resourceTemplates":[]})),
         "prompts/list" => Some(json!({"prompts":[]})),
-        "tools/call" => Some(state.call(upstream, &server, &message["params"], None, None).await
-            .unwrap_or_else(|| json!({"isError":true,"content":[{"type":"text","text":"MCP call refused or unavailable"}]}))),
+        "tools/call" => {
+            // Axum may drop the request on disconnect. Cancel only this call
+            // and let its owner finish withdrawal under the upstream lock.
+            // stop_sessions joins the same lock before retiring the transport.
+            let reply = if state.questions {
+                let mut control = state.control();
+                control.stop = state.stop.child_token();
+                let Some(_registration) = upstream.active.register(id, control.stop.clone()) else {
+                    return Json(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32600,"message":"Duplicate active request ID"}})).into_response();
+                };
+                let _cancel_on_disconnect = control.stop.clone().drop_guard();
+                let params = message["params"].clone();
+                let owner = state.clone();
+                tokio::spawn(async move {
+                    let upstream = owner.upstreams.get(&server)?;
+                    owner
+                        .call(upstream, &server, &params, None, None, control)
+                        .await
+                })
+                .await
+                .ok()
+                .flatten()
+            } else {
+                state
+                    .call(
+                        upstream,
+                        &server,
+                        &message["params"],
+                        None,
+                        None,
+                        state.control(),
+                    )
+                    .await
+            };
+            Some(reply.unwrap_or_else(|| json!({"isError":true,"content":[{"type":"text","text":"MCP call refused or unavailable"}]})))
+        }
         _ => None,
     };
     let reply = match result {
@@ -1513,6 +1725,7 @@ pub(crate) async fn call_test_session(
             &json!({"name":"check","arguments":arguments}),
             None,
             None,
+            equipment.state.control(),
         )
         .await;
     let retired = {
@@ -1530,6 +1743,29 @@ mod tests {
         permissions::RequestedPermissions,
     };
     use tokio::sync::RwLock;
+
+    #[test]
+    fn codex_cancellation_is_scoped_to_the_active_upstream_and_typed_id() {
+        let first = ActiveCalls::default();
+        let other = ActiveCalls::default();
+        let parent = CancellationToken::new();
+        let call = parent.child_token();
+        let sibling = parent.child_token();
+        let registration = first.register(&json!(7), call.clone()).unwrap();
+        let _sibling = first.register(&json!("7"), sibling.clone()).unwrap();
+        assert!(first.register(&json!(7), parent.child_token()).is_none());
+        other.cancel(&json!(7));
+        assert!(!call.is_cancelled());
+        first.cancel(&json!(7));
+        assert!(call.is_cancelled());
+        assert!(!sibling.is_cancelled());
+        assert!(!parent.is_cancelled());
+        drop(registration);
+        first.cancel(&json!(7));
+        let next = parent.child_token();
+        let _next = first.register(&json!(7), next.clone()).unwrap();
+        assert!(!next.is_cancelled());
+    }
 
     #[test]
     fn sandbox_failure_excludes_host_diagnostics() {
@@ -1563,6 +1799,43 @@ mod tests {
                     guard,
                 ))
             })
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[tokio::test]
+    async fn mcp_answer_rechecks_read_scope_even_when_tool_stays_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = PathContext {
+            workspace: dir.path().to_owned(),
+            home: dir.path().to_owned(),
+        };
+        let workspace = serde_json::from_value::<RequestedPermissions>(json!("workspace")).unwrap();
+        let policy = Arc::new(CurrentPolicy {
+            ceiling: Arc::new(RwLock::new(workspace.clone())),
+            project: Arc::new(RwLock::new(workspace.clone())),
+        });
+        let host = HostContext::new(paths.workspace.clone(), policy.clone());
+        let lock = || lock_tool_policy(&host, "project", &paths, "issues", "check", Effect::Allow);
+        let (_, leases) = lock().await.unwrap();
+        let scope = mcp_stdio::read_scope(&mcp_stdio::live_layers(&leases, &paths).unwrap());
+        assert!(read_scope_matches(&scope, &leases, &paths));
+        drop(leases);
+
+        for layer in [&policy.ceiling, &policy.project] {
+            *layer.try_write().unwrap() = serde_json::from_value(json!({
+                "preset":"workspace",
+                "rules":[{"action":"read","match":"secret.txt","effect":"deny"}]
+            }))
+            .unwrap();
+            let (effect, leases) = lock().await.unwrap();
+            assert_eq!(effect, Effect::Allow);
+            assert!(!read_scope_matches(&scope, &leases, &paths));
+            drop(leases);
+            *layer.try_write().unwrap() = workspace.clone();
         }
     }
 

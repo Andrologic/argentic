@@ -15,6 +15,7 @@ async fn host_fixture_with_entry(
     let transport = Arc::new(crate::engine::calls::executor::NativeCallTransport030 {
         config: f.config.clone(),
         humans: Some(Arc::new(crate::engine::human::executor::CallHumans030 {
+            agent: None,
             app: f.host.clone(),
             pool: f.pool.clone(),
             identity: f.identity.clone(),
@@ -904,6 +905,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":"person","method":"elicitation/create","par
     doc["mcpServers"] = json!({"local":{"command":["/bin/sh","-c",server]}});
     let f = Fixture::new(&json!({"document":doc,"entry":{},"timeline":[]}).to_string()).await;
     let humans = Arc::new(crate::engine::human::executor::CallHumans030 {
+        agent: None,
         app: f.host.clone(),
         pool: f.pool.clone(),
         identity: f.identity.clone(),
@@ -1336,6 +1338,7 @@ async fn lost_http_answer_response_projects_human_termination_uncertainty() {
         Arc::new(crate::engine::calls::executor::NativeCallTransport030 {
             config,
             humans: Some(Arc::new(crate::engine::human::executor::CallHumans030 {
+                agent: None,
                 app: f.host.clone(),
                 pool: f.pool.clone(),
                 identity: f.identity.clone(),
@@ -1454,6 +1457,7 @@ async fn remote_mcp_unconfirmed(expire: bool) {
             config,
             humans: expire.then(|| {
                 Arc::new(crate::engine::human::executor::CallHumans030 {
+                    agent: None,
                     app: f.host.clone(),
                     pool: f.pool.clone(),
                     identity: f.identity.clone(),

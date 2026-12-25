@@ -151,8 +151,48 @@ pub(crate) struct CallHumans030 {
     pub app: HostState,
     pub pool: SqlitePool,
     pub identity: FlowIdentity030,
+    pub agent: Option<AgentQuestion>,
 }
-struct McpAnswer030(jsonschema::Validator);
+
+// Dropping the answer future on a server cancellation must resume the
+// transport clock too, even when the tool continues without an answer.
+struct PausedBudget<'a>(
+    &'a tokio::sync::watch::Sender<Option<tokio::time::Instant>>,
+    Duration,
+);
+impl Drop for PausedBudget<'_> {
+    fn drop(&mut self) {
+        self.0
+            .send_replace(tokio::time::Instant::now().checked_add(self.1));
+    }
+}
+
+pub(crate) struct AgentQuestion {
+    pub attempt: flow::FlowWorkAttempt030,
+    pub admission: crate::engine::calls::native::raw_mcp::ToolAdmission,
+    pub deadline: tokio::sync::watch::Sender<Option<tokio::time::Instant>>,
+    pub withdrawn: tokio::sync::OnceCell<()>,
+    pub opened: std::sync::OnceLock<(Arc<super::HumanBroker030>, super::OwnedHumanWork030, String)>,
+}
+
+impl CallHumans030 {
+    // Also called when an outer transport limit dropped the receive future.
+    pub(crate) async fn withdraw_open_question(&self) -> Result<()> {
+        if let Some(agent) = &self.agent {
+            if let Some((broker, work, id)) = agent.opened.get() {
+                agent
+                    .withdrawn
+                    .get_or_try_init(|| broker.withdraw_request(&self.app, work, id, "question"))
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+}
+struct McpAnswer030 {
+    schema: jsonschema::Validator,
+    agent: bool,
+}
 
 fn strings(value: &Value) -> bool {
     value
@@ -313,7 +353,10 @@ impl McpAnswer030 {
             .with_keyword("pattern", pattern::compile)
             .should_validate_formats(true)
             .build(&Value::Object(fields))
-            .map(Self)
+            .map(|schema| Self {
+                schema,
+                agent: false,
+            })
             .map_err(|error| {
                 let path = error.schema_path();
                 let message = if error.kind().keyword() == "pattern" {
@@ -343,8 +386,21 @@ impl crate::engine::human::QuestionValidator030 for McpAnswer030 {
                 "MCP form field /action must be accept, decline, or cancel",
             ));
         }
+        if self.agent
+            && value.as_object().is_some_and(|fields| {
+                fields.keys().any(|key| {
+                    key != "action" && !(key == "content" && value["action"] == "accept")
+                })
+            })
+        {
+            return Err(failure(
+                "INPUT_CONSTRAINT",
+                "answer",
+                "Unexpected MCP answer fields",
+            ));
+        }
         if value["action"] == "accept" {
-            self.0.validate(&value["content"]).map_err(|error| {
+            self.schema.validate(&value["content"]).map_err(|error| {
                 let path = error.instance_path();
                 let path = match error.kind() {
                     jsonschema::error::ValidationErrorKind::Required { property } => property
@@ -367,6 +423,43 @@ impl crate::engine::human::QuestionValidator030 for McpAnswer030 {
         Ok(())
     }
 }
+
+// The agent UI accepts one explicit text answer, even when the service
+// omitted "required". Retain the original request separately for correlation.
+fn agent_text_schema(request: &Value) -> Result<Value> {
+    let invalid = || {
+        failure(
+            "HOST_CAPABILITY",
+            "requestedSchema",
+            "Agent MCP questions require one text field",
+        )
+    };
+    let params = &request["params"];
+    let mut schema = params["requestedSchema"].clone();
+    let properties = schema["properties"].as_object().ok_or_else(invalid)?;
+    let (name, field) = properties.iter().next().ok_or_else(invalid)?;
+    if properties.len() != 1
+        || name.is_empty()
+        || field["type"] != "string"
+        || !params["message"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty())
+        || params.get("mode").is_some_and(|mode| mode != "form")
+        || !matches!(&request["id"], Value::String(_) | Value::Number(_))
+        || schema
+            .get("required")
+            .is_some_and(|r| r != &serde_json::json!([]) && r != &serde_json::json!([name]))
+        || schema
+            .get("additionalProperties")
+            .is_some_and(|v| !v.is_boolean())
+    {
+        return Err(invalid());
+    }
+    schema["required"] = serde_json::json!([name]);
+    schema["additionalProperties"] = false.into();
+    Ok(schema)
+}
+
 fn transport_error(
     error: crate::persistence::dto::EngineFailure,
 ) -> crate::engine::calls::native::CallError {
@@ -374,6 +467,12 @@ fn transport_error(
 }
 #[async_trait::async_trait]
 impl crate::engine::calls::native::HostPort for CallHumans030 {
+    fn agent_reply_admission(
+        &self,
+    ) -> Option<&crate::engine::calls::native::raw_mcp::ToolAdmission> {
+        self.agent.as_ref().map(|agent| &agent.admission)
+    }
+
     fn supports_human_requests(&self) -> bool {
         true
     }
@@ -421,7 +520,11 @@ impl crate::engine::calls::native::HostPort for CallHumans030 {
     ) -> crate::engine::calls::native::Result<crate::engine::calls::native::HumanTicket> {
         if raw.len() > 65_536 {
             return Err(crate::engine::calls::native::CallError::new(
-                "INPUT_LIMIT",
+                if self.agent.is_some() {
+                    "HOST_CAPABILITY"
+                } else {
+                    "INPUT_LIMIT"
+                },
                 "MCP question exceeds 65536 bytes",
             ));
         }
@@ -437,8 +540,22 @@ impl crate::engine::calls::native::HostPort for CallHumans030 {
                 "Only MCP form questions are supported",
             ));
         }
-        let validator = McpAnswer030::compile(&request["params"]["requestedSchema"])
-            .map_err(transport_error)?;
+        let schema = if self.agent.is_some() {
+            agent_text_schema(&request).map_err(transport_error)?
+        } else {
+            request["params"]["requestedSchema"].clone()
+        };
+        let mut validator = McpAnswer030::compile(&schema).map_err(|error| {
+            if self.agent.is_some() {
+                crate::engine::calls::native::CallError::new(
+                    "HOST_CAPABILITY",
+                    "Unsupported agent MCP schema",
+                )
+            } else {
+                transport_error(error)
+            }
+        })?;
+        validator.agent = self.agent.is_some();
         let host = self.app.clone();
         let broker = host
             .flow030()
@@ -447,15 +564,52 @@ impl crate::engine::calls::native::HostPort for CallHumans030 {
             .await
             .map_err(transport_error)?;
         let _operation = broker.operation.lock().await;
-        let work = broker
-            .owned_work(&call.work_id)
-            .await
-            .map_err(transport_error)?;
-        let payload = serde_json::json!({"nativeCallId":call.native_call_id,"protocolReceiptId":uuid::Uuid::new_v4().to_string(),"server":server,"question":request["params"]["message"],"expectedResponse":"","schema":{"type":"object","required":["action"],"properties":{"action":{"enum":["accept","decline","cancel"]},"content":request["params"]["requestedSchema"]}},"protocolRequest":request});
+        let work = if let Some(agent) = &self.agent {
+            let attempt = &agent.attempt;
+            if call.system_id != self.identity.system_start_id
+                || call.run_id != self.identity.flow_invocation_id
+                || call.work_id != attempt.work().activation_id
+                || call.effect_id != attempt.start_effect_id()
+                || call.epoch != attempt.owner().owner_epoch
+                || call.provider_attempt_id.as_deref() != Some(attempt.provider_attempt_id())
+            {
+                return Err(crate::engine::calls::native::CallError::new(
+                    "CORRELATION",
+                    "Foreign agent MCP question",
+                ));
+            }
+            broker.admit_agent(&host, attempt).await
+        } else {
+            broker.owned_work(&call.work_id).await
+        }
+        .map_err(transport_error)?;
+        let mut contract = serde_json::json!({
+            "type":"object", "required":["action"],
+            "properties":{"action":{"enum":["accept","decline","cancel"]},"content":schema}
+        });
+        if self.agent.is_some() {
+            contract["additionalProperties"] = false.into();
+            contract["if"] = serde_json::json!({"properties":{"action":{"const":"accept"}}});
+            contract["then"] = serde_json::json!({"required":["content"]});
+            contract["else"] = serde_json::json!({"not":{"required":["content"]}});
+        }
+        let mut payload = serde_json::json!({
+            "nativeCallId":call.native_call_id,
+            "protocolReceiptId":uuid::Uuid::new_v4().to_string(),
+            "server":server, "question":request["params"]["message"],
+            "expectedResponse":"", "schema":contract, "protocolRequest":request
+        });
+        if let Some(agent) = &self.agent {
+            let attempt = &agent.attempt;
+            payload["providerAttemptId"] = attempt.provider_attempt_id().into();
+        }
         let ticket = broker
             .open_question(&host, &work, payload, Arc::new(validator))
             .await
             .map_err(transport_error)?;
+        if let Some(agent) = &self.agent {
+            let _ = agent.opened.set((broker.clone(), work, ticket.id.clone()));
+        }
         broker
             .pump(&host, &CancellationToken::new())
             .await
@@ -476,12 +630,22 @@ impl crate::engine::calls::native::HostPort for CallHumans030 {
             .broker(&host, &self.pool, &self.identity)
             .await
             .map_err(transport_error)?;
+        // Preserve the remaining machine budget. Only human input pauses it,
+        // never the outbound answer or the subsequent tool execution.
+        let paused = self.agent.as_ref().and_then(|agent| {
+            let now = tokio::time::Instant::now();
+            let deadline = (*agent.deadline.borrow())?;
+            let remaining = deadline.checked_duration_since(now)?;
+            agent.deadline.send_replace(None);
+            Some(PausedBudget(&agent.deadline, remaining))
+        });
         loop {
             if broker
                 .resolution_ready(ticket)
                 .await
                 .map_err(transport_error)?
             {
+                drop(paused);
                 let _operation = broker.operation.lock().await;
                 let decision = broker
                     .take_resolution(&host, ticket)
@@ -515,8 +679,13 @@ impl crate::engine::calls::native::HostPort for CallHumans030 {
     async fn human_close(
         &self,
         _: &str,
-        _: &crate::engine::calls::native::Result<String>,
+        answer: &crate::engine::calls::native::Result<String>,
     ) -> crate::engine::calls::native::Result<()> {
+        if matches!(answer,Err(error) if error.code=="MCP_QUESTION_WITHDRAWN") {
+            self.withdraw_open_question()
+                .await
+                .map_err(transport_error)?;
+        }
         Ok(())
     }
 }
@@ -534,6 +703,19 @@ mod tests {
             .unwrap()
             .extend(constraints.as_object().unwrap().clone());
         json!({"type":"object","properties":{"value":field}})
+    }
+
+    #[test]
+    fn agent_mcp_rejects_complex_or_non_text_questions() {
+        for properties in [
+            json!({}),
+            json!({"a":{"type":"string"},"b":{"type":"string"}}),
+            json!({"a":{"type":"boolean"}}),
+            json!({"a":{"type":"object"}}),
+        ] {
+            let request = json!({"id":1,"params":{"message":"Question","requestedSchema":{"type":"object","properties":properties}}});
+            assert!(agent_text_schema(&request).is_err());
+        }
     }
 
     #[test]

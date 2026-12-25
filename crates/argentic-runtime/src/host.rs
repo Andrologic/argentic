@@ -265,6 +265,7 @@ pub struct HostContext {
     mcp_private: Option<Arc<dyn McpPrivateHost>>,
     #[cfg(test)]
     pub(crate) mcp_test_root: Option<reqwest::Certificate>,
+    pub(crate) agent_mcp_questions: bool,
     remote_mcp_tool_budget_ms: NonZeroU64,
     pub(crate) mcp_sse_retry_cap_ms: NonZeroU64,
     pub(crate) max_active_work_per_run: Option<NonZeroU32>,
@@ -290,6 +291,7 @@ impl HostContext {
             mcp_private: None,
             #[cfg(test)]
             mcp_test_root: None,
+            agent_mcp_questions: false,
             remote_mcp_tool_budget_ms: Self::DEFAULT_REMOTE_MCP_TOOL_BUDGET_MS,
             mcp_sse_retry_cap_ms: NonZeroU64::new(
                 crate::agsdl_host_calls::raw_mcp::MAX_SSE_RETRY_MS,
@@ -403,6 +405,12 @@ impl HostContext {
             activation_id: attempt.work().activation_id.clone(),
             failures,
         });
+    }
+    /// Enable single-field MCP questions for agents on hosts that can display
+    /// and answer them. Independent of tool permissions and off by default.
+    pub fn with_agent_mcp_questions(mut self, enabled: bool) -> Self {
+        self.agent_mcp_questions = enabled;
+        self
     }
     /// Sets the remote MCP machine budget in milliseconds for work without an
     /// authored timeoutMs. The default is 60 seconds.

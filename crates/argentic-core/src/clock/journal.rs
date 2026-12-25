@@ -144,7 +144,7 @@ fn event(raw: &Value, expected_owner: &Value, decoder: &impl JsonDecoder) -> Res
             ("choice", id(b.get("choice"))?),
             ("comment", b.get("comment").clone()),
         ])
-    } else if kind.eq_str("withdrawAsk") {
+    } else if kind.eq_str("withdrawAsk") || kind.eq_str("withdrawQuestion") {
         keys(b, &["kind", "requestId", "workId"])?;
         o([
             ("kind", kind.clone()),

@@ -890,6 +890,16 @@ impl HumanBroker030 {
         work: &OwnedHumanWork030,
         request_id: &str,
     ) -> Result<()> {
+        self.withdraw_request(host, work, request_id, "ask").await
+    }
+
+    async fn withdraw_request(
+        &self,
+        host: &HostState,
+        work: &OwnedHumanWork030,
+        request_id: &str,
+        kind: &str,
+    ) -> Result<()> {
         let cancel = CancellationToken::new();
         let _operation = self.operation.lock().await;
         self.settle_pending_flow_clock(host).await?;
@@ -906,15 +916,56 @@ impl HumanBroker030 {
             let row = self.request_row(&mut tx, request_id).await?;
             let works: Vec<String> = serde_json::from_str(row.try_get("work_ids_json")?)?;
             require(
-                row.try_get::<&str, _>("kind")? == "ask" && works == [work.work_id()],
+                row.try_get::<&str, _>("kind")? == kind && works == [work.work_id()],
                 "Foreign action withdrawal",
             )?;
-            if row.try_get::<&str, _>("delivery")? != "pending" {
+            let delivery = row.try_get::<&str, _>("delivery")?;
+            let resolved = row.try_get::<Option<&str>, _>("resolution_json")?.is_some();
+            // The receive future may have been dropped after committing the
+            // withdrawal but before pumping it. Finish the same ticket once.
+            if kind == "question" && delivery == "reserved" {
+                let pending: Option<bool> = sqlx::query_scalar(
+                    "SELECT output_json IS NULL FROM engine_flow030_clock_events
+                     WHERE system_id=? AND invocation_id=?
+                       AND json_extract(ticket_json ->> '$.eventJson', '$.event.kind')='withdrawQuestion'
+                       AND json_extract(ticket_json ->> '$.eventJson', '$.event.requestId')=?
+                       AND json_extract(ticket_json ->> '$.eventJson', '$.event.workId')=?",
+                )
+                .bind(&self.identity.system_start_id)
+                .bind(&self.identity.flow_invocation_id)
+                .bind(request_id)
+                .bind(work.work_id())
+                .fetch_optional(&mut *tx)
+                .await?;
+                if let Some(pending) = pending {
+                    tx.commit().await?;
+                    drop(_gate);
+                    drop(connection);
+                    if pending {
+                        self.pump(host, &cancel).await?;
+                    }
+                    return Ok(());
+                }
+            }
+            if kind == "question" && resolved && delivery != "acknowledged" {
+                // A decision won the race with withdrawal. Never report delivery
+                // or allow a retry. The journal binds the failure to this work.
+                if delivery == "pending" {
+                    self.reserve_resolution(&mut tx, request_id).await?;
+                }
+                let event = json!({"kind":"withdrawQuestion","requestId":request_id,"workId":work.work_id()});
+                self.reserve(&mut tx, event, &self.clock.now_ms().to_string())
+                    .await?;
+                tx.commit().await?;
+                drop(_gate);
+                drop(connection);
+                return self.pump(host, &cancel).await.map(|_| ());
+            }
+            if delivery != "pending" {
                 return Ok(());
             }
-            if row.try_get::<Option<&str>, _>("resolution_json")?.is_none() {
-                let event =
-                    json!({"kind":"withdrawAsk","requestId":request_id,"workId":work.work_id()});
+            if !resolved {
+                let event = json!({"kind":if kind=="ask" {"withdrawAsk"} else {"withdrawQuestion"},"requestId":request_id,"workId":work.work_id()});
                 self.reserve(&mut tx, event, &self.clock.now_ms().to_string())
                     .await?;
             }

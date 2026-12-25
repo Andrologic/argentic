@@ -659,6 +659,11 @@ impl Host {
         self.context = self.context.with_codex_auth_file(path);
         self
     }
+    /// Opt in only when the host can render and answer agent MCP questions.
+    pub fn with_agent_mcp_questions(mut self, enabled: bool) -> Self {
+        self.context = self.context.with_agent_mcp_questions(enabled);
+        self
+    }
     /// Resolve declared MCP secret names just before connecting or spawning.
     pub fn with_mcp_secrets(mut self, provider: Arc<crate::host::McpSecretProvider>) -> Self {
         self.context = self.context.with_mcp_secrets(provider);

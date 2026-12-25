@@ -320,6 +320,44 @@ fn clock_step(state: &str, revision: usize, event_json: &str) -> (Value, Option<
 }
 
 #[test]
+fn human_clock_withdraws_only_the_matching_question_and_resumes_work() {
+    let step = |state: &str, n: usize, event: Value| {
+        clock_step(state,n,&json!({"owner":clock_owner(),"eventId":format!("e{n}"),"nowMs":(n*10).to_string(),"event":event}).to_string()).1
+    };
+    let (state, _) = step(
+        "",
+        0,
+        json!({"kind":"admit","workId":"w","timeoutMs":null,"answerTimeoutMs":null}),
+    )
+    .unwrap();
+    let (waiting,_) = step(&state,1,json!({"kind":"open","requestId":"q","requestKind":"question","reviewer":"person","workIds":["w"]})).unwrap();
+    for (kind, work) in [("withdrawAsk", "w"), ("withdrawQuestion", "other")] {
+        assert!(step(
+            &waiting,
+            2,
+            json!({"kind":kind,"workId":work,"requestId":"q"})
+        )
+        .is_none());
+    }
+    let (closed, receipt) = step(
+        &waiting,
+        2,
+        json!({"kind":"withdrawQuestion","workId":"w","requestId":"q"}),
+    )
+    .unwrap();
+    let receipt: Value = serde_json::from_str(&receipt).unwrap();
+    assert_eq!(receipt["pendingResolutions"][0]["withdrawn"], true);
+    assert_eq!(receipt["nativeAnswers"], json!([]));
+    let (_, receipt) = step(&closed, 3, json!({"kind":"ack","requestId":"q"})).unwrap();
+    let receipt: Value = serde_json::from_str(&receipt).unwrap();
+    assert_eq!(
+        receipt["clocks"][0]["snapshot"]["openHumanRequests"],
+        json!([])
+    );
+    assert_eq!(receipt["clocks"][0]["snapshot"]["elapsedMachineMs"], "20");
+}
+
+#[test]
 fn human_clock_reproduces_a_journal_written_by_the_previous_engine() {
     // Written by main at 629f525: admissions, questions, actions, plans,
     // approvals, expiries, operator holds, withdrawal, acks and retirements.

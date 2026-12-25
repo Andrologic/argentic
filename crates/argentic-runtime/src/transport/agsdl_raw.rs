@@ -412,6 +412,7 @@ enum Wire {
         process: StdioProcess,
         stdin: tokio::process::ChildStdin,
         stdout: BufReader<tokio::process::ChildStdout>,
+        partial: Vec<u8>,
         stderr: tokio::task::JoinHandle<std::io::Result<()>>,
         policy_digest: String,
         profile_digest: String,
@@ -665,6 +666,7 @@ fn stdio_wire(
         process,
         stdin,
         stdout: BufReader::new(stdout),
+        partial: Vec::new(),
         stderr,
         policy_digest,
         profile_digest,
@@ -871,7 +873,27 @@ impl Session {
         control: &Control,
     ) -> Result<()> {
         discovery(
-            self.initialize_session(host, identity, control),
+            self.initialize_session(host, identity, control, false),
+            INITIALIZATION_TIMEOUT_MESSAGE,
+        )
+        .await
+    }
+
+    // Agent questions belong exclusively to an in-flight tools/call. Never
+    // attach a session-wide GET listener or accept questions during discovery.
+    pub(crate) async fn initialize_agent(
+        &mut self,
+        questions: bool,
+        identity: &CallIdentity,
+        control: &Control,
+    ) -> Result<()> {
+        discovery(
+            self.initialize_session(
+                std::sync::Arc::new(crate::engine::calls::executor::NoHuman),
+                identity,
+                control,
+                questions,
+            ),
             INITIALIZATION_TIMEOUT_MESSAGE,
         )
         .await
@@ -882,6 +904,7 @@ impl Session {
         host: std::sync::Arc<dyn HostPort>,
         identity: &CallIdentity,
         control: &Control,
+        agent_questions: bool,
     ) -> Result<()> {
         tokio::select! {
             biased;
@@ -890,7 +913,7 @@ impl Session {
         }
         let startup = match self.protocol {
             Protocol::Legacy => {
-                let capabilities = if host.supports_human_requests() {
+                let capabilities = if agent_questions || host.supports_human_requests() {
                     r#"{"elicitation":{"form":{}}}"#
                 } else {
                     "{}"
@@ -1274,8 +1297,9 @@ impl Session {
                 } => {
                     continuations += 1;
                     if requests.is_some() {
-                        human =
-                            Some(wait_human(host, identity, &self.server, &raw, control).await?);
+                        human = Some(
+                            wait_human(host, identity, &self.server, &raw, control, None).await?,
+                        );
                     }
                     let base = &pending.base;
                     let params = (|| {
@@ -1324,12 +1348,21 @@ impl Session {
             .await
     }
 
-    async fn send_human_reply(&mut self, message: String, control: &Control) -> Result<()> {
+    async fn send_human_reply(
+        &mut self,
+        message: String,
+        control: &Control,
+        agent: Option<&ToolAdmission>,
+    ) -> Result<()> {
         let Wire::Http(http) = &mut self.wire else {
+            let _guard = match agent {
+                Some(admit) => Some(admit(None).await?),
+                None => None,
+            };
             return self.send_stdio_handoff(&message, control, None).await;
         };
         let delivery = HttpDelivery {
-            admission: self.tool_admission.as_ref(),
+            admission: agent.or(self.tool_admission.as_ref()),
             control,
             listener_failure: http.listener_failure.as_ref(),
             budget_deadline: None,
@@ -1453,12 +1486,20 @@ impl Session {
         control: &Control,
     ) -> Result<String> {
         let listener = self.wire.listener_failure();
+        let mut queued = std::collections::VecDeque::new();
+        let mut questioned = false;
+        let mut allow_resume = true;
         loop {
             let raw = tokio::select! {
                 biased;
                 error = control.cancelled() => return Err(error),
                 error = listener_error(listener.as_ref()) => return Err(error),
-                raw = self.wire.receive() => raw?,
+                raw = async {
+                    match queued.pop_front() {
+                        Some(frame) => Ok(frame),
+                        None => self.wire.receive_frame(allow_resume).await,
+                    }
+                } => raw?,
             };
             let fields = object(&raw)?;
             if fields
@@ -1480,12 +1521,33 @@ impl Session {
                             "Modern MCP forbids server-initiated requests",
                         ));
                     }
-                    let human = if method == "elicitation/create" && host.supports_human_requests()
+                    let human = if method == "elicitation/create"
+                        && host.supports_human_requests()
+                        && !questioned
                     {
                         if !self.secret_values.is_empty() {
                             reject_secret_echo(&raw, &self.secret_values)?;
                         }
-                        Some(wait_human(host, identity, &self.server, &raw, control).await?)
+                        let monitor = if host.agent_reply_admission().is_some() {
+                            questioned = true;
+                            Some((&mut self.wire, &mut queued, request_id.get()))
+                        } else {
+                            None
+                        };
+                        match wait_human(host, identity, &self.server, &raw, control, monitor).await
+                        {
+                            Err(error) if questioned && error.code == "HOST_CAPABILITY" => None,
+                            Err(error) if questioned && error.code == "MCP_QUESTION_WITHDRAWN" => {
+                                allow_resume = false;
+                                continue;
+                            }
+                            result => {
+                                if questioned {
+                                    allow_resume = false;
+                                }
+                                Some(result?)
+                            }
+                        }
                     } else {
                         None
                     };
@@ -1500,7 +1562,12 @@ impl Session {
                                 request_id.get()
                             );
                             if human.is_some() {
-                                self.send_human_reply(message, control).await
+                                self.send_human_reply(
+                                    message,
+                                    control,
+                                    host.agent_reply_admission(),
+                                )
+                                .await
                             } else if matches!(self.wire, Wire::Stdio { .. }) {
                                 // An automatic reply is not a tool dispatch. Keep
                                 // the dispatch state unless the write failed and
@@ -1628,6 +1695,7 @@ impl Session {
                 mut stderr,
                 policy_digest,
                 profile_digest,
+                ..
             } => {
                 drop(stdin);
                 drop(stdout);
@@ -1717,12 +1785,50 @@ async fn wait_human(
     server: &str,
     raw: &str,
     control: &Control,
+    monitor: Option<(&mut Wire, &mut std::collections::VecDeque<String>, &str)>,
 ) -> Result<PendingHuman> {
     control.check()?;
     let ticket = host.human_open(identity, server, raw).await?;
     let answer = tokio::select! {
         biased;
         error = control.cancelled() => Err(error),
+        error = async {
+            if let Some((wire, queued, request_id)) = monitor {
+                let withdrawn = || CallError::new("MCP_QUESTION_WITHDRAWN", "Server ended the question");
+                // Notifications are ignored by receive_rpc too. Preserve requests
+                // for normal rejection and stop reading at the final response.
+                let mut remaining = MAX_MCP_MESSAGE_BYTES;
+                loop {
+                    let frame = match wire.receive_frame(false).await {
+                        Ok(frame) => frame,
+                        Err(error) => return error,
+                    };
+                    let fields = match object(&frame) {
+                        Ok(fields) => fields,
+                        Err(error) => return error,
+                    };
+                    let terminal = !fields.contains_key("method");
+                    if !terminal && !fields.contains_key("id") &&
+                        fields.get("method").and_then(|v| string(v).ok()).as_deref()==Some("notifications/cancelled") {
+                        if let (Ok(message),Ok(id)) = (durable_json::value(&frame),durable_json::value(request_id)) {
+                            if message["jsonrpc"]=="2.0" && message["params"]["requestId"]==id {
+                                return withdrawn();
+                            }
+                        }
+                    }
+                    if terminal || fields.contains_key("id") {
+                        if queued.len() >= 32 || frame.len() > remaining {
+                            return CallError::transport("Too many pending MCP frames");
+                        }
+                        remaining -= frame.len();
+                        queued.push_back(frame);
+                        if terminal { return withdrawn(); }
+                    }
+                    tokio::task::yield_now().await;
+                }
+            }
+            std::future::pending().await
+        } => Err(error),
         answer = host.human_answer(&ticket.id) => answer,
     };
     match answer {
@@ -2073,7 +2179,7 @@ async fn process_listener_message(
         return Ok(());
     };
     let human = if method == "elicitation/create" {
-        Some(wait_human(host, identity, server, raw, control).await?)
+        Some(wait_human(host, identity, server, raw, control, None).await?)
     } else {
         None
     };
@@ -2296,16 +2402,25 @@ impl Wire {
         }
     }
 
+    #[cfg(test)]
     async fn receive(&mut self) -> Result<String> {
+        self.receive_frame(true).await
+    }
+
+    async fn receive_frame(&mut self, resume: bool) -> Result<String> {
         match self {
-            Wire::Stdio { stdout, .. } => {
-                let mut bytes = Vec::new();
+            Wire::Stdio {
+                stdout, partial, ..
+            } => {
+                // read_until may be interrupted by a human answer. Keep the
+                // prefix on the wire so the next receive sees the entire frame.
                 let count = stdout
-                    .take((MAX_MCP_MESSAGE_BYTES + 1) as u64)
-                    .read_until(b'\n', &mut bytes)
+                    .take((MAX_MCP_MESSAGE_BYTES + 1 - partial.len()) as u64)
+                    .read_until(b'\n', partial)
                     .await
                     .map_err(|e| CallError::transport(e.to_string()))?;
-                if count > MAX_MCP_MESSAGE_BYTES {
+                let bytes = std::mem::take(partial);
+                if bytes.len() > MAX_MCP_MESSAGE_BYTES {
                     return Err(CallError::new(
                         "OUTPUT_INVALID",
                         "MCP stdio frame exceeds 16 MiB",
@@ -2325,7 +2440,7 @@ impl Wire {
                         "MCP HTTP has no response stream; effect will not be retried",
                     )
                 })?;
-                let can_resume = !http.private && http.version != Some("2026-07-28");
+                let can_resume = resume && !http.private && http.version != Some("2026-07-28");
                 if let Some(value) = body.next(can_resume).await? {
                     return Ok(value);
                 }

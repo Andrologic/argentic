@@ -236,9 +236,10 @@ impl Projection {
                 }
             }
             for id in event.get("cancelAsks").array().unwrap() {
-                self.registry.cancel_ask(id, now_raw, "operatorCancelled")?;
+                self.registry
+                    .cancel_request(id, now_raw, "operatorCancelled", "ask")?;
             }
-        } else if kind.eq_str("withdrawAsk") {
+        } else if kind.eq_str("withdrawAsk") || kind.eq_str("withdrawQuestion") {
             let request_id = event.get("requestId");
             let request = self.registry.request(request_id)?;
             if !request
@@ -248,7 +249,16 @@ impl Projection {
             {
                 return plain("Withdrawal must belong to the action's work.");
             }
-            self.registry.cancel_ask(request_id, now_raw, "withdrawn")?;
+            self.registry.cancel_request(
+                request_id,
+                now_raw,
+                "withdrawn",
+                if kind.eq_str("withdrawQuestion") {
+                    "question"
+                } else {
+                    "ask"
+                },
+            )?;
         } else if kind.eq_str("ack") {
             if let Some(i) = find(&self.approvals, event.get("requestId")) {
                 if self.approvals[i].1.resolution.is_none() {
@@ -395,7 +405,9 @@ impl Projection {
         let question =
             find(&self.requests, id).is_some_and(|i| self.requests[i].1.eq_str("question"));
         let answer = if question {
-            if raw.get("expired").truthy() {
+            if raw.get("withdrawn").truthy() {
+                o([("kind", s("cancelled"))])
+            } else if raw.get("expired").truthy() {
                 o([("kind", s("expired"))])
             } else {
                 let Some(index) = find(&self.accepted_answers, id) else {

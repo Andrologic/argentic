@@ -149,7 +149,10 @@ printf '{"jsonrpc":"2.0","id":"%s","result":{"content":[]}}\n' "$id"
     type ToolListings = Arc<Mutex<BTreeMap<String, Vec<Value>>>>;
     type StalledListings = Arc<Mutex<BTreeMap<String, tokio::sync::oneshot::Sender<()>>>>;
 
+    type Messages = Arc<Mutex<Vec<Value>>>;
+
     pub struct Peer {
+        pub messages: Messages,
         pub addr: std::net::SocketAddr,
         calls: Calls,
         tool_listings: ToolListings,
@@ -161,10 +164,12 @@ printf '{"jsonrpc":"2.0","id":"%s","result":{"content":[]}}\n' "$id"
         pub async fn start() -> Self {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
+            let messages = Messages::default();
             let calls = Calls::default();
             let tool_listings = ToolListings::default();
             let stalled_listings = StalledListings::default();
             let app = Router::new().route("/{server}", post(reply)).with_state((
+                messages.clone(),
                 calls.clone(),
                 tool_listings.clone(),
                 stalled_listings.clone(),
@@ -172,6 +177,7 @@ printf '{"jsonrpc":"2.0","id":"%s","result":{"content":[]}}\n' "$id"
             let task = tokio::spawn(async move { axum::serve(listener, app).await });
             Self {
                 addr,
+                messages,
                 calls,
                 tool_listings,
                 stalled_listings,
@@ -255,7 +261,8 @@ printf '{"jsonrpc":"2.0","id":"%s","result":{"content":[]}}\n' "$id"
     }
 
     async fn reply(
-        State((calls, tool_listings, stalled_listings)): State<(
+        State((messages, calls, tool_listings, stalled_listings)): State<(
+            Messages,
             Calls,
             ToolListings,
             StalledListings,
@@ -279,6 +286,15 @@ printf '{"jsonrpc":"2.0","id":"%s","result":{"content":[]}}\n' "$id"
         };
         if !authorized {
             return StatusCode::UNAUTHORIZED.into_response();
+        }
+        messages.lock().unwrap().push(request.clone());
+        if request["method"].is_null()
+            && matches!(request["id"].as_str(), Some("question-day" | "second-day"))
+        {
+            if request["result"]["content"]["day"] == "lost" {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+            return StatusCode::ACCEPTED.into_response();
         }
         if request["method"].is_null() && request["id"] == "synthetic-form" {
             assert_eq!(request["result"]["action"], "accept");
@@ -306,6 +322,67 @@ printf '{"jsonrpc":"2.0","id":"%s","result":{"content":[]}}\n' "$id"
                 calls.lock().unwrap().push((server.clone(), tool.into()));
                 if tool == "blocked" {
                     std::future::pending::<()>().await;
+                }
+                if tool == "ask-day" {
+                    let mut question = json!({"jsonrpc":"2.0","id":"question-day","method":"elicitation/create",
+                        "params":{"message":"Quel jour ?","requestedSchema":{"type":"object","properties":{"day":{"type":"string","minLength":2}}}}});
+                    let args = &request["params"]["arguments"];
+                    match args["invalid"].as_str() {
+                        Some("title") => {
+                            question["params"]["requestedSchema"]["title"] = json!("Day")
+                        }
+                        Some("pattern") => {
+                            question["params"]["requestedSchema"]["properties"]["day"]["pattern"] =
+                                json!("[")
+                        }
+                        Some("size") => question["params"]["message"] = json!("x".repeat(65537)),
+                        _ => {}
+                    }
+                    let mut stream = format!("data: {question}\n\n");
+                    if args["repeat"] == true {
+                        question["id"] = json!("second-day");
+                        stream.push_str(&format!("data: {question}\n\n"));
+                    }
+                    if args["disconnect"] == true {
+                        let progress = json!({"jsonrpc":"2.0","method":"notifications/progress","params":{"progress":1}});
+                        stream.push_str(&format!("data: {progress}\n\n"));
+                        return ([("content-type", "text/event-stream")], stream).into_response();
+                    }
+                    let done = json!({"jsonrpc":"2.0","id":request["id"],"result":{"content":[]}});
+                    use futures::StreamExt;
+                    let stall = args["stall"] == true;
+                    let early = args["early"] == true;
+                    let cancel = args["cancel"] == true;
+                    if cancel {
+                        let notification = json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"question-day"}});
+                        stream.push_str(&format!("data: {notification}\n\n"));
+                        // The server waits for a rejection of its next request.
+                        // Ignoring cancellation would deadlock this exchange.
+                        question["id"] = json!("second-day");
+                        stream.push_str(&format!("data: {question}\n\n"));
+                    }
+                    let offset = messages.lock().unwrap().len();
+                    let events =
+                        futures::stream::once(async move { Ok::<_, std::io::Error>(stream) })
+                            .chain(futures::stream::once(async move {
+                                let expected = if cancel { "second-day" } else { "question-day" };
+                                while !early
+                                    && !messages.lock().unwrap()[offset..]
+                                        .iter()
+                                        .any(|m| m["id"] == expected)
+                                {
+                                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                                }
+                                if stall {
+                                    std::future::pending::<()>().await;
+                                }
+                                Ok(format!("data: {done}\n\n"))
+                            }));
+                    return (
+                        [("content-type", "text/event-stream")],
+                        axum::body::Body::from_stream(events),
+                    )
+                        .into_response();
                 }
                 if tool == "form" || tool == "form-lost" {
                     use futures::StreamExt;

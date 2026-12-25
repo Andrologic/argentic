@@ -231,6 +231,9 @@ pub(crate) struct HumanReply {
 
 #[async_trait]
 pub(crate) trait HostPort: Send + Sync + 'static {
+    fn agent_reply_admission(&self) -> Option<&raw_mcp::ToolAdmission> {
+        None
+    }
     fn supports_human_requests(&self) -> bool {
         true
     }

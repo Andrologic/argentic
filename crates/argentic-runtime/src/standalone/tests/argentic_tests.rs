@@ -6794,6 +6794,300 @@ async fn model_review_binds_mcp_delivery_to_the_current_tool_and_policy() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn agent_mcp_text_questions_are_scoped_to_one_read_only_tool_call() {
+    use crate::test_context::mcp::{Peer, REQUIREMENTS};
+    for scenario in [
+        "answers",
+        "unavailable",
+        "default",
+        "unsupported",
+        "abandon",
+        "resume-budget",
+        "timeout",
+        "disconnect",
+        "lost",
+    ] {
+        let person = !matches!(scenario, "unavailable" | "default");
+        let peer = Peer::start().await;
+        peer.set_tools(
+            "first",
+            vec![json!({"name":"ask-day","inputSchema":{"type":"object"}})],
+        );
+        let mut server = Server::start().await;
+        let mut doc = document();
+        doc["projectFormat"] = json!("agsdl-project-1");
+        doc["mcpServers"] = peer.servers();
+        doc["secrets"] = json!({"file":"requirements.json"});
+        let worker = &mut doc["agents"]["worker"];
+        worker["mcpServers"] = json!(["first"]);
+        worker["permissions"] = json!({"preset":"read-only","rules":[
+            {"action":"mcp","match":"first/ask-day","effect":"allow"}
+        ]});
+        if scenario == "timeout" {
+            worker["answerTimeoutMs"] = json!(250);
+        }
+        let mut f = Fixture::new("");
+        f.source = f.workspace.with_file_name("project");
+        std::fs::create_dir(&f.source).unwrap();
+        std::fs::write(f.source.join("agsdl.json"), doc.to_string()).unwrap();
+        std::fs::write(f.source.join("requirements.json"), REQUIREMENTS).unwrap();
+        let mut cfg = config(&server.base_url, None);
+        cfg["personReviewAvailable"] = json!(scenario != "unavailable");
+        let mut host = open(&f, false)
+            .await
+            .with_argentic(serde_json::from_value(cfg).unwrap())
+            .unwrap();
+        if scenario != "default" {
+            host = host.with_agent_mcp_questions(true);
+        }
+        host.context = peer.configure(host.context);
+        if matches!(scenario, "answers" | "resume-budget") {
+            host.context = host
+                .context
+                .with_remote_mcp_tool_budget_ms(std::num::NonZeroU64::new(1000).unwrap());
+        }
+        let run = start(&host).await;
+        let scope = persistence::public030::HumanScope030 {
+            system_start_id: run.receipt.identity.system_start_id.clone(),
+            source: run.capture.source.clone(),
+        };
+        let mut request = server.next().await;
+        assert_eq!(
+            peer.messages.lock().unwrap()[0]["params"]["capabilities"]["elicitation"]["form"]
+                .is_object(),
+            person
+        );
+        if scenario == "abandon" {
+            for args in [json!({"early":true}), json!({"cancel":true})] {
+                request.tool("mcp__first__ask-day", args);
+                request = server.next().await;
+            }
+            let page = host.humans(scope.clone(), None).await.unwrap();
+            assert_eq!(page.requests.len(), 2);
+            assert!(page.requests.iter().all(|q| q.status == "cancelled"));
+            assert!(!peer
+                .messages
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|m| m["id"] == "question-day"));
+            request.tool(
+                "agsdl_submit_result",
+                json!({"results":{"report":{"body":"done"}}}),
+            );
+            completed(&finish(&host, &run).await);
+            close(&host).await;
+            continue;
+        }
+        if scenario == "resume-budget" {
+            request.tool("mcp__first__ask-day", json!({"stall":true}));
+            let question = pending_ask(&host, &scope).await;
+            tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+            host.submit_person(HumanSubmission {
+                answer_id: None,
+                scope: scope.clone(),
+                request_id: question.id,
+                expected_revision: question.revision,
+                answer: api::HumanAnswer030::Question {
+                    answer_json: json!({"action":"decline"}).to_string(),
+                },
+            })
+            .await
+            .unwrap();
+            let error = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                host.engine
+                    .flow030()
+                    .supervisors
+                    .wait(&scope.system_start_id),
+            )
+            .await
+            .unwrap()
+            .unwrap_err();
+            assert_eq!(error.code, "MCP_TERMINATION_UNCERTAIN");
+            assert_eq!(peer.calls().len(), 1);
+            assert_eq!(
+                peer.messages
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|m| m["id"] == "question-day")
+                    .count(),
+                1
+            );
+            host.pool.close().await;
+            continue;
+        }
+        if matches!(scenario, "disconnect" | "lost") {
+            let disconnected = scenario == "disconnect";
+            request.tool("mcp__first__ask-day", json!({"disconnect":disconnected}));
+            if !disconnected {
+                let question = pending_ask(&host, &scope).await;
+                host.submit_person(HumanSubmission {
+                    answer_id: None,
+                    scope: scope.clone(),
+                    request_id: question.id,
+                    expected_revision: question.revision,
+                    answer: api::HumanAnswer030::Question {
+                        answer_json: json!({"action":"accept","content":{"day":"lost"}})
+                            .to_string(),
+                    },
+                })
+                .await
+                .unwrap();
+            }
+            let error = tokio::time::timeout(
+                WAIT_FOR,
+                host.engine
+                    .flow030()
+                    .supervisors
+                    .wait(&scope.system_start_id),
+            )
+            .await
+            .unwrap()
+            .unwrap_err();
+            assert_eq!(error.code, "MCP_TERMINATION_UNCERTAIN");
+            assert_eq!(peer.calls().len(), 1);
+            let deliveries = peer
+                .messages
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|m| m["id"] == "question-day")
+                .count();
+            assert_eq!(deliveries, usize::from(!disconnected));
+            let page = host.humans(scope.clone(), None).await.unwrap();
+            assert_eq!(page.requests.len(), 1);
+            if disconnected {
+                let withdrawn: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM engine_flow030_human_requests WHERE kind='question' AND json_extract(resolution_json,'$.withdrawn')=1 AND delivery='acknowledged'").fetch_one(&host.pool).await.unwrap();
+                assert_eq!(withdrawn, 1);
+            }
+            let question = &page.requests[0];
+            assert_eq!(
+                question.status,
+                if disconnected {
+                    "cancelled"
+                } else {
+                    "uncertain"
+                }
+            );
+            assert!(host
+                .submit_person(HumanSubmission {
+                    answer_id: None,
+                    scope,
+                    request_id: question.id.clone(),
+                    expected_revision: question.revision.clone(),
+                    answer: api::HumanAnswer030::Question {
+                        answer_json: json!({"action":"accept","content":{"day":"late"}})
+                            .to_string()
+                    }
+                })
+                .await
+                .is_err());
+            host.pool.close().await;
+            continue;
+        }
+        let answers = if scenario == "timeout" {
+            vec![json!({"action":"decline"})]
+        } else {
+            vec![
+                json!({"action":"accept","content":{"day":"lundi"}}),
+                json!({"action":"decline"}),
+                json!({"action":"cancel"}),
+            ]
+        };
+        for (i, answer) in answers.iter().enumerate() {
+            let args = match scenario {
+                "unsupported" => json!({"invalid":(["title","pattern","size"][i])}),
+                "answers" if i == 0 => json!({"repeat":true}),
+                _ => json!({}),
+            };
+            request.tool("mcp__first__ask-day", args);
+            if scenario == "answers" {
+                let question = pending_ask(&host, &scope).await;
+                assert!(
+                    matches!(question.content, persistence::public030::HumanContent030::Question {ref question,..} if question == "Quel jour ?")
+                );
+                let submit = |value: &Value| {
+                    host.submit_person(HumanSubmission {
+                        answer_id: None,
+                        scope: scope.clone(),
+                        request_id: question.id.clone(),
+                        expected_revision: question.revision.clone(),
+                        answer: api::HumanAnswer030::Question {
+                            answer_json: value.to_string(),
+                        },
+                    })
+                };
+                for invalid in [
+                    json!({"day":"lundi"}),
+                    json!({"action":"accept","content":{}}),
+                    json!({"action":"accept","content":{"day":"x"}}),
+                    json!({"action":"accept","content":{"day":42}}),
+                    json!({"action":"accept","content":{"day":"lundi","other":true}}),
+                    json!({"action":"decline","content":{"day":"lundi"}}),
+                ] {
+                    assert!(submit(&invalid).await.is_err());
+                }
+                if i == 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+                }
+                submit(answer).await.unwrap();
+            }
+            request = server.next().await;
+            let messages = peer.messages.lock().unwrap();
+            let replies = messages
+                .iter()
+                .filter(|m| m["id"] == "question-day")
+                .collect::<Vec<_>>();
+            assert_eq!(replies.len(), i + 1);
+            if scenario == "answers" && i == 0 {
+                let second = messages
+                    .iter()
+                    .filter(|m| m["id"] == "second-day")
+                    .collect::<Vec<_>>();
+                assert_eq!(second.len(), 1);
+                assert_eq!(second[0]["error"]["code"], -32601);
+            }
+            if person && scenario != "unsupported" {
+                assert_eq!(replies[i]["result"], *answer);
+            } else {
+                assert_eq!(replies[i]["error"]["code"], -32601);
+            }
+        }
+        assert_eq!(peer.calls().len(), answers.len());
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(DISTINCT json_extract(payload_json,'$.nativeCallId'))
+             FROM engine_flow030_human_requests WHERE kind='question' AND delivery='acknowledged'",
+        )
+        .fetch_one(&host.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            count as usize,
+            if person && scenario != "unsupported" {
+                answers.len()
+            } else {
+                0
+            }
+        );
+        if scenario == "timeout" {
+            assert_eq!(
+                host.humans(scope, None).await.unwrap().requests[0].status,
+                "expired"
+            );
+        }
+        request.tool(
+            "agsdl_submit_result",
+            json!({"results":{"report":{"body":"done"}}}),
+        );
+        completed(&finish(&host, &run).await);
+        close(&host).await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn agent_mcp_uses_per_tool_rules_and_joins_after_stop() {
     use crate::test_context::mcp::{Peer, REQUIREMENTS};
     for person in [true, false] {

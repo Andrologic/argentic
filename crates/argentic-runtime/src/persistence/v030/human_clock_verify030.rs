@@ -267,12 +267,15 @@ fn resolution(request: &Request, at: u64, submission: Option<&Submission>) -> Re
     }
     Ok(value)
 }
-fn cancelled_ask(request: &Request, at: u64, marker: &str) -> Result<Value> {
+fn cancelled_request(request: &Request, at: u64, marker: &str) -> Result<Value> {
     require(
-        request.kind == "ask",
-        "Cancellation did not target a native action request",
+        request.kind == "ask" || (marker == "withdrawn" && request.kind == "question"),
+        "Invalid cancellation target",
     )?;
     let mut result = resolution(request, at, None)?;
+    if request.kind == "question" {
+        result["answer"] = json!({"kind":"cancelled"});
+    }
     result["expired"] = json!(false);
     result[marker] = json!(true);
     Ok(result)
@@ -381,18 +384,23 @@ pub(crate) fn validate_projection(
                 "Operator cancellation must belong to newly held agent work",
             )?;
             if request.resolution.is_none() {
-                request.resolution = Some(cancelled_ask(request, now, "operatorCancelled")?);
+                request.resolution = Some(cancelled_request(request, now, "operatorCancelled")?);
             }
         }
     }
-    if event["kind"] == "withdrawAsk" {
+    if event["kind"] == "withdrawAsk" || event["kind"] == "withdrawQuestion" {
         let request = requests
             .iter_mut()
             .find(|r| Some(r.id.as_str()) == event["requestId"].as_str())
             .ok_or_else(|| failure("clock", "Unknown withdrawn action request"))?;
         let work_id = text(event, "workId")?;
         require(
-            request.kind == "ask"
+            (request.kind
+                == if event["kind"] == "withdrawAsk" {
+                    "ask"
+                } else {
+                    "question"
+                })
                 && request.works == [work_id]
                 && works
                     .iter()
@@ -400,7 +408,7 @@ pub(crate) fn validate_projection(
             "Withdrawal must belong to live agent work",
         )?;
         if request.resolution.is_none() {
-            request.resolution = Some(cancelled_ask(request, now, "withdrawn")?);
+            request.resolution = Some(cancelled_request(request, now, "withdrawn")?);
         }
     }
     let mut accepted_current = false;
@@ -482,7 +490,7 @@ pub(crate) fn verify_existing(request: &Request, submissions: &[Submission]) -> 
     for marker in ["operatorCancelled", "withdrawn"] {
         if stored[marker] == true {
             return require(
-                *stored == cancelled_ask(request, at, marker)?,
+                *stored == cancelled_request(request, at, marker)?,
                 "Invalid action cancellation",
             );
         }
