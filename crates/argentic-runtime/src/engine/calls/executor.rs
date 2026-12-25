@@ -457,6 +457,24 @@ fn grant(
         PreparedCall030::Mcp { server, .. } => Some(server.as_str()),
         PreparedCall030::Command { .. } => None,
     };
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    if mcp.is_none() {
+        let workspace = check_workspace(&scope)?;
+        let sandbox = SandboxPolicy::linux_call(
+            capture.source.source_sha256.clone(),
+            &workspace,
+            scope["rootIdentity"].as_str().ok_or_else(flow::refused)?,
+        )
+        .map_err(|message| failure("HOST_CAPABILITY", "call", &message))?;
+        return Ok(CommandGrant {
+            workspace,
+            environment: BTreeMap::from([("PATH".into(), "/usr/bin:/bin".into())]),
+            sandbox,
+        });
+    }
     workspace_grant(data, capture, &scope, mcp, true)
 }
 
@@ -857,17 +875,10 @@ fn start_transport(
         PreparedCall030::Command { command, .. } => {
             let program = Path::new("/bin/sh");
             let args = ["-c".into(), command.clone()];
-            #[cfg(all(test, target_os = "linux"))]
-            let fixture = tests::call_bwrap_fixture(&grant, program, &args);
-            #[cfg(not(all(test, target_os = "linux")))]
-            let fixture = None;
-            let command = match fixture {
-                Some(command) => command,
-                None => grant
-                    .sandbox
-                    .command(program, &args, &grant.workspace, &grant.environment)
-                    .map_err(transport::CallError::transport)?,
-            };
+            let command = grant
+                .sandbox
+                .command(program, &args, &grant.workspace, &grant.environment)
+                .map_err(transport::CallError::transport)?;
             #[cfg(target_os = "linux")]
             let child = match config.private_data_root() {
                 Some(root) => crate::process::ContainedBackgroundProcess::spawn_with_reap_witness(
@@ -1372,57 +1383,6 @@ fn no_human() -> transport::CallError {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // Exercise the real transport and reaper on Linux without enabling Linux
-    // Command Calls in production. The crash fixture runs in its own test binary.
-    #[cfg(target_os = "linux")]
-    pub(super) fn call_bwrap_fixture(
-        grant: &CommandGrant,
-        program: &Path,
-        args: &[String],
-    ) -> Option<tokio::process::Command> {
-        let bwrap = std::env::var_os("ARGENTIC_CALL_STOP_BWRAP")?;
-        let mut command = crate::process::background_tokio_command(bwrap);
-        command
-            .env_clear()
-            .args([
-                "--unshare-user",
-                "--unshare-net",
-                "--unshare-ipc",
-                "--unshare-uts",
-            ])
-            .args(["--ro-bind", "/usr", "/usr", "--ro-bind", "/bin", "/bin"])
-            .args([
-                "--ro-bind",
-                "/lib",
-                "/lib",
-                "--ro-bind-try",
-                "/lib64",
-                "/lib64",
-            ])
-            .args(["--dev", "/dev", "--proc", "/proc", "--bind"])
-            .arg(&grant.workspace)
-            .args([
-                "/workspace",
-                "--chdir",
-                "/workspace",
-                "--setenv",
-                "PATH",
-                "/usr/bin:/bin",
-            ])
-            .args([
-                "/bin/sh",
-                "-c",
-                "printf 'MACRO_SEATBELT_STARTED_V1\n'; exec \"$@\"",
-                "fixture",
-            ])
-            .arg(program)
-            .args(args)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
-        Some(command)
-    }
 
     #[tokio::test]
     async fn remote_handoff_policy_requires_both_current_workspace_grants() {

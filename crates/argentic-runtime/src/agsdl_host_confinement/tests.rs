@@ -211,3 +211,61 @@ async fn startup_attestation_rejects_eof_and_unexpected_output() {
             .is_ok()
     );
 }
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+#[tokio::test]
+#[ignore = "Requires Bubblewrap and Landlock"]
+async fn linux_command_binds_only_the_authorized_directory() {
+    use crate::engine::calls::native::{run_command, Control};
+    use std::fs;
+    crate::api::qualify_linux_command().await.unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("workspace");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("input"), "original").unwrap();
+    let outside = temp.path().join("private");
+    fs::write(&outside, "private").unwrap();
+    std::os::unix::fs::symlink(&outside, root.join("alias")).unwrap();
+    let identity = crate::content_io::admitted::workspace_root_identity(&root)
+        .unwrap()
+        .observation_key()
+        .unwrap();
+    assert!(SandboxPolicy::linux_call("p".into(), &root, "stale").is_err());
+    let policy = SandboxPolicy::linux_call("p".into(), &root, &identity).unwrap();
+    let mut wrong_marker = START_ATTESTATION;
+    assert!(attest_marker(&mut wrong_marker, policy.command_marker())
+        .await
+        .is_err());
+    let env = std::collections::BTreeMap::from([("PATH".into(), "/usr/bin:/bin".into())]);
+    let script = r#"set -e
+        test "$PWD" = /workspace
+        test -z "$HOME"
+        test ! -r alias
+        test ! -r /etc/passwd
+        if echo bad > alias; then exit 10; fi
+        if echo bad > ../outside; then exit 11; fi
+        cat input > output
+        cat output"#;
+    let child = policy
+        .spawn(
+            Path::new("/bin/sh"),
+            &["-c".into(), script.into()],
+            &root,
+            &env,
+        )
+        .unwrap();
+    let control = Control {
+        stop: Default::default(),
+        machine_timeout: Default::default(),
+    };
+    let (receipt, error, _) = run_command(child, &policy, &control, None).await;
+    assert!(error.is_none(), "{error:?}");
+    let receipt = receipt.unwrap();
+    assert_eq!(receipt.exit_code_json, "0", "{receipt:?}");
+    assert_eq!(receipt.stdout, "original");
+    assert_eq!(fs::read_to_string(root.join("output")).unwrap(), "original");
+    assert_eq!(fs::read_to_string(outside).unwrap(), "private");
+}

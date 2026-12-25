@@ -487,6 +487,35 @@ server. `mcp_files()` returns its file paths relative to
 `RetainedSource::resource_root()`. Opening and retaining the project works
 offline with a closed vault.
 
+### Direct command calls on Linux
+
+On Linux ARM64 or x86-64, call
+`argentic_runtime::api::qualify_linux_command().await` before advertising
+native `call.command` in an embedded Engine's Start registry. Omit the
+capability on failure (`HOST_CAPABILITY`). Keep the canonical workspace `root` and
+`rootIdentity` in `callScopeJson`. Capture the approved `workspace` preset,
+`Implement` mode and writable project in `callPermissionsJson`. Both current
+host and project leases must still grant exactly `workspace` at launch.
+Read-only projects, captured write denials and other presets refuse the call.
+A command has no agent permissions or per-step permission overrides.
+The standalone host continues to refuse calls.
+
+Use `HostContext::with_private_data_root` with a separate host-owned directory
+(mode 0700) for durable reap witnesses. The approved workspace is mounted
+directly at `/workspace` by descriptor. Changes persist even on failure or
+Stop. Keep private data outside that tree. The shell runs `/bin/sh -c` with
+`PATH=/usr/bin:/bin`, read-only system executables and libraries, and
+`/dev/null`. It receives no host environment, home, network or extra project
+mount. Use relative workspace paths.
+
+Require system Bubblewrap with `--bind-fd`, `--disable-userns` and user
+namespaces, pidfds, seccomp and Landlock. Build the harness with its Linux
+shell helper. The runtime requires the helper's Landlock startup marker
+before accepting output. A setup failure never retries outside confinement.
+To exercise the real transport before enabling the capability, run
+`cargo test --locked --lib -- linux_command native_commands_normalize --ignored`
+from the runtime crate on the target machine.
+
 ### Local MCP stdio
 
 For MCP in a native embedding, configure Macro's `HostContext` with the same

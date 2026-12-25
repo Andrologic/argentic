@@ -12,12 +12,19 @@ const START_ATTESTATION: &[u8] = b"MACRO_SEATBELT_STARTED_V1\n";
 pub(crate) async fn attest(
     reader: &mut (impl tokio::io::AsyncRead + Unpin),
 ) -> std::io::Result<()> {
+    attest_marker(reader, START_ATTESTATION).await
+}
+
+pub(crate) async fn attest_marker(
+    reader: &mut (impl tokio::io::AsyncRead + Unpin),
+    marker: &[u8],
+) -> std::io::Result<()> {
     use tokio::io::AsyncReadExt;
-    let mut actual = vec![0; START_ATTESTATION.len()];
+    let mut actual = vec![0; marker.len()];
     reader.read_exact(&mut actual).await?;
-    if actual != START_ATTESTATION {
+    if actual != marker {
         return Err(std::io::Error::other(
-            "Seatbelt startup attestation mismatch",
+            "Sandbox startup attestation mismatch",
         ));
     }
     Ok(())
@@ -39,12 +46,65 @@ pub(crate) struct OsCeiling {
 pub(crate) struct SandboxPolicy {
     policy_digest: String,
     profile: String,
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    linux_workspace: Option<std::sync::Arc<std::fs::File>>,
     profile_digest: String,
     #[cfg(target_os = "linux")]
     write_scopes: Vec<PathScope>,
 }
 
 impl SandboxPolicy {
+    // Only the direct call adapter has this exact grant. Never infer it from
+    // arbitrary Seatbelt scopes (which may contain exclusions or intersections).
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    pub(crate) fn linux_call(
+        policy_digest: String,
+        root: &Path,
+        identity: &str,
+    ) -> Result<Self, String> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = std::fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(root)
+            .map_err(|e| e.to_string())?;
+        let observed = crate::content_io::admitted::workspace_root_identity_from_std(
+            &file.metadata().map_err(|e| e.to_string())?,
+        )
+        .observation_key();
+        if policy_digest.is_empty()
+            || observed.as_deref() != Some(identity)
+            || root.parent().is_none()
+        {
+            return Err("Missing policy or changed command workspace".into());
+        }
+        let profile = format!("linux-bwrap-seccomp-landlock-v1:offline:workspace-rw:{identity}");
+        Ok(Self {
+            policy_digest,
+            profile_digest: format!("{:x}", Sha256::digest(profile.as_bytes())),
+            profile,
+            linux_workspace: Some(std::sync::Arc::new(file)),
+            write_scopes: vec![PathScope::Subtree(root.into())],
+        })
+    }
+
+    pub(crate) fn command_marker(&self) -> &'static [u8] {
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ))]
+        if self.linux_workspace.is_some() {
+            return b"Landlock: applied\n";
+        }
+        START_ATTESTATION
+    }
+
     /// Called only by the native policy adapter after evaluating shell admission
     /// and proving these ceilings are <= all agent/capture/current ceilings.
     /// No runtime-library or device-path exemptions are added here.
@@ -84,6 +144,11 @@ impl SandboxPolicy {
             policy_digest,
             profile,
             profile_digest,
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            ))]
+            linux_workspace: None,
             #[cfg(target_os = "linux")]
             write_scopes: ceilings
                 .iter()
@@ -116,6 +181,24 @@ impl SandboxPolicy {
         cwd: &Path,
         env: &std::collections::BTreeMap<String, String>,
     ) -> Result<tokio::process::Command, String> {
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ))]
+        if let Some(workspace) = &self.linux_workspace {
+            if program != Path::new("/bin/sh")
+                || args.len() != 2
+                || args[0] != "-c"
+                || env.len() != 1
+                || env.get("PATH").map(String::as_str) != Some("/usr/bin:/bin")
+                || !matches!(self.write_scopes.as_slice(), [PathScope::Subtree(path)] if path == cwd)
+            {
+                return Err("Unsupported Linux command grant".into());
+            }
+            return argentic_harness::tools::linux_workspace_command(workspace.clone(), &args[1])
+                .map(Into::into)
+                .map_err(|e| e.to_string());
+        }
         if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
             return Err(format!(
                 "Seatbelt backend is not qualified on {}/{}",

@@ -482,8 +482,9 @@ pub(crate) async fn run_command(
     let output_limit = limits.map(|v| v.0);
     let output_error = |error: std::io::Error| CallError::new("OUTPUT_INVALID", error.to_string());
     let stdout_failure_tx = stream_failure_tx.clone();
+    let marker = policy.command_marker();
     let mut stdout = tokio::spawn(async move {
-        let result = match crate::agsdl_host_confinement::attest(&mut out).await {
+        let result = match crate::agsdl_host_confinement::attest_marker(&mut out, marker).await {
             Ok(()) => collect(out, output_limit).await.map_err(output_error),
             Err(error) => Err(CallError::transport(format!(
                 "Sandbox startup not attested: {error}"

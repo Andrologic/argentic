@@ -8,7 +8,7 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-pub(super) mod launcher;
+pub(crate) mod launcher;
 #[cfg(test)]
 mod sandbox_compatibility;
 mod seccomp;

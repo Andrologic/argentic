@@ -840,3 +840,57 @@ pub fn synthetic_codex_observation() -> CodexObservation {
         account_digest: "synthetic-account".into(),
     }
 }
+
+/// Probe the Linux direct command transport before advertising `call.command`.
+/// Runs a fixed read/write check in an empty temporary workspace. This does
+/// not authorize a project or replace the checks performed at each launch.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+pub async fn qualify_linux_command() -> Result<()> {
+    use crate::{
+        agsdl_host_confinement::SandboxPolicy,
+        engine::calls::native::{run_command, Control},
+    };
+    let unavailable = || {
+        failure(
+            "HOST_CAPABILITY",
+            "call.command",
+            "Linux command sandbox unavailable",
+        )
+    };
+    let temp = tempfile::tempdir().map_err(|_| unavailable())?;
+    let root = temp.path().canonicalize().map_err(|_| unavailable())?;
+    let identity = crate::content_io::admitted::workspace_root_identity(&root)
+        .map_err(|_| unavailable())?
+        .observation_key()
+        .ok_or_else(unavailable)?;
+    let policy =
+        SandboxPolicy::linux_call("probe".into(), &root, &identity).map_err(|_| unavailable())?;
+    let child = policy
+        .spawn(
+            std::path::Path::new("/bin/sh"),
+            &["-c".into(), "printf ok > probe && cat probe".into()],
+            &root,
+            &std::collections::BTreeMap::from([("PATH".into(), "/usr/bin:/bin".into())]),
+        )
+        .map_err(|_| unavailable())?;
+    let control = Control {
+        stop: Default::default(),
+        machine_timeout: Default::default(),
+    };
+    let (receipt, error, _) = run_command(
+        child,
+        &policy,
+        &control,
+        Some((1024, std::time::Duration::from_secs(5))),
+    )
+    .await;
+    if error.is_some()
+        || !receipt.is_some_and(|r| r.complete && r.exit_code_json == "0" && r.stdout == "ok")
+    {
+        return Err(unavailable());
+    }
+    Ok(())
+}
