@@ -1954,6 +1954,15 @@ async fn agent_question_with_reserved_but_unsent_answer_needs_withdrawal_proof()
         }
     );
     withdrawn.unwrap();
+    // A second cleanup after the first commit must not need a new clock job.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        f.broker
+            .withdraw_request(&f.host, &work, &ticket.id, "question"),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     let result = replay().await;
     assert!(result.is_ok(), "{result:?}");
     assert!(f.broker.take_resolution(&f.host, &ticket.id).await.is_err());

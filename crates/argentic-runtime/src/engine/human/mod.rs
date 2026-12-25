@@ -921,6 +921,32 @@ impl HumanBroker030 {
             )?;
             let delivery = row.try_get::<&str, _>("delivery")?;
             let resolved = row.try_get::<Option<&str>, _>("resolution_json")?.is_some();
+            // The receive future may have been dropped after committing the
+            // withdrawal but before pumping it. Finish the same ticket once.
+            if kind == "question" && delivery == "reserved" {
+                let pending: Option<bool> = sqlx::query_scalar(
+                    "SELECT output_json IS NULL FROM engine_flow030_clock_events
+                     WHERE system_id=? AND invocation_id=?
+                       AND json_extract(ticket_json ->> '$.eventJson', '$.event.kind')='withdrawQuestion'
+                       AND json_extract(ticket_json ->> '$.eventJson', '$.event.requestId')=?
+                       AND json_extract(ticket_json ->> '$.eventJson', '$.event.workId')=?",
+                )
+                .bind(&self.identity.system_start_id)
+                .bind(&self.identity.flow_invocation_id)
+                .bind(request_id)
+                .bind(work.work_id())
+                .fetch_optional(&mut *tx)
+                .await?;
+                if let Some(pending) = pending {
+                    tx.commit().await?;
+                    drop(_gate);
+                    drop(connection);
+                    if pending {
+                        self.pump(host, &cancel).await?;
+                    }
+                    return Ok(());
+                }
+            }
             if kind == "question" && resolved && delivery != "acknowledged" {
                 // A decision won the race with withdrawal. Never report delivery
                 // or allow a retry. The journal binds the failure to this work.
