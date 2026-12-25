@@ -3888,3 +3888,9 @@ async fn linux_command_stop_and_deadline_join_detached_children() {
         }
     }
 }
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+mod linux_exact;

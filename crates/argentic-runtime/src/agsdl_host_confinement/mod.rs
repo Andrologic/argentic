@@ -51,6 +51,11 @@ pub(crate) struct SandboxPolicy {
         any(target_arch = "aarch64", target_arch = "x86_64")
     ))]
     linux_workspace: Option<std::sync::Arc<std::fs::File>>,
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    exact_command: Option<String>,
     profile_digest: String,
     #[cfg(target_os = "linux")]
     write_scopes: Vec<PathScope>,
@@ -67,6 +72,7 @@ impl SandboxPolicy {
         policy_digest: String,
         root: &Path,
         identity: &str,
+        exact_command: Option<&str>,
     ) -> Result<Self, String> {
         use std::os::unix::fs::OpenOptionsExt;
         let file = std::fs::File::options()
@@ -84,11 +90,14 @@ impl SandboxPolicy {
         {
             return Err("Missing policy or changed command workspace".into());
         }
-        let profile = format!("linux-bwrap-seccomp-landlock-v1:offline:workspace-rw:{identity}");
+        let mode = if exact_command.is_some() { "ro" } else { "rw" };
+        let profile =
+            format!("linux-bwrap-seccomp-landlock-v1:offline:workspace-{mode}:{identity}");
         Ok(Self {
             policy_digest,
             profile_digest: format!("{:x}", Sha256::digest(profile.as_bytes())),
             profile,
+            exact_command: exact_command.map(str::to_owned),
             linux_workspace: Some(std::sync::Arc::new(file)),
             write_scopes: vec![PathScope::Subtree(root.into())],
         })
@@ -149,6 +158,11 @@ impl SandboxPolicy {
                 any(target_arch = "aarch64", target_arch = "x86_64")
             ))]
             linux_workspace: None,
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            ))]
+            exact_command: None,
             #[cfg(target_os = "linux")]
             write_scopes: ceilings
                 .iter()
@@ -189,15 +203,23 @@ impl SandboxPolicy {
             if program != Path::new("/bin/sh")
                 || args.len() != 2
                 || args[0] != "-c"
+                || self
+                    .exact_command
+                    .as_ref()
+                    .is_some_and(|approved| approved != &args[1])
                 || env.len() != 1
                 || env.get("PATH").map(String::as_str) != Some("/usr/bin:/bin")
                 || !matches!(self.write_scopes.as_slice(), [PathScope::Subtree(path)] if path == cwd)
             {
                 return Err("Unsupported Linux command grant".into());
             }
-            return argentic_harness::tools::linux_workspace_command(workspace.clone(), &args[1])
-                .map(Into::into)
-                .map_err(|e| e.to_string());
+            return argentic_harness::tools::linux_workspace_command(
+                workspace.clone(),
+                &args[1],
+                self.exact_command.is_some(),
+            )
+            .map(Into::into)
+            .map_err(|e| e.to_string());
         }
         if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
             return Err(format!(

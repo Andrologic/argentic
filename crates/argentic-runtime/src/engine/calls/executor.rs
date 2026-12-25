@@ -25,6 +25,12 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+pub(crate) mod linux_command;
+
 pub(crate) struct CallExecutor030 {
     pub config: HostContext,
     pub pool: SqlitePool,
@@ -112,8 +118,13 @@ impl HostExecutor030 for CallExecutor030 {
                         // Keep approved configuration leases until the synchronous spawn.
                         let project_id = &inspection.capture.source.owner.project_id;
                         let (global, project) = lock_call_policy(&config, project_id).await?;
-                        let grant = require_current_call_policy(&global, &project)
-                            .and_then(|()| grant(config.root(), &inspection.capture, &prepared));
+                        let grant = grant(
+                            config.root(),
+                            &inspection.capture,
+                            &prepared,
+                            &global,
+                            &project,
+                        );
                         #[cfg(test)]
                         host.flow030()
                             .operator_test_yield("call.before_launch")
@@ -373,8 +384,20 @@ pub(crate) fn qualify_restart(
     capture: &StartCapture030,
     policy: &(HostPolicyLease, ProjectPolicyLease),
 ) -> Result<()> {
-    require_current_call_policy(&policy.0, &policy.1)?;
-    check_workspace(&captured_call_scope(capture)?)?;
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    let restricted = linux_command::qualify(capture, &policy.0, &policy.1)?;
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )))]
+    let restricted = false;
+    if !restricted {
+        require_current_call_policy(&policy.0, &policy.1)?;
+        check_workspace(&captured_call_scope(capture)?)?;
+    }
     let document = argentic_core::durable_json::value(&capture.authored_source)?;
     let registry = argentic_core::durable_json::value(&capture.registry_json)?;
     let capabilities = registry["hostCapabilities"]
@@ -401,6 +424,10 @@ pub(crate) fn qualify_restart(
         }
         let call = argentic_core::durable_json::value(&step.declaration_json)?;
         let required = if let Some(server) = call["mcp"]["server"].as_str() {
+            if restricted {
+                require_current_call_policy(&policy.0, &policy.1)?;
+                check_workspace(&captured_call_scope(capture)?)?;
+            }
             let declaration = &document["mcpServers"][server];
             if let Some(url) = declaration["url"].as_str() {
                 if config.mcp_http().is_none() || http::endpoint(url).is_err() {
@@ -451,30 +478,22 @@ fn grant(
     data: &Path,
     capture: &StartCapture030,
     prepared: &PreparedCall030,
+    global: &HostPolicyLease,
+    project: &ProjectPolicyLease,
 ) -> Result<CommandGrant> {
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    if let PreparedCall030::Command { command, .. } = prepared {
+        return linux_command::grant(capture, command, global, project);
+    }
+    require_current_call_policy(global, project)?;
     let scope = captured_call_scope(capture)?;
     let mcp = match prepared {
         PreparedCall030::Mcp { server, .. } => Some(server.as_str()),
         PreparedCall030::Command { .. } => None,
     };
-    #[cfg(all(
-        target_os = "linux",
-        any(target_arch = "aarch64", target_arch = "x86_64")
-    ))]
-    if mcp.is_none() {
-        let workspace = check_workspace(&scope)?;
-        let sandbox = SandboxPolicy::linux_call(
-            capture.source.source_sha256.clone(),
-            &workspace,
-            scope["rootIdentity"].as_str().ok_or_else(flow::refused)?,
-        )
-        .map_err(|message| failure("HOST_CAPABILITY", "call", &message))?;
-        return Ok(CommandGrant {
-            workspace,
-            environment: BTreeMap::from([("PATH".into(), "/usr/bin:/bin".into())]),
-            sandbox,
-        });
-    }
     workspace_grant(data, capture, &scope, mcp, true)
 }
 

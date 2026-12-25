@@ -492,13 +492,46 @@ offline with a closed vault.
 On Linux ARM64 or x86-64, call
 `argentic_runtime::api::qualify_linux_command().await` before advertising
 native `call.command` in an embedded Engine's Start registry. Omit the
-capability on failure (`HOST_CAPABILITY`). Keep the canonical workspace `root` and
-`rootIdentity` in `callScopeJson`. Capture the approved `workspace` preset,
-`Implement` mode and writable project in `callPermissionsJson`. Both current
-host and project leases must still grant exactly `workspace` at launch.
-Read-only projects, captured write denials and other presets refuse the call.
-A command has no agent permissions or per-step permission overrides.
+capability on failure (`HOST_CAPABILITY`). In `callScopeJson`, keep the
+source owner's `projectId`, canonical workspace `root` and `rootIdentity`.
 The standalone host continues to refuse calls.
+
+#### Exact read-only approval for an embedded host
+
+1. Keep the existing host and project ceilings. The supported plain presets
+   are `read-only` and `workspace`. Leave `callPermissionsJson` and all agent
+   policies unchanged. Custom ceilings are refused because a whole-workspace
+   mount cannot enforce their individual file rules.
+2. In the **private** Start capture add `"linuxReadOnlyCommands":["cat report"]`
+   alongside `callPermissionsJson`. Supply only scripts explicitly approved for
+   this project and source. Never derive approval from the document itself.
+3. In the host's `PolicySource`, return both `HostPolicyLease` and
+   `ProjectPolicyLease` with `.with_read_only_commands(vec!["cat report".into()])`
+   using the respective live approval lists. Keep their real locks in the
+   lease guards. An empty list revokes all commands. Comparison uses the entire
+   decoded string, including whitespace. There is no glob or prefix matching.
+4. Before committing Start, use
+   `api::qualify_linux_command_start(&capture, &host_lease, &project_lease)?`.
+   Hold the leases through commit and release them before attaching the run.
+   Attachment and recovery check all instantiated commands. Dispatch checks
+   the prepared command under fresh leases held until spawn.
+
+Any one of the three lists selects this mode. A missing list or missing
+entry fails qualification with `PERMISSION`, even if both live presets are
+`workspace`. Revocation at dispatch produces the standard `CALL_FAILED`
+startup result without starting the transport.
+Bubblewrap mounts the workspace read-only and Landlock denies writes.
+The approval covers the exact shell script, including its subprocesses,
+without pinning the contents of workspace files. It grants no agent or MCP
+access. A mixed plan still needs separate authorization for MCP.
+
+#### Existing writable workspace approval
+
+When all three lists are absent, the captured and both live presets must
+be `workspace`, with captured `Implement` mode and a writable project.
+Captured write denials refuse the call.
+
+#### Process isolation
 
 Use `HostContext::with_private_data_root` with a separate host-owned directory
 (mode 0700) for durable reap witnesses. The approved workspace is mounted
@@ -508,12 +541,12 @@ Stop. Keep private data outside that tree. The shell runs `/bin/sh -c` with
 `/dev/null`. It receives no host environment, home, network or extra project
 mount. Use relative workspace paths.
 
-Require system Bubblewrap with `--bind-fd`, `--disable-userns` and user
+Require system Bubblewrap with `--bind-fd`, `--ro-bind-fd`, `--disable-userns` and user
 namespaces, pidfds, seccomp and Landlock. Build the harness with its Linux
 shell helper. The runtime requires the helper's Landlock startup marker
 before accepting output. A setup failure never retries outside confinement.
 To exercise the real transport before enabling the capability, run
-`cargo test --locked --lib -- linux_command native_commands_normalize --ignored`
+`cargo test --locked --lib -- linux_command native_commands_normalize exact_command --include-ignored`
 from the runtime crate on the target machine.
 
 ### Local MCP stdio

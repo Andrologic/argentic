@@ -563,7 +563,11 @@ pub(in crate::tools::shell) fn launch<Guard>(
 /// Build a one-shot, offline /bin/sh call for an already authorized workspace.
 /// The runtime owns the process tree and must consume the Landlock startup
 /// marker before accepting output. No host paths are resolved from user text.
-pub fn linux_workspace_command(workspace: Arc<File>, script: &str) -> io::Result<Command> {
+pub fn linux_workspace_command(
+    workspace: Arc<File>,
+    script: &str,
+    read_only: bool,
+) -> io::Result<Command> {
     let helper = RELAY.ok_or_else(|| io::Error::other("Missing Linux Landlock helper"))?;
     let mut relay = tempfile::tempfile()?;
     relay.write_all(helper)?;
@@ -593,7 +597,16 @@ pub fn linux_workspace_command(workspace: Arc<File>, script: &str) -> io::Result
         child.args(["--ro-bind-try", path, path]);
     }
     child
-        .args(["--dev-bind", "/dev/null", "/dev/null", "--bind-fd"])
+        .args([
+            "--dev-bind",
+            "/dev/null",
+            "/dev/null",
+            if read_only {
+                "--ro-bind-fd"
+            } else {
+                "--bind-fd"
+            },
+        ])
         .arg(workspace.as_raw_fd().to_string())
         .arg("/workspace")
         .args(["--perms", "0555", "--file"])
@@ -618,7 +631,11 @@ pub fn linux_workspace_command(workspace: Arc<File>, script: &str) -> io::Result
     child.args([
         "--read-only",
         "/dev/null",
-        "--writable",
+        if read_only {
+            "--read-only"
+        } else {
+            "--writable"
+        },
         "/workspace",
         "--",
         "/bin/sh",

@@ -378,6 +378,23 @@ impl Fixture {
         let permissions = permissions.to_string();
         let capture = StartCapture030 { identity:identity.clone(), source:serde_json::from_value(source.clone()).unwrap(), versions:serde_json::from_value(serde_json::to_value(&plan.versions).unwrap()).unwrap(),
             authored_source:authored, compiled_plan_json:plan_json, registry_json:registry.to_string(), private_capture_json:json!({"format":"macro-native-flow-capture/030","callPermissionsJson":permissions,"callScopeJson":scope.to_string()}).to_string() };
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ))]
+        let capture = if let Some(commands) = fixture.get("linuxReadOnlyCommands") {
+            let mut capture = capture;
+            let mut private: Value = serde_json::from_str(&capture.private_capture_json).unwrap();
+            private["linuxReadOnlyCommands"] = commands.clone();
+            private["callPermissionsJson"] = json!(json!({
+                "agsdlHostPermissions":"read-only", "mode":"Plan", "readOnly":true
+            })
+            .to_string());
+            capture.private_capture_json = private.to_string();
+            capture
+        } else {
+            capture
+        };
         let pool = if memory {
             crate::sqlite::memory().await.unwrap()
         } else {

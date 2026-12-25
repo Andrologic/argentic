@@ -233,8 +233,8 @@ async fn linux_command_binds_only_the_authorized_directory() {
         .unwrap()
         .observation_key()
         .unwrap();
-    assert!(SandboxPolicy::linux_call("p".into(), &root, "stale").is_err());
-    let policy = SandboxPolicy::linux_call("p".into(), &root, &identity).unwrap();
+    assert!(SandboxPolicy::linux_call("p".into(), &root, "stale", None).is_err());
+    let policy = SandboxPolicy::linux_call("p".into(), &root, &identity, None).unwrap();
     let mut wrong_marker = START_ATTESTATION;
     assert!(attest_marker(&mut wrong_marker, policy.command_marker())
         .await

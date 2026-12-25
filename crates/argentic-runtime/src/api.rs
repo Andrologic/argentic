@@ -700,6 +700,12 @@ impl StartSession<'_> {
             ));
         }
         self.lease.ensure_live()?;
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ))]
+        crate::engine::calls::executor::linux_command::check_start(&context, &inspected.capture)
+            .await?;
         let executors = self.engine.prepare_executors030(
             pool,
             &context,
@@ -841,6 +847,22 @@ pub fn synthetic_codex_observation() -> CodexObservation {
     }
 }
 
+/// Check every instantiated Linux command against a trusted prospective
+/// Start capture and both locked policy projections before committing Start.
+/// The embedding supplies leases for the capture's project and keeps their
+/// guards through commit. This does not qualify MCP or probe the sandbox.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+pub fn qualify_linux_command_start(
+    capture: &StartCapture030,
+    host: &crate::host::HostPolicyLease,
+    project: &crate::host::ProjectPolicyLease,
+) -> Result<()> {
+    crate::engine::calls::executor::linux_command::qualify(capture, host, project).map(|_| ())
+}
+
 /// Probe the Linux direct command transport before advertising `call.command`.
 /// Runs a fixed read/write check in an empty temporary workspace. This does
 /// not authorize a project or replace the checks performed at each launch.
@@ -866,31 +888,41 @@ pub async fn qualify_linux_command() -> Result<()> {
         .map_err(|_| unavailable())?
         .observation_key()
         .ok_or_else(unavailable)?;
-    let policy =
-        SandboxPolicy::linux_call("probe".into(), &root, &identity).map_err(|_| unavailable())?;
-    let child = policy
-        .spawn(
-            std::path::Path::new("/bin/sh"),
-            &["-c".into(), "printf ok > probe && cat probe".into()],
+    for (script, read_only) in [
+        ("printf ok > probe && cat probe", false),
+        ("if touch unexpected; then exit 1; fi; cat probe", true),
+    ] {
+        let policy = SandboxPolicy::linux_call(
+            "probe".into(),
             &root,
-            &std::collections::BTreeMap::from([("PATH".into(), "/usr/bin:/bin".into())]),
+            &identity,
+            read_only.then_some(script),
         )
         .map_err(|_| unavailable())?;
-    let control = Control {
-        stop: Default::default(),
-        machine_timeout: Default::default(),
-    };
-    let (receipt, error, _) = run_command(
-        child,
-        &policy,
-        &control,
-        Some((1024, std::time::Duration::from_secs(5))),
-    )
-    .await;
-    if error.is_some()
-        || !receipt.is_some_and(|r| r.complete && r.exit_code_json == "0" && r.stdout == "ok")
-    {
-        return Err(unavailable());
+        let child = policy
+            .spawn(
+                std::path::Path::new("/bin/sh"),
+                &["-c".into(), script.into()],
+                &root,
+                &std::collections::BTreeMap::from([("PATH".into(), "/usr/bin:/bin".into())]),
+            )
+            .map_err(|_| unavailable())?;
+        let control = Control {
+            stop: Default::default(),
+            machine_timeout: Default::default(),
+        };
+        let (receipt, error, _) = run_command(
+            child,
+            &policy,
+            &control,
+            Some((1024, std::time::Duration::from_secs(5))),
+        )
+        .await;
+        if error.is_some()
+            || !receipt.is_some_and(|r| r.complete && r.exit_code_json == "0" && r.stdout == "ok")
+        {
+            return Err(unavailable());
+        }
     }
     Ok(())
 }
