@@ -240,42 +240,63 @@ fn peer(f: &Fixture, kind: CliHarness030) -> CliConfig030 {
 }
 
 #[tokio::test]
-async fn mixed_cli_workflow_routes_instances_tools_and_verified_results() {
+async fn mixed_cli_and_codex_workflow_routes_instances_tools_and_verified_results() {
     let mut doc = workflow(ClaudeCode);
     let mut writer = workflow(OpenCode)["agents"]["worker"].clone();
     writer["permissions"] = json!({"preset":"workspace","reviewer":"person",
         "rules":[forbid_shell(),{"action":"write","effect":"ask","match":"memo.txt"}]});
     doc["agents"]["writer"] = writer;
+    doc["agents"]["auditor"] = json!({"harness":"codex","permissions":"read-only"});
     doc["agents"]["worker"]["permissions"] = json!({"preset":"read-only","rules":[{"action":"read","effect":"deny","match":"private.txt"}]});
     doc["flow"]["entry"] = json!("write");
     let steps = &mut doc["flow"]["steps"];
     steps["write"] = json!({"type":"agent","agent":"writer","prompt":"Write memo","next":"read"});
     steps["read"]["instance"] = json!("shared");
-    steps["read"]["next"] = json!("resume");
+    steps["read"]["next"] = json!("audit");
+    steps["audit"] =
+        json!({"type":"agent","agent":"auditor","prompt":"Check the memo","next":"resume"});
     steps["resume"] = json!({"type":"agent","agent":"worker","instance":"shared","prompt":"Continue instance","next":"fresh"});
     steps["fresh"] = json!({"type":"agent","agent":"worker","instance":"new","prompt":"Fresh instance","next":[]});
     let f = Fixture::new(&doc.to_string());
     std::fs::write(f.workspace.join("private.txt"), "restricted").unwrap();
+    // Keep Codex's native work admission, substituting only its observation and
+    // model turn. The two CLI adapters still launch their process peers.
+    let runs = Arc::new(Mutex::new(Vec::new()));
+    let mut registry = crate::harness::HarnessRegistry030::default();
+    registry
+        .register(Arc::new(RoutingAdapter {
+            id: "codex",
+            adapter_id: api::CODEX_ADAPTER,
+            module: api::codex_module().into_string(),
+            runs: runs.clone(),
+        }))
+        .unwrap();
     let host = f
         .open()
         .await
         .unwrap()
+        .with_harnesses(registry)
         .with_cli(ClaudeCode, peer(&f, ClaudeCode))
         .unwrap()
         .with_cli(OpenCode, peer(&f, OpenCode))
         .unwrap();
-    let partial = BTreeSet::from(["claude-code".to_owned()]);
+    let mut allowed = BTreeSet::from(["claude-code".to_owned(), "codex".to_owned()]);
     let refusal = host
-        .preflight_with_harnesses(entry().as_ref(), &partial)
+        .preflight_with_harnesses(entry().as_ref(), &allowed)
         .await
         .unwrap_err()
         .into_failure();
     assert_eq!(refusal.code, "HARNESS_OPT_IN_REQUIRED");
+    assert!(refusal.message.contains("opencode"));
+    allowed.insert("opencode".to_owned());
     let approval = host
         .engine
         .flow030()
         .install_operator_test_hook("argentic.approval.open");
-    let run = start_cli(&host, &[ClaudeCode, OpenCode]).await;
+    let run = host
+        .start_with_harnesses("start".into(), entry(), &allowed)
+        .await
+        .unwrap();
     let scope = persistence::public030::HumanScope030 {
         system_start_id: run.receipt.identity.system_start_id.clone(),
         source: run.capture.source.clone(),
@@ -304,16 +325,23 @@ async fn mixed_cli_workflow_routes_instances_tools_and_verified_results() {
         std::fs::read_to_string(f.workspace.join("memo.txt")).unwrap(),
         "handoff text"
     );
-    assert_eq!(state["activations"].as_array().unwrap().len(), 4);
+    assert_eq!(*runs.lock().unwrap(), [("codex".into(), "auditor".into())]);
+    assert_eq!(state["activations"].as_array().unwrap().len(), 5);
+    close(&host).await;
+    // Accepted CLI turns remain readable without registering the profiles again.
+    let host = f.open().await.unwrap();
     for activation in state["activations"].as_array().unwrap() {
         let response = host
             .read_argentic_response(
                 &run.receipt.identity.system_start_id,
                 activation["id"].as_str().unwrap(),
             )
-            .await
-            .unwrap()
-            .unwrap();
+            .await;
+        if activation["agent"] == "auditor" {
+            assert_eq!(response.unwrap_err().code, "CORRELATION");
+            continue;
+        }
+        let response = response.unwrap().unwrap();
         assert_eq!(response.text.as_deref(), Some("Ready."));
         assert_eq!(
             response.results["report"].as_str(),
