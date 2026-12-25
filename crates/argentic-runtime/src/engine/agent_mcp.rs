@@ -94,7 +94,46 @@ struct Bridge {
     upstreams: BTreeMap<String, Upstream>,
 }
 
+// Scoped to one upstream of one agent attempt. JSON encoding distinguishes
+// a numeric request ID from a string with the same spelling.
+#[derive(Default)]
+struct ActiveCalls(std::sync::Mutex<BTreeMap<String, CancellationToken>>);
+
+struct CallRegistration<'a> {
+    calls: &'a ActiveCalls,
+    key: String,
+}
+
+impl ActiveCalls {
+    fn register(&self, id: &Value, stop: CancellationToken) -> Option<CallRegistration<'_>> {
+        let key = id.to_string();
+        let mut calls = self.0.lock().unwrap();
+        if calls.contains_key(&key) {
+            return None;
+        }
+        calls.insert(key.clone(), stop);
+        Some(CallRegistration { calls: self, key })
+    }
+
+    fn cancel(&self, id: &Value) {
+        if !(id.is_string() || id.is_number()) {
+            return;
+        }
+        let stop = self.0.lock().unwrap().get(&id.to_string()).cloned();
+        if let Some(stop) = stop {
+            stop.cancel();
+        }
+    }
+}
+
+impl Drop for CallRegistration<'_> {
+    fn drop(&mut self) {
+        self.calls.0.lock().unwrap().remove(&self.key);
+    }
+}
+
 struct Upstream {
+    active: ActiveCalls,
     session: Mutex<UpstreamSession>,
     tools: ToolCatalogue,
     identity: CallIdentity,
@@ -673,6 +712,7 @@ impl Upstream {
             native_call_id: uuid::Uuid::new_v4().to_string(),
         };
         Self {
+            active: ActiveCalls::default(),
             session: Mutex::new(UpstreamSession {
                 wire: Some(session),
                 cleanup: None,
@@ -1500,6 +1540,10 @@ async fn handle(
         return StatusCode::BAD_REQUEST.into_response();
     }
     let method = message["method"].as_str().unwrap_or("");
+    if method == "notifications/cancelled" && message.get("id").is_none() {
+        upstream.active.cancel(&message["params"]["requestId"]);
+        return StatusCode::ACCEPTED.into_response();
+    }
     let Some(id) = message
         .get("id")
         .filter(|id| id.is_number() || id.is_string())
@@ -1531,11 +1575,15 @@ async fn handle(
             let reply = if state.questions {
                 let mut control = state.control();
                 control.stop = state.stop.child_token();
+                let Some(_registration) = upstream.active.register(id, control.stop.clone()) else {
+                    return Json(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32600,"message":"Duplicate active request ID"}})).into_response();
+                };
                 let _cancel_on_disconnect = control.stop.clone().drop_guard();
                 let params = message["params"].clone();
+                let owner = state.clone();
                 tokio::spawn(async move {
-                    let upstream = state.upstreams.get(&server)?;
-                    state
+                    let upstream = owner.upstreams.get(&server)?;
+                    owner
                         .call(upstream, &server, &params, None, None, control)
                         .await
                 })
@@ -1662,6 +1710,29 @@ mod tests {
         permissions::RequestedPermissions,
     };
     use tokio::sync::RwLock;
+
+    #[test]
+    fn codex_cancellation_is_scoped_to_the_active_upstream_and_typed_id() {
+        let first = ActiveCalls::default();
+        let other = ActiveCalls::default();
+        let parent = CancellationToken::new();
+        let call = parent.child_token();
+        let sibling = parent.child_token();
+        let registration = first.register(&json!(7), call.clone()).unwrap();
+        let _sibling = first.register(&json!("7"), sibling.clone()).unwrap();
+        assert!(first.register(&json!(7), parent.child_token()).is_none());
+        other.cancel(&json!(7));
+        assert!(!call.is_cancelled());
+        first.cancel(&json!(7));
+        assert!(call.is_cancelled());
+        assert!(!sibling.is_cancelled());
+        assert!(!parent.is_cancelled());
+        drop(registration);
+        first.cancel(&json!(7));
+        let next = parent.child_token();
+        let _next = first.register(&json!(7), next.clone()).unwrap();
+        assert!(!next.is_cancelled());
+    }
 
     #[test]
     fn sandbox_failure_excludes_host_diagnostics() {

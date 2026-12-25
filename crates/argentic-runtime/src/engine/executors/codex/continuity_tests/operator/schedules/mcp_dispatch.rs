@@ -536,6 +536,80 @@ async fn codex_mcp_checks_project_revocation_between_calls() {
     assert_eq!(peer.calls(), first);
 }
 
+#[tokio::test]
+async fn codex_cancels_an_open_mcp_question_without_closing_the_post() {
+    use crate::test_context::mcp::Peer as HttpPeer;
+    let peer = HttpPeer::start().await;
+    peer.set_tools(
+        "first",
+        vec![json!({"name":"ask-day","inputSchema":{"type":"object"}})],
+    );
+    let project = tempfile::tempdir().unwrap();
+    let document = json!({
+        "projectFormat":"agsdl-project-1","contract":"agsdl-0.4.0","id":"agent-mcp-cancel",
+        "mcpServers":{"first":peer.servers()["first"]},"secrets":{"file":"requirements.json"},
+        "agents":{"worker":{"harness":"codex","permissions":{"preset":"read-only","rules":[
+            {"action":"mcp","match":"first/ask-day","effect":"allow"}
+        ]},"mcpServers":["first"]}},
+        "flow":{"entry":"work","steps":{"work":{"type":"agent","agent":"worker"}}}
+    });
+    std::fs::write(project.path().join("agsdl.json"), document.to_string()).unwrap();
+    std::fs::write(
+        project.path().join("requirements.json"),
+        r#"{"first":["FIRST_TOKEN"]}"#,
+    )
+    .unwrap();
+    let mut f = Fixture::from_project(project.path()).await;
+    f.config = peer.configure(f.config).with_agent_mcp_questions(true);
+    f.policy.workspace().await;
+    let trace = f._temp.path().join("mcp.jsonl");
+    let mut scripted = envelope(json!({"results":{}}));
+    scripted["_mcp"] = json!({"first":{"tools":["ask-day"],"calls":{},"cancelQuestion":true}});
+    scripted["_waitForSteer"] = json!(true);
+    std::fs::write(
+        trace.with_extension("jsonl.script"),
+        json!([scripted]).to_string(),
+    )
+    .unwrap();
+    let tasks = StreamTasks::default();
+    let agent = executor(&f, &trace, None).with_approvals(Arc::new(AcknowledgeAfterExpiry));
+    start(&f, &tasks, Arc::new(agent)).await;
+    let is_open = async || {
+        sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM engine_flow030_human_requests WHERE kind='question' AND resolution_json IS NULL)").fetch_one(&f.pool).await.unwrap()
+    };
+    operator_wait(async || is_open().await.then_some(())).await;
+    std::fs::write(trace.with_extension("jsonl.cancel"), "").unwrap();
+    operator_wait(async || {
+        trace
+            .with_extension("jsonl.wrong-id")
+            .exists()
+            .then_some(())
+    })
+    .await;
+    assert!(is_open().await);
+    std::fs::write(trace.with_extension("jsonl.matched"), "").unwrap();
+    let error = tokio::time::timeout(
+        WAIT,
+        f.host
+            .flow030()
+            .supervisors
+            .wait(&f.identity.system_start_id),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(error.code, "MCP_TERMINATION_UNCERTAIN");
+    let withdrawn:bool=sqlx::query_scalar("SELECT json_extract(resolution_json,'$.withdrawn') FROM engine_flow030_human_requests WHERE kind='question'").fetch_one(&f.pool).await.unwrap();
+    assert!(withdrawn);
+    assert_eq!(peer.calls().len(), 1);
+    assert!(!peer
+        .messages
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|m| m["id"] == "question-day"));
+}
+
 async fn budget_interrupts_turn(ask: bool) {
     use crate::test_context::mcp::Peer as HttpPeer;
 

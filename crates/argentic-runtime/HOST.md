@@ -836,6 +836,13 @@ agent continues. Do not retry the tool or resend an answer
 after uncertain delivery. Discovery and unrelated server streams cannot
 open agent questions.
 
+With agent questions enabled, Codex can cancel an active tool call on
+the same bridge endpoint using `notifications/cancelled` with the original
+`params.requestId` (including its JSON type). The original HTTP request
+may remain open. Cancellation withdraws the question without answering it.
+If remote termination cannot be confirmed, the normal
+`MCP_TERMINATION_UNCERTAIN` safeguard still stops the turn.
+
 Direct-call forms use JSON Schema 2020-12, the MCP default. The host rejects
 other declared dialects when opening the question. The form schema must
 describe a flat object with supported primitive fields and optional

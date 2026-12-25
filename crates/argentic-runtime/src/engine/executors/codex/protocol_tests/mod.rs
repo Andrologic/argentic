@@ -217,6 +217,26 @@ for line in sys.stdin:
       return json.load(urllib.request.urlopen(req, timeout=12))['result']
      assert rpc('initialize', {'protocolVersion':'2025-03-26'})['protocolVersion']=='2025-03-26'
      assert [tool['name'] for tool in rpc('tools/list', {})['tools']]==checks['tools']
+     if checks.get('cancelQuestion'):
+      # Keep the original POST open throughout cancellation. The control
+      # notification travels on another connection to the same bridge.
+      import urllib.parse
+      url=urllib.parse.urlsplit(config['url'])
+      headers={'Authorization':'Bearer '+os.environ[config['bearer_token_env_var']],'Content-Type':'application/json'}
+      call=http.client.HTTPConnection(url.hostname,url.port,timeout=12)
+      call.request('POST',url.path,json.dumps({'jsonrpc':'2.0','id':7,'method':'tools/call','params':{'name':'ask-day','arguments':{}}}),headers)
+      while not os.path.exists(trace+'.cancel'): time.sleep(.01)
+      def cancel(request_id):
+       notification={'jsonrpc':'2.0','method':'notifications/cancelled','params':{'requestId':request_id}}
+       with urllib.request.urlopen(urllib.request.Request(config['url'],json.dumps(notification).encode(),headers),timeout=5) as response:
+        assert response.status==202
+      cancel('7')
+      assert rpc('ping',{})=={}
+      open(trace+'.wrong-id','w').close()
+      while not os.path.exists(trace+'.matched'): time.sleep(.01)
+      cancel(7)
+      # Do not close the POST or finish the turn. Only the matching
+      # notification can cause the host to withdraw this question.
      for tool, expected in checks['calls'].items():
       result=rpc('tools/call', {'name':tool,'arguments':{'value':9007199254740993}})
       if expected is None: assert result['isError']
