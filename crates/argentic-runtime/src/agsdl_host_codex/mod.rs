@@ -369,7 +369,7 @@ time.sleep(30)
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[tokio::test]
-    #[ignore = "requires the physical Codex 0.171.0 macOS ARM64 package"]
+    #[ignore = "requires a qualified read-only Codex macOS ARM64 package"]
     async fn physical_codex_macos_read_only_without_auth_or_model() {
         use std::os::unix::{fs::PermissionsExt, net::UnixListener};
 
@@ -384,7 +384,17 @@ time.sleep(30)
         std::fs::write(&outside, "outside").unwrap();
 
         let profile = profile::prepare_physical_qa(&manager).await.unwrap();
-        let runtime = profile.runtime.as_ref().expect("Codex 0.171.0 required");
+        let runtime = profile.runtime.as_ref().expect("read-only Codex required");
+        let identity: Value = serde_json::from_str(&profile.identity()).unwrap();
+        let version = profile.command().arg("--version").output().await.unwrap();
+        assert_eq!(
+            identity["version"],
+            std::str::from_utf8(&version.stdout)
+                .unwrap()
+                .trim()
+                .strip_prefix("codex-cli ")
+                .unwrap()
+        );
         assert_eq!(
             runtime.path().metadata().unwrap().permissions().mode() & 0o777,
             0o700

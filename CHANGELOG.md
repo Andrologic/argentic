@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Codex 0.180.0 on macOS ARM64 can run with the read-only profile and a
+  private login. The profile receipt identifies the exact read-only release.
+  [Codex setup](crates/argentic-runtime/HOST.md#build-and-open)
+
 - Argentic policies with `"reviewer": "model"` now also send shell, proxy
   network and MCP tool requests with effect `ask` to automatic review.
   The reviewer uses the active agent model in a separate request unless

@@ -1060,7 +1060,7 @@ substituting this data root. The embedding API never imports credentials from
 Macro or a default Codex home. `CODEX_LOGIN_REQUIRED` is an unmet prerequisite,
 not a passing recipe. A model catalogue comes only from the native observation.
 Install the complete official same-release package. The 0.167.x packages
-and the macOS ARM64 package for 0.171.0 contain the executable
+and the macOS ARM64 packages for 0.171.0 and 0.180.0 contain the executable
 `codex-code-mode-host` and `codex-exec-server` siblings. The Linux ARM64
 package for 0.171.0 bundles `exec-server` in the main executable and
 supplies `codex-code-mode-host` as a sibling. Argentic checks the expected
@@ -1127,8 +1127,9 @@ point it cannot read, such as another user's macFUSE mount or a disconnected
 network share; while such a mount exists, every Stop on that machine reports
 an incomplete inspection and keeps the process tree for a retry.
 
-For Codex 0.171.0 on macOS ARM64 or Linux ARM64, use the read-only host
-profile and the private login. On Linux, provision the login outside
+For Codex 0.171.0 on macOS ARM64 or Linux ARM64, and for 0.180.0 on
+macOS ARM64, use the read-only host profile and the private login.
+On Linux, provision the login outside
 `/tmp`. The app-server gets a private temporary runtime directory for its
 Unix sockets. The profile keeps temporary roots and network denied for
 model tools.
@@ -2313,7 +2314,8 @@ checks, correlation, idempotency barrier and post-commit readback.
 
 Codex supports 0.167.x on macOS ARM64 and Linux ARM64. The exact 0.171.0
 release also supports the read-only profile with private login on both
-platforms. Documents combining Codex and approval steps require macOS
+platforms. The same profile supports 0.180.0 on macOS ARM64 only.
+Documents combining Codex and approval steps require macOS
 ARM64. The standalone JSON-lines operator supports the Codex and Argentic
 harnesses with their respective opt-ins. Direct host calls and network content
 fetches are unavailable. The Rust `Host` builder accepts

@@ -12,7 +12,12 @@ use std::path::{Path, PathBuf};
 pub(crate) const ADAPTER: &str = "codex-app-server-v1";
 pub(crate) const VERSION: &str = "0.167.0";
 const READ_ONLY_RELEASE: &str = "0.171.0";
+const MACOS_READ_ONLY_RELEASE: &str = "0.180.0";
 const HELPERS: &[&str] = &["codex-code-mode-host", "codex-exec-server"];
+
+fn read_only_release(version: &str) -> bool {
+    version == READ_ONLY_RELEASE || cfg!(target_os = "macos") && version == MACOS_READ_ONLY_RELEASE
+}
 
 /// Presence/executability and capture binding, not release qualification. The
 /// installer must supply the complete official package from the same release.
@@ -77,7 +82,16 @@ pub(crate) struct Profile {
     pub bootstrap: PathBuf,
     pub digest: String,
     pub mcp: Option<crate::agsdl_host_codex030::mcp::SessionConfig>,
-    pub runtime: Option<std::sync::Arc<tempfile::TempDir>>,
+    pub runtime: Option<std::sync::Arc<ReadOnlyRuntime>>,
+}
+pub(crate) struct ReadOnlyRuntime {
+    directory: tempfile::TempDir,
+    version: String,
+}
+impl ReadOnlyRuntime {
+    pub(super) fn path(&self) -> &Path {
+        self.directory.path()
+    }
 }
 fn unavailable(code: &str) -> CodexStatus {
     CodexStatus {
@@ -354,8 +368,8 @@ fn prepare_profile(manager: &HostContext, version: &str, mut profile: Profile) -
     let mut digest = format!(
         "sha256:{:x}",
         Sha256::digest(serde_json::to_vec(&(
-            if version == READ_ONLY_RELEASE {
-                READ_ONLY_RELEASE
+            if read_only_release(version) {
+                version
             } else {
                 VERSION
             },
@@ -380,7 +394,7 @@ fn prepare_profile(manager: &HostContext, version: &str, mut profile: Profile) -
     }
     profile.digest = digest;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if version == READ_ONLY_RELEASE {
+    if read_only_release(version) {
         use std::os::unix::fs::PermissionsExt;
         // The app-server's Unix sockets need a short, owned runtime directory.
         // Give each invocation one outside the profile's denied subtree.
@@ -397,7 +411,10 @@ fn prepare_profile(manager: &HostContext, version: &str, mut profile: Profile) -
             .tempdir_in(temporary_root)
             .map_err(context_io)?;
         private_directory(runtime.path())?;
-        profile.runtime = Some(std::sync::Arc::new(runtime));
+        profile.runtime = Some(std::sync::Arc::new(ReadOnlyRuntime {
+            directory: runtime,
+            version: version.into(),
+        }));
     }
     Ok(profile)
 }
@@ -435,7 +452,7 @@ impl Profile {
                 return Err(failure(
                     "CODEX_PROFILE_UNQUALIFIED",
                     "scope",
-                    "Codex 0.171.0 requires read-only execution and private host data outside /tmp",
+                    "This Codex release requires read-only execution and private host data outside /tmp",
                 ));
             }
             if cfg!(target_os = "macos")
@@ -564,12 +581,10 @@ impl Profile {
             .stderr(std::process::Stdio::null());
         Ok(command)
     }
-    fn identity_version(&self) -> &'static str {
-        if self.runtime.is_some() {
-            READ_ONLY_RELEASE
-        } else {
-            VERSION
-        }
+    fn identity_version(&self) -> &str {
+        self.runtime
+            .as_ref()
+            .map_or(VERSION, |runtime| &runtime.version)
     }
     pub fn identity(&self) -> String {
         json!({"format":"macro-codex-native-profile/1","version":self.identity_version(),"platform":format!("{}-{}",std::env::consts::OS,std::env::consts::ARCH),
@@ -587,7 +602,7 @@ pub(super) fn qualified_version(version: &str) -> bool {
     version
         .strip_prefix("0.167.")
         .is_some_and(|patch| !patch.is_empty() && patch.bytes().all(|byte| byte.is_ascii_digit()))
-        || qualified_platform() && version == READ_ONLY_RELEASE
+        || qualified_platform() && read_only_release(version)
 }
 fn qualified_platform() -> bool {
     cfg!(any(
@@ -872,12 +887,18 @@ mod tests {
                 any(target_os = "linux", target_os = "macos")
             ))
         );
+        assert_eq!(
+            qualified_version(MACOS_READ_ONLY_RELEASE),
+            cfg!(all(target_arch = "aarch64", target_os = "macos"))
+        );
         for version in [
             "0.163.0",
             "0.168.0",
             "0.170.0",
             "0.171.1",
             "0.171.0-beta",
+            "0.180.0-beta",
+            "0.180.1",
             "0.167.",
             "0.167.0-beta",
             "0.167.0.1",
