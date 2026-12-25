@@ -464,7 +464,7 @@ fn stopped_projection_rejects_malformed_retained_event_json() {
         .push(activation("delivery", vec![], "running", true));
     state.events.insert("ack".into(), EventRecord030 {
         event_json: r#"{"kind":{"SteerConsumed":{"delivery_activation_id":"delivery"}},"metadata":1e9999}"#.into(),
-        receipt: FlowReceipt030 { event_id: "ack".into(), revision: "1".into(), effect_ids: vec![] },
+        receipt: FlowReceipt030 { event_id: "ack".into(), revision: "1".into(), effect_ids: vec![], wait_started_at_ms: None },
     });
     let view = project_runtime030(&plan, &state, &Default::default()).unwrap();
     assert!(view.activations[0]

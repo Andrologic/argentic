@@ -591,6 +591,7 @@ async fn host_observation_report() {
         let record = EventRecord030 {
             event_json: json!({"id":id,"data":"x".repeat(512)}).to_string(),
             receipt: persistence::flow030::FlowReceipt030 {
+                wait_started_at_ms: None,
                 event_id: id.clone(),
                 revision: index.to_string(),
                 effect_ids: vec![],

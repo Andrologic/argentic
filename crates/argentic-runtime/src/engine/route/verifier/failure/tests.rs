@@ -53,6 +53,7 @@ async fn failed_group_requires_one_exact_accepted_join_failure() {
             ids.push("failure-2".into());
         }
         let receipt = FlowReceipt030 {
+            wait_started_at_ms: None,
             event_id: "event".into(),
             revision: "1".into(),
             effect_ids: ids,

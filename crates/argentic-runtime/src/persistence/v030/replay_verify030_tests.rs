@@ -1278,6 +1278,7 @@ async fn steer_consumption_must_correlate_exact_delivery_work_message_and_checkp
         EventRecord030 {
             event_json: json!(consumed).to_string(),
             receipt: FlowReceipt030 {
+                wait_started_at_ms: None,
                 event_id: "consumed".into(),
                 revision: "2".into(),
                 effect_ids: vec![],
