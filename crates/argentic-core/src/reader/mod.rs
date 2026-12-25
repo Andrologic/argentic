@@ -49,6 +49,7 @@ pub(crate) const PINNED_MODULES: [(&str, &str); 5] = [
 // Installation metadata lives outside the AgSDL module schema. Only bundled
 // executable probes can run, never commands from a project module.
 pub(crate) const BUNDLED_VERSION_PROBES: &[(&str, &str, &str)] = &[
+    ("claude-code", "claude", "--version"),
     ("opencode", "opencode", "--version"),
     ("pi", "pi", "--version"),
 ];
