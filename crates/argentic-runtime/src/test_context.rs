@@ -349,9 +349,38 @@ printf '{"jsonrpc":"2.0","id":"%s","result":{"content":[]}}\n' "$id"
                         return ([("content-type", "text/event-stream")], stream).into_response();
                     }
                     let done = json!({"jsonrpc":"2.0","id":request["id"],"result":{"content":[]}});
+                    use futures::StreamExt;
+                    let stall = args["stall"] == true;
+                    let early = args["early"] == true;
+                    let cancel = args["cancel"] == true;
+                    if cancel {
+                        let notification = json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"question-day"}});
+                        stream.push_str(&format!("data: {notification}\n\n"));
+                        // The server waits for a rejection of its next request.
+                        // Ignoring cancellation would deadlock this exchange.
+                        question["id"] = json!("second-day");
+                        stream.push_str(&format!("data: {question}\n\n"));
+                    }
+                    let offset = messages.lock().unwrap().len();
+                    let events =
+                        futures::stream::once(async move { Ok::<_, std::io::Error>(stream) })
+                            .chain(futures::stream::once(async move {
+                                let expected = if cancel { "second-day" } else { "question-day" };
+                                while !early
+                                    && !messages.lock().unwrap()[offset..]
+                                        .iter()
+                                        .any(|m| m["id"] == expected)
+                                {
+                                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                                }
+                                if stall {
+                                    std::future::pending::<()>().await;
+                                }
+                                Ok(format!("data: {done}\n\n"))
+                            }));
                     return (
                         [("content-type", "text/event-stream")],
-                        format!("{stream}data: {done}\n\n"),
+                        axum::body::Body::from_stream(events),
                     )
                         .into_response();
                 }

@@ -6801,6 +6801,8 @@ async fn agent_mcp_text_questions_are_scoped_to_one_read_only_tool_call() {
         "unavailable",
         "default",
         "unsupported",
+        "abandon",
+        "resume-budget",
         "timeout",
         "disconnect",
         "lost",
@@ -6839,7 +6841,7 @@ async fn agent_mcp_text_questions_are_scoped_to_one_read_only_tool_call() {
             host = host.with_agent_mcp_questions(true);
         }
         host.context = peer.configure(host.context);
-        if scenario == "answers" {
+        if matches!(scenario, "answers" | "resume-budget") {
             host.context = host
                 .context
                 .with_remote_mcp_tool_budget_ms(std::num::NonZeroU64::new(1000).unwrap());
@@ -6855,6 +6857,67 @@ async fn agent_mcp_text_questions_are_scoped_to_one_read_only_tool_call() {
                 .is_object(),
             person
         );
+        if scenario == "abandon" {
+            for args in [json!({"early":true}), json!({"cancel":true})] {
+                request.tool("mcp__first__ask-day", args);
+                request = server.next().await;
+            }
+            let page = host.humans(scope.clone(), None).await.unwrap();
+            assert_eq!(page.requests.len(), 2);
+            assert!(page.requests.iter().all(|q| q.status == "cancelled"));
+            assert!(!peer
+                .messages
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|m| m["id"] == "question-day"));
+            request.tool(
+                "agsdl_submit_result",
+                json!({"results":{"report":{"body":"done"}}}),
+            );
+            completed(&finish(&host, &run).await);
+            close(&host).await;
+            continue;
+        }
+        if scenario == "resume-budget" {
+            request.tool("mcp__first__ask-day", json!({"stall":true}));
+            let question = pending_ask(&host, &scope).await;
+            tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+            host.submit_person(HumanSubmission {
+                answer_id: None,
+                scope: scope.clone(),
+                request_id: question.id,
+                expected_revision: question.revision,
+                answer: api::HumanAnswer030::Question {
+                    answer_json: json!({"action":"decline"}).to_string(),
+                },
+            })
+            .await
+            .unwrap();
+            let error = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                host.engine
+                    .flow030()
+                    .supervisors
+                    .wait(&scope.system_start_id),
+            )
+            .await
+            .unwrap()
+            .unwrap_err();
+            assert_eq!(error.code, "MCP_TERMINATION_UNCERTAIN");
+            assert_eq!(peer.calls().len(), 1);
+            assert_eq!(
+                peer.messages
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|m| m["id"] == "question-day")
+                    .count(),
+                1
+            );
+            host.pool.close().await;
+            continue;
+        }
         if matches!(scenario, "disconnect" | "lost") {
             let disconnected = scenario == "disconnect";
             request.tool("mcp__first__ask-day", json!({"disconnect":disconnected}));

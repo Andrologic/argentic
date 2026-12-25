@@ -1488,6 +1488,7 @@ impl Session {
         let listener = self.wire.listener_failure();
         let mut queued = std::collections::VecDeque::new();
         let mut questioned = false;
+        let mut allow_resume = true;
         loop {
             let raw = tokio::select! {
                 biased;
@@ -1496,7 +1497,7 @@ impl Session {
                 raw = async {
                     match queued.pop_front() {
                         Some(frame) => Ok(frame),
-                        None => self.wire.receive_frame(!questioned).await,
+                        None => self.wire.receive_frame(allow_resume).await,
                     }
                 } => raw?,
             };
@@ -1529,14 +1530,23 @@ impl Session {
                         }
                         let monitor = if host.agent_reply_admission().is_some() {
                             questioned = true;
-                            Some((&mut self.wire, &mut queued))
+                            Some((&mut self.wire, &mut queued, request_id.get()))
                         } else {
                             None
                         };
                         match wait_human(host, identity, &self.server, &raw, control, monitor).await
                         {
                             Err(error) if questioned && error.code == "HOST_CAPABILITY" => None,
-                            result => Some(result?),
+                            Err(error) if questioned && error.code == "MCP_QUESTION_WITHDRAWN" => {
+                                allow_resume = false;
+                                continue;
+                            }
+                            result => {
+                                if questioned {
+                                    allow_resume = false;
+                                }
+                                Some(result?)
+                            }
                         }
                     } else {
                         None
@@ -1775,7 +1785,7 @@ async fn wait_human(
     server: &str,
     raw: &str,
     control: &Control,
-    monitor: Option<(&mut Wire, &mut std::collections::VecDeque<String>)>,
+    monitor: Option<(&mut Wire, &mut std::collections::VecDeque<String>, &str)>,
 ) -> Result<PendingHuman> {
     control.check()?;
     let ticket = host.human_open(identity, server, raw).await?;
@@ -1783,7 +1793,8 @@ async fn wait_human(
         biased;
         error = control.cancelled() => Err(error),
         error = async {
-            if let Some((wire, queued)) = monitor {
+            if let Some((wire, queued, request_id)) = monitor {
+                let withdrawn = || CallError::new("MCP_QUESTION_WITHDRAWN", "Server ended the question");
                 // Notifications are ignored by receive_rpc too. Preserve requests
                 // for normal rejection and stop reading at the final response.
                 let mut remaining = MAX_MCP_MESSAGE_BYTES;
@@ -1797,13 +1808,21 @@ async fn wait_human(
                         Err(error) => return error,
                     };
                     let terminal = !fields.contains_key("method");
+                    if !terminal && !fields.contains_key("id") &&
+                        fields.get("method").and_then(|v| string(v).ok()).as_deref()==Some("notifications/cancelled") {
+                        if let (Ok(message),Ok(id)) = (durable_json::value(&frame),durable_json::value(request_id)) {
+                            if message["jsonrpc"]=="2.0" && message["params"]["requestId"]==id {
+                                return withdrawn();
+                            }
+                        }
+                    }
                     if terminal || fields.contains_key("id") {
                         if queued.len() >= 32 || frame.len() > remaining {
                             return CallError::transport("Too many pending MCP frames");
                         }
                         remaining -= frame.len();
                         queued.push_back(frame);
-                        if terminal { break; }
+                        if terminal { return withdrawn(); }
                     }
                     tokio::task::yield_now().await;
                 }

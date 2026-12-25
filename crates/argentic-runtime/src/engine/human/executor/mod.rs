@@ -154,20 +154,37 @@ pub(crate) struct CallHumans030 {
     pub agent: Option<AgentQuestion>,
 }
 
+// Dropping the answer future on a server cancellation must resume the
+// transport clock too, even when the tool continues without an answer.
+struct PausedBudget<'a>(
+    &'a tokio::sync::watch::Sender<Option<tokio::time::Instant>>,
+    Duration,
+);
+impl Drop for PausedBudget<'_> {
+    fn drop(&mut self) {
+        self.0
+            .send_replace(tokio::time::Instant::now().checked_add(self.1));
+    }
+}
+
 pub(crate) struct AgentQuestion {
     pub attempt: flow::FlowWorkAttempt030,
     pub admission: crate::engine::calls::native::raw_mcp::ToolAdmission,
     pub deadline: tokio::sync::watch::Sender<Option<tokio::time::Instant>>,
+    pub withdrawn: tokio::sync::OnceCell<()>,
     pub opened: std::sync::OnceLock<(Arc<super::HumanBroker030>, super::OwnedHumanWork030, String)>,
 }
 
 impl CallHumans030 {
     // Also called when an outer transport limit dropped the receive future.
     pub(crate) async fn withdraw_open_question(&self) -> Result<()> {
-        if let Some((broker, work, id)) = self.agent.as_ref().and_then(|a| a.opened.get()) {
-            broker
-                .withdraw_request(&self.app, work, id, "question")
-                .await?;
+        if let Some(agent) = &self.agent {
+            if let Some((broker, work, id)) = agent.opened.get() {
+                agent
+                    .withdrawn
+                    .get_or_try_init(|| broker.withdraw_request(&self.app, work, id, "question"))
+                    .await?;
+            }
         }
         Ok(())
     }
@@ -620,7 +637,7 @@ impl crate::engine::calls::native::HostPort for CallHumans030 {
             let deadline = (*agent.deadline.borrow())?;
             let remaining = deadline.checked_duration_since(now)?;
             agent.deadline.send_replace(None);
-            Some((&agent.deadline, remaining))
+            Some(PausedBudget(&agent.deadline, remaining))
         });
         loop {
             if broker
@@ -628,9 +645,7 @@ impl crate::engine::calls::native::HostPort for CallHumans030 {
                 .await
                 .map_err(transport_error)?
             {
-                if let Some((clock, remaining)) = paused {
-                    clock.send_replace(tokio::time::Instant::now().checked_add(remaining));
-                }
+                drop(paused);
                 let _operation = broker.operation.lock().await;
                 let decision = broker
                     .take_resolution(&host, ticket)
@@ -664,8 +679,13 @@ impl crate::engine::calls::native::HostPort for CallHumans030 {
     async fn human_close(
         &self,
         _: &str,
-        _: &crate::engine::calls::native::Result<String>,
+        answer: &crate::engine::calls::native::Result<String>,
     ) -> crate::engine::calls::native::Result<()> {
+        if matches!(answer,Err(error) if error.code=="MCP_QUESTION_WITHDRAWN") {
+            self.withdraw_open_question()
+                .await
+                .map_err(transport_error)?;
+        }
         Ok(())
     }
 }

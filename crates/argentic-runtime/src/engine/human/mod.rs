@@ -919,10 +919,26 @@ impl HumanBroker030 {
                 row.try_get::<&str, _>("kind")? == kind && works == [work.work_id()],
                 "Foreign action withdrawal",
             )?;
-            if row.try_get::<&str, _>("delivery")? != "pending" {
+            let delivery = row.try_get::<&str, _>("delivery")?;
+            let resolved = row.try_get::<Option<&str>, _>("resolution_json")?.is_some();
+            if kind == "question" && resolved && delivery != "acknowledged" {
+                // A decision won the race with withdrawal. Never report delivery
+                // or allow a retry. The journal binds the failure to this work.
+                if delivery == "pending" {
+                    self.reserve_resolution(&mut tx, request_id).await?;
+                }
+                let event = json!({"kind":"withdrawQuestion","requestId":request_id,"workId":work.work_id()});
+                self.reserve(&mut tx, event, &self.clock.now_ms().to_string())
+                    .await?;
+                tx.commit().await?;
+                drop(_gate);
+                drop(connection);
+                return self.pump(host, &cancel).await.map(|_| ());
+            }
+            if delivery != "pending" {
                 return Ok(());
             }
-            if row.try_get::<Option<&str>, _>("resolution_json")?.is_none() {
+            if !resolved {
                 let event = json!({"kind":if kind=="ask" {"withdrawAsk"} else {"withdrawQuestion"},"requestId":request_id,"workId":work.work_id()});
                 self.reserve(&mut tx, event, &self.clock.now_ms().to_string())
                     .await?;

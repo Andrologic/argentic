@@ -829,8 +829,10 @@ JSON objects.
 Acceptance requires the field even if the service omitted `required`.
 The agent's `answerTimeoutMs` expires to a decline. Unsupported forms and
 additional questions receive JSON-RPC error -32601 without opening another
-request. A disconnected call withdraws its open question and loses its
-live validator. Do not retry the tool or resend an answer
+request. A disconnect, matching server cancellation or early tool
+result withdraws the open question without sending a late answer. A reserved
+answer whose delivery cannot be confirmed stays uncertain, even if the
+agent continues. Do not retry the tool or resend an answer
 after uncertain delivery. Discovery and unrelated server streams cannot
 open agent questions.
 

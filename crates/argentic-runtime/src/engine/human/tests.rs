@@ -1902,6 +1902,71 @@ async fn pending_human_generation_loss_is_interrupted_and_never_replayed() {
 }
 
 #[tokio::test]
+async fn agent_question_with_reserved_but_unsent_answer_needs_withdrawal_proof() {
+    struct Validator;
+    impl QuestionValidator030 for Validator {
+        fn validate(&self, _: &Value, _: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+    let f = fixture("agent", Some(60000), None).await;
+    let work = f.broker.admit_agent(&f.host, &f.attempt).await.unwrap();
+    pump(&f).await;
+    let ticket=f.broker.open_question(&f.host,&work,json!({"nativeCallId":"call","protocolReceiptId":"protocol","providerAttemptId":f.attempt.provider_attempt_id()}),Arc::new(Validator)).await.unwrap();
+    pump(&f).await;
+    f.broker
+        .submit(
+            &f.host,
+            submission(
+                &f,
+                &ticket.id,
+                "0",
+                HumanAnswer030::Question {
+                    answer_json: r#"{"action":"decline"}"#.into(),
+                },
+            ),
+            HumanOrigin030::Person,
+        )
+        .await
+        .unwrap();
+    pump(&f).await;
+    f.broker.take_resolution(&f.host, &ticket.id).await.unwrap();
+    let id = f.attempt.identity();
+    let path = f._tmp.path().join("human.db");
+    let replay = || {
+        crate::persistence::replay_verify030::verify_human_path030(
+            &path,
+            &id.system_start_id,
+            &id.flow_invocation_id,
+        )
+    };
+    assert!(replay().await.is_err());
+    let (withdrawn, ()) = tokio::join!(
+        f.broker
+            .withdraw_request(&f.host, &work, &ticket.id, "question"),
+        async {
+            let job = f.broker.jobs.next().await.unwrap();
+            let output = evaluate(&job).await;
+            f.broker
+                .jobs
+                .complete(&job.generation, complete(&job, output))
+                .unwrap();
+        }
+    );
+    withdrawn.unwrap();
+    let result = replay().await;
+    assert!(result.is_ok(), "{result:?}");
+    assert!(f.broker.take_resolution(&f.host, &ticket.id).await.is_err());
+    let delivery: String =
+        sqlx::query_scalar("SELECT delivery FROM engine_flow030_human_requests WHERE request_id=?")
+            .bind(&ticket.id)
+            .fetch_one(&f.broker.pool)
+            .await
+            .unwrap();
+    assert_eq!(delivery, "reserved");
+}
+
+#[tokio::test]
 async fn replay_rejects_a_second_acknowledgment_of_one_resolution() {
     struct Validator;
     impl QuestionValidator030 for Validator {

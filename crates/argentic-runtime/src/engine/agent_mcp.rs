@@ -502,6 +502,7 @@ impl Equipment {
                 &json!({"name":tool,"arguments":arguments}),
                 selected,
                 Some(model_call),
+                self.state.control(),
             )
             .await
     }
@@ -949,8 +950,8 @@ impl Bridge {
         params: &Value,
         selected: Option<(&Value, &AtomicBool)>,
         model_call: Option<&ToolCall>,
+        control: Control,
     ) -> Option<Value> {
-        let control = self.control();
         control.check().ok()?;
         let tool = params["name"].as_str()?;
         let effect = if selected.is_some() {
@@ -975,7 +976,7 @@ impl Bridge {
         let arguments_json = arguments.to_string();
         let mut session = tokio::select! {
             biased;
-            _ = self.stop.cancelled() => return None,
+            _ = control.stop.cancelled() => return None,
             lock = upstream.session.lock() => lock,
         };
         let Some(wire) = session.wire.as_mut() else {
@@ -997,7 +998,7 @@ impl Bridge {
         if let Some(selection @ (_, stale)) = selected {
             let (live, leases) = tokio::select! {
                 biased;
-                _ = self.stop.cancelled() => return None,
+                _ = control.stop.cancelled() => return None,
                 policy = current_policy() => policy.ok()?,
             };
             if live == Effect::Deny
@@ -1017,7 +1018,7 @@ impl Bridge {
         }
         let (effect, policy) = tokio::select! {
             biased;
-            _ = self.stop.cancelled() => return None,
+            _ = control.stop.cancelled() => return None,
             policy = current_policy() => policy.ok()?,
         };
         if effect == Effect::Deny || !session.check_read_scope(&policy, &self.paths) {
@@ -1125,7 +1126,7 @@ impl Bridge {
             let answer = approvals.answer_mcp(
                 &self.work,
                 payload,
-                &self.stop,
+                &control.stop,
                 person_required,
                 prepare,
                 respond,
@@ -1219,6 +1220,7 @@ impl Bridge {
                 attempt: self.work.clone(),
                 admission,
                 deadline,
+                withdrawn: Default::default(),
                 opened: Default::default(),
             }),
         }
@@ -1511,15 +1513,49 @@ async fn handle(
                 "2025-03-26" | "2025-06-18" | "2025-11-25" => requested,
                 _ => "2025-11-25",
             };
-            Some(json!({"protocolVersion":version,"capabilities":{"tools":{}},"serverInfo":{"name":"Argentic","version":"1"}}))
+            Some(
+                json!({"protocolVersion":version,"capabilities":{"tools":{}},"serverInfo":{"name":"Argentic","version":"1"}}),
+            )
         }
         "ping" => Some(json!({})),
-        "tools/list" => Some(json!({"tools":upstream.tools.values().map(|(_,tool)| tool).collect::<Vec<_>>()})),
+        "tools/list" => {
+            Some(json!({"tools":upstream.tools.values().map(|(_,tool)| tool).collect::<Vec<_>>()}))
+        }
         "resources/list" => Some(json!({"resources":[]})),
         "resources/templates/list" => Some(json!({"resourceTemplates":[]})),
         "prompts/list" => Some(json!({"prompts":[]})),
-        "tools/call" => Some(state.call(upstream, &server, &message["params"], None, None).await
-            .unwrap_or_else(|| json!({"isError":true,"content":[{"type":"text","text":"MCP call refused or unavailable"}]}))),
+        "tools/call" => {
+            // Axum may drop the request on disconnect. Cancel only this call
+            // and let its owner finish withdrawal under the upstream lock.
+            // stop_sessions joins the same lock before retiring the transport.
+            let reply = if state.questions {
+                let mut control = state.control();
+                control.stop = state.stop.child_token();
+                let _cancel_on_disconnect = control.stop.clone().drop_guard();
+                let params = message["params"].clone();
+                tokio::spawn(async move {
+                    let upstream = state.upstreams.get(&server)?;
+                    state
+                        .call(upstream, &server, &params, None, None, control)
+                        .await
+                })
+                .await
+                .ok()
+                .flatten()
+            } else {
+                state
+                    .call(
+                        upstream,
+                        &server,
+                        &message["params"],
+                        None,
+                        None,
+                        state.control(),
+                    )
+                    .await
+            };
+            Some(reply.unwrap_or_else(|| json!({"isError":true,"content":[{"type":"text","text":"MCP call refused or unavailable"}]})))
+        }
         _ => None,
     };
     let reply = match result {
@@ -1608,6 +1644,7 @@ pub(crate) async fn call_test_session(
             &json!({"name":"check","arguments":arguments}),
             None,
             None,
+            equipment.state.control(),
         )
         .await;
     let retired = {

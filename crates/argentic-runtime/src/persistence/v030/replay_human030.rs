@@ -273,6 +273,7 @@ pub(super) async fn verify(
     };
     let mut works = Vec::<Work>::new();
     let mut requests = Vec::<Request>::new();
+    let mut abandoned_questions = std::collections::BTreeSet::new();
     let mut closed_asks = std::collections::BTreeSet::new();
     let mut operator_closures = std::collections::BTreeSet::new();
     let mut submissions = Vec::<Submission>::new();
@@ -551,13 +552,38 @@ pub(super) async fn verify(
                 accepted: None,
             });
         }
+        if kind == "withdrawQuestion" {
+            let r = requests
+                .iter()
+                .find(|r| Some(r.id.as_str()) == event["requestId"].as_str())
+                .ok_or("Unknown withdrawn question")?;
+            // Only a withdrawal *after* resolution explains an undelivered
+            // reservation. The clock verifier also checks the live agent work.
+            if r.resolution.is_some() {
+                let payload = parsed(
+                    request_rows.get(&r.id).ok_or("Missing question")?,
+                    "payload_json",
+                )?;
+                require(
+                    r.kind == "question"
+                        && !r.acknowledged
+                        && payload["providerAttemptId"].is_string()
+                        && payload["nativeCallId"].is_string()
+                        && abandoned_questions.insert(r.id.clone()),
+                    "Invalid agent question withdrawal",
+                )?;
+            }
+        }
         if kind == "ack" {
             let r = requests
                 .iter_mut()
                 .find(|r| Some(r.id.as_str()) == event["requestId"].as_str())
                 .ok_or("Ack request absent")?;
             require(
-                r.resolution.is_some() && !r.acknowledged && !closed_asks.contains(&r.id),
+                r.resolution.is_some()
+                    && !r.acknowledged
+                    && !closed_asks.contains(&r.id)
+                    && !abandoned_questions.contains(&r.id),
                 "Invalid request acknowledgment",
             )?;
             r.acknowledged = true;
@@ -879,6 +905,7 @@ pub(super) async fn verify(
                 && delivery == "reserved"
                 && !r.acknowledged
                 && !fenced_before_delivery
+                && !abandoned_questions.contains(&r.id)
             {
                 let [work] = r.works.as_slice() else {
                     return Err("MCP question has no unique work".into());
@@ -907,7 +934,9 @@ pub(super) async fn verify(
                     && (resolution["operatorCancelled"] == true
                         || resolution["withdrawn"] == true
                         || (delivery == "acknowledged" && r.acknowledged)
-                        || (delivery == "reserved" && closed_asks.contains(&r.id))
+                        || (delivery == "reserved"
+                            && (closed_asks.contains(&r.id)
+                                || abandoned_questions.contains(&r.id)))
                         || fenced_before_delivery
                         || terminal_before_ack
                         || call_failed_before_ack),
