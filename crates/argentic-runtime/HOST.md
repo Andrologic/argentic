@@ -128,7 +128,7 @@ receipt IDs, revisions and cursors as opaque.
 | `read_argentic_publication_intents`, `read_agent_mcp_http_intents` | Run ID | Unsettled publication or HTTP intent records |
 | `with_max_in_flight_starts`, `with_max_active_runs`, `with_max_active_work_per_run`, `with_delivery_backlog_limits` | Positive admission, work or backlog limits | Configured host |
 | `with_harnesses`, `with_argentic`, `with_codex_auth_file` | Harness registry, Argentic configuration or native auth-file path | Configured host |
-| `with_mcp_secrets`, `with_mcp_http`, `with_argentic_publication_reports`, `with_argentic_session_checkpoints` | Secret provider, endpoint authorizer, report channel or explicit checkpoint opt-in | Configured host |
+| `with_mcp_secrets`, `with_mcp_http`, `with_agent_mcp_questions`, `with_argentic_publication_reports`, `with_argentic_session_checkpoints` | Secret provider, endpoint authorizer, report channel or explicit checkpoint opt-in | Configured host |
 
 | Lower-level Rust host | Input | Result |
 | --- | --- | --- |
@@ -146,7 +146,7 @@ receipt IDs, revisions and cursors as opaque.
 | `api::validate_codex_document`, `validate_codex_permissions`, `codex_read_only`, `qualify_skill_folders`, `declared_steps` | Edition-specific authored document or permission node, effective policy or skill root as applicable | Validation, read-only decision or iterator over step pointers and authored nodes |
 | `api::qualify_product`, `qualify_product_with_harnesses`, `product_slice` | Authored document, optional compiled-plan text and optional approved ceiling or harness registry as applicable | Product qualification or first blocking diagnostic |
 | `HostContext::new`, `root`, `network`, `harnesses` | Native root and policy source for construction | Configuration or its root, network or registry |
-| `HostContext::with_harnesses`, `with_network`, `with_codex_auth_file`, `with_max_active_work_per_run`, `with_remote_mcp_tool_budget_ms`, `with_mcp_sse_retry_cap_ms`, `with_mcp_secrets`, `with_mcp_http`, `with_argentic_publication_reports` | Native configuration, limits, callbacks or report channel | Configured context |
+| `HostContext::with_harnesses`, `with_network`, `with_codex_auth_file`, `with_max_active_work_per_run`, `with_remote_mcp_tool_budget_ms`, `with_mcp_sse_retry_cap_ms`, `with_mcp_secrets`, `with_mcp_http`, `with_agent_mcp_questions`, `with_argentic_publication_reports` | Native configuration, limits, callbacks or report channel | Configured context |
 | `HostContext::lock_execution_tools`, `lock_agsdl_host_permissions` and `PolicySource::lock_project`, `lock_ceiling`, `lock_ceiling_and_project` | Project ID for project lookups | Locked project, ceiling or paired policy leases |
 | `ActionPolicySource::lock_current` | Native capture and harness-specific approval payload | Guarded action-policy decision |
 | `ProjectPolicyLease::new`, `HostPolicyLease::new`, `ActionPolicyLease::new`, `with_argentic_policy` | Typed policy decision or scope with its native guard | Lease retained through the corresponding operation |
@@ -737,7 +737,9 @@ default budget for remote MCP tools. It defaults to 60 seconds. A direct call
 step uses the durable work clock, which pauses while waiting for a person's
 form answer. Codex's MCP bridge starts the budget after any tool approval.
 It applies the same deadline to HTTP body handoff and the tool response.
-Local stdio MCP has no default tool budget. An authored `timeoutMs` replaces
+The Linux agent stdio transport has a separate 30-second tool limit.
+Both agent transport limits pause during human input and resume with the
+remaining budget before the answer is sent. External server deadlines still apply. An authored `timeoutMs` replaces
 the host default for that work, so a larger authored value opts out of the
 default limit.
 
@@ -803,9 +805,11 @@ same admission gate used by whole-run Stop through the tool handoff. It
 releases both before waiting for the tool result.
 
 During an admitted agent `tools/call`, the server may send one
-`elicitation/create` on the call's response stream. The Argentic adapter
-advertises this capability when `personReviewAvailable` is true (the default).
-The Codex bridge needs a person approval port. The tool still needs its own
+`elicitation/create` on the call's response stream. Both adapters require
+explicit host opt-in via `Host::with_agent_mcp_questions(true)` or
+`HostContext::with_agent_mcp_questions(true)`. The Argentic adapter also
+requires `personReviewAvailable` (true by default). The Codex bridge also
+needs a person approval port. The tool still needs its own
 permission, including any required approval. Read-only agents can use this
 path without granting direct call authority.
 
@@ -823,9 +827,10 @@ JSON objects.
 ```
 
 Acceptance requires the field even if the service omitted `required`.
-The agent's `answerTimeoutMs` expires to a decline. The remote tool budget
-continues during the wait, so allow enough time for delivery. A disconnected
-call loses its live validator. Do not retry the tool or resend an answer
+The agent's `answerTimeoutMs` expires to a decline. Unsupported forms and
+additional questions receive JSON-RPC error -32601 without opening another
+request. A disconnected call withdraws its open question and loses its
+live validator. Do not retry the tool or resend an answer
 after uncertain delivery. Discovery and unrelated server streams cannot
 open agent questions.
 

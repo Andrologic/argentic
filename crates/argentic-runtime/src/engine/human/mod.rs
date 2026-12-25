@@ -890,6 +890,16 @@ impl HumanBroker030 {
         work: &OwnedHumanWork030,
         request_id: &str,
     ) -> Result<()> {
+        self.withdraw_request(host, work, request_id, "ask").await
+    }
+
+    async fn withdraw_request(
+        &self,
+        host: &HostState,
+        work: &OwnedHumanWork030,
+        request_id: &str,
+        kind: &str,
+    ) -> Result<()> {
         let cancel = CancellationToken::new();
         let _operation = self.operation.lock().await;
         self.settle_pending_flow_clock(host).await?;
@@ -906,15 +916,14 @@ impl HumanBroker030 {
             let row = self.request_row(&mut tx, request_id).await?;
             let works: Vec<String> = serde_json::from_str(row.try_get("work_ids_json")?)?;
             require(
-                row.try_get::<&str, _>("kind")? == "ask" && works == [work.work_id()],
+                row.try_get::<&str, _>("kind")? == kind && works == [work.work_id()],
                 "Foreign action withdrawal",
             )?;
             if row.try_get::<&str, _>("delivery")? != "pending" {
                 return Ok(());
             }
             if row.try_get::<Option<&str>, _>("resolution_json")?.is_none() {
-                let event =
-                    json!({"kind":"withdrawAsk","requestId":request_id,"workId":work.work_id()});
+                let event = json!({"kind":if kind=="ask" {"withdrawAsk"} else {"withdrawQuestion"},"requestId":request_id,"workId":work.work_id()});
                 self.reserve(&mut tx, event, &self.clock.now_ms().to_string())
                     .await?;
             }

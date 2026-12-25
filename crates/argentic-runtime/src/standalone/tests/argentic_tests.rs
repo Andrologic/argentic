@@ -6796,8 +6796,16 @@ async fn model_review_binds_mcp_delivery_to_the_current_tool_and_policy() {
 #[tokio::test]
 async fn agent_mcp_text_questions_are_scoped_to_one_read_only_tool_call() {
     use crate::test_context::mcp::{Peer, REQUIREMENTS};
-    for scenario in ["answers", "unavailable", "timeout", "disconnect", "lost"] {
-        let person = scenario != "unavailable";
+    for scenario in [
+        "answers",
+        "unavailable",
+        "default",
+        "unsupported",
+        "timeout",
+        "disconnect",
+        "lost",
+    ] {
+        let person = !matches!(scenario, "unavailable" | "default");
         let peer = Peer::start().await;
         peer.set_tools(
             "first",
@@ -6822,12 +6830,20 @@ async fn agent_mcp_text_questions_are_scoped_to_one_read_only_tool_call() {
         std::fs::write(f.source.join("agsdl.json"), doc.to_string()).unwrap();
         std::fs::write(f.source.join("requirements.json"), REQUIREMENTS).unwrap();
         let mut cfg = config(&server.base_url, None);
-        cfg["personReviewAvailable"] = json!(person);
+        cfg["personReviewAvailable"] = json!(scenario != "unavailable");
         let mut host = open(&f, false)
             .await
             .with_argentic(serde_json::from_value(cfg).unwrap())
             .unwrap();
+        if scenario != "default" {
+            host = host.with_agent_mcp_questions(true);
+        }
         host.context = peer.configure(host.context);
+        if scenario == "answers" {
+            host.context = host
+                .context
+                .with_remote_mcp_tool_budget_ms(std::num::NonZeroU64::new(1000).unwrap());
+        }
         let run = start(&host).await;
         let scope = persistence::public030::HumanScope030 {
             system_start_id: run.receipt.identity.system_start_id.clone(),
@@ -6879,6 +6895,10 @@ async fn agent_mcp_text_questions_are_scoped_to_one_read_only_tool_call() {
             assert_eq!(deliveries, usize::from(!disconnected));
             let page = host.humans(scope.clone(), None).await.unwrap();
             assert_eq!(page.requests.len(), 1);
+            if disconnected {
+                let withdrawn: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM engine_flow030_human_requests WHERE kind='question' AND json_extract(resolution_json,'$.withdrawn')=1 AND delivery='acknowledged'").fetch_one(&host.pool).await.unwrap();
+                assert_eq!(withdrawn, 1);
+            }
             let question = &page.requests[0];
             assert_eq!(
                 question.status,
@@ -6914,7 +6934,12 @@ async fn agent_mcp_text_questions_are_scoped_to_one_read_only_tool_call() {
             ]
         };
         for (i, answer) in answers.iter().enumerate() {
-            request.tool("mcp__first__ask-day", json!({}));
+            let args = match scenario {
+                "unsupported" => json!({"invalid":(["title","pattern","size"][i])}),
+                "answers" if i == 0 => json!({"repeat":true}),
+                _ => json!({}),
+            };
+            request.tool("mcp__first__ask-day", args);
             if scenario == "answers" {
                 let question = pending_ask(&host, &scope).await;
                 assert!(
@@ -6941,6 +6966,9 @@ async fn agent_mcp_text_questions_are_scoped_to_one_read_only_tool_call() {
                 ] {
                     assert!(submit(&invalid).await.is_err());
                 }
+                if i == 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+                }
                 submit(answer).await.unwrap();
             }
             request = server.next().await;
@@ -6950,7 +6978,15 @@ async fn agent_mcp_text_questions_are_scoped_to_one_read_only_tool_call() {
                 .filter(|m| m["id"] == "question-day")
                 .collect::<Vec<_>>();
             assert_eq!(replies.len(), i + 1);
-            if person {
+            if scenario == "answers" && i == 0 {
+                let second = messages
+                    .iter()
+                    .filter(|m| m["id"] == "second-day")
+                    .collect::<Vec<_>>();
+                assert_eq!(second.len(), 1);
+                assert_eq!(second[0]["error"]["code"], -32601);
+            }
+            if person && scenario != "unsupported" {
                 assert_eq!(replies[i]["result"], *answer);
             } else {
                 assert_eq!(replies[i]["error"]["code"], -32601);
@@ -6964,7 +7000,14 @@ async fn agent_mcp_text_questions_are_scoped_to_one_read_only_tool_call() {
         .fetch_one(&host.pool)
         .await
         .unwrap();
-        assert_eq!(count as usize, if person { answers.len() } else { 0 });
+        assert_eq!(
+            count as usize,
+            if person && scenario != "unsupported" {
+                answers.len()
+            } else {
+                0
+            }
+        );
         if scenario == "timeout" {
             assert_eq!(
                 host.humans(scope, None).await.unwrap().requests[0].status,

@@ -446,7 +446,7 @@ pub(super) async fn verify(
                 });
             }
             "open" | "associate" | "answer" | "approvalAnswer" | "ack" | "retire" | "tick"
-            | "operatorHold" | "withdrawAsk" => {}
+            | "operatorHold" | "withdrawAsk" | "withdrawQuestion" => {}
             _ => return Err("Unknown clock event".into()),
         }
         if kind == "open" || kind == "approval" {

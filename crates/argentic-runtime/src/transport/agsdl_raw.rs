@@ -412,6 +412,7 @@ enum Wire {
         process: StdioProcess,
         stdin: tokio::process::ChildStdin,
         stdout: BufReader<tokio::process::ChildStdout>,
+        partial: Vec<u8>,
         stderr: tokio::task::JoinHandle<std::io::Result<()>>,
         policy_digest: String,
         profile_digest: String,
@@ -665,6 +666,7 @@ fn stdio_wire(
         process,
         stdin,
         stdout: BufReader::new(stdout),
+        partial: Vec::new(),
         stderr,
         policy_digest,
         profile_digest,
@@ -1484,7 +1486,7 @@ impl Session {
         control: &Control,
     ) -> Result<String> {
         let listener = self.wire.listener_failure();
-        let mut queued = None;
+        let mut queued = std::collections::VecDeque::new();
         let mut questioned = false;
         loop {
             let raw = tokio::select! {
@@ -1492,7 +1494,7 @@ impl Session {
                 error = control.cancelled() => return Err(error),
                 error = listener_error(listener.as_ref()) => return Err(error),
                 raw = async {
-                    match queued.take() {
+                    match queued.pop_front() {
                         Some(frame) => Ok(frame),
                         None => self.wire.receive_frame(!questioned).await,
                     }
@@ -1518,15 +1520,14 @@ impl Session {
                             "Modern MCP forbids server-initiated requests",
                         ));
                     }
-                    let human = if method == "elicitation/create" && host.supports_human_requests()
+                    let human = if method == "elicitation/create"
+                        && host.supports_human_requests()
+                        && !questioned
                     {
                         if !self.secret_values.is_empty() {
                             reject_secret_echo(&raw, &self.secret_values)?;
                         }
                         let monitor = if host.agent_reply_admission().is_some() {
-                            if questioned {
-                                return Err(CallError::transport("Repeated agent MCP question"));
-                            }
                             questioned = true;
                             Some((&mut self.wire, &mut queued))
                         } else {
@@ -1684,6 +1685,7 @@ impl Session {
                 mut stderr,
                 policy_digest,
                 profile_digest,
+                ..
             } => {
                 drop(stdin);
                 drop(stdout);
@@ -1773,7 +1775,7 @@ async fn wait_human(
     server: &str,
     raw: &str,
     control: &Control,
-    monitor: Option<(&mut Wire, &mut Option<String>)>,
+    monitor: Option<(&mut Wire, &mut std::collections::VecDeque<String>)>,
 ) -> Result<PendingHuman> {
     control.check()?;
     let ticket = host.human_open(identity, server, raw).await?;
@@ -1782,18 +1784,28 @@ async fn wait_human(
         error = control.cancelled() => Err(error),
         error = async {
             if let Some((wire, queued)) = monitor {
-                // A server can include the final tool frame in the same SSE
-                // batch. Preserve it, but stop waiting on a broken stream.
-                match wire {
-                    Wire::Http(_) => match wire.receive_frame(false).await {
-                        Ok(frame) => *queued = Some(frame),
+                // Notifications are ignored by receive_rpc too. Preserve requests
+                // for normal rejection and stop reading at the final response.
+                let mut remaining = MAX_MCP_MESSAGE_BYTES;
+                loop {
+                    let frame = match wire.receive_frame(false).await {
+                        Ok(frame) => frame,
                         Err(error) => return error,
-                    },
-                    Wire::Stdio { stdout, .. } => {
-                        if !matches!(stdout.fill_buf().await, Ok(bytes) if !bytes.is_empty()) {
-                            return CallError::transport("MCP stdio closed during question");
+                    };
+                    let fields = match object(&frame) {
+                        Ok(fields) => fields,
+                        Err(error) => return error,
+                    };
+                    let terminal = !fields.contains_key("method");
+                    if terminal || fields.contains_key("id") {
+                        if queued.len() >= 32 || frame.len() > remaining {
+                            return CallError::transport("Too many pending MCP frames");
                         }
+                        remaining -= frame.len();
+                        queued.push_back(frame);
+                        if terminal { break; }
                     }
+                    tokio::task::yield_now().await;
                 }
             }
             std::future::pending().await
@@ -2378,14 +2390,18 @@ impl Wire {
 
     async fn receive_frame(&mut self, resume: bool) -> Result<String> {
         match self {
-            Wire::Stdio { stdout, .. } => {
-                let mut bytes = Vec::new();
+            Wire::Stdio {
+                stdout, partial, ..
+            } => {
+                // read_until may be interrupted by a human answer. Keep the
+                // prefix on the wire so the next receive sees the entire frame.
                 let count = stdout
-                    .take((MAX_MCP_MESSAGE_BYTES + 1) as u64)
-                    .read_until(b'\n', &mut bytes)
+                    .take((MAX_MCP_MESSAGE_BYTES + 1 - partial.len()) as u64)
+                    .read_until(b'\n', partial)
                     .await
                     .map_err(|e| CallError::transport(e.to_string()))?;
-                if count > MAX_MCP_MESSAGE_BYTES {
+                let bytes = std::mem::take(partial);
+                if bytes.len() > MAX_MCP_MESSAGE_BYTES {
                     return Err(CallError::new(
                         "OUTPUT_INVALID",
                         "MCP stdio frame exceeds 16 MiB",

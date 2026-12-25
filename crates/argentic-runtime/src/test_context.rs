@@ -288,7 +288,9 @@ printf '{"jsonrpc":"2.0","id":"%s","result":{"content":[]}}\n' "$id"
             return StatusCode::UNAUTHORIZED.into_response();
         }
         messages.lock().unwrap().push(request.clone());
-        if request["method"].is_null() && request["id"] == "question-day" {
+        if request["method"].is_null()
+            && matches!(request["id"].as_str(), Some("question-day" | "second-day"))
+        {
             if request["result"]["content"]["day"] == "lost" {
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
@@ -322,19 +324,34 @@ printf '{"jsonrpc":"2.0","id":"%s","result":{"content":[]}}\n' "$id"
                     std::future::pending::<()>().await;
                 }
                 if tool == "ask-day" {
-                    let question = json!({"jsonrpc":"2.0","id":"question-day","method":"elicitation/create",
+                    let mut question = json!({"jsonrpc":"2.0","id":"question-day","method":"elicitation/create",
                         "params":{"message":"Quel jour ?","requestedSchema":{"type":"object","properties":{"day":{"type":"string","minLength":2}}}}});
-                    if request["params"]["arguments"]["disconnect"] == true {
-                        return (
-                            [("content-type", "text/event-stream")],
-                            format!("data: {question}\n\n"),
-                        )
-                            .into_response();
+                    let args = &request["params"]["arguments"];
+                    match args["invalid"].as_str() {
+                        Some("title") => {
+                            question["params"]["requestedSchema"]["title"] = json!("Day")
+                        }
+                        Some("pattern") => {
+                            question["params"]["requestedSchema"]["properties"]["day"]["pattern"] =
+                                json!("[")
+                        }
+                        Some("size") => question["params"]["message"] = json!("x".repeat(65537)),
+                        _ => {}
+                    }
+                    let mut stream = format!("data: {question}\n\n");
+                    if args["repeat"] == true {
+                        question["id"] = json!("second-day");
+                        stream.push_str(&format!("data: {question}\n\n"));
+                    }
+                    if args["disconnect"] == true {
+                        let progress = json!({"jsonrpc":"2.0","method":"notifications/progress","params":{"progress":1}});
+                        stream.push_str(&format!("data: {progress}\n\n"));
+                        return ([("content-type", "text/event-stream")], stream).into_response();
                     }
                     let done = json!({"jsonrpc":"2.0","id":request["id"],"result":{"content":[]}});
                     return (
                         [("content-type", "text/event-stream")],
-                        format!("data: {question}\n\ndata: {done}\n\n"),
+                        format!("{stream}data: {done}\n\n"),
                     )
                         .into_response();
                 }

@@ -151,10 +151,26 @@ pub(crate) struct CallHumans030 {
     pub app: HostState,
     pub pool: SqlitePool,
     pub identity: FlowIdentity030,
-    pub agent: Option<(
-        flow::FlowWorkAttempt030,
-        crate::engine::calls::native::raw_mcp::ToolAdmission,
-    )>,
+    pub agent: Option<AgentQuestion>,
+}
+
+pub(crate) struct AgentQuestion {
+    pub attempt: flow::FlowWorkAttempt030,
+    pub admission: crate::engine::calls::native::raw_mcp::ToolAdmission,
+    pub deadline: tokio::sync::watch::Sender<Option<tokio::time::Instant>>,
+    pub opened: std::sync::OnceLock<(Arc<super::HumanBroker030>, super::OwnedHumanWork030, String)>,
+}
+
+impl CallHumans030 {
+    // Also called when an outer transport limit dropped the receive future.
+    pub(crate) async fn withdraw_open_question(&self) -> Result<()> {
+        if let Some((broker, work, id)) = self.agent.as_ref().and_then(|a| a.opened.get()) {
+            broker
+                .withdraw_request(&self.app, work, id, "question")
+                .await?;
+        }
+        Ok(())
+    }
 }
 struct McpAnswer030 {
     schema: jsonschema::Validator,
@@ -437,7 +453,7 @@ impl crate::engine::calls::native::HostPort for CallHumans030 {
     fn agent_reply_admission(
         &self,
     ) -> Option<&crate::engine::calls::native::raw_mcp::ToolAdmission> {
-        self.agent.as_ref().map(|(_, admission)| admission)
+        self.agent.as_ref().map(|agent| &agent.admission)
     }
 
     fn supports_human_requests(&self) -> bool {
@@ -487,7 +503,11 @@ impl crate::engine::calls::native::HostPort for CallHumans030 {
     ) -> crate::engine::calls::native::Result<crate::engine::calls::native::HumanTicket> {
         if raw.len() > 65_536 {
             return Err(crate::engine::calls::native::CallError::new(
-                "INPUT_LIMIT",
+                if self.agent.is_some() {
+                    "HOST_CAPABILITY"
+                } else {
+                    "INPUT_LIMIT"
+                },
                 "MCP question exceeds 65536 bytes",
             ));
         }
@@ -508,7 +528,16 @@ impl crate::engine::calls::native::HostPort for CallHumans030 {
         } else {
             request["params"]["requestedSchema"].clone()
         };
-        let mut validator = McpAnswer030::compile(&schema).map_err(transport_error)?;
+        let mut validator = McpAnswer030::compile(&schema).map_err(|error| {
+            if self.agent.is_some() {
+                crate::engine::calls::native::CallError::new(
+                    "HOST_CAPABILITY",
+                    "Unsupported agent MCP schema",
+                )
+            } else {
+                transport_error(error)
+            }
+        })?;
         validator.agent = self.agent.is_some();
         let host = self.app.clone();
         let broker = host
@@ -518,7 +547,8 @@ impl crate::engine::calls::native::HostPort for CallHumans030 {
             .await
             .map_err(transport_error)?;
         let _operation = broker.operation.lock().await;
-        let work = if let Some((attempt, _)) = &self.agent {
+        let work = if let Some(agent) = &self.agent {
+            let attempt = &agent.attempt;
             if call.system_id != self.identity.system_start_id
                 || call.run_id != self.identity.flow_invocation_id
                 || call.work_id != attempt.work().activation_id
@@ -552,13 +582,17 @@ impl crate::engine::calls::native::HostPort for CallHumans030 {
             "server":server, "question":request["params"]["message"],
             "expectedResponse":"", "schema":contract, "protocolRequest":request
         });
-        if let Some((attempt, _)) = &self.agent {
+        if let Some(agent) = &self.agent {
+            let attempt = &agent.attempt;
             payload["providerAttemptId"] = attempt.provider_attempt_id().into();
         }
         let ticket = broker
             .open_question(&host, &work, payload, Arc::new(validator))
             .await
             .map_err(transport_error)?;
+        if let Some(agent) = &self.agent {
+            let _ = agent.opened.set((broker.clone(), work, ticket.id.clone()));
+        }
         broker
             .pump(&host, &CancellationToken::new())
             .await
@@ -579,12 +613,24 @@ impl crate::engine::calls::native::HostPort for CallHumans030 {
             .broker(&host, &self.pool, &self.identity)
             .await
             .map_err(transport_error)?;
+        // Preserve the remaining machine budget. Only human input pauses it,
+        // never the outbound answer or the subsequent tool execution.
+        let paused = self.agent.as_ref().and_then(|agent| {
+            let now = tokio::time::Instant::now();
+            let deadline = (*agent.deadline.borrow())?;
+            let remaining = deadline.checked_duration_since(now)?;
+            agent.deadline.send_replace(None);
+            Some((&agent.deadline, remaining))
+        });
         loop {
             if broker
                 .resolution_ready(ticket)
                 .await
                 .map_err(transport_error)?
             {
+                if let Some((clock, remaining)) = paused {
+                    clock.send_replace(tokio::time::Instant::now().checked_add(remaining));
+                }
                 let _operation = broker.operation.lock().await;
                 let decision = broker
                     .take_resolution(&host, ticket)

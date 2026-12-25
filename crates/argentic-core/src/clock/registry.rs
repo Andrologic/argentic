@@ -185,10 +185,16 @@ impl HumanWaitRegistry {
         }
         self.close(i, answer.clone(), false, now)
     }
-    pub(crate) fn cancel_ask(&mut self, id: &Value, now: &Value, marker: &str) -> Result<()> {
+    pub(crate) fn cancel_request(
+        &mut self,
+        id: &Value,
+        now: &Value,
+        marker: &str,
+        expected: &str,
+    ) -> Result<()> {
         let i = self.get(id)?;
-        if !self.requests[i].1.input.get("kind").eq_str("ask") {
-            return plain("Cancellation requires an action request.");
+        if !self.requests[i].1.input.get("kind").eq_str(expected) {
+            return plain("Cancellation request kind mismatch.");
         }
         if self.requests[i].1.resolution.is_none() {
             let answer = o([("kind", s("decision")), ("decision", s("no"))]);

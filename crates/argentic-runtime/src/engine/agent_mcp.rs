@@ -285,7 +285,7 @@ impl Equipment {
             cancel,
             String::new(),
         );
-        state.questions = questions;
+        state.questions = context.agent_mcp_questions && questions;
         let result = async {
             let mut budget = CatalogueBudget::default();
             for name in agent["mcpServers"].as_array().into_iter().flatten() {
@@ -361,7 +361,7 @@ impl Equipment {
                 let mut session = upstream.session.lock().await;
                 let session = session.wire.as_mut().expect("owned discovery session");
                 session
-                    .initialize_agent(questions, &upstream.identity, &control)
+                    .initialize_agent(state.questions, &upstream.identity, &control)
                     .await
                     .map_err(transport_error)?;
                 let listed = session
@@ -1174,6 +1174,7 @@ impl Bridge {
     fn question_port(
         &self,
         (server, tool, effect): (&str, &str, Effect),
+        deadline: tokio::sync::watch::Sender<Option<Instant>>,
     ) -> crate::engine::human::executor::CallHumans030 {
         use crate::engine::calls::native::CallError;
         let host = self.host.clone();
@@ -1214,7 +1215,12 @@ impl Bridge {
             app: self.admission.human_host(),
             pool: self.admission.work_store(),
             identity: self.work.identity().clone(),
-            agent: Some((self.work.clone(), admission)),
+            agent: Some(crate::engine::human::executor::AgentQuestion {
+                attempt: self.work.clone(),
+                admission,
+                deadline,
+                opened: Default::default(),
+            }),
         }
     }
 
@@ -1271,35 +1277,61 @@ impl Bridge {
             .clone()
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         identity.provider_attempt_id = Some(self.work.provider_attempt_id().into());
-        let humans = self.questions.then(|| self.question_port(admitted));
+        let limit = deadline.or_else(|| linux.then(|| Instant::now() + LINUX_STDIO_TOOL_TIMEOUT));
+        let (clock, mut observed) = tokio::sync::watch::channel(limit);
+        let humans = self
+            .questions
+            .then(|| self.question_port(admitted, clock.clone()));
         let port = humans.as_ref().map_or(
             &NoHuman as &dyn crate::engine::calls::native::HostPort,
             |port| port,
         );
         let result = wire.finish_tool_call(pending, port, &identity, control);
-        let receipt = if let Some(deadline) = deadline {
-            match tokio::time::timeout_at(deadline, result).await {
-                Ok(result) if Instant::now() < deadline => result,
-                _ => return Some(self.budget_expired(wire)),
-            }
-        } else if linux {
-            let result = tokio::time::timeout(LINUX_STDIO_TOOL_TIMEOUT, result);
-            #[cfg(test)]
+        #[cfg(test)]
+        if linux {
             self.admission
                 .test_yield("mcp.dispatch.timeout_armed")
                 .await;
-            tokio::select! {
-                biased;
-                _ = exhausted.cancelled() => Err(crate::engine::calls::native::CallError::new(
-                    "MCP_NETWORK_BUDGET", NETWORK_BUDGET_EXHAUSTED,
-                )),
-                result = result => result
-                    .unwrap_or_else(|_| Err(crate::engine::calls::native::CallError::new(
-                        "TIMEOUT", "Local MCP tool timed out",
-                    ))),
+        }
+        let timeout = async {
+            loop {
+                let current = *observed.borrow_and_update();
+                tokio::select! {
+                    biased;
+                    _ = observed.changed() => continue,
+                    _ = async { match current {
+                        Some(at) => tokio::time::sleep_until(at).await,
+                        None => std::future::pending().await,
+                    }} => break,
+                }
             }
+        };
+        let outcome = tokio::select! {
+            biased;
+            _ = exhausted.cancelled(), if linux => Some(Err(crate::engine::calls::native::CallError::new(
+                "MCP_NETWORK_BUDGET", NETWORK_BUDGET_EXHAUSTED,
+            ))),
+            _ = timeout, if limit.is_some() => None,
+            result = result => Some(result),
+        };
+        let timed_out = outcome.is_none() || clock.borrow().is_some_and(|at| Instant::now() >= at);
+        if timed_out || matches!(outcome, Some(Err(_))) {
+            if let Some(port) = &humans {
+                if let Err(error) = port.withdraw_open_question().await {
+                    tracing::warn!(code = %error.code, "Cannot withdraw MCP question");
+                }
+            }
+        }
+        let receipt = if timed_out {
+            if deadline.is_some() {
+                return Some(self.budget_expired(wire));
+            }
+            Err(crate::engine::calls::native::CallError::new(
+                "TIMEOUT",
+                "Local MCP tool timed out",
+            ))
         } else {
-            result.await
+            outcome.expect("completed tool call")
         };
         #[cfg(all(
             target_os = "linux",
