@@ -230,6 +230,19 @@ struct UpstreamSession {
     cleanup: Option<JoinHandle<bool>>,
 }
 
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+fn read_scope_matches(
+    expected: &Value,
+    guards: &mcp_stdio::PolicyGuards,
+    paths: &PathContext,
+) -> bool {
+    mcp_stdio::live_layers(guards, paths)
+        .is_ok_and(|layers| mcp_stdio::read_scope(&layers) == *expected)
+}
+
 impl UpstreamSession {
     fn check_read_scope(
         &mut self,
@@ -245,9 +258,7 @@ impl UpstreamSession {
             .as_ref()
             .and_then(raw_mcp::Session::linux_read_scope)
         {
-            if !mcp_stdio::live_layers(_guards, _paths)
-                .is_ok_and(|layers| mcp_stdio::read_scope(&layers) == *expected)
-            {
+            if !read_scope_matches(expected, _guards, _paths) {
                 self.retire_wire();
                 return false;
             }
@@ -1214,6 +1225,7 @@ impl Bridge {
 
     fn question_port(
         &self,
+        _wire: &raw_mcp::Session,
         (server, tool, effect): (&str, &str, Effect),
         deadline: tokio::sync::watch::Sender<Option<Instant>>,
     ) -> crate::engine::human::executor::CallHumans030 {
@@ -1224,9 +1236,19 @@ impl Bridge {
         let operator = self.admission.clone();
         let server = server.to_owned();
         let tool = tool.to_owned();
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ))]
+        let scope = _wire.linux_read_scope().cloned().map(Arc::new);
         // An answer is a new outbound message. Recheck the admitted tool and
         // hold the live leases only through handoff, never across human input.
         let admission: raw_mcp::ToolAdmission = Arc::new(move |_| {
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            ))]
+            let scope = scope.clone();
             let (host, project, paths, operator, server, tool) = (
                 host.clone(),
                 project.clone(),
@@ -1242,6 +1264,17 @@ impl Bridge {
                         .await
                         .map_err(|_| refused())?;
                 if live > effect {
+                    return Err(refused());
+                }
+                #[cfg(all(
+                    target_os = "linux",
+                    any(target_arch = "aarch64", target_arch = "x86_64")
+                ))]
+                if scope
+                    .as_ref()
+                    .is_some_and(|expected| !read_scope_matches(expected, &leases, &paths))
+                {
+                    // A failed handoff retires the Linux process in finish.
                     return Err(refused());
                 }
                 let gate = operator
@@ -1323,7 +1356,7 @@ impl Bridge {
         let (clock, mut observed) = tokio::sync::watch::channel(limit);
         let humans = self
             .questions
-            .then(|| self.question_port(admitted, clock.clone()));
+            .then(|| self.question_port(wire, admitted, clock.clone()));
         let port = humans.as_ref().map_or(
             &NoHuman as &dyn crate::engine::calls::native::HostPort,
             |port| port,
@@ -1766,6 +1799,43 @@ mod tests {
                     guard,
                 ))
             })
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[tokio::test]
+    async fn mcp_answer_rechecks_read_scope_even_when_tool_stays_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = PathContext {
+            workspace: dir.path().to_owned(),
+            home: dir.path().to_owned(),
+        };
+        let workspace = serde_json::from_value::<RequestedPermissions>(json!("workspace")).unwrap();
+        let policy = Arc::new(CurrentPolicy {
+            ceiling: Arc::new(RwLock::new(workspace.clone())),
+            project: Arc::new(RwLock::new(workspace.clone())),
+        });
+        let host = HostContext::new(paths.workspace.clone(), policy.clone());
+        let lock = || lock_tool_policy(&host, "project", &paths, "issues", "check", Effect::Allow);
+        let (_, leases) = lock().await.unwrap();
+        let scope = mcp_stdio::read_scope(&mcp_stdio::live_layers(&leases, &paths).unwrap());
+        assert!(read_scope_matches(&scope, &leases, &paths));
+        drop(leases);
+
+        for layer in [&policy.ceiling, &policy.project] {
+            *layer.try_write().unwrap() = serde_json::from_value(json!({
+                "preset":"workspace",
+                "rules":[{"action":"read","match":"secret.txt","effect":"deny"}]
+            }))
+            .unwrap();
+            let (effect, leases) = lock().await.unwrap();
+            assert_eq!(effect, Effect::Allow);
+            assert!(!read_scope_matches(&scope, &leases, &paths));
+            drop(leases);
+            *layer.try_write().unwrap() = workspace.clone();
         }
     }
 
