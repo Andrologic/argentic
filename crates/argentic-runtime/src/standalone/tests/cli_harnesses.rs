@@ -443,7 +443,7 @@ async fn stopping_a_cli_agent_joins_the_process_and_retires_its_tool_server() {
     )
 ))]
 #[tokio::test]
-async fn cli_shell_publishes_only_through_the_native_sandbox() {
+async fn cli_shell_publication_invalidates_an_earlier_file_read() {
     #[cfg(target_os = "linux")]
     if argentic_harness::tools::shell_preflight().is_err() {
         assert_ne!(std::env::var("ARGENTIC_REQUIRE_BWRAP").as_deref(), Ok("1"));
@@ -453,6 +453,7 @@ async fn cli_shell_publishes_only_through_the_native_sandbox() {
     doc["agents"]["worker"]["permissions"] = json!("workspace");
     doc["flow"]["steps"]["read"]["prompt"] = json!("Run command");
     let f = Fixture::new(&doc.to_string());
+    std::fs::write(f.workspace.join("shell.txt"), "before").unwrap();
     let host = f
         .open()
         .await

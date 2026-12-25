@@ -164,7 +164,10 @@ The CLI calls a private, authenticated MCP service on loopback. Argentic
 checks each tool call against the work's permissions. It owns file access,
 the sandboxed shell on supported platforms, publication, person approvals,
 selected skills and permitted MCP servers. The tool list stays fixed for
-the work. External MCP servers still require the [host's MCP permissions
+the work. Once a CLI reads a text file, replacing it with `write` requires
+a complete read of the current version. A partial read still permits a
+targeted edit under the work's read and write permissions.
+External MCP servers still require the [host's MCP permissions
 and setup](#remote-endpoints-and-codex-equipment). Tool requests have a
 1 MiB body limit. CLI output is limited to 32 MiB per invocation.
 
@@ -664,8 +667,8 @@ and requires Bubblewrap, seccomp, pidfds and Landlock. Qualification probes
 both the isolated sandbox and the network relay and reports
 `MCP_SANDBOX_UNAVAILABLE` if either mode fails. Startup diagnostics stay in
 the host's debug logs.
-Direct call steps and the Codex adapter still require macOS ARM64 for local
-stdio. Windows reports `MCP_STDIO_UNAVAILABLE`.
+Direct call steps and the Codex, Claude Code and OpenCode adapters require
+macOS ARM64 for local stdio. Windows reports `MCP_STDIO_UNAVAILABLE`.
 
 An AgSDL project selects its program by a relative path or bare
 name listed in that server's `mcpFiles`. Argentic verifies the retained bytes
@@ -1433,8 +1436,11 @@ accepted turn was silent. `response` itself is null while the activation is
 unfinished, and after a failure or a cancellation. The conditions and errors
 are those of [`read_argentic_response`](#reading-the-accepted-argentic-response).
 
-Read every human request before answering. Native action approvals use `decision`
-with `yes` or `no`; ordinary flow choices use `{"kind":"approval","choice":"yes","comment":"..."}`.
+Read every human request before answering. For Claude Code and OpenCode
+tool approvals, parse the request's `flowJson` and inspect its
+`content.actionJson`. The legacy top-level `content` can contain an empty
+question. Native action approvals use `decision` with `yes` or `no`.
+Ordinary flow choices use `{"kind":"approval","choice":"yes","comment":"..."}`.
 Question answers use `{"kind":"question","answerJson":"..."}`. These are person
 submissions, not callbacks authorizing a physical response. The engine correlates
 and consumes them under its existing guards. A final result is validated by the

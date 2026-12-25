@@ -70,6 +70,7 @@ impl Executor {
         let person =
             (work.policy.reviewer() == Some(Reviewer::Person)).then(|| self.approvals.clone());
         registry = registry
+            .with_direct_read_tracking(credential.as_deref())
             .with_repository_credentials(&credential.as_deref().into_iter().collect::<Vec<_>>())
             .with_authorizer(Arc::new(ToolApprovals {
                 approvals: person.clone(),

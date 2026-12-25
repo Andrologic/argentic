@@ -103,7 +103,11 @@ if "Use equipment" in data:
     assert "allowed value" in tool("mcp__first__check", value="allowed value")
 if "Run command" in data:
     assert "shell" in names
+    assert "before" in tool("read", path="shell.txt")
     tool("shell", command="printf '%s' checked > shell.txt")
+    conflict = tool("write", True, path="shell.txt", content="stale overwrite")
+    assert "changed since the last read" in conflict
+    assert "checked" in tool("read", path="shell.txt")
 elif "Write memo" in data:
     assert "write" in names and "shell" not in names
     tool("write", path="memo.txt", content="handoff text")

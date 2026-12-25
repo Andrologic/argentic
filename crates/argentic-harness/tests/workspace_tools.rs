@@ -29,6 +29,34 @@ async fn call(registry: &Arc<Registry>, name: &str, args: Value) -> Result<Strin
         .map(|page| page.text)
 }
 
+#[tokio::test]
+async fn tracked_direct_calls_require_a_complete_current_view_after_reading() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("notes");
+    let key = "synthetic-direct-credential";
+    let tools = Arc::new(
+        registry(dir.path(), Some(Preset::Workspace), &[]).with_direct_read_tracking(Some(key)),
+    );
+    let read = json!({"path":"notes"});
+    let write = json!({"path":"notes","content":"merged"});
+    fs::write(&file, key).unwrap();
+    let text = call(&tools, "read", read.clone()).await.unwrap();
+    assert!(text.contains("[redacted]") && !text.contains(key));
+    assert!(call(&tools, "write", write.clone()).await.is_err());
+    fs::write(&file, "first\nsecond\n").unwrap();
+    call(&tools, "read", json!({"path":"notes","limit":1}))
+        .await
+        .unwrap();
+    assert!(call(&tools, "write", write.clone()).await.is_err());
+    call(&tools, "read", read.clone()).await.unwrap();
+    fs::write(&file, "outside update").unwrap();
+    assert!(call(&tools, "write", write.clone()).await.is_err());
+    assert_eq!(fs::read_to_string(&file).unwrap(), "outside update");
+    call(&tools, "read", read).await.unwrap();
+    call(&tools, "write", write).await.unwrap();
+    assert_eq!(fs::read_to_string(file).unwrap(), "merged");
+}
+
 #[test]
 fn file_tool_schemas_document_only_their_own_parameters() {
     let dir = tempfile::tempdir().unwrap();
