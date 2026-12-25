@@ -29,6 +29,22 @@ impl crate::host::PolicySource for UnavailablePolicy {
     }
 }
 
+/// Read-only layers that allow only the named peer tools.
+fn exact_tools(tools: &[&str]) -> Value {
+    let rules: Vec<_> = tools
+        .iter()
+        .map(|tool| json!({"action":"mcp","match":format!("peer/{tool}"),"effect":"allow"}))
+        .collect();
+    json!({"preset":"read-only","rules":rules})
+}
+
+async fn set_exact_policy(policy: &crate::test_context::Policy, tools: &[&str]) {
+    let layer = || serde_json::from_value(exact_tools(tools)).unwrap();
+    policy.set_ceiling(layer()).await;
+    policy.set_project(layer()).await;
+    policy.set_project_read_only(true);
+}
+
 fn authorize_peer(context: HostContext) -> HostContext {
     context.with_mcp_http(Arc::new(|_, server, _, _, names| {
         assert_eq!(server, "peer");
@@ -131,12 +147,17 @@ async fn crash_before_route(root: &Path) -> ! {
         });
     }
     std::fs::write(project.join("agsdl.json"), document.to_string()).unwrap();
+    let mut fixture = json!({"entry":{},"timeline":[]});
+    if cut == "unused" {
+        fixture["mcpOnly"] = json!(true);
+    }
+    if cut == "exact" {
+        fixture["capturedPermissions"] = json!({
+            "agsdlHostPermissions":exact_tools(&["build", "ship"]),"readOnly":true
+        });
+    }
     let f = Fixture::new_in(
-        if cut == "unused" {
-            r#"{"entry":{},"timeline":[],"mcpOnly":true}"#
-        } else {
-            r#"{"entry":{},"timeline":[]}"#
-        },
+        &fixture.to_string(),
         false,
         Some(&project),
         tempfile::tempdir_in(root).unwrap(),
@@ -147,7 +168,9 @@ async fn crash_before_route(root: &Path) -> ! {
             "call.received"
         }
         AFTER_END_RECORD => AFTER_END_RECORD,
-        "call.terminal" | "stopped" | "chain" | "second" | "fork" | "unused" => "call.terminal",
+        "call.terminal" | "stopped" | "chain" | "second" | "fork" | "unused" | "exact" => {
+            "call.terminal"
+        }
         _ => unreachable!(),
     };
     let hook = f.host.flow030().install_nth_operator_test_hook(
@@ -158,7 +181,14 @@ async fn crash_before_route(root: &Path) -> ! {
             1
         },
     );
-    let config = authorize_peer(f.config.clone());
+    let config = if cut == "exact" {
+        let (config, policy) = crate::test_context::context_with_policy(f.config.root().to_owned());
+        set_exact_policy(&policy, &["build", "ship"]).await;
+        config
+    } else {
+        f.config.clone()
+    };
+    let config = authorize_peer(config);
     let _tasks = start_calls(
         &f,
         config.clone(),
@@ -273,6 +303,8 @@ async fn entry_call_routes_once_across_process_restart() {
         HumanReadUnavailable,
         JoinOnly,
         PolicyDenied,
+        ExactTools,
+        ExactToolWithdrawn,
         ForeignCapture,
         Corrupt(&'static str),
     }
@@ -316,6 +348,8 @@ async fn entry_call_routes_once_across_process_restart() {
         HumanReadUnavailable,
         JoinOnly,
         PolicyDenied,
+        ExactTools,
+        ExactToolWithdrawn,
         ForeignCapture,
         Corrupt("UPDATE engine_flow030_call_recovery SET physical_end=NULL"),
         Corrupt("UPDATE engine_flow030_call_recovery SET executor_json=json_set(executor_json,'$.identity.requestId','other:2')"),
@@ -336,6 +370,7 @@ async fn entry_call_routes_once_across_process_restart() {
             | ReplayUnavailable | Stop | PolicyDenied => "second",
             Fork => "fork",
             UnusedComposition => "unused",
+            ExactTools | ExactToolWithdrawn => "exact",
             JoinOnly => AFTER_END_RECORD,
             StoppedBeforeCrash => "stopped",
             _ => "call.terminal",
@@ -385,8 +420,12 @@ async fn entry_call_routes_once_across_process_restart() {
         }
         let (config, policy) =
             crate::test_context::context_with_policy(path.parent().unwrap().join("config"));
-        if case != PolicyDenied {
-            policy.workspace().await;
+        match case {
+            PolicyDenied => (),
+            ExactTools => set_exact_policy(&policy, &["build", "ship"]).await,
+            // The completed Call stays authorized, but its successor does not.
+            ExactToolWithdrawn => set_exact_policy(&policy, &["build"]).await,
+            _ => policy.workspace().await,
         }
         let config = if case == NoHttp {
             config
@@ -586,6 +625,7 @@ async fn entry_call_routes_once_across_process_restart() {
         if !matches!(
             case,
             Resume
+                | ExactTools
                 | SameGeneration
                 | ThreeRestarts
                 | ReceivedChain

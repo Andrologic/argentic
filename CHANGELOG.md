@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- A direct call to a remote MCP server can run in a read-only project if an
+  `mcp` rule allows its exact `server/tool`. The captured host ceiling, the
+  current host ceiling and the current project must all admit it, at launch, on
+  restart and before each request. Commands and local stdio servers still need
+  the `workspace` preset and a writable project.
+  [Details](crates/argentic-runtime/HOST.md#permissions-for-direct-calls)
+
 ## 0.2.0
 
 The three Rust crates ship together at 0.2.0. Both Argentic modules use

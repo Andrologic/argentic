@@ -494,13 +494,14 @@ private data root passed to `OpenedSource::retain`. Call
 `retained.bind_scope(&mut scope)?` before preparing the registry and persist that
 scope unchanged in `callScopeJson`. It binds the retained root, the declared
 paths and the secret names. For an approved MCP call step, report the native
-`call.mcp` capability in the registry. Direct calls require the existing
-workspace host and project permissions. macOS ARM64 uses Seatbelt for local
-stdio. On Linux ARM64 and x86-64, local stdio is available to Argentic agents
-and requires Bubblewrap, seccomp, pidfds and Landlock. Qualification probes
-both the isolated sandbox and the network relay and reports
-`MCP_SANDBOX_UNAVAILABLE` if either mode fails. Startup diagnostics stay in
-the host's debug logs.
+`call.mcp` capability in the registry. Direct stdio calls require the
+`workspace` preset for the host and project, with a writable project. See
+[Permissions for direct calls](#permissions-for-direct-calls) for remote
+servers. macOS ARM64 uses Seatbelt for local stdio. On Linux ARM64 and
+x86-64, local stdio is available to Argentic agents and requires Bubblewrap,
+seccomp, pidfds and Landlock. Qualification probes both the isolated sandbox
+and the network relay and reports `MCP_SANDBOX_UNAVAILABLE` if either mode
+fails. Startup diagnostics stay in the host's debug logs.
 Direct call steps and the Codex adapter still require macOS ARM64 for local
 stdio. Windows reports `MCP_STDIO_UNAVAILABLE`.
 
@@ -599,6 +600,49 @@ ceiling that excludes the retained project. Keep the entire private data
 directory outside all agent write grants. Macro must protect it from changes
 by other processes and from replacement between validation and launch,
 including when Macro provides its own sandbox or workspace mounts.
+
+### Permissions for direct calls
+
+A direct call has no agent whose permissions it could use. Argentic checks
+three layers: the host ceiling captured at Start (`agsdlHostPermissions` in
+`callPermissionsJson`), the current host ceiling and the current project
+permissions. A call runs in one of two cases:
+
+- All three layers are the `workspace` preset and the project is writable, both
+  in the capture and now. This is the only way to run `command` steps and local
+  stdio servers.
+- The call targets a server declared with `url`, each layer is either the
+  `workspace` preset or an exact rule for that tool, and at least one layer has
+  the exact rule. The project can be read-only.
+
+An exact rule has action `mcp`, effect `allow` and the pattern `server/tool`
+with no wildcard:
+
+```json
+{"preset":"read-only","rules":[{"action":"mcp","match":"docs/search","effect":"allow"}]}
+```
+
+A server-wide pattern, a wildcard or the `full` preset does not authorize a
+direct call. A matching `ask` or `deny` rule in the same layer refuses it,
+whatever the rule order, because direct calls have no approval prompt. The
+exact rule applies only when the captured `mode` is `Implement`. It grants no
+file, shell or network access, and `McpHttpAuthorizer` must still approve the
+endpoint. An endpoint on loopback counts as remote if the document declares it
+with `url`, so a host must not add exact rules for its own built-in servers.
+
+Argentic checks the policy before connecting and again, under the policy
+leases, before it hands over each tool request, continuation or form answer.
+Changing the current host or project policy therefore withdraws the right from
+later requests, including one whose session is already initialized. A refusal
+before dispatch gives the step the `CALL_FAILED` outcome.
+`HostState::recover_call_routes` requires the current policy to admit every
+call step in the compiled plan, including completed ones. Otherwise it does
+not resume the run. Adding a rule after Start does not extend a run whose
+captured ceiling lacks it.
+
+The host and project ceilings also bound agents. An agent in the same flow
+gets a tool only if its own `permissions` allow it and it is equipped with the
+server.
 
 ### Private bearer prompts for direct calls
 
