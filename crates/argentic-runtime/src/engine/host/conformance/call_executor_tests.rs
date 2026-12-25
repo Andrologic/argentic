@@ -1,11 +1,23 @@
 //! Production call adapter, real confined children, native supervisor and Rust adapters.
 use super::*;
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )
+))]
 async fn host_fixture(document: Value) -> (Fixture, crate::tasks::StreamTasks) {
     host_fixture_with_entry(document, json!({})).await
 }
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )
+))]
 async fn host_fixture_with_entry(
     document: Value,
     entry: Value,
@@ -171,7 +183,14 @@ fn document(step: Value) -> Value {
     json!({"contract":"agsdl-0.3.0","id":"native-calls","agents":{},"flow":{"entry":"check","steps":{"check":step}}})
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )
+))]
+#[cfg_attr(target_os = "linux", ignore = "Requires Bubblewrap and Landlock")]
 #[tokio::test]
 async fn native_commands_normalize_and_route_without_git_or_agents() {
     for (step, expected) in [
@@ -3814,3 +3833,67 @@ mod private_mcp;
 
 #[cfg(unix)]
 mod exact_mcp;
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+#[tokio::test]
+#[ignore = "Requires Bubblewrap and Landlock"]
+async fn linux_command_stop_and_deadline_join_detached_children() {
+    for timeout in [false, true] {
+        let mut step = json!({"type":"call","command":r#"
+            setsid --wait /bin/sh -c 'exec 9>alive; flock -x 9 || exit 1; echo ready > entered; sleep 120' &
+            wait"#,"onError":"after"});
+        if timeout {
+            step["timeoutMs"] = json!(1500);
+        }
+        let mut doc = document(step);
+        doc["flow"]["steps"]["after"] =
+            json!({"type":"call","command":"flock -n alive true && touch recovered"});
+        let (f, tasks) = host_fixture(doc).await;
+        let workspace = f._temp.path().join("workspace");
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !workspace.join("entered").exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let lock = std::fs::File::open(workspace.join("alive")).unwrap();
+        assert!(matches!(
+            lock.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        if !timeout {
+            crate::engine::flow::stop::request(
+                f.host.flow030(),
+                &f.pool,
+                &tasks,
+                &crate::persistence::dto::EngineStopRequest {
+                    system_start_id: f.owner.system_start_id.clone(),
+                    request_id: "stop-command".into(),
+                    activation_id: None,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let view = finish(&f).await;
+        lock.try_lock().expect("descendant survived termination");
+        assert_eq!(workspace.join("recovered").exists(), timeout);
+        if timeout {
+            assert!(
+                matches!(&view.state.activations[0].result, Some(WorkResultRecord030::Failed {error}) if error.code == "TIMEOUT")
+            );
+        } else {
+            assert_eq!(view.state.verdict.as_deref(), Some("cancelled"));
+        }
+    }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+mod linux_exact;

@@ -6,6 +6,12 @@ pub(crate) struct Policy {
     ceiling: Arc<tokio::sync::RwLock<crate::permissions::RequestedPermissions>>,
     project: Arc<tokio::sync::RwLock<crate::permissions::RequestedPermissions>>,
     project_read_only: std::sync::atomic::AtomicBool,
+    /// Exact Linux commands approved by the host, then by the project.
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    commands: std::sync::Mutex<[Option<Vec<String>>; 2]>,
 }
 impl Policy {
     pub(crate) async fn workspace(&self) {
@@ -14,6 +20,13 @@ impl Policy {
     }
     pub(crate) async fn set_ceiling(&self, permissions: crate::permissions::RequestedPermissions) {
         *self.ceiling.write().await = permissions;
+    }
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    pub(crate) fn set_commands(&self, host: Option<Vec<String>>, project: Option<Vec<String>>) {
+        *self.commands.lock().unwrap() = [host, project];
     }
     pub(crate) fn set_project_read_only(&self, read_only: bool) {
         self.project_read_only
@@ -30,7 +43,7 @@ impl PolicySource for Policy {
     fn lock_project<'a>(&'a self, _: &'a str) -> PolicyFuture<'a, ProjectPolicyLease> {
         Box::pin(async move {
             let guard = self.project.clone().read_owned().await;
-            Ok(ProjectPolicyLease::new(
+            let lease = ProjectPolicyLease::new(
                 ProjectToolPolicy {
                     read_only: self
                         .project_read_only
@@ -38,17 +51,35 @@ impl PolicySource for Policy {
                 },
                 guard.clone(),
                 guard,
-            ))
+            );
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            ))]
+            let lease = match self.commands.lock().unwrap()[1].clone() {
+                Some(commands) => lease.with_read_only_commands(commands),
+                None => lease,
+            };
+            Ok(lease)
         })
     }
     fn lock_ceiling(&self) -> PolicyFuture<'_, HostPolicyLease> {
         Box::pin(async move {
             let guard = self.ceiling.clone().read_owned().await;
-            Ok(HostPolicyLease::new(
+            let lease = HostPolicyLease::new(
                 guard.clone(),
                 format!("synthetic-ceiling:{}", serde_json::to_string(&*guard)?),
                 guard,
-            ))
+            );
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            ))]
+            let lease = match self.commands.lock().unwrap()[0].clone() {
+                Some(commands) => lease.with_read_only_commands(commands),
+                None => lease,
+            };
+            Ok(lease)
         })
     }
 }
@@ -61,6 +92,11 @@ pub(crate) fn context_with_policy(root: PathBuf) -> (HostContext, Arc<Policy>) {
         ceiling: Arc::new(tokio::sync::RwLock::new(Policy::permissions(false))),
         project: Arc::new(tokio::sync::RwLock::new(Policy::permissions(false))),
         project_read_only: Default::default(),
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ))]
+        commands: Default::default(),
     });
     (HostContext::new(root, policy.clone()), policy)
 }

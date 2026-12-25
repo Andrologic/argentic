@@ -25,6 +25,12 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+pub(crate) mod linux_command;
+
 pub(crate) struct CallExecutor030 {
     pub config: HostContext,
     pub pool: SqlitePool,
@@ -115,16 +121,13 @@ impl HostExecutor030 for CallExecutor030 {
                         let grant =
                             CallPermission::new(&inspection.capture, CallTarget::of(&prepared))
                                 .and_then(|permission| {
-                                    let access = require_current_call_policy(
-                                        &permission,
-                                        &global,
-                                        &project,
-                                    )?;
                                     let grant = grant(
                                         config.root(),
                                         &inspection.capture,
                                         &prepared,
-                                        access,
+                                        &permission,
+                                        &global,
+                                        &project,
                                     )?;
                                     Ok((grant, permission))
                                 });
@@ -466,6 +469,17 @@ pub(crate) fn qualify_restart(
     policy: &(HostPolicyLease, ProjectPolicyLease),
 ) -> Result<()> {
     check_workspace(&captured_call_scope(capture)?)?;
+    // Exact command approvals admit the commands of this plan and nothing else.
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    let exact_commands = linux_command::qualify(capture, &policy.0, &policy.1)?;
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )))]
+    let exact_commands = false;
     let document = argentic_core::durable_json::value(&capture.authored_source)?;
     let registry = argentic_core::durable_json::value(&capture.registry_json)?;
     let capabilities = registry["hostCapabilities"]
@@ -500,8 +514,10 @@ pub(crate) fn qualify_restart(
             (Some(server), Some(tool)) => CallTarget::Mcp { server, tool },
             _ => CallTarget::Command,
         };
-        let permission = CallPermission::new(capture, target)?;
-        require_current_call_policy(&permission, &policy.0, &policy.1)?;
+        if !(exact_commands && matches!(target, CallTarget::Command)) {
+            let permission = CallPermission::new(capture, target)?;
+            require_current_call_policy(&permission, &policy.0, &policy.1)?;
+        }
         let required = if let Some(server) = call["mcp"]["server"].as_str() {
             let declaration = &document["mcpServers"][server];
             if let Some(url) = declaration["url"].as_str() {
@@ -538,8 +554,18 @@ fn grant(
     data: &Path,
     capture: &StartCapture030,
     prepared: &PreparedCall030,
-    access: CallAccess,
+    permission: &CallPermission,
+    global: &HostPolicyLease,
+    project: &ProjectPolicyLease,
 ) -> Result<CommandGrant> {
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    if let PreparedCall030::Command { command, .. } = prepared {
+        return linux_command::grant(capture, command, global, project);
+    }
+    let access = require_current_call_policy(permission, global, project)?;
     let scope = captured_call_scope(capture)?;
     let mcp = match prepared {
         PreparedCall030::Mcp { server, .. } => Some(server.as_str()),
@@ -948,17 +974,10 @@ fn start_transport(
         PreparedCall030::Command { command, .. } => {
             let program = Path::new("/bin/sh");
             let args = ["-c".into(), command.clone()];
-            #[cfg(all(test, target_os = "linux"))]
-            let fixture = tests::call_bwrap_fixture(&grant, program, &args);
-            #[cfg(not(all(test, target_os = "linux")))]
-            let fixture = None;
-            let command = match fixture {
-                Some(command) => command,
-                None => grant
-                    .sandbox
-                    .command(program, &args, &grant.workspace, &grant.environment)
-                    .map_err(transport::CallError::transport)?,
-            };
+            let command = grant
+                .sandbox
+                .command(program, &args, &grant.workspace, &grant.environment)
+                .map_err(transport::CallError::transport)?;
             #[cfg(target_os = "linux")]
             let child = match config.private_data_root() {
                 Some(root) => crate::process::ContainedBackgroundProcess::spawn_with_reap_witness(
@@ -1463,57 +1482,6 @@ fn no_human() -> transport::CallError {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // Exercise the real transport and reaper on Linux without enabling Linux
-    // Command Calls in production. The crash fixture runs in its own test binary.
-    #[cfg(target_os = "linux")]
-    pub(super) fn call_bwrap_fixture(
-        grant: &CommandGrant,
-        program: &Path,
-        args: &[String],
-    ) -> Option<tokio::process::Command> {
-        let bwrap = std::env::var_os("ARGENTIC_CALL_STOP_BWRAP")?;
-        let mut command = crate::process::background_tokio_command(bwrap);
-        command
-            .env_clear()
-            .args([
-                "--unshare-user",
-                "--unshare-net",
-                "--unshare-ipc",
-                "--unshare-uts",
-            ])
-            .args(["--ro-bind", "/usr", "/usr", "--ro-bind", "/bin", "/bin"])
-            .args([
-                "--ro-bind",
-                "/lib",
-                "/lib",
-                "--ro-bind-try",
-                "/lib64",
-                "/lib64",
-            ])
-            .args(["--dev", "/dev", "--proc", "/proc", "--bind"])
-            .arg(&grant.workspace)
-            .args([
-                "/workspace",
-                "--chdir",
-                "/workspace",
-                "--setenv",
-                "PATH",
-                "/usr/bin:/bin",
-            ])
-            .args([
-                "/bin/sh",
-                "-c",
-                "printf 'MACRO_SEATBELT_STARTED_V1\n'; exec \"$@\"",
-                "fixture",
-            ])
-            .arg(program)
-            .args(args)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
-        Some(command)
-    }
 
     fn permission(captured: serde_json::Value, target: CallTarget<'_>) -> CallPermission {
         permission_in("Implement", captured, target)

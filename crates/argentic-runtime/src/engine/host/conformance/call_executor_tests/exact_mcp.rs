@@ -3,11 +3,18 @@ use super::*;
 use crate::test_context::Policy;
 use axum::{extract::State, http::StatusCode, response::IntoResponse, routing::post, Json, Router};
 
+type Apply = Box<dyn FnOnce() -> BoxFuture<'static, ()> + Send>;
+
 /// A policy change the peer applies while it answers the named method.
-#[derive(Clone)]
 struct Change {
     method: &'static str,
-    policy: Arc<Policy>,
+    apply: Apply,
+}
+
+/// Withdraws every rule of the project layer.
+fn withdraw(policy: &Arc<Policy>) -> Apply {
+    let policy = policy.clone();
+    Box::new(move || Box::pin(async move { policy.set_project(layer(&[])).await }))
 }
 
 #[derive(Clone, Default)]
@@ -42,7 +49,7 @@ async fn reply(State(peer): State<Peer>, Json(message): Json<Value>) -> axum::re
         .take_if(|change| change.method == method);
     if let Some(change) = change {
         // Waits for the lease of the current handoff, like a real revocation.
-        change.policy.set_project(layer(&[])).await;
+        (change.apply)().await;
     }
     let result = match method {
         "initialize" => json!({"protocolVersion":"2025-11-25","capabilities":{"tools":{}}}),
@@ -77,7 +84,17 @@ struct Run {
 }
 
 /// A read-only host, capture and project that allow the given patterns.
-async fn prepare(mut document: Value, patterns: [&[&str]; 3]) -> Run {
+async fn prepare(document: Value, patterns: [&[&str]; 3]) -> Run {
+    prepare_layers(document, patterns.map(rules), true, None).await
+}
+
+/// Captured, host and project layers, with optional exact commands in each.
+async fn prepare_layers(
+    mut document: Value,
+    [captured, host, project]: [Value; 3],
+    read_only: bool,
+    commands: Option<&[&str]>,
+) -> Run {
     let peer = Peer::default();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -86,18 +103,29 @@ async fn prepare(mut document: Value, patterns: [&[&str]; 3]) -> Run {
         .with_state(peer.clone());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     document["mcpServers"] = json!({"docs":{"url":format!("http://{addr}/mcp")}});
-    let [captured, host, project] = patterns;
-    let fixture = Fixture::new(
-        &json!({"document":document,"entry":{},"timeline":[],"nativeCalls":true,
-            "capturedPermissions":{"agsdlHostPermissions":rules(captured),"readOnly":true}})
-        .to_string(),
-    )
-    .await;
+    let mut fixture = json!({"document":document,"entry":{},"timeline":[],"nativeCalls":true,
+        "capturedPermissions":{"agsdlHostPermissions":captured,"readOnly":read_only}});
+    if let Some(commands) = commands {
+        fixture["linuxReadOnlyCommands"] = json!(commands);
+    }
+    let fixture = Fixture::new(&fixture.to_string()).await;
     let (config, policy) =
         crate::test_context::context_with_policy(fixture.config.root().to_owned());
-    policy.set_ceiling(layer(host)).await;
-    policy.set_project(layer(project)).await;
-    policy.set_project_read_only(true);
+    policy
+        .set_ceiling(serde_json::from_value(host).unwrap())
+        .await;
+    policy
+        .set_project(serde_json::from_value(project).unwrap())
+        .await;
+    policy.set_project_read_only(read_only);
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    if let Some(commands) = commands {
+        let list = || Some(commands.iter().map(|command| command.to_string()).collect());
+        policy.set_commands(list(), list());
+    }
     let config = config.with_mcp_http(Arc::new(move |_, server, _, addresses, _| {
         assert_eq!((server, addresses), ("docs", &[addr][..]));
         Some(BTreeMap::new())
@@ -165,7 +193,7 @@ async fn revocation_after_launch_prevents_the_tool_dispatch() {
     let run = prepare(document(search()), [&["docs/search"]; 3]).await;
     *run.peer.change.lock().unwrap() = Some(Change {
         method: "initialize",
-        policy: run.policy.clone(),
+        apply: withdraw(&run.policy),
     });
     let (view, peer) = run.finish().await;
     assert_eq!(error_code(&view, 0), Some("CALL_FAILED"));
@@ -181,7 +209,7 @@ async fn revocation_applies_to_the_next_call_of_the_same_tool() {
     let run = prepare(doc, [&["docs/search"]; 3]).await;
     *run.peer.change.lock().unwrap() = Some(Change {
         method: "tools/call",
-        policy: run.policy.clone(),
+        apply: withdraw(&run.policy),
     });
     let (view, peer) = run.finish().await;
     // The first request was already delivered and keeps its result.
@@ -340,3 +368,9 @@ async fn a_direct_call_grant_does_not_extend_agents_in_the_same_flow() {
         ])
     );
 }
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+mod with_commands;
