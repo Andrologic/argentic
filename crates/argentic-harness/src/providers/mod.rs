@@ -451,14 +451,21 @@ impl RunRequestCheckpoint {
 #[derive(Clone, Default)]
 pub struct DeliveryProgress {
     status: tokio::sync::watch::Sender<DeliveryStatus>,
-    // A steer already holds the run admission guard for the first poll.
-    pub(crate) steer_admitted: bool,
+    // The first poll already owns the steer admission. Subsequent sends
+    // must renew it, even when the previous response was just a 429.
+    pub(crate) renew_steer: Option<tokio::sync::mpsc::Sender<SteerRetry>>,
+    pub(crate) retry_offset: u32,
     remaining_attempts: Option<Arc<AtomicU32>>,
     pub(crate) preserve_parent_attempt: bool,
     main_attempt: Option<Arc<MainAttempt>>,
     summary_allowance: Option<Arc<AtomicU32>>,
     stats: Arc<DeliveryStats>,
     work_wire_attempts: Arc<AtomicU32>,
+}
+
+pub(crate) struct SteerRetry {
+    pub retries: u32,
+    pub permit: tokio::sync::oneshot::Sender<Option<tokio::sync::OwnedMutexGuard<()>>>,
 }
 
 #[derive(Default)]

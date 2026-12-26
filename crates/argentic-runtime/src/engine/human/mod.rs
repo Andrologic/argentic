@@ -845,11 +845,12 @@ impl HumanBroker030 {
         .fetch_one(&mut *tx)
         .await?;
         let state: FlowState030 = serde_json::from_str(&raw_state)?;
+        let kind: &str = row.try_get("kind")?;
         require(
             !state.stopping
                 && state.verdict.is_none()
                 && work_ids.iter().all(|id| {
-                    !state.operator_holds.contains_key(id)
+                    (kind == "plan" || !state.operator_holds.contains_key(id))
                         && state.activations.iter().any(|a| {
                             &a.id == id
                                 && a.phase == "running"
@@ -859,7 +860,6 @@ impl HumanBroker030 {
                 }),
             "Human answer targets a stale visit",
         )?;
-        let kind: &str = row.try_get("kind")?;
         let payload: Value = argentic_core::durable_json::value(row.try_get("payload_json")?)?;
         let receipt_id = uuid();
         let event = match &input.answer {

@@ -41,8 +41,8 @@ use crate::{
     config::Settings,
     providers::{
         contains_credential, credential::TextScreen, Chunk, DeliveryProgress, DeliveryStatus,
-        Finish, Message, ModelName, Provider, ProviderError, Request, RunRequestBudget, ToolCall,
-        ToolChoice, ToolDefinition, Usage, MIN_SCREENED_CREDENTIAL_BYTES,
+        Finish, Message, ModelName, Provider, ProviderError, Request, RunRequestBudget, SteerRetry,
+        ToolCall, ToolChoice, ToolDefinition, Usage, MIN_SCREENED_CREDENTIAL_BYTES,
     },
     tools::{Registry, ToolOutput, SUBMIT_RESULT},
 };
@@ -1070,7 +1070,7 @@ impl Instance<'_> {
         tool_bytes: usize,
         remaining: Option<u64>,
         attempt: &mut TurnAttempt,
-    ) -> Result<Response, Failure> {
+    ) -> Result<Option<Response>, Failure> {
         let mut messages = Cow::Borrowed(work.messages.as_slice());
         for hook in &self.harness.hooks {
             time::timeout_at(
@@ -1121,11 +1121,7 @@ impl Instance<'_> {
                     index += 1;
                 }
                 SteerAdmission::Defer => {
-                    self.port
-                        .settle_steer(&steer.id, self.steer_delivery_status(index))
-                        .await?;
-                    self.pending_steer.remove(index);
-                    self.uncertain_steers -= usize::from(index < self.uncertain_steers);
+                    self.defer_steer(index).await?;
                 }
             }
         }
@@ -1196,7 +1192,11 @@ impl Instance<'_> {
             async {
                 let provider = self.harness.provider.clone();
                 let mut transport = delivery.clone();
-                transport.steer_admitted = guard.is_some();
+                let mut renew = guard.as_ref().map(|_| {
+                    let (send, receive) = mpsc::channel(1);
+                    transport.renew_steer = Some(send);
+                    receive
+                });
                 let request = provider.stream(
                     Request {
                         model: &work.model,
@@ -1219,16 +1219,22 @@ impl Instance<'_> {
                 let opened = match first {
                     std::task::Poll::Ready(result) => result,
                     std::task::Poll::Pending if self.pending_steer.is_empty() => request.await,
-                    std::task::Poll::Pending => {
+                    std::task::Poll::Pending => loop {
                         tokio::select! {
                             biased;
                             _ = delivery.accepted() => {
                                 self.settle_steer().await?;
-                                request.await
+                                break request.await
                             }
-                            result = &mut request => result,
+                            Some(retry) = async { renew.as_mut()?.recv().await }, if renew.is_some() => {
+                                if !self.renew_steer(retry).await? {
+                                    self.retry_output_cap = Some(max_output_tokens);
+                                    return Ok(None);
+                                }
+                            }
+                            result = &mut request => break result,
                         }
-                    }
+                    },
                 };
                 if opened.is_ok() {
                     // Providers which return a stream directly have accepted the turn.
@@ -1329,7 +1335,7 @@ impl Instance<'_> {
                             if finish == Finish::Filtered {
                                 return Err(Failure::Filtered);
                             }
-                            return Ok(Response {
+                            return Ok(Some(Response {
                                 free_tokens: self.remaining_context(
                                     message_bytes + tool_bytes,
                                     observed_bytes,
@@ -1342,7 +1348,7 @@ impl Instance<'_> {
                                 calls,
                                 refused,
                                 finish,
-                            });
+                            }));
                         }
                     }
                 }
@@ -1359,6 +1365,9 @@ impl Instance<'_> {
             _ = cancel.cancelled() => Err(Failure::Cancelled),
             response = stream => response.unwrap_or(Err(ProviderError::TurnTimeout.into())),
         };
+        if matches!(response, Ok(None)) {
+            return response;
+        }
         match (&response, measurement.usage()) {
             (
                 Err(Failure::Provider(ProviderError::ContextBudgetExceeded {
@@ -1756,6 +1765,38 @@ impl Instance<'_> {
             }
         }
         Ok(!self.pending_steer.is_empty())
+    }
+
+    async fn defer_steer(&mut self, index: usize) -> Result<(), Failure> {
+        self.port
+            .settle_steer(
+                &self.pending_steer[index].id,
+                self.steer_delivery_status(index),
+            )
+            .await?;
+        self.pending_steer.remove(index);
+        self.uncertain_steers -= usize::from(index < self.uncertain_steers);
+        Ok(())
+    }
+
+    // Keep an eligible offer inside the same HTTP exchange. A withdrawal
+    // invalidates its serialized body. Rebuild with the same delivery
+    // evidence, retry count, and active-time deadline.
+    async fn renew_steer(&mut self, retry: SteerRetry) -> Result<bool, Failure> {
+        let mut guard = None;
+        for (index, steer) in self.pending_steer.iter().enumerate() {
+            drop(guard.take());
+            match self.port.admit_steer(&steer.id, self.cancel).await? {
+                SteerAdmission::Admit(admitted) => guard = admitted,
+                SteerAdmission::Defer => {
+                    self.defer_steer(index).await?;
+                    self.delivery.retry_offset = retry.retries;
+                    return Ok(false);
+                }
+            }
+        }
+        let _ = retry.permit.send(guard);
+        Ok(true)
     }
 
     async fn settle_steer(&mut self) -> Result<(), Failure> {

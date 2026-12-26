@@ -308,6 +308,16 @@ impl AgentOperator030 {
     /// Serialize the provider turn write with Stop and operator transitions.
     /// The guard is released before waiting for the server's response.
     pub async fn admit_turn(&self) -> Result<Option<OwnedMutexGuard<()>>> {
+        self.admit_action(false).await
+    }
+
+    /// A pure result already returned by a provider can finish while the run
+    /// defers routing. An individual interrupt, tool, check or new request
+    /// always requires release first.
+    pub(crate) async fn admit_action(
+        &self,
+        defer_result: bool,
+    ) -> Result<Option<OwnedMutexGuard<()>>> {
         let lease = self.host.start_lease().await?;
         let guard = self
             .host
@@ -328,15 +338,35 @@ impl AgentOperator030 {
             .fetch_one(&self.pool).await?;
         let state: FlowState030 = serde_json::from_str(&raw)?;
         let id = &self.attempt.work().activation_id;
-        if state.paused
-            || state.stopping
+        if state.stopping
             || state.verdict.is_some()
-            || state.operator_holds.contains_key(id)
             || !state
                 .activations
                 .iter()
                 .any(|a| a.id == *id && a.phase == "running" && a.stop_effect_id.is_none())
         {
+            return Ok(None);
+        }
+        if let Some(hold) = state.operator_holds.get(id) {
+            if !defer_result || !state.paused || hold.ready {
+                return Ok(None);
+            }
+            // A later Pause keeps an earlier individual Hold. Only the
+            // original Pause can accept a pure result for deferred routing.
+            let pause: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM engine_flow030_events
+                 WHERE system_id=? AND invocation_id=? AND event_id=?
+                   AND json_type(event_json,'$.kind.Operator.Pause')='object')",
+            )
+            .bind(&self.attempt.identity().system_start_id)
+            .bind(&self.attempt.identity().flow_invocation_id)
+            .bind(&hold.id)
+            .fetch_one(&self.pool)
+            .await?;
+            if !pause {
+                return Ok(None);
+            }
+        } else if state.paused {
             return Ok(None);
         }
         Ok(Some(guard))

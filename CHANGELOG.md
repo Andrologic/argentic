@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Native Argentic confirms operator holds at safe boundaries. Plan reviews
+  remain visible while paused. HTTP retries recheck pending steering and
+  preserve both retry limits and usage accounting.
+  [Operator controls](crates/argentic-runtime/HOST.md#operator-controls-for-agsdl-040)
+
 - `verify` compares retained journals in a live read-only snapshot.
   `--retain-checkpoints` and `startFromCheckpoint` expose explicit Argentic
   conversation imports to operators. Imported histories with a recorded

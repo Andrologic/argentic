@@ -111,6 +111,7 @@ pub(crate) type SteerDeliveryPort030 = Arc<
 #[derive(Clone)]
 pub struct WorkEventSink030 {
     pub(crate) retry: super::admission::RetrySignal,
+    pub(crate) plan_operator: Option<flow::operator::AgentOperator030>,
     attempt: FlowWorkAttempt030,
     emitter: EventEmitter030,
     sequence: Arc<AtomicU64>,
@@ -350,17 +351,19 @@ pub(crate) async fn start_agent_work030(
     claim
         .handoff_agent(tasks, policy, |attempt| {
             started = Some(attempt.clone());
+            let control = flow::operator::AgentOperator030::new(
+                operator_host, operator_pool, attempt.clone(), commands, operator_parked,
+            );
             let events = WorkEventSink030 {
                 retry,
+                plan_operator: plan_lock.as_ref().map(|_| control.clone()),
                 attempt: attempt.clone(),
                 emitter,
                 sequence: Arc::new(AtomicU64::new(0)),
                 serial: Default::default(),
             };
             let work = AgentWork030 {
-                operator: flow::operator::AgentOperator030::new(
-                    operator_host, operator_pool, attempt.clone(), commands, operator_parked,
-                ),
+                operator: control,
                 attempt,
                 capture: inspection.capture,
                 effect,
@@ -572,6 +575,7 @@ mod tests {
         for kind in ["visibleText", "submit", "check"] {
             let sink = WorkEventSink030 {
                 retry: Default::default(),
+                plan_operator: None,
                 attempt: FlowWorkAttempt030::registry_fixture030("diagnostic-work"),
                 sequence: Default::default(),
                 serial: Default::default(),

@@ -412,7 +412,7 @@ impl Instance<'_> {
                 if extra > 0 {
                     tools.enable_shell_output();
                 }
-                let response = self
+                let response = match self
                     .request(
                         turn,
                         work,
@@ -421,7 +421,12 @@ impl Instance<'_> {
                         remaining,
                         &mut attempt,
                     )
-                    .await;
+                    .await
+                {
+                    Ok(Some(response)) => Ok(response),
+                    Ok(None) => continue,
+                    Err(error) => Err(error),
+                };
                 self.persist_steer(&mut work.messages);
                 let lower = match &response {
                     Err(Failure::Provider(ProviderError::OutputLimitExceeded {

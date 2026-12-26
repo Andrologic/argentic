@@ -12,6 +12,7 @@ use input::WorkInput;
     any(target_arch = "aarch64", target_arch = "x86_64")
 ))]
 pub(crate) mod mcp_stdio;
+mod operator;
 mod port;
 mod prompt;
 pub(crate) mod publication;
@@ -651,7 +652,10 @@ impl Executor {
             .map_err(|_| config::invalid_model("model"))?;
         // Keep backoff local to this work's frozen main model. Other work
         // (including an override for the reviewer) shares only the pool.
-        let mut http = self.http.clone();
+        let operator = (self.supports_operator_hold()
+            && argentic_core::uses_040_flow(&work.capture.versions.contract))
+        .then_some(&work.operator);
+        let mut http = operator::gated(self.http.clone(), operator, false);
         if events.retry.enabled() {
             let retry = events.retry.clone();
             http = http.with_retry_observer(move || retry.report());
@@ -712,14 +716,16 @@ impl Executor {
             let model = name
                 .parse()
                 .map_err(|_| config::invalid_model("/reviewerModel"))?;
-            let (provider, reviewer_credential) =
-                match self.config.provider(&model, self.http.clone()) {
-                    Ok((provider, credential)) => (
-                        Some(provider),
-                        config::screened_credential(credential.as_deref()),
-                    ),
-                    Err(_) => (None, None),
-                };
+            let (provider, reviewer_credential) = match self
+                .config
+                .provider(&model, operator::gated(self.http.clone(), operator, true))
+            {
+                Ok((provider, credential)) => (
+                    Some(provider),
+                    config::screened_credential(credential.as_deref()),
+                ),
+                Err(_) => (None, None),
+            };
             Some(Arc::new(review::ModelReviewer {
                 reasoning_effort: self.config.reviewer_effort(&model),
                 model,
@@ -851,6 +857,7 @@ impl Executor {
         let mut port = port::Port::new(
             events,
             &work,
+            operator.cloned(),
             inbox,
             person,
             sources.clone(),

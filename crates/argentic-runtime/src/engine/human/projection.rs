@@ -249,7 +249,8 @@ pub(crate) async fn read_on(
             "ask" => {
                 json!({"kind":"actionApproval","title":payload["title"].as_str().unwrap_or(""),"actionJson":payload.to_string()})
             }
-            "plan" => json!({"kind":"plan","plan":payload["plan"].as_str().unwrap_or("")}),
+            "plan" => json!({"kind":"plan","plan":payload["text"].as_str()
+                .or_else(|| payload["plan"].as_str()).unwrap_or("")}),
             "question" => {
                 // An unreadable stored question cannot be answered: the broker
                 // parses the same payload again and would refuse the reply.

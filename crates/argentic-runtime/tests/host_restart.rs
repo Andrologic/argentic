@@ -6,6 +6,8 @@ use argentic_runtime::{
 mod admission;
 #[path = "support/mock_chat.rs"]
 mod mock_chat;
+#[path = "host_restart/native_hold.rs"]
+mod native_hold;
 use argentic_runtime::persistence::{
     dto::EngineOwner, flow030::FlowIdentity030, replay_verify030::verify_path030,
 };

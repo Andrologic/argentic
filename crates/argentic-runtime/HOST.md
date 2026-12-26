@@ -1850,6 +1850,11 @@ the process and its descendants before routing the recipient's result.
 
 ## Operator controls for AgSDL 0.4.0
 
+These controls also apply to 0.5.0, 0.7.0 and the run-input prototype.
+Check the captured `session.capabilities.operatorHold` and the capabilities
+of all executors in the run. Claude Code, OpenCode and runs equipped with
+MCP servers cannot be held.
+
 The Rust embedding API is `Engine::control_run(&self, pool: &SqlitePool,
 request: OperatorRequest) -> Result<FlowReceipt030>`. The standalone
 `Host::control_run(&self, request: OperatorRequest)` returns the same
@@ -1875,16 +1880,24 @@ with `scope`, `requestId` and `action`. The action takes one of these forms.
 
 - **Interrupt.** Use the current activation ID from the instance projection.
   The receipt records the request. Display `operatorWorks[activationId].kind`
-  as `holding` until Codex confirms the end of the turn, then `held`. The
+  as `holding` until the executor confirms the hold, then `held`. The
   activation stays open and retains its machine-time budget, conversation
-  and remaining corrections. An automatic plan reported before Codex
+  and remaining corrections. Codex interrupts its current turn.
+  An automatic plan reported before Codex
   confirms the turn ended carries over to the continued work. An action
   approval for the interrupted turn closes. The journal retains a recorded
   answer or a timeout reached at the hold and records when the turn closed
   before delivery.
   Any effects already committed remain in place.
+- **Native Argentic.** A request or tool already admitted can finish. At the
+  next safe boundary the harness waits before a new tool, completion check
+  or HTTP attempt, including a retry. The hold suspends the active turn
+  deadline. A pending plan review remains visible and can be answered or
+  expire. Its decision takes effect after release. An individual interrupt
+  also holds a final answer. A run pause alone allows a result needing no
+  further checks to finish with routing deferred until resume.
 - **Resume an agent.** Once held, use `resumeWork` to continue on the same
-  Codex thread. A person can also use the existing `deliver` operation on a
+  conversation. A person can also use the existing `deliver` operation on a
   held shared or named instance. A `steer` attempts receipt by the continued
   work through the ordinary steer evidence path. A `queue` releases the hold
   and appends the message in arrival order for its own work. In a flow,

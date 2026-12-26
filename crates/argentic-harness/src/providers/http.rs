@@ -267,7 +267,7 @@ impl HttpStream {
                 delivery.record_effort_fallback();
             }
         }
-        let mut retries = 0;
+        let mut retries = delivery.retry_offset;
         let mut full_tools = None;
         // An earlier request in this session saw the named choice refused.
         if request
@@ -281,8 +281,8 @@ impl HttpStream {
         let client = self
             .client
             .client(delivery.limits_attempts(), self.authenticated_loopback)?;
-        let mut uncertain_attempt = false;
-        let mut first_admitted = delivery.steer_admitted;
+        let mut uncertain_attempt = delivery.status() == DeliveryStatus::Uncertain;
+        let mut first_admitted = delivery.renew_steer.is_some();
         loop {
             let wire = client
                 .post(self.endpoint.clone())
@@ -290,7 +290,8 @@ impl HttpStream {
                 .json(&body)
                 .build()
                 .map_err(transport)?;
-            let admission = if std::mem::take(&mut first_admitted) {
+            let first = std::mem::take(&mut first_admitted);
+            let mut admission = if first {
                 None
             } else if let Some(gate) = &self.client.attempt_gate {
                 loop {
@@ -302,18 +303,29 @@ impl HttpStream {
                         _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
                         held = delivery.stats.clock.hold(gate.as_ref(), &mut budget.deadline) => held?,
                     }
-                    // The sender's clock can expire during an operator hold.
-                    // Let the work recheck the original offer before any send.
-                    if delivery.steer_admitted {
-                        return Err(ProviderError::Interrupted {
-                            retryable: true,
-                            message: "Recheck steer after operator hold",
-                        });
-                    }
                 }
             } else {
                 None
             };
+            // A sender can withdraw or time out during backoff as well as a
+            // hold. Its offer has its own admission under the same run lock.
+            if let Some(renew) = delivery
+                .renew_steer
+                .as_ref()
+                .filter(|_| !first && delivery.status() != DeliveryStatus::Accepted)
+            {
+                drop(admission);
+                admission = budget
+                    .wait(&cancel, async {
+                        let (permit, receive) = tokio::sync::oneshot::channel();
+                        renew
+                            .send(super::SteerRetry { retries, permit })
+                            .await
+                            .map_err(|_| ProviderError::Cancelled)?;
+                        receive.await.map_err(|_| ProviderError::Cancelled)
+                    })
+                    .await??;
+            }
             budget.check(&cancel)?;
             delivery.charge_attempt()?;
             delivery.report(DeliveryStatus::Uncertain);
