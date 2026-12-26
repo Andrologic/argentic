@@ -946,6 +946,7 @@ impl Host {
         let policies = Policies(Arc::new(RwLock::new(inputs)));
         let mut context = HostContext::new(data.clone(), Arc::new(policies.clone()));
         context.argentic_session_checkpoints = resume.is_some();
+        context.retain_argentic_run_checkpoints = resume.is_some();
         context.retain_codex_bindings = true;
         context.retain_executor_failures = true;
         #[cfg(target_os = "linux")]

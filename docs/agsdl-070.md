@@ -40,15 +40,18 @@ Une attente requiert une horloge UTC et une reprise durable du graphe.
 Une capacité `wait` absente ou approximative entraîne un refus
 `HOST_CAPABILITY` avant tout démarrage.
 
-Le profil autonome prend en charge les approbations, les attentes et une
-conversation Argentic partagée ou nommée. Il accepte aussi les adaptateurs
+Le profil autonome prend en charge les approbations, les attentes, les
+conversations Argentic partagées ou nommées et les missions Argentic
+isolées (`"instance": "new"`). Toutes les instances Argentic d’une même
+exécution partagent le plafond d’appels au fournisseur. Les conversations
+continues gardent chacune leur historique. Il accepte aussi les adaptateurs
 intégrés Codex, Claude Code et OpenCode si **chaque étape externe** déclare
 `"instance": "new"`. Plusieurs agents peuvent ainsi collaborer avant et
 après une attente. L’hôte vérifie les résultats déjà obtenus et lance
 uniquement les nouvelles étapes. Il ne restaure aucune session externe.
 
-Les appels directs, les instances Argentic `new` et les conversations
-Argentic multiples restent exclus. Une coupure en cours de travail ou
+Les appels directs et l’import de conversations d’une autre exécution
+restent exclus. Une coupure en cours de travail ou
 une preuve de fin manquante interrompt l’exécution. Un arrêt explicite
 retire les attentes. Consultez les [conditions de reprise](wait-runtime.md)
 et les règles générales de l’[hôte](../crates/argentic-runtime/HOST.md).

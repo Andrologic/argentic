@@ -4,14 +4,17 @@
 
 - [AgSDL 0.7.0](docs/agsdl-070.md) supports documents, version 2 projects
   and archives, entry resources and durable `wait` steps. The standalone
-  host requires restart support for waits. It can resume one continuous
-  Argentic instance alongside completed Codex, Claude Code and OpenCode
-  missions with `"instance": "new"`. See the [recovery rules](docs/wait-runtime.md).
+  host requires restart support for waits. It can restore multiple Argentic
+  conversations, preserving their shared request allowance and charged tokens
+  even when independent missions finish out of order. Codex, Claude Code and
+  OpenCode steps require `"instance": "new"` in this profile.
+  See the [recovery rules](docs/wait-runtime.md).
 - The [operator example](docs/revue-orchestree.md) covers human decisions
   separated by a durable wait and a three-harness review with up to three
   versions. The client reads an optional entry file, follows paginated
   changes, identifies the branch before a decision and shows withdrawn
-  requests. It supports explicit pause, resume and Stop operations.
+  requests. It supports explicit pause, resume and Stop operations. Operators
+  can list sessions, read accepted responses and inspect usage from the terminal.
 
 - Native Argentic confirms operator holds at safe boundaries. Plan reviews
   remain visible while paused. HTTP retries recheck pending steering and
@@ -43,7 +46,8 @@
 - Standalone hosts retain up to 4,096 committed changes per run. Rust
   clients can bootstrap both the run and its human requests in one read,
   then reconnect using a durable cursor. Back up the private directory
-  before upgrading to `standalone-024`. The host cross-checks Start keys and
+  before upgrading to `standalone-025`. The host retains ordered budget
+  receipts for parallel or fresh Argentic instances with waits. It cross-checks Start keys and
   deliveries. The `ready` greeting and paged `runs` report omitted inconsistent
   entries in `unavailableRuns`. The host indexes opening and answer
   tickets by human request ID. Failed agent sessions can expose

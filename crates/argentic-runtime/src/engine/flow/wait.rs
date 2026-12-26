@@ -243,7 +243,7 @@ pub(crate) async fn emitted_by_resume(
         && event["kind"] == serde_json::json!({"Operator":"ResumeRun"}))
 }
 
-/// A fresh external agent can finish just before its first route is prepared.
+/// A fresh agent can finish just before its first route is prepared.
 /// Its physical result and that pure preparation are committed together. An
 /// unrelated notification, start or previous session never grants this right.
 pub(crate) async fn emitted_by_external_work(
@@ -313,7 +313,7 @@ pub(crate) async fn emitted_by_external_work(
             a["agentName"] == agent
                 && matches!(
                     a["harness"].as_str(),
-                    Some("codex" | "claude-code" | "opencode")
+                    Some("argentic" | "codex" | "claude-code" | "opencode")
                 )
         })
         && receipt.event_id == terminal

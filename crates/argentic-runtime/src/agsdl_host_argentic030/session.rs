@@ -235,92 +235,109 @@ async fn eligible_checkpoint(
     Ok((capture, session.agent, session.selector))
 }
 
-/// Transferred only to the new executor for this same run. Startup still has
-/// exclusive ownership and has verified every physical activation is an approval.
-pub(crate) struct RestartCheckpoint {
-    agent: String,
-    instance: String,
-    activation: String,
-    attempt: String,
-    multiple: bool,
-    raw: Vec<u8>,
+/// Only verified terminal work may supply history to the replacement owner.
+/// Keep coordinates until restore so only one uncompressed payload is read
+/// at a time, even when many named instances were active before the wait.
+pub(crate) struct RestartSession<'a> {
+    pub(crate) latest: &'a Activation030,
+    pub(crate) attempt: String,
+    pub(crate) multiple: bool,
 }
 
-pub(crate) async fn restart_checkpoint(
-    db: &mut SqliteConnection,
-    capture: &StartCapture030,
-    latest: &Activation030,
-    attempt: String,
-    multiple: bool,
-) -> Result<RestartCheckpoint> {
-    let id = &capture.identity;
-    // The host checked the whole chain in this transaction. Read just its
-    // final payload, scoped to this invocation, without reloading the flow.
-    let raw = sqlx::query_scalar(
-        "SELECT history FROM engine_argentic_session_checkpoints
-         WHERE system_id=? AND invocation_id=? AND activation_id=? AND instance_id=?
-           AND length(history) BETWEEN 1 AND ? AND substr(history,1,1)=x'7B'",
-    )
-    .bind(&id.system_start_id)
-    .bind(&id.flow_invocation_id)
-    .bind(&latest.id)
-    .bind(&latest.instance_id)
-    .bind(MAX_IDLE_JSON_BYTES as i64)
-    .fetch_optional(db)
-    .await?
-    .ok_or_else(unavailable)?;
-    Ok(RestartCheckpoint {
-        raw,
-        agent: latest.agent.clone().ok_or_else(unavailable)?,
-        instance: latest.instance_id.clone().ok_or_else(unavailable)?,
-        activation: latest.id.clone(),
-        attempt,
-        multiple,
-    })
+pub(crate) struct RestartCheckpoint<'a> {
+    pub(crate) sessions: Vec<RestartSession<'a>>,
+    /// Authoritative for parallel conversations and discarded instances.
+    /// Older serial runs keep their budget in the last conversation payload.
+    pub(crate) run_budget: Option<RunRequestCheckpoint>,
 }
 
-impl RestartCheckpoint {
-    pub(crate) fn restore(
+impl RestartCheckpoint<'_> {
+    pub(crate) async fn restore(
         self,
+        db: &mut SqliteConnection,
         executor: &mut dyn crate::harness::AgentExecutor030,
         capture: &StartCapture030,
     ) -> Result<()> {
-        // A registered adapter can forward this hook to its wrapped native executor.
         let executor = executor
             .as_any_mut()
             .and_then(|executor| executor.downcast_mut::<super::Executor>())
             .ok_or_else(unavailable)?;
         let plan: crate::persistence::flow030::FlowPlan030 =
             serde_json::from_str(&capture.compiled_plan_json)?;
-        let frozen = plan
-            .agents
-            .iter()
-            .find(|entry| entry["agentName"] == self.agent)
+        let ordered = super::run_checkpoint::required(&plan);
+        let limit = executor.run_requests.limit();
+        if ordered {
+            // A discarded instance has no conversation to restore. Its model
+            // and configured allowance still belong to this same execution.
+            for frozen in plan.agents.iter().filter(|a| a["harness"] == "argentic") {
+                executor.verify_evidence(frozen)?;
+            }
+            if let Some(budget) = self.run_budget {
+                executor.run_requests = budget.restore(limit).ok_or_else(unavailable)?;
+            } else if !self.sessions.is_empty() {
+                return Err(unavailable());
+            }
+        } else if self.run_budget.is_some() || self.sessions.len() != 1 {
+            return Err(unavailable());
+        }
+        let id = &capture.identity;
+        for session in self.sessions {
+            let latest = session.latest;
+            let agent = latest.agent.as_ref().ok_or_else(unavailable)?;
+            let instance = latest.instance_id.as_ref().ok_or_else(unavailable)?;
+            let frozen = plan
+                .agents
+                .iter()
+                .find(|entry| entry["agentName"] == *agent)
+                .ok_or_else(unavailable)?;
+            if !ordered {
+                executor.verify_evidence(frozen)?;
+            }
+            let model = super::required(frozen, "modelName")?
+                .parse()
+                .map_err(|_| unavailable())?;
+            let (_, key) = executor.config.provider(&model, executor.http.clone())?;
+            let provider = ProviderCredential {
+                root: executor.host.root(),
+                value: key.as_deref(),
+            };
+            let raw: Vec<u8> = sqlx::query_scalar(
+                "SELECT history FROM engine_argentic_session_checkpoints
+                 WHERE system_id=? AND invocation_id=? AND activation_id=? AND instance_id=?
+                   AND length(history) BETWEEN 1 AND ? AND substr(history,1,1)=x'7B'",
+            )
+            .bind(&id.system_start_id)
+            .bind(&id.flow_invocation_id)
+            .bind(&latest.id)
+            .bind(instance)
+            .bind(MAX_IDLE_JSON_BYTES as i64)
+            .fetch_optional(&mut *db)
+            .await?
             .ok_or_else(unavailable)?;
-        executor.verify_evidence(frozen)?;
-        let model = super::required(frozen, "modelName")?
-            .parse()
-            .map_err(|_| unavailable())?;
-        let (_, key) = executor.config.provider(&model, executor.http.clone())?;
-        let provider = ProviderCredential {
-            root: executor.host.root(),
-            value: key.as_deref(),
-        };
-        let (history, budget) = decode_checkpoint(
-            &self.raw,
-            &capture.identity.system_start_id,
-            &self.activation,
-            Some(&provider),
-            &self.attempt,
-            self.multiple,
-        )?;
-        executor.run_requests = budget
-            .and_then(|budget| budget.restore(executor.run_requests.limit()))
-            .ok_or_else(unavailable)?;
-        executor.sessions.lock().unwrap().insert(
-            self.instance,
-            (provider.live_digest(), IdleHistory::sleep(history)),
-        );
+            let (history, budget) = decode_checkpoint(
+                &raw,
+                &id.system_start_id,
+                &latest.id,
+                Some(&provider),
+                &session.attempt,
+                ordered || session.multiple,
+            )?;
+            if !ordered {
+                executor.run_requests = budget
+                    .and_then(|budget| budget.restore(limit))
+                    .ok_or_else(unavailable)?;
+            }
+            let idle = (provider.live_digest(), IdleHistory::sleep(history));
+            if executor
+                .sessions
+                .lock()
+                .unwrap()
+                .insert(instance.clone(), idle)
+                .is_some()
+            {
+                return Err(unavailable());
+            }
+        }
         Ok(())
     }
 }

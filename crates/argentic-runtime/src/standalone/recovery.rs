@@ -1,7 +1,8 @@
 use super::Host;
 use crate::{
-    agsdl_host_argentic030::session::{
-        restart_checkpoint, unavailable, RestartCheckpoint, SessionResume,
+    agsdl_host_argentic030::{
+        run_checkpoint,
+        session::{unavailable, RestartCheckpoint, RestartSession, SessionResume},
     },
     engine::{flow::work_terminal_event_id030, runtime::Executors030},
     permissions::{normalize_requested, EffectivePolicy, PathContext},
@@ -51,8 +52,8 @@ impl Host {
     }
 
     /// Only advertise native wait support after checking the whole graph.
-    /// A later check on the resolved plan distinguishes fresh external
-    /// instances from the single checkpointed Argentic conversation.
+    /// The resolved plan determines which conversations need history and
+    /// whether independent native instances need an ordered budget journal.
     pub(super) fn qualify_waits(&self, document: &Value) -> Result<bool> {
         if document["contract"] != argentic_core::AGSDL_070 {
             return Ok(false);
@@ -124,10 +125,10 @@ impl Host {
             failure(
                 "HOST_CAPABILITY",
                 &pointer,
-                "Durable wait requires one checkpointable Argentic conversation or fresh instances of the built-in Codex, Claude Code or OpenCode adapters.",
+                "Durable wait requires checkpointable Argentic conversations or fresh instances of the built-in Codex, Claude Code or OpenCode adapters.",
             )
         };
-        let mut session = None;
+        let mut has_native = false;
         for step in steps.iter().filter(|step| step.r#type == "agent") {
             let name = step.agent.as_deref().ok_or_else(missing)?;
             let selector = step.instance.as_ref().ok_or_else(missing)?;
@@ -136,20 +137,22 @@ impl Host {
                 .ok_or_else(missing)?;
             if selector == &Instance030::New {
                 // A missing selector means shared. Cross-check the declaration
-                // because the CLI also reads it when deciding to lease a session.
+                // because the executor also reads it when leasing a session.
                 if step.delivery.is_some()
                     || argentic_core::durable_json::value(&step.declaration_json)?["instance"]
                         != "new"
                 {
                     return Err(missing());
                 }
-                if external.insert(name.to_owned()) {
-                    self.context
-                        .harnesses()
-                        .require_discardable(registry, name, harness)
-                        .map_err(|_| missing())?;
+                if harness != "argentic" {
+                    if external.insert(name.to_owned()) {
+                        self.context
+                            .harnesses()
+                            .require_discardable(registry, name, harness)
+                            .map_err(|_| missing())?;
+                    }
+                    continue;
                 }
-                continue;
             }
             if !self.context.argentic_session_checkpoints
                 || harness != "argentic"
@@ -159,15 +162,17 @@ impl Host {
                     .get(harness)
                     .and_then(|adapter| adapter.session_capabilities())
                     .is_some_and(|capabilities| capabilities.restart_checkpoint)
-                || session.is_some_and(|existing| existing != (name, selector))
             {
                 return Err(missing());
             }
-            session = Some((name, selector));
+            has_native = true;
         }
-        if !external.is_empty()
-            && session.is_some()
-            && !self.context.harnesses().has_native_argentic()
+        let shared_budget = run_checkpoint::independent_instances(steps, |name| {
+            document["agents"][name]["harness"] == "argentic"
+        });
+        if (shared_budget && !self.context.retain_argentic_run_checkpoints)
+            || ((shared_budget || (!external.is_empty() && has_native))
+                && !self.context.harnesses().has_native_argentic())
         {
             return Err(missing());
         }
@@ -263,27 +268,26 @@ impl Host {
         if !verified {
             return Ok(None);
         }
-        let prepared = self
-            .engine
-            .prepare_executors030(
+        let prepared = async {
+            let mut executors = self.engine.prepare_executors030(
                 &self.pool,
                 &self.context,
                 &self.tasks,
                 owner,
                 capture,
                 Arc::new(self.policies.clone()),
-            )
-            .and_then(|mut executors| {
-                if let Some(checkpoint) = checkpoint {
-                    let executor = executors
-                        .agents
-                        .get_mut("argentic")
-                        .and_then(Arc::get_mut)
-                        .ok_or_else(unavailable)?;
-                    checkpoint.restore(executor, capture)?;
-                }
-                Ok(executors)
-            });
+            )?;
+            if let Some(checkpoint) = checkpoint {
+                let executor = executors
+                    .agents
+                    .get_mut("argentic")
+                    .and_then(Arc::get_mut)
+                    .ok_or_else(unavailable)?;
+                checkpoint.restore(db, executor, capture).await?;
+            }
+            Ok::<_, crate::persistence::dto::EngineFailure>(executors)
+        }
+        .await;
         match prepared {
             Ok(executors) => Ok(Some(executors)),
             Err(error) if error.code == "STORAGE" => Err(error),
@@ -412,35 +416,51 @@ async fn acknowledged_approval(
     })
 }
 
-struct AgentHistory<'a> {
-    native: Option<&'a InstanceState030>,
+struct Conversation<'a> {
+    instance: &'a InstanceState030,
     works: Vec<&'a Activation030>,
+}
+
+struct AgentHistory<'a> {
+    conversations: BTreeMap<&'a str, Conversation<'a>>,
     discarded: Vec<&'a Activation030>,
 }
 
 fn agent_history<'a>(
     state: &'a FlowState030,
     external: &BTreeSet<String>,
+    ordered: bool,
     pending: &impl Fn(&Activation030) -> bool,
 ) -> Result<AgentHistory<'a>> {
-    // The reducer allocates exactly one instance per external Start. A new
-    // recipient may not have been claimed yet. A finished one must already
-    // be discarded. Neither can own a queue or inherit another instance.
+    // Each fresh Start owns exactly one instance. A finished fresh instance
+    // has been discarded and can neither own a queue nor donate history.
+    // The same native agent can also have distinct continuing conversations.
     let mut fresh = BTreeMap::new();
-    let mut native = None;
+    let mut conversations = BTreeMap::new();
+    let mut seen = BTreeSet::new();
     for session in &state.instances {
-        if external.contains(&session.agent) {
-            if session.selector != Instance030::New
-                || !session.queue.is_empty()
-                || fresh.insert(&session.id, session).is_some()
-            {
-                return Err(unavailable());
-            }
-        } else if native.replace(session).is_some() {
+        if !seen.insert(&session.id) {
             return Err(unavailable());
         }
+        let cli = external.contains(&session.agent);
+        if session.selector == Instance030::New {
+            if (!cli && !ordered) || !session.queue.is_empty() {
+                return Err(unavailable());
+            }
+            fresh.insert(&session.id, session);
+        } else {
+            if cli || session.discarded || (!ordered && !conversations.is_empty()) {
+                return Err(unavailable());
+            }
+            conversations.insert(
+                session.id.as_str(),
+                Conversation {
+                    instance: session,
+                    works: Vec::new(),
+                },
+            );
+        }
     }
-    let mut works = Vec::new();
     let mut discarded = Vec::new();
     for work in state
         .activations
@@ -450,8 +470,7 @@ fn agent_history<'a>(
         let name = work.agent.as_ref().ok_or_else(unavailable)?;
         let instance = work.instance_id.as_ref().ok_or_else(unavailable)?;
         let unclaimed = pending(work);
-        if external.contains(name) {
-            let session = fresh.remove(instance).ok_or_else(unavailable)?;
+        if let Some(session) = fresh.remove(instance) {
             if session.agent != *name
                 || work.selector != Some(Instance030::New)
                 || session.current.as_ref() != unclaimed.then_some(&work.id)
@@ -462,16 +481,28 @@ fn agent_history<'a>(
             if !unclaimed {
                 discarded.push(work);
             }
-        } else if !unclaimed {
-            works.push(work);
+        } else {
+            let history = conversations
+                .get_mut(instance.as_str())
+                .ok_or_else(unavailable)?;
+            let session = history.instance;
+            if session.agent != *name || work.selector.as_ref() != Some(&session.selector) {
+                return Err(unavailable());
+            }
+            if unclaimed {
+                if session.current.as_ref() != Some(&work.id) {
+                    return Err(unavailable());
+                }
+            } else {
+                history.works.push(work);
+            }
         }
     }
     if !fresh.is_empty() {
         return Err(unavailable());
     }
     Ok(AgentHistory {
-        native,
-        works,
+        conversations,
         discarded,
     })
 }
@@ -484,11 +515,12 @@ async fn verify_discarded(
     document: &Value,
     discarded: &[&Activation030],
     deferred: &PausedResults,
-) -> Result<()> {
-    // External works may overlap. Each must independently prove a successful
+) -> Result<BTreeMap<String, String>> {
+    // Fresh works may overlap. Each must independently prove a successful
     // submission, the original policy and a joined terminal event.
     let mut policies = BTreeMap::new();
-    let mut finished_external = BTreeMap::new();
+    let mut finished = BTreeMap::new();
+    let mut native_attempts = BTreeMap::new();
     let mut codex_count = 0;
     for &work in discarded {
         let name = work.agent.as_ref().ok_or_else(unavailable)?;
@@ -522,29 +554,33 @@ async fn verify_discarded(
                 .await?;
             codex_count += 1;
         }
-        finished_external.insert(work.id.as_str(), format!("physical:{attempt}"));
+        finished.insert(work.id.as_str(), format!("physical:{attempt}"));
+        if document["agents"][name]["harness"] == "argentic" {
+            native_attempts.insert(work.id.clone(), attempt);
+        }
     }
     crate::engine::executors::codex::bindings::verify_count(db, &state.identity, codex_count)
         .await?;
-    crate::engine::flow::route_preparation::verify_retained_routes(db, state, &finished_external)
+    crate::engine::flow::route_preparation::verify_retained_routes(db, state, &finished)
         .await
         .map_err(|error| match error {
             StoreError030::Sql(error) => crate::persistence::dto::EngineFailure::from(error),
             _ => unavailable(),
-        })
+        })?;
+    Ok(native_attempts)
 }
 
 // Called inside the same transaction that will transfer ownership.
-// Every Argentic handoff shares the run allowance. Only a single serial instance
-// can prove that its last idle snapshot covers every request.
-async fn verified_checkpoint(
+// Each conversation proves its own continuity. An independent ordered receipt
+// restores the shared request allowance when the sessions can overlap.
+async fn verified_checkpoint<'a>(
     db: &mut SqliteConnection,
     capture: &StartCapture030,
-    state: &FlowState030,
+    state: &'a FlowState030,
     approvals: &BTreeMap<String, String>,
     deferred: &PausedResults,
     external: &BTreeSet<String>,
-) -> Result<Option<RestartCheckpoint>> {
+) -> Result<Option<RestartCheckpoint<'a>>> {
     let id = &state.identity;
     let handoffs: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM engine_flow030_handoffs h
@@ -567,7 +603,9 @@ async fn verified_checkpoint(
     if admissions != handoffs {
         return Err(unavailable());
     }
-    if handoffs == 0 && external.is_empty() {
+    let plan: FlowPlan030 = serde_json::from_str(&capture.compiled_plan_json)?;
+    let ordered = run_checkpoint::required(&plan);
+    if handoffs == 0 && external.is_empty() && !ordered {
         return if deferred.agents.is_empty() {
             Ok(None)
         } else {
@@ -575,25 +613,24 @@ async fn verified_checkpoint(
         };
     }
     let document = argentic_core::durable_json::value(&capture.authored_source)?;
-    let plan: FlowPlan030 = serde_json::from_str(&capture.compiled_plan_json)?;
     let private: Value = serde_json::from_str(&capture.private_capture_json)?;
     // restartable_effects proved the Start never left the queue. The
-    // approval at entry is the one recipient with no previous preparation.
+    // initial recipient is the only one with no previous preparation.
     let pending = |a: &Activation030| {
         capture.versions.contract == argentic_core::AGSDL_070
             && a.physical
             && !approvals.contains_key(&a.id)
             && (a.occurrence.is_some()
-                || (!external.is_empty()
+                || ((!external.is_empty() || ordered)
                     && handoffs == 0
                     && state.activations.len() == 1
-                    && a.agent.is_none()
                     && a.producer.is_none()
                     && a.step == plan.entry
-                    && plan
-                        .steps
-                        .iter()
-                        .any(|s| s.r#type == "approval" && Some(&s.address) == a.step.as_ref())))
+                    && plan.steps.iter().any(|s| {
+                        matches!(s.r#type.as_str(), "approval" | "agent")
+                            && Some(&s.address) == a.step.as_ref()
+                            && s.agent == a.agent
+                    })))
     };
     let continuing = capture.versions.contract == argentic_core::AGSDL_070
         && (!deferred.is_empty()
@@ -610,11 +647,14 @@ async fn verified_checkpoint(
         return Err(unavailable());
     }
     let AgentHistory {
-        native,
-        works,
+        conversations,
         discarded,
-    } = agent_history(state, external, &pending)?;
-    if (works.len() + discarded.len()) as i64 != handoffs {
+    } = agent_history(state, external, ordered, &pending)?;
+    let continuous: usize = conversations
+        .values()
+        .map(|session| session.works.len())
+        .sum();
+    if (continuous + discarded.len()) as i64 != handoffs {
         return Err(unavailable());
     }
     let consistent: bool = sqlx::query_scalar(
@@ -625,72 +665,98 @@ async fn verified_checkpoint(
           AND NOT EXISTS(SELECT 1 FROM engine_argentic_publication_intents WHERE system_id=?1 AND invocation_id=?2)
           AND NOT EXISTS(SELECT 1 FROM engine_flow030_agent_mcp_http_intents WHERE system_id=?1 AND invocation_id=?2)",
     )
-    .bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(works.len() as i64)
+    .bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(continuous as i64)
     .fetch_one(&mut *db).await?;
     if !consistent {
         return Err(unavailable());
     }
-    if !external.is_empty() {
-        verify_discarded(db, state, &plan, &private, &document, &discarded, deferred).await?;
-    }
-    let Some(&latest) = works.last() else {
-        return Ok(None);
+    let mut attempts = if !external.is_empty() || ordered {
+        verify_discarded(db, state, &plan, &private, &document, &discarded, deferred).await?
+    } else {
+        BTreeMap::new()
     };
-    let agent = latest.agent.as_ref().ok_or_else(unavailable)?;
-    let instance = latest.instance_id.as_ref().ok_or_else(unavailable)?;
-    let session = native.ok_or_else(unavailable)?;
-    let deferred_agent = deferred.agents.get(instance);
-    if document["agents"][agent]["harness"] != "argentic"
-        || deferred_agent.is_some_and(|id| *id != latest.id)
-        || session.id != *instance
-        || session.agent != *agent
-        || session.selector == Instance030::New
-        || session
-            .current
-            .as_ref()
-            .is_some_and(|id| !state.activations.iter().any(|a| a.id == *id && pending(a)))
-        || session.discarded
-        || (!session.queue.is_empty()
-            && !crate::engine::flow::recovery::prepared_queue(
-                db,
-                state,
-                session,
-                deferred_agent.map(String::as_str),
-            )
-            .await?)
+    let mut sessions = Vec::new();
+    for Conversation {
+        instance: session,
+        works,
+    } in conversations.into_values()
     {
-        return Err(unavailable());
-    }
-    let admission = expected_admission(&plan, &private, &document["agents"][agent])?;
-    let mut previous_end = String::from("0");
-    let mut attempt = String::new();
-    for work in &works {
-        if work.agent.as_ref() != Some(agent)
-            || work.instance_id != latest.instance_id
-            || work.selector.as_ref() != Some(&session.selector)
-            || (work.phase != "done" && deferred_agent != Some(&work.id))
-            || work.physical
-            || work.stop_effect_id.is_some()
+        let agent = &session.agent;
+        let deferred_agent = deferred.agents.get(&session.id);
+        if document["agents"][agent]["harness"] != "argentic"
+            || session
+                .current
+                .as_ref()
+                .is_some_and(|id| !state.activations.iter().any(|a| a.id == *id && pending(a)))
+            || (!session.queue.is_empty()
+                && !crate::engine::flow::recovery::prepared_queue(
+                    db,
+                    state,
+                    session,
+                    deferred_agent.map(String::as_str),
+                )
+                .await?)
         {
             return Err(unavailable());
         }
-        (previous_end, attempt) = completed_work(
-            db,
-            state,
-            work,
-            &admission,
-            &previous_end,
-            if work.id == latest.id {
-                StoredHistory::Latest
-            } else {
-                StoredHistory::Superseded
-            },
-        )
-        .await?;
+        let Some(&latest) = works.last() else {
+            // The first work may be queued behind a per-run capacity limit.
+            if deferred_agent.is_some() || session.current.is_none() {
+                return Err(unavailable());
+            }
+            continue;
+        };
+        if deferred_agent.is_some_and(|id| *id != latest.id) {
+            return Err(unavailable());
+        }
+        let admission = expected_admission(&plan, &private, &document["agents"][agent])?;
+        let mut previous_end = String::from("0");
+        for work in &works {
+            if (work.phase != "done" && deferred_agent != Some(&work.id))
+                || work.physical
+                || work.stop_effect_id.is_some()
+            {
+                return Err(unavailable());
+            }
+            let last = work.id == latest.id;
+            let (end, attempt) = completed_work(
+                db,
+                state,
+                work,
+                &admission,
+                &previous_end,
+                if last {
+                    StoredHistory::Latest
+                } else {
+                    StoredHistory::Superseded
+                },
+            )
+            .await?;
+            previous_end = end;
+            if ordered && attempts.insert(work.id.clone(), attempt.clone()).is_some() {
+                return Err(unavailable());
+            }
+            if last {
+                sessions.push(RestartSession {
+                    latest,
+                    attempt,
+                    multiple: works.len() > 1,
+                });
+            }
+        }
     }
-    restart_checkpoint(db, capture, latest, attempt, works.len() > 1)
-        .await
-        .map(Some)
+    let run_budget = if ordered {
+        run_checkpoint::verified(db, id, &attempts).await?
+    } else {
+        if sessions.is_empty() {
+            return Ok(None);
+        }
+        None
+    };
+    Ok(Some(RestartCheckpoint {
+        sessions,
+        run_budget,
+    }))
 }
 
 struct Admission<'a> {

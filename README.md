@@ -34,8 +34,10 @@ ont les droits de l’opérateur. Réservez ce répertoire privé à l’hôte.
 
 Le [client Python](docs/revue-orchestree.md#piloter-une-exécution) permet de
 consulter l’état avec `status`, de suivre le travail avec `watch` et de
-répondre aux demandes avec `review`. Il propose aussi des commandes
-explicites de pause, de reprise et d’arrêt.
+répondre aux demandes avec `review`. Utilisez `sessions` pour retrouver une
+activation, `session` pour l’examiner, `response` pour lire sa réponse acceptée
+et `usage` pour consulter les compteurs. Le client propose aussi des
+commandes explicites de pause, de reprise et d’arrêt.
 
 - `capabilities` indique les harnais enregistrés et autorisés. `preflight` vérifie le workflow choisi.
 - `lookupRun` retrouve le reçu d’un démarrage par son `requestId`, même après une coupure.
@@ -54,14 +56,16 @@ points de reprise Argentic. Un arrêt volontaire de l’hôte arrête les exécu
 
 Avec AgSDL 0.7.0, une étape [`wait`](docs/wait-runtime.md) conserve son
 échéance pendant une coupure sans occuper un agent. Elle exige cette option
-et un graphe compatible. Une conversation Argentic continue peut coexister
-avec des missions Codex, Claude Code et OpenCode déclarées en
-`"instance": "new"`. L’hôte vérifie les missions terminées et refuse la
-reprise si un effet externe reste incertain.
+et un graphe compatible. Les conversations Argentic conservent chacune
+leur historique et partagent le budget de l’exécution, y compris avec les
+missions Argentic isolées. Les étapes Codex, Claude Code et OpenCode doivent
+déclarer `"instance": "new"`. L’hôte vérifie les missions terminées et
+refuse la reprise si un effet externe reste incertain.
 
 Avant d’ouvrir une base existante avec cette version de développement,
 arrêtez l’hôte et sauvegardez son répertoire privé. Les migrations
-vers `standalone-024` ajoutent un contrôle de la clé de démarrage,
+vers `standalone-025` ajoutent les reçus du budget commun Argentic,
+un contrôle de la clé de démarrage,
 le journal des changements, le suivi et l’index des décisions humaines,
 les catégories d’échec des exécuteurs et les empreintes des conversations
 Codex pour isoler les exécutions d’un même hôte.

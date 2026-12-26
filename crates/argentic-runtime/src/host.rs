@@ -276,6 +276,8 @@ pub struct HostContext {
     pub(crate) agent_admission: crate::engine::runtime::admission::AgentAdmission,
     argentic_publication_reports: Option<tokio::sync::mpsc::Sender<ArgenticPublicationReport>>,
     pub(crate) argentic_session_checkpoints: bool,
+    // The standalone recovery profile owns the shared request allowance.
+    pub(crate) retain_argentic_run_checkpoints: bool,
     // Only the standalone host owns the Codex thread binding ledger.
     pub(crate) retain_codex_bindings: bool,
     // Only the standalone migration ledger installs the operator diagnostics.
@@ -310,6 +312,7 @@ impl HostContext {
             agent_admission: Default::default(),
             argentic_publication_reports: None,
             argentic_session_checkpoints: false,
+            retain_argentic_run_checkpoints: false,
             retain_codex_bindings: false,
             retain_executor_failures: false,
         }

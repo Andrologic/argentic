@@ -19,6 +19,7 @@ pub(crate) mod publication;
 mod review;
 #[cfg(any(test, feature = "dev-support"))]
 pub use review::evaluate_reviews;
+pub(crate) mod run_checkpoint;
 pub(crate) mod session;
 mod tools;
 
@@ -871,7 +872,10 @@ impl Executor {
         );
         let context = self.host.clone();
         let work_store = work.operator.work_store();
-        let checkpoint_enabled = continuous && self.host.argentic_session_checkpoints;
+        let checkpoint_session = continuous && self.host.argentic_session_checkpoints;
+        let checkpoint_run = self.host.retain_argentic_run_checkpoints
+            && self.host.harnesses().has_native_argentic()
+            && run_checkpoint::required(&plan);
         let provider_digest = if continuous {
             provider_credential.live_digest()
         } else {
@@ -1192,11 +1196,24 @@ impl Executor {
             }
         };
         let publication = report.publication_summary();
-        if checkpoint_enabled
-            && cleanup.is_ok()
-            && report.outcome.is_ok()
-            && publication.failed_operations == 0
-        {
+        let checkpointable =
+            cleanup.is_ok() && report.outcome.is_ok() && publication.failed_operations == 0;
+        if checkpointable && checkpoint_run {
+            let staged = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Ok(()),
+                result = run_checkpoint::stage(&work_store, port.attempt(), &self.run_requests) => result,
+            };
+            if let Err(error) = staged {
+                crate::agsdl_host_diagnostics030::report(json!({
+                    "kind": "argentic.runCheckpointUnavailable",
+                    "code": error.code,
+                    "identity": port.attempt().identity(),
+                    "activationId": port.attempt().work().activation_id,
+                }));
+            }
+        }
+        if checkpointable && checkpoint_session {
             let staged = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => Ok(()),

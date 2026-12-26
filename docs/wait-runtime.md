@@ -8,15 +8,45 @@ même politique approuvée lors de la réouverture.
 
 Le contrôle préalable (`preflight`) renvoie `HOST_CAPABILITY` si l’hôte ne
 peut pas restaurer le graphe ou représenter les échéances. Le profil
-autonome sait reprendre les approbations et une seule conversation Argentic
-partagée ou nommée. Il refuse les appels directs, les instances Argentic
-`new` et les conversations importées d’une autre exécution. Les paramètres
+autonome sait reprendre les approbations et les conversations Argentic
+partagées ou nommées. Il refuse les appels directs et les conversations
+importées d’une autre exécution. Les paramètres
 d’agent des compositions sont résolus à chaque appel. Plusieurs appels
 peuvent donc partager une même conversation
 si leurs liaisons et leurs sélecteurs d’instance désignent le même agent et
 la même instance à la compilation et à la reprise.
-Une session continue exige aussi la [vérification de ses reçus et de son
-budget](harness-sessions.md) à la reprise.
+
+## Conserver le budget de plusieurs missions Argentic
+
+Chaque conversation continue reprend son dernier historique vérifié. Deux
+instances nommées du même agent peuvent terminer dans un ordre différent
+de leur démarrage. Chacune retrouve ses propres tours. Avec
+`"instance": "new"`, la mission est isolée et ne fournit aucun historique
+à une autre instance. Le graphe peut toujours transmettre sa sortie.
+
+Toutes les missions Argentic de l’exécution partagent le même plafond
+`maxRunProviderRequests`. Si le plan résolu emploie plusieurs conversations
+ou une instance isolée, l’hôte enregistre un reçu privé par mission réussie
+sous le verrou d’écriture. L’ordre de ces reçus détermine le dernier solde.
+Une réservation active peut empêcher de lire un solde intermédiaire.
+Le dernier reçu doit porter le solde disponible et le cumul des jetons
+débités. L’hôte vérifie sa correspondance avec les admissions et les fins
+physiques avant de restaurer le budget une seule fois.
+
+Par exemple, deux missions parallèles consommant chacune un appel sous
+un plafond de deux ne laissent aucun appel après une coupure. Rouvrir
+l’hôte une deuxième fois ne renouvelle pas ce plafond. Un reçu manquant,
+un solde final indisponible ou une configuration Argentic différente
+interrompt la reprise. Les compteurs de [consommation](usage.md) servent
+à l’observation. Le budget provient des reçus privés. Pour une seule
+conversation continue, l’hôte conserve le format antérieur qui associe
+directement le budget au dernier historique.
+
+L’hôte contrôle aussi les données d’accès au fournisseur avant de restaurer
+un historique. Si les missions terminées étaient toutes isolées, il n’y a
+aucun historique à transmettre. Les données d’accès sont alors vérifiées
+lors de la prochaine mission. Son démarrage peut échouer même si l’hôte
+a pu reprendre le graphe.
 
 ## Utiliser plusieurs harnais
 
@@ -26,13 +56,13 @@ chaque étape de ces agents, y compris dans les compositions. Par exemple,
 `{"type":"agent","agent":"auteur","instance":"new","next":"delai"}`
 crée une instance pour cette seule mission. Transmettez le résultat à
 l’étape suivante par le graphe. Les sessions externes partagées ou nommées
-ne sont pas restaurables. Une conversation Argentic peut accompagner les
-agents externes et conserve son propre historique et son budget cumulé.
+ne sont pas restaurables. Les missions Argentic peuvent coexister avec ces
+agents externes.
 
 Utilisez les adaptateurs intégrés et les mêmes options d’autorisation
 à chaque ouverture. Dans le SDK, Codex provient de
 `HarnessRegistry030::with_codex`, les profils Claude Code et OpenCode
-de `Host::with_cli` et la conversation Argentic de `Host::with_argentic`.
+de `Host::with_cli` et le harnais Argentic de `Host::with_argentic`.
 L’inscription d’une extension par `HarnessRegistry030::register` ne confère
 pas ce droit de reprise, même si les noms et capacités annoncés coïncident.
 
@@ -43,7 +73,7 @@ routes empruntées, les horloges et les décisions humaines. L’hôte refuse
 la reprise si un travail externe reste actif, si une preuve est incomplète
 ou si le résultat d’un effet est incertain.
 
-Une coupure juste après la réussite d’un agent externe peut laisser la
+Une coupure juste après la réussite d’une mission isolée peut laisser la
 préparation de sa route directe en file. L’hôte peut terminer ce calcul
 local si le reçu de fin désigne cette opération précise, si elle n’a pas
 encore été revendiquée et si aucune lecture de contenu n’a commencé.
@@ -252,7 +282,9 @@ aussi des coupures pendant l’acquittement et juste après `resumeRun`,
 avec et sans attestation de source.
 Le troisième arrête brutalement puis relance le processus réel avec une
 base privée temporaire. Ses tests de conversation utilisent un serveur de
-modèle simulé sur l’interface de bouclage locale.
+modèle simulé sur l’interface de bouclage locale. Le sous-groupe
+`waits::native` vérifie les historiques distincts, les fins en ordre
+inverse, le plafond épuisé après deux reprises et le refus d’un reçu absent.
 Le quatrième groupe utilise un exécutable simulé de Claude Code sur Linux
 ou macOS. Il interrompt le moteur avant et après l’attestation de source,
 pendant la publication de la demande et autour de la réponse humaine.

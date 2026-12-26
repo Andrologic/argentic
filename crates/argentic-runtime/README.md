@@ -18,7 +18,7 @@ triggers removed by migration 042 or by dropping their 0.2 owner tables. The
 Start-entry recording trigger remains. Standalone databases apply the
 ordered migrations in `src/sqlite.rs` and store their IDs, UTC timestamps and
 SHA-256 checksums in `argentic_schema_migrations`. The current revision in
-`argentic_schema_revision` is `standalone-024`.
+`argentic_schema_revision` is `standalone-025`.
 
 Macro retains every historical migration, its identities, ordering and backup
 validation. UI intentions, their 032/042 migrations and all other application
@@ -120,9 +120,9 @@ run with its journals without issuing another model request.
 
 [AgSDL 0.7.0](../../docs/agsdl-070.md) adds durable `wait` steps. Enable
 `--resume-after-restart` or `Host::open_resuming` on the first open and on
-every restart. [Recovery conditions](../../docs/wait-runtime.md) distinguish
-completed independent CLI missions from an Argentic conversation that
-can continue with its original budget.
+every restart. The host can resume multiple Argentic conversations and
+restore their shared budget alongside completed independent CLI missions.
+See the [recovery conditions](../../docs/wait-runtime.md).
 
 From the repository root, install the executable with
 `cargo install --locked --path crates/argentic-runtime`. `sqlite::open_file`

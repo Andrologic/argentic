@@ -2065,9 +2065,25 @@ details joins, composition and recovery evidence.
 In this wait profile, built-in Codex, Claude Code and OpenCode agents may
 use `"instance": "new"` on each external step. The host verifies completed
 missions and their physical termination. Subsequent steps get fresh
-instances. One continuous Argentic conversation can accompany these agents.
-An unfinished external delivery or an uncertain effect blocks recovery.
-Other profiles cannot restore live CLI conversations.
+instances. An unfinished external delivery or an uncertain effect blocks
+recovery. No profile restores a live CLI conversation.
+
+The same graph can use multiple native Argentic conversations and fresh
+Argentic instances. The host restores each shared or named conversation
+from its own latest verified history. Fresh instances contribute only
+their results and spending. Use the built-in adapters to enable this
+profile. The resolved plan must contain a wait.
+
+If the plan includes a fresh Argentic instance or several distinct native
+conversations, the host records one private budget receipt per successful
+Argentic activation. Each writer samples the shared allowance under the
+SQLite writer lock, so the order of agent starts and physical ends can
+differ. An intermediate receipt may have no balance while another request
+is reserved. Resumption requires a receipt for every admitted Argentic
+work and a final balance under the original request limit. The host
+restores remaining requests and charged tokens once for the whole run.
+Public `usage` counters never supply this balance. `verify` replays public
+journals. The host checks private budget receipts during recovery.
 
 The host considers candidates in committed Start order. With `--limits` or
 `Host::with_limits`, a [capacity check](#concurrency-and-delivery-limits)
@@ -2099,12 +2115,12 @@ promote the stale snapshot. Opening fails with `STORAGE` and that run keeps
 its previous owner. If a final clock ticket is pending, the host checks
 the exact reservation and computes its outcome without committing it.
 Only the new owner can finish the pending operation after transfer.
-Each use of the continuous Argentic instance must have ended before the
-next started. Only native approval waiters may still have active handoffs.
-The host checks the captured Argentic harness version,
-configuration and provider credential, then restores the latest conversation,
-remaining wire requests and cumulative charged tokens once. Older rows retain
-only evidence of continuity.
+Within each continuous Argentic instance, the previous work must have
+ended before the next started. Only native approval waiters may still have
+active handoffs. The host checks the captured Argentic harness version,
+configuration and provider credential before restoring a history. Older
+rows retain only evidence of continuity. For a single continuous Argentic
+conversation, the latest history still carries the budget.
 
 Finish active Argentic runs before replacing the harness. A version
 mismatch can interrupt recovery of a previously admitted work even when
@@ -2114,10 +2130,10 @@ stop the host and back up its entire private data directory.
 Recovery interrupts the run if a checkpoint is missing, the latest budget is
 absent, or a run with several activations lacks the digest binding the latest
 conversation and budget to the final attempt. Older single-work checkpoints
-with a budget remain eligible. A new Argentic instance, work on different
-Argentic instances or agent work after a cross-run checkpoint import also
-prevents recovery. Outside the 0.7.0 wait profile described above, a CLI
-handoff interrupts the run even when the agent has finished. Starts
+with a budget remain eligible. Agent work after a cross-run checkpoint
+import prevents recovery. Outside the 0.7.0 wait profile described above,
+a fresh Argentic instance, multiple Argentic instances or a CLI handoff
+interrupt the run even when the agents have finished. Starts
 captured before the approved policy digest was recorded also interrupt. The
 published `restart-resumes-run` scenario requires live Call resumption and is
 skipped. The [subprocess regression](tests/host_restart.rs) covers native flow
@@ -2535,7 +2551,7 @@ before opening it with a new binary. Opening `post-042` validates the complete
 DDL of the baseline and any previously installed optional groups. The host
 records recognized groups without rebuilding their data, installs missing
 groups in migration order, and backfills human request counts from retained
-requests. The DDL, the `standalone-024` revision and the records in
+requests. The DDL, the `standalone-025` revision and the records in
 `argentic_schema_migrations` commit together. Each record contains a migration
 ID, a UTC timestamp and a SHA-256 checksum of that migration's SQL. Opening a
 versioned file checks both the complete DDL and every ledger row before recovery.
@@ -2578,14 +2594,21 @@ journal and its retained record. Upgrading preserves
 the keys present in the old file. The index cannot reconstruct a key that
 was already changed consistently in all copies before the upgrade.
 
+Revision `standalone-025` stores [ordered Argentic budget receipts](assets/schema/argentic_run_checkpoints.sql)
+for durable waits that involve fresh or multiple native conversations. The
+receipts contain no conversation history. Finish any such run before
+downgrading. Older binaries cannot restore its shared allowance.
+
 Close the host and back up the entire data directory. Restore a backup if the target
 version cannot read the retained runs, including their document editions.
 For compatible runs the following transaction discards the observation
-index, executor diagnostics, Start key links and Codex bindings. Clients will need fresh snapshots.
+index, executor diagnostics, Start key links, Codex bindings and Argentic
+run budget receipts. Clients will need fresh snapshots.
 Run it before either of the older downgrade procedures below.
 
 ```sql
 BEGIN IMMEDIATE;
+DROP TABLE IF EXISTS engine_argentic_run_checkpoints;
 DROP INDEX IF EXISTS engine_start_claimed_delivery;
 DROP INDEX IF EXISTS engine_start_displaced_keys;
 DROP TRIGGER IF EXISTS engine_start_request_link_insert;
@@ -2613,7 +2636,7 @@ DROP TRIGGER engine_change_quarantine;
 DROP TRIGGER engine_change_stop_resolution;
 DROP VIEW engine_run_change_input;
 DROP TABLE engine_run_changes;
-DELETE FROM argentic_schema_migrations WHERE id IN ('018-run-changes', '019-observation-coverage', '020-executor-failures', '021-codex-bindings', '022-codex-profile', '023-human-event-request', '024-start-request-links');
+DELETE FROM argentic_schema_migrations WHERE id IN ('018-run-changes', '019-observation-coverage', '020-executor-failures', '021-codex-bindings', '022-codex-profile', '023-human-event-request', '024-start-request-links', '025-argentic-run-checkpoints');
 UPDATE argentic_schema_revision SET revision='standalone-017';
 COMMIT;
 ```

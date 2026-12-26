@@ -4,6 +4,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 #[path = "waits/external.rs"]
 mod external;
+#[path = "waits/native.rs"]
+mod native;
 
 fn document(ms: u64) -> tempfile::TempDir {
     fixture_for_contract(
@@ -203,24 +205,28 @@ async fn max_safe_duration_keeps_the_exact_absolute_deadline() {
 }
 
 fn agent_document(server: &mock_chat::Server, second_instance: &str) -> tempfile::TempDir {
-    let temp = agent_fixture(server, 2);
-    let path = temp.path().join("source.json");
-    let mut doc: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    doc["contract"] = json!("agsdl-0.7.0");
-    doc["flow"] = json!({"entry":"first","steps":{
-        "first":{"type":"agent","agent":"worker","instance":"alpha","prompt":"First mission","next":"delay"},
-        "delay":{"type":"wait","durationMs":1800,"next":"again"},
-        "again":{"type":"wait","durationMs":1,"next":"second"},
-        "second":{"type":"agent","agent":"worker","instance":second_instance,"prompt":"Second mission","next":[]}
-    }});
-    std::fs::write(path, doc.to_string()).unwrap();
-    temp
+    native::workflow(
+        server,
+        2,
+        json!({"entry":"first","steps":{
+            "first":{"type":"agent","agent":"worker","instance":"alpha","prompt":"First mission","next":"delay"},
+            "delay":{"type":"wait","durationMs":1800,"next":"again"},
+            "again":{"type":"wait","durationMs":1,"next":"second"},
+            "second":{"type":"agent","agent":"worker","instance":second_instance,"prompt":"Second mission","next":[]}
+        }}),
+    )
 }
 
 #[tokio::test]
 async fn agent_output_and_budget_cross_wait_without_a_second_send() {
+    for instance in ["alpha", "beta", "new"] {
+        agent_continuation(instance).await;
+    }
+}
+
+async fn agent_continuation(instance: &str) {
     let mut server = mock_chat::Server::start().await;
-    let temp = agent_document(&server, "alpha");
+    let temp = agent_document(&server, instance);
     let root = temp.path();
     let mut before = Process::open(root, POLICY, true).await;
     let (identity, scope) = start(&mut before).await;
@@ -231,16 +237,17 @@ async fn agent_output_and_budget_cross_wait_without_a_second_send() {
     let second = server.next_for("wait continuation").await;
     assert!(now_ms() >= deadline);
     let history = second.body["messages"].to_string();
-    for marker in [
-        "Review this",
-        "Result accepted.",
-        "Second mission",
-        "Message from first",
-    ] {
+    for marker in ["Second mission", "Message from first"] {
         assert_eq!(history.matches(marker).count(), 1, "{history}");
     }
-    // The receipt belongs to the restored conversation, and the same
-    // value is separately delivered as the original producer's result.
+    for marker in ["Review this", "Result accepted."] {
+        assert_eq!(
+            history.matches(marker).count(),
+            usize::from(instance == "alpha"),
+            "{instance}: {history}"
+        );
+    }
+    // The producer's result is delivered once, even to a fresh conversation.
     let delivered = second.body["messages"]
         .as_array()
         .unwrap()
@@ -255,15 +262,19 @@ async fn agent_output_and_budget_cross_wait_without_a_second_send() {
     assert_eq!(delivered, 1);
     submit(second, "Second result");
     assert_eq!(verdict(&mut after, &scope, &identity).await, "succeeded");
-    let budget = checkpoint_budget(&root.join("data/engine.sqlite")).await;
-    assert_eq!(budget["remaining"], 0);
     after.result(json!({"op":"quit","approved":[]})).await;
     assert!(after.child.wait().await.unwrap().success());
+    if instance == "alpha" {
+        let budget = checkpoint_budget(&root.join("data/engine.sqlite")).await;
+        assert_eq!(budget["remaining"], 0);
+    } else {
+        native::assert_budget(root, 2, 2).await;
+    }
     replay(root, &identity, 2).await;
 }
 
 #[tokio::test]
-async fn composition_parameters_resolve_to_one_checkpointed_agent_before_and_after_restart() {
+async fn composition_parameters_restore_only_the_resolved_agents_history() {
     let mut server = mock_chat::Server::start().await;
     for same_agent in [false, true] {
         let temp = agent_document(&server, "alpha");
@@ -286,15 +297,6 @@ async fn composition_parameters_resolve_to_one_checkpointed_agent_before_and_aft
         }});
         std::fs::write(path, doc.to_string()).unwrap();
         let mut before = Process::open(root, POLICY, true).await;
-        if !same_agent {
-            let refused = before
-                .send(json!({"op":"preflight","entry":{
-                    "deliveryId":"entry","messageJson":"{}"
-                }}))
-                .await;
-            assert_eq!(refused["error"]["code"], "HOST_CAPABILITY", "{refused}");
-            continue;
-        }
         let (identity, scope) = start(&mut before).await;
         submit(server.next().await, "First result");
         waiting(&mut before, &scope).await;
@@ -302,30 +304,19 @@ async fn composition_parameters_resolve_to_one_checkpointed_agent_before_and_aft
         let mut after = Process::open(root, POLICY, true).await;
         let second = server.next_for("resolved parameter continuation").await;
         let history = second.body["messages"].to_string();
-        assert_eq!(history.matches("Result accepted.").count(), 1, "{history}");
+        for marker in ["Review this", "Result accepted."] {
+            assert_eq!(
+                history.matches(marker).count(),
+                usize::from(same_agent),
+                "{history}"
+            );
+        }
         assert_eq!(history.matches("Second mission").count(), 1, "{history}");
         submit(second, "Second result");
         assert_eq!(verdict(&mut after, &scope, &identity).await, "succeeded");
         after.result(json!({"op":"quit","approved":[]})).await;
         assert!(after.child.wait().await.unwrap().success());
         replay(root, &identity, 2).await;
-    }
-}
-
-#[tokio::test]
-async fn rejects_an_unrestorable_conversation_before_the_first_request() {
-    let mut server = mock_chat::Server::start().await;
-    for instance in ["new", "beta"] {
-        let temp = agent_document(&server, instance);
-        let mut process = Process::open(temp.path(), POLICY, true).await;
-        let entry = json!({"deliveryId":"entry","messageJson":"{}"});
-        let rejected = process
-            .send(json!({"op":"start","requestId":"rejected","entry":entry}))
-            .await;
-        assert_eq!(rejected["error"]["code"], "HOST_CAPABILITY", "{rejected}");
-        assert!(timeout(Duration::from_millis(100), server.receive())
-            .await
-            .is_err());
     }
 }
 
