@@ -882,12 +882,20 @@ mod tests {
         let pool = connect(options().filename(path).create_if_missing(true))
             .await
             .unwrap();
-        sqlx::raw_sql(INITIAL_SCHEMA).execute(&pool).await.unwrap();
-        sqlx::query(REVISION_SCHEMA).execute(&pool).await.unwrap();
-        sqlx::query("INSERT INTO argentic_schema_revision VALUES ('post-042')")
-            .execute(&pool)
+        let mut fixture = pool.begin().await.unwrap();
+        sqlx::raw_sql(INITIAL_SCHEMA)
+            .execute(&mut *fixture)
             .await
             .unwrap();
+        sqlx::query(REVISION_SCHEMA)
+            .execute(&mut *fixture)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO argentic_schema_revision VALUES ('post-042')")
+            .execute(&mut *fixture)
+            .await
+            .unwrap();
+        fixture.commit().await.unwrap();
         pool
     }
 
