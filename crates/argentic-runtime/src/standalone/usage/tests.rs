@@ -65,6 +65,33 @@ fn budget_estimates_and_missing_provider_usage_stay_separate() {
 }
 
 #[test]
+fn native_provider_debit_matches_the_saturated_sum_of_reported_tokens() {
+    let mut stream = provider();
+    stream["usage"]["usage"]["promptTokens"] = json!(u64::MAX);
+    stream["usage"]["chargedTokens"] = json!(u64::MAX);
+    let mut budget = work();
+    budget["usage"]["chargedTokens"] = json!(u64::MAX);
+    let (status, metrics) = read("argentic", &[(0, stream.clone()), (1, budget)]);
+    assert_eq!(status, UsageStatus::Complete);
+    verify(metrics.input_tokens, Some(&u64::MAX.to_string()), Complete);
+    verify(metrics.output_tokens, Some("7"), Complete);
+    verify(
+        metrics.charged_tokens,
+        Some(&u64::MAX.to_string()),
+        Complete,
+    );
+
+    // A bad stream cannot inflate an open journal or erase earlier samples.
+    stream["usage"]["chargedTokens"] = json!(u64::MAX - 1);
+    let (status, metrics) = read("argentic", &[(0, provider()), (1, stream)]);
+    assert_eq!(status, UsageStatus::Inconsistent);
+    verify(metrics.input_tokens, Some("12"), Partial);
+    verify(metrics.output_tokens, Some("7"), Partial);
+    verify(metrics.charged_tokens, Some("19"), Partial);
+    verify(metrics.samples, Some("1"), Partial);
+}
+
+#[test]
 fn gaps_and_open_journals_preserve_known_partial_sums() {
     let (status, open) = read("argentic", &[(0, provider())]);
     assert_eq!(status, UsageStatus::Partial);

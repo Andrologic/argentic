@@ -366,6 +366,11 @@ impl Journal {
             ),
             None => None,
         };
+        // Every measured stream debits the work budget by this saturated
+        // sum. Only a stream without reported usage can carry an estimate.
+        if counts.is_some_and(|c| c.input.saturating_add(c.output) != row.charged_tokens) {
+            return None;
+        }
         let m = &mut self.metrics;
         m.tokens(counts);
         m.samples.add(Some(1));

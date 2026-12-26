@@ -113,6 +113,41 @@ async fn usage_tracks_admission_reopens_without_a_provider_and_rejects_another_s
 }
 
 #[tokio::test]
+async fn contradictory_provider_usage_preserves_work_debit_and_replay_after_reopen() {
+    let (f, host, query) = completed_run().await;
+    host.shutdown(&[]).await.unwrap();
+    let changed = sqlx::query(
+        "UPDATE engine_argentic_usage
+         SET entry_json=json_set(entry_json,'$.usage.usage.promptTokens',1000000000)
+         WHERE sequence=0",
+    )
+    .execute(&host.pool)
+    .await
+    .unwrap();
+    assert_eq!(changed.rows_affected(), 1);
+    host.close().await.unwrap();
+    drop(host);
+
+    let host = f.open().await.unwrap();
+    let report = host.usage(&query).await.unwrap();
+    assert_eq!(report.activations[0].status, UsageStatus::Inconsistent);
+    assert_eq!(report.totals.inconsistent, "1");
+    let metrics = &report.totals.metrics;
+    assert_eq!(metrics.input_tokens.coverage, UsageCoverage::Unknown);
+    assert_eq!(metrics.output_tokens.coverage, UsageCoverage::Unknown);
+    assert_eq!(metrics.charged_tokens.value.as_deref(), Some("43"));
+    assert_eq!(metrics.charged_tokens.coverage, UsageCoverage::Partial);
+    assert_eq!(metrics.wire_attempts.value.as_deref(), Some("1"));
+    assert_eq!(metrics.wire_attempts.coverage, UsageCoverage::Partial);
+    assert_eq!(
+        host.verify(&query).await.unwrap().status,
+        ReplayStatus::Consistent
+    );
+    host.shutdown(&[]).await.unwrap();
+    host.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn usage_pages_reopen_and_reject_late_measurements_without_a_flow_transition() {
     let (f, host, query) = completed_run().await;
     host.shutdown(&[]).await.unwrap();
@@ -193,11 +228,14 @@ async fn usage_pages_reopen_and_reject_late_measurements_without_a_flow_transiti
         .await
         .unwrap();
     assert_eq!(last.activations[0].status, UsageStatus::Partial);
-    // Move one token between pages. All group totals stay unchanged, but
-    // reusing the cursor would mix a 35-token row with a 36-token row.
+    // Move input and output tokens in opposite directions between pages.
+    // Each debit and every group total stay unchanged, but reusing the
+    // cursor would mix a 35-input-token row with a 36-input-token row.
     sqlx::query(
         "UPDATE engine_argentic_usage SET entry_json=json_set(
-            entry_json,'$.usage.usage.promptTokens',CASE WHEN activation_id='page-100' THEN 36 ELSE 34 END)
+            entry_json,
+            '$.usage.usage.promptTokens',CASE WHEN activation_id='page-100' THEN 36 ELSE 34 END,
+            '$.usage.usage.completionTokens',CASE WHEN activation_id='page-100' THEN 7 ELSE 9 END)
          WHERE sequence=0",
     )
     .execute(&host.pool)

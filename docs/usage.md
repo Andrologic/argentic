@@ -117,8 +117,14 @@ de raisonnement (`reasoningTokens`) sont déjà inclus dans `outputTokens`.
 | OpenCode | Compteurs et montant `cost` de chaque étape terminée et reconnue. Une tentative relancée sans bilan rend la couverture partielle. |
 
 Pour Argentic, `chargedTokens` indique le débit du budget de travail.
-Ce débit peut comporter une estimation si le fournisseur ne donne pas sa
-consommation. Les compteurs de jetons déclarés restent alors incomplets.
+Quand un flux déclare sa consommation, son débit doit correspondre à la
+somme des jetons d’entrée et de sortie, plafonnée à la valeur maximale
+d’un entier non signé de 64 bits. Si ces valeurs se contredisent,
+l’hôte écarte la ligne du flux et marque l’activation `inconsistent`.
+Les mesures des autres flux et les compteurs confirmés par le bilan
+restent disponibles avec une couverture partielle.
+Si le fournisseur ne donne pas sa consommation, le débit peut comporter
+une estimation. Les compteurs de jetons déclarés restent alors incomplets.
 Le bilan final est utilisé une seule fois après contrôle des appels
 conservés. Un trou peut laisser le bilan exploitable sans permettre de
 reconstituer les appels perdus. En l’absence du bilan, le débit connu des
