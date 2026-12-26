@@ -426,6 +426,46 @@ pub(crate) fn requested_may_equip_mcp(policy: &RequestedPermissions, server: &st
     mcp_ceiling_allows_equipment(preset, rules, server)
 }
 
+/// Whether this layer names exactly one server and tool in an `allow` rule.
+/// Presets and patterns never count, and any matching `ask` or `deny` refuses.
+pub(crate) fn requested_allows_exact_mcp(
+    policy: &RequestedPermissions,
+    server: &str,
+    tool: &str,
+) -> Result<bool> {
+    paths::check_mcp_identity(server, Some(tool))?;
+    let RequestedPermissions::Object(policy) = policy else {
+        return Ok(false);
+    };
+    let target = format!("{server}/{tool}");
+    let mut exact = false;
+    for rule in &policy.rules {
+        let pattern = rule.pattern.as_deref();
+        if pattern.is_some_and(|pattern| pattern.is_empty() || pattern.contains('\0')) {
+            return Err(invalid("Empty or NUL pattern"));
+        }
+        if rule.action != Action::Mcp {
+            continue;
+        }
+        let matches = match pattern {
+            None => true,
+            Some(pattern) => {
+                let subject = if pattern.contains('/') {
+                    &target
+                } else {
+                    server
+                };
+                paths::glob(pattern, subject, false, false)?
+            }
+        };
+        if matches && rule.effect != Effect::Allow {
+            return Ok(false);
+        }
+        exact |= pattern == Some(target.as_str());
+    }
+    Ok(exact)
+}
+
 fn mcp_ceiling_allows_equipment<'a>(
     preset: Option<Preset>,
     rules: impl Iterator<Item = (Option<&'a str>, Effect)>,

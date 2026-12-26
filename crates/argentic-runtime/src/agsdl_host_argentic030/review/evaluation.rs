@@ -219,6 +219,7 @@ pub async fn evaluate_reviews(
         let http = HttpClient::new().map_err(|_| "HTTP client unavailable")?;
         (
             cfg.provider(&model, http)
+                .await
                 .map_err(|_| "Model unavailable")?
                 .0,
             cfg.reviewer_effort(&model),

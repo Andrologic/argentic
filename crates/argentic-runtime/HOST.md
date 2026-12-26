@@ -720,6 +720,74 @@ server. `mcp_files()` returns its file paths relative to
 `RetainedSource::resource_root()`. Opening and retaining the project works
 offline with a closed vault.
 
+### Direct command calls on Linux
+
+On Linux ARM64 or x86-64, call
+`argentic_runtime::api::qualify_linux_command().await` before advertising
+native `call.command` in an embedded Engine's Start registry. Omit the
+capability on failure (`HOST_CAPABILITY`). In `callScopeJson`, keep the
+source owner's `projectId`, canonical workspace `root` and `rootIdentity`.
+The standalone host continues to refuse calls.
+
+#### Exact read-only approval for an embedded host
+
+1. Keep the existing host and project ceilings. Each layer, including the
+   captured one, must be the plain `read-only` or `workspace` preset, or a
+   `read-only` object whose rules are all exact MCP allows (`server/tool`, no
+   wildcard), with reviewer `person` or none. Leave `callPermissionsJson` and
+   all agent policies unchanged. Any other custom ceiling is refused, because a
+   whole-workspace mount cannot enforce file rules, directories or outside
+   reads. MCP wildcards, `ask` and `deny` rules are also refused.
+2. In the **private** Start capture add `"linuxReadOnlyCommands":["cat report"]`
+   alongside `callPermissionsJson`. Supply only scripts explicitly approved for
+   this project and source. Never derive approval from the document itself.
+3. In the host's `PolicySource`, return both `HostPolicyLease` and
+   `ProjectPolicyLease` with `.with_read_only_commands(vec!["cat report".into()])`
+   using the respective live approval lists. Keep their real locks in the
+   lease guards. An empty list revokes all commands. Comparison uses the entire
+   decoded string, including whitespace. There is no glob or prefix matching.
+4. Before committing Start, use
+   `api::qualify_linux_command_start(&capture, &host_lease, &project_lease)?`.
+   Hold the leases through commit and release them before attaching the run.
+   Attachment and recovery check all instantiated commands. Dispatch checks
+   the prepared command under fresh leases held until spawn. If no list is
+   present, attachment skips this check and dispatch refuses an unauthorized
+   command with `CALL_FAILED`.
+
+Any one of the three lists selects this mode. A missing list or missing
+entry fails qualification with `PERMISSION`, even if both live presets are
+`workspace`. Revocation at dispatch produces the standard `CALL_FAILED`
+startup result without starting the transport.
+Bubblewrap mounts the workspace read-only and Landlock denies writes.
+The approval covers the exact shell script, including its subprocesses,
+without pinning the contents of workspace files. It grants no agent or MCP
+access. MCP steps in the same plan need their own authorization. See
+[Plans with commands and remote MCP](#plans-with-commands-and-remote-mcp).
+
+#### Existing writable workspace approval
+
+When all three lists are absent, the captured and both live presets must
+be `workspace`, with captured `Implement` mode and a writable project.
+Captured write denials refuse the call.
+
+#### Process isolation
+
+Use `HostContext::with_private_data_root` with a separate host-owned directory
+(mode 0700) for durable reap witnesses. The approved workspace is mounted
+directly at `/workspace` by descriptor. Changes persist even on failure or
+Stop. Keep private data outside that tree. The shell runs `/bin/sh -c` with
+`PATH=/usr/bin:/bin`, read-only system executables and libraries, and
+`/dev/null`. It receives no host environment, home, network or extra project
+mount. Use relative workspace paths.
+
+Require system Bubblewrap with `--bind-fd`, `--ro-bind-fd`, `--disable-userns` and user
+namespaces, pidfds, seccomp and Landlock. Build the harness with its Linux
+shell helper. The runtime requires the helper's Landlock startup marker
+before accepting output. A setup failure never retries outside confinement.
+To exercise the real transport before enabling the capability, run
+`cargo test --locked --lib -- linux_command native_commands_normalize exact_command --include-ignored`
+from the runtime crate on the target machine.
+
 ### Local MCP stdio
 
 For MCP in a native embedding, configure Macro's `HostContext` with the same
@@ -727,13 +795,14 @@ private data root passed to `OpenedSource::retain`. Call
 `retained.bind_scope(&mut scope)?` before preparing the registry and persist that
 scope unchanged in `callScopeJson`. It binds the retained root, the declared
 paths and the secret names. For an approved MCP call step, report the native
-`call.mcp` capability in the registry. Direct calls require the existing
-workspace host and project permissions. macOS ARM64 uses Seatbelt for local
-stdio. On Linux ARM64 and x86-64, local stdio is available to Argentic agents
-and requires Bubblewrap, seccomp, pidfds and Landlock. Qualification probes
-both the isolated sandbox and the network relay and reports
-`MCP_SANDBOX_UNAVAILABLE` if either mode fails. Startup diagnostics stay in
-the host's debug logs.
+`call.mcp` capability in the registry. Direct stdio calls require the
+`workspace` preset for the host and project, with a writable project. See
+[Permissions for direct calls](#permissions-for-direct-calls) for remote
+servers. macOS ARM64 uses Seatbelt for local stdio. On Linux ARM64 and
+x86-64, local stdio is available to Argentic agents and requires Bubblewrap,
+seccomp, pidfds and Landlock. Qualification probes both the isolated sandbox
+and the network relay and reports `MCP_SANDBOX_UNAVAILABLE` if either mode
+fails. Startup diagnostics stay in the host's debug logs.
 Direct call steps and the Codex, Claude Code and OpenCode adapters require
 macOS ARM64 for local stdio. Windows reports `MCP_STDIO_UNAVAILABLE`.
 
@@ -832,6 +901,79 @@ ceiling that excludes the retained project. Keep the entire private data
 directory outside all agent write grants. Macro must protect it from changes
 by other processes and from replacement between validation and launch,
 including when Macro provides its own sandbox or workspace mounts.
+
+### Permissions for direct calls
+
+This section covers MCP calls and commands without an exact approval list.
+[Direct command calls on Linux](#direct-command-calls-on-linux) describes the
+separate read-only approval for commands.
+
+A direct call has no agent whose permissions it could use. Argentic checks
+three layers: the host ceiling captured at Start (`agsdlHostPermissions` in
+`callPermissionsJson`), the current host ceiling and the current project
+permissions. A call runs in one of two cases:
+
+- All three layers are the `workspace` preset and the project is writable, both
+  in the capture and now. Local stdio servers have no other way to run. A
+  `command` step has only the exact Linux approval as an alternative.
+- The call targets a server declared with `url`, each layer is either the
+  `workspace` preset or an exact rule for that tool, and at least one layer has
+  the exact rule. The project can be read-only.
+
+An exact rule has action `mcp`, effect `allow` and the pattern `server/tool`
+with no wildcard:
+
+```json
+{"preset":"read-only","rules":[{"action":"mcp","match":"docs/search","effect":"allow"}]}
+```
+
+A server-wide pattern, a wildcard or the `full` preset does not authorize a
+direct call. A matching `ask` or `deny` rule in the same layer refuses it,
+whatever the rule order, because direct calls have no approval prompt. The
+exact rule applies only when the captured `mode` is `Implement`. It grants no
+file, shell or network access, and `McpHttpAuthorizer` must still approve the
+endpoint. An endpoint on loopback counts as remote if the document declares it
+with `url`, so a host must not add exact rules for its own built-in servers.
+
+Argentic checks the policy before connecting and again, under the policy
+leases, before it hands over each tool request, continuation or form answer.
+Changing the current host or project policy therefore withdraws the right from
+later requests, including one whose session is already initialized. A refusal
+before dispatch gives the step the `CALL_FAILED` outcome.
+`HostState::recover_call_routes` requires the current policy to admit every
+call step in the compiled plan, including completed ones. Otherwise it does
+not resume the run. Adding a rule after Start does not extend a run whose
+captured ceiling lacks it.
+
+The host and project ceilings also bound agents. An agent in the same flow
+gets a tool only if its own `permissions` allow it and it is equipped with the
+server.
+
+#### Plans with commands and remote MCP
+
+On Linux, one plan can combine exact read-only commands with exact remote
+tools. Give all three layers this kind of ceiling, and add the command to the
+captured `linuxReadOnlyCommands` and to both live lists:
+
+```json
+{"preset":"read-only","reviewer":"person","rules":[{"action":"mcp","match":"docs/search","effect":"allow"}]}
+```
+
+The captured `mode` must be `Implement` for the MCP steps, although an exact
+command alone does not need it. The two approvals stay independent. A command
+list never admits a tool, an MCP rule never admits a command, and withdrawing
+one leaves the other in place for later steps. The commands keep the read-only
+mount, without network access.
+
+If a layer has any other rule or setting, the command mount cannot represent
+it. With a command list present, attachment then refuses the whole run with
+`PERMISSION`, including its MCP steps, and recovery does not resume it.
+Argentic never drops the extra rules to make the plan fit. Split the flow, or use a supported ceiling. Attachment does
+not check MCP steps, which are checked at dispatch. Recovery requires approval
+for every command and MCP call.
+
+On other platforms, exact command approvals do not exist. A command in a
+read-only plan fails at dispatch with `CALL_FAILED`.
 
 ### Private bearer prompts for direct calls
 

@@ -24,7 +24,7 @@ pub(crate) mod session;
 mod tools;
 
 pub use cli::{CliAdapter030, CliConfig030, CliHarness030};
-pub use config::ArgenticConfig030;
+pub use config::{ArgenticConfig030, ProviderCredentials030};
 
 use crate::{
     harness::{
@@ -287,6 +287,15 @@ mod tests {
 }
 
 impl ArgenticAdapter030 {
+    /// Require host-supplied credentials for every configured provider.
+    pub fn with_credentials(
+        mut config: ArgenticConfig030,
+        source: Arc<dyn ProviderCredentials030>,
+    ) -> Result<Self> {
+        config.credentials = Some(source);
+        Self::new(config)
+    }
+
     pub fn new(config: ArgenticConfig030) -> Result<Self> {
         let settings = config.validate()?;
         WorkResources::reap_leftovers(&settings).map_err(|error| {
@@ -667,12 +676,13 @@ impl Executor {
         };
         let (provider, api_key) = self
             .config
-            .provider(&model, transport(agent_model_name, false))?;
+            .provider(&model, transport(agent_model_name, false))
+            .await?;
         let provider_credential = session::credential::ProviderCredential {
             root: self.host.root(),
-            value: api_key.as_deref(),
+            value: api_key.as_deref().map(String::as_str),
         };
-        let credential = config::screened_credential(api_key.as_deref());
+        let credential = config::screened_credential(api_key.as_deref().map(String::as_str));
         let protocol = self.config.protocol_label(&model);
         let definition = document["agents"][agent].clone();
         let mut settings =
@@ -724,10 +734,10 @@ impl Executor {
                 .parse()
                 .map_err(|_| config::invalid_model("/reviewerModel"))?;
             let (provider, reviewer_credential) =
-                match self.config.provider(&model, transport(name, true)) {
+                match self.config.provider(&model, transport(name, true)).await {
                     Ok((provider, credential)) => (
                         Some(provider),
-                        config::screened_credential(credential.as_deref()),
+                        config::screened_credential(credential.as_deref().map(String::as_str)),
                     ),
                     Err(_) => (None, None),
                 };

@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- A direct call to a remote MCP server can run in a read-only project if an
+  `mcp` rule allows its exact `server/tool`. The captured host ceiling, the
+  current host ceiling and the current project must all admit it, at launch, on
+  restart and before each request. Local stdio servers still need the
+  `workspace` preset and a writable project.
+  [Details](crates/argentic-runtime/HOST.md#permissions-for-direct-calls)
+- Embedded hosts on Linux ARM64 and x86-64 can run direct `command` calls
+  confined by Bubblewrap, seccomp and Landlock. A host can approve exact scripts
+  over a read-only workspace through separate lists, which grant no agent or MCP
+  access. One plan can combine them with exact remote MCP rules.
+  [Details](crates/argentic-runtime/HOST.md#direct-command-calls-on-linux)
+
 - [AgSDL 0.7.0](docs/agsdl-070.md) supports documents, version 2 projects
   and archives, entry resources and durable `wait` steps. The standalone
   host requires restart support for waits. It can restore multiple Argentic
