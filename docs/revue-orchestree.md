@@ -146,6 +146,7 @@ printf '%s\n' '{"prompt":"Résume les consignes en une phrase."}' > "$data/consi
 client start atelier-1 --no-entry
 client deliver atelier-1 --agent worker --instance dossier-1 --mode queue \
   --operation-id consigne-1 --message-file "$data/consigne.json"
+client delivery atelier-1 --operation-id consigne-1
 client sessions atelier-1
 client watch atelier-1
 ```
@@ -166,21 +167,41 @@ avoir son verdict. Envoyez les messages suivants avant cette clôture.
   Avec un graphe en AgSDL 0.4.0 ou ultérieur, ciblez exactement l’agent et
   l’instance suspendus. **Ces deux modes lèvent la suspension individuelle**
   une fois celle-ci confirmée. Une pause globale exige toujours `resume`.
-- Gardez la même clé `--operation-id` (128 octets maximum), la même cible,
-  le même mode et le même fichier JSON UTF-8 pour relire un reçu auprès de
-  l’hôte actif. La limite du message est de 1 000 000 octets, sous réserve
-  des [limites de la file](scheduling.md). Espaces, nombres et fins de
-  ligne comptent. Chaque nouveau message exige une clé distincte. Répéter
-  `deliver` peut déclencher l’envoi si la première tentative a échoué avant
-  l’enregistrement du message.
+- Chaque nouveau message exige une clé `--operation-id` distincte
+  (128 octets maximum). La limite du message JSON UTF-8 est de 1 000 000
+  octets, sous réserve des [limites de la file](scheduling.md).
 
-Le reçu indique que l’hôte a enregistré la commande. Vérifiez la ligne
-`Remise` dans `sessions` pour suivre sa progression sans afficher le
-message. La liste est triée par identifiant. Le champ `sequence` indique
-l’ordre des activations. En AgSDL 0.4.0 et ultérieur, `delivered` indique
-la remise à l’exécuteur ou la confirmation du guidage en cours. Consultez
-`steeredInto` dans `session` pour retrouver le travail qui a consommé un
-`steer`. En cas de retour en file, `fallback` apparaît. Si `steerFailure`
+### Retrouver une remise après une coupure
+
+Si vous perdez la réponse de `deliver`, consultez d’abord la remise avec
+**`delivery`**. Utilisez l’identifiant du démarrage et la clé de l’envoi.
+Le client interroge `lookupDelivery` une seule fois, sans lire le fichier,
+afficher le message ni le renvoyer.
+
+```sh
+client delivery atelier-1 --operation-id consigne-1
+```
+
+Le reçu donne la révision à laquelle l’hôte a accepté la commande
+(`acceptedRevision`). La révision consultée (`revision`) peut être plus
+récente. Copiez l’identifiant de la ligne `Activation` pour examiner sa
+[`session`](#consulter-les-agents-et-leurs-résultats). Pour plusieurs
+messages, `sessions` affiche les remises par identifiant. Le champ
+`sequence` indique l’ordre des activations.
+
+« Aucun reçu » signifie qu’à la révision lue, aucune acceptation n’est
+enregistrée pour cette clé. Une commande en cours peut encore aboutir.
+Si vous répétez volontairement `deliver`, conservez la même clé, la même
+cible, le même mode et le fichier exact, espaces, nombres et fins de ligne
+compris. Cette commande peut déclencher l’envoi si la première tentative
+avait échoué avant l’enregistrement.
+
+En AgSDL 0.4.0 et ultérieur, `delivered` indique la remise à l’exécuteur ou
+la confirmation du guidage. `admitted` concerne l’admission d’un travail
+par l’hôte. Il ne garantit pas qu’une requête a atteint le fournisseur.
+Pour `steer`, `targetActivationId` indique le travail visé et
+`steeredInto` celui qui a confirmé la réception. Un retour en file
+(`fallback`) peut conduire à un travail distinct. Si `steerFailure`
 indique `STEER_UNCERTAIN`, ne renvoyez pas le message sous une nouvelle clé.
 Voir les [règles de livraison](../crates/argentic-runtime/HOST.md#agsdl-040-delivery-and-cancellation).
 

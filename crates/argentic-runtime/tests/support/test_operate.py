@@ -168,12 +168,13 @@ class OperatorCommands(unittest.TestCase):
             client.locate(call, args)
         call.assert_called_with("start", requestId="z", entry={"deliveryId": "z", "messageJson": raw})
 
-    def test_deliver_never_starts_a_run_when_the_request_is_missing(self):
-        args = SimpleNamespace(action="deliver", request="demo", entry_file=None, no_entry=False)
-        call = Mock(return_value={"runs": []})
-        with self.assertRaisesRegex(RuntimeError, "introuvable"):
-            client.locate(call, args)
-        call.assert_called_once_with("lookupRun", requestId="demo")
+    def test_delivery_commands_never_start_a_run_when_the_request_is_missing(self):
+        for action in ("deliver", "delivery"):
+            args = SimpleNamespace(action=action, request="demo", entry_file=None, no_entry=False)
+            call = Mock(return_value={"runs": []})
+            with self.assertRaisesRegex(RuntimeError, "introuvable"):
+                client.locate(call, args)
+            call.assert_called_once_with("lookupRun", requestId="demo")
 
     def test_selecting_an_agent_never_falls_back_to_a_whole_run_control(self):
         run = {"requestId": "demo", "source": SCOPE["source"], "receipt": {"identity": QUERY}}
@@ -210,6 +211,10 @@ class OperatorCommands(unittest.TestCase):
             [*deliver, "--instance", "new"], [*deliver, "--instance", ""],
             [*deliver, "--instance", "démo"], [*deliver, "--instance", "a" * 65],
             [*deliver, "--operation-id", "é" * 65],
+            ["delivery"], ["delivery", "--operation-id", "  "], ["delivery", "--operation-id", "é" * 65],
+            ["delivery", "--operation-id", "x", "--message-file", "message.json"],
+            ["delivery", "--operation-id", "x", "--activation-id", "work"],
+            ["delivery", "--operation-id", "x", "--mode", "queue"],
         ]:
             argv = ["operate.py", flags[0], "demo", "--data", "data", *flags[1:]]
             with patch("sys.argv", argv), patch("subprocess.Popen") as proxy:
@@ -243,6 +248,66 @@ class OperatorReadouts(unittest.TestCase):
                 prompt.assert_not_called()
         self.assertEqual(call.call_args_list[0].args, ("lookupRun",))
         return out.getvalue(), call.call_args_list[1:]
+
+    def test_delivery_lookup_is_passive_even_if_the_receipt_has_not_arrived(self):
+        key = "é" * 64
+        report = {"scope": QUERY, "deliveryId": key, "revision": "25", "verdict": None,
+                  "stopping": False, "terminationUncertain": False, "delivery": None,
+                  "messageJson": "PRIVATE"}
+        with patch("builtins.open") as opened:
+            out, calls = self.invoke("delivery", [report], "--operation-id", key)
+            opened.assert_not_called()
+        self.assertEqual([item.args[0] for item in calls], ["lookupDelivery"])
+        self.assertEqual(calls[0].kwargs, {"query": QUERY, "deliveryId": key})
+        self.assertIn("Aucun reçu", out)
+        self.assertIn("encore être accepté", out)
+        self.assertNotIn("PRIVATE", out)
+        for invalid in [dict(report, scope=SCOPE), dict(report, deliveryId="other")]:
+            with self.assertRaisesRegex(RuntimeError, "cette clé"):
+                self.invoke("delivery", [invalid], "--operation-id", key)
+
+    def test_delivery_lookup_distinguishes_target_admission_and_confirmed_receipt(self):
+        report = {"scope": QUERY, "deliveryId": "id", "revision": "25", "verdict": None,
+                  "stopping": False, "terminationUncertain": False}
+        target = '["run","work",0]'
+        pending = {"eventId": "event", "acceptedRevision": "17", "activationId": "note",
+                   "agentName": "worker", "instance": None, "delivery": "steer", "phase": "running",
+                   "sequence": "5", "statuses": ["sent"], "admitted": False, "targetActivationId": target,
+                   "steerFailure": None, "steeredInto": None, "messageJson": "PRIVATE", "text": "PRIVATE"}
+        consumed = ["sent", "delivered", "consumed"]
+        for status, delivery, expected in [
+            ("pending", pending, "La cible seule"),
+            ("uncertain", dict(pending, steerFailure="STEER_UNCERTAIN"), "Remise incertaine"),
+            ("confirmed", dict(pending, phase="done", statuses=consumed, steeredInto=target),
+             "Guidage reçu par le travail " + target),
+            ("fallback", dict(pending, admitted=True, statuses=["sent", "fallback", "delivered"]),
+             "travail distinct"),
+            ("queued", dict(pending, delivery="queue", admitted=True, targetActivationId=None,
+                            statuses=consumed, phase="done"), "L’envoi au fournisseur n’est pas garanti"),
+        ]:
+            with self.subTest(status=status):
+                result = dict(report, delivery=delivery, terminationUncertain=status == "uncertain")
+                out, calls = self.invoke("delivery", [result], "--operation-id", "id")
+                self.assertEqual([item.args[0] for item in calls], ["lookupDelivery"])
+                self.assertIn("Activation note", out)
+                self.assertIn('"acceptedRevision": "17"', out)
+                self.assertIn(expected, out)
+                self.assertNotIn("PRIVATE", out)
+                self.assertEqual("Guidage reçu" in out, status == "confirmed")
+                self.assertEqual("Travail admis" in out, delivery["admitted"])
+                self.assertEqual("Fin physique" in out, status == "uncertain")
+
+    def test_delivery_lookup_failure_never_falls_back_to_replaying_the_message(self):
+        args = SimpleNamespace(data="data", host="host", operation_id="id")
+        lines = [{"ready": True}, {"error": {"code": "INVALID_COMMAND", "message": "PRIVATE"}}]
+        proxy = Mock(stdin=io.BytesIO(), stdout=io.BytesIO(
+            b"".join(json.dumps(line).encode() + b"\n" for line in lines)))
+        with patch("subprocess.Popen", return_value=nullcontext(proxy)), client.connection(args) as call:
+            with self.assertRaisesRegex(RuntimeError, "INVALID_COMMAND") as error:
+                client.show_delivery(call, QUERY, args)
+        self.assertNotIn("PRIVATE", str(error.exception))
+        self.assertEqual(json.loads(proxy.stdin.getvalue()),
+                         {"op": "lookupDelivery", "query": QUERY, "deliveryId": "id"})
 
     def test_delivery_preserves_raw_message_and_prints_only_the_correlated_receipt(self):
         raw = '{"prompt":[{"value":{"t":"PRIVATE-é","n":1.2300,"z":-0}}]}\r\n'

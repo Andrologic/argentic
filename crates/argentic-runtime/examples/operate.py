@@ -123,6 +123,9 @@ def connection(args):
                 error = reply.get("error", {})
                 if op == "lookupRun" and error.get("code") == "INVALID_COMMAND":
                     return lookup_from_inventory(call, fields["requestId"])
+                if op == "lookupDelivery":
+                    code = error.get("code", "consultation interrompue")
+                    raise RuntimeError(f"Lecture de la remise impossible ({display(code)}). Aucun message envoyé.")
                 if op in ("preflight", "start") and error.get("code") == "UNSUPPORTED":
                     raise RuntimeError(preparation_error(error))
                 if op == "verify" and error.get("code") == "REPLAY_BUSY":
@@ -687,7 +690,45 @@ def deliver(call, query, args):
     print("Message enregistré par l’hôte", display({
         key: receipt[key] for key in ("deliveryId", "eventId", "revision")
     }))
-    print("Consultez sessions pour vérifier la remise à l’agent.")
+    print("Consultez delivery avec la même clé ou sessions pour vérifier la remise à l’agent.")
+
+
+def show_activation_id(identifier, label="Activation"):
+    if identifier.isprintable():
+        print(label, identifier)
+    else:
+        print(label, "(chaîne JSON)", json.dumps(identifier, ensure_ascii=True))
+
+
+def show_delivery(call, query, args):
+    report = call("lookupDelivery", query=query, deliveryId=args.operation_id)
+    if report["scope"] != query or report["deliveryId"] != args.operation_id:
+        raise RuntimeError("La remise ne correspond pas à cette exécution ou à cette clé.")
+    print("Livraison", display({
+        key: report[key] for key in ("deliveryId", "revision", "verdict", "stopping", "terminationUncertain")
+    }))
+    if report["terminationUncertain"]:
+        print("Fin physique du travail non confirmée par l’hôte.")
+    delivery = report["delivery"]
+    if delivery is None:
+        print("Aucun reçu pour cette clé à cette révision. Un envoi en cours peut encore être accepté.")
+        return
+    print("Reçu", display({
+        key: delivery[key] for key in ("eventId", "acceptedRevision", "agentName", "instance", "delivery")
+    }))
+    show_activation_id(delivery["activationId"])
+    keys = ("phase", "sequence", "statuses", "admitted", "targetActivationId", "steerFailure", "steeredInto")
+    print("Remise", display({key: delivery[key] for key in keys if delivery.get(key) is not None}))
+    if delivery["admitted"]:
+        print("Travail admis par l’hôte. L’envoi au fournisseur n’est pas garanti.")
+    if delivery.get("steerFailure") == "STEER_UNCERTAIN":
+        print("Remise incertaine. Ne renvoyez pas le message sous une nouvelle clé.")
+    elif delivery.get("steeredInto") is not None:
+        show_activation_id(delivery["steeredInto"], "Guidage reçu par le travail")
+    elif "fallback" in delivery["statuses"]:
+        print("Le message est repassé en file pour un travail distinct.")
+    elif delivery.get("targetActivationId") is not None and "consumed" not in delivery["statuses"]:
+        print("La cible seule ne confirme pas la réception du message.")
 
 
 def show_sessions(call, query):
@@ -715,10 +756,7 @@ def show_sessions(call, query):
     if not agents:
         print("Aucune activation d’agent.")
     for identifier, name, step, phase, delivery in agents:
-        if identifier.isprintable():
-            print("Activation", identifier)
-        else:
-            print("Activation (chaîne JSON)", json.dumps(identifier, ensure_ascii=True))
+        show_activation_id(identifier)
         print("Agent", display(name), "étape", display(step), "phase", display(phase))
         if delivery:
             print("Remise", display(delivery))
@@ -764,9 +802,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     controls = ("pause", "resume", "stop")
     details = ("session", "response")
-    parser.add_argument("action", choices=["start", "status", "watch", "review", *controls, "deliver",
+    parser.add_argument("action", choices=["start", "status", "watch", "review", *controls, "deliver", "delivery",
                                           "sessions", *details, "usage"],
-                        help="deliver dépose un message. sessions liste les activations et les remises, "
+                        help="deliver dépose un message. delivery consulte sa remise sans renvoi. "
+                        "sessions liste les activations et les remises, "
                         "session détaille un travail, "
                         "response lit son résultat accepté et usage récapitule la consommation")
     parser.add_argument("request", help="identifiant stable de la demande de démarrage")
@@ -777,7 +816,7 @@ def main():
     entry = parser.add_mutually_exclusive_group()
     entry.add_argument("--entry-file", help="avec start, fichier du message JSON d’entrée en UTF-8")
     entry.add_argument("--no-entry", action="store_true", help="avec start, document sans graphe")
-    parser.add_argument("--operation-id", help="clé stable obligatoire pour deliver, pause, resume et stop. "
+    parser.add_argument("--operation-id", help="clé stable obligatoire pour deliver, delivery, pause, resume et stop. "
                         "Chaque arrêt exige une clé unique pour tout le répertoire de données")
     parser.add_argument("--activation-id", help="identifiant affiché par sessions, obligatoire pour "
                         "session et response, facultatif pour pause et resume")
@@ -797,16 +836,16 @@ def main():
         parser.error("--all-requests s’utilise avec review")
     if (args.entry_file is not None or args.no_entry) and args.action != "start":
         parser.error("--entry-file et --no-entry s’utilisent avec start")
-    if args.action in (*controls, "deliver"):
+    if args.action in (*controls, "deliver", "delivery"):
         if not args.operation_id or not args.operation_id.strip():
             parser.error("Indiquez --operation-id pour cette commande.")
     elif args.operation_id is not None:
-        parser.error("--operation-id s’utilise avec deliver, pause, resume ou stop")
+        parser.error("--operation-id s’utilise avec deliver, delivery, pause, resume ou stop")
+    if args.action in ("deliver", "delivery") and len(args.operation_id.encode("utf-8")) > 128:
+        parser.error("La clé de livraison dépasse 128 octets.")
     if args.action == "deliver":
         if not (args.agent and args.agent.strip() and args.mode and args.message_file):
             parser.error("Indiquez --agent, --mode et --message-file pour deliver.")
-        if len(args.operation_id.encode("utf-8")) > 128:
-            parser.error("La clé de livraison dépasse 128 octets.")
         if args.instance is not None and (
             args.instance == "new" or not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", args.instance)
         ):
@@ -829,6 +868,8 @@ def main():
             return control(call, query, args)
         if args.action == "deliver":
             return deliver(call, query, args)
+        if args.action == "delivery":
+            return show_delivery(call, query, args)
         if args.action == "sessions":
             return show_sessions(call, query)
         if args.action in details:
