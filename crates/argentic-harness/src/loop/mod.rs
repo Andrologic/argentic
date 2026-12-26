@@ -1191,10 +1191,12 @@ impl Instance<'_> {
         let mut bytes = 0usize;
         let mut observed_bytes = 0usize;
         let cancel = self.cancel.clone();
-        let stream = time::timeout_at(
-            attempt.deadline,
+        let stream = delivery.within_deadline(
+            &mut attempt.deadline,
             async {
                 let provider = self.harness.provider.clone();
+                let mut transport = delivery.clone();
+                transport.steer_admitted = guard.is_some();
                 let request = provider.stream(
                     Request {
                         model: &work.model,
@@ -1205,7 +1207,7 @@ impl Instance<'_> {
                         tool_choice_rejected: Some(self.tool_choice_rejected),
                         max_output_tokens,
                         limits: (&self.harness.settings).into(),
-                        delivery: delivery.clone(),
+                        delivery: transport,
                     },
                     self.cancel.child_token(),
                 );

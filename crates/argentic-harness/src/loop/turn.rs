@@ -403,7 +403,7 @@ impl Instance<'_> {
             loop {
                 self.active()?;
                 self.check_child_attempts()?;
-                if Instant::now() >= deadline {
+                if Instant::now() >= attempt.deadline {
                     return Err(ProviderError::TurnTimeout.into());
                 }
                 self.response_text_start = Some(self.text.len());
@@ -503,7 +503,7 @@ impl Instance<'_> {
                         tokio::select! {
                             biased;
                             _ = self.cancel.cancelled() => return Err(Failure::Cancelled),
-                            _ = time::timeout_at(deadline, time::sleep(delay)) => {}
+                            _ = time::timeout_at(attempt.deadline, time::sleep(delay)) => {}
                         }
                     }
                     Err(
@@ -523,7 +523,7 @@ impl Instance<'_> {
                             compaction_bytes,
                             remaining,
                             self.output_limit(remaining),
-                            Some(deadline),
+                            Some(&mut attempt.deadline),
                         )
                         .instrument(tracing::info_span!(
                             "argentic.compaction",

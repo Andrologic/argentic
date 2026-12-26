@@ -67,6 +67,7 @@ pub fn validate_credential_endpoint(endpoint: &Url) -> Result<(), ProviderError>
 pub struct HttpClient {
     pools: Arc<ClientPools>,
     retry_observer: Option<Arc<dyn Fn() + Send + Sync>>,
+    attempt_gate: Option<Arc<dyn super::HttpAttemptGate>>,
 }
 
 #[derive(Default)]
@@ -90,6 +91,7 @@ impl HttpClient {
         let client = Self {
             pools: Arc::default(),
             retry_observer: None,
+            attempt_gate: None,
         };
         client.client(counted, false)?;
         Ok(client)
@@ -101,6 +103,13 @@ impl HttpClient {
     /// Compatibility fallbacks for unsupported parameters do not trigger it.
     pub fn with_retry_observer(mut self, observer: impl Fn() + Send + Sync + 'static) -> Self {
         self.retry_observer = Some(Arc::new(observer));
+        self
+    }
+
+    /// Check the work's operator before every wire attempt, including HTTP
+    /// retries and parameter fallbacks. A steer can supply the initial guard.
+    pub fn with_attempt_gate(mut self, gate: Arc<dyn super::HttpAttemptGate>) -> Self {
+        self.attempt_gate = Some(gate);
         self
     }
 
@@ -243,7 +252,7 @@ impl HttpStream {
         effort_field: &str,
     ) -> Result<ProviderStream, ProviderError> {
         let delivery = request.delivery.clone();
-        let budget = TurnBudget::new(request.limits, self.idle_timeout);
+        let mut budget = TurnBudget::new(request.limits, self.idle_timeout);
         if let Some(fields) = body.as_object_mut() {
             if request
                 .tool_choice_rejected
@@ -273,6 +282,7 @@ impl HttpStream {
             .client
             .client(delivery.limits_attempts(), self.authenticated_loopback)?;
         let mut uncertain_attempt = false;
+        let mut first_admitted = delivery.steer_admitted;
         loop {
             let wire = client
                 .post(self.endpoint.clone())
@@ -280,14 +290,45 @@ impl HttpStream {
                 .json(&body)
                 .build()
                 .map_err(transport)?;
+            let admission = if std::mem::take(&mut first_admitted) {
+                None
+            } else if let Some(gate) = &self.client.attempt_gate {
+                loop {
+                    if let Some(guard) = budget.wait(&cancel, gate.admit()).await?? {
+                        break Some(guard);
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
+                        held = delivery.stats.clock.hold(gate.as_ref(), &mut budget.deadline) => held?,
+                    }
+                    // The sender's clock can expire during an operator hold.
+                    // Let the work recheck the original offer before any send.
+                    if delivery.steer_admitted {
+                        return Err(ProviderError::Interrupted {
+                            retryable: true,
+                            message: "Recheck steer after operator hold",
+                        });
+                    }
+                }
+            } else {
+                None
+            };
             budget.check(&cancel)?;
             delivery.charge_attempt()?;
             delivery.report(DeliveryStatus::Uncertain);
+            let send = async {
+                let request = tokio::time::timeout(self.idle_timeout, client.execute(wire));
+                tokio::pin!(request);
+                let first = futures::poll!(&mut request);
+                drop(admission);
+                match first {
+                    std::task::Poll::Ready(result) => result,
+                    std::task::Poll::Pending => request.await,
+                }
+            };
             let response = budget
-                .wait(
-                    &cancel,
-                    tokio::time::timeout(self.idle_timeout, client.execute(wire)),
-                )
+                .wait(&cancel, send)
                 .await?
                 .map_err(|_| {
                     uncertain_attempt = true;

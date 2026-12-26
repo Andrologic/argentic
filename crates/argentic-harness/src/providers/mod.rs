@@ -4,6 +4,8 @@ pub(crate) mod credential;
 pub use credential::{
     contains_credential, redact_credential_values, MIN_SCREENED_CREDENTIAL_BYTES,
 };
+mod admission;
+pub use admission::HttpAttemptGate;
 mod anthropic_messages;
 mod chat_completions;
 mod http;
@@ -449,6 +451,8 @@ impl RunRequestCheckpoint {
 #[derive(Clone, Default)]
 pub struct DeliveryProgress {
     status: tokio::sync::watch::Sender<DeliveryStatus>,
+    // A steer already holds the run admission guard for the first poll.
+    pub(crate) steer_admitted: bool,
     remaining_attempts: Option<Arc<AtomicU32>>,
     pub(crate) preserve_parent_attempt: bool,
     main_attempt: Option<Arc<MainAttempt>>,
@@ -459,6 +463,7 @@ pub struct DeliveryProgress {
 
 #[derive(Default)]
 struct DeliveryStats {
+    clock: admission::RequestClock,
     wire_attempts: AtomicU32,
     tool_choice_fallback: AtomicU8,
     effort_fallback: AtomicBool,

@@ -88,7 +88,7 @@ impl Instance<'_> {
         tool_bytes: usize,
         remaining: Option<u64>,
         max_output: u32,
-        recovery_deadline: Option<Instant>,
+        mut recovery_deadline: Option<&mut Instant>,
     ) -> Result<(), Failure> {
         let recovering = recovery_deadline.is_some();
         let settings = &self.harness.settings;
@@ -219,7 +219,7 @@ impl Instance<'_> {
                 .saturating_mul(BYTES_PER_TOKEN)
                 .min(MAX_HISTORY_BYTES);
             let delivery = self.delivery.summary(summary_allowance);
-            let Some(summary) = self
+            let summary = self
                 .summarize(
                     turn,
                     work,
@@ -228,12 +228,15 @@ impl Instance<'_> {
                         input_bytes,
                         tokens: allowed,
                         output_tokens: summary_output,
-                        deadline: recovery_deadline,
+                        deadline: recovery_deadline.as_deref().copied(),
                     },
                     &delivery,
                 )
-                .await?
-            else {
+                .await?;
+            if let Some(deadline) = recovery_deadline.as_deref_mut() {
+                *deadline += delivery.held_time();
+            }
+            let Some(summary) = summary else {
                 continue;
             };
             attempts += 1;
@@ -578,10 +581,11 @@ impl Instance<'_> {
             turn,
             output_tokens
         ));
+        let mut timer = Instant::now() + summary_timeout;
         let result = tokio::select! {
             biased;
             _ = self.cancel.cancelled() => Err(Failure::Cancelled),
-            result = tokio::time::timeout(summary_timeout, summarize) =>
+            result = delivery.within_deadline(&mut timer, summarize) =>
                 result.unwrap_or(Err(ProviderError::TurnTimeout.into())),
         };
         self.record_request(
