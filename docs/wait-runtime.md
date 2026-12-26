@@ -12,7 +12,10 @@ autonome sait reprendre les approbations et une conversation Argentic
 partagée ou nommée. Il refuse les appels directs, les agents sans point
 de restauration vérifiable, les instances `new`, les conversations
 importées d’une autre exécution et les conversations multiples dans un
-graphe avec attente.
+graphe avec attente. Les paramètres d’agent des compositions sont résolus
+à chaque appel. Plusieurs appels peuvent donc partager une même conversation
+si leurs liaisons et leurs sélecteurs d’instance désignent le même agent et
+la même instance à la compilation et à la reprise.
 Une session continue exige aussi la [vérification de ses reçus et de son
 budget](harness-sessions.md) à la reprise.
 

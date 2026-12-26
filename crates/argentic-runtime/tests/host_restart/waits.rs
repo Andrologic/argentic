@@ -238,6 +238,56 @@ async fn agent_output_and_budget_cross_wait_without_a_second_send() {
 }
 
 #[tokio::test]
+async fn composition_parameters_resolve_to_one_checkpointed_agent_before_and_after_restart() {
+    let mut server = mock_chat::Server::start().await;
+    for same_agent in [false, true] {
+        let temp = agent_document(&server, "alpha");
+        let root = temp.path();
+        let path = root.join("source.json");
+        let mut doc: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let binding = if same_agent {
+            "worker"
+        } else {
+            doc["agents"]["other"] = doc["agents"]["worker"].clone();
+            "other"
+        };
+        doc["flow"]["steps"]["first"] = json!({
+            "type":"compose","composition":"copy","agents":{"writer":binding},"next":{"done":"delay"}
+        });
+        doc["compositions"] = json!({"copy":{
+            "parameters":["writer"],"entry":"write","outputs":["done"],
+            "steps":{"write":{"type":"agent","agent":{"parameter":"writer"},"instance":"alpha",
+                "prompt":"First mission","next":{"output":"done"}}}
+        }});
+        std::fs::write(path, doc.to_string()).unwrap();
+        let mut before = Process::open(root, POLICY, true).await;
+        if !same_agent {
+            let refused = before
+                .send(json!({"op":"preflight","entry":{
+                    "deliveryId":"entry","messageJson":"{}"
+                }}))
+                .await;
+            assert_eq!(refused["error"]["code"], "HOST_CAPABILITY", "{refused}");
+            continue;
+        }
+        let (identity, scope) = start(&mut before).await;
+        submit(server.next().await, "First result");
+        waiting(&mut before, &scope).await;
+        before.child.kill().await.unwrap();
+        let mut after = Process::open(root, POLICY, true).await;
+        let second = server.next_for("resolved parameter continuation").await;
+        let history = second.body["messages"].to_string();
+        assert_eq!(history.matches("Result accepted.").count(), 1, "{history}");
+        assert_eq!(history.matches("Second mission").count(), 1, "{history}");
+        submit(second, "Second result");
+        assert_eq!(verdict(&mut after, &scope, &identity).await, "succeeded");
+        after.result(json!({"op":"quit","approved":[]})).await;
+        assert!(after.child.wait().await.unwrap().success());
+        replay(root, &identity, 2).await;
+    }
+}
+
+#[tokio::test]
 async fn rejects_an_unrestorable_conversation_before_the_first_request() {
     let mut server = mock_chat::Server::start().await;
     for instance in ["new", "beta"] {

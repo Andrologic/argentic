@@ -10,7 +10,7 @@ use crate::{
         failure,
         flow030::{
             number, Activation030, FlowEffect030, FlowEffectKind030, FlowPlan030, FlowReceipt030,
-            FlowState030, Instance030, WorkRef030, WorkResultRecord030,
+            FlowState030, Instance030, Step030, WorkRef030, WorkResultRecord030,
         },
         flow_store030::{event_record_tx, retained_event_matches, StoreError030},
         start030::StartCapture030,
@@ -88,37 +88,49 @@ impl Host {
             }
         }
 
-        let mut session = None;
-        for (_, step) in crate::api::declared_steps(document) {
-            match step["type"].as_str() {
-                Some("call") => {
-                    return Err(missing(
-                        "Standalone durable wait cannot restore a direct host call.",
-                    ))
-                }
-                Some("agent") => {
-                    let name = step["agent"].as_str().unwrap_or_default();
-                    let selector = step["instance"].as_str();
-                    let harness = document["agents"][name]["harness"].as_str();
-                    if !self.context.argentic_session_checkpoints
-                        || harness != Some("argentic")
-                        || !harness
-                            .and_then(|id| self.context.harnesses().get(id))
-                            .and_then(|adapter| adapter.session_capabilities())
-                            .is_some_and(|capabilities| capabilities.restart_checkpoint)
-                        || selector == Some("new")
-                        || session.is_some_and(|existing| existing != (name, selector))
-                    {
-                        return Err(missing(
-                            "Durable wait requires a single checkpointable Argentic conversation for agent steps.",
-                        ));
-                    }
-                    session = Some((name, selector));
-                }
-                _ => (),
-            }
+        if crate::api::declared_steps(document).any(|(_, step)| step["type"] == "call") {
+            return Err(missing(
+                "Standalone durable wait cannot restore a direct host call.",
+            ));
         }
         Ok(true)
+    }
+
+    /// The compiler expands each composition at its call site and resolves
+    /// forwarded parameter bindings. Two uses of one declaration can therefore
+    /// refer to different conversations.
+    pub(super) fn qualify_wait_agents(&self, document: &Value, steps: &[Step030]) -> Result<()> {
+        let Some((pointer, _)) =
+            crate::api::declared_steps(document).find(|(_, step)| step["type"] == "wait")
+        else {
+            return Ok(());
+        };
+        let missing = || {
+            failure(
+                "HOST_CAPABILITY",
+                &pointer,
+                "Durable wait requires a single checkpointable Argentic conversation for agent steps.",
+            )
+        };
+        let mut session = None;
+        for step in steps.iter().filter(|step| step.r#type == "agent") {
+            let name = step.agent.as_deref().ok_or_else(missing)?;
+            let selector = step.instance.as_ref().ok_or_else(missing)?;
+            let harness = document["agents"][name]["harness"].as_str();
+            if !self.context.argentic_session_checkpoints
+                || harness != Some("argentic")
+                || !harness
+                    .and_then(|id| self.context.harnesses().get(id))
+                    .and_then(|adapter| adapter.session_capabilities())
+                    .is_some_and(|capabilities| capabilities.restart_checkpoint)
+                || selector == &Instance030::New
+                || session.is_some_and(|existing| existing != (name, selector))
+            {
+                return Err(missing());
+            }
+            session = Some((name, selector));
+        }
+        Ok(())
     }
 
     pub(super) async fn prepare_restart_executors(
@@ -129,6 +141,15 @@ impl Host {
         state: &FlowState030,
         approvals: &BTreeMap<String, String>,
     ) -> Result<Option<Executors030>> {
+        if capture.versions.contract == argentic_core::AGSDL_070 {
+            let Ok(plan) = serde_json::from_str::<FlowPlan030>(&capture.compiled_plan_json) else {
+                return Ok(None);
+            };
+            let document = argentic_core::durable_json::value(&capture.authored_source)?;
+            if self.qualify_wait_agents(&document, &plan.steps).is_err() {
+                return Ok(None);
+            }
+        }
         let checkpoint = match approval_checkpoint(db, capture, state, approvals).await {
             Ok(checkpoint) => checkpoint,
             Err(error) if error.code == "STORAGE" => return Err(error),
