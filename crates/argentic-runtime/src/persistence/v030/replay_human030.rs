@@ -1,6 +1,7 @@
 //! Readback of 040 uses the same native deadline and pause checks as COMMIT.
 use super::*;
 use crate::agsdl_host_flow030::{NativeSystemStopReceipt030, SupersededClockTicket030};
+use crate::engine::human::presentation::native_id;
 use crate::persistence::{
     clock_journal030,
     human_answer030::HumanAnswer030,
@@ -121,43 +122,6 @@ fn terminal_approval_ack(state: &FlowState030, request: &Request) -> Result<()> 
                     && a.result.is_some()
             }),
         "Unrelated terminal acknowledgment",
-    )
-}
-
-fn native_id(value: &str) -> bool {
-    uuid::Uuid::try_parse(value).is_ok_and(|id| {
-        id.get_version_num() == 4
-            && id.get_variant() == uuid::Variant::RFC4122
-            && id.to_string() == value
-    })
-}
-
-/// Reconstruct the exact presentation from the accepted activation and
-/// the captured plan. A person must see the same question after adoption.
-fn verified_presentation(
-    row: &sqlx::sqlite::SqliteRow,
-    activation: &Activation030,
-    declaration: &Value,
-    choices: &[&String],
-) -> Result<()> {
-    let message = activation
-        .message_json
-        .as_ref()
-        .map(|s| argentic_core::durable_json::value(s))
-        .transpose()?
-        .unwrap_or(json!({}));
-    let payload = json!({
-        "choices":choices,"message":message,"title":declaration["title"],
-        "description":declaration["description"],"step":activation.step,
-        "work":{"activationId":activation.id,"startEffectId":activation.start_effect_id,
-            "agentInstanceId":activation.instance_id}
-    })
-    .to_string();
-    require(
-        native_id(row.try_get("request_id")?)
-            && row.try_get::<&str, _>("kind")? == "approval"
-            && row.try_get::<&str, _>("payload_json")? == payload,
-        "Approval presentation differs from the capture",
     )
 }
 
@@ -578,7 +542,12 @@ pub(super) async fn verify(
                         let row = request_rows
                             .get(request_id)
                             .ok_or("Approval request absent")?;
-                        verified_presentation(row, activation, &declaration, &choices)?;
+                        // verify_flow already checked the complete presentation
+                        // against the Start, including any unfinished opening.
+                        require(
+                            row.try_get::<&str, _>("kind")? == "approval",
+                            "Wrong request kind",
+                        )?;
                         if let Some(effect) = active.get(work_id) {
                             require(
                                 effect == start

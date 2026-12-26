@@ -25,6 +25,69 @@ async fn settled_report(host: &mut Process, scope: &Value) -> Value {
 }
 
 #[tokio::test]
+async fn altered_approval_is_hidden_and_refused_before_answer_and_on_reopen() {
+    let temp = fixture_for_contract("agsdl-0.7.0", wait_flow(3_600_000));
+    let root = temp.path();
+    let mut before = Process::open(root, POLICY, true).await;
+    let (identity, scope) = start(&mut before).await;
+    let original = before.approval(&scope, None).await;
+    assert_eq!(original["content"]["title"], "Review");
+    let decision = answer(&scope, &original, "review");
+    assert_eq!(
+        settled_report(&mut before, &scope).await["status"],
+        "consistent"
+    );
+
+    // Simulate a damaged copy without changing the choices or the visit.
+    let mut db = fixture_connection(root).await;
+    let mut tx = db.begin().await.unwrap();
+    let ddl: String = sqlx::query_scalar(
+        "SELECT sql FROM sqlite_schema WHERE name='engine_flow030_human_payload_immutable'",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("DROP TRIGGER engine_flow030_human_payload_immutable")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let changed = sqlx::query(
+        "UPDATE engine_flow030_human_requests SET payload_json=replace(payload_json,'Review','PRIVATE')",
+    ).execute(&mut *tx).await.unwrap();
+    assert_eq!(changed.rows_affected(), 1);
+    sqlx::query(sqlx::AssertSqlSafe(ddl))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    db.close().await.unwrap();
+
+    let redacted = before.approval(&scope, None).await;
+    assert_eq!(redacted["id"], original["id"]);
+    assert_eq!(redacted["content"]["title"], "Content unavailable");
+    assert_eq!(redacted["content"]["choices"], json!([]));
+    assert!(!redacted.to_string().contains("PRIVATE"));
+    let refused = before.send(decision).await;
+    assert_eq!(refused["error"]["code"], "CORRELATION", "{refused}");
+    let report = verify(&mut before, &scope).await;
+    assert_eq!(report["status"], "unsettled");
+    assert_eq!(report["difference"], "human");
+    before.child.kill().await.unwrap();
+
+    let mut after = Process::open(root, POLICY, true).await;
+    assert_eq!(owner_transfers(root).await, 0);
+    assert_eq!(verdict(&mut after, &scope, &identity).await, "interrupted");
+    let report = settled_report(&mut after, &scope).await;
+    assert_eq!(report["status"], "diverged");
+    assert_eq!(report["difference"], "human");
+    let page = after.result(json!({"op":"humans","scope":scope})).await;
+    assert_eq!(page["requests"][0]["status"], "cancelled");
+    assert!(!page.to_string().contains("PRIVATE"));
+    after.result(json!({"op":"quit","approved":[]})).await;
+    assert!(after.child.wait().await.unwrap().success());
+}
+
+#[tokio::test]
 async fn receipts_for_identical_answers_cannot_be_exchanged_between_visits() {
     let temp = fixture_for_contract(
         "agsdl-0.7.0",

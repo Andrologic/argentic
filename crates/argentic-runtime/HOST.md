@@ -1681,6 +1681,10 @@ tool approvals, parse the request's `flowJson` and inspect its
 `content.actionJson`. The legacy top-level `content` can contain an empty
 question. Native action approvals use `decision` with `yes` or `no`.
 Ordinary flow choices use `{"kind":"approval","choice":"yes","comment":"..."}`.
+The host checks the title, description, choices, message, visit and deadline
+against the captured approval and its Start. If these disagree, `humans`
+keeps the request visible with unavailable content and no choices. A new
+answer fails with `CORRELATION`, and restart cannot adopt the run.
 Question answers use `{"kind":"question","answerJson":"..."}`. These are person
 submissions, not callbacks authorizing a physical response. The engine correlates
 and consumes them under its existing guards. A final result is validated by the

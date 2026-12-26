@@ -915,6 +915,19 @@ async fn verify_flow(
     // state rows. An older inline binding must still match the recomputation.
     flow_store030::bind_recomputed_plan(&mut state, &stored, plan_json);
     equal("run.state", &state, &stored)?;
+    crate::engine::human::presentation::verify(db, system, invocation, &plan)
+        .await
+        .map_err(|error| {
+            if error.code == "STORAGE" {
+                storage(error)
+            } else {
+                mismatch(
+                    "human.presentation",
+                    "approval from the captured Start",
+                    error.code,
+                )
+            }
+        })?;
     for (effect, row) in produced.iter().zip(&outbox) {
         let event_id: String = row.try_get("event_id").map_err(storage)?;
         verify_settlement(db, &state, &work_results, effect, row)

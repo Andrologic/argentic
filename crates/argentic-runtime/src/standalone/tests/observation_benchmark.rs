@@ -129,16 +129,52 @@ async fn seed_inventory(pool: &SqlitePool, capture: &StartCapture030, count: i64
     tx.commit().await.unwrap();
 }
 
+fn approval_id(index: i64) -> String {
+    format!("00000000-0000-4000-8000-{index:012}")
+}
+
 async fn seed_humans(pool: &SqlitePool, system: &str, invocation: &str, count: i64) {
     let mut tx = pool.begin().await.unwrap();
     sqlx::query("INSERT INTO engine_flow030_clock(system_id,invocation_id,owner_epoch,generation,observed_ms) VALUES(?,?,'owner','generation','1')")
         .bind(system).bind(invocation).execute(&mut *tx).await.unwrap();
-    sqlx::query("WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i+1 < ?)
-        INSERT INTO engine_flow030_human_requests(system_id,invocation_id,request_id,kind,work_ids_json,payload_json,opened_ms,deadline_json)
-        SELECT ?,?,printf('human-%04d',i),'approval','[]',?,'0','{\"openedAtMs\":\"0\",\"timeoutMs\":86400000}' FROM n")
-        .bind(count).bind(system).bind(invocation)
-        .bind(json!({"title":"Continue?","message":{"text":"a".repeat(2048)},"choices":["yes","no"]}).to_string())
-        .execute(&mut *tx).await.unwrap();
+    // Include a real approval Start and its clock for each synthetic visit.
+    // Rendering a page checks these before offering any choices.
+    let identity = json!({"systemStartId":system,"flowInvocationId":invocation,
+        "snapshotId":"snapshot","epoch":"epoch"});
+    let message = json!({"text":"a".repeat(2048)});
+    sqlx::query("INSERT INTO engine_flow030_events VALUES(?,?,'approvals','{}','{}',NULL)")
+        .bind(system)
+        .bind(invocation)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    for index in 0..count {
+        let visit = format!("activation-{index:04}");
+        let effect = format!("start-{index:04}");
+        let work = json!({"activationId":visit,"startEffectId":effect,"agentInstanceId":null});
+        let start = json!({"id":effect,"identity":identity,"revision":"1",
+            "kind":{"kind":"start","step":["wait"],"work":work,"inputJson":"null","messageJson":message.to_string()}});
+        let payload = json!({"title":"Continue?","description":null,"message":message,
+            "step":["wait"],"work":work,"choices":["no","yes"]});
+        sqlx::query("INSERT INTO engine_flow030_outbox VALUES(?,?,?,'approvals',?,'owner','uncertain',NULL)")
+            .bind(system).bind(invocation).bind(&effect).bind(start.to_string())
+            .execute(&mut *tx).await.unwrap();
+        sqlx::query("INSERT INTO engine_flow030_handoffs VALUES(?,?,?,'owner','generation','{}')")
+            .bind(system)
+            .bind(invocation)
+            .bind(&effect)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO engine_flow030_clock_works(system_id,invocation_id,activation_id,start_effect_id,
+                owner_epoch,generation,kind,work_json,admitted_ms,timeout_json)
+            VALUES(?,?,?,?,'owner','generation','approval','{}','0','86400000')")
+            .bind(system).bind(invocation).bind(&visit).bind(&effect).execute(&mut *tx).await.unwrap();
+        sqlx::query("INSERT INTO engine_flow030_human_requests(system_id,invocation_id,request_id,kind,work_ids_json,payload_json,opened_ms,deadline_json)
+            VALUES(?,?,?,'approval',json_array(?),?,'0','{\"openedAtMs\":\"0\",\"timeoutMs\":\"86400000\"}')")
+            .bind(system).bind(invocation).bind(approval_id(index)).bind(&visit).bind(payload.to_string())
+            .execute(&mut *tx).await.unwrap();
+    }
     sqlx::query("INSERT INTO engine_flow030_human_submissions
         SELECT system_id,invocation_id,request_id || ':first',request_id,'1','person','{\"choice\":\"no\"}',0
         FROM engine_flow030_human_requests WHERE system_id=? AND invocation_id=?")
@@ -357,17 +393,17 @@ async fn inventory_and_human_pages_seek_and_keep_the_latest_submission() {
         .unwrap();
     assert_eq!(second.requests.len(), 1);
     let request = &second.requests[0];
-    assert_eq!(request.id, "human-0064");
+    assert_eq!(request.id, approval_id(64));
     let facts = request.flow_facts().unwrap().unwrap();
     let api::HumanFlowState::Submitted { receipt_id, answer } = facts.state else {
         panic!("Expected a retained submission");
     };
-    assert_eq!(receipt_id, "human-0064:last");
+    assert_eq!(receipt_id, format!("{}:last", approval_id(64)));
     assert_eq!(answer.answer.as_str(), r#"{"choice":"yes"}"#);
     assert!(second.next_page.is_none());
 
-    sqlx::query("UPDATE engine_flow030_human_submissions SET accepted=1 WHERE request_id='human-0064' AND received_ms='2'")
-        .execute(&host.pool).await.unwrap();
+    sqlx::query("UPDATE engine_flow030_human_submissions SET accepted=1 WHERE request_id=? AND received_ms='2'")
+        .bind(approval_id(64)).execute(&host.pool).await.unwrap();
     assert_eq!(
         host.humans(scope, Some(next)).await.unwrap_err().code,
         "CONFLICT"
@@ -488,13 +524,15 @@ async fn human_pages_match_unpaged_approval_and_question_facts() {
     // The full-build projection put these facts on opposite sides of its
     // 64-item slice. Verify the complete flowJson for both kinds.
     let approval = json!({
-        "scope":scope, "id":"human-0063", "revision":"0", "workIds":[], "occurrences":[],
+        "scope":scope, "id":approval_id(63), "revision":"0", "workIds":["activation-0063"],
+        "occurrences":[{"workId":"activation-0063","activation":{
+            "kind":"available","scope":activation_scope,"activationId":"activation-0063"}}],
         "content":{"kind":"flowChoice","title":"Continue?","description":"",
-            "messageJson":json!({"text":"a".repeat(2048)}).to_string(),"choices":["yes","no"]},
-        "state":{"kind":"submitted","receiptId":"human-0063:last","answer":{
+            "messageJson":json!({"text":"a".repeat(2048)}).to_string(),"choices":["no","yes"]},
+        "state":{"kind":"submitted","receiptId":format!("{}:last", approval_id(63)),"answer":{
             "answer":{"choice":"yes"},"origin":"person","receivedAtMs":"2"}},
         "clock":{"kind":"available","value":{"openedAtMs":"0","observedAtMs":"1",
-            "timeoutMs":86400000,"works":[]}},
+            "timeoutMs":"86400000","works":[]}},
     });
     let question = json!({
         "scope":scope, "id":"question", "revision":"2", "workIds":["work"],

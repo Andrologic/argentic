@@ -208,16 +208,19 @@ pub(crate) async fn read_on(
     } else {
         None
     };
+    let approvals = super::presentation::for_page(&mut tx, system, invocation, &rows).await?;
     let mut requests = Vec::new();
     for row in rows {
         let id: String = row.try_get("request_id")?;
         let kind: &str = row.try_get("kind")?;
-        let parsed = argentic_core::durable_json::value(row.try_get("payload_json")?);
-        let readable = parsed.is_ok();
+        let parsed = argentic_core::durable_json::value(row.try_get("payload_json")?)
+            .ok()
+            .filter(|_| kind != "approval" || approvals.contains(&id));
+        let readable = parsed.is_some();
         let payload = parsed
-            .unwrap_or_else(|_| {
-                // A legacy request can exceed the parser's depth limit. Keep
-                // it visible, with its state and deadline, without content.
+            .unwrap_or_else(|| {
+                // Keep the request visible without inviting a decision on
+                // mismatched content or a legacy payload too deep to read.
                 tracing::warn!(request_id = %id, "Unreadable human request payload");
                 json!({"title":CONTENT_UNAVAILABLE,"description":"The stored request content cannot be read.",
                     "message":null,"choices":[],"plan":CONTENT_UNAVAILABLE,"question":CONTENT_UNAVAILABLE})
@@ -349,7 +352,7 @@ pub(crate) async fn read_on(
                 works.push(json!({"workId":work,"machineElapsedMs":elapsed,"machineRemainingMs":remaining,"machinePaused":snapshot["operatorHeld"] == true || snapshot["openHumanRequests"].as_array().is_some_and(|a|!a.is_empty())}));
             }
         }
-        let clock_fact = observed.as_ref().map(|at|json!({"kind":"available","value":{"openedAtMs":deadline["openedAtMs"],"observedAtMs":at,"timeoutMs":deadline["timeoutMs"],"works":works}})).unwrap_or(json!({"kind":"unavailable","gap":"human-clock-observation"}));
+        let clock_fact = observed.as_ref().filter(|_|kind != "approval" || readable).map(|at|json!({"kind":"available","value":{"openedAtMs":deadline["openedAtMs"],"observedAtMs":at,"timeoutMs":deadline["timeoutMs"],"works":works}})).unwrap_or(json!({"kind":"unavailable","gap":"human-clock-observation"}));
         let occurrences: Vec<Value> = work_ids.iter().map(|work|json!({"workId":work,"activation":{"kind":"available","scope":{"systemStartId":scope.system_start_id,"source":scope.source,"snapshotId":snapshot},"activationId":work}})).collect();
         let facts = json!({"scope":scope,"id":id,"revision":row.try_get::<String,_>("revision")?,"workIds":work_ids,"occurrences":occurrences,"content":content,"state":status,"clock":clock_fact});
         let legacy_content = match kind {

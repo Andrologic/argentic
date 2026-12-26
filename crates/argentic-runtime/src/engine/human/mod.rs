@@ -34,6 +34,8 @@ fn require(ok: bool, message: &str) -> Result<()> {
         Err(failure("CORRELATION", "humanClock", message))
     }
 }
+pub(crate) mod answer_keys;
+pub(crate) mod presentation;
 mod validation;
 pub(crate) use validation::machine_remaining_ms030;
 
@@ -59,7 +61,6 @@ pub(crate) struct HumanAnswerKey {
     pub payload_sha256: String,
 }
 
-pub(crate) mod answer_keys;
 pub(crate) use crate::persistence::human_answer030::human_comment_is_empty030;
 pub use crate::persistence::human_answer030::HumanAnswer030;
 #[derive(Clone, Copy)]
@@ -520,15 +521,9 @@ impl HumanBroker030 {
         timeout: Option<&str>,
         answer_timeout: Option<&str>,
     ) -> Result<Value> {
-        let FlowEffectKind030::Start {
-            work,
-            message_json,
-            step,
-            ..
-        } = &effect.kind
-        else {
+        if !matches!(effect.kind, FlowEffectKind030::Start { .. }) {
             return Err(failure("CORRELATION", "humanClock", "Not a Start"));
-        };
+        }
         let identity = &owned.identity;
         let inserted = sqlx::query("INSERT INTO engine_flow030_clock_works(system_id,invocation_id,activation_id,start_effect_id,owner_epoch,generation,kind,work_json,admitted_ms,timeout_json,answer_timeout_json) VALUES(?,?,?,?,?,?,?,?,?,?,?)")
             .bind(&identity.system_start_id).bind(&identity.flow_invocation_id).bind(owned.work_id()).bind(&effect.id)
@@ -543,13 +538,8 @@ impl HumanBroker030 {
                 json!({"kind":"admit","workId":owned.work_id(),"timeoutMs":timeout,"answerTimeoutMs":answer_timeout,"startedAtMs":started}),
             );
         }
-        let choices = declaration
-            .get("next")
-            .and_then(Value::as_object)
-            .map(|m| m.keys().cloned().collect::<Vec<_>>())
-            .unwrap_or_default();
-        require(!choices.is_empty(), "Approval choices absent")?;
-        let payload = json!({"choices":choices,"message":message_json.as_ref().map(|s| argentic_core::durable_json::value(s)).transpose()?.unwrap_or(json!({})),"title":declaration["title"],"description":declaration["description"],"step":step,"work":work});
+        let payload = presentation::payload(effect, declaration)?;
+        let choices = payload["choices"].clone();
         let request = Self::insert_request(
             identity,
             db,
@@ -845,6 +835,13 @@ impl HumanBroker030 {
         let receipt_id = uuid();
         let event = match &input.answer {
             HumanAnswer030::Approval { choice, comment } => {
+                presentation::for_answer(
+                    &mut tx,
+                    &self.identity,
+                    &capture.compiled_plan_json,
+                    &input.request_id,
+                )
+                .await?;
                 require(
                     kind == "approval"
                         && payload["choices"]
