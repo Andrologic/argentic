@@ -69,6 +69,49 @@ def snapshot(*requests, verdict=None):
 
 
 class OperatorCommands(unittest.TestCase):
+    def test_only_a_host_without_lookup_falls_back_to_inventory_pages(self):
+        args = SimpleNamespace(action="review", request="z", data="data", host="host", entry_file=None)
+        run = {"requestId": "z"}
+        first_page = {"result": {"runs": [{"requestId": "a"}], "nextPage": "a"}}
+        last_page = {"result": {"runs": [run], "nextPage": None}}
+        for error, pages in [
+            ("INVALID_COMMAND", [first_page, last_page]),
+            ("INVALID_COMMAND", [first_page, first_page]),
+            ("STORAGE", []),
+        ]:
+            lines = [{"ready": True}, {"error": {"code": error}}, *pages]
+            proxy = Mock(stdin=io.BytesIO(), stdout=io.BytesIO(
+                b"".join(json.dumps(line).encode() + b"\n" for line in lines)))
+            with patch("subprocess.Popen", return_value=nullcontext(proxy)), client.connection(args) as call:
+                if pages and pages[-1] == last_page:
+                    self.assertEqual(client.locate(call, args), run)
+                else:
+                    with self.assertRaises(RuntimeError):
+                        client.locate(call, args)
+            commands = [json.loads(line) for line in proxy.stdin.getvalue().splitlines()]
+            self.assertEqual(commands[0], {"op": "lookupRun", "requestId": "z"})
+            self.assertEqual(commands[1:], [
+                {"op": "runs", "page": {}},
+                {"op": "runs", "page": {"afterRequestId": "a"}},
+            ] if pages else [])
+
+    def test_exact_lookup_alone_decides_whether_a_request_exists(self):
+        args = SimpleNamespace(action="watch", request="revue-é", entry_file=None)
+        run = {"requestId": args.request}
+        call = Mock(return_value={"runs": [run], "nextPage": None})
+        self.assertEqual(client.locate(call, args), run)
+        call.assert_called_once_with("lookupRun", requestId=args.request)
+        for reply in [
+            {"runs": [], "nextPage": None},
+            {"runs": [{"requestId": "revue-e"}]},
+            {"runs": [run, run]},
+            {"runs": [], "nextPage": "revue-e"},
+        ]:
+            call = Mock(return_value=reply)
+            with self.assertRaises(RuntimeError):
+                client.locate(call, args)
+            call.assert_called_once_with("lookupRun", requestId=args.request)
+
     def test_selecting_an_agent_never_falls_back_to_a_whole_run_control(self):
         run = {"requestId": "demo", "source": SCOPE["source"], "receipt": {"identity": QUERY}}
         activation = '["run","work",0]'
@@ -262,7 +305,7 @@ class HumanReview(unittest.TestCase):
             with patch("builtins.input", side_effect=reader), redirect_stdout(io.StringIO()):
                 with self.assertRaisesRegex(RuntimeError, "a changé"):
                     client.main()
-        self.assertEqual([x.args[0] for x in call.call_args_list], ["runs", "changes", "changes"])
+        self.assertEqual([x.args[0] for x in call.call_args_list], ["lookupRun", "changes", "changes"])
 
     def test_confirmed_text_uses_the_captured_scope_without_echo_or_resubmission(self):
         req = question()
@@ -280,7 +323,7 @@ class HumanReview(unittest.TestCase):
                     client.main()
                 self.assertNotIn("lundi", out.getvalue())
         self.assertEqual([x.args[0] for x in call.call_args_list],
-                         ["runs", "changes", "changes", "answer"])
+                         ["lookupRun", "changes", "changes", "answer"])
         sent = call.call_args.kwargs["input"]
         self.assertEqual(sent["scope"], SCOPE)
         self.assertEqual(sent["requestId"], req["id"])

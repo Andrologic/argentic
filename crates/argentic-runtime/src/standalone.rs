@@ -521,6 +521,12 @@ pub struct Host {
 
 const RUN_INVENTORY_PAGE_SIZE: i64 = 100;
 
+enum Inventory<'a> {
+    All,
+    Page(Option<&'a str>),
+    Request(&'a str),
+}
+
 /// A retained Start and its source.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -1688,7 +1694,7 @@ impl Host {
     /// Captured source identities and receipts, including interrupted earlier runs.
     pub async fn runs(&self) -> Result<Vec<RunRecord>> {
         Ok(self
-            .run_inventory(None, -1)
+            .run_inventory(Inventory::All)
             .await?
             .runs
             .into_iter()
@@ -1698,27 +1704,45 @@ impl Host {
 
     /// Fetch at most 100 retained Starts. Pass back `next_page` unchanged.
     pub async fn runs_page(&self, after: Option<&str>) -> Result<RunInventoryPage> {
-        self.run_inventory(after, RUN_INVENTORY_PAGE_SIZE + 1).await
+        self.run_inventory(Inventory::Page(after)).await
     }
 
-    async fn run_inventory(&self, after: Option<&str>, limit: i64) -> Result<RunInventoryPage> {
-        let rows: Vec<(String, String, String, bool, bool)> = sqlx::query_as(
+    /// Find a committed Start by its exact idempotency key, including after
+    /// restart or shutdown. An absent key is never reserved by this read.
+    pub async fn lookup_run(&self, request_id: &str) -> Result<Option<RunInventoryEntry>> {
+        Ok(self
+            .run_inventory(Inventory::Request(request_id))
+            .await?
+            .runs
+            .pop())
+    }
+
+    async fn run_inventory(&self, selection: Inventory<'_>) -> Result<RunInventoryPage> {
+        let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
             "SELECT s.request_id,s.receipt_json,r.source_json,
                 EXISTS(SELECT 1 FROM engine_flow030_interruptions i WHERE i.system_id=s.system_id),
                 EXISTS(SELECT 1 FROM engine_stop_quarantine q WHERE q.system_id=s.system_id)
              FROM engine_start030_requests s
-             JOIN engine_flow030_runs r USING(system_id,invocation_id)
-             WHERE s.request_id >= ? AND (? IS NULL OR s.request_id <> ?)
-             ORDER BY s.request_id LIMIT ?",
-        )
-        .bind(after.unwrap_or(""))
-        .bind(after)
-        .bind(after)
-        .bind(limit)
-        .fetch_all(&self.pool)
-        .await?;
+             JOIN engine_flow030_runs r USING(system_id,invocation_id)",
+        );
+        match selection {
+            Inventory::All | Inventory::Page(None) => {}
+            Inventory::Page(Some(after)) => {
+                query.push(" WHERE s.request_id > ").push_bind(after);
+            }
+            Inventory::Request(id) => {
+                query.push(" WHERE s.request_id = ").push_bind(id);
+            }
+        }
+        query.push(" ORDER BY s.request_id");
+        let paged = matches!(selection, Inventory::Page(_));
+        if paged {
+            query.push(" LIMIT ").push_bind(RUN_INVENTORY_PAGE_SIZE + 1);
+        }
+        let rows: Vec<(String, String, String, bool, bool)> =
+            query.build_query_as().fetch_all(&self.pool).await?;
         let mut next_page = None;
-        let len = if limit < 0 {
+        let len = if !paged {
             rows.len()
         } else {
             let len = rows.len().min(RUN_INVENTORY_PAGE_SIZE as usize);

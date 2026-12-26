@@ -437,6 +437,20 @@ async fn inventory_and_human_pages_seek_and_keep_the_latest_submission() {
     assert_eq!(first.next_page.as_deref(), Some("run-0099"));
     assert_eq!(second.runs[0].request_id, "run-0100");
     assert_eq!(second.runs[1].request_id, "seed");
+    for row in [
+        &first.runs[0],
+        &first.runs[99],
+        &second.runs[0],
+        &second.runs[1],
+    ] {
+        assert_eq!(
+            host.lookup_run(&row.request_id).await.unwrap().as_ref(),
+            Some(row)
+        );
+    }
+    for missing in ["", "run-00", "run-0099a", "RUN-0100", "seed ", "%", "'"] {
+        assert!(host.lookup_run(missing).await.unwrap().is_none());
+    }
     let runs = [first.runs, second.runs]
         .concat()
         .into_iter()
@@ -869,6 +883,12 @@ async fn host_observation_report() {
     })
     .await;
     let legacy_runs = median_ms(|| async { json!(host.runs().await.unwrap()) }).await;
+    let lookup = median_ms(|| async {
+        let run = host.lookup_run("run-0999").await.unwrap().unwrap();
+        assert_eq!(run.request_id, "run-0999");
+        serde_json::to_value(run).unwrap()
+    })
+    .await;
     let inspect = median_ms(|| async {
         let page = host.projection(query.clone(), None).await.unwrap();
         assert_eq!(page.items.len(), 100);
@@ -901,7 +921,7 @@ async fn host_observation_report() {
     let tail_ms = append_tail_ms(&host.pool, &mut long).await;
     let long_ms = append_ms(&host.pool, &stop_event(&long)).await;
     println!("host observation report (ms, seven samples per read, one commit per append, {} bytes of long state)", long_json.len());
-    println!("ready={ready:.2} runs_page={runs:.2} runs_legacy={legacy_runs:.2} inspect={inspect:.2} humans={humans:.2} append_short={short_ms:.2} append_long={long_ms:.2} encode_long={encode_ms:.2}");
+    println!("ready={ready:.2} runs_page={runs:.2} runs_legacy={legacy_runs:.2} lookup_run={lookup:.2} inspect={inspect:.2} humans={humans:.2} append_short={short_ms:.2} append_long={long_ms:.2} encode_long={encode_ms:.2}");
     host.close().await.unwrap();
     let reopen = reopen_flow_ms(&path, &long.identity, "benchmark:stop").await;
     println!(

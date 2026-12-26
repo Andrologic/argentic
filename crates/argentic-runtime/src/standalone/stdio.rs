@@ -57,6 +57,12 @@ pub enum Command {
         /// Page query. Omit it for an unpaged inventory.
         page: Option<RunPageQuery>,
     },
+    /// Read the inventory page containing only the exact Start request, if present.
+    LookupRun {
+        /// Idempotency key supplied at Start.
+        #[serde(rename = "requestId")]
+        request_id: String,
+    },
     /// List this host's runs that require shutdown consent.
     ActiveRuns {},
     /// Read a page of a retained run projection.
@@ -176,6 +182,7 @@ impl Command {
                 (Operation::StartFromCheckpoint, None, Some(request_id), None)
             }
             Self::Runs { .. } => (Operation::Runs, None, None, None),
+            Self::LookupRun { request_id } => (Operation::LookupRun, None, Some(request_id), None),
             Self::ActiveRuns {} => (Operation::ActiveRuns, None, None, None),
             Self::Inspect { query, .. } => {
                 (Operation::Inspect, Some(&query.system_start_id), None, None)
@@ -264,6 +271,8 @@ pub enum Operation {
     StartFromCheckpoint,
     /// List retained Starts.
     Runs,
+    /// Look up the retained Start for one request.
+    LookupRun,
     /// List the runs requiring shutdown consent.
     ActiveRuns,
     /// Read a page of a retained run projection.
@@ -426,7 +435,7 @@ fn interrupt_correlation_schema() -> Vec<schemars::schema::Schema> {
             ],
             &[],
         ),
-        (&[Start, StartFromCheckpoint], &["requestId"]),
+        (&[Start, StartFromCheckpoint, LookupRun], &["requestId"]),
         (
             &[
                 Inspect, Verify, Changes, Subscribe, Usage, Session, Response, Humans,
@@ -697,6 +706,7 @@ mod tests {
             json!({"result":{"runs":[],"nextPage":null,"extra":true}}),
             json!({"result":{"systemStartIds":["run-1"],"extra":true}}),
             json!({"interrupted":{"op":"activeRuns","outcome":"uncertain","systemStartId":"sys"}}),
+            json!({"interrupted":{"op":"lookupRun","outcome":"uncertain"}}),
             json!({"result":{"kind":"confirmed","requestId":"stop-1","extra":true}}),
             json!({"result":{"drained":false}}),
             json!({"result":{"response":{"text":"done","finishedBy":"other","results":{}}}}),

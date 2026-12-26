@@ -219,8 +219,11 @@ par l’hôte embarqué.
 
 ## Reprendre l’observation
 
-`watch` et `review` retrouvent le démarrage conservé par son `requestId`.
-Ils ne créent jamais d’exécution. `start` réutilise aussi une exécution
+`status`, `watch` et `review` retrouvent le démarrage par son `requestId`
+avec `lookupRun`, même après un redémarrage du serveur. Cette recherche
+directe évite de parcourir les pages de l’inventaire. Si le serveur
+déjà lancé ne connaît pas `lookupRun`, le client parcourt ces pages.
+Ces commandes ne créent jamais d’exécution. `start` réutilise aussi une exécution
 existante pour cette clé. Pour une nouvelle revue, choisissez une clé neuve.
 Le client relit un instantané cohérent par `changes`, attend les changements
 par `subscribe` et renouvelle sa vue après une notification pertinente.

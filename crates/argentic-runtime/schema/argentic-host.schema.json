@@ -902,6 +902,27 @@
           "additionalProperties": false
         },
         {
+          "description": "Read the inventory page containing only the exact Start request, if present.",
+          "type": "object",
+          "required": [
+            "op",
+            "requestId"
+          ],
+          "properties": {
+            "op": {
+              "type": "string",
+              "enum": [
+                "lookupRun"
+              ]
+            },
+            "requestId": {
+              "description": "Idempotency key supplied at Start.",
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
           "description": "List this host's runs that require shutdown consent.",
           "type": "object",
           "required": [
@@ -2680,7 +2701,8 @@
             "op": {
               "enum": [
                 "start",
-                "startFromCheckpoint"
+                "startFromCheckpoint",
+                "lookupRun"
               ]
             },
             "requestId": {
@@ -2971,6 +2993,13 @@
           "type": "string",
           "enum": [
             "runs"
+          ]
+        },
+        {
+          "description": "Look up the retained Start for one request.",
+          "type": "string",
+          "enum": [
+            "lookupRun"
           ]
         },
         {

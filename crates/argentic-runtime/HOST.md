@@ -249,6 +249,7 @@ receipt IDs, revisions and cursors as opaque.
 | `preflight`, `preflight_with_harnesses` | Optional `EngineEntry`, Codex opt-in or allowed harness names | `PreflightReport` or `PreflightError` |
 | `start`, `start_with_harnesses`, `start_with_argentic_session_checkpoint` | Request ID, optional entry, harness opt-in and optional explicit checkpoint through the checkpoint method | `RetainedStart030` with receipt and native capture |
 | `runs`, `runs_page` | No arguments or an exclusive Start request-ID cursor | `Vec<RunRecord>` or `RunInventoryPage` |
+| `lookup_run` | Original Start request ID | `Option<RunInventoryEntry>` |
 | `projection`, `humans` | Run query or human scope, with the corresponding optional continuation | `RuntimeProjectionPage030` or `HumanPage030` |
 | `verify` | Borrowed projection query | Replay status and first area of disagreement in one database snapshot |
 | `submit_person`, `control_run`, `deliver`, `stop` | `HumanSubmission`, `OperatorRequest`, `DeliveryRequest030` or `EngineStopRequest` | `HumanSubmissionReceipt`, `FlowReceipt030`, `DeliveryReceipt030` or `PublicStopState`, respectively |
@@ -1593,6 +1594,7 @@ Invalid commands leave the process available for another one.
 {"op":"runs"}
 {"op":"runs","page":{}}
 {"op":"runs","page":{"afterRequestId":"CURSOR"}}
+{"op":"lookupRun","requestId":"start-1"}
 {"op":"activeRuns"}
 ```
 
@@ -1615,6 +1617,14 @@ paged `runs` include the Start `requestId`. Put the previous `nextPage` or
 request IDs strictly after its cursor. Refresh from the beginning to pick up
 new Starts inserted before that cursor. Rust callers can use
 `Host::runs_page` or the original `Host::runs`.
+
+When you know the original Start key, `lookupRun` reads it directly by
+`requestId`. It returns the same page shape with zero or one matching run
+and `nextPage: null`. A missing key stays available for a future Start.
+This read also works after shutdown and across restarts. It checks neither
+entry equivalence nor the current approval policy. To establish that the
+original Start carried a specific entry, retry that Start exactly.
+Rust callers can use `Host::lookup_run`.
 
 Use `activeRuns` before `shutdown` or `quit`. It returns
 `{"systemStartIds":["run-1","run-2"]}`, the sorted list of this host's runs
@@ -1767,8 +1777,8 @@ is ready, the host queues the regular response. Otherwise it queues an
 
 Treat `interrupted` or a missing command response as an uncertain outcome. A
 Start past the commit boundary keeps its worker through commit and supervisor
-attachment. After reopening the same data directory, search `ready.runs` by
-`requestId` and follow `runsNextPage` through `runs` pages. A matching record
+attachment. After reopening the same data directory, call `lookupRun`
+with the original Start `requestId`. A matching record
 contains the committed receipt. If you re-send the identical Start with its
 original `requestId` under the same source, workspace and permissions, the
 host returns the committed receipt without starting another run. For an

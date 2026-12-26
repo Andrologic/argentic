@@ -34,7 +34,8 @@
   a correlated step. [Usage](docs/usage.md) and [sessions](docs/harness-sessions.md)
 - Unix hosts support `--serve`, `--connect` and `--connect --follow`. Client
   disconnects preserve owned work. `changes` and `subscribe` resume from
-  the last applied cursor. `activeRuns` lists the runs affected by shutdown.
+  the last applied cursor. `lookupRun` finds a Start by its exact request ID.
+  `activeRuns` lists the runs affected by shutdown.
   Use `capabilities` and `session` for current and captured adapter profiles.
   The stdio `response` command now also reads verified Codex results. Update
   exhaustive matches of `Command`, `Operation` and `CommandResult`.

@@ -82,6 +82,20 @@ def preparation_error(error):
     })
 
 
+def lookup_from_inventory(call, request):
+    """Un serveur en cours de travail peut précéder la commande lookupRun."""
+    page = {}
+    while True:
+        result = call("runs", page=page)
+        matches = [run for run in result["runs"] if run["requestId"] == request]
+        after = result["nextPage"]
+        if matches or after is None:
+            return {"runs": matches, "nextPage": None}
+        if "afterRequestId" in page and after <= page["afterRequestId"]:
+            raise RuntimeError("Le curseur de l’inventaire n’avance plus.")
+        page = {"afterRequestId": after}
+
+
 @contextmanager
 def connection(args):
     command = [args.host, "--connect", "--data", args.data]
@@ -101,6 +115,8 @@ def connection(args):
             reply = read()
             if "result" not in reply:
                 error = reply.get("error", {})
+                if op == "lookupRun" and error.get("code") == "INVALID_COMMAND":
+                    return lookup_from_inventory(call, fields["requestId"])
                 if op in ("preflight", "start") and error.get("code") == "UNSUPPORTED":
                     raise RuntimeError(preparation_error(error))
                 if op == "verify" and error.get("code") == "REPLAY_BUSY":
@@ -132,19 +148,17 @@ def locate(call, args):
         if len(data) > MAX_LINE_BYTES:
             raise RuntimeError("Le message d’entrée dépasse la limite de 8 Mio de l’hôte.")
         entry["messageJson"] = data.decode("utf-8")
-    page = {}
-    while True:
-        result = call("runs", page=page)
-        for run in result["runs"]:
-            if run["requestId"] == args.request:
-                if args.entry_file is not None:
-                    # Seul l’hôte conserve le message d’origine et peut
-                    # vérifier que cette nouvelle soumission est identique.
-                    return call("start", requestId=args.request, entry=entry)
-                return run
-        if result["nextPage"] is None:
-            break
-        page = {"afterRequestId": result["nextPage"]}
+    result = call("lookupRun", requestId=args.request)
+    runs = result["runs"]
+    if (result.get("nextPage") is not None or len(runs) > 1
+            or (runs and runs[0]["requestId"] != args.request)):
+        raise RuntimeError("La recherche ne correspond pas à cette demande de démarrage.")
+    if runs:
+        if args.entry_file is not None:
+            # Seul l’hôte conserve le message d’origine et peut
+            # vérifier que cette nouvelle soumission est identique.
+            return call("start", requestId=args.request, entry=entry)
+        return runs[0]
     if args.action != "start":
         raise RuntimeError("Exécution introuvable. Vérifiez le répertoire et l’identifiant.")
     if call("capacity").get("shutdownStarted"):

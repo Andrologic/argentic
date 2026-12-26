@@ -97,8 +97,16 @@ async fn commands(session: &mut Session, edition: &str) {
         .unwrap_or_else(|| panic!("Start failed: {started}"));
     let scope = json!({"systemStartId":id,"source":started["result"]["source"]});
     session.send(json!({"op":"runs"})).await;
-    session.send(json!({"op":"runs","page":{}})).await;
+    let inventory = session.send(json!({"op":"runs","page":{}})).await;
     if edition == "0.7.0" {
+        let found = session
+            .send(json!({"op":"lookupRun","requestId":"start-1"}))
+            .await;
+        assert_eq!(found, inventory);
+        let absent = session
+            .send(json!({"op":"lookupRun","requestId":"start"}))
+            .await;
+        assert_eq!(absent["result"], json!({"runs":[],"nextPage":null}));
         let active = session.send(json!({"op":"activeRuns"})).await;
         assert_eq!(active["result"]["systemStartIds"], json!([id]));
     }
