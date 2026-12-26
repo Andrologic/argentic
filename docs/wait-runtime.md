@@ -202,8 +202,9 @@ l’ordre du journal. Une inversion de deux éléments suffit à interrompre
 l’exécution.
 
 Pour les approbations AgSDL 0.7, une transaction unique enregistre la
-prise en charge, le reçu de remise et l’heure de départ du délai. En cas
-de coupure avant sa validation, la demande reste en file. Un ancien
+prise en charge, le reçu de remise et l’heure de départ du délai. Le reçu
+privé et le journal de l’horloge doivent porter la même heure. En cas
+de coupure avant la validation, la demande reste en file. Un ancien
 journal qui porte déjà le statut `uncertain` ne permet pas de reprendre
 cette opération.
 
@@ -213,8 +214,10 @@ lors du transfert de propriété si la remise et son horodatage sont intacts,
 si aucun enregistrement de demande ou d’admission n’existe pour ce travail
 et si l’horloge ne comporte aucune opération en suspens. Le temps écoulé
 hors ligne compte dans le délai initial de l’approbation. Une demande
-déjà inscrite conserve son identifiant. Une preuve absente ou
-contradictoire entraîne l’interruption de l’exécution.
+déjà inscrite conserve son identifiant. Pour les anciens reçus 0.7 sans
+horodatage, la date de remise d’une demande inédite doit être comprise
+entre la dernière observation validée de l’horloge et l’heure de reprise.
+Une preuve absente ou contradictoire entraîne l’interruption de l’exécution.
 
 ## Vérifications reproductibles
 

@@ -275,6 +275,9 @@ pub(super) async fn verify(
              JOIN engine_flow030_handoffs h USING(system_id,invocation_id,owner_epoch,generation)
              WHERE w.system_id=? AND w.invocation_id=? AND h.effect_id=w.start_effect_id
                AND h.receipt_json ->> '$.kind'='nativeOwnedHandoff030'
+               AND (json_type(h.receipt_json,'$.approvalStartedAtMs') IS NULL OR
+                    (w.kind='approval' AND json_type(h.receipt_json,'$.approvalStartedAtMs')='text'
+                     AND (h.receipt_json ->> '$.approvalStartedAtMs')=w.admitted_ms))
                AND json_type(w.work_json,'$.providerAttemptId') IS NOT NULL
                AND (w.work_json ->> '$.providerAttemptId') IS (h.receipt_json ->> '$.workAttempt.providerAttemptId')"
         )

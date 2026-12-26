@@ -137,6 +137,18 @@ async fn corrupt_approval(host: &Host, fault: &str) {
     let (trigger,sql) = match fault {
         "receipt" => (Some("engine_flow030_clock_ticket_immutable"), "UPDATE engine_flow030_clock_events SET ticket_json=json_set(ticket_json,'$.eventJson',json_set(ticket_json ->> '$.eventJson','$.event.extra',1)) WHERE output_json IS NULL"),
         "payload" => (Some("engine_flow030_human_payload_immutable"), "UPDATE engine_flow030_human_requests SET payload_json=json_set(payload_json,'$.title','Unrelated')"),
+        "legacy" => (Some("engine_flow030_handoff_immutable"),
+            "UPDATE engine_flow030_handoffs SET receipt_json=json_remove(receipt_json,'$.approvalStartedAtMs')
+             WHERE json_type(receipt_json,'$.approvalStartedAtMs')='text'"),
+        "receipt_time" => (Some("engine_flow030_handoff_immutable"),
+            "UPDATE engine_flow030_handoffs SET receipt_json=json_set(receipt_json,'$.approvalStartedAtMs','1')
+             WHERE json_type(receipt_json,'$.approvalStartedAtMs')='text'"),
+        "shifted" => (Some("engine_flow030_handoff_clock_immutable"),
+            "UPDATE engine_flow030_handoff_clock SET started_ms=started_ms-1
+             WHERE start_effect_id=(SELECT effect_id FROM engine_flow030_outbox WHERE effect_json ->> '$.kind.step[0]'='gate')"),
+        "backdated" => (Some("engine_flow030_handoff_clock_immutable"),
+            "UPDATE engine_flow030_handoff_clock SET started_ms='1'
+             WHERE start_effect_id=(SELECT effect_id FROM engine_flow030_outbox WHERE effect_json ->> '$.kind.step[0]'='gate')"),
         "attempt" => (Some("engine_flow030_clock_work_immutable"), "UPDATE engine_flow030_clock_works SET work_json=json_set(work_json,'$.providerAttemptId','unrelated') WHERE kind='agent'"),
         "origin" => (Some("engine_flow030_human_submission_immutable"), "UPDATE engine_flow030_human_submissions SET origin='synthetic-person'"),
         "submission" => (Some("engine_flow030_human_submission_immutable"), "UPDATE engine_flow030_human_submissions SET answer_json=json_set(answer_json,'$.comment','Different')"),
@@ -162,6 +174,17 @@ async fn corrupt_approval(host: &Host, fault: &str) {
     };
     let changed = sqlx::query(sql).execute(&mut *tx).await.unwrap();
     assert_eq!(changed.rows_affected(), 1);
+    if matches!(fault, "legacy" | "receipt_time") {
+        let changed = sqlx::query(
+            "UPDATE engine_flow030_outbox AS o SET settlement_json=(
+                SELECT receipt_json FROM engine_flow030_handoffs h WHERE h.effect_id=o.effect_id)
+             WHERE json_type(settlement_json,'$.approvalStartedAtMs')='text'",
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        assert_eq!(changed.rows_affected(), 1);
+    }
     if let Some(ddl) = restore {
         sqlx::query(sqlx::AssertSqlSafe(ddl))
             .execute(&mut *tx)
@@ -172,6 +195,8 @@ async fn corrupt_approval(host: &Host, fault: &str) {
 }
 
 async fn approval_boundary(point: &'static str, fault: Option<&str>) {
+    let legacy = point == "approval.legacy";
+    let point = if legacy { "approval.admission" } else { point };
     let mut doc = workflow(ClaudeCode);
     doc["contract"] = json!("agsdl-0.7.0");
     let prior = matches!(point, "approval.admission" | "clock.reserved" | "clock.ack");
@@ -251,6 +276,20 @@ async fn approval_boundary(point: &'static str, fault: Option<&str>) {
             .await
             .unwrap();
     }
+    if point == "approval.admission" {
+        let (receipt, origin): (String, String) = sqlx::query_as(
+            "SELECT h.receipt_json ->> '$.approvalStartedAtMs', c.started_ms
+             FROM engine_flow030_handoffs h JOIN engine_flow030_handoff_clock c
+               ON c.start_effect_id=h.effect_id WHERE h.receipt_json ->> '$.workAttempt' IS NULL",
+        )
+        .fetch_one(&before.pool)
+        .await
+        .unwrap();
+        assert_eq!(receipt, origin);
+        if legacy {
+            corrupt_approval(&before, "legacy").await;
+        }
+    }
     if let Some(fault) = fault {
         corrupt_approval(&before, fault).await;
     }
@@ -265,8 +304,8 @@ async fn approval_boundary(point: &'static str, fault: Option<&str>) {
     if fault.is_none() {
         if !answered {
             let answer = answer_for(&after, &run).await;
-            if let Some(expected) = status.0 {
-                assert_eq!(answer.request_id, expected);
+            if let Some(expected) = &status.0 {
+                assert_eq!(&answer.request_id, expected);
             }
             after.submit_person(answer).await.unwrap();
         }
@@ -297,7 +336,7 @@ async fn approval_boundary(point: &'static str, fault: Option<&str>) {
             (
                 0,
                 i64::from(prior),
-                i64::from(point != "approval.claim"),
+                i64::from(status.0.is_some()),
                 i64::from(answered),
             )
         } else {
@@ -312,6 +351,13 @@ async fn recover_an_external_graph_before_publishing_its_first_approval() {
     for point in ["approval.claim", "approval.admission", "approval.clock.ack"] {
         approval_boundary(point, None).await;
     }
+}
+
+#[tokio::test]
+async fn an_unpublished_approval_needs_its_original_handoff_time() {
+    approval_boundary("approval.admission", Some("shifted")).await;
+    approval_boundary("approval.legacy", None).await;
+    approval_boundary("approval.legacy", Some("backdated")).await;
 }
 
 #[tokio::test]
@@ -336,4 +382,49 @@ async fn reject_an_inconsistent_or_already_reserved_approval_before_adopting() {
     ] {
         approval_boundary(point, Some(fault)).await;
     }
+}
+
+#[tokio::test]
+async fn the_clock_of_a_consumed_approval_still_has_to_match_its_receipt() {
+    let mut doc = workflow(ClaudeCode);
+    doc["contract"] = json!("agsdl-0.7.0");
+    doc["flow"]["entry"] = json!("gate");
+    let steps = &mut doc["flow"]["steps"];
+    steps["gate"] = json!({"type":"approval","title":"Review","timeoutMs":86400000,"next":{"yes":"delay","no":[]}});
+    steps["delay"] = json!({"type":"wait","durationMs":86400000,"next":"read"});
+    let f = Fixture::new(&doc.to_string());
+    let before = resumable(&f).await;
+    let run = start_cli(&before, &[ClaudeCode]).await;
+    before
+        .submit_person(answer_for(&before, &run).await)
+        .await
+        .unwrap();
+    until(async || {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM engine_flow030_runs r, json_each(r.state_json,'$.waits'))",
+        )
+        .fetch_one(&before.pool)
+        .await
+        .unwrap()
+    })
+    .await;
+    before
+        .engine
+        .flow030()
+        .supervisors
+        .crash_operator_fixture(&run.receipt.identity.system_start_id)
+        .await;
+    // The outbox and the handoff agree with one another but disagree
+    // with the independent native clock and its approved decision.
+    corrupt_approval(&before, "receipt_time").await;
+    before.pool.close().await;
+    drop(before);
+    let after = resumable(&f).await;
+    assert!(after.runs().await.unwrap()[0].interrupted);
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM engine_flow030_previous_owners")
+        .fetch_one(&after.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+    close(&after).await;
 }

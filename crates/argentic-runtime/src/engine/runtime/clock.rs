@@ -462,6 +462,25 @@ pub(crate) async fn record_handoff_clock_tx(
             "Clock origin requires an unsettled owned handoff",
         ));
     }
+    let now = clock.now_ms();
+    let started = match handoff.get("approvalStartedAtMs") {
+        None => now,
+        Some(stamp) => stamp
+            .as_str()
+            .filter(|_| {
+                matches!(
+                    effect.kind,
+                    FlowEffectKind030::Start {
+                        agent: None,
+                        step: Some(_),
+                        ..
+                    }
+                )
+            })
+            .and_then(|raw| raw.parse::<u64>().ok())
+            .filter(|ms| *ms <= now)
+            .ok_or_else(|| failure("CORRELATION", "clock", "Invalid approval clock origin"))?,
+    };
     sqlx::query(
         "INSERT INTO engine_flow030_handoff_clock VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING",
     )
@@ -470,7 +489,7 @@ pub(crate) async fn record_handoff_clock_tx(
     .bind(&effect.id)
     .bind(&owner.owner_epoch)
     .bind(lease.generation())
-    .bind(clock.now_ms().to_string())
+    .bind(started.to_string())
     .execute(db)
     .await?;
     Ok(())

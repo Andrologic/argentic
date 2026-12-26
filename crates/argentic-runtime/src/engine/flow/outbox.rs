@@ -448,7 +448,6 @@ impl DispatchLease030<'_> {
             owner: self.owner.clone(),
             lease: &self.lease,
         };
-        #[cfg(test)]
         let atomic_claim = claim_tx.is_some();
         let mut tx = match claim_tx {
             Some(tx) => tx,
@@ -458,6 +457,13 @@ impl DispatchLease030<'_> {
             .owner(&mut tx, &self.effect.identity)
             .await
             .map_err(|_| uncertain())?;
+        if atomic_claim {
+            // Only 0.7 approval claims keep this transaction through handoff.
+            // Retain the same instant in the immutable receipt and the clock
+            // in case the host dies before publishing the human request.
+            receipt["approvalStartedAtMs"] =
+                json!(self.runtime.humans.clock().now_ms().to_string());
+        }
         sqlx::query("INSERT INTO engine_flow030_handoffs(system_id,invocation_id,effect_id,owner_epoch,generation,receipt_json) VALUES(?,?,?,?,?,?)")
             .bind(&self.effect.identity.system_start_id).bind(&self.effect.identity.flow_invocation_id).bind(&self.effect.id)
             .bind(&self.owner.owner_epoch).bind(self.lease.generation()).bind(receipt.to_string()).execute(&mut *tx).await.map_err(|_| uncertain())?;

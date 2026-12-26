@@ -473,14 +473,47 @@ async fn restartable_effects(
         else {
             return Ok(None);
         };
+        let recorded: Value = serde_json::from_str(handoff)?;
+        let mut expected = json!({
+            "kind":"nativeOwnedHandoff030", "identity":id, "effectId":effect_id,
+            "ownerEpoch":effect_epoch, "generation":generation,
+            "requestId":format!("flow030:{}:{effect_id}", id.system_start_id),
+        });
+        let mut may_publish = false;
+        if plan.versions.contract == argentic_core::AGSDL_070 {
+            let origin: Option<(String, String)> = sqlx::query_as(
+                "SELECT h.started_ms,c.observed_ms FROM engine_flow030_handoff_clock h
+                 JOIN engine_flow030_clock c USING(system_id,invocation_id)
+                 WHERE h.system_id=? AND h.invocation_id=? AND h.start_effect_id=?
+                   AND h.owner_epoch=? AND h.generation=?",
+            )
+            .bind(&id.system_start_id)
+            .bind(&id.flow_invocation_id)
+            .bind(effect_id)
+            .bind(effect_epoch)
+            .bind(generation)
+            .fetch_optional(&mut *db)
+            .await?;
+            let Some((started, observed)) = origin else {
+                return Ok(None);
+            };
+            if recorded.get("approvalStartedAtMs").is_some() {
+                expected["approvalStartedAtMs"] = json!(started);
+                may_publish = true;
+            } else {
+                // Older 0.7 receipts predate the timestamp. If no admission
+                // already corroborates it, refuse a handoff that predates
+                // the last committed observation of this run's clock.
+                may_publish = started
+                    .parse::<u64>()
+                    .ok()
+                    .zip(observed.parse::<u64>().ok())
+                    .is_some_and(|(start, prior)| start >= prior);
+            }
+        }
         if row.try_get::<Option<&str>, _>("settlement_json")? != Some(handoff)
             || row.try_get::<Option<&str>, _>("handoff_epoch")? != Some(effect_epoch)
-            || serde_json::from_str::<Value>(handoff)?
-                != json!({
-                    "kind":"nativeOwnedHandoff030", "identity":id, "effectId":effect_id,
-                    "ownerEpoch":effect_epoch, "generation":generation,
-                    "requestId":format!("flow030:{}:{effect_id}", id.system_start_id),
-                })
+            || recorded != expected
         {
             return Ok(None);
         }
@@ -503,7 +536,7 @@ async fn restartable_effects(
             // Keep the original deadline and commit the missing reservation
             // atomically with adoption. Never reissue the Start.
             if request_count != 0
-                || plan.versions.contract != argentic_core::AGSDL_070
+                || !may_publish
                 || !crate::engine::human::HumanBroker030::reserve_recovered_approval_tx(
                     db,
                     &effect,
