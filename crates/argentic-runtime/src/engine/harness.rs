@@ -7,7 +7,13 @@ use futures::future::BoxFuture;
 use serde_json::Value;
 use std::{collections::BTreeMap, sync::Arc};
 
-pub use crate::agsdl_host_argentic030::{ArgenticAdapter030, ArgenticConfig030};
+mod sessions;
+pub use sessions::SessionCapabilities;
+pub(crate) use sessions::{captured_observation, require_delivery};
+
+pub use crate::agsdl_host_argentic030::{
+    ArgenticAdapter030, ArgenticConfig030, CliAdapter030, CliConfig030, CliHarness030,
+};
 pub use crate::engine::flow::operator::AgentOperator030;
 pub use crate::engine::flow::FlowWorkAttempt030;
 pub use crate::engine::human::action_approval::{
@@ -43,6 +49,13 @@ pub trait HarnessAdapter030: Send + Sync {
     fn id(&self) -> &str;
     fn adapter_id(&self) -> &str;
     fn module_json(&self) -> &str;
+
+    /// Session operations implemented by this adapter before qualification.
+    /// Older extensions may leave this unknown. Their existing AgSDL
+    /// observations still govern compilation and delivery admission.
+    fn session_capabilities(&self) -> Option<SessionCapabilities> {
+        None
+    }
 
     /// Local validation of an authored agent. Called before installation observation.
     fn qualify_agent(&self, _agent: &Value, _pointer: &str) -> Result<()> {
@@ -104,20 +117,64 @@ pub trait HarnessAdapter030: Send + Sync {
     }
 }
 
+// A public registration can provide the same name, adapter ID and catalogue
+// as a bundled adapter. Keep the provenance on the entry itself so it cannot
+// survive a registry replacement or be inferred from those public strings.
+#[derive(Clone)]
+enum Registration {
+    Extension(Arc<dyn HarnessAdapter030>),
+    Argentic(Arc<ArgenticAdapter030>),
+    Codex(Arc<crate::agsdl_host_codex030::registration::CodexAdapter030>),
+    Cli(Arc<CliAdapter030>),
+}
+
+impl Registration {
+    fn adapter(&self) -> &dyn HarnessAdapter030 {
+        match self {
+            Self::Extension(adapter) => adapter.as_ref(),
+            Self::Argentic(adapter) => adapter.as_ref(),
+            Self::Codex(adapter) => adapter.as_ref(),
+            Self::Cli(adapter) => adapter.as_ref(),
+        }
+    }
+}
+
 #[derive(Clone, Default)]
-pub struct HarnessRegistry030(BTreeMap<String, Arc<dyn HarnessAdapter030>>);
+pub struct HarnessRegistry030(BTreeMap<String, Registration>);
 
 impl HarnessRegistry030 {
     pub fn with_codex() -> Self {
-        static CODEX: std::sync::OnceLock<Arc<dyn HarnessAdapter030>> = std::sync::OnceLock::new();
-        let adapter = CODEX.get_or_init(|| {
-            Arc::new(crate::agsdl_host_codex030::registration::CodexAdapter030::new())
-        });
-        Self(BTreeMap::from([(adapter.id().to_owned(), adapter.clone())]))
+        use crate::agsdl_host_codex030::registration::CodexAdapter030;
+        static CODEX: std::sync::OnceLock<Arc<CodexAdapter030>> = std::sync::OnceLock::new();
+        let adapter = CODEX.get_or_init(|| Arc::new(CodexAdapter030::new()));
+        Self(BTreeMap::from([(
+            adapter.id().to_owned(),
+            Registration::Codex(adapter.clone()),
+        )]))
     }
 
+    /// Register an extension. Restarting a graph with discarded external
+    /// instances requires the built-ins registered through `with_codex`,
+    /// `Host::with_cli` and, for mixed graphs, `Host::with_argentic`.
     pub fn register(&mut self, adapter: Arc<dyn HarnessAdapter030>) -> Result<()> {
+        self.insert(Registration::Extension(adapter))
+    }
+
+    pub(crate) fn register_cli(&mut self, adapter: CliAdapter030) -> Result<()> {
+        self.insert(Registration::Cli(Arc::new(adapter)))
+    }
+
+    pub(crate) fn register_argentic(&mut self, adapter: ArgenticAdapter030) -> Result<()> {
+        self.insert(Registration::Argentic(Arc::new(adapter)))
+    }
+
+    pub(crate) fn has_native_argentic(&self) -> bool {
+        matches!(self.0.get("argentic"), Some(Registration::Argentic(_)))
+    }
+
+    fn insert(&mut self, registration: Registration) -> Result<()> {
         use std::collections::btree_map::Entry;
+        let adapter = registration.adapter();
         let module: Value = serde_json::from_str(adapter.module_json())?;
         let id = adapter.id();
         if id.is_empty() || adapter.adapter_id().is_empty() || module["name"] != id {
@@ -129,7 +186,7 @@ impl HarnessRegistry030 {
         }
         match self.0.entry(id.to_owned()) {
             Entry::Vacant(entry) => {
-                entry.insert(adapter);
+                entry.insert(registration);
                 Ok(())
             }
             Entry::Occupied(_) => Err(failure(
@@ -141,11 +198,11 @@ impl HarnessRegistry030 {
     }
 
     pub fn get(&self, id: &str) -> Option<&dyn HarnessAdapter030> {
-        self.0.get(id).map(AsRef::as_ref)
+        self.0.get(id).map(Registration::adapter)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &dyn HarnessAdapter030> {
-        self.0.values().map(AsRef::as_ref)
+        self.0.values().map(Registration::adapter)
     }
 
     pub(crate) fn available(&self) -> argentic_core::calculation::AvailableHarnesses {

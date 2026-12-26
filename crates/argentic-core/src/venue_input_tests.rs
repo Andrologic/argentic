@@ -13,6 +13,62 @@ const DOCUMENT: &str = include_str!("../tests/fixtures/conformance-050/examples/
 const CASE: &str = include_str!("../tests/fixtures/conformance-050/conformance/venue-input.json");
 
 #[test]
+fn published_launches_validate_before_preparing_arguments() {
+    let fixtures =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/conformance-050");
+    let launches: Vec<Value> = serde_json::from_str(include_str!(
+        "../tests/fixtures/conformance-050/launches.json"
+    ))
+    .unwrap();
+    assert_eq!(launches.len(), 8);
+    for launch in launches {
+        let name = launch["case"].as_str().unwrap();
+        let document =
+            std::fs::read_to_string(fixtures.join(format!("cases/{name}.json"))).unwrap();
+        let supplied = launch.get("input").map(Value::to_string);
+        for contract in [crate::AGSDL_050, crate::AGSDL_070] {
+            let document = document.replace(crate::AGSDL_050, contract);
+            let input = match crate::accept_launch_input(
+                &document,
+                supplied.as_deref(),
+                &SourceBudget::default(),
+            ) {
+                Ok(input) => input,
+                Err(failure) => {
+                    assert_eq!(failure.code, launch["code"], "{launch}");
+                    assert_eq!(failure.pointer, launch["path"], "{launch}");
+                    assert_eq!(launch["starts"], 0);
+                    continue;
+                }
+            };
+            let doc: Value = serde_json::from_str(&document).unwrap();
+            let entry = doc["flow"]["entry"].as_str().unwrap();
+            let prepared = prepare_call(
+                &s(doc["flow"]["steps"][entry].to_string()),
+                &o([("outputJson", s("{}"))]),
+                &input.map_or(crate::native::Value::Null, s),
+            );
+            match prepared {
+                Ok(result) => {
+                    let arguments = result.get("argumentsJson").text().unwrap().utf8().unwrap();
+                    assert_eq!(
+                        serde_json::from_str::<Value>(&arguments).unwrap(),
+                        launch["arguments"]
+                    );
+                    assert_eq!(launch["starts"], 1);
+                }
+                Err(crate::calls_data::Error::Failure(failure)) => {
+                    assert_eq!(failure.code, launch["code"], "{launch}");
+                    assert_eq!(failure.pointer.utf8().unwrap(), launch["path"], "{launch}");
+                    assert_eq!(launch["starts"], 0);
+                }
+                Err(other) => panic!("unexpected failure for {launch}: {other:?}"),
+            }
+        }
+    }
+}
+
+#[test]
 fn published_venue_input_rejects_an_invalid_city_at_admission() {
     let case: Value = serde_json::from_str(CASE).unwrap();
     let rejected = &case["rejected"];

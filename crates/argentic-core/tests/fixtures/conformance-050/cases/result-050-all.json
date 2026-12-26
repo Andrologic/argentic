@@ -1,0 +1,50 @@
+{
+  "contract": "agsdl-0.5.0",
+  "agents": {
+    "a": {
+      "harness": "example",
+      "permissions": "read-only",
+      "results": {
+        "place": {
+          "schema": {
+            "type": "object",
+            "enum": [
+              {
+                "city": "Paris"
+              }
+            ]
+          }
+        }
+      }
+    }
+  },
+  "flow": {
+    "entry": "s",
+    "steps": {
+      "s": {
+        "type": "agent",
+        "agent": "a",
+        "next": {
+          "step": "t",
+          "message": {
+            "resources": {
+              "city": {
+                "from": [
+                  "results",
+                  "place",
+                  "city"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "t": {
+        "type": "agent",
+        "agent": "a",
+        "instance": "new"
+      }
+    }
+  },
+  "id": "result-050-all"
+}

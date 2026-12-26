@@ -1,0 +1,49 @@
+{
+  "contract": "agsdl-0.7.0",
+  "id": "shared-stop",
+  "agents": {
+    "lead": {
+      "harness": "example",
+      "permissions": "read-only",
+      "results": {"items": {"schema": {"type": "array", "items": {"type": "string"}}}}
+    },
+    "worker": {"harness": "example", "permissions": "read-only"}
+  },
+  "flow": {
+    "entry": "o",
+    "steps": {
+      "o": {
+        "type": "agent",
+        "agent": "lead",
+        "next": {
+          "approve": [
+            {"step": "a", "each": ["results", "items"], "concurrency": 1, "max": 3},
+            "vote"
+          ]
+        }
+      },
+      "a": {"type": "agent", "agent": "worker", "instance": "new", "next": "delay"},
+      "j1": {
+        "type": "join",
+        "remaining": "stop",
+        "quorum": {"count": 1, "accept": ["approve"]},
+        "next": {"reached": [], "missed": []}
+      },
+      "j2": {
+        "type": "join",
+        "remaining": "finish",
+        "quorum": {"count": 2, "accept": ["two"]},
+        "next": {"reached": [], "missed": "after"}
+      },
+      "vote": {
+        "type": "agent",
+        "agent": "worker",
+        "instance": "new",
+        "next": {"approve": "j1"}
+      },
+      "after": {"type": "agent", "agent": "worker", "instance": "new", "next": []},
+      "delay": {"type": "wait", "durationMs": 10, "next": "choose"},
+      "choose": {"type": "approval", "next": {"one": "j1", "two": "j2"}}
+    }
+  }
+}

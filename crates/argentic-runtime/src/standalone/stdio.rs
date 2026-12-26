@@ -1,4 +1,8 @@
-use super::{ArgenticResponse, RunInventoryEntry, RunInventoryPage, RunRecord};
+use super::{
+    ActivationSession, ArgenticResponse, ArgenticSessionCheckpoint, ChangeCursor, ChangePage,
+    DeliveryLookup, HostCapacity, InboxContinuation, InboxPage, ReplayReport, RunInventoryEntry,
+    RunInventoryPage, RunRecord, SessionCapabilities, UsageContinuation, UsageReport,
+};
 use crate::{
     api::{
         DeliveryReceipt030, DeliveryRequest030, EngineEntry, EngineSourceRevision, HumanSubmission,
@@ -38,10 +42,33 @@ pub enum Command {
         /// Entry delivery, when the flow has an entry.
         entry: Option<EngineEntry>,
     },
+    /// Admit a new run with a retained continuous Argentic conversation.
+    StartFromCheckpoint {
+        /// Idempotency key for the new run.
+        #[serde(rename = "requestId")]
+        request_id: String,
+        /// New entry delivery, when the flow has an entry.
+        entry: Option<EngineEntry>,
+        /// Last accepted activation of the previous continuous instance.
+        checkpoint: ArgenticSessionCheckpoint,
+    },
     /// List retained Starts.
     Runs {
         /// Page query. Omit it for an unpaged inventory.
         page: Option<RunPageQuery>,
+    },
+    /// Read the inventory page containing only the exact Start request, if present.
+    LookupRun {
+        /// Idempotency key supplied at Start.
+        #[serde(rename = "requestId")]
+        request_id: String,
+    },
+    /// List this host's runs that require shutdown consent.
+    ActiveRuns {},
+    /// Read pending human decisions across all runs without their content.
+    Inbox {
+        /// Previous page's nextPage. Start over on CONFLICT.
+        continuation: Option<InboxContinuation>,
     },
     /// Read a page of a retained run projection.
     Inspect {
@@ -50,7 +77,51 @@ pub enum Command {
         /// Cursor received from the previous page.
         continuation: Option<RuntimeProjectionContinuation030>,
     },
-    /// Read the accepted turn of a successful Argentic activation.
+    /// Replay one run in a read-only snapshot and compare retained evidence.
+    Verify {
+        /// Captured run identity.
+        query: RuntimeProjectionQuery030,
+    },
+    /// Read the initial snapshot or a page of committed changes.
+    Changes {
+        /// Captured run identity.
+        query: RuntimeProjectionQuery030,
+        /// Last applied cursor. Omit for an initial snapshot.
+        after: Option<ChangeCursor>,
+    },
+    /// Wait for one page of committed changes. Repeat with its cursor to follow.
+    Subscribe {
+        /// Captured run identity.
+        query: RuntimeProjectionQuery030,
+        /// Last applied cursor. Omit for an immediate snapshot.
+        after: Option<ChangeCursor>,
+        /// Idle timeout in milliseconds. Defaults to 25000 and accepts 0 to 30000.
+        #[serde(rename = "waitMs")]
+        #[schemars(range(max = 30000))]
+        wait_ms: Option<u64>,
+    },
+    /// Read usage and per-counter coverage from a single snapshot.
+    Usage {
+        /// Captured run identity.
+        query: RuntimeProjectionQuery030,
+        /// Previous usage page's nextPage. Start over on CONFLICT.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        continuation: Option<UsageContinuation>,
+    },
+    /// Sample host admission slots, agent demand and occupancy.
+    Capacity {},
+    /// List adapter capabilities and the allowed harnesses for this host.
+    Capabilities {},
+    /// Inspect the local session for an agent activation.
+    Session {
+        /// Run identifier returned by Start.
+        #[serde(rename = "systemStartId")]
+        system_start_id: String,
+        /// Activation identifier from the run projection.
+        #[serde(rename = "activationId")]
+        activation_id: String,
+    },
+    /// Read the accepted turn of a successful agent activation.
     Response {
         /// Run identifier returned by Start.
         #[serde(rename = "systemStartId")]
@@ -80,6 +151,14 @@ pub enum Command {
     Deliver {
         /// Correlated input for this operation.
         input: DeliveryRequest030,
+    },
+    /// Find a delivery receipt and observe its progress without sending.
+    LookupDelivery {
+        /// Retained run and source, optionally pinned to a snapshot.
+        query: RuntimeProjectionQuery030,
+        /// Original key supplied to deliver in this run.
+        #[serde(rename = "deliveryId")]
+        delivery_id: String,
     },
     /// Request retirement of a run.
     Stop {
@@ -112,10 +191,34 @@ impl Command {
         let (op, system_start_id, request_id, delivery_id) = match self {
             Self::Preflight { .. } => (Operation::Preflight, None, None, None),
             Self::Start { request_id, .. } => (Operation::Start, None, Some(request_id), None),
+            Self::StartFromCheckpoint { request_id, .. } => {
+                (Operation::StartFromCheckpoint, None, Some(request_id), None)
+            }
             Self::Runs { .. } => (Operation::Runs, None, None, None),
+            Self::LookupRun { request_id } => (Operation::LookupRun, None, Some(request_id), None),
+            Self::ActiveRuns {} => (Operation::ActiveRuns, None, None, None),
+            Self::Inbox { .. } => (Operation::Inbox, None, None, None),
             Self::Inspect { query, .. } => {
                 (Operation::Inspect, Some(&query.system_start_id), None, None)
             }
+            Self::Changes { query, .. } => {
+                (Operation::Changes, Some(&query.system_start_id), None, None)
+            }
+            Self::Subscribe { query, .. } => (
+                Operation::Subscribe,
+                Some(&query.system_start_id),
+                None,
+                None,
+            ),
+            Self::Usage { query, .. } => {
+                (Operation::Usage, Some(&query.system_start_id), None, None)
+            }
+            Self::Verify { query } => (Operation::Verify, Some(&query.system_start_id), None, None),
+            Self::Capacity {} => (Operation::Capacity, None, None, None),
+            Self::Capabilities {} => (Operation::Capabilities, None, None, None),
+            Self::Session {
+                system_start_id, ..
+            } => (Operation::Session, Some(system_start_id), None, None),
             Self::Response {
                 system_start_id, ..
             } => (Operation::Response, Some(system_start_id), None, None),
@@ -139,6 +242,12 @@ impl Command {
                 Some(&input.scope.system_start_id),
                 None,
                 Some(&input.delivery_id),
+            ),
+            Self::LookupDelivery { query, delivery_id } => (
+                Operation::LookupDelivery,
+                Some(&query.system_start_id),
+                None,
+                Some(delivery_id),
             ),
             Self::Stop {
                 system_start_id,
@@ -178,11 +287,33 @@ pub enum Operation {
     Preflight,
     /// Admit a run under a caller-supplied request ID.
     Start,
+    /// Admit a new run with a retained continuous Argentic conversation.
+    StartFromCheckpoint,
     /// List retained Starts.
     Runs,
+    /// Look up the retained Start for one request.
+    LookupRun,
+    /// List the runs requiring shutdown consent.
+    ActiveRuns,
+    /// Read pending decisions across runs.
+    Inbox,
     /// Read a page of a retained run projection.
     Inspect,
-    /// Read the accepted turn of a successful Argentic activation.
+    /// Compare the retained journals for a run.
+    Verify,
+    /// Read committed changes or a consistent initial snapshot.
+    Changes,
+    /// Wait for changes or a heartbeat.
+    Subscribe,
+    /// Read the retained usage report.
+    Usage,
+    /// Read host capacity and agent demand.
+    Capacity,
+    /// List adapter capabilities.
+    Capabilities,
+    /// Inspect an activation session.
+    Session,
+    /// Read the accepted turn of a successful agent activation.
     Response,
     /// Read a page of attested human requests.
     Humans,
@@ -192,6 +323,8 @@ pub enum Operation {
     ControlRun,
     /// Deliver a message to an eligible agent.
     Deliver,
+    /// Read a delivery receipt and its current status.
+    LookupDelivery,
     /// Request retirement of a run.
     Stop,
     /// Resolve a previous host's unresolved Stop by operator attestation.
@@ -217,9 +350,15 @@ pub struct Ready {
     /// Readiness flag, always true when emitted.
     #[schemars(schema_with = "true_schema")]
     pub ready: bool,
+    /// Inspection is available, but new Starts are permanently closed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shutdown_started: bool,
     /// Number of retained Stops needing operator attention, across all pages.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub quarantined_stops: u32,
+    /// Inconsistent Start records withheld from the first inventory page.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unavailable_runs: u32,
     /// Currently available source.
     pub source: EngineSourceRevision,
     /// First page of previously retained Starts.
@@ -239,7 +378,25 @@ pub struct StartResult {
     pub source: EngineSourceRevision,
 }
 
-/// The accepted turn of an Argentic activation.
+/// Current activity under this host's ownership, including approvals and waits.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ActiveRunsResult {
+    /// Run identities requiring consent, sorted by system Start ID.
+    pub system_start_ids: Vec<String>,
+}
+
+/// Adapter declarations. Only opted-in harnesses can be used, subject to preflight.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CapabilitiesResult {
+    /// Registered session adapters, without querying any external providers.
+    pub harnesses: std::collections::BTreeMap<String, SessionCapabilities>,
+    /// Explicit operator opt-ins for preflight, Start and optional recovery.
+    pub allowed_harnesses: std::collections::BTreeSet<String>,
+}
+
+/// The accepted turn of a successful agent activation.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ResponseResult {
@@ -256,7 +413,7 @@ pub struct Drained {
     pub drained: bool,
 }
 
-fn is_zero(value: &u32) -> bool {
+pub(super) fn is_zero(value: &u32) -> bool {
     *value == 0
 }
 
@@ -293,14 +450,31 @@ fn interrupt_correlation_schema() -> Vec<schemars::schema::Schema> {
 
     let fields = ["systemStartId", "requestId", "deliveryId"];
     let cases: [(&[Operation], &[&str]); 5] = [
-        (&[Preflight, Runs, Shutdown, Quit], &[]),
-        (&[Start], &["requestId"]),
-        (&[Inspect, Response, Humans], &["systemStartId"]),
+        (
+            &[
+                Preflight,
+                Runs,
+                ActiveRuns,
+                Inbox,
+                Capacity,
+                Capabilities,
+                Shutdown,
+                Quit,
+            ],
+            &[],
+        ),
+        (&[Start, StartFromCheckpoint, LookupRun], &["requestId"]),
+        (
+            &[
+                Inspect, Verify, Changes, Subscribe, Usage, Session, Response, Humans,
+            ],
+            &["systemStartId"],
+        ),
         (
             &[Answer, ControlRun, Stop, ResolveStop],
             &["systemStartId", "requestId"],
         ),
-        (&[Deliver], &["systemStartId", "deliveryId"]),
+        (&[Deliver, LookupDelivery], &["systemStartId", "deliveryId"]),
     ];
     cases
         .into_iter()
@@ -392,9 +566,25 @@ pub enum CommandResult {
     Runs(Vec<RunRecord>),
     /// Run inventory page.
     RunsPage(RunInventoryPage),
+    /// Active run IDs observed when preparing to retire this host.
+    ActiveRuns(ActiveRunsResult),
+    /// Pending decision metadata across runs.
+    Inbox(InboxPage),
     /// Retained runtime state.
     Inspect(RuntimeProjectionPage030),
-    /// Accepted turn of an Argentic activation.
+    /// Full replay comparison for the selected run.
+    Verify(Box<ReplayReport>),
+    /// First pages of a snapshot, committed changes or an idle heartbeat.
+    Changes(Box<ChangePage>),
+    /// Measurements and coverage by agent, harness and model.
+    Usage(Box<UsageReport>),
+    /// Capacity sampled at command execution.
+    Capacity(Box<HostCapacity>),
+    /// Static session profiles and operator opt-ins.
+    Capabilities(CapabilitiesResult),
+    /// Activation and its assigned session.
+    Session(Box<ActivationSession>),
+    /// Accepted turn of a successful agent activation.
     Response(ResponseResult),
     /// Attested human requests.
     Humans(HumanPage030),
@@ -404,6 +594,8 @@ pub enum CommandResult {
     ControlRun(FlowReceipt030),
     /// Durable delivery receipt.
     Deliver(DeliveryReceipt030),
+    /// One delivery in a committed run snapshot.
+    LookupDelivery(Box<DeliveryLookup>),
     /// Stop state.
     Stop(PublicStopState),
     /// Durable operator attestation.
@@ -524,6 +716,7 @@ mod tests {
             include_str!("../../tests/fixtures/host-stdio-030.jsonl"),
             include_str!("../../tests/fixtures/host-stdio-040.jsonl"),
             include_str!("../../tests/fixtures/host-stdio-050.jsonl"),
+            include_str!("../../tests/fixtures/host-stdio-070.jsonl"),
         ];
         for line in replies.into_iter().flat_map(str::lines) {
             let raw: Value = serde_json::from_str(line).unwrap();
@@ -543,15 +736,27 @@ mod tests {
             json!({"result":{"receipt":"answer-1","extra":true}}),
             json!({"result":{"receipt":"answer-1","runs":[]}}),
             json!({"result":{"runs":[],"nextPage":null,"extra":true}}),
+            json!({"result":{"requests":[],"nextPage":null,"answer":"private"}}),
+            json!({"result":{"systemStartIds":["run-1"],"extra":true}}),
+            json!({"interrupted":{"op":"activeRuns","outcome":"uncertain","systemStartId":"sys"}}),
+            json!({"interrupted":{"op":"inbox","outcome":"uncertain","systemStartId":"sys"}}),
+            json!({"interrupted":{"op":"lookupRun","outcome":"uncertain"}}),
             json!({"result":{"kind":"confirmed","requestId":"stop-1","extra":true}}),
             json!({"result":{"drained":false}}),
             json!({"result":{"response":{"text":"done","finishedBy":"other","results":{}}}}),
             json!({"result":{"response":{"text":"done","finishedBy":"submit","results":{"n":1}}}}),
             json!({"result":{"response":null,"text":"done"}}),
+            json!({"interrupted":{"op":"capacity","outcome":"uncertain","systemStartId":"sys"}}),
+            json!({"interrupted":{"op":"usage","outcome":"uncertain"}}),
             json!({"interrupted":{"op":"response","outcome":"uncertain"}}),
+            json!({"interrupted":{"op":"subscribe","outcome":"uncertain"}}),
+            json!({"interrupted":{"op":"changes","outcome":"uncertain","systemStartId":"sys","deliveryId":"d"}}),
             json!({"interrupted":{"op":"start","outcome":"uncertain"}}),
+            json!({"interrupted":{"op":"startFromCheckpoint","outcome":"uncertain","systemStartId":"old","requestId":"new"}}),
+            json!({"interrupted":{"op":"verify","outcome":"uncertain"}}),
             json!({"interrupted":{"op":"start","outcome":"uncertain","requestId":"r","deliveryId":"d"}}),
             json!({"interrupted":{"op":"deliver","outcome":"uncertain","systemStartId":"run","deliveryId":null}}),
+            json!({"interrupted":{"op":"lookupDelivery","outcome":"uncertain","systemStartId":"run"}}),
         ] {
             assert!(!reply.is_valid(&invalid), "{invalid}");
         }
@@ -559,17 +764,21 @@ mod tests {
 
     #[test]
     fn interruption_echoes_request_and_delivery_ids() {
-        let replies: Vec<_> = include_str!("../../tests/fixtures/host-replies.jsonl")
-            .lines()
-            .collect();
+        let replies = include_str!("../../tests/fixtures/host-replies.jsonl");
         let commands = include_str!("../../tests/fixtures/host-commands.jsonl");
-        for (command_index, reply_index) in [(1, 13), (6, 14)] {
-            let command: Command =
-                serde_json::from_str(commands.lines().nth(command_index).unwrap()).unwrap();
-            assert_eq!(
-                command.interrupted().to_line().unwrap(),
-                replies[reply_index]
-            );
+        for op in ["start", "deliver", "lookupDelivery"] {
+            let line = commands
+                .lines()
+                .find(|line| serde_json::from_str::<Value>(line).unwrap()["op"] == op)
+                .expect("command fixture");
+            let command: Command = serde_json::from_str(line).unwrap();
+            let expected = replies
+                .lines()
+                .find(|line| {
+                    serde_json::from_str::<Value>(line).unwrap()["interrupted"]["op"] == op
+                })
+                .expect("interruption fixture");
+            assert_eq!(command.interrupted().to_line().unwrap(), expected);
         }
     }
 }

@@ -1,0 +1,25 @@
+{
+  "contract": "agsdl-0.7.0",
+  "id": "application-follow-up",
+  "agents": {"reviewer": {"harness": "example", "permissions": "read-only"}},
+  "mcpServers": {"applications": {"url": "https://applications.example.org/mcp"}},
+  "flow": {
+    "entry": "send",
+    "steps": {
+      "send": {
+        "type": "call",
+        "mcp": {"server": "applications", "tool": "send"},
+        "next": ["wait", "review"]
+      },
+      "wait": {"type": "wait", "durationMs": 172800000, "next": "followUp"},
+      "followUp": {
+        "type": "call",
+        "mcp": {"server": "applications", "tool": "check"},
+        "arguments": {"receipt": {"path": ["data", "receipt"]}},
+        "next": "gather"
+      },
+      "review": {"type": "agent", "agent": "reviewer", "next": "gather"},
+      "gather": {"type": "join", "failures": "fail", "remaining": "stop"}
+    }
+  }
+}

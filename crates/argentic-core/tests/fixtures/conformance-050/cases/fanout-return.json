@@ -1,0 +1,47 @@
+{
+  "contract": "agsdl-0.5.0",
+  "id": "fanout-return",
+  "agents": {
+    "editor": {
+      "harness": "example",
+      "permissions": "read-only",
+      "results": {
+        "items": {
+          "schema": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    }
+  },
+  "flow": {
+    "entry": "plan",
+    "steps": {
+      "plan": {
+        "type": "agent",
+        "agent": "editor",
+        "maxVisits": 2,
+        "next": {
+          "step": "work",
+          "each": [
+            "results",
+            "items"
+          ]
+        }
+      },
+      "work": {
+        "type": "agent",
+        "agent": "editor",
+        "instance": "new",
+        "next": "gather",
+        "onError": "plan"
+      },
+      "gather": {
+        "type": "join"
+      }
+    }
+  }
+}

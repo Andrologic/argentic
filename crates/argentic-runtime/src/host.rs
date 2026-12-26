@@ -15,6 +15,10 @@ use std::{
     sync::Arc,
 };
 
+pub use crate::engine::runtime::admission::{
+    AgentCapacity, AgentCapacityCount, AgentGroupLimit, AgentLimits,
+};
+
 /// A deferred native policy lookup that retains the provider’s borrowed state.
 pub type PolicyFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
 
@@ -269,8 +273,15 @@ pub struct HostContext {
     remote_mcp_tool_budget_ms: NonZeroU64,
     pub(crate) mcp_sse_retry_cap_ms: NonZeroU64,
     pub(crate) max_active_work_per_run: Option<NonZeroU32>,
+    pub(crate) agent_admission: crate::engine::runtime::admission::AgentAdmission,
     argentic_publication_reports: Option<tokio::sync::mpsc::Sender<ArgenticPublicationReport>>,
     pub(crate) argentic_session_checkpoints: bool,
+    // The standalone recovery profile owns the shared request allowance.
+    pub(crate) retain_argentic_run_checkpoints: bool,
+    // Only the standalone host owns the Codex thread binding ledger.
+    pub(crate) retain_codex_bindings: bool,
+    // Only the standalone migration ledger installs the operator diagnostics.
+    pub(crate) retain_executor_failures: bool,
 }
 impl HostContext {
     pub(crate) const DEFAULT_REMOTE_MCP_TOOL_BUDGET_MS: NonZeroU64 =
@@ -298,8 +309,12 @@ impl HostContext {
             )
             .unwrap(),
             max_active_work_per_run: None,
+            agent_admission: Default::default(),
             argentic_publication_reports: None,
             argentic_session_checkpoints: false,
+            retain_argentic_run_checkpoints: false,
+            retain_codex_bindings: false,
+            retain_executor_failures: false,
         }
     }
     /// Store Linux command Call reap witnesses in a host-owned private data root.
@@ -329,6 +344,19 @@ impl HostContext {
         self.max_active_work_per_run = Some(limit);
         self
     }
+
+    /// Configure shared agent concurrency before the first supervisor attaches.
+    /// All clones of the context participate in the same admission queue.
+    pub fn with_agent_limits(self, limits: AgentLimits) -> Result<Self> {
+        self.agent_admission.configure(limits)?;
+        Ok(self)
+    }
+
+    /// Snapshot of this context's process-local agent reservations and demand.
+    pub fn agent_capacity(&self) -> AgentCapacity {
+        self.agent_admission.snapshot()
+    }
+
     /// Borrow the registered native harness adapters.
     pub fn harnesses(&self) -> &crate::harness::HarnessRegistry030 {
         &self.harnesses

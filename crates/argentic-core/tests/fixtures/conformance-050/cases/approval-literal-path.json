@@ -1,0 +1,58 @@
+{
+  "contract": "agsdl-0.5.0",
+  "id": "approval-literal-path",
+  "agents": {
+    "a": {
+      "harness": "example",
+      "permissions": "full"
+    }
+  },
+  "mcpServers": {
+    "m": {
+      "url": "https://e.example/m"
+    }
+  },
+  "flow": {
+    "entry": "write",
+    "steps": {
+      "p": {
+        "type": "approval",
+        "title": "t",
+        "next": {
+          "go": "q"
+        }
+      },
+      "q": {
+        "type": "call",
+        "mcp": {
+          "server": "m",
+          "tool": "t"
+        },
+        "arguments": {
+          "n": {
+            "path": [
+              "message",
+              "resources",
+              "note",
+              "wrong"
+            ]
+          }
+        }
+      },
+      "write": {
+        "type": "agent",
+        "agent": "a",
+        "next": {
+          "step": "p",
+          "message": {
+            "resources": {
+              "note": {
+                "value": "change"
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

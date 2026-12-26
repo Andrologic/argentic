@@ -268,6 +268,34 @@ fn archive_interchanges_with_reference_tool() {
     assert_eq!(restored.authored_json(), folder.authored_json());
     assert_eq!(files(&restored), files(&folder));
     assert!(!unpacked.join("UNRELATED.txt").exists());
+
+    let current_schema = tooling.parent().unwrap().join("schema/agsdl.schema.json");
+    if fs::read_to_string(current_schema).is_ok_and(|s| s.contains(argentic_core::AGSDL_070)) {
+        let delayed = temp.path().join("delayed");
+        fs::create_dir(&delayed).unwrap();
+        write_wait_project(&delayed);
+        let opened = OpenedSource::open_path(&delayed).unwrap();
+        let packed = temp.path().join("python-wait.agsdl");
+        run("pack", &[&delayed, &packed]);
+        let from_python = OpenedSource::open_archive_bytes(&fs::read(&packed).unwrap()).unwrap();
+        assert_eq!(from_python.authored_json(), opened.authored_json());
+        assert_eq!(files(&from_python), files(&opened));
+
+        let exported = temp.path().join("rust-wait.agsdl");
+        fs::write(&exported, archive(&opened)).unwrap();
+        let inspected: serde_json::Value =
+            serde_json::from_slice(&run("inspect", &[&exported])).unwrap();
+        assert_eq!(
+            inspected["inventory"]["archiveFormat"],
+            super::ARCHIVE_FORMAT_2
+        );
+        let unpacked = temp.path().join("wait-unpacked");
+        run("unpack", &[&exported, &unpacked]);
+        assert_eq!(
+            files(&OpenedSource::open_path(&unpacked).unwrap()),
+            files(&opened)
+        );
+    }
 }
 
 #[test]
@@ -355,6 +383,46 @@ fn legacy_presentation_reexports_as_format_2_without_rewriting_manifest() {
     );
     let selected = files(&upgraded);
     assert_eq!(selected, files(&imported));
+}
+
+fn write_wait_project(root: &Path) {
+    let entry = root.join(MANIFEST);
+    let source = r#"{
+        "projectFormat":"agsdl-project-2","contract":"agsdl-0.7.0","id":"follow-up","agents":{},
+        "flow":{"file":"flow.json"}
+    }"#;
+    fs::write(&entry, source).unwrap();
+    fs::write(
+        root.join("flow.json"),
+        r#"{
+        "entry":"check","steps":{
+            "check":{"type":"approval","next":{"yes":"later"}},
+            "later":{"type":"wait","durationMs":9007199254740991,"next":[]}
+        }
+    }"#,
+    )
+    .unwrap();
+}
+
+#[test]
+fn wait_and_exact_duration_survive_a_format_two_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_wait_project(root);
+    let entry = root.join(MANIFEST);
+    let source = fs::read_to_string(&entry).unwrap();
+    let folder = OpenedSource::open_path(root).unwrap();
+    let restored = OpenedSource::open_archive_bytes(&archive(&folder)).unwrap();
+    assert_eq!(restored.project_format(), Some(super::PROJECT_FORMAT_2));
+    assert_eq!(restored.archive_format(), Some(super::ARCHIVE_FORMAT_2));
+    assert_eq!(files(&restored), files(&folder));
+    assert_eq!(restored.authored_json(), folder.authored_json());
+    assert!(restored.authored_json().contains("9007199254740991"));
+
+    fs::write(&entry, source.replace("agsdl-project-2", "agsdl-project-1")).unwrap();
+    assert!(OpenedSource::open_path(root).is_err());
+    fs::write(&entry, source.replace("agsdl-0.7.0", "agsdl-0.5.0")).unwrap();
+    assert!(OpenedSource::open_path(root).is_err());
 }
 
 #[test]

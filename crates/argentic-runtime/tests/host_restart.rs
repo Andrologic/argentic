@@ -2,8 +2,19 @@ use argentic_runtime::{
     harness::ArgenticConfig030,
     standalone::{Host, HostOptions},
 };
+#[path = "host_restart/admission.rs"]
+mod admission;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[path = "host_restart/codex_bindings.rs"]
+mod codex_bindings;
+#[path = "host_restart/inbox.rs"]
+mod inbox;
 #[path = "support/mock_chat.rs"]
 mod mock_chat;
+#[path = "host_restart/native_hold.rs"]
+mod native_hold;
+#[path = "host_restart/quorum.rs"]
+mod quorum;
 use argentic_runtime::persistence::{
     dto::EngineOwner, flow030::FlowIdentity030, replay_verify030::verify_path030,
 };
@@ -52,9 +63,8 @@ impl Process {
         Self::open_with_env(root, policy, resume, &[]).await
     }
 
-    async fn open_with_env(root: &Path, policy: &[u8], resume: bool, env: &[(&str, &str)]) -> Self {
+    fn command(root: &Path, policy: &[u8], resume: bool) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_argentic-host"));
-        command.envs(env.iter().copied());
         command.args([
             "--stop-on-exit",
             "--approve-policy",
@@ -68,13 +78,29 @@ impl Process {
         ] {
             command.arg(flag).arg(root.join(name));
         }
-        let config = root.join("argentic.json");
-        if config.exists() {
-            command.arg("--argentic-config").arg(config);
+        for name in ["argentic", "claude-code", "opencode"] {
+            let config = root.join(format!("{name}.json"));
+            if config.exists() {
+                command.arg(format!("--{name}-config")).arg(config);
+            }
         }
         if resume {
             command.arg("--resume-after-restart");
         }
+        let limits = root.join("limits.json");
+        if limits.exists() {
+            command.arg("--limits").arg(limits);
+        }
+        command
+    }
+
+    async fn open_with_env(root: &Path, policy: &[u8], resume: bool, env: &[(&str, &str)]) -> Self {
+        let mut command = Self::command(root, policy, resume);
+        command.envs(env.iter().copied());
+        Self::spawn(command).await
+    }
+
+    async fn spawn(mut command: Command) -> Self {
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -245,7 +271,7 @@ async fn stage_pending_tick(database: &Path, identity: &Value) -> String {
         system_start_id: system.into(),
         owner_epoch: epoch,
     };
-    let event_id = "tick-reserved-before-restart";
+    let event_id = "11eb930e-8bab-4a48-8032-67fda6ea1b42";
     let event_json =
         json!({"owner":owner, "eventId":event_id, "nowMs":now, "event":{"kind":"tick"}})
             .to_string();
@@ -542,6 +568,43 @@ async fn fixture_connection(root: &Path) -> SqliteConnection {
     )
     .await
     .unwrap()
+}
+
+// These mutations run on isolated synthetic fixtures. Restore each trigger
+// before opening the host to make recovery check the data, not a schema change.
+async fn corrupt(root: &Path, trigger: Option<&str>, mutation: &'static str) {
+    let mut db = fixture_connection(root).await;
+    // Some probes edit a live fixture. Claim the writer before reading the
+    // trigger so a concurrent journal commit cannot stale our WAL snapshot.
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let restore = if let Some(name) = trigger {
+        let sql: String = sqlx::query_scalar("SELECT sql FROM sqlite_schema WHERE name=?")
+            .bind(name)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP TRIGGER {name}")))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        Some(sql)
+    } else {
+        None
+    };
+    let affected = sqlx::query(mutation)
+        .execute(&mut *tx)
+        .await
+        .unwrap()
+        .rows_affected();
+    assert_eq!(affected, 1, "{mutation}");
+    if let Some(sql) = restore {
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
+    tx.commit().await.unwrap();
+    db.close().await.unwrap();
 }
 
 async fn owner_transfers(root: &Path) -> i64 {
@@ -1018,46 +1081,51 @@ async fn checkpoint_storage_failure_leaves_the_previous_owner_for_retry() {
     before.child.kill().await.unwrap();
 
     let mut db = fixture_connection(root).await;
-    let (row, event): (i64, String) = sqlx::query_as(
-        "SELECT rowid, event_json FROM engine_flow030_events
+    let (row, event, receipt): (i64, String, String) = sqlx::query_as(
+        "SELECT rowid,event_json,receipt_json FROM engine_flow030_events
          WHERE json_type(event_json, '$.kind.WorkResult.result.Completed')='object'",
     )
     .fetch_one(&mut db)
     .await
     .unwrap();
-    // Simulate an unreadable accepted result during the checkpoint eligibility query.
-    sqlx::query("PRAGMA ignore_check_constraints=ON")
-        .execute(&mut db)
+    // A failed read of either column must leave the same owner available
+    // for a retry once the storage is readable again.
+    for (body, result) in [("{", receipt.as_str()), (event.as_str(), "{")] {
+        sqlx::query("PRAGMA ignore_check_constraints=ON")
+            .execute(&mut db)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE engine_flow030_events SET event_json=?,receipt_json=? WHERE rowid=?")
+            .bind(body)
+            .bind(result)
+            .bind(row)
+            .execute(&mut db)
+            .await
+            .unwrap();
+        db.close().await.unwrap();
+        let config =
+            serde_json::from_slice(&std::fs::read(root.join("argentic.json")).unwrap()).unwrap();
+        let error = Host::open_resuming(
+            HostOptions::new(
+                &root.join("data"),
+                &root.join("workspace"),
+                &root.join("source.json"),
+                &root.join("policy.json"),
+                &format!("{:x}", Sha256::digest(POLICY)),
+            ),
+            &["argentic".to_owned()].into(),
+            |host| host.with_argentic(config),
+        )
         .await
-        .unwrap();
-    sqlx::query("UPDATE engine_flow030_events SET event_json='{' WHERE rowid=?")
-        .bind(row)
-        .execute(&mut db)
-        .await
-        .unwrap();
-    db.close().await.unwrap();
-    let config =
-        serde_json::from_slice(&std::fs::read(root.join("argentic.json")).unwrap()).unwrap();
-    let error = Host::open_resuming(
-        HostOptions::new(
-            &root.join("data"),
-            &root.join("workspace"),
-            &root.join("source.json"),
-            &root.join("policy.json"),
-            &format!("{:x}", Sha256::digest(POLICY)),
-        ),
-        &["argentic".to_owned()].into(),
-        |host| host.with_argentic(config),
-    )
-    .await
-    .err()
-    .unwrap();
-    assert_eq!(error.code, "STORAGE");
-    assert_eq!(owner_transfers(root).await, 0);
-
-    let mut db = fixture_connection(root).await;
-    sqlx::query("UPDATE engine_flow030_events SET event_json=? WHERE rowid=?")
+        .err()
+        .expect("unreadable checkpoint evidence must abort recovery");
+        assert_eq!(error.code, "STORAGE");
+        assert_eq!(owner_transfers(root).await, 0);
+        db = fixture_connection(root).await;
+    }
+    sqlx::query("UPDATE engine_flow030_events SET event_json=?,receipt_json=? WHERE rowid=?")
         .bind(event)
+        .bind(receipt)
         .bind(row)
         .execute(&mut db)
         .await
@@ -1174,3 +1242,78 @@ async fn restart_fences_approvals_above_the_new_work_limit() {
     host.shutdown(&[]).await.unwrap();
     host.close().await.unwrap();
 }
+
+// File-backed AgSDL skills require a host binary that registers the confined
+// content reader before starting Tokio. Exercise both stdio CLI options here.
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+#[tokio::test]
+async fn cli_skills_are_selected_and_activated_through_the_registered_host_reader() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = fixture(json!({}));
+    let root = temp.path();
+    let mut doc = mock_chat::document();
+    doc["contract"] = json!("agsdl-0.5.0");
+    doc["skills"] = json!({"review":{"uri":"workspace/review/SKILL.md"}});
+    let worker = &mut doc["agents"]["worker"];
+    worker["skills"] = json!(["review"]);
+    worker["harness"] = json!("claude-code");
+    worker["harnessSettings"] = json!({"maxTurns":5});
+    worker.as_object_mut().unwrap().remove("model");
+    doc["agents"]["other"] = doc["agents"]["worker"].clone();
+    doc["agents"]["other"]["harness"] = json!("opencode");
+    doc["agents"]["other"]["harnessSettings"] = json!({"steps":5});
+    let steps = &mut doc["flow"]["steps"];
+    steps["read"]["prompt"] = json!("Use skill");
+    steps["check"] = steps["read"].clone();
+    steps["check"]["agent"] = json!("other");
+    steps["read"]["next"] = json!("check");
+    std::fs::write(root.join("source.json"), doc.to_string()).unwrap();
+    let skill = root.join("workspace/review");
+    std::fs::create_dir(&skill).unwrap();
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: review\ndescription: Check a patch\n---\nSkill body\n",
+    )
+    .unwrap();
+    std::fs::write(skill.join("notes.txt"), "Skill notes").unwrap();
+    for (name, binary, model) in [
+        ("claude-code", "claude", "claude-sonnet-4-6"),
+        ("opencode", "opencode", "local/fixture"),
+    ] {
+        let path = root.join(binary);
+        std::fs::write(&path, include_str!("support/cli_peer.py")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let config = json!({"models":[model],"executable":path,"apiKeyEnv":"CARGO_PKG_NAME"});
+        std::fs::write(root.join(format!("{name}.json")), config.to_string()).unwrap();
+    }
+    let mut process = Process::open(root, POLICY, false).await;
+    let entry = json!({"deliveryId":"entry","messageJson":"{}"});
+    let report = process
+        .result(json!({"op":"preflight","entry":entry}))
+        .await;
+    assert_eq!(report["runtime"]["supported"], true, "{report}");
+    let run = process
+        .result(json!({"op":"start","requestId":"skills","entry":entry}))
+        .await;
+    let identity = &run["receipt"]["identity"];
+    let scope = json!({"systemStartId":identity["systemStartId"],"source":run["source"]});
+    assert_eq!(verdict(&mut process, &scope, identity).await, "succeeded");
+    process.result(json!({"op":"quit","approved":[]})).await;
+    assert!(process.child.wait().await.unwrap().success());
+}
+
+#[path = "host_restart/waits.rs"]
+mod waits;
+
+#[path = "host_restart/entry_content.rs"]
+mod entry_content;
+
+#[path = "host_restart/limits.rs"]
+mod limits;
+
+#[path = "host_restart/verification.rs"]
+mod verification;
+
+#[cfg(unix)]
+#[path = "host_restart/local.rs"]
+mod local;

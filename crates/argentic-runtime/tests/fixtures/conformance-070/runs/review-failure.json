@@ -1,0 +1,23 @@
+{
+  "description": "A failed review cancels the pending wait.",
+  "document": "0.7.0/cases/application-follow-up.json",
+  "timeline": [
+    {"work": "send", "tool": {"content": {"receipt": "R-1"}}},
+    {"elapse": 86400000},
+    {"work": "review", "fails": "AGENT_FAILED"},
+    {"runState": "failed"},
+    {"elapse": 86400000},
+    {"running": []}
+  ],
+  "expect": {
+    "run": "failed",
+    "starts": {"send": 1, "review": 1, "wait": 1},
+    "joins": [],
+    "cancelled": [{"step": "wait"}],
+    "failures": [
+      {"step": "review", "code": "AGENT_FAILED"},
+      {"step": "gather", "code": "BRANCH_FAILED"}
+    ],
+    "calls": [{"step": "send", "atMs": 0, "arguments": {}}]
+  }
+}

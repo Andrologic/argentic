@@ -7,8 +7,8 @@ use crate::{
         dto::EngineOwner,
         failure,
         flow030::{
-            FlowEffect030, FlowEffectKind030, FlowIdentity030, FlowPlan030, FlowState030,
-            PrepareRef030,
+            Activation030, DeliveryOccurrence030, FlowEffect030, FlowEffectKind030,
+            FlowIdentity030, FlowPlan030, FlowState030, InstanceState030, PrepareRef030,
         },
         start030::StartCapture030,
         Result,
@@ -170,7 +170,15 @@ pub(crate) async fn adopt<T>(
     }
     let (approvals, call_route) = match profile {
         Profile::Standalone(limit) => {
-            let Some(approvals) = restartable_effects(&mut tx, &state, &plan, &epoch).await? else {
+            let Some(approvals) = restartable_effects(
+                &mut tx,
+                &state,
+                &plan,
+                &epoch,
+                host.flow030().humans.clock().now_ms(),
+            )
+            .await?
+            else {
                 return Ok(None);
             };
             if limit.is_some_and(|limit| approvals.len() > limit.get() as usize) {
@@ -288,7 +296,13 @@ async fn restartable_effects(
     state: &FlowState030,
     plan: &FlowPlan030,
     epoch: &str,
+    now: u64,
 ) -> Result<Option<BTreeMap<String, String>>> {
+    // Replaying older graphless plans intentionally preserves their original
+    // Stop rule. Never adopt an idle one that this host cannot retire.
+    if plan.entry.is_none() && !state.entered && !plan.can_stop_before_delivery() {
+        return Ok(None);
+    }
     let id = &state.identity;
     let rows = sqlx::query(
             "SELECT e.effect_id,e.effect_json,e.status,e.owner_epoch,e.settlement_json,
@@ -303,6 +317,8 @@ async fn restartable_effects(
         .bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(serde_json::to_string(&state.activations)?)
         .fetch_all(&mut *db).await?;
     let mut approvals = BTreeMap::new();
+    let mut recipients = BTreeMap::new();
+    let mut steers = Vec::new();
     let mut outstanding = state.activations.iter().filter(|a| a.physical).count();
     for row in rows {
         let effect_id: &str = row.try_get("effect_id")?;
@@ -313,14 +329,56 @@ async fn restartable_effects(
         if effect.id != effect_id || effect.identity != *id {
             return Err(refused());
         }
+        if status == "pending" && row.try_get::<Option<&str>, _>("settlement_json")?.is_some() {
+            return Ok(None);
+        }
+        if matches!(effect.kind, FlowEffectKind030::Steer { .. }) {
+            if status != "pending"
+                || effect_epoch != epoch
+                || handoff.is_some()
+                || row.try_get::<bool, _>("call_reserved")?
+                || plan.versions.contract != argentic_core::AGSDL_070
+            {
+                return Ok(None);
+            }
+            // Row order is not authority. Match the exact recipient after
+            // all of its native Start and non-admission proofs have passed.
+            steers.push(effect);
+            continue;
+        }
         let FlowEffectKind030::Start {
             work,
             step,
             agent,
             occurrence,
-            ..
+            sender,
+            message_json,
+            item_json,
+            input_json,
         } = &effect.kind
         else {
+            if let FlowEffectKind030::PrepareRoute {
+                reference,
+                producer,
+            } = &effect.kind
+            {
+                if status == "pending"
+                    && effect_epoch == epoch
+                    && handoff.is_none()
+                    && plan.versions.contract == argentic_core::AGSDL_070
+                    && state.preparations.iter().any(|entry| {
+                        entry.reference == *reference
+                            && entry.producer == *producer
+                            && entry.status == "pending"
+                    })
+                    && !row.try_get::<bool, _>("call_reserved")?
+                    && super::wait::unclaimed_continuation(db, reference, producer)
+                        .await
+                        .map_err(super::store_error)?
+                {
+                    continue;
+                }
+            }
             if status == "pending"
                 && effect_epoch == epoch
                 && handoff.is_none()
@@ -345,6 +403,12 @@ async fn restartable_effects(
             || activation.stop_effect_id.is_some()
             || activation.step != *step
             || activation.agent != *agent
+            || activation.result.is_some()
+            || activation.occurrence != *occurrence
+            || activation.producer != *sender
+            || activation.message_json != *message_json
+            || activation.item_json != *item_json
+            || activation.input_json != *input_json
             || activation.instance_id != work.agent_instance_id
             || work.start_effect_id != effect_id
         {
@@ -356,20 +420,56 @@ async fn restartable_effects(
         if status == "pending"
             && effect_epoch == epoch
             && handoff.is_none()
-            && occurrence.is_none()
             && !row.try_get::<bool, _>("call_reserved")?
         {
+            if let Some(occurrence) = occurrence {
+                if plan.versions.contract != argentic_core::AGSDL_070
+                    || !prepared_recipient(db, state, activation, occurrence).await?
+                {
+                    return Ok(None);
+                }
+            }
+            // The initial Start has no upstream preparation. Its lack of
+            // any admission or handoff evidence is equally important.
+            if plan.versions.contract == argentic_core::AGSDL_070 {
+                let admitted: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM engine_flow030_work_admissions
+                     WHERE system_id=?1 AND invocation_id=?2 AND (start_effect_id=?3 OR activation_id=?4))
+                     OR EXISTS(SELECT 1 FROM engine_flow030_clock_works
+                     WHERE system_id=?1 AND invocation_id=?2 AND (start_effect_id=?3 OR activation_id=?4))
+                     OR EXISTS(SELECT 1 FROM engine_flow030_handoff_clock
+                     WHERE system_id=?1 AND invocation_id=?2 AND start_effect_id=?3)
+                     OR EXISTS(SELECT 1 FROM engine_flow030_no_admissions
+                     WHERE system_id=?1 AND invocation_id=?2 AND start_effect_id=?3)",
+                )
+                .bind(&id.system_start_id)
+                .bind(&id.flow_invocation_id)
+                .bind(effect_id)
+                .bind(&work.activation_id)
+                .fetch_one(&mut *db)
+                .await?;
+                if admitted {
+                    return Ok(None);
+                }
+                if occurrence.is_some() && agent.is_some() {
+                    recipients.insert(effect_id.to_owned(), activation);
+                }
+            }
             continue;
         }
         // The reducer tracks approval waiters as physical for Stop. The native
         // approval executor registers only a cancellable, IO-free future.
+        let Some(declaration) = plan
+            .steps
+            .iter()
+            .find(|entry| Some(&entry.address) == step.as_ref() && entry.r#type == "approval")
+        else {
+            return Ok(None);
+        };
         if status != "settled"
             || agent.is_some()
             || work.agent_instance_id.is_some()
-            || !plan
-                .steps
-                .iter()
-                .any(|entry| Some(&entry.address) == step.as_ref() && entry.r#type == "approval")
+            || row.try_get::<bool, _>("call_reserved")?
         {
             return Ok(None);
         }
@@ -378,14 +478,47 @@ async fn restartable_effects(
         else {
             return Ok(None);
         };
+        let recorded: Value = serde_json::from_str(handoff)?;
+        let mut expected = json!({
+            "kind":"nativeOwnedHandoff030", "identity":id, "effectId":effect_id,
+            "ownerEpoch":effect_epoch, "generation":generation,
+            "requestId":format!("flow030:{}:{effect_id}", id.system_start_id),
+        });
+        let mut may_publish = false;
+        if plan.versions.contract == argentic_core::AGSDL_070 {
+            let origin: Option<(String, String)> = sqlx::query_as(
+                "SELECT h.started_ms,c.observed_ms FROM engine_flow030_handoff_clock h
+                 JOIN engine_flow030_clock c USING(system_id,invocation_id)
+                 WHERE h.system_id=? AND h.invocation_id=? AND h.start_effect_id=?
+                   AND h.owner_epoch=? AND h.generation=?",
+            )
+            .bind(&id.system_start_id)
+            .bind(&id.flow_invocation_id)
+            .bind(effect_id)
+            .bind(effect_epoch)
+            .bind(generation)
+            .fetch_optional(&mut *db)
+            .await?;
+            let Some((started, observed)) = origin else {
+                return Ok(None);
+            };
+            if recorded.get("approvalStartedAtMs").is_some() {
+                expected["approvalStartedAtMs"] = json!(started);
+                may_publish = true;
+            } else {
+                // Older 0.7 receipts predate the timestamp. If no admission
+                // already corroborates it, refuse a handoff that predates
+                // the last committed observation of this run's clock.
+                may_publish = started
+                    .parse::<u64>()
+                    .ok()
+                    .zip(observed.parse::<u64>().ok())
+                    .is_some_and(|(start, prior)| start >= prior);
+            }
+        }
         if row.try_get::<Option<&str>, _>("settlement_json")? != Some(handoff)
             || row.try_get::<Option<&str>, _>("handoff_epoch")? != Some(effect_epoch)
-            || serde_json::from_str::<Value>(handoff)?
-                != json!({
-                    "kind":"nativeOwnedHandoff030", "identity":id, "effectId":effect_id,
-                    "ownerEpoch":effect_epoch, "generation":generation,
-                    "requestId":format!("flow030:{}:{effect_id}", id.system_start_id),
-                })
+            || recorded != expected
         {
             return Ok(None);
         }
@@ -403,9 +536,212 @@ async fn restartable_effects(
         .bind(&work.activation_id).bind(effect_id).bind(effect_epoch).bind(generation)
         .fetch_one(&mut *db).await?;
         if request_count != 1 {
-            return Ok(None);
+            // The native approval task is inert. A crash can land after
+            // handoff but before the clock transaction publishes the request.
+            // Keep the original deadline and commit the missing reservation
+            // atomically with adoption. Never reissue the Start.
+            if request_count != 0
+                || !may_publish
+                || !crate::engine::human::HumanBroker030::reserve_recovered_approval_tx(
+                    db,
+                    &effect,
+                    declaration,
+                    (effect_epoch, generation),
+                    now,
+                )
+                .await?
+            {
+                return Ok(None);
+            }
         }
         approvals.insert(work.activation_id.clone(), effect_id.to_owned());
     }
+    for steer in steers {
+        if !unsent_steer(db, state, &recipients, &steer).await? {
+            return Ok(None);
+        }
+    }
     Ok((outstanding == 0).then_some(approvals))
+}
+
+/// The old owner may have prepared a whole batch while some members are
+/// still waiting for capacity. Bind each to the exact consumed preparation.
+async fn prepared_recipient(
+    db: &mut SqliteConnection,
+    state: &FlowState030,
+    activation: &Activation030,
+    occurrence: &DeliveryOccurrence030,
+) -> Result<bool> {
+    let Some(prepare_id) = state
+        .preparation_receipts
+        .get(&occurrence.native_receipt_id)
+    else {
+        return Ok(false);
+    };
+    let Some(preparation) = state.preparations.iter().find(|p| {
+        p.reference.prepare_id == *prepare_id
+            && p.status == "consumed"
+            && Some(&p.producer) == activation.producer.as_ref()
+    }) else {
+        return Ok(false);
+    };
+    Ok(activation.occurrence.as_ref() == Some(occurrence)
+        && super::route_preparation::retained_occurrence(
+            db,
+            &preparation.reference,
+            &preparation.producer,
+            occurrence,
+        )
+        .await
+        .map_err(super::store_error)?)
+}
+
+/// A queue normally follows a current, never-admitted Start. Pause can
+/// instead leave it behind the last completed, checkpointed agent while
+/// routing that result is deferred. Journal replay binds the queue order.
+/// No Start, steer or previous admission may belong to a queued activation.
+pub(crate) async fn prepared_queue(
+    db: &mut SqliteConnection,
+    state: &FlowState030,
+    session: &InstanceState030,
+    deferred_result: Option<&str>,
+) -> Result<bool> {
+    let Some(head) = state
+        .activations
+        .iter()
+        .find(|a| match session.current.as_deref() {
+            Some(current) => a.id == current,
+            None => {
+                state.paused
+                    && deferred_result == Some(a.id.as_str())
+                    && a.phase == "deferred"
+                    && !a.physical
+                    && a.stop_effect_id.is_none()
+                    && matches!(
+                        a.result,
+                        Some(crate::persistence::flow030::WorkResultRecord030::Completed { .. })
+                    )
+            }
+        })
+    else {
+        return Ok(false);
+    };
+    if head.instance_id.as_ref() != Some(&session.id)
+        || head.agent.as_ref() != Some(&session.agent)
+        || head.selector.as_ref() != Some(&session.selector)
+    {
+        return Ok(false);
+    }
+    for id in &session.queue {
+        let Some(a) = state.activations.iter().find(|a| &a.id == id) else {
+            return Ok(false);
+        };
+        let Some(occurrence) = a.occurrence.as_ref() else {
+            return Ok(false);
+        };
+        if a.phase != "queued"
+            || a.delivery != "queue"
+            || a.physical
+            || a.start_effect_id.is_some()
+            || a.stop_effect_id.is_some()
+            || a.result.is_some()
+            || a.instance_id != head.instance_id
+            || a.agent != head.agent
+            || a.selector != head.selector
+            || !prepared_recipient(db, state, a, occurrence).await?
+        {
+            return Ok(false);
+        }
+    }
+    let used: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM engine_flow030_work_admissions
+            WHERE system_id=?1 AND invocation_id=?2 AND activation_id IN (SELECT value FROM json_each(?3)))
+          OR EXISTS(SELECT 1 FROM engine_flow030_outbox WHERE system_id=?1 AND invocation_id=?2
+            AND (effect_json ->> '$.kind.work.activationId' IN (SELECT value FROM json_each(?3))
+              OR effect_json ->> '$.kind.deliveryActivationId' IN (SELECT value FROM json_each(?3))))",
+    )
+    .bind(&state.identity.system_start_id)
+    .bind(&state.identity.flow_invocation_id)
+    .bind(serde_json::to_string(&session.queue)?)
+    .fetch_one(&mut *db)
+    .await?;
+    Ok(!used)
+}
+
+/// A steer can stay queued across restart only when the recipient itself
+/// passed all pending Start checks. Ownership replay also verifies the exact
+/// effect bytes, work journal, absence of settlements and delivery records.
+/// Pause and operator holds still apply at dispatch under the new owner.
+async fn unsent_steer(
+    db: &mut SqliteConnection,
+    state: &FlowState030,
+    recipients: &BTreeMap<String, &Activation030>,
+    effect: &FlowEffect030,
+) -> Result<bool> {
+    let FlowEffectKind030::Steer {
+        work,
+        delivery_activation_id,
+        message_json,
+        occurrence: Some(occurrence),
+        sender,
+    } = &effect.kind
+    else {
+        return Ok(false);
+    };
+    let Some(recipient) = recipients.get(&work.start_effect_id) else {
+        return Ok(false);
+    };
+    let Some(delivery) = state
+        .activations
+        .iter()
+        .find(|a| a.id == *delivery_activation_id)
+    else {
+        return Ok(false);
+    };
+    if recipient.id != work.activation_id
+        || recipient.instance_id != work.agent_instance_id
+        || !crate::persistence::flow030::accepts_steer030(state, work)
+        || !state.instances.iter().any(|session| {
+            Some(&session.id) == work.agent_instance_id.as_ref()
+                && Some(&session.agent) == recipient.agent.as_ref()
+                && session.current.as_ref() == Some(&work.activation_id)
+                && !session.discarded
+        })
+        || !state.steer_deliveries.iter().any(|record| {
+            record.effect_id == effect.id
+                && record.work == *work
+                && record.delivery_activation_id == *delivery_activation_id
+                && record.status == "pending"
+                && record.resolved_event_id.is_none()
+                && record.reason.is_none()
+        })
+        || delivery.phase != "steering"
+        || delivery.delivery != "steer"
+        || delivery.selector != recipient.selector
+        || delivery.physical
+        || delivery.start_effect_id.is_some()
+        || delivery.stop_effect_id.is_some()
+        || delivery.result.is_some()
+        || delivery.instance_id != recipient.instance_id
+        || delivery.agent != recipient.agent
+        || delivery.producer != *sender
+        || delivery.message_json.as_deref().unwrap_or("{}") != message_json
+        || !prepared_recipient(db, state, delivery, occurrence).await?
+    {
+        return Ok(false);
+    }
+    let evidence: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM engine_flow030_events
+          WHERE system_id=?1 AND invocation_id=?2 AND
+            (event_json ->> '$.kind.SteerConsumed.effect_id'=?3 OR event_json ->> '$.kind.SteerFailed.effect_id'=?3))
+          OR EXISTS(SELECT 1 FROM engine_flow030_work_admissions
+            WHERE system_id=?1 AND invocation_id=?2 AND (activation_id=?4 OR start_effect_id=?3))",
+    )
+    .bind(&state.identity.system_start_id)
+    .bind(&state.identity.flow_invocation_id)
+    .bind(&effect.id)
+    .bind(delivery_activation_id)
+    .fetch_one(&mut *db)
+    .await?;
+    Ok(!evidence)
 }

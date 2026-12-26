@@ -1,0 +1,25 @@
+{
+  "description": "The report starts immediately. The run stays open until the wait ends.",
+  "document": "0.7.0/cases/quorum-finish.json",
+  "timeline": [
+    {"work": "start", "command": {"exitCode": 0}},
+    {"work": "review", "returns": {"choice": "approve"}},
+    {"running": [{"step": "delay"}, {"step": "report"}]},
+    {"work": "report", "returns": {}},
+    {"runState": "running"},
+    {"elapse": 10}
+  ],
+  "expect": {
+    "run": "succeeded",
+    "starts": {"start": 1, "delay": 1, "review": 1, "report": 1},
+    "joins": [
+      {
+        "join": "vote",
+        "outcome": "reached",
+        "branches": {"review": {"choice": "approve"}}
+      }
+    ],
+    "cancelled": [],
+    "failures": []
+  }
+}

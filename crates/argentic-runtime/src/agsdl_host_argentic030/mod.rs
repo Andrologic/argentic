@@ -1,39 +1,39 @@
 //! The native controller owns admission, result validation and physical joins.
 mod admission;
 mod approval;
+mod cli;
 mod completion;
 mod config;
+mod input;
 pub(crate) use completion::CompletionShell;
+use input::WorkInput;
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "aarch64", target_arch = "x86_64")
 ))]
 pub(crate) mod mcp_stdio;
+mod operator;
 mod port;
 mod prompt;
 pub(crate) mod publication;
 mod review;
 #[cfg(any(test, feature = "dev-support"))]
 pub use review::evaluate_reviews;
+pub(crate) mod run_checkpoint;
 pub(crate) mod session;
 mod tools;
 
+pub use cli::{CliAdapter030, CliConfig030, CliHarness030};
 pub use config::ArgenticConfig030;
 
 use crate::{
-    agsdl_host_content030::Sources030,
-    agsdl_host_work::{captured_work_contract030, CapturedWorkPlan030},
     harness::{
         AgentExecutor030, AgentExecutorContext030, AgentWork030, AttestedWorkPolicy030,
         HarnessAdapter030, HarnessObservation030, PreparedEffectiveAgentWork030, WorkEventSink030,
     },
     host::HostContext,
     permissions::Reviewer,
-    persistence::{
-        failure,
-        flow030::{FlowEffectKind030, FlowPlan030},
-        Result,
-    },
+    persistence::{failure, flow030::FlowPlan030, Result},
 };
 use argentic_harness::{
     policy::{Action, Effect, Zone},
@@ -52,6 +52,11 @@ use tokio_util::sync::CancellationToken;
 
 const ADAPTER: &str = "argentic-chat-completions";
 const VERSION: &str = argentic_harness::VERSION;
+
+/// These adapters share the native registry's policy and skill file checks.
+pub(crate) fn uses_native_tools(harness: &str) -> bool {
+    matches!(harness, "argentic" | "claude-code" | "opencode")
+}
 
 pub struct ArgenticAdapter030(Arc<ArgenticConfig030>);
 
@@ -302,6 +307,10 @@ impl HarnessAdapter030 for ArgenticAdapter030 {
 
     fn adapter_id(&self) -> &str {
         ADAPTER
+    }
+
+    fn session_capabilities(&self) -> Option<crate::harness::SessionCapabilities> {
+        Some(crate::harness::SessionCapabilities::ARGENTIC)
     }
 
     fn module_json(&self) -> &str {
@@ -642,134 +651,53 @@ impl Executor {
         let model: ModelName = agent_model_name
             .parse()
             .map_err(|_| config::invalid_model("model"))?;
-        let (provider, api_key) = self.config.provider(&model, self.http.clone())?;
+        let operator = (self.supports_operator_hold()
+            && argentic_core::uses_040_flow(&work.capture.versions.contract))
+        .then_some(&work.operator);
+        // A review can use the same frozen model as the agent. Its gate
+        // handles holds differently, but its retries affect the same groups.
+        let transport = |name: &str, reviewer| {
+            let http = operator::gated(self.http.clone(), operator, reviewer);
+            if name == agent_model_name && events.retry.enabled() {
+                let retry = events.retry.clone();
+                http.with_retry_observer(move || retry.report())
+            } else {
+                http
+            }
+        };
+        let (provider, api_key) = self
+            .config
+            .provider(&model, transport(agent_model_name, false))?;
         let provider_credential = session::credential::ProviderCredential {
             root: self.host.root(),
             value: api_key.as_deref(),
         };
         let credential = config::screened_credential(api_key.as_deref());
         let protocol = self.config.protocol_label(&model);
-        let mut definition = document["agents"][agent].clone();
+        let definition = document["agents"][agent].clone();
         let mut settings =
             self.config
                 .settings_for_model(&model, &settings(&definition), "harnessSettings")?;
         let stop_cleanup_ms = self.config.stop_cleanup_ms();
         let stop_cleanup = std::time::Duration::from_millis(u64::from(stop_cleanup_ms));
         settings.cap_cancel_grace(stop_cleanup_ms / 2);
-        let FlowEffectKind030::Start {
-            work: reference,
-            step,
-            input_json,
-            message_json,
-            sender,
-            ..
-        } = &work.effect.kind
-        else {
-            return Err(missing("effect"));
-        };
-        let mut declaration: Value = step
-            .as_ref()
-            .map(|address| {
-                let step = plan
-                    .steps
-                    .iter()
-                    .find(|step| &step.address == address)
-                    .ok_or_else(|| missing("step"))?;
-                Ok::<_, crate::persistence::dto::EngineFailure>(argentic_core::durable_json::value(
-                    &step.declaration_json,
-                )?)
-            })
-            .transpose()?
-            .unwrap_or_default();
-        let instance = reference
-            .agent_instance_id
-            .clone()
-            .ok_or_else(|| missing("instance"))?;
-        let continuous = declaration["instance"] != "new";
-        let mut input: Value = argentic_core::durable_json::value(input_json)?;
-        let mut message: Value = message_json
-            .as_deref()
-            .map(argentic_core::durable_json::value)
-            .transpose()?
-            .unwrap_or_default();
-        let mut sources = Sources030::new(
-            &self.host,
-            &work.capture,
-            agent,
-            &work.policy,
-            &cancel,
-            &work.tasks,
-            &work.attempt,
-        )
-        .await?;
-        if let Some(instructions) = definition.get_mut("instructions") {
-            sources
-                .prompt(
-                    instructions,
-                    crate::content::ContentUsage::Instructions,
-                    "/agent/instructions",
-                )
-                .await?;
-        }
-        if let Some(resources) = definition.get_mut("resources") {
-            sources.resources(resources, "/agent/resources").await?;
-        }
-        sources.message(&mut input, "/input").await?;
-        sources.message(&mut message, "/message").await?;
-        sources.message(&mut declaration, "/step").await?;
-        let mission = message
-            .get("prompt")
-            .or_else(|| declaration.get("prompt"))
-            .or_else(|| message.is_null().then(|| input.get("prompt")).flatten());
-        let mission_origin = review::Origin::from_prompt(
+        let WorkInput {
+            definition,
+            instance,
+            continuous,
+            mut sources,
             mission,
-            sender.is_some(),
-            message.get("prompt").is_none() && declaration.get("prompt").is_some(),
-        );
-        let mission = port::mission_text(mission, sender.as_ref())?;
-        let reference = port::reference_text([
-            ("agent", &definition),
-            ("input", &input),
-            ("step", &declaration),
-            ("message", &message),
-        ]);
-        let instructions = definition
-            .get("instructions")
-            .map(port::prompt_text)
-            .transpose()?
-            .unwrap_or_default();
-        let captured_contract = captured_work_contract030(
-            &CapturedWorkPlan030 {
-                system_start_id: &work.capture.identity.system_start_id,
-                source: &work.capture.source,
-                versions: &work.capture.versions,
-                compiled_plan_json: &work.capture.compiled_plan_json,
-            },
-            work.attempt.work(),
-            agent,
-        )?;
-        let submission_required =
-            argentic_core::calculation::work_requires_submission(&captured_contract)
-                .map_err(|error| failure(&error.code, &error.pointer, &error.message))?;
-        let contract: Value = argentic_core::durable_json::value(&captured_contract)?;
+            mission_origin,
+            reference,
+            instructions,
+            submission_required,
+            contract,
+            root,
+            private,
+            writable,
+        } = WorkInput::resolve(&self.host, &work, &plan, definition, &cancel).await?;
         let schema = submission_schema(&definition, &contract);
-        let agent_policy = work
-            .policy
-            .policies()
-            .next()
-            .ok_or_else(|| missing("policy"))?;
-        let workspace = &agent_policy.context().workspace;
-        let root = admitted_root(&work.capture, workspace)?;
-        let private: Value = serde_json::from_str(&work.capture.private_capture_json)?;
-        let captured_tools: Value =
-            serde_json::from_str(required(&private, "callPermissionsJson")?)?;
-        let project = self
-            .host
-            .lock_execution_tools(&work.capture.source.owner.project_id)
-            .await?;
-        let writable = !crate::tool_policy::agsdl_native_read_only(&captured_tools)
-            && !project.tools.read_only;
-        drop(project);
+        let workspace = root.0.clone();
         let policies = self.policies(&work.policy)?;
         let reviewer = work.policy.reviewer();
         let person = self
@@ -796,7 +724,7 @@ impl Executor {
                 .parse()
                 .map_err(|_| config::invalid_model("/reviewerModel"))?;
             let (provider, reviewer_credential) =
-                match self.config.provider(&model, self.http.clone()) {
+                match self.config.provider(&model, transport(name, true)) {
                     Ok((provider, credential)) => (
                         Some(provider),
                         config::screened_credential(credential.as_deref()),
@@ -934,6 +862,7 @@ impl Executor {
         let mut port = port::Port::new(
             events,
             &work,
+            operator.cloned(),
             inbox,
             person,
             sources.clone(),
@@ -943,54 +872,34 @@ impl Executor {
         );
         let context = self.host.clone();
         let work_store = work.operator.work_store();
-        let checkpoint_enabled = continuous && self.host.argentic_session_checkpoints;
+        let checkpoint_session = continuous && self.host.argentic_session_checkpoints;
+        let checkpoint_run = self.host.retain_argentic_run_checkpoints
+            && self.host.harnesses().has_native_argentic()
+            && run_checkpoint::required(&plan);
         let provider_digest = if continuous {
             provider_credential.live_digest()
         } else {
             None
         };
-        // The current admission has already built its own policy and tools.
-        // A checkpoint contributes only conversation to the matching instance.
-        let history = if continuous {
-            let restored = if let Some(resume) = session::SessionResume::from_capture(&private)? {
-                resume
-                    .take_history(
-                        &work_store,
-                        &work.attempt,
-                        &work.capture.source,
-                        &self.resume_consumed,
-                        &provider_credential,
-                    )
-                    .await?
-            } else {
-                None
-            };
-            match restored {
-                Some(messages) => messages,
-                None => session::IdleHistory::take(&self.sessions, &instance, provider_digest)?,
-            }
-        } else {
-            Vec::new()
-        };
+        let source = work.capture.source.clone();
         let work_cancel = cancel.child_token();
         let reapers = work.operator.argentic_reapers();
         #[cfg(test)]
         let cleanup_operator = work.operator.clone();
         let overview_policy =
-            if prompt::path_effect(&policies, Action::Read, workspace, Zone::Workspace)
+            if prompt::path_effect(&policies, Action::Read, &workspace, Zone::Workspace)
                 == Effect::Allow
             {
                 tokio::select! {
                     biased;
                     _ = work_cancel.cancelled() => None,
-                    result = tool_approvals.workspace_policy(&work.capture, workspace) => result?,
+                    result = tool_approvals.workspace_policy(&work.capture, &workspace) => result?,
                 }
             } else {
                 None
             };
         let guidance = json!({"choices":contract["choices"],"instructionsByChoice":contract["instructionsByChoice"],
             "defaultInstructions":contract["defaultInstructions"]});
-        let workspace = workspace.to_path_buf();
         let equipment_cancel = work_cancel.clone();
         #[cfg(all(
             target_os = "linux",
@@ -1119,6 +1028,29 @@ impl Executor {
         let repository_context =
             prompt::repository_context(project.clone(), workspace_overview).map(Message::User);
         let initial_context = 1 + usize::from(repository_context.is_some());
+        // The current admission has already built its own policy and tools.
+        // A checkpoint contributes only conversation to the matching instance.
+        let history = if continuous {
+            let restored = if let Some(resume) = session::SessionResume::from_capture(&private)? {
+                resume
+                    .take_history(
+                        &work_store,
+                        port.attempt(),
+                        &source,
+                        &self.resume_consumed,
+                        &provider_credential,
+                    )
+                    .await?
+            } else {
+                None
+            };
+            match restored {
+                Some(messages) => messages,
+                None => session::IdleHistory::take(&self.sessions, &instance, provider_digest)?,
+            }
+        } else {
+            Vec::new()
+        };
         let mut messages = Vec::with_capacity(history.len() + initial_context + mission_messages);
         messages.push(Message::System(system));
         messages.extend(repository_context);
@@ -1264,11 +1196,24 @@ impl Executor {
             }
         };
         let publication = report.publication_summary();
-        if checkpoint_enabled
-            && cleanup.is_ok()
-            && report.outcome.is_ok()
-            && publication.failed_operations == 0
-        {
+        let checkpointable =
+            cleanup.is_ok() && report.outcome.is_ok() && publication.failed_operations == 0;
+        if checkpointable && checkpoint_run {
+            let staged = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Ok(()),
+                result = run_checkpoint::stage(&work_store, port.attempt(), &self.run_requests) => result,
+            };
+            if let Err(error) = staged {
+                crate::agsdl_host_diagnostics030::report(json!({
+                    "kind": "argentic.runCheckpointUnavailable",
+                    "code": error.code,
+                    "identity": port.attempt().identity(),
+                    "activationId": port.attempt().work().activation_id,
+                }));
+            }
+        }
+        if checkpointable && checkpoint_session {
             let staged = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => Ok(()),

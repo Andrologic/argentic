@@ -37,10 +37,12 @@ use crate::{
 const MAX_IDLE_JSON_BYTES: usize = 64 * 1024 * 1024;
 
 /// Identifies an accepted work from which to restore one continuous session.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ArgenticSessionCheckpoint {
+    /// Run whose retained history is eligible for import.
     pub system_start_id: String,
+    /// Last accepted activation in the continuous instance.
     pub activation_id: String,
 }
 
@@ -95,20 +97,23 @@ impl SessionResume {
         .fetch_optional(pool)
         .await?
         .ok_or_else(unavailable)?;
-        if serde_json::from_str::<Instance030>(&selector)? != self.selector
-            || consumed.swap(true, Ordering::Relaxed)
-        {
+        if serde_json::from_str::<Instance030>(&selector)? != self.selector {
             return Ok(None);
         }
-        load_checkpoint(
+        let history = load_checkpoint(
             pool,
             source,
             &self.checkpoint.system_start_id,
             &self.checkpoint.activation_id,
             Some(provider),
         )
-        .await
-        .map(Some)
+        .await?;
+        // A failed read cannot consume an import and let a later onError
+        // branch silently create an empty conversation for this instance.
+        if consumed.swap(true, Ordering::Relaxed) {
+            return Err(unavailable());
+        }
+        Ok(Some(history))
     }
 }
 
@@ -124,6 +129,8 @@ pub(crate) fn unavailable() -> EngineFailure {
 enum CheckpointUse {
     Inspect,
     Import,
+    /// Host::session already replayed the same activation in this transaction.
+    VerifiedSession,
 }
 
 async fn eligible_checkpoint(
@@ -170,6 +177,8 @@ async fn eligible_checkpoint(
     let capture: StartCapture030 = serde_json::from_str(&capture)?;
     let state: FlowState030 = serde_json::from_str(&state)?;
     if capture.source != *source
+        || capture.identity.system_start_id != system_id
+        || capture.identity != state.identity
         || (state.verdict.is_none() && !interrupted)
         || state.activations.iter().any(|work| work.physical)
         || super::publication::instance_has_intent(db, &capture.identity, &instance).await?
@@ -214,94 +223,121 @@ async fn eligible_checkpoint(
             state.id == instance && !state.discarded && state.selector != Instance030::New
         })
         .ok_or_else(unavailable)?;
+    // A readable transcript alone is not proof of an accepted result. Replay
+    // the source flow and work in this snapshot before import and before use.
+    // An interrupted source can still have an unsettled human clock ticket.
+    if purpose != CheckpointUse::VerifiedSession
+        && !crate::persistence::replay_verify030::restart_history_matches(db, &capture.identity)
+            .await?
+    {
+        return Err(unavailable());
+    }
     Ok((capture, session.agent, session.selector))
 }
 
-/// Transferred only to the new executor for this same run. Startup still has
-/// exclusive ownership and has verified every physical activation is an approval.
-pub(crate) struct RestartCheckpoint {
-    agent: String,
-    instance: String,
-    activation: String,
-    attempt: String,
-    multiple: bool,
-    raw: Vec<u8>,
+/// Only verified terminal work may supply history to the replacement owner.
+/// Keep coordinates until restore so only one uncompressed payload is read
+/// at a time, even when many named instances were active before the wait.
+pub(crate) struct RestartSession<'a> {
+    pub(crate) latest: &'a Activation030,
+    pub(crate) attempt: String,
+    pub(crate) multiple: bool,
 }
 
-pub(crate) async fn restart_checkpoint(
-    db: &mut SqliteConnection,
-    capture: &StartCapture030,
-    latest: &Activation030,
-    attempt: String,
-    multiple: bool,
-) -> Result<RestartCheckpoint> {
-    let id = &capture.identity;
-    // The host checked the whole chain in this transaction. Read just its
-    // final payload, scoped to this invocation, without reloading the flow.
-    let raw = sqlx::query_scalar(
-        "SELECT history FROM engine_argentic_session_checkpoints
-         WHERE system_id=? AND invocation_id=? AND activation_id=? AND instance_id=?
-           AND length(history) BETWEEN 1 AND ? AND substr(history,1,1)=x'7B'",
-    )
-    .bind(&id.system_start_id)
-    .bind(&id.flow_invocation_id)
-    .bind(&latest.id)
-    .bind(&latest.instance_id)
-    .bind(MAX_IDLE_JSON_BYTES as i64)
-    .fetch_optional(db)
-    .await?
-    .ok_or_else(unavailable)?;
-    Ok(RestartCheckpoint {
-        raw,
-        agent: latest.agent.clone().ok_or_else(unavailable)?,
-        instance: latest.instance_id.clone().ok_or_else(unavailable)?,
-        activation: latest.id.clone(),
-        attempt,
-        multiple,
-    })
+pub(crate) struct RestartCheckpoint<'a> {
+    pub(crate) sessions: Vec<RestartSession<'a>>,
+    /// Authoritative for parallel conversations and discarded instances.
+    /// Older serial runs keep their budget in the last conversation payload.
+    pub(crate) run_budget: Option<RunRequestCheckpoint>,
 }
 
-impl RestartCheckpoint {
-    pub(crate) fn restore(
+impl RestartCheckpoint<'_> {
+    pub(crate) async fn restore(
         self,
+        db: &mut SqliteConnection,
         executor: &mut dyn crate::harness::AgentExecutor030,
         capture: &StartCapture030,
     ) -> Result<()> {
-        // A registered adapter can forward this hook to its wrapped native executor.
         let executor = executor
             .as_any_mut()
             .and_then(|executor| executor.downcast_mut::<super::Executor>())
             .ok_or_else(unavailable)?;
         let plan: crate::persistence::flow030::FlowPlan030 =
             serde_json::from_str(&capture.compiled_plan_json)?;
-        let frozen = plan
-            .agents
-            .iter()
-            .find(|entry| entry["agentName"] == self.agent)
+        let ordered = super::run_checkpoint::required(&plan);
+        let limit = executor.run_requests.limit();
+        if ordered {
+            // A discarded instance has no conversation to restore. Its model
+            // and configured allowance still belong to this same execution.
+            for frozen in plan.agents.iter().filter(|a| a["harness"] == "argentic") {
+                executor.verify_evidence(frozen)?;
+            }
+            if let Some(budget) = self.run_budget {
+                executor.run_requests = budget.restore(limit).ok_or_else(unavailable)?;
+            } else if !self.sessions.is_empty() {
+                return Err(unavailable());
+            }
+        } else if self.run_budget.is_some() || self.sessions.len() != 1 {
+            return Err(unavailable());
+        }
+        let id = &capture.identity;
+        for session in self.sessions {
+            let latest = session.latest;
+            let agent = latest.agent.as_ref().ok_or_else(unavailable)?;
+            let instance = latest.instance_id.as_ref().ok_or_else(unavailable)?;
+            let frozen = plan
+                .agents
+                .iter()
+                .find(|entry| entry["agentName"] == *agent)
+                .ok_or_else(unavailable)?;
+            if !ordered {
+                executor.verify_evidence(frozen)?;
+            }
+            let model = super::required(frozen, "modelName")?
+                .parse()
+                .map_err(|_| unavailable())?;
+            let (_, key) = executor.config.provider(&model, executor.http.clone())?;
+            let provider = ProviderCredential {
+                root: executor.host.root(),
+                value: key.as_deref(),
+            };
+            let raw: Vec<u8> = sqlx::query_scalar(
+                "SELECT history FROM engine_argentic_session_checkpoints
+                 WHERE system_id=? AND invocation_id=? AND activation_id=? AND instance_id=?
+                   AND length(history) BETWEEN 1 AND ? AND substr(history,1,1)=x'7B'",
+            )
+            .bind(&id.system_start_id)
+            .bind(&id.flow_invocation_id)
+            .bind(&latest.id)
+            .bind(instance)
+            .bind(MAX_IDLE_JSON_BYTES as i64)
+            .fetch_optional(&mut *db)
+            .await?
             .ok_or_else(unavailable)?;
-        executor.verify_evidence(frozen)?;
-        let model = super::required(frozen, "modelName")?
-            .parse()
-            .map_err(|_| unavailable())?;
-        let (_, key) = executor.config.provider(&model, executor.http.clone())?;
-        let provider = ProviderCredential {
-            root: executor.host.root(),
-            value: key.as_deref(),
-        };
-        let (history, budget) = decode_checkpoint(
-            &self.raw,
-            &capture.identity.system_start_id,
-            &self.activation,
-            Some(&provider),
-            Some(&self),
-        )?;
-        executor.run_requests = budget
-            .and_then(|budget| budget.restore(executor.run_requests.limit()))
-            .ok_or_else(unavailable)?;
-        executor.sessions.lock().unwrap().insert(
-            self.instance,
-            (provider.live_digest(), IdleHistory::sleep(history)),
-        );
+            let (history, budget) = decode_checkpoint(
+                &raw,
+                &id.system_start_id,
+                &latest.id,
+                Some(&provider),
+                &session.attempt,
+                ordered || session.multiple,
+            )?;
+            if !ordered {
+                executor.run_requests = budget
+                    .and_then(|budget| budget.restore(limit))
+                    .ok_or_else(unavailable)?;
+            }
+            let idle = (provider.live_digest(), IdleHistory::sleep(history));
+            if executor
+                .sessions
+                .lock()
+                .unwrap()
+                .insert(instance.clone(), idle)
+                .is_some()
+            {
+                return Err(unavailable());
+            }
+        }
         Ok(())
     }
 }
@@ -321,12 +357,22 @@ pub(crate) async fn prepare_resume(
         CheckpointUse::Import,
     )
     .await?;
+    // Validate the retained transcript before reserving a new Start. The
+    // executor repeats this check with the live provider before transmission.
+    checked_history(
+        &mut tx,
+        &checkpoint.system_start_id,
+        &checkpoint.activation_id,
+        None,
+    )
+    .await?;
     tx.commit().await?;
     let prior: Value = serde_json::from_str(&capture.private_capture_json)?;
     for key in [
         "callScopeJson",
         "callPermissionsJson",
         "nativeCatalogueJson",
+        "hostPolicySha256",
     ] {
         if !current[key].is_string() || prior[key] != current[key] {
             return Err(failure(
@@ -352,6 +398,36 @@ pub(crate) async fn read_checkpoint(
     load_checkpoint(pool, source, system_id, activation_id, None).await
 }
 
+/// Inspect the same snapshot as the run projection. This only confirms an
+/// import candidate. The next Start must still match the catalogue, context
+/// and live provider binding before using any history.
+pub(crate) async fn retained_checkpoint(
+    db: &mut SqliteConnection,
+    source: &EngineSourceRevision,
+    system_id: &str,
+    activation_id: &str,
+) -> Result<bool> {
+    if let Err(error) = eligible_checkpoint(
+        db,
+        source,
+        system_id,
+        activation_id,
+        CheckpointUse::VerifiedSession,
+    )
+    .await
+    {
+        return match error.code.as_str() {
+            "ARGENTIC_SESSION_CHECKPOINT_UNAVAILABLE" => Ok(false),
+            _ => Err(error),
+        };
+    }
+    match checked_history(db, system_id, activation_id, None).await {
+        Ok(_) => Ok(true),
+        Err(error) if error.code == "ARGENTIC_SESSION_CHECKPOINT_UNAVAILABLE" => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 async fn load_checkpoint(
     pool: &SqlitePool,
     source: &EngineSourceRevision,
@@ -372,23 +448,38 @@ async fn load_checkpoint(
         },
     )
     .await?;
-    let raw = checkpoint_bytes(&mut tx, system_id, activation_id).await?;
+    let history = checked_history(&mut tx, system_id, activation_id, provider).await?;
     tx.commit().await?;
-    decode_checkpoint(&raw, system_id, activation_id, provider, None).map(|(history, _)| history)
+    Ok(history)
 }
 
-async fn checkpoint_bytes(
+async fn checked_history(
     db: &mut SqliteConnection,
     system_id: &str,
     activation_id: &str,
-) -> Result<Vec<u8>> {
-    Ok(sqlx::query_scalar(
-        "SELECT history FROM engine_argentic_session_checkpoints WHERE system_id=? AND activation_id=?",
+    provider: Option<&ProviderCredential<'_>>,
+) -> Result<Vec<Message>> {
+    let (raw, attempt, multiple): (Vec<u8>, Option<String>, bool) = sqlx::query_as(
+        "SELECT c.history, h.receipt_json ->> '$.workAttempt.providerAttemptId',
+                EXISTS(SELECT 1 FROM engine_argentic_session_checkpoints p
+                       WHERE p.system_id=c.system_id AND p.invocation_id=c.invocation_id
+                         AND p.instance_id=c.instance_id AND p.activation_id<>c.activation_id)
+         FROM engine_argentic_session_checkpoints c
+         JOIN engine_flow030_work_admissions a USING(system_id,invocation_id,activation_id,owner_epoch)
+         JOIN engine_flow030_handoffs h ON h.system_id=a.system_id AND h.invocation_id=a.invocation_id
+              AND h.effect_id=a.start_effect_id AND h.owner_epoch=a.owner_epoch AND h.generation=a.generation
+         WHERE c.system_id=? AND c.activation_id=?",
     )
     .bind(system_id)
     .bind(activation_id)
-    .fetch_one(db)
-    .await?)
+    .fetch_optional(db)
+    .await?
+    .ok_or_else(unavailable)?;
+    let attempt = attempt
+        .filter(|id| !id.is_empty())
+        .ok_or_else(unavailable)?;
+    decode_checkpoint(&raw, system_id, activation_id, provider, &attempt, multiple)
+        .map(|(history, _)| history)
 }
 
 fn decode_checkpoint(
@@ -396,7 +487,8 @@ fn decode_checkpoint(
     system_id: &str,
     activation_id: &str,
     provider: Option<&ProviderCredential<'_>>,
-    restart: Option<&RestartCheckpoint>,
+    attempt: &str,
+    multiple: bool,
 ) -> Result<(Vec<Message>, Option<RunRequestCheckpoint>)> {
     let raw = std::str::from_utf8(raw).map_err(|_| unavailable())?;
     let (messages, budget, digest) = if raw.starts_with('[') {
@@ -422,11 +514,11 @@ fn decode_checkpoint(
     {
         return Err(unavailable());
     }
-    if let Some(restart) = restart {
+    if !raw.starts_with('[') {
         match digest {
-            Some(stored) if stored == restart_digest(&restart.attempt, &budget, &history)? => (),
+            Some(stored) if stored == restart_digest(attempt, &budget, &history)? => (),
             // Older single-work runs already supported restart with a budget.
-            None if !restart.multiple => (),
+            None if !multiple => (),
             _ => return Err(unavailable()),
         }
     }

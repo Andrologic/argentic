@@ -395,6 +395,8 @@ pub(crate) fn finish(
                 })
             } else if step.get("type").eq_str("approval") {
                 Some("approval")
+            } else if step.get("type").eq_str("wait") {
+                Some("wait")
             } else {
                 None
             };
@@ -467,16 +469,18 @@ pub(crate) fn finish(
                             })
                     })
             });
+        let contract = exact::text(document.get("contract"), "/contract")?;
         let versions = o([
             ("snapshot", s("2")),
-            (
-                "contract",
-                s(exact::text(document.get("contract"), "/contract")?),
-            ),
+            ("contract", s(contract)),
             ("compiler", s(COMPILER)),
             (
                 "runtime",
-                s(if graph.has_shared_stop() {
+                s(if matches!(graph.entry, Value::Null) {
+                    crate::flow::GRAPHLESS_STOP_RUNTIME
+                } else if contract == crate::AGSDL_070 && document.contains_key("content") {
+                    crate::flow::ENTRY_CONTENT_RUNTIME
+                } else if graph.has_shared_stop() {
                     crate::argentic_core::flow::SHARED_STOP_RUNTIME
                 } else {
                     RUNTIME

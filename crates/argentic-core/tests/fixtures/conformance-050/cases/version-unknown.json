@@ -1,0 +1,11 @@
+{
+  "id": "version-unknown",
+  "contract": "agsdl-0.5.0",
+  "agents": {
+    "one": {
+      "harness": "example",
+      "permissions": "read-only",
+      "harnessVersion": "banana"
+    }
+  }
+}

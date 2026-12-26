@@ -30,7 +30,7 @@ proptest! {
     fn validator_and_compiler_agree_on_approval_routes(
         count in 1_usize..12,
         dangling in any::<bool>(),
-        contract in prop::sample::select(vec!["agsdl-0.3.0", "agsdl-0.4.0", "agsdl-0.5.0"]),
+        contract in prop::sample::select(vec!["agsdl-0.3.0", "agsdl-0.4.0", "agsdl-0.5.0", "agsdl-0.7.0"]),
     ) {
         let steps = (0..count).map(|i| {
             let next = if i + 1 < count {

@@ -1,7 +1,7 @@
 //! Private SQL-only evidence for path failures. Never accepts helper/IPC events.
 use super::*;
 use crate::persistence::{
-    flow030::{reduce, Activation030, Failure030, FlowIdentity030},
+    flow030::{reduce, reduce_at, Activation030, Failure030, FlowIdentity030},
     flow_store030,
 };
 
@@ -133,7 +133,7 @@ pub(super) async fn verify_preparation_origin_tx(
                 && delivery.status == status
                 && delivery.resolved_event_id.as_deref() == Some(event_id)
                 && delivery.reason.as_deref() == Some(code)
-                && event_id == format!("steer030:resolved:{}", sha(effect_id.as_bytes())),
+                && event_id == flow_store030::steer_event_id(effect_id, true),
         )?;
         let row = sqlx::query("SELECT effect_json,settlement_json FROM engine_flow030_outbox WHERE system_id=? AND invocation_id=? AND effect_id=? AND owner_epoch=? AND status='settled'")
             .bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(effect_id).bind(&owner.owner_epoch)
@@ -327,6 +327,11 @@ fn journal_event(raw: &str) -> Verified<FlowEvent030> {
             native_receipt_id: field(x, "native_receipt_id")?,
             result,
         }
+    } else if let Some(x) = kind.get("Wake") {
+        FlowEventKind030::Wake {
+            activation_id: field(x, "activation_id")?,
+            now_ms: field(x, "now_ms")?,
+        }
     } else if let Some(x) = kind.get("WorkResult") {
         let r = &x["result"];
         let result = if let Some(f) = r.get("Failed") {
@@ -409,7 +414,11 @@ pub(super) async fn verify_reduced_failure_tx(
             row.try_get::<&str, _>("event_id")? == event.event_id
                 && flow_store030::retained_event_matches(record, raw, &receipt)?,
         )?;
-        let transition = reduce(&plan, &state, &event).map_err(|_| StoreError030::Authority)?;
+        let transition = match receipt.wait_started_at_ms {
+            Some(at) => reduce_at(&plan, &state, &event, at),
+            None => reduce(&plan, &state, &event),
+        }
+        .map_err(|_| StoreError030::Authority)?;
         require(transition.receipt == receipt)?;
         found += transition.effects.iter().filter(|e| *e == failure).count();
         state = transition.state;

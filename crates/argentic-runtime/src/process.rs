@@ -730,7 +730,13 @@ impl ContainedBackgroundProcess {
             descendants.retain(|pid| Some(*pid) != self.process_group_id);
             wait_for_processes_exit(&descendants, deadline).await?;
         }
-        match tokio::time::timeout_at(deadline, self.child.wait()).await {
+        let waited = tokio::time::timeout_at(deadline, self.child.wait()).await;
+        // The timer can wake before Tokio reports a ready pidfd. Check the
+        // kernel once without extending the deadline. A collected status must
+        // still pass every reaper, command and descendant check below.
+        #[cfg(target_os = "linux")]
+        let waited = waited.or_else(|elapsed| self.child.try_wait().transpose().ok_or(elapsed));
+        match waited {
             Ok(status) => {
                 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
                 if let Some(error) = inspection_error {
@@ -3777,6 +3783,35 @@ mod tests {
         use std::os::unix::process::ExitStatusExt;
         assert_eq!(status.signal(), Some(libc::SIGKILL));
         assert!(process.child.wait().await.unwrap().success());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn contained_stop_collects_an_exited_reaper_when_the_timer_wakes_first() {
+        use std::{os::unix::process::ExitStatusExt, task::Poll, time::Duration};
+
+        let mut command = super::background_contained_tokio_command("/bin/sleep");
+        command.arg("60");
+        let mut process = super::ContainedBackgroundProcess::spawn(command).unwrap();
+        let reaper = super::LinuxPidFd::open(process.id().unwrap()).unwrap();
+
+        let mut closing = std::pin::pin!(process.terminate_with_grace(Duration::from_secs(1)));
+        let status = match futures::poll!(closing.as_mut()) {
+            Poll::Ready(result) => result,
+            Poll::Pending => {
+                tokio::time::advance(Duration::from_secs(2)).await;
+                // Let the kernel finish the reaper without giving the reactor
+                // another turn to report its pidfd before the timeout poll.
+                let limit = std::time::Instant::now() + Duration::from_secs(5);
+                while !reaper.exited().unwrap() {
+                    assert!(std::time::Instant::now() < limit, "reaper did not exit");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                closing.await
+            }
+        }
+        .unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
     }
 
     #[cfg(target_os = "linux")]

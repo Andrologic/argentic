@@ -5,6 +5,33 @@ use crate::engine::runtime::clock::{HostClockCompletion030, HostClockJob030, Hos
 use tokio::io::AsyncWriteExt;
 
 #[tokio::test]
+async fn clock_progress_only_invalidates_the_decision_inventory_on_change() {
+    let f = fixture("agent", None, Some(10)).await;
+    let work = f.broker.admit_agent(&f.host, &f.attempt).await.unwrap();
+    pump(&f).await;
+    f.broker
+        .open(&f.host, &work, "ask", json!({"title":"Act"}))
+        .await
+        .unwrap();
+    pump(&f).await;
+    let revision = || async {
+        sqlx::query_scalar::<_, i64>("SELECT revision FROM engine_human_observation")
+            .fetch_one(&f.broker.pool)
+            .await
+            .unwrap()
+    };
+    let before = revision().await;
+    f.clock.at(9);
+    f.broker.tick(&f.host).await.unwrap();
+    pump(&f).await;
+    assert_eq!(revision().await, before);
+    f.clock.at(10);
+    f.broker.tick(&f.host).await.unwrap();
+    assert_eq!(pump(&f).await["pendingResolutions"][0]["expired"], true);
+    assert!(revision().await > before);
+}
+
+#[tokio::test]
 async fn compact_clock_checkpoint_survives_cancellation_before_commit_and_after_commit() {
     let mut f = fixture("agent", None, Some(10)).await;
     let broker = Arc::get_mut(&mut f.broker).unwrap();
@@ -480,6 +507,41 @@ async fn native_approval_arbitrary_choice_comment_and_timeout_late_answer() {
         .unwrap()
         .approval_output()
         .is_err());
+}
+
+#[tokio::test]
+async fn answering_an_action_rechecks_its_authored_deadline_before_reserving() {
+    let f = fixture("agent", None, Some(60_000)).await;
+    let work = f.broker.admit_agent(&f.host, &f.attempt).await.unwrap();
+    pump(&f).await;
+    let request = f
+        .broker
+        .open(&f.host, &work, "ask", json!({"title":"Act"}))
+        .await
+        .unwrap();
+    pump(&f).await;
+    let set_limit = async |limit: &str| {
+        sqlx::query("UPDATE engine_flow030_human_requests SET deadline_json=json_set(deadline_json,'$.timeoutMs',?) WHERE request_id=?")
+            .bind(limit).bind(&request).execute(&f.broker.pool).await.unwrap();
+    };
+    let submit = || {
+        f.broker.submit(
+            &f.host,
+            submission(&f, &request, "0", yes()),
+            HumanOrigin030::Person,
+        )
+    };
+    set_limit("500").await;
+    assert_eq!(submit().await.unwrap_err().code, "CORRELATION");
+    let retained: i64 = sqlx::query_scalar("SELECT count(*) FROM engine_flow030_human_submissions")
+        .fetch_one(&f.broker.pool)
+        .await
+        .unwrap();
+    assert_eq!(retained, 0);
+    set_limit("60000").await;
+    submit().await.unwrap();
+    pump(&f).await;
+    assert!(f.broker.resolution_ready(&request).await.unwrap());
 }
 
 #[tokio::test]
@@ -1941,6 +2003,12 @@ async fn agent_question_with_reserved_but_unsent_answer_needs_withdrawal_proof()
         )
     };
     assert!(replay().await.is_err());
+    let last_change = || async {
+        sqlx::query_as::<_, (i64,String)>(
+            "SELECT sequence,kind FROM engine_run_changes WHERE system_id=? ORDER BY sequence DESC LIMIT 1",
+        ).bind(&id.system_start_id).fetch_one(&f.broker.pool).await.unwrap()
+    };
+    let (before, _) = last_change().await;
     let (withdrawn, ()) = tokio::join!(
         f.broker
             .withdraw_request(&f.host, &work, &ticket.id, "question"),
@@ -1954,6 +2022,9 @@ async fn agent_question_with_reserved_but_unsent_answer_needs_withdrawal_proof()
         }
     );
     withdrawn.unwrap();
+    let (after, kind) = last_change().await;
+    assert!(after > before);
+    assert_eq!(kind, "humanChanged");
     // A second cleanup after the first commit must not need a new clock job.
     tokio::time::timeout(
         std::time::Duration::from_secs(2),
@@ -1963,6 +2034,7 @@ async fn agent_question_with_reserved_but_unsent_answer_needs_withdrawal_proof()
     .await
     .unwrap()
     .unwrap();
+    assert_eq!(last_change().await.0, after);
     let result = replay().await;
     assert!(result.is_ok(), "{result:?}");
     assert!(f.broker.take_resolution(&f.host, &ticket.id).await.is_err());

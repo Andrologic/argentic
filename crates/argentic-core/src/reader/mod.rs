@@ -17,8 +17,9 @@ use super::{
         scan::{parse_shared, parse_v030},
         stringify, Value,
     },
+    schema::Profile,
     validate::{
-        check_module_with_budget, validate_document_with_budget, Internal, ModuleError, ModuleMap,
+        check_module_with_budget, validate_with_profile, Internal, ModuleError, ModuleMap,
         ReadError, Report,
     },
 };
@@ -49,6 +50,7 @@ pub(crate) const PINNED_MODULES: [(&str, &str); 5] = [
 // Installation metadata lives outside the AgSDL module schema. Only bundled
 // executable probes can run, never commands from a project module.
 pub(crate) const BUNDLED_VERSION_PROBES: &[(&str, &str, &str)] = &[
+    ("claude-code", "claude", "--version"),
     ("opencode", "opencode", "--version"),
     ("pi", "pi", "--version"),
 ];
@@ -183,13 +185,14 @@ fn parse_report(message: String) -> Report {
 /// `read(bytes, options)`.
 #[cfg(test)]
 pub(crate) fn read(bytes: &[u8], modules: Modules<'_>) -> Result<Report, ReadError> {
-    read_budgeted(bytes, modules, &SourceBudget::default())
+    read_budgeted(bytes, modules, &SourceBudget::default(), Profile::Argentic)
 }
 
 fn read_budgeted(
     bytes: &[u8],
     modules: Modules<'_>,
     budget: &SourceBudget,
+    profile: Profile,
 ) -> Result<Report, ReadError> {
     if let Err(error) = budget.json_input(bytes, "") {
         let mut report = Report::new();
@@ -208,10 +211,11 @@ fn read_budgeted(
             &detached
         }
     };
-    Ok(validate_document_with_budget(
+    Ok(validate_with_profile(
         &parsed.tree,
         registry,
         budget,
+        profile,
     )?)
 }
 
@@ -307,7 +311,8 @@ pub fn parse_source_json(
 /// Validate an assembled source and return its first error. A resource-limit
 /// refusal takes precedence so hosts can distinguish it from content errors.
 pub fn validate_source(bytes: &[u8], budget: &SourceBudget) -> Result<(), Failure> {
-    let report = read_budgeted(bytes, Modules::Pinned, budget).map_err(read_failure)?;
+    let report =
+        read_budgeted(bytes, Modules::Pinned, budget, Profile::Argentic).map_err(read_failure)?;
     let diagnostic = report
         .diagnostics
         .iter()
@@ -357,6 +362,18 @@ pub fn validate_document_json(bytes: &[u8], modules: Option<&[&[u8]]>) -> Result
     validate_document_json_with_budget(bytes, modules, &SourceBudget::default())
 }
 
+/// Validate without Argentic's private AgSDL 0.5.0 `mcp.requestSecret`
+/// extension. All other rules and module selection match [`validate_document_json`].
+pub fn validate_portable_document_json(
+    bytes: &[u8],
+    modules: Option<&[&[u8]]>,
+) -> Result<String, Failure> {
+    let modules = modules.map_or(Modules::Pinned, Modules::Encoded);
+    let budget = SourceBudget::default();
+    let report = read_budgeted(bytes, modules, &budget, Profile::Portable).map_err(read_failure)?;
+    report.to_json_with_budget(&budget)
+}
+
 /// Validate and encode a report using the supplied operation budget.
 pub fn validate_document_json_with_budget(
     bytes: &[u8],
@@ -364,7 +381,7 @@ pub fn validate_document_json_with_budget(
     budget: &SourceBudget,
 ) -> Result<String, Failure> {
     let modules = modules.map_or(Modules::Pinned, Modules::Encoded);
-    let report = read_budgeted(bytes, modules, budget).map_err(read_failure)?;
+    let report = read_budgeted(bytes, modules, budget, Profile::Argentic).map_err(read_failure)?;
     report.to_json_with_budget(budget)
 }
 

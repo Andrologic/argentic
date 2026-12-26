@@ -8,7 +8,7 @@ use crate::persistence::{
     dto::{EngineOwner, EngineStopRequest},
     flow030::{
         FlowEffect030, FlowEffectKind030, FlowEvent030, FlowEventKind030, FlowPlan030,
-        PhysicalEvidence030, WorkRef030,
+        FlowState030, PhysicalEvidence030, WorkRef030,
     },
     flow_store030::{self, Apply030},
     start030::StartCapture030,
@@ -17,6 +17,10 @@ use crate::persistence::{
 use serde_json::{json, Value};
 use sqlx::{sqlite::SqliteRow, Connection, Row, SqliteConnection, SqlitePool};
 use std::sync::Arc;
+
+#[cfg(test)]
+#[path = "legacy_empty_tests.rs"]
+mod legacy_empty_tests;
 
 // The same lifecycle rule protects pending Stops from interruption and
 // selects the runs whose cleanup can be recovered.
@@ -76,6 +80,37 @@ pub(super) async fn mark_interrupted_tx(
     mark_interrupted_except_tx(db, generation, system, None).await
 }
 
+// A legacy Stop before the first graphless delivery emitted no RunEnded.
+// The same absence of work must hold when fencing, recovering and retrying it.
+const EMPTY_GRAPHLESS_RUN: &str = "json_type(r.plan_json,'$.entry') IS 'null'
+    AND json_extract(r.state_json,'$.entered') IS 0
+    AND json_array_length(r.state_json,'$.activations') IS 0
+    AND NOT EXISTS(SELECT 1 FROM engine_flow030_outbox e
+        WHERE e.system_id=r.system_id AND e.invocation_id=r.invocation_id)";
+
+pub(super) async fn interrupted_before_delivery(
+    db: &mut SqliteConnection,
+    state: &FlowState030,
+) -> Result<bool> {
+    if !state.stopping || state.entered || !state.activations.is_empty() || state.verdict.is_some()
+    {
+        return Ok(false);
+    }
+    // An interruption alone is not proof of physical termination. An alias
+    // also needs the original durable Stop for this exact invocation.
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT EXISTS(SELECT 1 FROM engine_flow030_runs r
+         JOIN engine_flow030_interruptions i USING(system_id)
+         JOIN engine_flow030_system_stop_requests s USING(system_id,invocation_id)
+         WHERE r.system_id=? AND r.invocation_id=? AND s.event_id IS NOT NULL
+         AND {EMPTY_GRAPHLESS_RUN})"
+    )))
+    .bind(&state.identity.system_start_id)
+    .bind(&state.identity.flow_invocation_id)
+    .fetch_one(db)
+    .await?)
+}
+
 async fn mark_interrupted_except_tx(
     db: &mut SqliteConnection,
     generation: Option<&str>,
@@ -83,7 +118,7 @@ async fn mark_interrupted_except_tx(
     adopted_generation: Option<&str>,
 ) -> Result<()> {
     crate::engine::mcp_private::interrupt_cards(db, generation, system, adopted_generation).await?;
-    let interrupted = sqlx::query_scalar::<_, String>(
+    let interrupted = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(format!(
         "INSERT OR IGNORE INTO engine_flow030_interruptions(system_id)
          SELECT o.system_id FROM engine_flow030_owners o
          JOIN engine_flow030_runs r USING(system_id,invocation_id)
@@ -92,11 +127,20 @@ async fn mark_interrupted_except_tx(
          AND json_extract(r.state_json,'$.verdict') IS NULL
          AND NOT (json_extract(r.plan_json,'$.versions.contract') IN (SELECT value FROM json_each(?))
              AND json_extract(r.state_json,'$.stopping')
+             AND NOT ({EMPTY_GRAPHLESS_RUN})
              AND EXISTS(SELECT 1 FROM engine_flow030_system_stop_requests s
                  WHERE s.system_id=r.system_id AND s.invocation_id=r.invocation_id AND s.event_id IS NOT NULL))
          RETURNING system_id"
-    ).bind(generation).bind(generation).bind(system).bind(system).bind(adopted_generation).bind(adopted_generation)
-        .bind(flow040_contracts_json()?).fetch_all(&mut *db).await?;
+    )))
+    .bind(generation)
+    .bind(generation)
+    .bind(system)
+    .bind(system)
+    .bind(adopted_generation)
+    .bind(adopted_generation)
+    .bind(flow040_contracts_json()?)
+    .fetch_all(&mut *db)
+    .await?;
     if !interrupted.is_empty() {
         sqlx::query(crate::sqlite::INTERRUPTION_CLOCK_SCHEMA)
             .execute(&mut *db)
@@ -315,12 +359,20 @@ async fn recover_candidate_locked(
     if request.system_start_id != system_id {
         return Err(refused());
     }
-    let mut db = pool.acquire().await?;
-    stored_system_stop(&mut db, &control, &request)
+    let mut tx = pool.begin().await?;
+    stored_system_stop(&mut tx, &control, &request)
         .await?
         .ok_or_else(refused)?;
-    drop(db);
-    let state = control.read_state(pool).await?;
+    let state = flow_store030::read_state_tx(&mut tx, control.as_ref(), &control.identity)
+        .await
+        .map_err(store_error)?;
+    let retired = interrupted_before_delivery(&mut tx, &state).await?;
+    tx.commit().await?;
+    if retired {
+        // Keep the receipt readable without granting new Stop aliases to a
+        // revoked owner that has no cleanup left to perform.
+        return Ok(());
+    }
     host.flow030()
         .controls
         .lock()

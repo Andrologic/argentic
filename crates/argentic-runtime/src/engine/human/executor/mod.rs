@@ -27,6 +27,7 @@ impl HostExecutor030 for HumanExecutor030 {
         app: HostState,
         inspection: NativeDispatchInspection030,
         effect: FlowEffect030,
+        capacity: flow::DispatchCapacity030,
         _cancel: CancellationToken,
     ) -> BoxFuture<'static, Result<Option<crate::engine::calls::executor::StartedCall030>>> {
         let (pool, tasks) = (self.pool.clone(), self.tasks.clone());
@@ -34,14 +35,26 @@ impl HostExecutor030 for HumanExecutor030 {
             let host = app.clone();
             #[cfg(test)]
             host.flow030().operator_test_yield("approval.claim").await;
-            let claim =
-                flow::claim_expected(host.flow030(), &host, &pool, &effect.identity, &effect.id)
+            let stale = || failure("STALE_REFERENCE", "approval", "Approval start changed");
+            let request_id = if inspection.capture.versions.contract == argentic_core::AGSDL_070 {
+                flow::handoff_approval(&host, &pool, &tasks, &effect, &capacity)
                     .await?
-                    .ok_or_else(|| {
-                        failure("STALE_REFERENCE", "approval", "Approval start changed")
-                    })?;
-            let request_id = claim.request_id();
-            claim.handoff_host(&tasks, std::future::pending()).await?;
+                    .ok_or_else(stale)?
+            } else {
+                let claim = flow::claim_expected_with_start_capacity(
+                    host.flow030(),
+                    &host,
+                    &pool,
+                    &effect.identity,
+                    &effect.id,
+                    &capacity,
+                )
+                .await?
+                .ok_or_else(stale)?;
+                let request = claim.request_id();
+                claim.handoff_host(&tasks, std::future::pending()).await?;
+                request
+            };
             let admission = async {
                 let broker = host
                     .flow030()
@@ -109,12 +122,15 @@ impl RuntimeClock030 for HumanClockRuntime030 {
                 let _operation = broker.operation.lock().await;
                 // Timers are wake hints. Journal only actual deadlines.
                 broker.observe_deadlines(&host).await?;
-                for request in broker.pending_resolutions().await? {
+                for (request, kind) in broker.pending_resolutions().await? {
                     // Protocol questions are consumed by their native transport.
-                    if broker.request_kind(&request).await? != "approval" {
+                    if kind != "approval" {
                         continue;
                     }
-                    let decision = broker.take_resolution(&host, &request).await?;
+                    let Some(decision) = broker.take_pending_resolution(&host, &request).await?
+                    else {
+                        continue;
+                    };
                     broker
                         .finish_approval(&host, &self.tasks, &decision)
                         .await?;

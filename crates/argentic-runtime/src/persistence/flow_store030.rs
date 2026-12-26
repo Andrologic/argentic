@@ -1,9 +1,9 @@
 //! Durable reducer boundary. Only the native host may construct events or implement
 //! authority checks. Every entry point requires an existing BEGIN IMMEDIATE transaction.
 use super::flow030::{
-    reduce_owned_detached, EventRecord030, FlowEffect030, FlowEffectKind030, FlowEvent030,
-    FlowEventKind030, FlowIdentity030, FlowInputError030, FlowPlan030, FlowReceipt030,
-    FlowState030,
+    number, reduce_owned_detached, reduce_owned_detached_at, EventRecord030, FlowEffect030,
+    FlowEffectKind030, FlowEvent030, FlowEventKind030, FlowIdentity030, FlowInputError030,
+    FlowPlan030, FlowReceipt030, FlowState030,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -39,6 +39,12 @@ impl From<serde_json::Error> for StoreError030 {
 /// read their authoritative rows on `db`, in the caller's immediate transaction.
 /// `effect` verifies receipt, full occurrence, recipient, digest and provenance.
 pub trait Authority030 {
+    /// Only native event writers can admit a new durable wait. Stop and
+    /// cleanup authorities can still finish a run without a working clock.
+    fn wait_wall_time_ms(&self) -> Option<u64> {
+        None
+    }
+
     fn owner<'a>(
         &'a self,
         db: &'a mut SqliteConnection,
@@ -125,21 +131,6 @@ pub(crate) async fn hydrate_event_records(
     db: &mut SqliteConnection,
     state: &mut FlowState030,
 ) -> StoreResult<()> {
-    hydrate_records(db, state, false).await
-}
-
-pub(crate) async fn hydrate_steer_consumptions(
-    db: &mut SqliteConnection,
-    state: &mut FlowState030,
-) -> StoreResult<()> {
-    hydrate_records(db, state, true).await
-}
-
-async fn hydrate_records(
-    db: &mut SqliteConnection,
-    state: &mut FlowState030,
-    steer_only: bool,
-) -> StoreResult<()> {
     if !state.events.is_empty() || !crate::sqlite::has_flow_event_records(db).await? {
         return Ok(());
     }
@@ -147,12 +138,10 @@ async fn hydrate_records(
     let rows = sqlx::query(
         "SELECT r.event_id,e.event_json,r.event_sha256,r.receipt_json,e.receipt_json AS journal_receipt
          FROM engine_flow030_event_records_v1 r JOIN engine_flow030_events e
-         USING(system_id,invocation_id,event_id) WHERE system_id=? AND invocation_id=?
-         AND (NOT ? OR json_type(e.event_json, '$.kind.SteerConsumed')='object')",
+         USING(system_id,invocation_id,event_id) WHERE system_id=? AND invocation_id=?",
     )
     .bind(&id.system_start_id)
     .bind(&id.flow_invocation_id)
-    .bind(steer_only)
     .fetch_all(db)
     .await?;
     for row in rows {
@@ -160,6 +149,127 @@ async fn hydrate_records(
         state.events.insert(row.try_get("event_id")?, record);
     }
     Ok(())
+}
+
+pub(crate) fn steer_event_id(effect: &str, current: bool) -> String {
+    format!(
+        "steer030:{}:{:x}",
+        if current { "resolved" } else { "consumed" },
+        Sha256::digest(effect.as_bytes())
+    )
+}
+
+pub(crate) enum SteerResolution<'a> {
+    Consumed,
+    Refused(&'a str),
+}
+
+/// A late receipt does not change the reducer's original withdrawal.
+/// Bind every displayed confirmation or failure to that precise offer.
+pub(crate) fn steer_resolution<'a>(
+    delivery: &super::flow030::SteerRecord030,
+    kind: &'a Value,
+) -> StoreResult<SteerResolution<'a>> {
+    let mut expected = json!({
+        "effect_id":delivery.effect_id, "work":delivery.work,
+        "delivery_activation_id":delivery.delivery_activation_id,
+    });
+    if kind == &json!({"SteerConsumed":expected}) {
+        return Ok(SteerResolution::Consumed);
+    }
+    let code = kind["SteerFailed"]["code"]
+        .as_str()
+        .ok_or(StoreError030::Conflict)?;
+    expected["code"] = json!(code);
+    if !matches!(
+        code,
+        "not-received" | "STEER_UNCERTAIN" | "CONTENT_UNAVAILABLE" | "HARNESS_REFUSED"
+    ) || kind != &json!({"SteerFailed":expected})
+    {
+        return Err(StoreError030::Conflict);
+    }
+    Ok(SteerResolution::Refused(code))
+}
+
+/// Only withdrawn steers can have a late receipt outside their settlement.
+/// Check the journal even when the reducer's copy is still inline. Keep a
+/// detached state empty during every lookup so later keys remain accessible.
+pub(crate) async fn hydrate_steer_resolutions(
+    db: &mut SqliteConnection,
+    state: &mut FlowState030,
+) -> StoreResult<()> {
+    let mut late = BTreeMap::new();
+    for delivery in state
+        .steer_deliveries
+        .iter()
+        .filter(|d| d.status == "withdrawn")
+    {
+        let key = steer_event_id(&delivery.effect_id, true);
+        if let Some((record, _)) = accepted_record_tx(db, state, &key).await? {
+            if state.events.is_empty() {
+                late.insert(key, record);
+            }
+        }
+    }
+    state.events.extend(late);
+    Ok(())
+}
+
+/// Read a committed event together with its independent reducer record.
+/// A missing journal entry alone cannot establish that the key is unused.
+pub(crate) async fn accepted_event_tx(
+    db: &mut SqliteConnection,
+    state: &FlowState030,
+    event: &str,
+) -> StoreResult<Option<(FlowReceipt030, Value)>> {
+    Ok(accepted_record_tx(db, state, event)
+        .await?
+        .map(|(record, body)| (record.receipt, body)))
+}
+
+pub(crate) async fn accepted_record_tx(
+    db: &mut SqliteConnection,
+    state: &FlowState030,
+    event: &str,
+) -> StoreResult<Option<(EventRecord030, Value)>> {
+    let id = &state.identity;
+    let journal: Option<(String, String, bool)> = sqlx::query_as(
+        "SELECT event_json,receipt_json,json_valid(event_json) AND json_valid(receipt_json)
+         FROM engine_flow030_events
+         WHERE system_id=? AND invocation_id=? AND event_id=? AND receipt_json IS NOT NULL",
+    )
+    .bind(&id.system_start_id)
+    .bind(&id.flow_invocation_id)
+    .bind(event)
+    .fetch_optional(&mut *db)
+    .await?;
+    // Both columns have a json_valid constraint. Distinguish unreadable
+    // storage from conflicting evidence before checking the detached digest.
+    // Recovery may fence a conflicting run but must leave a failed read retryable.
+    if matches!(journal, Some((_, _, false))) {
+        return Err(sqlx::Error::Decode("Unreadable committed flow event".into()).into());
+    }
+    let (raw, receipt, record) = match (journal, event_record_tx(db, state, event).await?) {
+        (None, None) => return Ok(None),
+        (Some((raw, receipt, true)), Some(record)) => (raw, receipt, record),
+        _ => return Err(StoreError030::Conflict),
+    };
+    let receipt: FlowReceipt030 = serde_json::from_str(&receipt)?;
+    let body = argentic_core::durable_json::value(&raw)?;
+    let expected = body["expectedRevision"]
+        .as_str()
+        .filter(|r| number::canonical(r))
+        .ok_or(StoreError030::Conflict)?;
+    if !retained_event_matches(&record, &raw, &receipt)?
+        || body["identity"] != json!(id)
+        || body["eventId"] != event
+        || receipt.event_id != event
+        || number::increment(expected) != receipt.revision
+        || number::cmp(&receipt.revision, &state.revision).is_gt()
+    {
+        return Err(StoreError030::Conflict);
+    }
+    Ok(Some((record, body)))
 }
 
 pub(crate) async fn event_record_tx(
@@ -191,9 +301,17 @@ pub(crate) async fn event_record_tx(
 fn verified_delta(row: &SqliteRow) -> StoreResult<EventRecord030> {
     let raw: String = row.try_get("event_json")?;
     let receipt: &str = row.try_get("receipt_json")?;
-    if event_digest(&raw) != row.try_get::<&str, _>("event_sha256")?
-        || Some(receipt) != row.try_get::<Option<&str>, _>("journal_receipt")?
-    {
+    let journal = row.try_get::<Option<&str>, _>("journal_receipt")?;
+    if event_digest(&raw) != row.try_get::<&str, _>("event_sha256")? || Some(receipt) != journal {
+        // Check syntax only on a mismatch. A broken storage constraint
+        // on either copy must not look like two readable conflicting proofs.
+        for value in [Some(raw.as_str()), Some(receipt), journal]
+            .into_iter()
+            .flatten()
+        {
+            serde_json::from_str::<serde::de::IgnoredAny>(value)
+                .map_err(|error| sqlx::Error::Decode(error.into()))?;
+        }
         return Err(StoreError030::Conflict);
     }
     Ok(EventRecord030 {
@@ -276,13 +394,17 @@ pub(crate) async fn verify_input_readback_tx(
     raw: &str,
     receipt: &FlowReceipt030,
 ) -> StoreResult<()> {
-    if let Some(expected) = input_event_fingerprint(event, raw) {
+    // Replayed Starts also bind short entries to the reducer's independent
+    // record so replacing both journal copies cannot substitute a receipt.
+    if matches!(event.kind, FlowEventKind030::Enter { .. })
+        || (raw.len() >= INPUT_EVENT_FINGERPRINT_MIN_BYTES
+            && matches!(event.kind, FlowEventKind030::Deliver { .. }))
+    {
         let (state, _) = load(db, &event.identity, false).await?;
         let record = event_record_tx(db, &state, &event.event_id)
             .await?
             .ok_or(StoreError030::Missing)?;
-        if record.receipt != *receipt || (record.event_json != raw && record.event_json != expected)
-        {
+        if !retained_event_matches(&record, raw, receipt)? {
             return Err(StoreError030::Conflict);
         }
     }
@@ -398,7 +520,14 @@ pub(crate) async fn apply_tx<A: Authority030>(
         return Err(StoreError030::Authority);
     }
     let plan: FlowPlan030 = serde_json::from_str(&plan_json)?;
-    let mut transition = match reduce_owned_detached(&plan, state, event) {
+    let at = (plan.versions.contract == argentic_core::AGSDL_070)
+        .then(|| authority.wait_wall_time_ms())
+        .flatten();
+    let reduced = match at {
+        Some(at) => reduce_owned_detached_at(&plan, state, event, at),
+        None => reduce_owned_detached(&plan, state, event),
+    };
+    let mut transition = match reduced {
         Ok(t) => t,
         Err(FlowInputError030::UnspecifiedSharedCancellation {
             closing_join,

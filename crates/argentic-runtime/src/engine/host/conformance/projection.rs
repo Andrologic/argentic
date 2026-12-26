@@ -159,14 +159,14 @@ pub(super) async fn project(f: &Fixture, view: &FlowView030) -> Value {
     // Compose wrappers have visits but no physical Start effect. A rejected
     // maxVisits delivery does not increment this count.
     for step in &f.plan.steps {
-        if step.r#type == "compose" {
+        if matches!(step.r#type.as_str(), "compose" | "wait") {
             let n: u64 = view.state.visits_at(&step.address).parse().unwrap();
             if n != 0 {
                 starts.insert(step.address.join("/"), n);
             }
         }
     }
-    if view.state.stopping {
+    if view.state.stopping || f.plan.versions.contract == argentic_core::AGSDL_070 {
         let mut state = FlowState030::new(f.identity.clone());
         for row in &view.events {
             if !row["diagnostic"].is_null() {
@@ -179,9 +179,26 @@ pub(super) async fn project(f: &Fixture, view: &FlowView030) -> Value {
                     item(a, &mut value);
                     cancelled.push(value);
                 }
-                break;
             }
-            state = reduce(&f.plan, &state, &event).unwrap().state;
+            let next = match row["receipt"]["waitStartedAtMs"].as_u64() {
+                Some(at) => reduce_at(&f.plan, &state, &event, at),
+                None => reduce(&f.plan, &state, &event),
+            }
+            .unwrap()
+            .state;
+            for id in state.waits.keys() {
+                if !next.waits.contains_key(id)
+                    && !matches!(&event.kind, FlowEventKind030::Wake {activation_id, ..} if activation_id == id)
+                {
+                    let a = state.activations.iter().find(|a| &a.id == id).unwrap();
+                    let mut value = json!({"step": a.step.as_ref().unwrap().join("/")});
+                    if let Some(index) = waits::item_index(&state, a) {
+                        value["item"] = serde_json::from_str(&index).unwrap();
+                    }
+                    cancelled.push(value);
+                }
+            }
+            state = next;
         }
     }
     let mut groups = view
@@ -207,7 +224,12 @@ pub(super) async fn project(f: &Fixture, view: &FlowView030) -> Value {
         .map(|g| {
             let output: Value =
                 serde_json::from_str(g.output_json.as_deref().expect("join output")).unwrap();
-            json!({"join":g.join.join("/"),"outcome":g.decision,"branches":output["branches"]})
+            let mut value =
+                json!({"join":g.join.join("/"),"outcome":g.decision,"branches":output["branches"]});
+            if let Some(at) = f.waits.decision_time(&g.id) {
+                value["atMs"] = json!(at);
+            }
+            value
         })
         .collect::<Vec<_>>();
     let rows = sqlx::query("SELECT kind,work_ids_json,resolution_json FROM engine_flow030_human_requests WHERE system_id=? AND invocation_id=? ORDER BY rowid")
@@ -291,7 +313,19 @@ pub(super) fn compare(expected: &Value, actual: &Value) -> Vec<String> {
         let ok = match field.as_str() {
             "run" | "joins" | "answers" => matches(value, &actual[field]),
             "starts" => value == &actual[field],
-            "failures" | "cancelled" => {
+            "calls" => {
+                // A fixture argument object is exact, unlike partial
+                // message and join patterns. Preserve multiplicity too.
+                let mut remaining = actual[field].as_array().unwrap().clone();
+                value.as_array().unwrap().iter().all(|call| {
+                    let Some(index) = remaining.iter().position(|v| v == call) else {
+                        return false;
+                    };
+                    remaining.swap_remove(index);
+                    true
+                }) && remaining.is_empty()
+            }
+            "uncertain" | "failures" | "cancelled" => {
                 unordered(value.as_array().unwrap(), actual[field].as_array().unwrap())
             }
             "messages" => value.as_array().unwrap().iter().all(|pattern| {

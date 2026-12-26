@@ -441,7 +441,7 @@ fn key(step: &str, item: Option<&RawValue>) -> Result<WorkKey030> {
     Ok(WorkKey030 { step: path, item })
 }
 
-fn parse_timeline(raw: &RawValue) -> Result<TimelineEvent030> {
+pub(crate) fn parse_timeline(raw: &RawValue) -> Result<TimelineEvent030> {
     let mut fields: BTreeMap<String, Box<RawValue>> = serde_json::from_str(raw.get())?;
     if let Some(elapse) = fields.remove("elapse") {
         if !fields.is_empty() {
@@ -639,8 +639,36 @@ pub(crate) fn published_fixture(
     ))
 }
 
+macro_rules! wait_documents {
+    ($($name:literal),+ $(,)?) => {
+        &[$((concat!($name, ".json"), include_str!(concat!(
+            "../../../../argentic-core/tests/fixtures/conformance-070/cases/",$name,".json"
+        )))),+]
+    };
+}
+
+pub(crate) const WAIT_DOCUMENTS: &[(&str, &str)] = wait_documents![
+    "application-follow-up",
+    "error-delay",
+    "fanout-bounded",
+    "quorum-finish",
+    "quorum-stop",
+    "quorum-wait",
+    "shared-stop",
+    "wait-composition",
+    "wait-input",
+    "wait-loop",
+];
+
 impl PinnedScenario030 {
     pub(crate) fn recognizes_document(document_json: &str) -> Result<bool> {
+        if document_json.contains(argentic_core::AGSDL_070) {
+            for &(_, declared) in WAIT_DOCUMENTS {
+                if document_tokens_equal(document_json, declared)? {
+                    return Ok(true);
+                }
+            }
+        }
         for &(name, raw) in SCENARIOS
             .iter()
             .chain(SHARED_STOP_SCENARIOS)

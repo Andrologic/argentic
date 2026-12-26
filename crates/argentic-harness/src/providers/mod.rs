@@ -4,6 +4,8 @@ pub(crate) mod credential;
 pub use credential::{
     contains_credential, redact_credential_values, MIN_SCREENED_CREDENTIAL_BYTES,
 };
+mod admission;
+pub use admission::HttpAttemptGate;
 mod anthropic_messages;
 mod chat_completions;
 mod http;
@@ -449,6 +451,10 @@ impl RunRequestCheckpoint {
 #[derive(Clone, Default)]
 pub struct DeliveryProgress {
     status: tokio::sync::watch::Sender<DeliveryStatus>,
+    // The first poll already owns the steer admission. Subsequent sends
+    // must renew it, even when the previous response was just a 429.
+    pub(crate) renew_steer: Option<tokio::sync::mpsc::Sender<SteerRetry>>,
+    pub(crate) retry_offset: u32,
     remaining_attempts: Option<Arc<AtomicU32>>,
     pub(crate) preserve_parent_attempt: bool,
     main_attempt: Option<Arc<MainAttempt>>,
@@ -457,8 +463,14 @@ pub struct DeliveryProgress {
     work_wire_attempts: Arc<AtomicU32>,
 }
 
+pub(crate) struct SteerRetry {
+    pub retries: u32,
+    pub permit: tokio::sync::oneshot::Sender<Option<tokio::sync::OwnedMutexGuard<()>>>,
+}
+
 #[derive(Default)]
 struct DeliveryStats {
+    clock: admission::RequestClock,
     wire_attempts: AtomicU32,
     tool_choice_fallback: AtomicU8,
     effort_fallback: AtomicBool,

@@ -111,6 +111,7 @@ pub struct Registry {
     shell_staging_directory: Option<PathBuf>,
     work_resources: Option<Arc<WorkResources>>,
     direct_resources: Arc<std::sync::OnceLock<Arc<WorkResources>>>,
+    direct_output: Option<Arc<ToolOutput>>,
     shell_network: ShellNetwork,
     repository_credentials: Arc<[String]>,
     root_gates: Vec<Arc<tokio::sync::RwLock<()>>>,
@@ -497,6 +498,7 @@ impl Registry {
             shell_staging_directory: None,
             work_resources: None,
             direct_resources: Arc::default(),
+            direct_output: None,
             shell_network: ShellNetwork::default(),
             repository_credentials: Arc::default(),
             root_gates,
@@ -525,6 +527,14 @@ impl Registry {
 
     pub fn with_writes(mut self) -> Self {
         self.toolbox = self.toolbox.with_writes();
+        self
+    }
+
+    /// Track displayed file ranges and versions across sequential `read_tool`
+    /// calls from one external agent work. A partial, redacted or stale read
+    /// cannot authorize a whole-file replacement. Use a fresh registry per work.
+    pub fn with_direct_read_tracking(mut self, credential: Option<&str>) -> Self {
+        self.direct_output = Some(Arc::new(ToolOutput::for_direct_calls(credential)));
         self
     }
 
@@ -871,11 +881,10 @@ impl Registry {
     ) -> Result<Page, String> {
         let tracker = TaskTracker::new();
         let settings = crate::config::Settings::default();
-        let output = if self.toolbox.shell && file_mutation(&call.name) {
-            ToolOutput::default().with_work_resources(self.direct_resources(&settings))
-        } else {
-            ToolOutput::default()
-        };
+        let mut output = self.direct_output.as_deref().cloned().unwrap_or_default();
+        if self.toolbox.shell && file_mutation(&call.name) {
+            output = output.with_work_resources(self.direct_resources(&settings));
+        }
         let output = self
             .execute(call, cancel, &tracker, &output, &settings)
             .await;

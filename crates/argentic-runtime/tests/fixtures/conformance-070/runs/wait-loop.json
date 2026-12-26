@@ -1,0 +1,21 @@
+{
+  "description": "A second visit starts a new timer. The third follows onError without starting work.",
+  "document": "0.7.0/cases/wait-loop.json",
+  "timeline": [
+    {"work": "start", "command": {"exitCode": 0}},
+    {"elapse": 10},
+    {"elapse": 9},
+    {"running": [{"step": "delay"}]},
+    {"elapse": 1},
+    {"running": [{"step": "end"}]},
+    {"work": "end", "returns": {}}
+  ],
+  "expect": {
+    "run": "succeeded",
+    "starts": {"start": 1, "delay": 2, "end": 1},
+    "joins": [],
+    "cancelled": [],
+    "failures": [{"step": "delay", "code": "VISIT_LIMIT"}],
+    "messages": [{"to": "end", "resources": {"error": {"code": "VISIT_LIMIT"}}}]
+  }
+}

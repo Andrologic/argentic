@@ -17,6 +17,11 @@ use tokio_util::sync::CancellationToken;
 /// Durable epoch milliseconds. Persisted origins remain comparable after restart.
 pub(crate) trait Clock030: Send + Sync {
     fn now_ms(&self) -> u64;
+    /// Waits count offline time and follow wall-clock corrections. Other
+    /// deadlines continue to use the monotonic process clock.
+    fn wall_now_ms(&self) -> Option<u64> {
+        Some(self.now_ms())
+    }
 }
 pub(crate) struct MonotoneClock030 {
     origin: u64,
@@ -36,6 +41,15 @@ impl Default for MonotoneClock030 {
     }
 }
 impl Clock030 for MonotoneClock030 {
+    fn wall_now_ms(&self) -> Option<u64> {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()?
+            .as_millis()
+            .try_into()
+            .ok()
+    }
+
     fn now_ms(&self) -> u64 {
         self.origin
             .checked_add(
@@ -448,6 +462,25 @@ pub(crate) async fn record_handoff_clock_tx(
             "Clock origin requires an unsettled owned handoff",
         ));
     }
+    let now = clock.now_ms();
+    let started = match handoff.get("approvalStartedAtMs") {
+        None => now,
+        Some(stamp) => stamp
+            .as_str()
+            .filter(|_| {
+                matches!(
+                    effect.kind,
+                    FlowEffectKind030::Start {
+                        agent: None,
+                        step: Some(_),
+                        ..
+                    }
+                )
+            })
+            .and_then(|raw| raw.parse::<u64>().ok())
+            .filter(|ms| *ms <= now)
+            .ok_or_else(|| failure("CORRELATION", "clock", "Invalid approval clock origin"))?,
+    };
     sqlx::query(
         "INSERT INTO engine_flow030_handoff_clock VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING",
     )
@@ -456,7 +489,7 @@ pub(crate) async fn record_handoff_clock_tx(
     .bind(&effect.id)
     .bind(&owner.owner_epoch)
     .bind(lease.generation())
-    .bind(clock.now_ms().to_string())
+    .bind(started.to_string())
     .execute(db)
     .await?;
     Ok(())

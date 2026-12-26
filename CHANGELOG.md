@@ -2,6 +2,86 @@
 
 ## Unreleased
 
+- [AgSDL 0.7.0](docs/agsdl-070.md) supports documents, version 2 projects
+  and archives, entry resources and durable `wait` steps. The standalone
+  host requires restart support for waits. It can restore multiple Argentic
+  conversations, preserving their shared request allowance and charged tokens
+  even when independent missions finish out of order. Codex, Claude Code and
+  OpenCode steps require `"instance": "new"` in this profile.
+  See the [recovery rules](docs/wait-runtime.md).
+- The [operator example](docs/revue-orchestree.md) covers human decisions
+  separated by a durable wait and a three-harness review with up to three
+  versions. The client reads an optional entry file, follows paginated
+  changes, identifies the branch before a decision and shows withdrawn
+  requests. It supports explicit pause, resume and Stop operations. Operators
+  can list sessions, read accepted responses and inspect usage from the terminal.
+- A quorum that stops other branches cancels their outstanding invitations.
+  Their deadlines cannot interrupt a later decision, including across restart.
+  Concurrent submissions retain their receipts. The operator can select a
+  single request from `inbox` using `review KEY --decision-id ID`.
+- A graphless run can be stopped before its first message, including during
+  a pause or host shutdown. The host can still replay earlier graphless
+  plans and retires their idle, never-started runs as interrupted.
+  [Compatibility](crates/argentic-runtime/HOST.md#agsdl-040-delivery-and-cancellation)
+
+- Native Argentic confirms operator holds at safe boundaries. Plan reviews
+  remain visible while paused. HTTP retries recheck pending steering and
+  preserve both retry limits and usage accounting.
+  [Operator controls](crates/argentic-runtime/HOST.md#operator-controls-for-agsdl-040)
+
+- `verify` compares retained journals in a live read-only snapshot.
+  `--retain-checkpoints` and `startFromCheckpoint` expose explicit Argentic
+  conversation imports to operators. Imported histories with a recorded
+  digest are checked against the originating attempt before admission and use.
+  [Commands](crates/argentic-runtime/HOST.md#commands)
+
+- `--limits FILE` applies host, harness, model group and delivery limits
+  before recovery. Groups can set `retryCooldownMs` to slow new admissions
+  after a correlated retry. `capacity` shows current occupancy and demand.
+  [Scheduling](docs/scheduling.md) and [configuration schema](crates/argentic-runtime/schema/host-limits.schema.json)
+- `usage` reports retained token counts, elapsed times and declared costs by
+  harness, agent and model. Each metric records its own coverage. Shared
+  CLI sessions refuse ambiguous resumes after failures. OpenCode can retry
+  a correlated step. [Usage](docs/usage.md) and [sessions](docs/harness-sessions.md)
+- Unix hosts support `--serve`, `--connect` and `--connect --follow`. Client
+  disconnects preserve owned work. `changes` and `subscribe` resume from
+  the last applied cursor. `lookupRun` finds a Start by its exact request ID.
+  `lookupDelivery` finds an accepted external message by run and delivery ID.
+  It distinguishes admission from confirmed steering and queue fallback.
+  The optional `session.steerFailure` includes late failures after Stop.
+  `activeRuns` lists the runs affected by shutdown.
+  `inbox` lists open decisions across runs without their contents. The
+  operator client reads every page and orders decisions by deadline.
+  A missing work clock now withholds only the affected request.
+  Use `capabilities` and `session` for current and captured adapter profiles.
+  The stdio `response` command now also reads verified Codex results. Update
+  exhaustive matches of `Command`, `Operation` and `CommandResult`.
+  [Local server](crates/argentic-runtime/HOST.md#local-server-and-multiple-clients)
+- Standalone hosts retain up to 4,096 committed changes per run. Rust
+  clients can bootstrap both the run and its human requests in one read,
+  then reconnect using a durable cursor. Back up the private directory
+  before upgrading to `standalone-025`. The host retains ordered budget
+  receipts for parallel or fresh Argentic instances with waits. It cross-checks Start keys and
+  deliveries. The `ready` greeting and paged `runs` report omitted inconsistent
+  entries in `unavailableRuns`. The host indexes opening and answer
+  tickets by human request ID. Failed agent sessions can expose
+  an optional `executorFailureCode` alongside the AgSDL work failure code.
+  The host retains a private digest for each new Codex thread to detect
+  reuse across runs and restarts. Linux ARM64 now supports authored flow
+  approvals with the qualified Codex profile.
+  [Observation](crates/argentic-runtime/HOST.md#following-a-run) and
+  [rollback](crates/argentic-runtime/HOST.md#roll-back-to-standalone-017)
+- Workflows can mix Claude Code and OpenCode with Codex and Argentic on the
+  0.4.0, 0.5.0, 0.7.0 and run-input prototype editions. The new `--claude-code-config`
+  and `--opencode-config` options select private CLI profiles. Both adapters
+  use Argentic's tool permissions and approvals and expose the accepted turn
+  through `response`. [Setup and example](crates/argentic-runtime/HOST.md#claude-code-and-opencode)
+- Codex 0.180.0 on macOS ARM64 and Linux ARM64 can run with the read-only
+  profile and a private login. The profile receipt identifies the exact
+  read-only release. On Linux, 0.171.0 and 0.180.0 require private data
+  and workspace directories outside `/tmp`.
+  [Codex setup](crates/argentic-runtime/HOST.md#build-and-open)
+
 - Argentic policies with `"reviewer": "model"` now also send shell, proxy
   network and MCP tool requests with effect `ask` to automatic review.
   The reviewer uses the active agent model in a separate request unless
@@ -28,8 +108,8 @@
   compaction starts, or repeat requests that the provider rejects.
   [Limits and fallback order](crates/argentic-harness/REFERENCE.md#running-a-work)
 - `argentic-host` accepts a `response` command that returns the final reply of
-  an Argentic activation without its progress messages. The cumulative text is
-  unchanged. In Rust, the public enums `Command`, `Operation` and
+  an Argentic, Claude Code or OpenCode activation without its progress messages.
+  The cumulative text is unchanged. In Rust, the public enums `Command`, `Operation` and
   `CommandResult` in `standalone::stdio` gain a `Response` variant. Update
   exhaustive matches.
   [Command reference](crates/argentic-runtime/HOST.md#commands)

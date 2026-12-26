@@ -1,0 +1,33 @@
+{
+  "description": "A receipt at hour 5 makes the check eligible at hour 53.",
+  "document": "0.7.0/cases/application-follow-up.json",
+  "timeline": [
+    {"elapse": 18000000},
+    {"work": "send", "tool": {"content": {"receipt": "R-1"}}},
+    {"elapse": 68400000},
+    {"work": "review", "returns": {"text": "Complete."}},
+    {"elapse": 100800000},
+    {"running": [{"step": "wait"}]},
+    {"elapse": 3600000},
+    {"running": [{"step": "followUp"}]},
+    {"work": "followUp", "tool": {"content": {"status": "pending"}}}
+  ],
+  "expect": {
+    "run": "succeeded",
+    "starts": {"send": 1, "review": 1, "wait": 1, "followUp": 1},
+    "joins": [
+      {
+        "join": "gather",
+        "outcome": "done",
+        "atMs": 190800000,
+        "branches": {"wait": {"data": {"status": "pending"}}, "review": {"text": "Complete."}}
+      }
+    ],
+    "cancelled": [],
+    "failures": [],
+    "calls": [
+      {"step": "send", "atMs": 0, "arguments": {}},
+      {"step": "followUp", "atMs": 190800000, "arguments": {"receipt": "R-1"}}
+    ]
+  }
+}

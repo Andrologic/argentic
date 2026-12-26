@@ -1,0 +1,17 @@
+{
+  "contract": "agsdl-0.7.0",
+  "id": "wait-instructions-index",
+  "agents": {
+    "a": {"harness": "example", "permissions": "read-only"},
+    "lead": {"harness": "example", "permissions": "read-only", "instructs": true}
+  },
+  "flow": {
+    "entry": "start",
+    "steps": {
+      "start": {"type": "agent", "agent": "lead", "next": {"split": ["delay", {"step": "end", "each": ["instructions"]}]}},
+      "delay": {"type": "wait", "durationMs": 1, "next": {"step": "check", "message": {"resources": {"first": {"from": ["instructions", 0]}}}}},
+      "end": {"type": "agent", "agent": "a", "next": [], "instance": "new"},
+      "check": {"type": "approval", "next": {"ok": []}}
+    }
+  }
+}

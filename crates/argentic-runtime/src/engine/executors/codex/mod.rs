@@ -16,15 +16,20 @@ use tokio_util::sync::CancellationToken;
 
 pub(crate) mod admission;
 pub(crate) mod approvals;
+pub(crate) mod bindings;
 pub(crate) mod registration;
 
 mod context;
 mod session;
+mod signals;
 mod steer;
 mod turn;
+mod usage;
 
 #[cfg(test)]
 pub(in crate::engine) mod protocol_tests;
+#[cfg(test)]
+pub(crate) use protocol_tests::completed_work_fixture;
 
 pub(crate) use crate::agsdl_host_agent_mcp030 as mcp;
 
@@ -44,6 +49,7 @@ type AdapterSink030 = Arc<
 pub(in crate::engine) struct CodexExecutor030 {
     config: HostContext,
     threads: Arc<Mutex<BTreeMap<(String, String), String>>>,
+    usage: usage::Ledger,
     approvals: Option<Arc<dyn CommandApprovals030>>,
     has_mcp_equipment: bool,
     #[cfg(test)]
@@ -54,6 +60,7 @@ impl CodexExecutor030 {
         Self {
             config: config.into(),
             threads: Default::default(),
+            usage: Default::default(),
             approvals: None,
             has_mcp_equipment: false,
             #[cfg(test)]

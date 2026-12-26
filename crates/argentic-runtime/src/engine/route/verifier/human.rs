@@ -105,18 +105,16 @@ pub(crate) async fn received_prompt_tx(
         )?;
         entry = parent;
     }
+    let raw = request.entry.as_ref().ok_or(StoreError030::Authority)?;
+    let delivered = plan
+        .entry_message(&raw.message_json)
+        .map_err(|_| StoreError030::Authority)?;
     require(
         plan.entry == entry.step
             && activation.producer.is_none()
             && activation.item_json.is_none()
             && request.source == capture.source
-            && request.entry.as_ref().is_some_and(|entry| {
-                exact(
-                    &entry.message_json,
-                    producer.message_json.as_deref().unwrap(),
-                )
-                .unwrap_or(false)
-            }),
+            && exact(&delivered, producer.message_json.as_deref().unwrap())?,
     )?;
     Ok(json!({"kind":"host"}))
 }

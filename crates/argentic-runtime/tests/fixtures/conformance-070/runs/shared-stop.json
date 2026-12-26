@@ -1,0 +1,30 @@
+{
+  "description": "Cancellation of a wait shared by two joins withdraws the second item and settles both groups.",
+  "document": "0.7.0/cases/shared-stop.json",
+  "timeline": [
+    {
+      "work": "o",
+      "returns": {"text": "", "choice": "approve", "results": {"items": ["first", "second"]}}
+    },
+    {"running": [{"step": "a", "item": 0}, {"step": "vote"}]},
+    {"work": "a", "item": 0, "returns": {"text": "Ready."}},
+    {"running": [{"step": "delay", "item": 0}, {"step": "vote"}]},
+    {"work": "vote", "returns": {"text": "", "choice": "approve", "results": {}}},
+    {"work": "after", "returns": {"text": "", "results": {}}},
+    {"elapse": 10}
+  ],
+  "expect": {
+    "run": "succeeded",
+    "starts": {"o": 1, "a": 1, "delay": 1, "vote": 1, "after": 1},
+    "joins": [
+      {"join": "j1", "outcome": "reached"},
+      {
+        "join": "j2",
+        "outcome": "missed",
+        "branches": {"a": [{"item": "first", "ended": "without-result"}]}
+      }
+    ],
+    "cancelled": [{"step": "delay", "item": 0}],
+    "failures": []
+  }
+}

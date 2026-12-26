@@ -429,6 +429,18 @@ impl SchemaChecker {
                             })?;
                         }
                     }
+                    if let (Value::Number(token), Some(maximum)) = (value, schema.get("maximum")) {
+                        budget.work(token.raw().len().div_ceil(8), &at)?;
+                        if compare_numbers(Num::Token(token), number(maximum)?) == Ordering::Greater
+                        {
+                            record(&mut sinks[sink], &mut || {
+                                (
+                                    at.clone(),
+                                    format!("expected at most {}", stringify(maximum)),
+                                )
+                            })?;
+                        }
+                    }
                     if let Value::Array(items) = value {
                         if let Some(minimum) = schema.get("minItems") {
                             if compare_numbers(Num::Host(items.len()), number(minimum)?)
@@ -640,13 +652,36 @@ impl SchemaChecker {
                         *option += 1;
                         return Ok(child(subject.clone(), target, at, probe));
                     }
-                    let outcomes: Vec<Vec<Problem>> = results
+                    let mut outcomes: Vec<Vec<Problem>> = results
                         .iter()
                         .map(|&probe| std::mem::take(&mut sinks[probe]).items)
                         .collect();
                     let passing = outcomes.iter().filter(|result| result.is_empty()).count();
                     if passing == 0 {
-                        for (at, message) in best(outcomes) {
+                        // Missing fields on a wait belong to that declaration.
+                        // A shorter step shape can otherwise win by depth.
+                        let wait = if *name == "oneOf"
+                            && value
+                                .as_object()
+                                .and_then(|decl| decl.get("type"))
+                                .and_then(Value::as_str)
+                                == Some("wait")
+                        {
+                            options.iter().position(|option| {
+                                option
+                                    .as_object()
+                                    .and_then(|option| option.get("$ref"))
+                                    .and_then(Value::as_str)
+                                    == Some("#/$defs/waitStep")
+                            })
+                        } else {
+                            None
+                        };
+                        let problems = match wait {
+                            Some(index) => outcomes.swap_remove(index),
+                            None => best(outcomes),
+                        };
+                        for (at, message) in problems {
                             let mut problem = Some((at, message));
                             record(&mut sinks[sink], &mut || {
                                 problem.take().expect("selected problem")
@@ -702,13 +737,20 @@ fn pinned(
         .map_err(Clone::clone)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Profile {
+    Argentic,
+    Portable,
+}
+
 pub(crate) fn check_edition_shape(
     value: &Value,
     module: bool,
     budget: &SourceBudget,
+    profile: Profile,
 ) -> Result<Vec<Problem>, SchemaError> {
     let contract = value.as_object().and_then(|object| object.get("contract"));
-    let schema = edition_schema(contract.and_then(Value::as_str), module)?;
+    let schema = edition_schema(contract.and_then(Value::as_str), module, profile)?;
     let mut problems = schema.check_with_budget(value, budget)?;
     // The fallback schema knows only its own marker. Keep its diagnostic
     // order and paths, but list the editions the reader can actually select.
@@ -734,8 +776,19 @@ pub(crate) fn check_edition_shape(
 fn edition_schema(
     contract: Option<&str>,
     module: bool,
+    profile: Profile,
 ) -> Result<&'static SchemaChecker, SchemaError> {
+    if !module && contract == Some(crate::AGSDL_070) {
+        static CELL: OnceLock<Result<SchemaChecker, SchemaError>> = OnceLock::new();
+        return pinned(&CELL, || {
+            parse_pinned("agsdl-070.schema.json", DOCUMENT_070_SCHEMA_JSON)
+        });
+    }
     if !module && contract == Some(crate::AGSDL_050) {
+        if profile == Profile::Portable {
+            static PORTABLE: OnceLock<Result<SchemaChecker, SchemaError>> = OnceLock::new();
+            return pinned(&PORTABLE, || portable_input_schema(crate::AGSDL_050));
+        }
         static CELL: OnceLock<Result<SchemaChecker, SchemaError>> = OnceLock::new();
         return pinned(&CELL, || {
             parse_pinned("agsdl-050.schema.json", RUN_INPUT_SCHEMA_JSON)
@@ -743,7 +796,7 @@ fn edition_schema(
     }
     if !module && contract == Some(crate::RUN_INPUT_PROTOTYPE) {
         static CELL: OnceLock<Result<SchemaChecker, SchemaError>> = OnceLock::new();
-        return pinned(&CELL, run_input_prototype_schema);
+        return pinned(&CELL, || portable_input_schema(crate::RUN_INPUT_PROTOTYPE));
     }
     let current = contract == Some(crate::AGSDL_040);
     match (current, module) {
@@ -769,16 +822,20 @@ fn edition_schema(
 
 pub(crate) const RUN_INPUT_SCHEMA_JSON: &str =
     include_str!("../../assets/schema/agsdl-050.schema.json");
+pub(crate) const DOCUMENT_070_SCHEMA_JSON: &str =
+    include_str!("../../assets/schema/agsdl-070.schema.json");
 
-fn run_input_prototype_schema() -> Result<Value, SchemaError> {
+// The historical Argentic 0.5 schema differs from the published constraints
+// by one private MCP field. The prototype uses the same published fields.
+fn portable_input_schema(contract: &str) -> Result<Value, SchemaError> {
     let mut schema: serde_json::Value =
         serde_json::from_str(RUN_INPUT_SCHEMA_JSON).expect("pinned AgSDL 0.5 schema");
-    schema["properties"]["contract"]["const"] = serde_json::json!(crate::RUN_INPUT_PROTOTYPE);
+    schema["properties"]["contract"]["const"] = serde_json::json!(contract);
     schema["$defs"]["callStep"]["properties"]["mcp"]["properties"]
         .as_object_mut()
         .expect("pinned MCP call properties")
         .remove("requestSecret");
-    parse_pinned("run-input prototype schema", &schema.to_string())
+    parse_pinned("portable run-input schema", &schema.to_string())
 }
 
 /// The document schema root, `agsdl.schema.json`.

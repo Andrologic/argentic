@@ -1,0 +1,20 @@
+{
+  "contract": "agsdl-0.5.0",
+  "id": "agent-empty-map",
+  "agents": {
+    "a": {
+      "harness": "example",
+      "permissions": "full"
+    }
+  },
+  "flow": {
+    "entry": "s",
+    "steps": {
+      "s": {
+        "type": "agent",
+        "agent": "a",
+        "next": {}
+      }
+    }
+  }
+}

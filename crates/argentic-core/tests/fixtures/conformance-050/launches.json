@@ -1,0 +1,63 @@
+[
+  {
+    "case": "no-input",
+    "starts": 1,
+    "arguments": {}
+  },
+  {
+    "case": "no-input",
+    "starts": 0,
+    "input": null,
+    "code": "INPUT_INVALID",
+    "path": ""
+  },
+  {
+    "case": "input-null",
+    "starts": 0,
+    "code": "INPUT_INVALID",
+    "path": ""
+  },
+  {
+    "case": "input-null",
+    "starts": 1,
+    "input": null,
+    "arguments": {
+      "city": null
+    }
+  },
+  {
+    "case": "input-optional",
+    "starts": 0,
+    "input": {
+      "city": 23
+    },
+    "code": "INPUT_INVALID",
+    "path": "/city"
+  },
+  {
+    "case": "input-optional",
+    "starts": 0,
+    "input": {},
+    "code": "OPERAND",
+    "path": "/city"
+  },
+  {
+    "case": "input-enum-some",
+    "starts": 0,
+    "input": {
+      "name": "A"
+    },
+    "code": "OPERAND",
+    "path": "/city"
+  },
+  {
+    "case": "input-enum-some",
+    "starts": 1,
+    "input": {
+      "city": "Paris"
+    },
+    "arguments": {
+      "city": "Paris"
+    }
+  }
+]

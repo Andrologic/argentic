@@ -1,0 +1,24 @@
+{
+  "contract": "agsdl-0.7.0",
+  "id": "fanout-bounded",
+  "agents": {
+    "a": {
+      "harness": "example",
+      "permissions": "read-only",
+      "results": {"items": {"schema": {"type": "array", "items": {"type": "string"}}}}
+    }
+  },
+  "flow": {
+    "entry": "start",
+    "steps": {
+      "start": {
+        "type": "agent",
+        "agent": "a",
+        "next": {"step": "review", "each": ["results", "items"], "concurrency": 1}
+      },
+      "review": {"type": "agent", "agent": "a", "next": "delay", "instance": "new"},
+      "delay": {"type": "wait", "durationMs": 10, "next": "gather"},
+      "gather": {"type": "join"}
+    }
+  }
+}

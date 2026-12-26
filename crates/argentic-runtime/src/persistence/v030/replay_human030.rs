@@ -1,6 +1,7 @@
 //! Readback of 040 uses the same native deadline and pause checks as COMMIT.
 use super::*;
 use crate::agsdl_host_flow030::{NativeSystemStopReceipt030, SupersededClockTicket030};
+use crate::engine::human::presentation::native_id;
 use crate::persistence::{
     clock_journal030,
     human_answer030::HumanAnswer030,
@@ -69,13 +70,151 @@ fn index_rows(
     Ok(indexed)
 }
 
+fn clock_output(
+    segment: Option<&clock_journal030::Segment>,
+    ticket: &crate::agsdl_host_clock030::HostClockInput030,
+) -> Result<crate::agsdl_host_clock030::HostClockOutput030> {
+    let raw = if let Some(segment) = segment {
+        let job = segment.job(ticket).map_err(|e| e.message)?;
+        clock_journal030::evaluate(&job.to_string())
+    } else {
+        // A pre-checkpoint ticket carries the whole clock prefix.
+        crate::calculation::route(&json!({"operation":"humanClock","input":ticket}).to_string())
+    }
+    .map_err(|e| e.message)?;
+    let response: Value = argentic_core::durable_json::value(&raw)?;
+    Ok(serde_json::from_str(
+        response["resultJson"]
+            .as_str()
+            .ok_or("Cannot reduce clock event")?,
+    )?)
+}
+
+// A terminal run has no supervisor to finish a reserved clock calculation.
+// Only its final, physically joined approval can explain an unfinished ack.
+// The request, resolution, answer and work snapshots are verified below.
+fn terminal_approval_ack(state: &FlowState030, request: &Request) -> Result<()> {
+    let id = format!("human:{}:terminal", request.id);
+    let record = state.events.get(&id).ok_or("Missing terminal approval")?;
+    let ReadEvent(event) = serde_json::from_str(&record.event_json)?;
+    let FlowEventKind030::WorkResult {
+        work,
+        physical: Some(proof),
+        ..
+    } = event.kind
+    else {
+        return Err("Missing terminal approval proof".into());
+    };
+    require(
+        request.kind == "approval"
+            && request.acknowledged
+            && request.works.as_slice() == [work.activation_id.as_str()]
+            && state.last_event_id.as_ref() == Some(&id)
+            && record.receipt.revision == state.revision
+            && record.receipt.event_id == id
+            && event.event_id == id
+            && event.identity == state.identity
+            && proof.native_receipt_id == request.id
+            && proof.descendants_joined
+            && work.agent_instance_id.is_none()
+            && state.activations.iter().any(|a| {
+                a.id == work.activation_id
+                    && a.agent.is_none()
+                    && a.instance_id.is_none()
+                    && a.start_effect_id.as_ref() == Some(&work.start_effect_id)
+                    && a.stop_effect_id.is_none()
+                    && !a.physical
+                    && a.phase == "done"
+                    && a.result.is_some()
+            }),
+        "Unrelated terminal acknowledgment",
+    )
+}
+
+// The clock may expire (or have already arbitrated an answer for) an
+// approval stopped by a quorum. Only an exact, joined StopWork can
+// explain the absence of a terminal result without fencing the whole run.
+fn joined_approval_stop(state: &FlowState030, request: &Request) -> bool {
+    let [id] = request.works.as_slice() else {
+        return false;
+    };
+    let Some(a) = state.activations.iter().find(|a| &a.id == id) else {
+        return false;
+    };
+    let (Some(start), Some(stop)) = (&a.start_effect_id, &a.stop_effect_id) else {
+        return false;
+    };
+    let key = format!("approval-stop:{stop}");
+    let Some(record) = state.events.get(&key) else {
+        return false;
+    };
+    let Ok(ReadEvent(event)) = serde_json::from_str(&record.event_json) else {
+        return false;
+    };
+    !a.physical
+        && a.phase == "done"
+        && a.result.is_none()
+        && a.agent.is_none()
+        && a.instance_id.is_none()
+        && event.identity == state.identity
+        && event.event_id == key
+        && !state
+            .events
+            .contains_key(&format!("human:{}:terminal", request.id))
+        && matches!(event.kind, FlowEventKind030::PhysicalEnded {
+            work, stop_effect_id: Some(effect), evidence
+        } if work.activation_id == *id && work.start_effect_id == *start
+            && work.agent_instance_id.is_none() && effect == *stop && evidence.descendants_joined
+            && evidence.native_receipt_id == format!("flow030:{}:{start}", state.identity.system_start_id))
+}
+
+fn undelivered_ticket(
+    kind: &str,
+    event: &Value,
+    openings: &BTreeMap<String, Value>,
+    requests: &[Request],
+    submissions: &[Submission],
+) -> Result<Value> {
+    let request = requests
+        .iter()
+        .find(|r| event["requestId"] == r.id)
+        .ok_or("Pending approval absent")?;
+    let opening = openings
+        .get(&request.id)
+        .ok_or("Unrelated pending approval")?;
+    require(
+        request.kind == "approval" && !request.acknowledged && request.resolution.is_none(),
+        "Approval has already been resolved",
+    )?;
+    if kind == "approval" {
+        return Ok(opening.clone());
+    }
+    let submission = submissions.last().ok_or("Pending submission absent")?;
+    let HumanAnswer030::Approval { choice, comment } = &submission.answer else {
+        return Err("Not an approval submission".into());
+    };
+    require(
+        submission.request == request.id
+            && submission.accepted.is_none()
+            && opening["choices"]
+                .as_array()
+                .is_some_and(|keys| keys.iter().any(|key| key == choice)),
+        "Unrelated pending answer",
+    )?;
+    Ok(json!({"kind":"approvalAnswer","requestId":request.id,
+        "nativeReceiptId":submission.id,"choice":choice,"comment":comment}))
+}
+
 pub(super) async fn verify(
     db: &mut SqliteConnection,
     state: &FlowState030,
     plan: &FlowPlan030,
     capture_json: &str,
+    recovery: Option<RecoveryApprovals<'_>>,
 ) -> Result<HumanProjection030> {
     let id = &state.identity;
+    let active = recovery.map(|scope| scope.active);
+    let mut openings = BTreeMap::new();
     let mut document = None;
     let mut host_budget_calls = std::collections::BTreeSet::new();
     let exists: i64 = sqlx::query_scalar(
@@ -83,9 +222,13 @@ pub(super) async fn verify(
     )
     .fetch_one(&mut *db)
     .await?;
+    // Both Start and StopWork own a native task. Only Start admits a
+    // clock. A quorum can join several losing branches before a restart.
     let admitted = sqlx::query_scalar::<_, String>(
-        "SELECT effect_id FROM engine_flow030_handoffs
-         WHERE system_id=? AND invocation_id=? AND receipt_json ->> '$.kind'='nativeOwnedHandoff030'",
+        "SELECT h.effect_id FROM engine_flow030_handoffs h
+         JOIN engine_flow030_outbox e USING(system_id,invocation_id,effect_id)
+         WHERE h.system_id=? AND h.invocation_id=? AND h.receipt_json ->> '$.kind'='nativeOwnedHandoff030'
+           AND e.effect_json ->> '$.kind.kind'='start'",
     )
     .bind(&id.system_start_id)
     .bind(&id.flow_invocation_id)
@@ -134,6 +277,30 @@ pub(super) async fn verify(
     let work_rows = index_rows(work_rows, "activation_id")?;
     let request_rows=sqlx::query("SELECT * FROM engine_flow030_human_requests WHERE system_id=? AND invocation_id=? ORDER BY rowid").bind(&id.system_start_id).bind(&id.flow_invocation_id).fetch_all(&mut *db).await?;
     let request_rows = index_rows(request_rows, "request_id")?;
+    if active.is_some() {
+        // Every standalone handoff has a native clock, including
+        // agents without an authored timeout. A missing row cannot turn
+        // a completed attempt into an apparently empty work history.
+        let matching: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM engine_flow030_clock_works w
+             JOIN engine_flow030_handoffs h USING(system_id,invocation_id,owner_epoch,generation)
+             WHERE w.system_id=? AND w.invocation_id=? AND h.effect_id=w.start_effect_id
+               AND h.receipt_json ->> '$.kind'='nativeOwnedHandoff030'
+               AND (json_type(h.receipt_json,'$.approvalStartedAtMs') IS NULL OR
+                    (w.kind='approval' AND json_type(h.receipt_json,'$.approvalStartedAtMs')='text'
+                     AND (h.receipt_json ->> '$.approvalStartedAtMs')=w.admitted_ms))
+               AND json_type(w.work_json,'$.providerAttemptId') IS NOT NULL
+               AND (w.work_json ->> '$.providerAttemptId') IS (h.receipt_json ->> '$.workAttempt.providerAttemptId')"
+        )
+        .bind(&id.system_start_id)
+        .bind(&id.flow_invocation_id)
+        .fetch_one(&mut *db)
+        .await?;
+        require(
+            matching == admitted.len() as i64 && admitted.len() == work_rows.len(),
+            "Native clock handoff differs",
+        )?;
+    }
     if clocks.is_empty() {
         require(
             !requires_clock && events.is_empty() && work_rows.is_empty() && request_rows.is_empty(),
@@ -410,12 +577,48 @@ pub(super) async fn verify(
                 if kind == "approval" {
                     let choices = declaration["next"]
                         .as_object()
-                        .ok_or("Approval choices absent")?;
+                        .ok_or("Approval choices absent")?
+                        .keys()
+                        .collect::<Vec<_>>();
                     require(
-                        !choices.is_empty()
-                            && event["choices"] == json!(choices.keys().collect::<Vec<_>>()),
+                        !choices.is_empty() && event["choices"] == json!(choices),
                         "Approval ticket choices differ",
                     )?;
+                    if let Some(active) = active {
+                        let request_id = event["requestId"].as_str().ok_or("Missing approval")?;
+                        let row = request_rows
+                            .get(request_id)
+                            .ok_or("Approval request absent")?;
+                        // verify_flow already checked the complete presentation
+                        // against the Start, including any unfinished opening.
+                        require(
+                            row.try_get::<&str, _>("kind")? == "approval",
+                            "Wrong request kind",
+                        )?;
+                        if let Some(effect) = active.get(work_id) {
+                            require(
+                                effect == start
+                                    && activation.physical
+                                    && activation.phase == "running"
+                                    && activation.result.is_none()
+                                    && activation.agent.is_none()
+                                    && activation.instance_id.is_none()
+                                    && activation.stop_effect_id.is_none()
+                                    && !state
+                                        .events
+                                        .contains_key(&format!("human:{request_id}:terminal"))
+                                    && row.try_get::<&str, _>("delivery")? == "pending",
+                                "Approval has already been delivered",
+                            )?;
+                            let opening = json!({"kind":"approval","requestId":request_id,
+                                "workId":work_id,"choices":choices,"timeoutMs":timeout,"startedAtMs":started});
+                            require(
+                                *event == opening
+                                    && openings.insert(request_id.to_owned(), opening).is_none(),
+                                "Opening differs from the retained approval",
+                            )?;
+                        }
+                    }
                 }
                 let agent_declaration = activation
                     .agent
@@ -524,10 +727,22 @@ pub(super) async fn verify(
                 "Native answer receipt",
             )?;
             let answer: HumanAnswer030 = serde_json::from_str(row.try_get("answer_json")?)?;
-            require(
-                ["person", "synthetic-person"].contains(&row.try_get::<&str, _>("origin")?),
-                "Answer origin differs",
-            )?;
+            let origin = row.try_get::<&str, _>("origin")?;
+            if active.is_some() {
+                let serialized = serde_json::to_string(&answer)?;
+                require(
+                    origin == "person"
+                        && native_id(receipt_id)
+                        && serialized.len() <= 65_536
+                        && row.try_get::<&str, _>("answer_json")? == serialized,
+                    "Retained answer differs from the native submission",
+                )?;
+            } else {
+                require(
+                    ["person", "synthetic-person"].contains(&origin),
+                    "Answer origin differs",
+                )?;
+            }
             let matches = match &answer {
                 HumanAnswer030::Approval { choice, comment } => {
                     kind == "approvalAnswer"
@@ -703,6 +918,84 @@ pub(super) async fn verify(
             {
                 superseded_retirement = event["workId"].as_str().map(str::to_owned);
             }
+            // The broker reserves the ack in the same commit that marks
+            // delivery acknowledged. Verify the exact reservation, including
+            // its native serialization, before accepting an undecided tail.
+            let expected = if let Some(scope) = recovery {
+                require(
+                    !state.stopping
+                        && state.verdict.is_none()
+                        && argentic_core::uses_040_flow(&plan.versions.contract)
+                        && native_owner.try_get::<&str, _>("status")? == "live"
+                        && !interrupted
+                        && stop.is_none(),
+                    "Invalid recovering clock owner",
+                )?;
+                let paused = state.paused && !scope.paused.is_empty();
+                Some(match kind {
+                    "ack" if paused => {
+                        let request = event["requestId"]
+                            .as_str()
+                            .ok_or("Missing paused approval")?;
+                        require(
+                            scope.paused.contains(request),
+                            "Unrelated paused acknowledgment",
+                        )?;
+                        json!({"kind":"ack","requestId":request})
+                    }
+                    "tick" => json!({"kind":"tick"}),
+                    "approval" | "approvalAnswer" => {
+                        undelivered_ticket(kind, event, &openings, &requests, &submissions)?
+                    }
+                    _ => return Err("Unexpected pending clock operation".into()),
+                })
+            } else if compact
+                && kind == "ack"
+                && !state.paused
+                && !state.stopping
+                && matches!(state.verdict.as_deref(), Some("succeeded" | "failed"))
+                && native_owner.try_get::<&str, _>("status")? == "revoked"
+                && !interrupted
+                && stop.is_none()
+            {
+                let request = requests
+                    .iter()
+                    .find(|r| event["requestId"] == r.id)
+                    .ok_or("Missing terminal request")?;
+                terminal_approval_ack(state, request)?;
+                Some(json!({"kind":"ack","requestId":request.id}))
+            } else {
+                None
+            };
+            let verified_tail = if let Some(expected) = expected {
+                let expected_event = serde_json::to_string(&json!({
+                    "owner":owner, "eventId":ticket.event_id, "nowMs":now.to_string(), "event":expected
+                }))?;
+                require(
+                    native_id(&ticket.event_id)
+                        && ticket.options_json == r#"{"maxSliceMs":2147483647}"#
+                        && ticket.event_json == expected_event
+                        && serde_json::to_string(&ticket)?
+                            == row.try_get::<&str, _>("ticket_json")?,
+                    "Invalid native clock reservation",
+                )?;
+                // Read-only. Only the adopting broker can finish a live ticket.
+                // A terminal acknowledgment is never applied by verification.
+                let output = clock_output(compact.then_some(&segment), &ticket)?;
+                let receipt = argentic_core::durable_json::value(&output.receipt_json)?;
+                validate_projection(
+                    works.clone(),
+                    requests.clone(),
+                    submissions.clone(),
+                    observed,
+                    &envelope,
+                    &receipt,
+                    compact,
+                )?;
+                true
+            } else {
+                false
+            };
             let legacy_interrupted_hold =
                 interruption.is_none() && interrupted && kind == "operatorHold";
             require(
@@ -710,7 +1003,8 @@ pub(super) async fn verify(
                     || observed_interruption
                     || fenced_stop
                     || legacy_interrupted_hold
-                    || terminal_call_retirement)
+                    || terminal_call_retirement
+                    || verified_tail)
                     && index + 1 == events.len(),
                 "Uncommitted clock ticket",
             )?;
@@ -741,14 +1035,7 @@ pub(super) async fn verify(
                 index_rows.get(index) == Some(&((index + 1) as i64, ticket.event_id.clone())),
                 "Clock event index differs",
             )?;
-            let job = segment.job(&ticket).map_err(|e| e.message)?;
-            let raw = clock_journal030::evaluate(&job.to_string()).map_err(|e| e.message)?;
-            let response: Value = argentic_core::durable_json::value(&raw)?;
-            let recomputed = serde_json::from_str(
-                response["resultJson"]
-                    .as_str()
-                    .ok_or("Cannot reduce clock event")?,
-            )?;
+            let recomputed = clock_output(Some(&segment), &ticket)?;
             let (recomputed, _) = segment.seal(&ticket, recomputed).map_err(|e| e.message)?;
             require(
                 recomputed.receipt_json == output["receiptJson"]
@@ -829,7 +1116,9 @@ pub(super) async fn verify(
         "Final clock differs",
     )?;
     require(
-        works.len() == work_rows.len() && requests.len() == request_rows.len(),
+        works.len() == work_rows.len()
+            && requests.len() == request_rows.len()
+            && active.is_none_or(|active| active.len() == openings.len()),
         "Orphan clock facts",
     )?;
     let submission_rows=sqlx::query("SELECT receipt_id,accepted FROM engine_flow030_human_submissions WHERE system_id=? AND invocation_id=?").bind(&id.system_start_id).bind(&id.flow_invocation_id).fetch_all(&mut *db).await?;
@@ -883,6 +1172,12 @@ pub(super) async fn verify(
                 "answerTimeout"
             });
             let delivery: &str = row.try_get("delivery")?;
+            let pending_approval =
+                delivery == "pending" && !r.acknowledged && openings.contains_key(&r.id);
+            let stopped_approval = r.kind == "approval"
+                && delivery == "pending"
+                && !r.acknowledged
+                && joined_approval_stop(state, r);
             let fenced_before_delivery = (stop.is_some() || interrupted)
                 && !r.acknowledged
                 && matches!(delivery, "pending" | "reserved");
@@ -938,6 +1233,8 @@ pub(super) async fn verify(
                             && (closed_asks.contains(&r.id)
                                 || abandoned_questions.contains(&r.id)))
                         || fenced_before_delivery
+                        || pending_approval
+                        || stopped_approval
                         || terminal_before_ack
                         || call_failed_before_ack),
                 "Resolution/readback differs",
@@ -1002,7 +1299,8 @@ pub(super) async fn verify(
                 };
                 require(
                     serde_json::to_value(&a.result)? == expected
-                        || (fenced_before_delivery && a.result.is_none()),
+                        || ((fenced_before_delivery || pending_approval || stopped_approval)
+                            && a.result.is_none()),
                     "Approval terminal differs",
                 )?;
             } else if resolution["expired"] == true {

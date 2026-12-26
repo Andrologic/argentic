@@ -1,0 +1,12 @@
+{
+  "contract": "agsdl-0.4.0",
+  "id": "wait-in-0-4-0",
+  "agents": {},
+  "flow": {
+    "entry": "start",
+    "steps": {
+      "start": {"type": "call", "command": "prepare", "next": "delay"},
+      "delay": {"type": "wait", "durationMs": 1, "next": []}
+    }
+  }
+}

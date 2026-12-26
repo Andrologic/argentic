@@ -21,6 +21,8 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+mod offline;
 mod physical;
 #[cfg(unix)]
 mod process;
@@ -114,6 +116,8 @@ for line in sys.stdin:
    with open(statefile+'.instructions','w') as f: json.dump(saved_instructions,f)
    with open(statefile,'w') as f: json.dump(state,f)
   result={'thread':{'id':thread},'model':'fixture','approvalPolicy':p['approvalPolicy'],'approvalsReviewer':p.get('approvalsReviewer','user'),'activePermissionProfile':{'id':'macro-agsdl'},'cwd':bootstrap,'runtimeWorkspaceRoots':p['runtimeWorkspaceRoots'],'instructionSources':[]}
+  if mode=='switched-model': result['model']='different'
+  if mode=='switched-thread': result['thread']['id']='different'
  elif method=='thread/inject_items':
   if mode=='inject_error':
    print(json.dumps({'id':i,'error':{'code':-1,'message':'unsupported'}}),flush=True); continue
@@ -204,6 +208,9 @@ for line in sys.stdin:
    result={'turn':{'id':'turn'+str(count)}}
    print(json.dumps({'id':i,'result':result}),flush=True)
    if envelope is None: continue
+   if '_retry' in envelope:
+    retry=envelope.pop('_retry')
+    print(json.dumps({'method':'error','params':{'threadId':thread,'turnId':'other' if retry=='foreign' else result['turn']['id'],'willRetry':retry!='terminal','error':{'message':'fixture'}}}),flush=True)
    if '_mcp' in envelope:
     import http.client, urllib.request
     servers=settings.get('mcp_servers', {})
@@ -280,6 +287,10 @@ for line in sys.stdin:
     plan={'method':'turn/plan/updated','params':{'threadId':thread if native_plan!='foreign' else 'another-thread','turnId':'turn'+str(count),'plan':[{'step':'Inspect, then perform the requested work','status':'inProgress'}]}}
     if native_plan=='interrupt': interrupt_plan=plan
     else: print(json.dumps(plan),flush=True)
+   if '_usage' in envelope:
+    counters=envelope.pop('_usage')
+    for tid in ('another-thread', thread, thread):
+     print(json.dumps({'method':'thread/tokenUsage/updated','params':{'threadId':tid,'turnId':'turn'+str(count),'tokenUsage':{'total':counters}}}),flush=True)
    if '_approval' in envelope:
     native=envelope.pop('_approval')
     pending_envelope=envelope; pending_turn='turn'+str(count)
@@ -334,10 +345,16 @@ for line in sys.stdin:
    count_limit, chunk = (1001, 'Progress') if mode=='deferred-text-items' else (5, 'x'*900000)
    for index in range(count_limit):
     print(json.dumps({'method':'item/completed','params':{'threadId':thread,'turnId':'turn'+str(count),'item':{'id':'comment'+str(index),'type':'agentMessage','phase':'commentary','text':chunk}}}),flush=True)
-  choice='bad' if mode in ('correct','exhausted') and count==1 else 'approve'
+  if mode in ('answer','silent'):
+   print(json.dumps({'method':'item/completed','params':{'threadId':thread,'turnId':'turn'+str(count),'item':{'id':'progress'+str(count),'type':'agentMessage','phase':'commentary','text':'Working'}}}),flush=True)
+  choice='bad' if mode in ('correct','exhausted','answer','silent') and count==1 else 'approve'
   submission={'version':'macro-agsdl-agent-work/030','agentJson':'{}'} if mode=='internal_contract' and count==1 else {'results':{'summary':'Done'},'choice':choice}
-  text='{}' if mode=='invalid_envelope' and count==1 else json.dumps({'text':'hello','submissionJson':json.dumps(submission)})
-  print(json.dumps({'method':'item/completed','params':{'threadId':'thread','turnId':'turn'+str(count),'item':{'id':'item'+str(count),'type':'agentMessage','phase':'final_answer','text':text}}}),flush=True)
+  answer=('Rejected' if count==1 else ('Accepted' if mode=='answer' else '')) if mode in ('answer','silent') else 'hello'
+  text='{}' if mode=='invalid_envelope' and count==1 else json.dumps({'text':answer,'submissionJson':json.dumps(submission)})
+  item={'id':'item'+str(count),'type':'agentMessage','phase':'final_answer','text':text}
+  if mode=='missing-phase': del item['phase']
+  if mode=='partial-answer': item['phase']='partial_answer'
+  print(json.dumps({'method':'item/completed','params':{'threadId':'thread','turnId':'turn'+str(count),'item':item}}),flush=True)
   print(json.dumps({'method':'turn/completed','params':{'threadId':'thread','turn':{'id':'turn'+str(count),'status':'completed'}}}),flush=True)
 "#;
 
@@ -389,6 +406,15 @@ async fn private_codex_rejects_changed_account_and_routing() {
     }
 }
 
+#[tokio::test]
+async fn codex_refuses_cross_instance_reuse_or_a_changed_model_or_thread() {
+    for mode in ["reused-thread", "switched-thread", "switched-model"] {
+        let (result, seen) = fake_session(mode, true).await;
+        assert_eq!(result.unwrap_err().code, "CORRELATION", "{mode}");
+        assert!(seen.is_empty(), "{mode}");
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn private_codex_refuses_resume_without_the_captured_user() {
@@ -433,6 +459,21 @@ async fn codex_bounds_deferred_text_by_items_and_bytes() {
         assert_eq!(result.unwrap_err().code, "NATIVE_UNCERTAIN");
         assert!(seen.is_empty());
     }
+}
+
+/// Real app-server adapter and controller ending a work with an observed join.
+pub(crate) async fn completed_work_fixture(mode: &str) -> (String, String) {
+    use crate::persistence::{flow030::WorkResult030, flow_work_protocol030::terminal_result030};
+    let (result, mut events) = fake_session(mode, true).await;
+    result.unwrap();
+    events.push(json!({"kind":"physicalEnded","providerEnded":true,"effectsEnded":true}));
+    let receipt = controller_receipt(test_contract(json!(["approve"]), 2), events).await;
+    let Some(WorkResult030::Completed { output_json, .. }) =
+        terminal_result030(&receipt.receipt_json).unwrap()
+    else {
+        panic!("scripted Codex answer was not accepted")
+    };
+    (receipt.state_json, output_json)
 }
 
 async fn fake_session(mode: &str, read_only: bool) -> (HostResult<()>, Vec<Value>) {
@@ -498,9 +539,18 @@ async fn fake_session(mode: &str, read_only: bool) -> (HostResult<()>, Vec<Value
         };
         frozen = frozen_account("fixture", legacy);
     }
+    if mode == "reused-thread" {
+        executor
+            .threads
+            .lock()
+            .await
+            .insert(("run".into(), "another-instance".into()), "thread".into());
+    }
     if matches!(
         mode,
         "inject_error"
+            | "switched-thread"
+            | "switched-model"
             | "private-routing-changed"
             | "private-user-changed"
             | "private-user-missing"
@@ -598,6 +648,7 @@ async fn fake_session(mode: &str, read_only: bool) -> (HostResult<()>, Vec<Value
             }));
         }
         approval_context = Some(SteerContext030 {
+            retry: Default::default(),
             operator: None,
             inbox,
             tasks,
@@ -967,6 +1018,16 @@ async fn fresh_install_ceiling_reaches_the_app_server_policy() {
 async fn fake_app_server_protocol_error_fails() {
     let (result, _) = fake_session("error", false).await;
     assert_eq!(result.unwrap_err().code, "CODEX_REQUEST_FAILED");
+}
+#[tokio::test]
+async fn unclassified_codex_answers_cannot_be_accepted_as_silence() {
+    for mode in ["missing-phase", "partial-answer"] {
+        let (result, events) = fake_session(mode, true).await;
+        assert_eq!(result.unwrap_err().pointer, "finalMessagePhase");
+        assert!(!events
+            .iter()
+            .any(|e| e["kind"] == "turnEnded" || e["kind"] == "submit"));
+    }
 }
 #[tokio::test]
 async fn resumed_work_requires_delivery_of_current_developer_instructions() {

@@ -121,7 +121,8 @@ async fn seed_inventory(pool: &SqlitePool, capture: &StartCapture030, count: i64
     .await
     .unwrap();
     sqlx::query("INSERT INTO engine_start030_requests
-        SELECT system_id,'{}',system_id,invocation_id,snapshot_id,epoch,
+        SELECT system_id,json_object('requestId',system_id,'source',json(source_json),'profile','macro-agsdl-030-v1',
+            'associations',json('{}'),'entry',null),system_id,invocation_id,snapshot_id,epoch,
         json_set(?,'$.identity',json_object('systemStartId',system_id,'flowInvocationId',invocation_id,'snapshotId',snapshot_id,'epoch',epoch)),
         json_object('identity',json_object('systemStartId',system_id,'flowInvocationId',invocation_id,'snapshotId',snapshot_id,'epoch',epoch),'enter',null)
         FROM engine_flow030_runs WHERE system_id LIKE 'run-%'")
@@ -129,24 +130,156 @@ async fn seed_inventory(pool: &SqlitePool, capture: &StartCapture030, count: i64
     tx.commit().await.unwrap();
 }
 
+fn approval_id(index: i64) -> String {
+    format!("00000000-0000-4000-8000-{index:012}")
+}
+
+fn receipt_id(index: i64, attempt: i64) -> String {
+    format!("00000000-{attempt:04}-4000-8000-{index:012}")
+}
+
 async fn seed_humans(pool: &SqlitePool, system: &str, invocation: &str, count: i64) {
+    sqlx::query("INSERT INTO engine_flow030_events VALUES(?,?,'approvals','{}','{}',NULL)")
+        .bind(system)
+        .bind(invocation)
+        .execute(pool)
+        .await
+        .unwrap();
+    seed_humans_for_event(pool, system, invocation, "approvals", count, 0).await;
+}
+
+async fn seed_humans_for_event(
+    pool: &SqlitePool,
+    system: &str,
+    invocation: &str,
+    event: &str,
+    count: i64,
+    open: i64,
+) {
     let mut tx = pool.begin().await.unwrap();
     sqlx::query("INSERT INTO engine_flow030_clock(system_id,invocation_id,owner_epoch,generation,observed_ms) VALUES(?,?,'owner','generation','1')")
         .bind(system).bind(invocation).execute(&mut *tx).await.unwrap();
-    sqlx::query("WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i+1 < ?)
-        INSERT INTO engine_flow030_human_requests(system_id,invocation_id,request_id,kind,work_ids_json,payload_json,opened_ms,deadline_json)
-        SELECT ?,?,printf('human-%04d',i),'approval','[]',?,'0','{\"openedAtMs\":\"0\",\"timeoutMs\":86400000}' FROM n")
-        .bind(count).bind(system).bind(invocation)
-        .bind(json!({"title":"Continue?","message":{"text":"a".repeat(2048)},"choices":["yes","no"]}).to_string())
-        .execute(&mut *tx).await.unwrap();
-    sqlx::query("INSERT INTO engine_flow030_human_submissions
-        SELECT system_id,invocation_id,request_id || ':first',request_id,'1','person','{\"choice\":\"no\"}',0
-        FROM engine_flow030_human_requests WHERE system_id=? AND invocation_id=?")
-        .bind(system).bind(invocation).execute(&mut *tx).await.unwrap();
-    sqlx::query("INSERT INTO engine_flow030_human_submissions
-        SELECT system_id,invocation_id,request_id || ':last',request_id,'2','person','{\"choice\":\"yes\"}',NULL
-        FROM engine_flow030_human_requests WHERE system_id=? AND invocation_id=?")
-        .bind(system).bind(invocation).execute(&mut *tx).await.unwrap();
+    // Include a real approval Start and its clock for each synthetic visit.
+    // Rendering a page checks these before offering any choices.
+    let identity = json!({"systemStartId":system,"flowInvocationId":invocation,
+        "snapshotId":"snapshot","epoch":"epoch"});
+    let message = json!({"text":"a".repeat(2048)});
+    for index in 0..count + open {
+        let visit = format!("activation-{index:04}");
+        let effect = format!("start-{index:04}");
+        let work = json!({"activationId":visit,"startEffectId":effect,"agentInstanceId":null});
+        let start = json!({"id":effect,"identity":identity,"revision":"1",
+            "kind":{"kind":"start","step":["wait"],"work":work,"inputJson":"null","messageJson":message.to_string()}});
+        let payload = json!({"title":"Continue?","description":null,"message":message,
+            "step":["wait"],"work":work,"choices":["no","yes"]});
+        sqlx::query("INSERT INTO engine_flow030_outbox VALUES(?,?,?,?,?,'owner','uncertain',NULL)")
+            .bind(system)
+            .bind(invocation)
+            .bind(&effect)
+            .bind(event)
+            .bind(start.to_string())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO engine_flow030_handoffs VALUES(?,?,?,'owner','generation','{}')")
+            .bind(system)
+            .bind(invocation)
+            .bind(&effect)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO engine_flow030_clock_works(system_id,invocation_id,activation_id,start_effect_id,
+                owner_epoch,generation,kind,work_json,admitted_ms,timeout_json)
+            VALUES(?,?,?,?,'owner','generation','approval','{}','0','86400000')")
+            .bind(system).bind(invocation).bind(&visit).bind(&effect).execute(&mut *tx).await.unwrap();
+        sqlx::query("INSERT INTO engine_flow030_human_requests(system_id,invocation_id,request_id,kind,work_ids_json,payload_json,opened_ms,deadline_json)
+            VALUES(?,?,?,'approval',json_array(?),?,'0','{\"openedAtMs\":\"0\",\"timeoutMs\":\"86400000\"}')")
+            .bind(system).bind(invocation).bind(approval_id(index)).bind(&visit).bind(payload.to_string())
+            .execute(&mut *tx).await.unwrap();
+        let id = approval_id(index);
+        let opening = json!({"eventId":id,"event":{"kind":"approval","requestId":id,"workId":visit,
+            "startedAtMs":"0","timeoutMs":"86400000","choices":["no","yes"]}});
+        sqlx::query("INSERT INTO engine_flow030_clock_events VALUES(?,?,?,?, '{}')")
+            .bind(system)
+            .bind(invocation)
+            .bind(&id)
+            .bind(json!({"eventId":id,"eventJson":opening.to_string()}).to_string())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+
+        if index >= count {
+            continue;
+        }
+        // The last submission is waiting for arbitration. The others have an
+        // accepted decision followed by a rejected submission from an old host.
+        let submissions = if index + 1 == count {
+            [("no", Some(false)), ("yes", None)]
+        } else {
+            [("yes", Some(true)), ("no", Some(false))]
+        };
+        for (i, (choice, accepted)) in submissions.into_iter().enumerate() {
+            let receipt = receipt_id(index, (i + 1) as i64);
+            let now = (i + 1).to_string();
+            let answer = json!({"kind":"approval","choice":choice,"comment":""});
+            let event = json!({"eventId":receipt,"nowMs":now,"event":{"kind":"approvalAnswer","choice":choice,
+                "comment":"","requestId":id,"nativeReceiptId":receipt}});
+            let mut decision = json!({"requestId":id,"answer":answer,"resolvedAtMs":now,
+                "expired":false,"workActions":[]});
+            let output = accepted.map(|value| {
+                let result = json!({"nativeAnswers":[{"accepted":value,"requestId":id,"nativeReceiptId":receipt}],
+                    "pendingResolutions": value.then_some(&decision).into_iter().collect::<Vec<_>>() });
+                json!({"receiptJson":result.to_string()}).to_string()
+            });
+            sqlx::query("INSERT INTO engine_flow030_clock_events VALUES(?,?,?,?,?)")
+                .bind(system)
+                .bind(invocation)
+                .bind(&receipt)
+                .bind(json!({"eventId":receipt,"eventJson":event.to_string()}).to_string())
+                .bind(output)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO engine_flow030_human_submissions VALUES(?,?,?,?,?,'person',?,?)",
+            )
+            .bind(system)
+            .bind(invocation)
+            .bind(&receipt)
+            .bind(&id)
+            .bind(&now)
+            .bind(answer.to_string())
+            .bind(accepted)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            if accepted == Some(true) {
+                decision["reason"] = json!("answer");
+                let resolution = decision.to_string();
+                sqlx::query(
+                    "UPDATE engine_flow030_human_requests
+                    SET revision='1',delivery='acknowledged',resolution_json=?
+                    WHERE system_id=? AND invocation_id=? AND request_id=?",
+                )
+                .bind(&resolution)
+                .bind(system)
+                .bind(invocation)
+                .bind(&id)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+                sqlx::query("INSERT INTO engine_flow030_human_resolution_proofs VALUES(?,?,?,?,?)")
+                    .bind(system)
+                    .bind(invocation)
+                    .bind(&id)
+                    .bind(&receipt)
+                    .bind(resolution)
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+            }
+        }
+    }
     tx.commit().await.unwrap();
 }
 
@@ -293,6 +426,132 @@ async fn reopen_flow_ms(path: &Path, identity: &FlowIdentity030, last_event: &st
 }
 
 #[tokio::test]
+async fn inventory_pages_advance_even_when_every_receipt_on_the_page_is_withheld() {
+    let f = Fixture::new(WAIT);
+    let host = f.open().await.unwrap();
+    let started = host.start("seed".into(), entry(), false).await.unwrap();
+    host.shutdown(std::slice::from_ref(
+        &started.receipt.identity.system_start_id,
+    ))
+    .await
+    .unwrap();
+    seed_inventory(&host.pool, &started.capture, 101).await;
+    sqlx::raw_sql(
+        "DROP TRIGGER engine_start030_immutable;
+         UPDATE engine_start030_requests SET receipt_json='{}' WHERE request_id<='run-0099';",
+    )
+    .execute(&host.pool)
+    .await
+    .unwrap();
+    let first = host.runs_page(None).await.unwrap();
+    assert!(first.runs.is_empty());
+    assert_eq!(first.unavailable_runs, 100);
+    assert_eq!(first.next_page.as_deref(), Some("run-0099"));
+    let second = host.runs_page(first.next_page.as_deref()).await.unwrap();
+    assert_eq!(second.unavailable_runs, 0);
+    assert_eq!(second.next_page, None);
+    assert_eq!(second.runs.len(), 2);
+    assert_eq!(second.runs[0].request_id, "run-0100");
+    assert_eq!(second.runs[1].request_id, "seed");
+    assert_eq!(host.runs().await.unwrap_err().code, "CORRELATION");
+    assert_eq!(
+        host.lookup_run("run-0099").await.unwrap_err().code,
+        "CORRELATION"
+    );
+}
+
+#[tokio::test]
+async fn inbox_pages_bind_open_decisions_across_runs_without_tracking_clock_ticks() {
+    let f = Fixture::new(WAIT);
+    let host = f.open().await.unwrap();
+    let started = host.start("seed".into(), entry(), false).await.unwrap();
+    host.shutdown(std::slice::from_ref(
+        &started.receipt.identity.system_start_id,
+    ))
+    .await
+    .unwrap();
+    seed_inventory(&host.pool, &started.capture, 2).await;
+    // Two live snapshots with overlapping request IDs. The second has a
+    // resolved answer and a submission still awaiting arbitration.
+    for (system, submitted, open) in [("run-0000", 0, 7), ("run-0001", 2, 65)] {
+        let state = FlowState030::new(FlowIdentity030 {
+            system_start_id: system.into(),
+            flow_invocation_id: "flow".into(),
+            snapshot_id: "snapshot".into(),
+            epoch: "epoch".into(),
+        });
+        sqlx::query("UPDATE engine_flow030_runs SET state_json=? WHERE system_id=?")
+            .bind(serde_json::to_string(&state).unwrap())
+            .bind(system)
+            .execute(&host.pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO engine_flow030_owners VALUES(?,'flow','snapshot','epoch','owner','generation','live',?)")
+            .bind(system).bind("a".repeat(64)).execute(&host.pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO engine_flow030_events VALUES(?,'flow','approvals','{}','{}',NULL)",
+        )
+        .bind(system)
+        .execute(&host.pool)
+        .await
+        .unwrap();
+        seed_humans_for_event(&host.pool, system, "flow", "approvals", submitted, open).await;
+    }
+
+    let first = host.inbox_page(None).await.unwrap();
+    assert_eq!(first.unavailable_requests, 0);
+    assert_eq!(first.requests.len(), 64);
+    assert_eq!(first.requests[6].start_request_id, "run-0000");
+    assert_eq!(first.requests[7].start_request_id, "run-0001");
+    assert_eq!(first.requests[7].request_id, approval_id(2));
+    let next = first.next_page.unwrap();
+    assert_eq!(next.offset, 64);
+    sqlx::query("UPDATE engine_flow030_clock SET observed_ms='9' WHERE system_id='run-0001'")
+        .execute(&host.pool)
+        .await
+        .unwrap();
+    let rest = host.inbox_page(Some(&next)).await.unwrap();
+    assert_eq!(rest.requests.len(), 8);
+    assert_eq!(rest.requests[0].request_id, approval_id(59));
+    assert_eq!(rest.requests[7].request_id, approval_id(66));
+    assert!(rest.next_page.is_none());
+    let conflict = async |cursor: &InboxContinuation| {
+        let err = host.inbox_page(Some(cursor)).await.unwrap_err();
+        assert_eq!(err.code, "CONFLICT");
+        assert_eq!(err.pointer, "continuation");
+    };
+    conflict(&InboxContinuation {
+        offset: 63,
+        ..next.clone()
+    })
+    .await;
+    conflict(&InboxContinuation {
+        cursor: "other".into(),
+        ..next.clone()
+    })
+    .await;
+    sqlx::query("UPDATE engine_flow030_runs SET state_json=json_set(state_json,'$.paused',json('true')) WHERE system_id='run-0000'")
+        .execute(&host.pool).await.unwrap();
+    conflict(&next).await;
+    let after_pause = host.inbox_page(None).await.unwrap();
+    assert!(after_pause.requests[0].paused);
+    // Even a completely withheld page advances. The next eight invitations
+    // must not be hidden or confused with earlier, now unreadable messages.
+    sqlx::query("UPDATE engine_flow030_human_requests SET work_ids_json='[]'
+        WHERE resolution_json IS NULL AND (system_id='run-0000' OR (system_id='run-0001' AND request_id < ?))")
+        .bind(approval_id(59)).execute(&host.pool).await.unwrap();
+    conflict(after_pause.next_page.as_ref().unwrap()).await;
+    let withheld = host.inbox_page(None).await.unwrap();
+    assert!(withheld.requests.is_empty());
+    assert_eq!(withheld.unavailable_requests, 64);
+    let tail = host.inbox_page(withheld.next_page.as_ref()).await.unwrap();
+    assert_eq!(tail, rest);
+    sqlx::query("INSERT INTO engine_flow030_human_submissions VALUES('run-0001','flow','receipt',?,'10','person','{}',NULL)")
+        .bind(approval_id(66)).execute(&host.pool).await.unwrap();
+    conflict(withheld.next_page.as_ref().unwrap()).await;
+}
+
+#[tokio::test]
 async fn inventory_and_human_pages_seek_and_keep_the_latest_submission() {
     let f = Fixture::new(WAIT);
     let host = f.open().await.unwrap();
@@ -312,6 +571,20 @@ async fn inventory_and_human_pages_seek_and_keep_the_latest_submission() {
     assert_eq!(first.next_page.as_deref(), Some("run-0099"));
     assert_eq!(second.runs[0].request_id, "run-0100");
     assert_eq!(second.runs[1].request_id, "seed");
+    for row in [
+        &first.runs[0],
+        &first.runs[99],
+        &second.runs[0],
+        &second.runs[1],
+    ] {
+        assert_eq!(
+            host.lookup_run(&row.request_id).await.unwrap().as_ref(),
+            Some(row)
+        );
+    }
+    for missing in ["", "run-00", "run-0099a", "RUN-0100", "seed ", "%", "'"] {
+        assert!(host.lookup_run(missing).await.unwrap().is_none());
+    }
     let runs = [first.runs, second.runs]
         .concat()
         .into_iter()
@@ -340,6 +613,44 @@ async fn inventory_and_human_pages_seek_and_keep_the_latest_submission() {
     let first = host.humans(scope.clone(), None).await.unwrap();
     assert_eq!(first.total, "65");
     assert_eq!(first.requests.len(), 64);
+    // Both old receipts remain retrievable. An answer sent at revision
+    // one and rejected by the clock cannot replace the accepted decision.
+    let facts = first.requests[0].flow_facts().unwrap().unwrap();
+    let api::HumanFlowState::Consumed {
+        receipt_id: accepted,
+        resolution,
+        ..
+    } = facts.state
+    else {
+        panic!("Expected an accepted decision");
+    };
+    assert_eq!(accepted, receipt_id(0, 1));
+    assert_eq!(
+        resolution.answer.unwrap().answer.as_str(),
+        r#"{"choice":"yes","comment":"","kind":"approval"}"#
+    );
+    for (revision, choice, attempt) in [("0", "yes", 1), ("1", "no", 2)] {
+        let answer = api::HumanSubmission {
+            scope: scope.clone(),
+            request_id: approval_id(0),
+            expected_revision: revision.into(),
+            answer_id: Some(choice.into()),
+            answer: api::HumanAnswer030::Approval {
+                choice: choice.into(),
+                comment: String::new(),
+            },
+        };
+        let receipt = receipt_id(0, attempt);
+        sqlx::query("INSERT INTO engine_human_answer_ids VALUES(?,'flow',?,?,?)")
+            .bind(system)
+            .bind(choice)
+            .bind(crate::engine::flow::digest(&answer).unwrap())
+            .bind(&receipt)
+            .execute(&host.pool)
+            .await
+            .unwrap();
+        assert_eq!(host.submit_person(answer).await.unwrap().receipt, receipt);
+    }
     let next = first.next_page.unwrap();
     let mut tampered = next.clone();
     let (digest, rowid) = tampered.cursor.split_once(':').unwrap();
@@ -357,17 +668,20 @@ async fn inventory_and_human_pages_seek_and_keep_the_latest_submission() {
         .unwrap();
     assert_eq!(second.requests.len(), 1);
     let request = &second.requests[0];
-    assert_eq!(request.id, "human-0064");
+    assert_eq!(request.id, approval_id(64));
     let facts = request.flow_facts().unwrap().unwrap();
     let api::HumanFlowState::Submitted { receipt_id, answer } = facts.state else {
         panic!("Expected a retained submission");
     };
-    assert_eq!(receipt_id, "human-0064:last");
-    assert_eq!(answer.answer.as_str(), r#"{"choice":"yes"}"#);
+    assert_eq!(receipt_id, self::receipt_id(64, 2));
+    assert_eq!(
+        answer.answer.as_str(),
+        r#"{"choice":"yes","comment":"","kind":"approval"}"#
+    );
     assert!(second.next_page.is_none());
 
-    sqlx::query("UPDATE engine_flow030_human_submissions SET accepted=1 WHERE request_id='human-0064' AND received_ms='2'")
-        .execute(&host.pool).await.unwrap();
+    sqlx::query("UPDATE engine_flow030_human_submissions SET accepted=1 WHERE request_id=? AND received_ms='2'")
+        .bind(approval_id(64)).execute(&host.pool).await.unwrap();
     assert_eq!(
         host.humans(scope, Some(next)).await.unwrap_err().code,
         "CONFLICT"
@@ -461,8 +775,8 @@ async fn human_pages_match_unpaged_approval_and_question_facts() {
         INSERT INTO engine_flow030_handoffs VALUES('run-0000','flow','work-start','owner','generation','{}');
         INSERT INTO engine_flow030_clock_works(
             system_id,invocation_id,activation_id,start_effect_id,owner_epoch,generation,
-            kind,work_json,admitted_ms,timeout_json,snapshot_json
-        ) VALUES('run-0000','flow','work','work-start','owner','generation','agent','{}','0','1e3',
+            kind,work_json,admitted_ms,timeout_json,answer_timeout_json,snapshot_json
+        ) VALUES('run-0000','flow','work','work-start','owner','generation','agent','{}','0','1e3','1000',
             '{"elapsedMachineMs":"250","openHumanRequests":["question"]}');
         INSERT INTO engine_flow030_human_requests(
             system_id,invocation_id,request_id,kind,work_ids_json,payload_json,opened_ms,deadline_json,
@@ -470,6 +784,9 @@ async fn human_pages_match_unpaged_approval_and_question_facts() {
         ) VALUES('run-0000','flow','question','question','["work"]',
             '{"question":"Which file?","expectedResponse":"A file name","schema":{"type":"string"}}',
             '0','{"openedAtMs":"0","timeoutMs":1000}','2','{"resolvedAtMs":"1"}','acknowledged');
+        INSERT INTO engine_flow030_clock_events VALUES('run-0000','flow','open-question',
+            json_object('eventId','open-question','eventJson',
+            '{"eventId":"open-question","nowMs":"0","event":{"kind":"open","requestId":"question","requestKind":"question","reviewer":"person","workIds":["work"]}}'),'{}');
         INSERT INTO engine_flow030_human_submissions
             VALUES('run-0000','flow','question:answer','question','1','synthetic-person',
             '{"kind":"question","answerJson":"\"notes.txt\""}',1);"#,
@@ -488,13 +805,15 @@ async fn human_pages_match_unpaged_approval_and_question_facts() {
     // The full-build projection put these facts on opposite sides of its
     // 64-item slice. Verify the complete flowJson for both kinds.
     let approval = json!({
-        "scope":scope, "id":"human-0063", "revision":"0", "workIds":[], "occurrences":[],
+        "scope":scope, "id":approval_id(63), "revision":"0", "workIds":["activation-0063"],
+        "occurrences":[{"workId":"activation-0063","activation":{
+            "kind":"available","scope":activation_scope,"activationId":"activation-0063"}}],
         "content":{"kind":"flowChoice","title":"Continue?","description":"",
-            "messageJson":json!({"text":"a".repeat(2048)}).to_string(),"choices":["yes","no"]},
-        "state":{"kind":"submitted","receiptId":"human-0063:last","answer":{
-            "answer":{"choice":"yes"},"origin":"person","receivedAtMs":"2"}},
+            "messageJson":json!({"text":"a".repeat(2048)}).to_string(),"choices":["no","yes"]},
+        "state":{"kind":"submitted","receiptId":receipt_id(63,2),"answer":{
+            "answer":{"kind":"approval","choice":"yes","comment":""},"origin":"person","receivedAtMs":"2"}},
         "clock":{"kind":"available","value":{"openedAtMs":"0","observedAtMs":"1",
-            "timeoutMs":86400000,"works":[]}},
+            "timeoutMs":"86400000","works":[]}},
     });
     let question = json!({
         "scope":scope, "id":"question", "revision":"2", "workIds":["work"],
@@ -535,6 +854,55 @@ async fn human_pages_match_unpaged_approval_and_question_facts() {
         .unwrap();
     assert_eq!(read().await, indexed);
     host.close().await.unwrap();
+}
+
+async fn change_read_timings(host: &Host, query: &RuntimeProjectionQuery030) {
+    let head = host.changes(query, None).await.unwrap().cursor;
+    let initial = median_ms(|| async {
+        let page = host.changes(query, None).await.unwrap();
+        let snapshot = page.snapshot.as_ref().unwrap();
+        assert_eq!(snapshot.projection.items.len(), 100);
+        assert_eq!(snapshot.humans.requests.len(), 64);
+        assert_eq!(page.cursor, head);
+        page
+    })
+    .await;
+
+    // Take a real retained cursor one change beyond a full page from the
+    // head. The catch-up must cross a page boundary before going idle.
+    let sequence = head.sequence.parse::<i64>().unwrap() - 129;
+    let stamp =
+        sqlx::query_scalar("SELECT stamp FROM engine_run_changes WHERE system_id=? AND sequence=?")
+            .bind(&query.system_start_id)
+            .bind(sequence)
+            .fetch_one(&host.pool)
+            .await
+            .unwrap();
+    let after = ChangeCursor {
+        scope: head.scope.clone(),
+        sequence: sequence.to_string(),
+        stamp,
+    };
+    let full = median_ms(|| async {
+        let page = host.changes(query, Some(&after)).await.unwrap();
+        assert!(page.snapshot.is_none() && page.has_more);
+        assert_eq!(page.changes.len(), 128);
+        page
+    })
+    .await;
+    let cursor = host.changes(query, Some(&after)).await.unwrap().cursor;
+    let last = host.changes(query, Some(&cursor)).await.unwrap();
+    assert!(last.snapshot.is_none() && !last.has_more);
+    assert_eq!(last.changes.len(), 1);
+    assert_eq!(last.cursor, head);
+    let idle = median_ms(|| async {
+        let page = host.changes(query, Some(&head)).await.unwrap();
+        assert!(page.snapshot.is_none() && !page.has_more && page.changes.is_empty());
+        assert_eq!(page.cursor, head);
+        page
+    })
+    .await;
+    println!("changes_initial={initial:.2} changes_page_128={full:.2} changes_idle={idle:.2}");
 }
 
 #[tokio::test]
@@ -591,6 +959,7 @@ async fn host_observation_report() {
         let record = EventRecord030 {
             event_json: json!({"id":id,"data":"x".repeat(512)}).to_string(),
             receipt: persistence::flow030::FlowReceipt030 {
+                wait_started_at_ms: None,
                 event_id: id.clone(),
                 revision: index.to_string(),
                 effect_ids: vec![],
@@ -616,11 +985,15 @@ async fn host_observation_report() {
             .unwrap();
     }
     tx.commit().await.unwrap();
-    seed_humans(
+    // Both representations must contain the same 4,000 accepted events when
+    // the inline journal is converted to separate records below.
+    seed_humans_for_event(
         &host.pool,
         &identity.system_start_id,
         &identity.flow_invocation_id,
+        "event-0001",
         1_024,
+        0,
     )
     .await;
 
@@ -645,6 +1018,12 @@ async fn host_observation_report() {
     })
     .await;
     let legacy_runs = median_ms(|| async { json!(host.runs().await.unwrap()) }).await;
+    let lookup = median_ms(|| async {
+        let run = host.lookup_run("run-0999").await.unwrap().unwrap();
+        assert_eq!(run.request_id, "run-0999");
+        serde_json::to_value(run).unwrap()
+    })
+    .await;
     let inspect = median_ms(|| async {
         let page = host.projection(query.clone(), None).await.unwrap();
         assert_eq!(page.items.len(), 100);
@@ -657,6 +1036,7 @@ async fn host_observation_report() {
         page
     })
     .await;
+    change_read_timings(&host, &query).await;
     let path = f.data.join("engine.sqlite");
     let legacy_reopen = reopen_flow_ms(&path, &long.identity, "event-4000").await;
     let mut tx = host.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
@@ -676,7 +1056,7 @@ async fn host_observation_report() {
     let tail_ms = append_tail_ms(&host.pool, &mut long).await;
     let long_ms = append_ms(&host.pool, &stop_event(&long)).await;
     println!("host observation report (ms, seven samples per read, one commit per append, {} bytes of long state)", long_json.len());
-    println!("ready={ready:.2} runs_page={runs:.2} runs_legacy={legacy_runs:.2} inspect={inspect:.2} humans={humans:.2} append_short={short_ms:.2} append_long={long_ms:.2} encode_long={encode_ms:.2}");
+    println!("ready={ready:.2} runs_page={runs:.2} runs_legacy={legacy_runs:.2} lookup_run={lookup:.2} inspect={inspect:.2} humans={humans:.2} append_short={short_ms:.2} append_long={long_ms:.2} encode_long={encode_ms:.2}");
     host.close().await.unwrap();
     let reopen = reopen_flow_ms(&path, &long.identity, "benchmark:stop").await;
     println!(
@@ -685,18 +1065,66 @@ async fn host_observation_report() {
     );
 }
 
-#[tokio::test]
-async fn opens_and_replays_a_pre_checkpoint_standalone_directory() {
+async fn pre_checkpoint_fixture() -> (Fixture, Host) {
     let doc = WAIT.replace("agsdl-0.3.0", "agsdl-0.4.0");
     let f = Fixture::new(&doc);
     let host = f.open().await.unwrap();
     // Restore a pre-checkpoint schema before writing the legacy journals.
     for script in [
+        crate::sqlite::changes_rollback_sql(),
         crate::sqlite::ledger_rollback_sql(),
         crate::sqlite::journal_rollback_sql(),
     ] {
         sqlx::raw_sql(script).execute(&host.pool).await.unwrap();
     }
+    (f, host)
+}
+
+#[tokio::test]
+async fn resumes_an_uncommitted_legacy_approval_before_evaluating_it() {
+    let (f, host) = pre_checkpoint_fixture().await;
+    let runtime = host.engine.flow030();
+    let gap = runtime.install_operator_test_hook("clock.reserved");
+    let started = host.start("old".into(), entry(), false).await.unwrap();
+    let system = started.receipt.identity.system_start_id;
+    tokio::time::timeout(std::time::Duration::from_secs(8), gap.reached())
+        .await
+        .unwrap();
+    runtime.supervisors.crash_operator_fixture(&system).await;
+    let pending: String = sqlx::query_scalar(
+        "SELECT request_id FROM engine_flow030_human_requests JOIN engine_flow030_clock_events
+         USING(system_id,invocation_id) WHERE output_json IS NULL
+          AND ticket_json ->> '$.stateJson'=''",
+    )
+    .fetch_one(&host.pool)
+    .await
+    .unwrap();
+    host.pool.close().await;
+    drop(host);
+
+    let resumed = Host::open_resuming(
+        HostOptions::new(&f.data, &f.workspace, &f.source, &f.policy, &f.digest),
+        &BTreeSet::new(),
+        Ok,
+    )
+    .await
+    .unwrap();
+    assert!(!resumed.runs().await.unwrap()[0].interrupted);
+    let request = next_approval(&resumed.pool, &system).await;
+    assert_eq!(request.0, pending);
+    let scope = HumanScope030 {
+        system_start_id: system.clone(),
+        source: started.capture.source,
+    };
+    approve(&resumed, &scope, request, "yes").await;
+    await_verdict(&resumed.pool, &system).await;
+    resumed.shutdown(&[]).await.unwrap();
+    resumed.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn opens_and_replays_a_pre_checkpoint_standalone_directory() {
+    let (f, host) = pre_checkpoint_fixture().await;
     let started = host.start("old".into(), entry(), false).await.unwrap();
     let id = started.receipt.identity;
     let scope = HumanScope030 {
@@ -733,7 +1161,17 @@ async fn opens_and_replays_a_pre_checkpoint_standalone_directory() {
         "macro-agsdl-human-clock-journal/1"
     );
     drop(db);
-    assert_eq!(host.humans(scope, None).await.unwrap().total, "1");
+    let query = api::RuntimeProjectionQuery030 {
+        system_start_id: scope.system_start_id.clone(),
+        source: scope.source.clone(),
+        snapshot_id: None,
+    };
+    let page = host.changes(&query, None).await.unwrap();
+    // The original snapshot and the one-time refresh of the human clock.
+    assert_eq!(page.cursor.sequence, "2");
+    let humans = host.humans(scope, None).await.unwrap();
+    assert_eq!(humans.total, "1");
+    assert_eq!(page.snapshot.unwrap().humans, humans);
     host.shutdown(&[]).await.unwrap();
     host.close().await.unwrap();
     let after = persistence::replay_verify030::verify_path030(
@@ -897,7 +1335,7 @@ async fn wal_admission_does_not_block_another_run() {
     host.close().await.unwrap();
 }
 
-async fn next_approval(pool: &SqlitePool, system: &str) -> (String, String) {
+pub(super) async fn next_approval(pool: &SqlitePool, system: &str) -> (String, String) {
     let result = tokio::time::timeout(std::time::Duration::from_secs(8), async {
         loop {
             let request = sqlx::query_as(
@@ -948,7 +1386,7 @@ async fn approve(host: &Host, scope: &HumanScope030, request: (String, String), 
     .unwrap();
 }
 
-async fn await_verdict(pool: &SqlitePool, system: &str) {
+pub(super) async fn await_verdict(pool: &SqlitePool, system: &str) {
     tokio::time::timeout(std::time::Duration::from_secs(8), async {
         loop {
             let verdict: Option<String> = sqlx::query_scalar(

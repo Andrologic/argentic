@@ -403,7 +403,7 @@ impl Instance<'_> {
             loop {
                 self.active()?;
                 self.check_child_attempts()?;
-                if Instant::now() >= deadline {
+                if Instant::now() >= attempt.deadline {
                     return Err(ProviderError::TurnTimeout.into());
                 }
                 self.response_text_start = Some(self.text.len());
@@ -412,7 +412,7 @@ impl Instance<'_> {
                 if extra > 0 {
                     tools.enable_shell_output();
                 }
-                let response = self
+                let response = match self
                     .request(
                         turn,
                         work,
@@ -421,7 +421,12 @@ impl Instance<'_> {
                         remaining,
                         &mut attempt,
                     )
-                    .await;
+                    .await
+                {
+                    Ok(Some(response)) => Ok(response),
+                    Ok(None) => continue,
+                    Err(error) => Err(error),
+                };
                 self.persist_steer(&mut work.messages);
                 let lower = match &response {
                     Err(Failure::Provider(ProviderError::OutputLimitExceeded {
@@ -503,7 +508,7 @@ impl Instance<'_> {
                         tokio::select! {
                             biased;
                             _ = self.cancel.cancelled() => return Err(Failure::Cancelled),
-                            _ = time::timeout_at(deadline, time::sleep(delay)) => {}
+                            _ = time::timeout_at(attempt.deadline, time::sleep(delay)) => {}
                         }
                     }
                     Err(
@@ -523,7 +528,7 @@ impl Instance<'_> {
                             compaction_bytes,
                             remaining,
                             self.output_limit(remaining),
-                            Some(deadline),
+                            Some(&mut attempt.deadline),
                         )
                         .instrument(tracing::info_span!(
                             "argentic.compaction",

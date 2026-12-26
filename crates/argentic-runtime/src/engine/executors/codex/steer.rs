@@ -1,5 +1,5 @@
 //! Track native steer writes and correlate the user-message consumption receipt.
-use super::missing;
+use super::{missing, signals::TurnSignals};
 use crate::{
     agsdl_host_action_approval030::CommandApprovals030,
     agsdl_host_codex::protocol::Client,
@@ -10,6 +10,7 @@ use serde_json::Value;
 use std::sync::Arc;
 
 pub(super) struct SteerContext030 {
+    pub(super) retry: crate::engine::runtime::admission::RetrySignal,
     pub(super) operator: Option<crate::agsdl_host_flow030::operator030::AgentOperator030>,
     pub(super) inbox: crate::agsdl_host_steer030::SteerInbox030,
     pub(super) tasks: crate::tasks::StreamTasks,
@@ -118,9 +119,13 @@ impl PendingSteer030 {
         thread: &str,
         turn: &str,
         steer: &mut Option<&mut SteerContext030>,
+        mut stopping: Option<&mut TurnSignals<'_>>,
     ) -> HostResult<()> {
         if let Ok(result) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            while self.delivery.is_some() {
+            let mut requests = Default::default();
+            // Stop shares this bounded reader with the receipt. Either the
+            // matching input or the last turn measurements can arrive first.
+            while self.delivery.is_some() || stopping.is_some() {
                 let Ok(event) = client.notification().await else {
                     break;
                 };
@@ -128,7 +133,19 @@ impl PendingSteer030 {
                     continue;
                 }
                 client.check_auth_current().await?;
-                self.receive(client, &event, thread, turn, steer).await?;
+                if self.receive(client, &event, thread, turn, steer).await? {
+                    continue;
+                }
+                if let Some(signals) = stopping.as_deref_mut() {
+                    // A bad turn frame ends best-effort observation, but the
+                    // pending receipt still owns the rest of its deadline.
+                    if !matches!(
+                        signals.interrupted(client, &event, &mut requests).await,
+                        Ok(false)
+                    ) {
+                        stopping = None;
+                    }
+                }
             }
             Ok::<_, crate::persistence::dto::EngineFailure>(())
         })

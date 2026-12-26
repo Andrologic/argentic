@@ -6,6 +6,7 @@ use super::{
         append_resources, mission_text030, prompt_text, result_instructions030, skill_tool030,
     },
     mcp, missing,
+    signals::TurnSignals,
     steer::{PendingSteer030, SteerContext030},
     AdapterSink030, CodexExecutor030,
 };
@@ -196,6 +197,7 @@ impl CodexExecutor030 {
             &cancel,
         )
         .await?;
+        let measurement = crate::engine::usage::Measurement::start(&work);
         let result = async {
             #[cfg(not(test))]
             let mut profile = profile::prepare(&self.config, &required(frozen, "harnessVersion")?)?;
@@ -227,6 +229,7 @@ impl CodexExecutor030 {
             let owned = owner
                 .own_process(process)
                 .map_err(|_| failure("STOP_PENDING", "engine", "Cannot attach Codex process"))?;
+            let retry = events.retry.clone();
             let sink: AdapterSink030 = Arc::new(move |body, cancel| {
                 let events = events.clone();
                 Box::pin(async move { events.emit(body, &cancel).await })
@@ -245,6 +248,7 @@ impl CodexExecutor030 {
                 &sink,
                 equipment.turn_cancel(),
                 Some(SteerContext030 {
+                    retry,
                     operator: Some(work.operator),
                     inbox: work.steer,
                     tasks: work.tasks,
@@ -265,7 +269,11 @@ impl CodexExecutor030 {
             .await
         }
         .await;
-        equipment.close().await.and(result)
+        let outcome = equipment.close().await.and(result);
+        measurement
+            .finish(self.usage.finish(&key), &cancel, outcome.is_err())
+            .await;
+        outcome
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -318,16 +326,27 @@ impl CodexExecutor030 {
             if let (Some(thread), Some(turn)) = (&current_thread, &current_turn) {
                 let params = json!({"threadId":thread,"turnId":turn});
                 let drain_steer = current_steer && pending_steer.delivery.is_some();
+                let mut signals = TurnSignals::new(&self.usage, key, thread, turn, steer.as_ref());
                 let interrupt = async {
                     #[cfg(test)]
                     let observed = interrupt_observer.as_ref().map(|_| params.clone());
-                    let request = client.begin_request("turn/interrupt", params).await?;
+                    client.begin_request("turn/interrupt", params).await?;
                     #[cfg(test)]
                     if let (Some(operator), Some(observed)) = (&interrupt_observer, observed) {
                         operator.test_interrupt_sent(observed).await;
                     }
                     if !drain_steer {
-                        client.response(request).await?;
+                        let mut requests = Default::default();
+                        loop {
+                            let event = client.notification().await?;
+                            if !client.handle_auth_request(&event).await?
+                                && signals
+                                    .interrupted(&mut client, &event, &mut requests)
+                                    .await?
+                            {
+                                break;
+                            }
+                        }
                     }
                     Ok::<_, crate::persistence::dto::EngineFailure>(())
                 };
@@ -336,7 +355,13 @@ impl CodexExecutor030 {
                     // Keep one reader for both RPCs. A steer response or
                     // receipt can precede the interrupt response.
                     let _ = pending_steer
-                        .drain(&mut client, thread, turn, &mut steer.as_mut())
+                        .drain(
+                            &mut client,
+                            thread,
+                            turn,
+                            &mut steer.as_mut(),
+                            Some(&mut signals),
+                        )
                         .await;
                 }
             }
@@ -366,6 +391,7 @@ impl CodexExecutor030 {
         key: &(String, String),
         instructions: &str,
         approval_policy: &str,
+        retain: Option<&SteerContext030>,
     ) -> HostResult<String> {
         let auth_source = self.config.codex_auth_file().map(Path::to_path_buf);
         let external_auth = auth_source.is_some();
@@ -415,10 +441,18 @@ impl CodexExecutor030 {
             let current = format!("For this work, follow these developer instructions and result requirements. Result requirements from earlier works are no longer current.\n\n{instructions}");
             client.request("thread/inject_items", json!({"threadId":thread,"items":[{"type":"message","role":"developer","content":[{"type":"input_text","text":current}]}]})).await?;
         }
-        self.threads
-            .lock()
-            .await
-            .insert(key.clone(), thread.clone());
+        if let Some(context) = retain.filter(|_| previous.is_none()) {
+            super::bindings::record(context, &thread).await?;
+        }
+        // A fresh instance must not inherit another instance's provider
+        // history. Check and bind under one lock, including concurrent starts.
+        let mut threads = self.threads.lock().await;
+        if threads.get(key) != previous.as_ref()
+            || (previous.is_none() && threads.values().any(|bound| bound == &thread))
+        {
+            return Err(missing("thread"));
+        }
+        threads.insert(key.clone(), thread.clone());
         Ok(thread)
     }
 }

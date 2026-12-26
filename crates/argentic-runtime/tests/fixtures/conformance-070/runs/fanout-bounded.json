@@ -1,0 +1,31 @@
+{
+  "description": "A wait keeps its fan-out slot and branch identity until it ends.",
+  "document": "0.7.0/cases/fanout-bounded.json",
+  "timeline": [
+    {"work": "start", "returns": {"results": {"items": ["A", "B"]}}},
+    {"running": [{"step": "review", "item": 0}]},
+    {"work": "review", "item": 0, "returns": {"text": "first"}},
+    {"elapse": 9},
+    {"running": [{"step": "delay", "item": 0}]},
+    {"elapse": 1},
+    {"running": [{"step": "review", "item": 1}]},
+    {"work": "review", "item": 1, "returns": {"text": "second"}},
+    {"elapse": 9},
+    {"running": [{"step": "delay", "item": 1}]},
+    {"elapse": 1}
+  ],
+  "expect": {
+    "run": "succeeded",
+    "starts": {"start": 1, "review": 2, "delay": 2},
+    "joins": [
+      {
+        "join": "gather",
+        "atMs": 20,
+        "outcome": "done",
+        "branches": {"review": [{"item": "A", "text": "first"}, {"item": "B", "text": "second"}]}
+      }
+    ],
+    "cancelled": [],
+    "failures": []
+  }
+}

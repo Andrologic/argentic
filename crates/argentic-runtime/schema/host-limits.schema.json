@@ -1,0 +1,201 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "additionalProperties": false,
+  "definitions": {
+    "AgentGroupLimit": {
+      "additionalProperties": false,
+      "description": "One resource shared by the declared harnesses. Optional model names narrow the group to exact matches in the frozen plan.",
+      "properties": {
+        "harnesses": {
+          "description": "At least one exact harness name must be supplied.",
+          "items": {
+            "enum": [
+              "argentic",
+              "codex",
+              "claude-code",
+              "opencode"
+            ]
+          },
+          "minItems": 1,
+          "type": "array",
+          "uniqueItems": true
+        },
+        "limit": {
+          "description": "Maximum number of concurrent reservations for this group.",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 1.0,
+          "type": "integer"
+        },
+        "models": {
+          "default": [],
+          "description": "Empty selects all models on the listed harnesses.",
+          "items": {
+            "minLength": 1,
+            "not": {
+              "pattern": "[\\u0000-\\u001f\\u007f-\\u009f]|^[ \\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]|[ \\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]$"
+            },
+            "type": "string"
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
+        "retryCooldownMs": {
+          "description": "Pause new reservations in this group after a correlated transport retry reported by a running harness. Disabled when absent.",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 1.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "harnesses",
+        "limit"
+      ],
+      "type": "object"
+    },
+    "AgentLimits": {
+      "additionalProperties": false,
+      "description": "Concurrent agent work across all runs sharing a host context. An absent limit is unbounded. Every matching limit applies to a single reservation.",
+      "properties": {
+        "global": {
+          "default": null,
+          "description": "Maximum total reserved and physically active agent work.",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 1.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "groups": {
+          "additionalProperties": {
+            "$ref": "#/definitions/AgentGroupLimit"
+          },
+          "default": {},
+          "description": "Shared quotas by non-sensitive host-defined label.",
+          "propertyNames": {
+            "minLength": 1,
+            "not": {
+              "pattern": "[\\u0000-\\u001f\\u007f-\\u009f]|^[ \\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]|[ \\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]$"
+            },
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "harnesses": {
+          "additionalProperties": {
+            "format": "uint32",
+            "maximum": 4294967295,
+            "minimum": 1.0,
+            "type": "integer"
+          },
+          "default": {},
+          "description": "Independent maxima by captured harness name.",
+          "propertyNames": {
+            "enum": [
+              "argentic",
+              "codex",
+              "claude-code",
+              "opencode"
+            ]
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "DeliveryBacklogLimits": {
+      "additionalProperties": false,
+      "description": "Both dimensions of the per-run external delivery backlog.",
+      "properties": {
+        "bytes": {
+          "description": "Maximum combined message bytes.",
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 1.0,
+          "type": "integer"
+        },
+        "messages": {
+          "description": "Maximum unprocessed messages.",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 1.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "bytes",
+        "messages"
+      ],
+      "type": "object"
+    }
+  },
+  "description": "Host policy for concurrent work and unprocessed delivery requests. Omitted fields keep their normal host defaults.",
+  "properties": {
+    "agents": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/AgentLimits"
+        }
+      ],
+      "default": {
+        "global": null,
+        "groups": {},
+        "harnesses": {}
+      },
+      "description": "Active agents across all workflows attached to this host."
+    },
+    "deliveryBacklog": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/DeliveryBacklogLimits"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Per-run unprocessed messages and their payload bytes."
+    },
+    "maxActiveRuns": {
+      "default": null,
+      "description": "Active runs, including reserved and unconfirmed slots.",
+      "format": "uint32",
+      "maximum": 4294967295,
+      "minimum": 1.0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "maxActiveWorkPerRun": {
+      "default": null,
+      "description": "Active work per run, including calls and human approvals.",
+      "format": "uint32",
+      "maximum": 4294967295,
+      "minimum": 1.0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "maxInFlightStarts": {
+      "default": null,
+      "description": "Simultaneous Start requests, including commit readback.",
+      "format": "uint32",
+      "maximum": 4294967295,
+      "minimum": 1.0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    }
+  },
+  "title": "HostLimits",
+  "type": "object"
+}

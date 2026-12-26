@@ -34,6 +34,7 @@ pub(super) struct Port(Arc<PortState>, Option<Arc<super::CompletionShell>>);
 
 struct PortState {
     events: WorkEventSink030,
+    operator: Option<crate::harness::AgentOperator030>,
     usage: Arc<UsageJournal>,
     attempt: FlowWorkAttempt030,
     tasks: StreamTasks,
@@ -80,6 +81,7 @@ impl Port {
     pub(super) fn new(
         events: WorkEventSink030,
         work: &AgentWork030,
+        operator: Option<crate::harness::AgentOperator030>,
         inbox: SteerInbox030,
         approvals: Option<Arc<dyn crate::harness::CommandApprovals030>>,
         sources: Arc<Mutex<Sources030>>,
@@ -90,6 +92,7 @@ impl Port {
         Self(
             Arc::new(PortState {
                 events,
+                operator,
                 usage,
                 attempt: work.attempt.clone(),
                 tasks: work.tasks.clone(),
@@ -294,8 +297,12 @@ impl Hook for Port {
         &self,
         _: u32,
         call: &ToolCall,
-        _: &CancellationToken,
+        cancel: &CancellationToken,
     ) -> std::result::Result<(), Failure> {
+        // Submission is checked in decide, next to its completion check.
+        if call.name != argentic_harness::tools::SUBMIT_RESULT {
+            super::operator::before_action(self.0.operator.as_ref(), false, cancel).await?;
+        }
         if let Some(lock) = &self.0.plan_lock {
             let read_only = matches!(
                 call.name.as_str(),
@@ -622,6 +629,7 @@ impl WorkPort for Port {
         _: Option<&str>,
         cancel: &CancellationToken,
     ) -> std::result::Result<Decision, Failure> {
+        super::operator::before_action(self.0.operator.as_ref(), self.1.is_none(), cancel).await?;
         let event = match proposal {
             Proposal::Submit { turn, call } => {
                 let arguments = if self.0.credential.as_deref().is_some_and(|key| {

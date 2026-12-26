@@ -60,7 +60,7 @@ fn record(send: mpsc::UnboundedSender<String>) -> impl FnMut(Reply) -> bool + Se
 }
 
 async fn open(dir: &Path, edition: &str) -> Host {
-    let input = if edition == "0.5.0" {
+    let input = if matches!(edition, "0.5.0" | "0.7.0") {
         r#""input":{"type":"object","properties":{"n":{"type":"number"}},"required":["n"]},"#
     } else {
         ""
@@ -82,7 +82,7 @@ async fn open(dir: &Path, edition: &str) -> Host {
 
 async fn commands(session: &mut Session, edition: &str) {
     session.read(true).await;
-    let message = if edition == "0.5.0" {
+    let message = if matches!(edition, "0.5.0" | "0.7.0") {
         r#"{"resources":{"input":{"mediaType":"application/json","value":{"n":9007199254740993123456789.0012300e+99}}}}"#
     } else {
         "{}"
@@ -97,7 +97,19 @@ async fn commands(session: &mut Session, edition: &str) {
         .unwrap_or_else(|| panic!("Start failed: {started}"));
     let scope = json!({"systemStartId":id,"source":started["result"]["source"]});
     session.send(json!({"op":"runs"})).await;
-    session.send(json!({"op":"runs","page":{}})).await;
+    let inventory = session.send(json!({"op":"runs","page":{}})).await;
+    if edition == "0.7.0" {
+        let found = session
+            .send(json!({"op":"lookupRun","requestId":"start-1"}))
+            .await;
+        assert_eq!(found, inventory);
+        let absent = session
+            .send(json!({"op":"lookupRun","requestId":"start"}))
+            .await;
+        assert_eq!(absent["result"], json!({"runs":[],"nextPage":null}));
+        let active = session.send(json!({"op":"activeRuns"})).await;
+        assert_eq!(active["result"]["systemStartIds"], json!([id]));
+    }
     session.send_line(r#"{"op":"bogus"}"#, true).await;
 
     // Start can reply before the first approval opens. The first page with an
@@ -162,6 +174,14 @@ async fn commands(session: &mut Session, edition: &str) {
         .send(json!({"op":"stop","systemStartId":id,"requestId":"stop-1"}))
         .await;
     session.send(json!({"op":"shutdown","approved":[]})).await;
+    if edition == "0.7.0" {
+        let report = session.send(json!({"op":"verify","query":scope})).await;
+        assert_eq!(report["result"]["status"], "consistent", "{report}");
+        session.send(json!({"op":"capacity"})).await;
+        let active = session.send(json!({"op":"activeRuns"})).await;
+        assert_eq!(active["result"]["systemStartIds"], json!([]));
+        session.send(json!({"op":"usage","query":scope})).await;
+    }
     session.send(json!({"op":"quit","approved":[]})).await;
 }
 
@@ -248,6 +268,11 @@ async fn stdio_matches_transcript() {
             "0.5.0",
             "host-stdio-050.jsonl",
             include_str!("../../../tests/fixtures/host-stdio-050.jsonl"),
+        ),
+        (
+            "0.7.0",
+            "host-stdio-070.jsonl",
+            include_str!("../../../tests/fixtures/host-stdio-070.jsonl"),
         ),
     ];
     for (edition, file, expected) in fixtures {

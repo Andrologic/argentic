@@ -34,6 +34,10 @@ pub(crate) async fn dispatch_source_route030(
     ownership: SourceOwnership030<'_>,
     cancelled: &CancellationToken,
 ) -> Result<Apply030> {
+    #[cfg(test)]
+    host.flow030()
+        .operator_test_yield("route.source.selected")
+        .await;
     let joined = match ownership {
         SourceOwnership030::Agent(joined) => Some(joined),
         _ => None,
@@ -97,6 +101,25 @@ pub(crate) async fn dispatch_source_route030(
     use crate::engine::route::attestations::SourceOwnershipKind030;
     match (ownership, source.ownership_kind()) {
         (SourceOwnership030::Host, SourceOwnershipKind030::Host) => {}
+        (SourceOwnership030::Host, SourceOwnershipKind030::Agent) => {
+            if crate::engine::route::verifier::wait_source_origin_tx(
+                &mut tx,
+                &capture,
+                reference,
+                source.producer(),
+                &source.source_only_material().source_json,
+            )
+            .await
+            .map_err(|_| failure("AUTHORITY", "route", "Wait producer proof differs"))?
+            .is_none()
+            {
+                return Err(failure(
+                    "CORRELATION",
+                    "route",
+                    "Agent route requires its joined producer or a verified wait continuation",
+                ));
+            }
+        }
         (SourceOwnership030::Agent(_), SourceOwnershipKind030::Agent) => {}
         (SourceOwnership030::Join, SourceOwnershipKind030::Join) => {}
         (ownership, SourceOwnershipKind030::Call) => {
@@ -110,7 +133,19 @@ pub(crate) async fn dispatch_source_route030(
             .await
             .map_err(|_| failure("AUTHORITY", "route", "Call source receipt differs"))?;
             let authorized = match ownership {
-                SourceOwnership030::Host => receipt.not_started(),
+                SourceOwnership030::Host => {
+                    receipt.not_started()
+                        || crate::engine::route::verifier::wait_source_origin_tx(
+                            &mut tx,
+                            &capture,
+                            reference,
+                            source.producer(),
+                            &source.source_only_material().source_json,
+                        )
+                        .await
+                        .map_err(|_| failure("AUTHORITY", "route", "Wait call proof differs"))?
+                        .is_some()
+                }
                 SourceOwnership030::RecoveredCall(proof) => proof.matches(reference, &receipt)?,
                 SourceOwnership030::Call(joined) => {
                     joined.attempt().owner_epoch() == owner.owner_epoch
@@ -151,6 +186,10 @@ pub(crate) async fn dispatch_source_route030(
     drop(db);
     drop(gate);
     drop(lease);
+    #[cfg(test)]
+    host.flow030()
+        .operator_test_yield("route.source.committed")
+        .await;
     flow::route_preparation::prepare_route(
         host.flow030(),
         host,
@@ -207,9 +246,16 @@ pub(crate) async fn dispatch_stop_work030(
     if attempt.owner() != owner || attempt.identity() != &effect.identity {
         return Err(failure("CORRELATION", "stop", "Stop owner differs"));
     }
-    let claim = flow::claim_expected_stop_work(host.flow030(), host, pool, effect, attempt, true)
-        .await?
-        .ok_or_else(|| failure("STALE_REFERENCE", "stop", "Stop effect changed"))?;
+    let claim = flow::claim_expected_stop_work(
+        host.flow030(),
+        host,
+        pool,
+        effect,
+        attempt,
+        &flow::DispatchCapacity030::default(),
+    )
+    .await?
+    .ok_or_else(|| failure("STALE_REFERENCE", "stop", "Stop effect changed"))?;
     if claim.effect() != effect {
         return Err(failure("CORRELATION", "stop", "Stop effect differs"));
     }

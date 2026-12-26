@@ -1,0 +1,30 @@
+{
+  "contract": "agsdl-0.7.0",
+  "id": "wait-input",
+  "agents": {
+    "a": {
+      "harness": "example",
+      "permissions": "read-only",
+      "results": {"receipt": {"schema": {"type": "string"}}}
+    }
+  },
+  "mcpServers": {"applications": {"url": "https://applications.example.org/mcp"}},
+  "flow": {
+    "entry": "start",
+    "steps": {
+      "start": {"type": "agent", "agent": "a", "next": "delay"},
+      "delay": {"type": "wait", "durationMs": 2, "next": "again"},
+      "again": {"type": "wait", "durationMs": 2, "next": "check"},
+      "check": {
+        "type": "call",
+        "mcp": {"server": "applications", "tool": "check"},
+        "arguments": {"receipt": {"path": ["results", "receipt"]}, "city": {"input": ["city"]}}
+      }
+    },
+    "input": {
+      "type": "object",
+      "properties": {"city": {"type": "string"}},
+      "required": ["city"]
+    }
+  }
+}

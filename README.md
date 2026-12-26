@@ -8,7 +8,73 @@ Argentic valide et exécute des workflows [AgSDL](https://github.com/Andrologic/
 | [argentic-runtime](crates/argentic-runtime/README.md) | Moteur natif, stockage SQLite, API Rust et binaire `argentic-host`. |
 | [argentic-harness](crates/argentic-harness/README.md) | Boucle d’agent, fournisseurs de modèles locaux ou hébergés, outils et confinement. |
 
-Le cœur prend en charge les éditions AgSDL 0.3.0, 0.4.0 et 0.5.0, ainsi que le prototype d’entrée de flow. Consultez le profil natif de l’hôte pour les capacités disponibles selon l’édition et le fournisseur. [Profil natif](crates/argentic-runtime/HOST.md#support-matrix)
+Le cœur prend en charge les éditions AgSDL 0.3.0, 0.4.0, 0.5.0 et [0.7.0](docs/agsdl-070.md), ainsi que le prototype d’entrée de flow. Le [profil natif de l’hôte](crates/argentic-runtime/HOST.md#support-matrix) précise les formats et les capacités disponibles selon l’édition.
+
+Pour essayer Argentic, suivez le [guide de revue depuis le terminal](docs/revue-orchestree.md). Le premier exercice associe des décisions humaines à une attente de cinq secondes, sans modèle. Le second confie une proposition à Claude Code, puis la fait relire en parallèle par Codex et OpenCode. Une personne peut accepter, clore la revue ou demander une nouvelle version.
+
+## Choisir un harnais
+
+Chaque agent déclare son `harness` dans le workflow. L’opérateur active les harnais nécessaires au lancement d’`argentic-host`. Les options se cumulent.
+
+| Harnais | Valeur de `harness` | Option de l’hôte |
+| --- | --- | --- |
+| [Codex](crates/argentic-runtime/HOST.md#build-and-open) | `codex` | `--codex` |
+| [Claude Code](crates/argentic-runtime/HOST.md#claude-code-and-opencode) | `claude-code` | `--claude-code-config FILE` |
+| [OpenCode](crates/argentic-runtime/HOST.md#claude-code-and-opencode) | `opencode` | `--opencode-config FILE` |
+| [Argentic](crates/argentic-harness/README.md#try-it) | `argentic` | `--argentic-config FILE` |
+
+L’[exemple de relecture](crates/argentic-runtime/examples/fixtures/cli-review.json) fait travailler Claude Code puis OpenCode sur un même fichier en lecture seule. Les deux utilisent les outils et les permissions d’Argentic. Ces profils nécessitent AgSDL 0.4.0, 0.5.0, 0.7.0 ou le prototype d’entrée de flow. Le [guide de configuration](crates/argentic-runtime/HOST.md#claude-code-and-opencode) détaille les versions compatibles, l’accès aux modèles et les limites de chaque profil.
+
+## Piloter une exécution depuis plusieurs clients
+
+Sur Unix, lancez l’hôte avec `--serve --stop-on-exit` pour qu’une fermeture du
+terminal client laisse le workflow actif. Chaque client se connecte avec
+`argentic-host --connect --data DIR`. Tous les clients du même utilisateur
+ont les droits de l’opérateur. Réservez ce répertoire privé à l’hôte.
+
+Le [client Python](docs/revue-orchestree.md#piloter-une-exécution) permet de
+consulter l’état avec `status`, de suivre le travail avec `watch` et de
+répondre aux demandes avec `review`. Pour plusieurs exécutions, utilisez
+[`runs`, `inbox` et `capacity`](docs/revue-orchestree.md#retrouver-les-exécutions-les-décisions-et-la-capacité)
+pour retrouver un démarrage, repérer la prochaine échéance humaine et
+voir les places disponibles. Utilisez `sessions` pour retrouver une
+activation, `session` pour l’examiner, `response` pour lire sa réponse acceptée
+et `usage` pour consulter les compteurs. Le client propose aussi des
+commandes explicites de pause, de reprise et d’arrêt.
+
+- `capabilities` indique les harnais enregistrés et autorisés. `preflight` vérifie le workflow choisi.
+- `lookupRun` retrouve le reçu d’un démarrage par son `requestId`, même après une coupure.
+- `deliver` adresse un message à une instance. `lookupDelivery` retrouve sa remise par `deliveryId` sans renvoyer le message.
+- `changes` lit l’état et les demandes humaines. `subscribe` reprend au dernier curseur enregistré. `--connect --follow` entretient l’abonnement.
+- [`session`](docs/harness-sessions.md) décrit l’activation et son instance. `response` relit le tour accepté.
+- [`usage`](docs/usage.md) détaille les jetons, les coûts déclarés et les mesures manquantes par agent, modèle et harnais.
+- [`--limits FILE`](docs/scheduling.md) règle les plafonds de concurrence et le délai facultatif `retryCooldownMs` par groupe. `capacity` affiche les places disponibles et les agents qui attendent.
+- `verify` compare l’état au journal sans relancer les agents. `activeRuns` donne les identifiants à examiner avant un arrêt volontaire.
+- `--retain-checkpoints` conserve les conversations Argentic éligibles pour un import explicite avec `startFromCheckpoint`.
+
+## Reprendre après une coupure
+
+Activez `--resume-after-restart` dès le premier lancement pour reprendre les
+exécutions éligibles après un arrêt brutal. Cette option conserve aussi les
+points de reprise Argentic. Un arrêt volontaire de l’hôte arrête les exécutions.
+
+Avec AgSDL 0.7.0, une étape [`wait`](docs/wait-runtime.md) conserve son
+échéance pendant une coupure sans occuper un agent. Elle exige cette option
+et un graphe compatible. Les conversations Argentic conservent chacune
+leur historique et partagent le budget de l’exécution, y compris avec les
+missions Argentic isolées. Les étapes Codex, Claude Code et OpenCode doivent
+déclarer `"instance": "new"`. L’hôte vérifie les missions terminées et
+refuse la reprise si un effet externe reste incertain.
+
+Avant d’ouvrir une base existante avec cette version de développement,
+arrêtez l’hôte et sauvegardez son répertoire privé. Les migrations
+vers `standalone-025` ajoutent les reçus du budget commun Argentic,
+un contrôle de la clé de démarrage,
+le journal des changements, le suivi et l’index des décisions humaines,
+les catégories d’échec des exécuteurs et les empreintes des conversations
+Codex pour isoler les exécutions d’un même hôte.
+[Guide du serveur local](crates/argentic-runtime/HOST.md#local-server-and-multiple-clients)
+et [retour à la révision 017](crates/argentic-runtime/HOST.md#roll-back-to-standalone-017).
 
 ## Version 0.3.0
 

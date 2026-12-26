@@ -34,6 +34,9 @@ fn require(ok: bool, message: &str) -> Result<()> {
         Err(failure("CORRELATION", "humanClock", message))
     }
 }
+pub(crate) mod answer_keys;
+pub(crate) mod presentation;
+mod tickets;
 mod validation;
 pub(crate) use validation::machine_remaining_ms030;
 
@@ -59,29 +62,6 @@ pub(crate) struct HumanAnswerKey {
     pub payload_sha256: String,
 }
 
-impl HumanAnswerKey {
-    pub(crate) async fn read_receipt(
-        &self,
-        pool: &SqlitePool,
-        system_id: &str,
-    ) -> Result<Option<String>> {
-        let stored: Option<(String, String)> =
-            sqlx::query_as("SELECT payload_sha256,receipt_id FROM engine_human_answer_ids WHERE system_id=? AND answer_id=?")
-                .bind(system_id)
-                .bind(&self.id)
-                .fetch_optional(pool)
-                .await?;
-        match stored {
-            Some((digest, receipt)) if digest == self.payload_sha256 => Ok(Some(receipt)),
-            Some(_) => Err(failure(
-                "CONFLICT",
-                "answerId",
-                "answerId was already used with a different submission",
-            )),
-            None => Ok(None),
-        }
-    }
-}
 pub(crate) use crate::persistence::human_answer030::human_comment_is_empty030;
 pub use crate::persistence::human_answer030::HumanAnswer030;
 #[derive(Clone, Copy)]
@@ -395,11 +375,7 @@ impl HumanBroker030 {
             .bind(&self.identity.system_start_id).bind(&self.identity.flow_invocation_id).bind(effect_id).fetch_one(&mut *tx).await?;
         let effect: FlowEffect030 = serde_json::from_str(&raw)?;
         let FlowEffectKind030::Start {
-            work,
-            step,
-            agent,
-            message_json,
-            ..
+            work, step, agent, ..
         } = &effect.kind
         else {
             return Err(failure("CORRELATION", "humanClock", "Not a Start"));
@@ -505,39 +481,26 @@ impl HumanBroker030 {
             validation::ms(&started)? <= validation::ms(&now)?,
             "Handoff time exceeds admission",
         )?;
-        let raw_owned = serde_json::to_string(&owned)?;
         let previous: Option<String> = sqlx::query_scalar("SELECT work_json FROM engine_flow030_clock_works WHERE system_id=? AND invocation_id=? AND activation_id=?")
             .bind(&self.identity.system_start_id).bind(&self.identity.flow_invocation_id).bind(owned.work_id()).fetch_optional(&mut *tx).await?;
         if let Some(previous) = previous {
-            require(previous == raw_owned, "Conflicting clock admission")?;
+            require(
+                previous == serde_json::to_string(&owned)?,
+                "Conflicting clock admission",
+            )?;
             tx.commit().await?;
             return Ok((owned, remote_mcp));
         }
-        sqlx::query("INSERT INTO engine_flow030_clock_works(system_id,invocation_id,activation_id,start_effect_id,owner_epoch,generation,kind,work_json,admitted_ms,timeout_json,answer_timeout_json) VALUES(?,?,?,?,?,?,?,?,?,?,?)")
-            .bind(&self.identity.system_start_id).bind(&self.identity.flow_invocation_id).bind(owned.work_id()).bind(effect_id)
-            .bind(&self.owner.owner_epoch).bind(&self.generation).bind(kind).bind(&raw_owned).bind(&started).bind(&timeout).bind(&answer_timeout).execute(&mut *tx).await?;
-        let event = if kind == "approval" {
-            let choices = declaration
-                .get("next")
-                .and_then(Value::as_object)
-                .map(|m| m.keys().cloned().collect::<Vec<_>>())
-                .unwrap_or_default();
-            require(!choices.is_empty(), "Approval choices absent")?;
-            let payload = json!({"choices":choices,"message":message_json.as_ref().map(|s| argentic_core::durable_json::value(s)).transpose()?.unwrap_or(json!({})),"title":declaration["title"],"description":declaration["description"],"step":step,"work":work});
-            let request = self
-                .insert_request(
-                    &mut tx,
-                    "approval",
-                    &[owned.work_id().into()],
-                    payload,
-                    json!({"openedAtMs":started,"timeoutMs":timeout}),
-                    &started,
-                )
-                .await?;
-            json!({"kind":"approval","requestId":request,"workId":owned.work_id(),"choices":choices,"timeoutMs":timeout,"startedAtMs":started})
-        } else {
-            json!({"kind":"admit","workId":owned.work_id(),"timeoutMs":timeout,"answerTimeoutMs":answer_timeout,"startedAtMs":started})
-        };
+        let event = Self::insert_clock_admission(
+            &mut tx,
+            &owned,
+            &effect,
+            &declaration,
+            &started,
+            timeout.as_deref(),
+            answer_timeout.as_deref(),
+        )
+        .await?;
         self.reserve(&mut tx, event, &now).await?;
         #[cfg(test)]
         host.flow030()
@@ -550,6 +513,49 @@ impl HumanBroker030 {
             .await;
         Ok((owned, remote_mcp))
     }
+    async fn insert_clock_admission(
+        db: &mut SqliteConnection,
+        owned: &OwnedHumanWork030,
+        effect: &FlowEffect030,
+        declaration: &Value,
+        started: &str,
+        timeout: Option<&str>,
+        answer_timeout: Option<&str>,
+    ) -> Result<Value> {
+        if !matches!(effect.kind, FlowEffectKind030::Start { .. }) {
+            return Err(failure("CORRELATION", "humanClock", "Not a Start"));
+        }
+        let identity = &owned.identity;
+        let inserted = sqlx::query("INSERT INTO engine_flow030_clock_works(system_id,invocation_id,activation_id,start_effect_id,owner_epoch,generation,kind,work_json,admitted_ms,timeout_json,answer_timeout_json) VALUES(?,?,?,?,?,?,?,?,?,?,?)")
+            .bind(&identity.system_start_id).bind(&identity.flow_invocation_id).bind(owned.work_id()).bind(&effect.id)
+            .bind(&owned.owner.owner_epoch).bind(&owned.generation).bind(&owned.kind).bind(serde_json::to_string(owned)?)
+            .bind(started).bind(timeout).bind(answer_timeout).execute(&mut *db).await?;
+        require(
+            inserted.rows_affected() == 1,
+            "Clock admission was not recorded",
+        )?;
+        if owned.kind != "approval" {
+            return Ok(
+                json!({"kind":"admit","workId":owned.work_id(),"timeoutMs":timeout,"answerTimeoutMs":answer_timeout,"startedAtMs":started}),
+            );
+        }
+        let payload = presentation::payload(effect, declaration)?;
+        let choices = payload["choices"].clone();
+        let request = Self::insert_request(
+            identity,
+            db,
+            "approval",
+            &[owned.work_id().into()],
+            payload,
+            json!({"openedAtMs":started,"timeoutMs":timeout}),
+            started,
+        )
+        .await?;
+        Ok(
+            json!({"kind":"approval","requestId":request,"workId":owned.work_id(),"choices":choices,"timeoutMs":timeout,"startedAtMs":started}),
+        )
+    }
+
     async fn verify_work(&self, db: &mut SqliteConnection, work: &OwnedHumanWork030) -> Result<()> {
         require(
             work.identity == self.identity
@@ -583,7 +589,7 @@ impl HumanBroker030 {
         )
     }
     async fn insert_request(
-        &self,
+        identity: &FlowIdentity030,
         db: &mut SqliteConnection,
         kind: &str,
         works: &[String],
@@ -600,8 +606,12 @@ impl HumanBroker030 {
             ));
         }
         let id = uuid();
-        sqlx::query("INSERT INTO engine_flow030_human_requests(system_id,invocation_id,request_id,kind,work_ids_json,payload_json,opened_ms,deadline_json) VALUES(?,?,?,?,?,?,?,?)")
-            .bind(&self.identity.system_start_id).bind(&self.identity.flow_invocation_id).bind(&id).bind(kind).bind(json!(works).to_string()).bind(payload_json).bind(now).bind(deadline.to_string()).execute(db).await?;
+        let inserted = sqlx::query("INSERT INTO engine_flow030_human_requests(system_id,invocation_id,request_id,kind,work_ids_json,payload_json,opened_ms,deadline_json) VALUES(?,?,?,?,?,?,?,?)")
+            .bind(&identity.system_start_id).bind(&identity.flow_invocation_id).bind(&id).bind(kind).bind(json!(works).to_string()).bind(payload_json).bind(now).bind(deadline.to_string()).execute(db).await?;
+        require(
+            inserted.rows_affected() == 1,
+            "Human request was not recorded",
+        )?;
         Ok(id)
     }
     /// The owned executor supplies an attested payload (planId/text or native
@@ -646,16 +656,16 @@ impl HumanBroker030 {
         let timeout: Option<String> = sqlx::query_scalar("SELECT answer_timeout_json FROM engine_flow030_clock_works WHERE system_id=? AND invocation_id=? AND activation_id=?")
             .bind(&self.identity.system_start_id).bind(&self.identity.flow_invocation_id).bind(work.work_id()).fetch_one(&mut *tx).await?;
         let now = self.clock.now_ms().to_string();
-        let request_id = self
-            .insert_request(
-                &mut tx,
-                kind,
-                &[work.work_id().into()],
-                payload,
-                json!({"openedAtMs":now,"timeoutMs":timeout}),
-                &now,
-            )
-            .await?;
+        let request_id = Self::insert_request(
+            &self.identity,
+            &mut tx,
+            kind,
+            &[work.work_id().into()],
+            payload,
+            json!({"openedAtMs":now,"timeoutMs":timeout}),
+            &now,
+        )
+        .await?;
         self.reserve(&mut tx, json!({"kind":"open","requestId":request_id,"requestKind":kind,"reviewer":"person","workIds":[work.work_id()]}), &now).await?;
         tx.commit().await?;
         Ok(request_id)
@@ -792,7 +802,10 @@ impl HumanBroker030 {
         )?;
         let row = self.request_row(&mut tx, &input.request_id).await?;
         require(
-            row.try_get::<&str, _>("revision")? == input.expected_revision,
+            row.try_get::<&str, _>("revision")? == input.expected_revision
+                && input.expected_revision == "0"
+                && row.try_get::<Option<&str>, _>("resolution_json")?.is_none()
+                && row.try_get::<&str, _>("delivery")? == "pending",
             "Stale human revision",
         )?;
         let work_ids: Vec<String> = serde_json::from_str(row.try_get("work_ids_json")?)?;
@@ -804,11 +817,19 @@ impl HumanBroker030 {
         .fetch_one(&mut *tx)
         .await?;
         let state: FlowState030 = serde_json::from_str(&raw_state)?;
+        let kind: &str = row.try_get("kind")?;
+        if kind != "approval" {
+            let deadline = argentic_core::durable_json::value(row.try_get("deadline_json")?)?;
+            require(
+                tickets::open_clocks(&row, kind, &work_ids, &deadline)?.is_some(),
+                "Human request opening or deadline differs",
+            )?;
+        }
         require(
             !state.stopping
                 && state.verdict.is_none()
                 && work_ids.iter().all(|id| {
-                    !state.operator_holds.contains_key(id)
+                    (kind == "plan" || !state.operator_holds.contains_key(id))
                         && state.activations.iter().any(|a| {
                             &a.id == id
                                 && a.phase == "running"
@@ -818,11 +839,17 @@ impl HumanBroker030 {
                 }),
             "Human answer targets a stale visit",
         )?;
-        let kind: &str = row.try_get("kind")?;
         let payload: Value = argentic_core::durable_json::value(row.try_get("payload_json")?)?;
         let receipt_id = uuid();
-        let event = match &input.answer {
-            HumanAnswer030::Approval { choice, comment } => {
+        match &input.answer {
+            HumanAnswer030::Approval { choice, .. } => {
+                presentation::for_answer(
+                    &mut tx,
+                    &self.identity,
+                    &capture.compiled_plan_json,
+                    &input.request_id,
+                )
+                .await?;
                 require(
                     kind == "approval"
                         && payload["choices"]
@@ -830,20 +857,18 @@ impl HumanBroker030 {
                             .is_some_and(|c| c.contains(&json!(choice))),
                     "Unknown approval choice",
                 )?;
-                json!({"kind":"approvalAnswer","requestId":input.request_id,"nativeReceiptId":receipt_id,"choice":choice,"comment":comment})
             }
-            HumanAnswer030::Decision { decision, comment } => {
+            HumanAnswer030::Decision { decision, .. } => {
                 require(
                     ["ask", "plan"].contains(&kind) && ["yes", "no"].contains(&decision.as_str()),
                     "Invalid binary decision",
                 )?;
-                json!({"kind":"answer","requestId":input.request_id,"nativeReceiptId":receipt_id,"answer":{"decision":decision,"comment":comment}})
             }
             HumanAnswer030::Question { .. } => {
                 require(kind == "question", "Not a protocol question")?;
-                json!({"kind":"answer","requestId":input.request_id,"nativeReceiptId":receipt_id,"answer":null})
             }
-        };
+        }
+        let event = tickets::answer_event(&input.request_id, &receipt_id, &input.answer);
         sqlx::query("INSERT INTO engine_flow030_human_submissions VALUES(?,?,?,?,?,?,?,NULL)")
             .bind(&self.identity.system_start_id)
             .bind(&self.identity.flow_invocation_id)
@@ -873,7 +898,8 @@ impl HumanBroker030 {
         db: &mut SqliteConnection,
         id: &str,
     ) -> Result<sqlx::sqlite::SqliteRow> {
-        Ok(sqlx::query("SELECT * FROM engine_flow030_human_requests WHERE system_id=? AND invocation_id=? AND request_id=?")
+        Ok(sqlx::query(concat!("SELECT r.*,", tickets::open_proof!(),
+            " FROM engine_flow030_human_requests r WHERE r.system_id=? AND r.invocation_id=? AND r.request_id=?"))
             .bind(&self.identity.system_start_id).bind(&self.identity.flow_invocation_id).bind(id).fetch_one(db).await?)
     }
     pub(crate) async fn owned_work(&self, id: &str) -> Result<OwnedHumanWork030> {
@@ -982,10 +1008,6 @@ impl HumanBroker030 {
         Ok(sqlx::query_scalar("SELECT resolution_json IS NOT NULL FROM engine_flow030_human_requests WHERE system_id=? AND invocation_id=? AND request_id=?")
             .bind(&self.identity.system_start_id).bind(&self.identity.flow_invocation_id).bind(request).fetch_one(&self.pool).await?)
     }
-    pub(crate) async fn request_kind(&self, request: &str) -> Result<String> {
-        Ok(sqlx::query_scalar("SELECT kind FROM engine_flow030_human_requests WHERE system_id=? AND invocation_id=? AND request_id=?")
-            .bind(&self.identity.system_start_id).bind(&self.identity.flow_invocation_id).bind(request).fetch_one(&self.pool).await?)
-    }
     #[cfg(test)]
     pub(crate) async fn oldest_open(&self, work: &OwnedHumanWork030) -> Result<Option<String>> {
         let rows = sqlx::query("SELECT request_id,work_ids_json FROM engine_flow030_human_requests WHERE system_id=? AND invocation_id=? AND resolution_json IS NULL ORDER BY rowid")
@@ -1011,6 +1033,16 @@ impl HumanBroker030 {
         host: &HostState,
         request_id: &str,
     ) -> Result<ResolvedHumanDecision030> {
+        self.take_pending_resolution(host, request_id)
+            .await?
+            .ok_or_else(|| failure("STALE_REFERENCE", "approval", "Stopped approval visit"))
+    }
+
+    pub(crate) async fn take_pending_resolution(
+        &self,
+        host: &HostState,
+        request_id: &str,
+    ) -> Result<Option<ResolvedHumanDecision030>> {
         self.read_resolution(host, request_id, true).await
     }
 
@@ -1021,7 +1053,9 @@ impl HumanBroker030 {
         host: &HostState,
         request_id: &str,
     ) -> Result<ResolvedHumanDecision030> {
-        self.read_resolution(host, request_id, false).await
+        self.read_resolution(host, request_id, false)
+            .await?
+            .ok_or_else(|| failure("CORRELATION", "approval", "Action resolution absent"))
     }
 
     async fn read_resolution(
@@ -1029,7 +1063,7 @@ impl HumanBroker030 {
         host: &HostState,
         request_id: &str,
         reserve: bool,
-    ) -> Result<ResolvedHumanDecision030> {
+    ) -> Result<Option<ResolvedHumanDecision030>> {
         let lease = host.start_lease().await?;
         let _gate = host
             .run_admission_lock(&self.identity.system_start_id)
@@ -1039,12 +1073,10 @@ impl HumanBroker030 {
         let mut tx = connection.begin_with("BEGIN IMMEDIATE").await?;
         self.guard(&mut tx, &lease).await?;
         let row = self.request_row(&mut tx, request_id).await?;
+        let kind: String = row.try_get("kind")?;
+        let work_ids: Vec<String> = serde_json::from_str(row.try_get("work_ids_json")?)?;
         if !reserve {
-            require(
-                row.try_get::<&str, _>("kind")? == "ask",
-                "Expected action request",
-            )?;
-            let work_ids: Vec<String> = serde_json::from_str(row.try_get("work_ids_json")?)?;
+            require(kind == "ask", "Expected action request")?;
             if let [id] = work_ids.as_slice() {
                 if self.operator_held(&mut tx, id).await? {
                     return Err(failure(
@@ -1060,22 +1092,43 @@ impl HumanBroker030 {
             raw.is_some() && row.try_get::<&str, _>("delivery")? == "pending",
             "Resolution absent or already reserved; inspect instead of replay",
         )?;
+        // A previous decision in this same batch can have satisfied a
+        // quorum. StopWork owns the waiting task from that point, even
+        // before the supervisor joins it. Keep the clock's resolution as
+        // evidence but never reserve it or publish a second terminal event.
+        if kind == "approval" {
+            let [work] = work_ids.as_slice() else {
+                return Err(failure("CORRELATION", "approval", "Invalid approval work"));
+            };
+            if sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM engine_flow030_runs r, json_each(r.state_json,'$.activations') a
+                 WHERE r.system_id=? AND r.invocation_id=? AND a.value ->> '$.id'=?
+                   AND a.value ->> '$.stopEffectId' IS NOT NULL AND a.value ->> '$.result' IS NULL)",
+            )
+            .bind(&self.identity.system_start_id)
+            .bind(&self.identity.flow_invocation_id)
+            .bind(work)
+            .fetch_one(&mut *tx).await? {
+                tx.commit().await?;
+                return Ok(None);
+            }
+        }
         validation::validate_stored(self, &mut tx, request_id).await?;
         let decision = ResolvedHumanDecision030 {
             identity: self.identity.clone(),
             owner: self.owner.clone(),
             generation: self.generation.clone(),
             request_id: request_id.into(),
-            work_ids: serde_json::from_str(row.try_get("work_ids_json")?)?,
-            kind: row.try_get("kind")?,
-            payload: serde_json::from_str(row.try_get("payload_json")?)?,
-            resolution: serde_json::from_str(raw.as_deref().unwrap())?,
+            work_ids,
+            kind,
+            payload: argentic_core::durable_json::value(row.try_get("payload_json")?)?,
+            resolution: argentic_core::durable_json::value(raw.as_deref().unwrap())?,
         };
         if reserve {
             self.reserve_resolution(&mut tx, request_id).await?;
         }
         tx.commit().await?;
-        Ok(decision)
+        Ok(Some(decision))
     }
 
     async fn reserve_resolution(&self, db: &mut SqliteConnection, request_id: &str) -> Result<()> {

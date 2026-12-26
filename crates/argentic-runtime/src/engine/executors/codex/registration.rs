@@ -26,6 +26,9 @@ impl HarnessAdapter030 for CodexAdapter030 {
     fn adapter_id(&self) -> &str {
         api::CODEX_ADAPTER
     }
+    fn session_capabilities(&self) -> Option<crate::harness::SessionCapabilities> {
+        Some(crate::harness::SessionCapabilities::CODEX)
+    }
     fn module_json(&self) -> &str {
         &self.0
     }
@@ -57,7 +60,20 @@ impl HarnessAdapter030 for CodexAdapter030 {
                 return Ok(observation(&observed));
             }
             let status = api::codex_status(host).await;
-            Err(failure(&status.code, "engine", "Official private Codex profile is not ready; consult the documented login procedure"))
+            // Return fixed operator guidance, never the executable's raw
+            // version, output, private paths or account information.
+            let message = match status.code.as_str() {
+                "CODEX_NOT_INSTALLED" => "Select the native executable of an official Codex package with ARGENTIC_CODEX_EXECUTABLE",
+                "CODEX_PLATFORM_UNQUALIFIED" => "This Codex profile requires Linux ARM64 or macOS ARM64",
+                "CODEX_VERSION_UNQUALIFIED" => "Use Codex 0.167.x, or exactly 0.171.0 or 0.180.0 with the read-only profile on ARM64",
+                "CODEX_PACKAGE_INCOMPLETE" => "Install the complete official Codex package with its matching native helpers",
+                "CODEX_PROFILE_UNQUALIFIED" => "Check the private Codex profile and its read-only policy. On Linux keep host data and workspace outside /tmp",
+                "CODEX_SANDBOX_UNQUALIFIED" => "The native Codex tool sandbox could not be verified on this host",
+                "CODEX_AUTH_VERSION_UNQUALIFIED" => "External Codex authentication requires exactly 0.167.0. Use the private login for other qualified versions",
+                "CODEX_LOGIN_REQUIRED" => "Sign in to the private Codex profile for this data directory",
+                _ => "The private Codex profile is unavailable. Check the native profile requirements in HOST.md",
+            };
+            Err(failure(&status.code, "engine", message))
         })
     }
 
@@ -84,7 +100,12 @@ impl HarnessAdapter030 for CodexAdapter030 {
     }
 
     fn supports_host_approval(&self) -> bool {
-        cfg!(all(target_os = "macos", target_arch = "aarch64"))
+        // Workflow approvals run in the host, including with a read-only
+        // Codex profile. Native tool requests keep their separate checks.
+        cfg!(all(
+            any(target_os = "macos", target_os = "linux"),
+            target_arch = "aarch64"
+        ))
     }
     fn supports_mcp_equipment(&self) -> bool {
         true

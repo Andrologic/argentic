@@ -26,6 +26,8 @@ use sqlx::{Row, SqliteConnection};
 use std::collections::BTreeSet;
 
 mod path_failure;
+mod wait;
+pub(crate) use wait::wait_source_origin_tx;
 
 type Verified<T> = std::result::Result<T, StoreError030>;
 fn require(value: bool) -> Verified<()> {
@@ -170,8 +172,14 @@ impl SqlRouteMaterialVerifier030 {
         let row = sqlx::query("SELECT preparation_effect_id,owner_epoch,generation,capture_sha256,native_receipt_id,receipt_kind,work_event_id,producer_json,source_json FROM engine_flow030_route_source_attestations WHERE system_id=? AND invocation_id=? AND prepare_id=?")
             .bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(&reference.prepare_id).fetch_optional(&mut *db).await?.ok_or(StoreError030::Authority)?;
         require(
-            row.try_get::<&str, _>("owner_epoch")? == self.owner.owner_epoch
-                && row.try_get::<&str, _>("generation")? == self.generation
+            crate::engine::flow::wait::route_owner_matches(
+                db,
+                reference,
+                producer,
+                (row.try_get("owner_epoch")?, row.try_get("generation")?),
+                (&self.owner.owner_epoch, &self.generation),
+            )
+            .await?
                 && row.try_get::<&str, _>("capture_sha256")? == capture_sha
                 && !row.try_get::<&str, _>("native_receipt_id")?.is_empty(),
         )?;
@@ -208,20 +216,19 @@ impl SqlRouteMaterialVerifier030 {
                         producer.kind.as_str()
                     },
         )?;
+        let historical = if matches!(kind, "agentWork" | "error") {
+            wait_source_origin_tx(db, capture, reference, producer, &material.source_json).await?
+        } else {
+            None
+        };
+        let (origin, writer) = historical
+            .as_ref()
+            .map_or((&self.owner, &self.generation), |(o, g)| (o, g));
         if kind == "agentWork" {
             let event_id: &str = row
                 .try_get::<Option<&str>, _>("work_event_id")?
                 .ok_or(StoreError030::Authority)?;
-            verify_accepted_work(
-                db,
-                capture,
-                producer,
-                &source,
-                event_id,
-                &self.owner,
-                &self.generation,
-            )
-            .await?;
+            verify_accepted_work(db, capture, producer, &source, event_id, origin, writer).await?;
         } else {
             require(
                 row.try_get::<Option<&str>, _>("work_event_id")?.is_none()
@@ -230,18 +237,11 @@ impl SqlRouteMaterialVerifier030 {
             )?;
             let prestart_failure = kind == "error"
                 && producer.kind != "join"
-                && verify_native_failure_source_tx(db, capture, producer, &self.owner).await?;
+                && verify_native_failure_source_tx(db, capture, producer, origin).await?;
             if prestart_failure {
                 // The accepted failure has no physical work to join.
             } else if producer.kind == "approval" || producer.kind == "compose" {
-                verify_human_compose_source_tx(
-                    db,
-                    capture,
-                    producer,
-                    &self.owner,
-                    &self.generation,
-                )
-                .await?;
+                verify_human_compose_source_tx(db, capture, producer, origin, writer).await?;
                 if producer.kind == "approval" && kind == "human" {
                     require(
                         source.pointer("/provenance/prompt")
@@ -263,7 +263,7 @@ impl SqlRouteMaterialVerifier030 {
                 verify_call_source_tx(db, capture, producer, &self.owner, &self.generation).await?;
             } else if kind == "error" && producer.kind == "join" && reference.route.kind != "error"
             {
-                verify_native_failure_source_tx(db, capture, producer, &self.owner).await?;
+                verify_native_failure_source_tx(db, capture, producer, origin).await?;
             } else if kind == "error" && producer.kind == "join" {
                 verify_join_error_source_tx(
                     db,
@@ -474,7 +474,7 @@ pub(crate) async fn unique_agent_work_event_tx(
     Ok(event_id)
 }
 
-async fn verify_accepted_work(
+pub(in crate::engine) async fn verify_accepted_work(
     db: &mut SqliteConnection,
     capture: &StartCapture030,
     producer: &Producer030,

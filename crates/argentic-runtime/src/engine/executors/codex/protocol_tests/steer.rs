@@ -208,6 +208,7 @@ async fn owned_steer_waits_for_consumption_and_lost_ack_is_never_replayed() {
                         &sink,
                         &task_cancel,
                         Some(SteerContext030 {
+                            retry: Default::default(),
                             operator: None,
                             inbox,
                             tasks: registry,

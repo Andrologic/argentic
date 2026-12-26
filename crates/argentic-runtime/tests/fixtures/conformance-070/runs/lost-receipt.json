@@ -1,0 +1,25 @@
+{
+  "description": "An external effect occurred but no evidence of completion survives. Recovery reports uncertainty without retrying.",
+  "document": "0.7.0/cases/application-follow-up.json",
+  "timeline": [
+    {"work": "send", "tool": {"content": {"receipt": "R-1"}}},
+    {"elapse": 86400000},
+    {"work": "review", "returns": {"text": "Complete."}},
+    {"elapse": 86400000},
+    {"running": [{"step": "followUp"}]},
+    {"hostRestart": "interrupt", "lostReceipt": "followUp"},
+    {"runState": "interrupted"}
+  ],
+  "expect": {
+    "run": "interrupted",
+    "starts": {"send": 1, "review": 1, "wait": 1, "followUp": 1},
+    "joins": [],
+    "cancelled": [],
+    "failures": [],
+    "calls": [
+      {"step": "send", "atMs": 0, "arguments": {}},
+      {"step": "followUp", "atMs": 172800000, "arguments": {"receipt": "R-1"}}
+    ],
+    "uncertain": [{"step": "followUp"}]
+  }
+}

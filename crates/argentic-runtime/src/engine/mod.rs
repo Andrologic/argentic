@@ -21,4 +21,5 @@ pub(crate) mod qualification;
 pub(crate) mod route;
 pub(crate) mod runtime;
 pub(crate) mod steer;
+pub(crate) mod usage;
 pub(crate) mod work;

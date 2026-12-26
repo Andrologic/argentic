@@ -353,8 +353,8 @@ fn request() -> CallRequest {
     }
 }
 
-fn dummy_host() -> Arc<TestHost> {
-    Arc::new(TestHost::new(LaunchGrant::Mcp(Box::new(CapturedServer {
+fn dummy_server() -> CapturedServer {
+    CapturedServer {
         document_name: "unused".into(),
         capture_digest: "unused".into(),
         protocol: Protocol::Legacy,
@@ -366,7 +366,40 @@ fn dummy_host() -> Arc<TestHost> {
             headers: Default::default(),
             tool_schema: None,
         }),
-    }))))
+    }
+}
+
+fn dummy_host() -> Arc<TestHost> {
+    Arc::new(TestHost::new(LaunchGrant::Mcp(Box::new(dummy_server()))))
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_or_blocked_mcp_listener_leaves_cleanup_uncertain() {
+    for cancelled in [true, false] {
+        let mut session = start(dummy_server()).unwrap();
+        let Wire::Http(http) = &mut session.wire else {
+            unreachable!()
+        };
+        let listener = tokio::spawn(std::future::pending());
+        let observer = listener.abort_handle();
+        if cancelled {
+            listener.abort();
+        }
+        http.listener = Some(listener);
+
+        let started = tokio::time::Instant::now();
+        let (evidence, cleanup) = session.shutdown(false).await;
+        assert!(observer.is_finished());
+        assert_eq!(started.elapsed() >= Duration::from_secs(5), !cancelled);
+        assert_eq!(cleanup.unwrap().code, "UNCERTAIN");
+        assert!(matches!(
+            evidence,
+            PhysicalEvidence::Remote {
+                termination_proven: false,
+                ..
+            }
+        ));
+    }
 }
 
 // Exercises transport only. Product dispatch remains closed pending the parent fence.
@@ -736,9 +769,7 @@ async fn stdio_mcp_times_out_ping_reply_when_peer_stops_reading() {
 }
 
 #[cfg(target_os = "linux")]
-#[tokio::test]
-async fn stdio_ping_during_initialization_does_not_mark_a_tool_in_flight() {
-    let root = tempfile::tempdir().unwrap();
+async fn initialized_ping_session(root: &std::path::Path) -> Session {
     let script = r#"
 IFS= read -r initialize
 printf '%s\n' '{"jsonrpc":"2.0","id":"ping","method":"ping"}'
@@ -756,7 +787,7 @@ exec /bin/sleep 60
             arguments: vec!["-c".into(), script.into()],
             secret_values: Vec::new(),
             grant: CommandGrant {
-                workspace: root.path().canonicalize().unwrap(),
+                workspace: root.canonicalize().unwrap(),
                 environment: Default::default(),
                 sandbox: crate::agsdl_host_confinement::SandboxPolicy::from_authorized_ceilings(
                     "mcp-stdio-ping-fixture".into(),
@@ -776,10 +807,47 @@ exec /bin/sleep 60
     .await
     .expect("initialization did not finish")
     .unwrap();
+    session
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn stdio_ping_during_initialization_does_not_mark_a_tool_in_flight() {
+    let root = tempfile::tempdir().unwrap();
+    let session = initialized_ping_session(root.path()).await;
     // An automatic ping reply is not a tool dispatch.
     assert!(!session.tool_in_flight());
     let (_evidence, cleanup) = session.shutdown(false).await;
     assert!(cleanup.is_none(), "{cleanup:?}");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn failed_mcp_stderr_drain_leaves_cleanup_uncertain() {
+    let root = tempfile::tempdir().unwrap();
+    let mut session = initialized_ping_session(root.path()).await;
+    let Wire::Stdio { stderr, .. } = &mut session.wire else {
+        unreachable!()
+    };
+    let real_drain = std::mem::replace(
+        stderr,
+        tokio::spawn(async { Err(std::io::Error::other("private server detail")) }),
+    );
+    let (evidence, cleanup) = session.shutdown(false).await;
+    real_drain.await.unwrap().unwrap();
+    let error = cleanup.unwrap();
+    assert_eq!(error.code, "UNCERTAIN");
+    assert!(error.detail.contains("stderr"));
+    assert!(!error.detail.contains("private server detail"));
+    assert!(matches!(
+        evidence,
+        PhysicalEvidence::Local {
+            leader_reaped: true,
+            tree_termination_succeeded: true,
+            streams_joined: false,
+            ..
+        }
+    ));
 }
 
 #[cfg(target_os = "linux")]

@@ -1,0 +1,18 @@
+{
+  "contract": "agsdl-0.7.0",
+  "id": "error-delay",
+  "agents": {},
+  "mcpServers": {"applications": {"url": "https://applications.example.org/mcp"}},
+  "flow": {
+    "entry": "start",
+    "steps": {
+      "start": {"type": "call", "command": "prepare", "next": [], "onError": "delay"},
+      "delay": {"type": "wait", "durationMs": 1, "next": "check"},
+      "check": {
+        "type": "call",
+        "mcp": {"server": "applications", "tool": "check"},
+        "arguments": {"code": {"path": ["error", "code"]}}
+      }
+    }
+  }
+}

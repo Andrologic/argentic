@@ -12,6 +12,7 @@ mod long_mission;
 mod read_conflicts;
 mod read_cycle;
 mod shell_output;
+mod steer_retry;
 
 #[test]
 fn review_denial_limit_counts_across_turns_and_latches_until_work_ends() {

@@ -441,6 +441,7 @@ fn exceeds(count: usize, maximum: &str) -> Result<bool> {
 pub(crate) fn preflight_expansion(
     targets: &[RouteTarget],
     source: &RouteSource,
+    output: &messages::RouteOutput,
 ) -> Result<Expansion> {
     let mut batches = Vec::new();
     for (target_index, target) in targets.iter().enumerate() {
@@ -457,7 +458,7 @@ pub(crate) fn preflight_expansion(
         };
         let batch = (|| {
             let selected = messages::select_value(
-                &source.output_json,
+                &output.selected,
                 each,
                 &ItemContext::Absent,
                 source.provenance.results.as_deref().unwrap_or(&[]),

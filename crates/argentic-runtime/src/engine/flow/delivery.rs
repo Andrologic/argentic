@@ -119,14 +119,24 @@ pub struct DeliveryReceipt030 {
     pub revision: String,
 }
 
+pub(crate) fn delivery_event_id(key: &str) -> Result<String> {
+    if key.is_empty() || key.len() > 128 {
+        return Err(failure(
+            "INPUT_CONSTRAINT",
+            "deliveryId",
+            "A delivery ID must contain 1 to 128 UTF-8 bytes",
+        ));
+    }
+    Ok(format!("deliver030:{:x}", Sha256::digest(key.as_bytes())))
+}
+
 pub(crate) async fn deliver030(
     host: &HostState,
     pool: &SqlitePool,
     request: DeliveryRequest030,
 ) -> Result<DeliveryReceipt030> {
-    if request.delivery_id.is_empty()
-        || request.delivery_id.len() > 128
-        || request.message_json.len() > 1_000_000
+    let event_id = delivery_event_id(&request.delivery_id)?;
+    if request.message_json.len() > 1_000_000
         || !["queue", "steer"].contains(&request.delivery.as_str())
         || request.instance.as_ref().is_some_and(|s| {
             s == "new"
@@ -255,10 +265,6 @@ pub(crate) async fn deliver030(
     let state = flow_store030::read_state_tx(&mut tx, &authority, &capture.identity)
         .await
         .map_err(store_error)?;
-    let event_id = format!(
-        "deliver030:{:x}",
-        Sha256::digest(request.delivery_id.as_bytes())
-    );
     let kind = FlowEventKind030::Deliver {
         agent: request.agent_name,
         instance: request
@@ -282,10 +288,17 @@ pub(crate) async fn deliver030(
             if let FlowEventKind030::Deliver {
                 agent,
                 instance,
+                delivery,
                 message_json,
                 ..
             } = &kind
             {
+                crate::harness::require_delivery(
+                    &capture.registry_json,
+                    &plan.agents,
+                    agent,
+                    delivery,
+                )?;
                 let hold = state
                     .instances
                     .iter()

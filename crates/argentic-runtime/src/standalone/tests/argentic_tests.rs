@@ -15,14 +15,26 @@ use tokio::sync::oneshot;
 #[path = "argentic_mcp_stdio_linux.rs"]
 mod linux_mcp_stdio;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "cli_harnesses.rs"]
+mod cli_harnesses;
 #[path = "argentic_completion.rs"]
 mod completion;
 mod delegation;
 #[path = "argentic_response.rs"]
 mod response;
+#[path = "agent_route_recovery.rs"]
+mod route_recovery;
 
 fn opt_in() -> BTreeSet<String> {
     BTreeSet::from(["argentic".into()])
+}
+
+fn retry_limits() -> crate::host::AgentLimits {
+    serde_json::from_value(json!({"groups":{"team":{
+        "limit":2,"harnesses":["argentic","claude-code","opencode"],"retryCooldownMs":60000
+    }}}))
+    .unwrap()
 }
 
 async fn open(f: &Fixture, memory: bool) -> Host {
@@ -858,6 +870,15 @@ async fn check_active_work_budget_fanout(limit: Option<NonZeroU32>) {
 
 #[tokio::test]
 async fn active_work_budget_steers_running_work_before_a_deferred_start() {
+    check_steer_before_deferred_start(false).await;
+}
+
+#[tokio::test]
+async fn harness_budget_steers_running_work_before_a_deferred_start() {
+    check_steer_before_deferred_start(true).await;
+}
+
+async fn check_steer_before_deferred_start(harness_limit: bool) {
     let mut server = Server::start().await;
     let mut doc = document();
     doc.as_object_mut().unwrap().remove("flow");
@@ -865,8 +886,16 @@ async fn active_work_budget_steers_running_work_before_a_deferred_start() {
     let host = open(&fixture, false)
         .await
         .with_argentic(server.config(None))
+        .unwrap();
+    let host = if harness_limit {
+        host.with_agent_limits(crate::host::AgentLimits {
+            harnesses: BTreeMap::from([("argentic".into(), NonZeroU32::MIN)]),
+            ..Default::default()
+        })
         .unwrap()
-        .with_max_active_work_per_run(NonZeroU32::MIN);
+    } else {
+        host.with_max_active_work_per_run(NonZeroU32::MIN)
+    };
     let run = host
         .start_with_harnesses("start".into(), None, &opt_in())
         .await
@@ -918,6 +947,7 @@ async fn active_work_budget_steers_running_work_before_a_deferred_start() {
     }
 
     let alpha = receive_signal(&mut server, alpha, "Alpha live signal", "Beta work").await;
+    assert_eq!(host.agent_capacity().harnesses["argentic"].waiting, 1);
     let pending: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM engine_flow030_outbox WHERE system_id=? AND status='pending'
          AND json_extract(effect_json,'$.kind.kind')='steer'
@@ -928,6 +958,26 @@ async fn active_work_budget_steers_running_work_before_a_deferred_start() {
     .await
     .unwrap();
     assert_eq!(pending, 1);
+    let query = api::RuntimeProjectionQuery030 {
+        system_start_id: scope.system_start_id.clone(),
+        source: scope.source.clone(),
+        snapshot_id: Some(scope.snapshot_id.clone()),
+    };
+    let read = async |key: &str| {
+        host.lookup_delivery(&query, key)
+            .await
+            .unwrap()
+            .delivery
+            .unwrap()
+    };
+    let signal = read("Beta queued signal").await;
+    let target = read("Beta work").await;
+    assert!(!signal.admitted && !target.admitted);
+    assert_eq!(
+        signal.target_activation_id.as_ref(),
+        Some(&target.activation_id)
+    );
+    assert!(signal.steered_into.is_none());
     submit_done(alpha);
     let beta = server.next().await;
     assert!(beta.body["messages"].to_string().contains("Beta work"));
@@ -945,6 +995,10 @@ async fn active_work_budget_steers_running_work_before_a_deferred_start() {
         finished == 2
     })
     .await;
+    let received = read("Beta queued signal").await;
+    assert_eq!(received.accepted_revision, signal.accepted_revision);
+    assert_eq!(received.steered_into, Some(target.activation_id));
+    assert!(!received.admitted && read("Beta work").await.admitted);
     host.shutdown(&[scope.system_start_id]).await.unwrap();
     host.close().await.unwrap();
 }
@@ -1018,6 +1072,21 @@ async fn check_delivery_backlog(limited: bool) {
         result = &mut lost => panic!("delivery returned before the ACK barrier: {result:?}"),
     }
     drop(lost);
+    let query = api::RuntimeProjectionQuery030 {
+        system_start_id: scope.system_start_id.clone(),
+        source: scope.source.clone(),
+        snapshot_id: Some(scope.snapshot_id.clone()),
+    };
+    let receipt = host
+        .lookup_delivery(&query, "first")
+        .await
+        .unwrap()
+        .delivery
+        .unwrap();
+    assert!(!receipt.admitted);
+    assert_eq!(receipt.statuses, ["sent", "queued"]);
+    assert_eq!(receipt.instance.as_deref(), Some("main"));
+    assert!(receipt.steered_into.is_none());
     let second = input("second", "waiting", 2048);
     let retained = host.deliver(second.clone()).await.unwrap();
     if limited {
@@ -1074,6 +1143,15 @@ async fn check_delivery_backlog(limited: bool) {
     let (events, journal_bytes, state_bytes) = snapshot().await.unwrap();
     assert_eq!(events, (1 + expected_backlog) as i64);
     let recovered = host.deliver(first).await.unwrap();
+    assert_eq!(receipt.event_id, recovered.event_id);
+    assert_eq!(receipt.accepted_revision, recovered.revision);
+    assert_eq!(
+        host.lookup_delivery(&query, "first")
+            .await
+            .unwrap()
+            .delivery,
+        Some(receipt)
+    );
     assert_eq!(
         recovered.revision.parse::<u64>().unwrap() + 1,
         retained.revision.parse::<u64>().unwrap()
@@ -1117,6 +1195,42 @@ async fn check_delivery_backlog(limited: bool) {
     let state = finish(&host, &run).await;
     assert_eq!(state["verdict"], "cancelled");
     let stop_ms = stop_started.elapsed().as_millis();
+    let completed = host
+        .lookup_delivery(&query, "active")
+        .await
+        .unwrap()
+        .delivery
+        .unwrap();
+    assert!(completed.admitted);
+    assert!(completed.statuses.iter().any(|s| s == "consumed"));
+    let mut broken: persistence::flow030::FlowState030 =
+        serde_json::from_value(state.clone()).unwrap();
+    broken
+        .activations
+        .iter_mut()
+        .find(|a| a.id == completed.activation_id)
+        .unwrap()
+        .result = None;
+    let mut tx = host.pool.begin().await.unwrap();
+    let error =
+        persistence::replay_verify030::delivery_receipt(&mut tx, &broken, &completed.event_id)
+            .await
+            .unwrap_err();
+    assert_eq!(error.code, "CORRELATION");
+    tx.rollback().await.unwrap();
+    let stopped = ["first", "second"];
+    let mut admitted = 0;
+    for key in stopped {
+        let delivery = host
+            .lookup_delivery(&query, key)
+            .await
+            .unwrap()
+            .delivery
+            .unwrap();
+        admitted += usize::from(delivery.admitted);
+        assert!(!delivery.statuses.iter().any(|s| s == "consumed"));
+    }
+    assert_eq!(admitted, 1);
     assert!(tokio::time::timeout(WAIT_FOR, stream_closed)
         .await
         .unwrap()
@@ -1185,6 +1299,15 @@ async fn unrelated_delivery_and_stop_survive_damaged_input_history() {
             .rows_affected(),
         1
     );
+    let query = api::RuntimeProjectionQuery030 {
+        system_start_id: identity.system_start_id.clone(),
+        source: run.capture.source.clone(),
+        snapshot_id: Some(identity.snapshot_id.clone()),
+    };
+    assert_eq!(
+        host.lookup_delivery(&query, "work").await.unwrap_err().code,
+        "CORRELATION"
+    );
     for text in ["original-input ", "damaged-input "] {
         assert_eq!(
             host.deliver(delivery("work", text)).await.unwrap_err().code,
@@ -1194,6 +1317,14 @@ async fn unrelated_delivery_and_stop_survive_damaged_input_history() {
     let next = delivery("next", "independent-input ");
     let queued = host.deliver(next.clone()).await.unwrap();
     assert_eq!(host.deliver(next).await.unwrap().revision, queued.revision);
+    let seen = host
+        .lookup_delivery(&query, "next")
+        .await
+        .unwrap()
+        .delivery
+        .unwrap();
+    assert_eq!(seen.accepted_revision, queued.revision);
+    assert!(!seen.admitted);
     submit_done(active);
 
     let turned = server.next().await;
@@ -1757,7 +1888,17 @@ async fn steers_active_shared_work_and_preserves_the_conversation() {
         followup.tool("agsdl_submit_result", submission);
         let state = finish(&host, &run).await;
         assert_eq!(state["verdict"], "succeeded", "{state}");
-        assert_eq!(state["steerDeliveries"][0]["status"], "consumed", "{state}");
+        let signal = &state["steerDeliveries"][0];
+        assert_eq!(signal["status"], "consumed", "{state}");
+        let system = &run.receipt.identity.system_start_id;
+        let delivery = host
+            .session(system, signal["deliveryActivationId"].as_str().unwrap())
+            .await
+            .unwrap();
+        assert!(!delivery.admitted);
+        let target = delivery.steered_into.as_deref().unwrap();
+        assert_eq!(signal["work"]["activationId"], target);
+        assert!(host.session(system, target).await.unwrap().admitted);
         close(&host).await;
     }
 }
@@ -1971,10 +2112,12 @@ async fn resumed_argentic_work_compacts_an_old_mission_without_repository_guidan
         activation_id: state["activations"][0]["id"].as_str().unwrap().into(),
     };
 
-    // Simulate history recorded when the provider had a larger context window.
+    // Simulate a single-work checkpoint from before digests, recorded when
+    // the provider had a larger context window. A bound transcript cannot
+    // be rewritten without invalidating the import.
     let seeded = sqlx::query(
         "UPDATE engine_argentic_session_checkpoints
-         SET history = CAST(json_replace(CAST(history AS TEXT), '$.messages[0].User', ?) AS BLOB)
+         SET history = CAST(json_replace(json_remove(CAST(history AS TEXT), '$.restartDigest'), '$.messages[0].User', ?) AS BLOB)
          WHERE system_id = ? AND activation_id = ?
            AND json_type(CAST(history AS TEXT), '$.messages[0].User') = 'text'",
     )
@@ -3058,11 +3201,83 @@ async fn check_compaction_request_budget(limit: bool) {
 }
 
 #[tokio::test]
+async fn transport_backoff_defers_the_next_run_and_still_allows_stop() {
+    for stop in [false, true] {
+        let mut server = Server::start().await;
+        let fixture = Fixture::new(&document().to_string());
+        let delay = if stop { 60_000_u32 } else { 1_500 };
+        let mut limits = retry_limits();
+        let group = limits.groups.get_mut("team").unwrap();
+        group.limit = NonZeroU32::MIN;
+        group.retry_cooldown_ms = NonZeroU32::new(delay);
+        let host = open(&fixture, true)
+            .await
+            .with_agent_limits(limits)
+            .unwrap()
+            .with_argentic(server.config(None))
+            .unwrap();
+        let active = start(&host).await;
+        let first = server.next().await;
+        let next = host
+            .start_with_harnesses(
+                "next".into(),
+                Some(EngineEntry {
+                    delivery_id: "next".into(),
+                    message_json: "{}".into(),
+                }),
+                &opt_in(),
+            )
+            .await
+            .unwrap();
+        until(async || host.agent_capacity().global.waiting == 1).await;
+        let began = tokio::time::Instant::now();
+        first.throttle(0, Body::from("retry"));
+        let submit = |request: Request| {
+            request.tool(
+                "agsdl_submit_result",
+                json!({"results":{"report":{"body":"done"}}}),
+            )
+        };
+        submit(server.next().await);
+        completed(&finish(&host, &active).await);
+        if stop {
+            let capacity = host.agent_capacity();
+            assert_eq!(capacity.global.waiting, 1);
+            assert_eq!(capacity.global.active, 0);
+            host.stop(EngineStopRequest {
+                request_id: "cancel-pending".into(),
+                system_start_id: next.receipt.identity.system_start_id.clone(),
+                activation_id: None,
+            })
+            .await
+            .unwrap();
+            assert_eq!(finish(&host, &next).await["verdict"], "cancelled");
+            assert!(!server.has_pending_request());
+            assert!(host.agent_capacity().groups["team"]
+                .cooldown_remaining_ms
+                .is_some());
+        } else {
+            let request = server.next_for("automatic wake after retry backoff").await;
+            assert!(began.elapsed() >= Duration::from_millis(delay.into()));
+            submit(request);
+            completed(&finish(&host, &next).await);
+            assert!(host.agent_capacity().groups["team"]
+                .cooldown_remaining_ms
+                .is_none());
+        }
+        assert!(host.agent_capacity().runs.is_empty());
+        close(&host).await;
+    }
+}
+
+#[tokio::test]
 async fn h14_argentic_journals_retry_fallback_usage_and_finish() {
     let mut server = Server::start().await;
     let f = Fixture::new(&document().to_string());
     let host = open(&f, false)
         .await
+        .with_agent_limits(retry_limits())
+        .unwrap()
         .with_argentic(server.config(None))
         .unwrap();
     let run = start(&host).await;
@@ -3119,6 +3334,10 @@ async fn h14_argentic_journals_retry_fallback_usage_and_finish() {
     assert_eq!(first["wireAttempts"], 2);
     assert_eq!(first["retries"], 1);
     assert_eq!(first["effortFallback"], true);
+    // Both fallbacks adapt unsupported request options, without backoff.
+    assert!(host.agent_capacity().groups["team"]
+        .cooldown_remaining_ms
+        .is_none());
     let second = &rows[1]["usage"];
     assert_eq!(second["outputCapRecovery"], true);
     assert_eq!(second["turnRetries"], 1);
@@ -3432,7 +3651,12 @@ async fn check_provider_faults(provider: Option<NativeProvider>, protocol: &str)
             }
         };
         let fixture = Fixture::new(&doc.to_string());
-        let host = open(&fixture, false).await.with_argentic(config).unwrap();
+        let host = open(&fixture, false)
+            .await
+            .with_agent_limits(retry_limits())
+            .unwrap()
+            .with_argentic(config)
+            .unwrap();
         let run = start(&host).await;
         let first = server.next().await;
         let mut bytes = vec![serde_json::to_vec(&first.body).unwrap().len()];
@@ -3459,6 +3683,10 @@ async fn check_provider_faults(provider: Option<NativeProvider>, protocol: &str)
                 );
                 let retry = server.next().await;
                 assert!(started.elapsed() >= Duration::from_secs(1));
+                // Backoff is already visible while the stream is still open.
+                let capacity = host.agent_capacity();
+                assert!(capacity.groups["team"].cooldown_remaining_ms.is_some());
+                assert_eq!(capacity.global.active, 1);
                 assert_eq!(retry.body, expected, "the retry must keep the same context");
                 bytes.push(serde_json::to_vec(&retry.body).unwrap().len());
                 send_tool(
@@ -7602,6 +7830,43 @@ async fn answer_person(
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn review_backoff_signals_the_group_only_for_the_frozen_agent_model() {
+    for reviewer in [None, Some("local/gpt-5.5#fixture"), Some("local/reviewer")] {
+        let mut server = Server::start().await;
+        let (doc, mut cfg) = reviewer_fixture(&server);
+        if let Some(name) = reviewer {
+            cfg["reviewerModel"] = json!(name);
+        } else {
+            cfg.as_object_mut().unwrap().remove("reviewerModel");
+        }
+        let f = Fixture::new(&doc.to_string());
+        let host = open(&f, true)
+            .await
+            .with_agent_limits(retry_limits())
+            .unwrap()
+            .with_argentic(serde_json::from_value(cfg).unwrap())
+            .unwrap();
+        let run = start(&host).await;
+        write_memo(server.next().await);
+        let review = server.next().await;
+        assert!(review.body["tools"].as_array().is_none_or(Vec::is_empty));
+        let model = review.body["model"].clone();
+        review.throttle(0, Body::from("retry"));
+        let retry = server.next().await;
+        assert_eq!(retry.body["model"], model);
+        let delayed = host.agent_capacity().groups["team"]
+            .cooldown_remaining_ms
+            .is_some();
+        send_text(retry, &review_reply("DENY"));
+        submit_done(server.next().await);
+        completed(&finish(&host, &run).await);
+        assert!(!f.workspace.join("memo.txt").exists());
+        close(&host).await;
+        assert_eq!(delayed, reviewer != Some("local/reviewer"), "{reviewer:?}");
+    }
 }
 
 #[tokio::test]

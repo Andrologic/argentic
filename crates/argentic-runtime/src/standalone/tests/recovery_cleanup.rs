@@ -198,6 +198,7 @@ async fn completed_codex_work_fences_its_named_instance_at_restart() {
             adapter_id: api::CODEX_ADAPTER,
             module: api::codex_module().into_string(),
             runs: runs.clone(),
+            submit: |_, _| json!({}),
         }))
         .unwrap();
     let mut host = fixture.open().await.unwrap().with_harnesses(registry);

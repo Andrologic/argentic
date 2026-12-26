@@ -8,8 +8,21 @@
 {"op":"stop","requestId":"stop-1","systemStartId":"sys"}
 {"op":"runs"}
 {"op":"runs","page":{"afterRequestId":"start-1"}}
+{"op":"lookupRun","requestId":"start-1"}
+{"deliveryId":"delivery","op":"lookupDelivery","query":{"snapshotId":"snapshot","source":{"owner":{"branch":"main","planId":"plan","projectId":"project"},"revision":"1","sourceSha256":"sha"},"systemStartId":"sys"}}
 {"approved":["sys"],"op":"shutdown"}
 {"approved":["sys"],"op":"quit"}
 {"op":"resolveStop","input":{"systemStartId":"sys","stopRequestId":"stop-1","operator":"ops@example.test","attestation":"The executor administrator confirmed that the request ended."}}
 {"input":{"answer":{"answerJson":"{\"prompt\":\"text\",\"data\":9007199254740993123456789.0012300e+99}","kind":"question"},"expectedRevision":"1","requestId":"answer-1","scope":{"source":{"owner":{"branch":"main","planId":"plan","projectId":"project"},"revision":"1","sourceSha256":"sha"},"systemStartId":"sys"},"answerId":"operator-1"},"op":"answer"}
 {"activationId":"activation","op":"response","systemStartId":"sys"}
+{"op":"changes","query":{"snapshotId":"snapshot","source":{"owner":{"branch":"main","planId":"plan","projectId":"project"},"revision":"1","sourceSha256":"sha"},"systemStartId":"sys"}}
+{"after":{"scope":{"snapshotId":"snapshot","source":{"owner":{"branch":"main","planId":"plan","projectId":"project"},"revision":"1","sourceSha256":"sha"},"systemStartId":"sys"},"sequence":"42","stamp":"345da19aa3f7a16dbefeec1fb305c957"},"op":"subscribe","query":{"snapshotId":"snapshot","source":{"owner":{"branch":"main","planId":"plan","projectId":"project"},"revision":"1","sourceSha256":"sha"},"systemStartId":"sys"},"waitMs":1500}
+{"op":"capabilities"}
+{"activationId":"activation","op":"session","systemStartId":"sys"}
+{"op":"usage","query":{"snapshotId":"snapshot","source":{"owner":{"branch":"main","planId":"plan","projectId":"project"},"revision":"1","sourceSha256":"sha"},"systemStartId":"sys"}}
+{"op":"capacity"}
+{"op":"activeRuns"}
+{"op":"inbox"}
+{"continuation":{"cursor":"cursor","offset":64},"op":"inbox"}
+{"op":"verify","query":{"snapshotId":"snapshot","source":{"owner":{"branch":"main","planId":"plan","projectId":"project"},"revision":"1","sourceSha256":"sha"},"systemStartId":"sys"}}
+{"checkpoint":{"activationId":"act","systemStartId":"sys"},"entry":{"deliveryId":"entry","messageJson":"{\"prompt\":\"text\",\"data\":9007199254740993123456789.0012300e+99}"},"op":"startFromCheckpoint","requestId":"next"}

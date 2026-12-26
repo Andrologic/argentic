@@ -717,6 +717,65 @@ async fn receipt_after_exclusion_requires_evidence_of_earlier_delivery() {
                     .any(|event| event.event_json.contains("\"SteerConsumed\"")),
                 witnessed_end
             );
+            // Read the same acknowledged or uncertain offer with inline
+            // records and after the host has detached its event journal.
+            let check = |snapshot: &FlowState030| {
+                let outcomes =
+                    crate::persistence::runtime_projection030::steer_outcomes(snapshot, true)
+                        .unwrap();
+                let outcome = &outcomes[&receipt.delivery_activation_id];
+                assert_eq!(outcome.target, Some(receipt.work.activation_id.as_str()));
+                assert_eq!(outcome.consumed, witnessed_end);
+                assert_eq!(
+                    outcome.failure.as_deref(),
+                    (!witnessed_end).then_some("STEER_UNCERTAIN")
+                );
+                let view = crate::persistence::runtime_projection030::project_runtime030(
+                    &c.plan,
+                    snapshot,
+                    &Default::default(),
+                )
+                .unwrap();
+                let message = view
+                    .activations
+                    .iter()
+                    .find(|a| a.id == receipt.delivery_activation_id)
+                    .and_then(|a| a.message.as_ref())
+                    .unwrap();
+                assert_eq!(message.steer_failure, outcome.failure);
+                assert_eq!(
+                    message.statuses.iter().any(|s| s == "consumed"),
+                    witnessed_end
+                );
+            };
+            check(&state);
+            let mut detached = state.clone();
+            let mut tx = c.pool.begin().await.unwrap();
+            flow_store030::externalize_records(&mut tx, &detached)
+                .await
+                .unwrap();
+            detached.events.clear();
+            flow_store030::hydrate_steer_resolutions(&mut tx, &mut detached)
+                .await
+                .unwrap();
+            check(&detached);
+            // A late resolution is independent of the withdrawal settlement.
+            // Neither form of the reducer record alone proves its acceptance.
+            let key = flow_store030::steer_event_id(&receipt.effect_id, true);
+            let changed = sqlx::query("UPDATE engine_flow030_events SET event_json=json_set(event_json,'$.eventId','unrelated') WHERE event_id=?")
+                .bind(&key).execute(&mut *tx).await.unwrap();
+            assert_eq!(changed.rows_affected(), 1);
+            for mut snapshot in [state.clone(), detached] {
+                if snapshot.events.len() == 1 {
+                    snapshot.events.clear();
+                }
+                assert!(
+                    flow_store030::hydrate_steer_resolutions(&mut tx, &mut snapshot)
+                        .await
+                        .is_err()
+                );
+            }
+            tx.rollback().await.unwrap();
         } else {
             assert_eq!(receipt.status, "failed");
             assert_eq!(receipt.reason.as_deref(), Some("STEER_UNCERTAIN"));

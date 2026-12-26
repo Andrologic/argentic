@@ -524,6 +524,10 @@ async fn remote_call_crash_recovers_after_transport_joined() {
     assert!(replay.ok, "{:?}", replay.divergence);
 
     let pool = crate::sqlite::open_file(&path).await.unwrap();
+    sqlx::raw_sql(crate::sqlite::changes_rollback_sql())
+        .execute(&pool)
+        .await
+        .unwrap();
     // Reproduce a standalone-016 journal opened directly by read-only replay.
     sqlx::raw_sql(
         "DROP TABLE engine_flow030_private_mcp;

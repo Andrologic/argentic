@@ -1,0 +1,26 @@
+{
+  "description": "An approval forwards its message and comment through a wait and a composition output.",
+  "document": "0.7.0/cases/wait-composition.json",
+  "timeline": [
+    {"work": "start", "returns": {"text": "Draft."}},
+    {"work": "review/check", "returns": {"choice": "ok", "comment": "Checked."}},
+    {"elapse": 5},
+    {"running": [{"step": "end"}]},
+    {"work": "end", "returns": {}}
+  ],
+  "expect": {
+    "run": "succeeded",
+    "starts": {"start": 1, "review": 1, "review/check": 1, "review/delay": 1, "end": 1},
+    "joins": [],
+    "cancelled": [],
+    "failures": [],
+    "messages": [
+      {
+        "to": "end",
+        "prompt": "Publish the draft.",
+        "resources": {"draft": "Draft."},
+        "comments": [{"step": "review/check", "comment": "Checked."}]
+      }
+    ]
+  }
+}

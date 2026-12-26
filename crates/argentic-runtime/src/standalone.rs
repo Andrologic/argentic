@@ -32,6 +32,9 @@
 
 /// JSON-lines command and response records for the standalone executable.
 pub mod stdio;
+/// Read-only usage and timing reports for a captured run.
+pub mod usage;
+pub use usage::{UsageContinuation, UsageReport};
 
 use crate::{
     agsdl_host_argentic030::session::{prepare_resume, SessionResume},
@@ -83,7 +86,26 @@ pub struct AgentMcpHttpIntent {
 mod response;
 pub use response::{ArgenticFinish, ArgenticResponse};
 
+mod sessions;
+pub use crate::harness::SessionCapabilities;
+pub use sessions::{ActivationSession, SessionCheckpointStatus, SessionResponseStatus};
+
+mod limits;
+pub use limits::{DeliveryBacklogLimits, HostCapacity, HostLimits};
+mod inventory;
+pub use inventory::{RunInventoryEntry, RunInventoryPage, RunRecord};
+mod inbox;
+pub use inbox::{DecisionKind, InboxContinuation, InboxPage, PendingDecision};
+mod delivery;
+pub use delivery::{DeliveryLookup, DeliveryStatus};
+mod observation;
 mod recovery;
+mod verification;
+pub use observation::{
+    ChangeCursor, ChangeKind, ChangePage, ChangeSnapshot, RunChange, RunSubscription,
+    SnapshotReason,
+};
+pub use verification::{ReplayArea, ReplayReport, ReplayStatus};
 #[cfg(windows)]
 pub(crate) mod windows_storage;
 
@@ -491,56 +513,16 @@ impl<'a> HostOptions<'a> {
 pub struct Host {
     engine: Engine,
     pool: SqlitePool,
+    signals: Arc<observation::Signals>,
     tasks: StreamTasks,
     policies: Policies,
     context: HostContext,
     shutdown_complete: Arc<AtomicBool>,
     start_slots: Option<Arc<Semaphore>>,
+    protect_recovery_capacity: bool,
+    replay_slot: Arc<Semaphore>,
     quarantined: u32,
-}
-
-const RUN_INVENTORY_PAGE_SIZE: i64 = 100;
-
-/// A retained Start and its source.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct RunRecord {
-    /// The durable Start receipt.
-    pub receipt: start030::StartReceipt030,
-    /// Identity of the source captured at Start.
-    pub source: EngineSourceRevision,
-    /// Whether a previous native owner was interrupted.
-    pub interrupted: bool,
-    /// A retained Stop failed its restart checks and needs operator attention.
-    #[serde(
-        default,
-        rename = "stopRecoveryQuarantined",
-        skip_serializing_if = "std::ops::Not::not"
-    )]
-    pub stop_recovery_quarantined: bool,
-}
-
-/// A retained Start with its caller-supplied request ID.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "camelCase")]
-#[schemars(deny_unknown_fields)]
-pub struct RunInventoryEntry {
-    /// The idempotency key supplied by the Start caller.
-    pub request_id: String,
-    /// Receipt and retained source.
-    #[serde(flatten)]
-    pub run: RunRecord,
-}
-
-/// One page of retained Starts, ordered by Start request ID.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "camelCase")]
-#[serde(deny_unknown_fields)]
-pub struct RunInventoryPage {
-    /// Retained Starts in this page.
-    pub runs: Vec<RunInventoryEntry>,
-    /// Exclusive cursor for the next page, when more records exist.
-    pub next_page: Option<String>,
+    durable_waits: bool,
 }
 
 /// A preflight refusal and its optional compiler report.
@@ -649,7 +631,20 @@ impl Host {
     /// require an explicit "argentic" entry in the allowed harness set.
     pub fn with_argentic(mut self, config: crate::harness::ArgenticConfig030) -> Result<Self> {
         let mut registry = self.context.harnesses().clone();
-        registry.register(Arc::new(crate::harness::ArgenticAdapter030::new(config)?))?;
+        registry.register_argentic(crate::harness::ArgenticAdapter030::new(config)?)?;
+        self.context = self.context.with_harnesses(registry);
+        Ok(self)
+    }
+
+    /// Register a CLI profile before preflight/Start. The caller must also
+    /// include the harness name in its explicit opt-in set.
+    pub fn with_cli(
+        mut self,
+        kind: crate::harness::CliHarness030,
+        config: crate::harness::CliConfig030,
+    ) -> Result<Self> {
+        let mut registry = self.context.harnesses().clone();
+        registry.register_cli(crate::harness::CliAdapter030::new(kind, config)?)?;
         self.context = self.context.with_harnesses(registry);
         Ok(self)
     }
@@ -799,7 +794,8 @@ impl Host {
         Self::open_configured(options, None, Ok).await
     }
 
-    /// Opens exclusive storage and resumes eligible unfinished 0.4 flow runs.
+    /// Opens exclusive storage and resumes eligible unfinished flows (0.4+).
+    /// Enables durable AgSDL 0.7 waits for restartable graphs.
     /// Retains private conversation and budget checkpoints for continuous Argentic work.
     /// Configure harnesses and resource limits before recovery starts. Use
     /// the same explicit harness authorizations required for a new Start.
@@ -811,7 +807,11 @@ impl Host {
         Self::open_configured(options, Some(allowed_harnesses), configure).await
     }
 
-    async fn open_configured(
+    /// Configure an exclusively locked host before it recovers any work.
+    /// Pass the allowed harnesses to opt into restart recovery. With `None`
+    /// the host applies the same interruption policy as [Self::open_with_options].
+    /// The callback can bind a private local endpoint and fail before adoption.
+    pub async fn open_configured(
         options: HostOptions<'_>,
         resume: Option<&BTreeSet<String>>,
         configure: impl FnOnce(Self) -> Result<Self>,
@@ -935,7 +935,10 @@ impl Host {
             policy_digest,
         };
         inputs.verify()?;
-        let pool = crate::sqlite::open_standalone(&data.join("engine.sqlite")).await?;
+        let signals = Arc::new(observation::Signals::default());
+        let pool =
+            crate::sqlite::open_standalone(&data.join("engine.sqlite"), signals.committed.clone())
+                .await?;
         let journal_mode: String = sqlx::query_scalar("PRAGMA journal_mode")
             .fetch_one(&pool)
             .await?;
@@ -947,21 +950,29 @@ impl Host {
         let policies = Policies(Arc::new(RwLock::new(inputs)));
         let mut context = HostContext::new(data.clone(), Arc::new(policies.clone()));
         context.argentic_session_checkpoints = resume.is_some();
+        context.retain_argentic_run_checkpoints = resume.is_some();
+        context.retain_codex_bindings = true;
+        context.retain_executor_failures = true;
         #[cfg(target_os = "linux")]
         let context = context.with_private_data_root(data);
         let mut host = configure(Self {
             engine,
             pool,
+            signals,
             tasks: StreamTasks::default(),
             policies,
             context,
             shutdown_complete: Arc::new(AtomicBool::new(false)),
             start_slots: None,
+            protect_recovery_capacity: false,
+            replay_slot: Arc::new(Semaphore::new(1)),
             quarantined: 0,
+            durable_waits: resume.is_some(),
         })?;
         let recovered = if let Some(allowed) = resume {
             host.prepare_recovery(allowed).await?
         } else {
+            host.protect_pending_waits().await?;
             api::interrupt_previous_runs(&host.pool).await?;
             Vec::new()
         };
@@ -1001,7 +1012,9 @@ impl Host {
         let lease = self.engine.start_lease().await?;
         let mut prepared = Vec::new();
         let supervisors = &self.engine.flow030().supervisors;
-        for rowid in recovery::candidate_rowids(&self.pool).await? {
+        let candidates = recovery::candidate_rowids(&self.pool).await?;
+        self.check_recovery_limits(&candidates).await?;
+        for rowid in candidates {
             // No supervisor starts until this batch is complete. Once full,
             // the remaining runs will be interrupted by the final sweep.
             if supervisors.check_active_capacity().is_err() {
@@ -1035,6 +1048,14 @@ impl Host {
             {
                 continue;
             }
+            let external = match self
+                .wait_recovery_agents(&capture, &authored, &inputs.workspace)
+                .await
+            {
+                Ok(external) => external,
+                Err(error) if error.code == "STORAGE" => return Err(error),
+                Err(_) => continue,
+            };
             let (adoption, executors) = match recovery::adopt(
                 &self.engine,
                 &lease,
@@ -1042,7 +1063,7 @@ impl Host {
                 &capture,
                 recovery::Profile::Standalone(self.context.max_active_work_per_run),
                 async |db, owner, state, approvals| {
-                    self.prepare_restart_executors(db, &capture, owner, state, approvals)
+                    self.prepare_restart_executors(db, &capture, owner, state, approvals, &external)
                         .await
                 },
             )
@@ -1106,6 +1127,9 @@ impl Host {
             error.edition = edition.map(str::to_owned);
             return Err(error);
         }
+        let durable_waits = self
+            .qualify_waits(&doc)
+            .map_err(|error| inputs.opened.locate_error(error))?;
         let registered = self.context.harnesses();
         let qualification = if cfg!(target_os = "linux")
             && doc["mcpServers"]
@@ -1199,6 +1223,9 @@ impl Host {
                     &mut observation,
                 )
                 .map_err(|error| inputs.opened.locate_error(error))?;
+            registered
+                .qualify_sessions(adapter, &doc, &mut observation)
+                .map_err(|error| inputs.opened.locate_error(error))?;
             let (entry, entries) = crate::capture::observed_registry(
                 &doc,
                 &inputs.source.source_sha256,
@@ -1225,6 +1252,11 @@ impl Host {
             "harnesses":harnesses,"agents":agents,"hostCapabilities": if supports_approval {
                 json!([{"name":"approval","support":"native","evidenceJson":"{\"runtime\":\"flow-human-clock\"}"}])
             } else { json!([]) }});
+        if durable_waits {
+            registry["hostCapabilities"].as_array_mut().expect("native capabilities").push(
+                json!({"name":"wait","support":"native","evidenceJson":"{\"runtime\":\"sqlite-utc-wait\"}"})
+            );
+        }
         registry["version"] = json!(format!(
             "sha256:{}",
             digest(serde_json::to_vec(&(
@@ -1271,7 +1303,39 @@ impl Host {
                 edition: edition.map(str::to_owned),
             });
         }
+        // A URI or resource can still need native qualification (valid=false)
+        // while its authored shape and references are correct. A malformed
+        // supplied entry must not commit a Start or open a human request.
+        if edition == Some(argentic_core::AGSDL_070)
+            && entry.is_some()
+            && !report
+                .entry_validation
+                .as_ref()
+                .is_some_and(|check| check.shape_valid == Some(true))
+        {
+            return Err(PreflightError {
+                failure: Box::new(failure(
+                    "INPUT_INVALID",
+                    "/entry/messageJson",
+                    "Expected an entry message with valid content sources and references.",
+                )),
+                report: Some(Box::new(report)),
+                edition: edition.map(str::to_owned),
+            });
+        }
+        if durable_waits {
+            let plan = report.plan.as_ref().ok_or_else(|| {
+                failure(
+                    "HOST_CAPABILITY",
+                    "/flow",
+                    "Durable wait requires a resolved plan.",
+                )
+            })?;
+            self.qualify_wait_agents(&doc, &plan.steps, &registry)
+                .map_err(|error| inputs.opened.locate_error(error))?;
+        }
         Ok(Prepared {
+            durable_waits,
             result: api::PreflightReport {
                 compilation: report,
                 mcp_qualification: qualification.mcp_servers,
@@ -1307,7 +1371,18 @@ impl Host {
         entry: Option<&EngineEntry>,
         allowed_harnesses: &BTreeSet<String>,
     ) -> std::result::Result<api::PreflightReport, PreflightError> {
-        Ok(self.prepare(entry, allowed_harnesses).await?.result)
+        let result = self.prepare(entry, allowed_harnesses).await?.result;
+        if let (Some(entry), Some(plan)) = (entry, &result.compilation.compiled_plan_json) {
+            let plan = serde_json::from_str(plan.as_str())?;
+            if let Err(error) = start030::validate_entry_depth(entry, &plan) {
+                return Err(PreflightError {
+                    failure: Box::new(error),
+                    edition: Some(plan.versions.contract),
+                    report: Some(Box::new(result.compilation)),
+                });
+            }
+        }
+        Ok(result)
     }
     /// Idempotent native Start. The private adapter retains real source/policy
     /// guards and delegates ownership and commit acknowledgement to the session.
@@ -1369,12 +1444,16 @@ impl Host {
         let owner = Self {
             engine: self.engine.clone(),
             pool: self.pool.clone(),
+            signals: self.signals.clone(),
             tasks: self.tasks.clone(),
             policies: self.policies.clone(),
             context: self.context.clone(),
             shutdown_complete: self.shutdown_complete.clone(),
             start_slots: None,
+            protect_recovery_capacity: self.protect_recovery_capacity,
+            replay_slot: self.replay_slot.clone(),
             quarantined: self.quarantined,
+            durable_waits: self.durable_waits,
         };
         let allowed_harnesses = allowed_harnesses.clone();
         let (mut reply, result) = oneshot::channel();
@@ -1570,67 +1649,6 @@ impl Host {
             .release_unattached_capacity(id);
         Ok(())
     }
-    /// Captured source identities and receipts, including interrupted earlier runs.
-    pub async fn runs(&self) -> Result<Vec<RunRecord>> {
-        Ok(self
-            .run_inventory(None, -1)
-            .await?
-            .runs
-            .into_iter()
-            .map(|entry| entry.run)
-            .collect())
-    }
-
-    /// Fetch at most 100 retained Starts. Pass back `next_page` unchanged.
-    pub async fn runs_page(&self, after: Option<&str>) -> Result<RunInventoryPage> {
-        self.run_inventory(after, RUN_INVENTORY_PAGE_SIZE + 1).await
-    }
-
-    async fn run_inventory(&self, after: Option<&str>, limit: i64) -> Result<RunInventoryPage> {
-        let rows: Vec<(String, String, String, bool, bool)> = sqlx::query_as(
-            "SELECT s.request_id,s.receipt_json,r.source_json,
-                EXISTS(SELECT 1 FROM engine_flow030_interruptions i WHERE i.system_id=s.system_id),
-                EXISTS(SELECT 1 FROM engine_stop_quarantine q WHERE q.system_id=s.system_id)
-             FROM engine_start030_requests s
-             JOIN engine_flow030_runs r USING(system_id,invocation_id)
-             WHERE s.request_id >= ? AND (? IS NULL OR s.request_id <> ?)
-             ORDER BY s.request_id LIMIT ?",
-        )
-        .bind(after.unwrap_or(""))
-        .bind(after)
-        .bind(after)
-        .bind(limit)
-        .fetch_all(&self.pool)
-        .await?;
-        let mut next_page = None;
-        let len = if limit < 0 {
-            rows.len()
-        } else {
-            let len = rows.len().min(RUN_INVENTORY_PAGE_SIZE as usize);
-            if rows.len() > len {
-                next_page = Some(rows[len - 1].0.clone());
-            }
-            len
-        };
-        let runs = rows
-            .into_iter()
-            .take(len)
-            .map(
-                |(request_id, receipt, source, interrupted, stop_recovery_quarantined)| {
-                    Ok(RunInventoryEntry {
-                        request_id,
-                        run: RunRecord {
-                            source: serde_json::from_str(&source)?,
-                            receipt: serde_json::from_str(&receipt)?,
-                            interrupted,
-                            stop_recovery_quarantined,
-                        },
-                    })
-                },
-            )
-            .collect::<Result<_>>()?;
-        Ok(RunInventoryPage { runs, next_page })
-    }
     /// Number of retained quarantines observed when the host opened.
     pub fn quarantined_stops(&self) -> u32 {
         self.quarantined
@@ -1705,6 +1723,11 @@ impl Host {
             .await?;
         self.engine.resolve_stop(&self.pool, resolution).await
     }
+    /// Canonical path of the private directory locked when this host was opened.
+    pub fn data_directory(&self) -> &Path {
+        self.context.root()
+    }
+
     /// List native runs that still require consent to shut down.
     pub async fn active_runs(&self) -> Result<Vec<String>> {
         self.engine.shutdown_active_runs(&self.pool).await
@@ -1777,6 +1800,7 @@ impl Host {
     }
 }
 struct Prepared {
+    durable_waits: bool,
     result: api::PreflightReport,
     observation: Value,
     scope: Value,
@@ -1975,6 +1999,13 @@ impl StartAuthority030 for Start<'_> {
             "displayCardsJson":"[]","associations":r.associations,"entryUnassessed":entry_unassessed,
             "hostPolicySha256":inputs.policy_digest});
         if let Some(checkpoint) = &self.checkpoint {
+            if p.durable_waits {
+                return Err(failure(
+                    "HOST_CAPABILITY",
+                    "checkpoint",
+                    "Durable wait cannot restore a conversation imported from another run.",
+                ));
+            }
             let resume = prepare_resume(&self.host.pool, &r.source, &private, checkpoint).await?;
             private[SessionResume::CAPTURE_KEY] = serde_json::to_value(resume)?;
         }
@@ -2162,8 +2193,10 @@ mod tests {
         }
     }
     mod argentic_tests;
+    mod changes;
     mod observation_benchmark;
     mod recovery_cleanup;
+    mod usage_integration;
 
     const WAIT: &str = r#"{"contract":"agsdl-0.3.0","id":"standalone","agents":{},"flow":{"entry":"wait","steps":{"wait":{"type":"approval","title":"Continue?","timeoutMs":86400000,"next":{"yes":[],"no":[]}}}}}"#;
     #[tokio::test]
@@ -2334,33 +2367,50 @@ mod tests {
                 ),
             })
         };
-        let error = host
-            .start("deep".into(), entry(127), false)
-            .await
-            .unwrap_err();
-        assert_eq!(error.code, "INPUT_LIMIT", "{error:?}");
+        for depth in [127, 128] {
+            let entry = entry(depth);
+            let refusal = host.preflight(entry.as_ref(), false).await.unwrap_err();
+            assert_eq!(refusal.edition(), Some("agsdl-0.3.0"));
+            let error = host.start("deep".into(), entry, false).await.unwrap_err();
+            for failure in [refusal.failure(), &error] {
+                assert_eq!(failure.code, "INPUT_LIMIT", "{failure:?}");
+                assert_eq!(failure.pointer, "/entry/messageJson");
+                assert!(!failure.message.contains("item"));
+            }
+        }
         assert!(host.active_runs().await.unwrap().is_empty());
         assert!(host.runs().await.unwrap().is_empty());
 
-        let started = host.start("fits".into(), entry(126), false).await.unwrap();
+        let boundary = entry(126);
+        host.preflight(boundary.as_ref(), false).await.unwrap();
+        let started = host
+            .start("deep".into(), boundary.clone(), false)
+            .await
+            .unwrap();
         let id = started.receipt.identity.system_start_id.clone();
         let scope = persistence::public030::HumanScope030 {
             system_start_id: id.clone(),
             source: started.capture.source.clone(),
         };
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while host
-                .humans(scope.clone(), None)
-                .await
-                .unwrap()
-                .requests
-                .is_empty()
-            {
+        let request = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                let mut page = host.humans(scope.clone(), None).await.unwrap();
+                if let Some(request) = page.requests.pop() {
+                    break request;
+                }
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         })
         .await
         .expect("the 126-level message opens its approval");
+        let persistence::public030::HumanContent030::Approval {
+            message, choices, ..
+        } = request.content
+        else {
+            panic!("expected an approval");
+        };
+        assert_eq!(message, boundary.unwrap().message_json);
+        assert!(choices.iter().any(|key| key == "yes"));
         host.shutdown(&[id]).await.unwrap();
         host.close().await.unwrap();
     }
@@ -3101,6 +3151,7 @@ mod tests {
         adapter_id: &'static str,
         module: String,
         runs: Arc<Mutex<Vec<(String, String)>>>,
+        submit: fn(&crate::harness::AgentWork030, usize) -> Value,
     }
 
     impl crate::harness::HarnessAdapter030 for RoutingAdapter {
@@ -3167,14 +3218,16 @@ mod tests {
             events: crate::harness::WorkEventSink030,
             cancel: tokio_util::sync::CancellationToken,
         ) -> futures::future::BoxFuture<'static, Result<()>> {
-            self.runs
-                .lock()
-                .unwrap()
-                .push((self.id.into(), work.attempt.agent().into()));
+            let count = {
+                let mut runs = self.runs.lock().unwrap();
+                runs.push((self.id.into(), work.attempt.agent().into()));
+                runs.len()
+            };
+            let arguments = (self.submit)(&work, count).to_string();
             Box::pin(async move {
                 events
                     .emit(
-                        json!({"kind":"submit","callId":"result","argumentsJson":"{}"}),
+                        json!({"kind":"submit","callId":"result","argumentsJson":arguments}),
                         &cancel,
                     )
                     .await?;
@@ -3233,6 +3286,7 @@ mod tests {
                     adapter_id,
                     module,
                     runs: runs.clone(),
+                    submit: |_, _| json!({}),
                 }))
                 .unwrap();
         }
@@ -4124,7 +4178,7 @@ mod tests {
                      "human.readback"),
                     ("UPDATE engine_flow030_clock_events SET ticket_json=json_set(ticket_json,'$.eventJson',
                        json_set(ticket_json ->> '$.eventJson','$.event.choices',json('[\"other\"]')) || '')",
-                     "human.readback"),
+                     "human.presentation"),
                     ("UPDATE engine_flow030_clock SET receipt_json='{\"unexpected\":true}'",
                      "human.readback"),
                     ("UPDATE engine_flow030_clock SET observed_ms=(SELECT

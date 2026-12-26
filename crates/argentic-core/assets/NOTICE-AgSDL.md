@@ -61,3 +61,17 @@ The imports from the shared helpers were adjusted locally during retirement.
 The 0.3 JavaScript modules are Macro adaptations, not unchanged upstream files.
 The pinned schemas, harness modules and official corpus retain their recorded
 bytes and attribution.
+
+## AgSDL 0.7.0
+
+Source at [v0.7.0](https://github.com/Andrologic/AgSDL/tree/d6f2f699aa857552b6022527ce7b6e072f37490b).
+Copyright 2026 Andrologic SAS and the AgSDL contributors.
+The [Apache 2.0 license](LICENSE-AgSDL) is included in this directory.
+
+`schema/agsdl-070.schema.json` is the published `schema/agsdl.schema.json`.
+The cases and expected reports in `tests/fixtures/conformance-050` and
+`tests/fixtures/conformance-070` and the launch vectors in the former
+are unchanged copies of `conformance/0.5.0` and `conformance/0.7.0` files.
+The graph, schema, selection, version and validation algorithms in Rust
+adapt the reference reader under `tooling/agsdl`. Argentic uses iterative
+traversals, exact JSON numbers and its own resource limits.

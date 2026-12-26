@@ -69,6 +69,8 @@ host_codes! {
     OperatorTransition => "OPERATOR_TRANSITION",
     /// An approved host policy refused the operation.
     Permission => "PERMISSION",
+    /// A replay is already using this host's verification slot.
+    ReplayBusy => "REPLAY_BUSY",
     /// The host reached its limit on active runs.
     RunCapacity => "RUN_CAPACITY",
     /// Native runtime or storage ownership is unavailable.

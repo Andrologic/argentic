@@ -24,6 +24,7 @@ use tokio_util::sync::CancellationToken;
 mod projection;
 #[path = "route_data.rs"]
 mod route_data_capture;
+mod waits;
 #[path = "work.rs"]
 mod work_capture;
 
@@ -181,6 +182,7 @@ impl crate::persistence::start030::StartAuthority030 for FixtureStart030 {
 }
 
 struct Fixture {
+    waits: waits::Trace,
     work_captures: Arc<Mutex<Vec<work_capture::Capture>>>,
     compile_captures: Arc<Mutex<Vec<(String, String)>>>,
     route_captures: Arc<Mutex<Vec<route_data_capture::Capture>>>,
@@ -295,6 +297,11 @@ impl Fixture {
         // Codex fixtures that also run native calls opt into their capabilities.
         if fixture.get("nativeCalls") == Some(&json!(true)) {
             registry["hostCapabilities"] = native_capabilities;
+        }
+        if document["contract"] == argentic_core::AGSDL_070 {
+            registry["hostCapabilities"].as_array_mut().unwrap().push(
+                json!({"name":"wait", "support":"native", "evidenceJson":"{\"clock\":\"virtual\"}"}),
+            );
         }
         if fixture["mcpOnly"] == true {
             registry["hostCapabilities"]
@@ -418,6 +425,7 @@ impl Fixture {
         }));
         assert!(fixture["timeline"].is_array());
         Self {
+            waits: waits::Trace::default(),
             work_captures,
             compile_captures,
             route_captures,
@@ -455,6 +463,10 @@ type DeferredSteers =
     Arc<Mutex<BTreeMap<String, Box<dyn FnOnce() -> std::result::Result<(), ()> + Send>>>>;
 
 struct CallTransport {
+    waits: Option<(
+        waits::Trace,
+        Arc<crate::engine::runtime::clock::VirtualClock030>,
+    )>,
     effect_marker: Option<std::path::PathBuf>,
     running: Arc<Mutex<Vec<ScriptedCall>>>,
     whole_stop: CancellationToken,
@@ -464,17 +476,18 @@ impl crate::engine::calls::executor::CallTransport030 for CallTransport {
     fn start(
         &self,
         _grant: crate::engine::calls::native::CommandGrant,
-        _prepared: crate::engine::calls::PreparedCall030,
+        prepared: crate::engine::calls::PreparedCall030,
         _capture: StartCapture030,
         attempt: crate::engine::calls::CallAttempt030,
         control: crate::engine::calls::native::Control,
-        _recovery: crate::engine::calls::executor::CallRecovery,
+        recovery: crate::engine::calls::executor::CallRecovery,
     ) -> crate::engine::calls::native::Result<
         BoxFuture<'static, Result<crate::persistence::call_protocol030::CallEnd030>>,
     > {
         let (send, receive) = tokio::sync::oneshot::channel();
         let work = attempt.work();
         let effect_marker = self.effect_marker.clone();
+        let trace = self.waits.clone();
         let FlowEffectKind030::Start {
             item_json,
             occurrence,
@@ -491,15 +504,21 @@ impl crate::engine::calls::executor::CallTransport030 for CallTransport {
         };
         let stopped = CancellationToken::new();
         let whole_stop = self.whole_stop.clone();
-        self.running.lock().unwrap().push(ScriptedCall {
+        let running = self.running.clone();
+        let wake = self.wake.clone();
+        let scripted = ScriptedCall {
             key,
             activation: work.activation_id.clone(),
             send,
             stopped: stopped.clone(),
-        });
-        self.wake.send_modify(|n| *n += 1);
+        };
         Ok(Box::pin(async move {
             use crate::persistence::call_protocol030::CallEnd030;
+            if let Some((trace, clock)) = trace {
+                trace
+                    .transport(&clock, &attempt, prepared, recovery)
+                    .await?;
+            }
             if let Some(path) = effect_marker {
                 use std::io::Write;
                 let mut marker = std::fs::OpenOptions::new()
@@ -509,6 +528,10 @@ impl crate::engine::calls::executor::CallTransport030 for CallTransport {
                     .unwrap();
                 writeln!(marker, "external effect").unwrap();
             }
+            // Advancing virtual time is safe only once transport admission
+            // has committed and the external call has been observed.
+            running.lock().unwrap().push(scripted);
+            wake.send_modify(|n| *n += 1);
             tokio::select! {
                 biased;
                 _ = control.stop.cancelled() => {
@@ -698,7 +721,8 @@ async fn idle(
             .unwrap();
         let ready = {
             let agents = running.lock().unwrap();
-            pending_clock == 0
+            !flow::wait::remaining(host.flow030(), &view.state).is_some_and(|delay| delay.is_zero())
+                && pending_clock == 0
                 && pending_controls == 0
                 && view
                     .state
@@ -760,6 +784,10 @@ async fn idle(
                 })
         };
         if ready {
+            if f.plan.versions.contract == argentic_core::AGSDL_070 {
+                f.waits
+                    .observe(&view, host.flow030().humans.clock().now_ms());
+            }
             return view;
         }
         // The scenario's overall watchdog already bounds its duration.
@@ -841,6 +869,7 @@ async fn native_timeline(
     let steer_script = Arc::new(Mutex::new(BTreeMap::new()));
     let host = &f.host;
     let clock = host.flow030().humans.virtual_clock().await?;
+    clock.advance_to(f.waits.origin())?;
     let human = host
         .flow030()
         .humans
@@ -864,6 +893,8 @@ async fn native_timeline(
             tasks: tasks.clone(),
             owner: f.owner.clone(),
             transport: Arc::new(CallTransport {
+                waits: (f.plan.versions.contract == argentic_core::AGSDL_070)
+                    .then(|| (f.waits.clone(), clock.clone())),
                 whole_stop: whole_stop.clone(),
                 effect_marker: (scenario.name == "restart-interrupted")
                     .then(|| f._temp.path().join("external-effects.txt")),
@@ -904,6 +935,8 @@ async fn native_timeline(
     let host = &f.host;
     let cancel = CancellationToken::new();
     let native_config = f.config.clone();
+    // Keep the two large futures off the test thread's stack. In debug
+    // builds the timeout and join otherwise nest their full state machines.
     let supervisor = supervise_with_steer_port030(
         Some(&f.host),
         host,
@@ -966,7 +999,8 @@ async fn native_timeline(
             })
         }),
         None,
-    );
+    )
+    .boxed_local();
     let checkpoint = scenario
         .timeline
         .iter()
@@ -1182,13 +1216,10 @@ async fn native_timeline(
                         .state
                         .activations
                         .iter()
-                        .filter(|a| a.physical)
+                        .filter(|a| a.physical || a.phase == "waiting")
                         .map(|a| WorkKey030 {
                             step: a.step.clone().unwrap(),
-                            item: a
-                                .item_json
-                                .as_ref()
-                                .map(|_| a.occurrence.as_ref().unwrap().item_index.clone()),
+                            item: waits::item_index(&view.state, a),
                         })
                         .collect::<Vec<_>>();
                     actual.sort_by(|a, b| (&a.step, &a.item).cmp(&(&b.step, &b.item)));
@@ -1278,8 +1309,8 @@ async fn native_timeline(
                             clock.advance_to(end)?;
                             break;
                         }
-                        for request in human.pending_resolutions().await? {
-                            if human.request_kind(&request).await? != "approval" {
+                        for (request, kind) in human.pending_resolutions().await? {
+                            if kind != "approval" {
                                 let decision = human.take_resolution(host, &request).await?;
                                 if decision.kind() == "plan" {
                                     let work = decision.resolution()["workActions"][0]["workId"]
@@ -1317,7 +1348,19 @@ async fn native_timeline(
                         if now == end {
                             break;
                         }
-                        let slice = human.next_wake_ms().await?.unwrap_or(end - now);
+                        let slice = human
+                            .next_wake_ms()
+                            .await?
+                            .into_iter()
+                            .chain(
+                                fresh
+                                    .state
+                                    .waits
+                                    .values()
+                                    .map(|w| w.deadline_ms.saturating_sub(now)),
+                            )
+                            .min()
+                            .unwrap_or(end - now);
                         if slice == 0 {
                             drop(_operation);
                             wake.send_modify(|n| *n += 1);
@@ -1325,6 +1368,9 @@ async fn native_timeline(
                             continue;
                         }
                         clock.advance_to(end.min(now + slice))?;
+                        if f.plan.versions.contract == argentic_core::AGSDL_070 {
+                            f.waits.endpoint(f, &clock, &whole_stop).await?;
+                        }
                         drop(_operation);
                         wake.send_modify(|n| *n += 1);
                         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -1345,7 +1391,8 @@ async fn native_timeline(
         assert!(view.state.verdict.is_some());
         assert!(view.state.activations.iter().all(|a| !a.physical));
         Ok::<_, crate::persistence::dto::EngineFailure>(view)
-    };
+    }
+    .boxed_local();
     let guarded_timeline = async {
         let result = std::panic::AssertUnwindSafe(tokio::time::timeout(
             std::time::Duration::from_secs(30),

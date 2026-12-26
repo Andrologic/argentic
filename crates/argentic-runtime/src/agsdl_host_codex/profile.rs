@@ -11,8 +11,35 @@ use std::path::{Path, PathBuf};
 
 pub(crate) const ADAPTER: &str = "codex-app-server-v1";
 pub(crate) const VERSION: &str = "0.167.0";
-const READ_ONLY_RELEASE: &str = "0.171.0";
+const READ_ONLY_RELEASES: &[&str] = &["0.171.0", "0.180.0"];
 const HELPERS: &[&str] = &["codex-code-mode-host", "codex-exec-server"];
+
+fn read_only_release(version: &str) -> bool {
+    READ_ONLY_RELEASES.contains(&version)
+}
+
+// Linux enforces the deny on :slash_tmp even for an explicitly listed
+// workspace. A successful command/exec of /usr/bin/true cannot attest that
+// the tools would be able to read a file in that workspace.
+pub(super) fn check_scope(version: &str, data: &Path, root: &Path, read_only: bool) -> Result<()> {
+    if read_only_release(version) {
+        if !read_only || data.starts_with("/tmp") {
+            return Err(failure(
+                "CODEX_PROFILE_UNQUALIFIED",
+                "scope",
+                "This Codex release requires read-only execution and private host data outside /tmp",
+            ));
+        }
+        if cfg!(target_os = "linux") && root.starts_with("/tmp") {
+            return Err(failure(
+                "CODEX_PROFILE_UNQUALIFIED",
+                "scope",
+                "This Codex release requires a Linux workspace outside /tmp",
+            ));
+        }
+    }
+    Ok(())
+}
 
 /// Presence/executability and capture binding, not release qualification. The
 /// installer must supply the complete official package from the same release.
@@ -27,8 +54,8 @@ fn package_helpers(executable: &Path, version: &str) -> Result<Vec<(&'static str
     };
     let directory = executable.parent().ok_or_else(unavailable)?;
     let mut digests = Vec::new();
-    // 0.171.0 Linux dispatches the exec-server through the main binary.
-    let required = if cfg!(target_os = "linux") && version == READ_ONLY_RELEASE {
+    // Both Linux read-only packages dispatch exec-server through the main binary.
+    let required = if cfg!(target_os = "linux") && read_only_release(version) {
         &HELPERS[..1]
     } else {
         HELPERS
@@ -77,7 +104,16 @@ pub(crate) struct Profile {
     pub bootstrap: PathBuf,
     pub digest: String,
     pub mcp: Option<crate::agsdl_host_codex030::mcp::SessionConfig>,
-    pub runtime: Option<std::sync::Arc<tempfile::TempDir>>,
+    pub runtime: Option<std::sync::Arc<ReadOnlyRuntime>>,
+}
+pub(crate) struct ReadOnlyRuntime {
+    directory: tempfile::TempDir,
+    version: String,
+}
+impl ReadOnlyRuntime {
+    pub(super) fn path(&self) -> &Path {
+        self.directory.path()
+    }
 }
 fn unavailable(code: &str) -> CodexStatus {
     CodexStatus {
@@ -354,8 +390,8 @@ fn prepare_profile(manager: &HostContext, version: &str, mut profile: Profile) -
     let mut digest = format!(
         "sha256:{:x}",
         Sha256::digest(serde_json::to_vec(&(
-            if version == READ_ONLY_RELEASE {
-                READ_ONLY_RELEASE
+            if read_only_release(version) {
+                version
             } else {
                 VERSION
             },
@@ -380,7 +416,7 @@ fn prepare_profile(manager: &HostContext, version: &str, mut profile: Profile) -
     }
     profile.digest = digest;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if version == READ_ONLY_RELEASE {
+    if read_only_release(version) {
         use std::os::unix::fs::PermissionsExt;
         // The app-server's Unix sockets need a short, owned runtime directory.
         // Give each invocation one outside the profile's denied subtree.
@@ -397,7 +433,10 @@ fn prepare_profile(manager: &HostContext, version: &str, mut profile: Profile) -
             .tempdir_in(temporary_root)
             .map_err(context_io)?;
         private_directory(runtime.path())?;
-        profile.runtime = Some(std::sync::Arc::new(runtime));
+        profile.runtime = Some(std::sync::Arc::new(ReadOnlyRuntime {
+            directory: runtime,
+            version: version.into(),
+        }));
     }
     Ok(profile)
 }
@@ -431,16 +470,15 @@ impl Profile {
         auth_source: Option<&Path>,
     ) -> Result<Value> {
         if let Some(runtime) = &self.runtime {
-            if !read_only || self.directory.starts_with("/tmp") {
+            check_scope(&runtime.version, &self.directory, root, read_only)?;
+            if auth_source.is_some() {
                 return Err(failure(
-                    "CODEX_PROFILE_UNQUALIFIED",
-                    "scope",
-                    "Codex 0.171.0 requires read-only execution and private host data outside /tmp",
+                    "CODEX_AUTH_VERSION_UNQUALIFIED",
+                    "engine",
+                    "This Codex release requires a private login",
                 ));
             }
-            if cfg!(target_os = "macos")
-                && (runtime.path().starts_with(root) || root.starts_with(runtime.path()))
-            {
+            if runtime.path().starts_with(root) || root.starts_with(runtime.path()) {
                 return Err(failure(
                     "CODEX_PROFILE_UNQUALIFIED",
                     "scope",
@@ -564,12 +602,10 @@ impl Profile {
             .stderr(std::process::Stdio::null());
         Ok(command)
     }
-    fn identity_version(&self) -> &'static str {
-        if self.runtime.is_some() {
-            READ_ONLY_RELEASE
-        } else {
-            VERSION
-        }
+    fn identity_version(&self) -> &str {
+        self.runtime
+            .as_ref()
+            .map_or(VERSION, |runtime| &runtime.version)
     }
     pub fn identity(&self) -> String {
         json!({"format":"macro-codex-native-profile/1","version":self.identity_version(),"platform":format!("{}-{}",std::env::consts::OS,std::env::consts::ARCH),
@@ -587,7 +623,7 @@ pub(super) fn qualified_version(version: &str) -> bool {
     version
         .strip_prefix("0.167.")
         .is_some_and(|patch| !patch.is_empty() && patch.bytes().all(|byte| byte.is_ascii_digit()))
-        || qualified_platform() && version == READ_ONLY_RELEASE
+        || qualified_platform() && read_only_release(version)
 }
 fn qualified_platform() -> bool {
     cfg!(any(
@@ -641,6 +677,9 @@ pub(crate) async fn status(manager: &HostContext) -> CodexStatus {
     let Some(version) = version.as_deref() else {
         return result;
     };
+    if read_only_release(version) && !qualified_platform() {
+        return unavailable("CODEX_PLATFORM_UNQUALIFIED");
+    }
     if !qualified_version(version) {
         return result;
     }
@@ -837,7 +876,9 @@ mod tests {
         } else {
             &first[..]
         };
-        assert_eq!(package_helpers(&cli, READ_ONLY_RELEASE).unwrap(), expected);
+        for &version in READ_ONLY_RELEASES {
+            assert_eq!(package_helpers(&cli, version).unwrap(), expected);
+        }
         std::fs::write(temp.path().join(HELPERS[0]), "changed synthetic helper").unwrap();
         assert_ne!(first, package_helpers(&cli, VERSION).unwrap());
         std::fs::set_permissions(
@@ -850,10 +891,12 @@ mod tests {
             "CODEX_PACKAGE_INCOMPLETE"
         );
         std::fs::remove_file(temp.path().join(HELPERS[1])).unwrap();
-        assert_eq!(
-            package_helpers(&cli, READ_ONLY_RELEASE).is_ok(),
-            cfg!(target_os = "linux")
-        );
+        for &version in READ_ONLY_RELEASES {
+            assert_eq!(
+                package_helpers(&cli, version).is_ok(),
+                cfg!(target_os = "linux")
+            );
+        }
         std::os::unix::fs::symlink(&cli, temp.path().join(HELPERS[1])).unwrap();
         assert_eq!(
             package_helpers(&cli, VERSION).unwrap_err().code,
@@ -865,19 +908,23 @@ mod tests {
         for version in ["0.167.0", "0.167.12"] {
             assert!(qualified_version(version));
         }
-        assert_eq!(
-            qualified_version(READ_ONLY_RELEASE),
-            cfg!(all(
-                target_arch = "aarch64",
-                any(target_os = "linux", target_os = "macos")
-            ))
-        );
+        for version in ["0.171.0", "0.180.0"] {
+            assert_eq!(
+                qualified_version(version),
+                cfg!(all(
+                    target_arch = "aarch64",
+                    any(target_os = "linux", target_os = "macos")
+                ))
+            );
+        }
         for version in [
             "0.163.0",
             "0.168.0",
             "0.170.0",
             "0.171.1",
             "0.171.0-beta",
+            "0.180.0-beta",
+            "0.180.1",
             "0.167.",
             "0.167.0-beta",
             "0.167.0.1",
@@ -885,6 +932,50 @@ mod tests {
             assert!(!qualified_version(version));
         }
     }
+    #[test]
+    fn read_only_releases_require_a_private_login_and_readable_workspace() {
+        let workspace = Path::new("/work/source");
+        for &version in READ_ONLY_RELEASES {
+            let runtime = std::sync::Arc::new(ReadOnlyRuntime {
+                directory: tempfile::tempdir().unwrap(),
+                version: version.into(),
+            });
+            let mut profile = Profile {
+                mcp: None,
+                runtime: Some(runtime.clone()),
+                executable: "/bin/codex".into(),
+                directory: "/work/profile".into(),
+                home: "/work/profile/home".into(),
+                bootstrap: "/work/bootstrap".into(),
+                digest: "fixture".into(),
+            };
+            let settings = profile.settings(workspace, true).unwrap();
+            let files = &settings["permissions"]["macro-agsdl"]["filesystem"];
+            assert_eq!(files["/work/source"], "read");
+            assert_eq!(files[":slash_tmp"], "deny");
+            assert_eq!(files[":tmpdir"], "deny");
+            assert_eq!(profile.identity_version(), version);
+            assert!(profile.settings(workspace, false).is_err());
+            assert!(profile.settings(runtime.path(), true).is_err());
+            assert_eq!(
+                profile
+                    .settings_with_auth(workspace, true, Some(Path::new("/example/source.json")))
+                    .unwrap_err()
+                    .code,
+                "CODEX_AUTH_VERSION_UNQUALIFIED"
+            );
+            #[cfg(target_os = "linux")]
+            {
+                assert!(profile.settings(Path::new("/tmp/workspace"), true).is_err());
+                assert!(profile
+                    .settings(Path::new("/tmpfiles/workspace"), true)
+                    .is_ok());
+            }
+            profile.directory = "/tmp/profile".into();
+            assert!(profile.settings(workspace, true).is_err());
+        }
+    }
+
     #[tokio::test]
     async fn effective_layers_must_keep_temporary_roots_denied_and_network_disabled() {
         let temp = tempfile::tempdir().unwrap();

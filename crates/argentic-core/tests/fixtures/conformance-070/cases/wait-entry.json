@@ -1,0 +1,6 @@
+{
+  "contract": "agsdl-0.7.0",
+  "id": "wait-entry",
+  "agents": {},
+  "flow": {"entry": "delay", "steps": {"delay": {"type": "wait", "durationMs": 1, "next": []}}}
+}

@@ -1,0 +1,20 @@
+{
+  "description": "Two waits preserve the previous result and the run input independently across recovery.",
+  "document": "0.7.0/cases/wait-input.json",
+  "input": {"city": "Lyon"},
+  "timeline": [
+    {"work": "start", "returns": {"results": {"receipt": "R-1"}}},
+    {"elapse": 2},
+    {"running": [{"step": "again"}]},
+    {"hostRestart": "resume", "offlineMs": 2},
+    {"work": "check", "tool": {"content": {}}}
+  ],
+  "expect": {
+    "run": "succeeded",
+    "starts": {"start": 1, "delay": 1, "again": 1, "check": 1},
+    "joins": [],
+    "cancelled": [],
+    "failures": [],
+    "calls": [{"step": "check", "atMs": 4, "arguments": {"receipt": "R-1", "city": "Lyon"}}]
+  }
+}

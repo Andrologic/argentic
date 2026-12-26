@@ -1,0 +1,19 @@
+{
+  "contract": "agsdl-0.7.0",
+  "id": "wait-loop",
+  "agents": {"a": {"harness": "example", "permissions": "read-only"}},
+  "flow": {
+    "entry": "start",
+    "steps": {
+      "start": {"type": "call", "command": "prepare", "next": "delay"},
+      "delay": {
+        "type": "wait",
+        "durationMs": 10,
+        "next": "delay",
+        "maxVisits": 2,
+        "onError": "end"
+      },
+      "end": {"type": "agent", "agent": "a", "next": []}
+    }
+  }
+}

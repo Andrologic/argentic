@@ -1,11 +1,12 @@
 # Argentic core
 
-Pure AgSDL 0.3.0 through 0.5.0 calculations and flow types. This crate has no storage driver,
+Pure calculations and flow types for AgSDL 0.3.0, 0.4.0, 0.5.0 and 0.7.0.
+This crate has no storage driver,
 process execution, application or Tauri dependency. It embeds the descriptive
 harness modules and preserves the integrated exact JSON codec.
 
 `VERSION` reports the linked crate version. Use `document_schema_json` for
-the embedded schema bytes of a published document edition, or
+the embedded schema bytes used by Argentic, or
 `harness_module` for a bundled adapter manifest. The experimental input
 contract derives its schema in memory and has no separate schema file.
 
@@ -17,6 +18,19 @@ conversion, or `argentic-runtime::standalone::Host` for actual execution.
 `durable_json` validates and compares retained JSON without rounding its numbers.
 `flow` contains the shared pure state/reducer contracts. A calculated plan or a
 module's descriptive capability is never permission to execute it.
+
+An AgSDL 0.7.0 `wait` requires a native host capability named `wait`.
+`flow::reduce_at` takes the host's UTC time in milliseconds. Each wait
+admission records its absolute deadline in `FlowState030::waits` and its
+timestamp in the transition receipt. The host orders a `Wake` event
+with other events and supplies its clock reading. The reducer preserves the
+upstream producer and refuses an early wake. See [AgSDL 0.7.0](../../docs/agsdl-070.md).
+
+Use `validate_portable_document_json` for interchange checks. The ordinary
+reader and compiler retain Argentic's historical 0.5.0 `mcp.requestSecret`
+field. The portable reader rejects this extension, as do both readers for
+0.7.0. Use `accept_launch_input` for an explicit JSON launch value and
+`accept_run_input` to validate a captured entry message.
 
 `validate_document_json` validates document bytes and returns a report whose
 `contract` identifies the validation schema. For an unknown document edition,

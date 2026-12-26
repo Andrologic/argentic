@@ -1,0 +1,17 @@
+{
+  "contract": "agsdl-0.7.0",
+  "id": "wait-message",
+  "agents": {},
+  "flow": {
+    "entry": "start",
+    "steps": {
+      "start": {
+        "type": "call",
+        "command": "prepare",
+        "next": {"step": "delay", "message": {"prompt": "Test."}},
+        "parse": "lines"
+      },
+      "delay": {"type": "wait", "durationMs": 1, "next": []}
+    }
+  }
+}

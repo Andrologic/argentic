@@ -122,6 +122,326 @@ fn route_input_floor(capture: &StartCapture030, producer: &Producer030) -> usize
         + argentic_core::json_string_bytes(&capture.compiled_plan_json)
 }
 
+/// A wait or a capacity limit can leave batch members queued across generations.
+/// The previous writer's preparation is evidence for one position, never a
+/// claim on a Start. Reproduce the pure calculation from the retained native
+/// material and bind it to both the settled effect and the accepted event.
+pub(super) async fn retained_occurrence(
+    db: &mut SqliteConnection,
+    reference: &PrepareRef030,
+    producer: &Producer030,
+    occurrence: &DeliveryOccurrence030,
+) -> flow_store030::StoreResult<bool> {
+    let Some(provenance) =
+        retained_preparation(db, reference, producer, &occurrence.native_receipt_id, None).await?
+    else {
+        return Ok(false);
+    };
+    let Some(proof) = provenance.iter().find(|p| p.occurrence == *occurrence) else {
+        return Ok(false);
+    };
+    let id = &reference.identity;
+    let stored: Option<String> = sqlx::query_scalar(
+        "SELECT provenance_json FROM engine_flow030_occurrence_provenance
+         WHERE system_id=? AND invocation_id=? AND native_receipt_id=? AND target_ordinal=? AND item_index=?",
+    )
+    .bind(&id.system_start_id)
+    .bind(&id.flow_invocation_id)
+    .bind(&occurrence.native_receipt_id)
+    .bind(i64::try_from(occurrence.target_ordinal).map_err(|_| StoreError030::Authority)?)
+    .bind(&occurrence.item_index)
+    .fetch_optional(&mut *db)
+    .await?;
+    Ok(stored == Some(serde_json::to_string(proof)?))
+}
+
+/// A conversation checkpoint does not attest its outgoing routes. Verify
+/// pending sources and each consumed preparation, including all fan-out
+/// positions, before allowing another owner to use the graph.
+pub(crate) async fn verify_retained_routes(
+    db: &mut SqliteConnection,
+    state: &crate::persistence::flow030::FlowState030,
+    finished: &BTreeMap<&str, String>,
+) -> flow_store030::StoreResult<()> {
+    let receipts: BTreeMap<_, _> = state
+        .preparation_receipts
+        .iter()
+        .map(|(receipt, prepare)| (prepare, receipt))
+        .collect();
+    if receipts.len() != state.preparation_receipts.len() {
+        return Err(StoreError030::Authority);
+    }
+    let id = &state.identity;
+    for preparation in &state.preparations {
+        let reference = &preparation.reference;
+        let producer = &preparation.producer;
+        let expected = finished
+            .get(producer.activation_id.as_str())
+            .map(String::as_str);
+        if preparation.status == "pending" {
+            if let Some(work) = expected {
+                verify_pending_source(db, reference, producer, work).await?;
+            }
+            continue;
+        }
+        if preparation.status != "consumed" {
+            continue;
+        }
+        let receipt = receipts
+            .get(&reference.prepare_id)
+            .ok_or(StoreError030::Authority)?;
+        let proofs = retained_preparation(db, reference, producer, receipt, expected)
+            .await?
+            .ok_or(StoreError030::Authority)?;
+        let rows: Vec<(i64,String,String)> = sqlx::query_as(
+            "SELECT target_ordinal,item_index,provenance_json FROM engine_flow030_occurrence_provenance
+             WHERE system_id=? AND invocation_id=? AND native_receipt_id=?",
+        )
+        .bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(*receipt)
+        .fetch_all(&mut *db).await?;
+        if rows.len() != proofs.len() {
+            return Err(StoreError030::Authority);
+        }
+        let mut stored: BTreeMap<_, _> = rows
+            .into_iter()
+            .map(|(ordinal, index, raw)| ((ordinal, index), raw))
+            .collect();
+        for proof in proofs {
+            let item = &proof.occurrence;
+            let ordinal =
+                i64::try_from(item.target_ordinal).map_err(|_| StoreError030::Authority)?;
+            if item.native_receipt_id != **receipt
+                || stored.remove(&(ordinal, item.item_index.clone()))
+                    != Some(serde_json::to_string(&proof)?)
+            {
+                return Err(StoreError030::Authority);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The dispatcher can persist its source before preparing any recipient.
+/// Reuse an exact source only. Never recalculate after a prior content read
+/// or rely on an incomplete or misbound attestation.
+async fn verify_pending_source(
+    db: &mut SqliteConnection,
+    reference: &PrepareRef030,
+    producer: &Producer030,
+    work: &str,
+) -> flow_store030::StoreResult<()> {
+    let id = &reference.identity;
+    let rows = sqlx::query(
+        "SELECT o.effect_id,a.owner_epoch,a.generation,a.capture_sha256,c.capture_json,
+                s.prepare_id,s.preparation_effect_id,s.owner_epoch AS source_epoch,
+                s.generation AS source_generation,s.capture_sha256 AS source_capture,
+                s.native_receipt_id AS source_receipt,s.receipt_kind,s.work_event_id,s.source_json,s.producer_json
+         FROM engine_flow030_outbox o JOIN engine_flow030_owners a USING(system_id,invocation_id,owner_epoch)
+         JOIN engine_start030_requests c USING(system_id,invocation_id)
+         LEFT JOIN engine_flow030_route_source_attestations s
+            ON s.system_id=o.system_id AND s.invocation_id=o.invocation_id
+            AND (s.prepare_id=?3 OR s.preparation_effect_id=o.effect_id)
+         WHERE o.system_id=?1 AND o.invocation_id=?2 AND o.status='pending'
+           AND o.effect_json ->> '$.kind.reference.prepareId'=?3
+           AND NOT EXISTS(SELECT 1 FROM engine_flow030_route_content_contexts
+             WHERE system_id=?1 AND invocation_id=?2 AND prepare_id=?3)",
+    )
+    .bind(&id.system_start_id)
+    .bind(&id.flow_invocation_id)
+    .bind(&reference.prepare_id)
+    .fetch_all(&mut *db)
+    .await?;
+    let [row] = rows.as_slice() else {
+        return Err(StoreError030::Authority);
+    };
+    let Some(prepare_id) = row.try_get::<Option<&str>, _>("prepare_id")? else {
+        return Ok(());
+    };
+    if prepare_id != reference.prepare_id
+        || row.try_get::<&str, _>("effect_id")?
+            != row.try_get::<&str, _>("preparation_effect_id")?
+        || row.try_get::<&str, _>("source_capture")? != row.try_get::<&str, _>("capture_sha256")?
+        || row.try_get::<&str, _>("producer_json")? != serde_json::to_string(producer)?
+        || !super::wait::route_owner_matches(
+            db,
+            reference,
+            producer,
+            (
+                row.try_get("source_epoch")?,
+                row.try_get("source_generation")?,
+            ),
+            (row.try_get("owner_epoch")?, row.try_get("generation")?),
+        )
+        .await?
+    {
+        return Err(StoreError030::Authority);
+    }
+    let capture = serde_json::from_str(row.try_get("capture_json")?)?;
+    verify_agent_source(db, &capture, producer, row, work).await
+}
+
+async fn verify_agent_source(
+    db: &mut SqliteConnection,
+    capture: &StartCapture030,
+    producer: &Producer030,
+    row: &sqlx::sqlite::SqliteRow,
+    work: &str,
+) -> flow_store030::StoreResult<()> {
+    let id = &capture.identity;
+    let raw: &str = row.try_get("source_json")?;
+    let source = argentic_core::durable_json::value(raw)?;
+    let source_receipt: &str = row.try_get("source_receipt")?;
+    let canonical = json!({
+        "kind":"agent","terminalId":producer.activation_id,"producerStep":producer.step,
+        "outputJson":producer.output_json,"producerAgent":source["producerAgent"],
+        "provenance":{"instructions":source["provenance"]["instructions"]},
+    })
+    .to_string();
+    if raw != canonical
+        || row.try_get::<&str, _>("receipt_kind")? != "agentWork"
+        || row.try_get::<Option<&str>, _>("work_event_id")? != Some(work)
+        || !uuid::Uuid::try_parse(source_receipt).is_ok_and(|id| {
+            id.get_version_num() == 4
+                && id.get_variant() == uuid::Variant::RFC4122
+                && id.to_string() == source_receipt
+        })
+    {
+        return Err(StoreError030::Authority);
+    }
+    let (epoch, generation): (String, String) = sqlx::query_as(
+        "SELECT owner_epoch,generation FROM engine_flow030_work_admissions
+         WHERE system_id=? AND invocation_id=? AND activation_id=?",
+    )
+    .bind(&id.system_start_id)
+    .bind(&id.flow_invocation_id)
+    .bind(&producer.activation_id)
+    .fetch_optional(&mut *db)
+    .await?
+    .ok_or(StoreError030::Authority)?;
+    let owner = EngineOwner {
+        system_start_id: id.system_start_id.clone(),
+        owner_epoch: epoch,
+    };
+    crate::engine::route::verifier::verify_accepted_work(
+        db,
+        capture,
+        producer,
+        &source,
+        work,
+        &owner,
+        &generation,
+    )
+    .await
+}
+
+async fn retained_preparation(
+    db: &mut SqliteConnection,
+    reference: &PrepareRef030,
+    producer: &Producer030,
+    receipt: &str,
+    expected_work: Option<&str>,
+) -> flow_store030::StoreResult<Option<Vec<OccurrenceProvenance030>>> {
+    let id = &reference.identity;
+    let row = sqlx::query(
+        "SELECT p.result_json,p.source_json,p.content_receipts_json,p.owner_epoch,p.generation,
+                s.owner_epoch AS source_epoch,s.generation AS source_generation,
+                a.owner_epoch AS current_epoch,a.generation AS current_generation,
+                a.capture_sha256,c.capture_json,o.effect_id,o.effect_json,o.settlement_json,
+                e.event_json,s.native_receipt_id AS source_receipt,s.receipt_kind,s.work_event_id
+         FROM engine_flow030_preparations p
+         JOIN engine_flow030_route_source_attestations s USING(system_id,invocation_id,prepare_id,producer_json,source_json)
+         JOIN engine_flow030_owners a USING(system_id,invocation_id,capture_sha256)
+         JOIN engine_start030_requests c USING(system_id,invocation_id)
+         JOIN engine_flow030_outbox o ON o.system_id=p.system_id AND o.invocation_id=p.invocation_id
+             AND o.effect_id=s.preparation_effect_id AND o.owner_epoch=p.owner_epoch
+         JOIN engine_flow030_events e ON e.system_id=p.system_id AND e.invocation_id=p.invocation_id
+             AND e.event_id='prepared:' || p.native_receipt_id
+         WHERE p.system_id=?1 AND p.invocation_id=?2 AND p.prepare_id=?3 AND p.native_receipt_id=?4
+           AND p.reference_json=?5 AND p.producer_json=?6
+           AND o.status='settled' AND o.settlement_json IS NOT NULL AND s.native_receipt_id<>''
+           AND e.receipt_json IS NOT NULL AND e.diagnostic_json IS NULL",
+    )
+    .bind(&id.system_start_id)
+    .bind(&id.flow_invocation_id)
+    .bind(&reference.prepare_id)
+    .bind(receipt)
+    .bind(serde_json::to_string(reference)?)
+    .bind(serde_json::to_string(producer)?)
+    .fetch_optional(&mut *db)
+    .await?;
+    let Some(row) = row else { return Ok(None) };
+    let writer = (row.try_get("owner_epoch")?, row.try_get("generation")?);
+    let current = (
+        row.try_get("current_epoch")?,
+        row.try_get("current_generation")?,
+    );
+    if writer != current
+        && !super::recovery::previous_owner(db, id, writer.0, Some(writer.1)).await?
+    {
+        return Ok(None);
+    }
+    let source = (
+        row.try_get("source_epoch")?,
+        row.try_get("source_generation")?,
+    );
+    if !super::wait::route_owner_matches(db, reference, producer, source, writer).await? {
+        return Ok(None);
+    }
+    let capture_json: &str = row.try_get("capture_json")?;
+    let capture: StartCapture030 = serde_json::from_str(capture_json)?;
+    let effect: super::FlowEffect030 = serde_json::from_str(row.try_get("effect_json")?)?;
+    let settlement: Value = serde_json::from_str(row.try_get("settlement_json")?)?;
+    if capture.identity != *id
+        || capture.versions.contract != argentic_core::AGSDL_070
+        || crate::source::sha256(capture_json.as_bytes())
+            != row.try_get::<&str, _>("capture_sha256")?
+        || effect.identity != *id
+        || effect.id != row.try_get::<&str, _>("effect_id")?
+        || !matches!(effect.kind, FlowEffectKind030::PrepareRoute {reference: r, producer: p}
+                     if r == *reference && p == *producer)
+        || settlement
+            != json!({"kind":"nativeRoutePrepared030","prepareId":reference.prepare_id,
+                                 "nativeReceiptId":receipt})
+    {
+        return Ok(None);
+    }
+    let material = NativeRouteMaterial030 {
+        source_json: row.try_get("source_json")?,
+        content_receipts_json: row.try_get("content_receipts_json")?,
+    };
+    if let Some(work) = expected_work {
+        verify_agent_source(db, &capture, producer, &row, work).await?;
+    }
+    let Some(input) = route_input(&capture, reference, producer, &material, receipt)
+        .map_err(|_| StoreError030::Authority)?
+    else {
+        return Ok(None);
+    };
+    let reply = crate::calculation::route(&input).map_err(|_| StoreError030::Authority)?;
+    let crate::engine::route::HostRouteOutput030::Ready { result_json } =
+        serde_json::from_str(&reply)?
+    else {
+        return Ok(None);
+    };
+    if result_json != row.try_get::<&str, _>("result_json")? {
+        return Ok(None);
+    }
+    let RoutePreparationOutput030::Ready {
+        batches,
+        provenance,
+    } = serde_json::from_str(&result_json)?
+    else {
+        return Ok(None);
+    };
+    let event: Value = argentic_core::durable_json::value(row.try_get("event_json")?)?;
+    let expected = FlowEventKind030::Prepared {
+        reference: reference.clone(),
+        native_receipt_id: receipt.to_owned(),
+        result: PreparedResult030::Ready { batches },
+    };
+    Ok((event["kind"] == serde_json::to_value(expected)?).then_some(provenance))
+}
+
 pub(crate) async fn check_persisted_occurrence(
     db: &mut SqliteConnection,
     id: &FlowIdentity030,
@@ -131,15 +451,26 @@ pub(crate) async fn check_persisted_occurrence(
     generation: &str,
 ) -> std::result::Result<String, StoreError030> {
     let ordinal = i64::try_from(occurrence.target_ordinal).map_err(|_| StoreError030::Authority)?;
-    let row = sqlx::query("SELECT p.provenance_json,r.source_json,r.producer_json,r.owner_epoch,r.generation FROM engine_flow030_occurrence_provenance p JOIN engine_flow030_preparations r USING(system_id,invocation_id,native_receipt_id) WHERE p.system_id=? AND p.invocation_id=? AND p.native_receipt_id=? AND p.target_ordinal=? AND p.item_index=?")
+    let row = sqlx::query("SELECT p.provenance_json,r.source_json,r.producer_json,r.owner_epoch,r.generation,r.reference_json FROM engine_flow030_occurrence_provenance p JOIN engine_flow030_preparations r USING(system_id,invocation_id,native_receipt_id) WHERE p.system_id=? AND p.invocation_id=? AND p.native_receipt_id=? AND p.target_ordinal=? AND p.item_index=?")
         .bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(&occurrence.native_receipt_id).bind(ordinal).bind(&occurrence.item_index).fetch_optional(&mut *db).await?.ok_or(StoreError030::Authority)?;
     let raw: String = row.try_get("provenance_json")?;
     let proof: OccurrenceProvenance030 = serde_json::from_str(&raw)?;
     let producer: Producer030 = serde_json::from_str(row.try_get::<&str, _>("producer_json")?)?;
     let source: Value = argentic_core::durable_json::value(row.try_get::<&str, _>("source_json")?)?;
-    if row.try_get::<String, _>("owner_epoch")? != owner_epoch
-        || row.try_get::<String, _>("generation")? != generation
-        || proof.occurrence != *occurrence
+    let recorded = (
+        row.try_get::<&str, _>("owner_epoch")?,
+        row.try_get::<&str, _>("generation")?,
+    );
+    if recorded != (owner_epoch, generation) {
+        let reference: PrepareRef030 = serde_json::from_str(row.try_get("reference_json")?)?;
+        if reference.identity != *id
+            || !super::recovery::previous_owner(db, id, recorded.0, Some(recorded.1)).await?
+            || !retained_occurrence(db, &reference, &producer, occurrence).await?
+        {
+            return Err(StoreError030::Authority);
+        }
+    }
+    if proof.occurrence != *occurrence
         || proof.producer != producer
         || sender.as_ref() != Some(&producer)
         || proof.source != source
@@ -459,9 +790,25 @@ pub(crate) async fn apply_route_preparation<V: RouteMaterialVerifier030>(
     }
     let id = &job.reference.identity;
     let event_id = format!("prepared:{}", job.receipt_id);
-    let preparation_effect_id: String = sqlx::query_scalar("SELECT preparation_effect_id FROM engine_flow030_route_source_attestations WHERE system_id=? AND invocation_id=? AND prepare_id=? AND owner_epoch=? AND generation=?")
+    let source = sqlx::query("SELECT preparation_effect_id,owner_epoch,generation FROM engine_flow030_route_source_attestations WHERE system_id=? AND invocation_id=? AND prepare_id=?")
         .bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(&job.reference.prepare_id)
-        .bind(&job.owner.owner_epoch).bind(&job.generation).fetch_one(&mut *tx).await?;
+        .fetch_optional(&mut *tx).await?.ok_or_else(refused)?;
+    if !super::wait::route_owner_matches(
+        &mut tx,
+        &job.reference,
+        &job.producer,
+        (
+            source.try_get("owner_epoch")?,
+            source.try_get("generation")?,
+        ),
+        (&job.owner.owner_epoch, &job.generation),
+    )
+    .await
+    .map_err(store_error)?
+    {
+        return Err(refused());
+    }
+    let preparation_effect_id: String = source.try_get("preparation_effect_id")?;
     let existing = sqlx::query("SELECT native_receipt_id,owner_epoch,generation,reference_json,producer_json,source_json,content_receipts_json,result_json FROM engine_flow030_preparations WHERE system_id=? AND invocation_id=? AND prepare_id=?")
         .bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(&job.reference.prepare_id).fetch_optional(&mut *tx).await?;
     let expected_revision;

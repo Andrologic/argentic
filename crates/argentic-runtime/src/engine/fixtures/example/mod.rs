@@ -292,6 +292,8 @@ async fn start_scripted_work030(
         tasks,
         owner,
         effect,
+        &Default::default(),
+        Default::default(),
         |_| Ok(executor.clone()),
         emitter,
         cancelled.child_token(),
@@ -351,6 +353,7 @@ async fn quiesce_scenario030(
     };
     crate::engine::runtime::drain_effects030(host, pool, tasks, owner, &mut driver, cancelled)
         .await?
+        .map(|batch| batch.view)
         .ok_or_else(|| failure("UNCERTAIN", "runtime", "A flow event commit is unresolved"))
 }
 
@@ -1019,7 +1022,10 @@ impl ExampleObservation030 {
         }
         // This module describes the pinned conformance language. Only the
         // separately observed capabilities qualify this in-process QA adapter.
-        let module = if document["contract"] == argentic_core::AGSDL_040 {
+        let module = if document["contract"]
+            .as_str()
+            .is_some_and(argentic_core::uses_040_flow)
+        {
             include_str!("../../../../tests/fixtures/conformance-040/modules/example/module.json")
         } else {
             include_str!("../../../../tests/fixtures/conformance/modules/example/module.json")

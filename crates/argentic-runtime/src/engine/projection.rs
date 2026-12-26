@@ -4,7 +4,7 @@ use crate::engine::host::HostState;
 use crate::persistence::{
     dto::EngineSourceRevision,
     failure,
-    flow030::FlowPlan030,
+    flow030::{FlowPlan030, FlowState030},
     runtime_projection030::{
         self, RuntimeActivation030, RuntimeGroup030, RuntimeInstance030, RuntimePath030,
         RuntimeProjection030,
@@ -13,7 +13,7 @@ use crate::persistence::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::{Row, SqlitePool};
+use sqlx::{Connection, Row, SqliteConnection, SqlitePool};
 use std::collections::BTreeSet;
 
 const PAGE_SIZE: usize = 100;
@@ -100,7 +100,7 @@ pub struct RuntimeProjectionPage030 {
 
 fn page(
     scope: RuntimeProjectionScope030,
-    continuation: Option<RuntimeProjectionContinuation030>,
+    continuation: Option<&RuntimeProjectionContinuation030>,
     revision: &str,
     snapshot_version: Option<String>,
     total: usize,
@@ -118,17 +118,23 @@ fn page(
                     "Projection changed since the previous page",
                 ));
             }
-            cursor.offset as usize
+            let offset = cursor.offset as usize;
+            // An unversioned 0.3 cursor may explicitly re-read page one.
+            // An interruption introduces a snapshot version and invalidates it.
+            let legacy_first = offset == 0 && snapshot_version.is_none();
+            if !legacy_first
+                && (offset == 0 || !offset.is_multiple_of(PAGE_SIZE) || offset >= total)
+            {
+                return Err(failure(
+                    "CONFLICT",
+                    "continuation",
+                    "Projection offset is invalid",
+                ));
+            }
+            offset
         }
         None => 0,
     };
-    if offset > total {
-        return Err(failure(
-            "CONFLICT",
-            "continuation",
-            "Projection offset is invalid",
-        ));
-    }
     let view = project(offset)?;
     if scope.system_start_id != view.system_start_id || scope.snapshot_id != view.snapshot_id {
         return Err(failure(
@@ -205,11 +211,51 @@ pub(crate) async fn read(
     query: RuntimeProjectionQuery030,
     continuation: Option<RuntimeProjectionContinuation030>,
 ) -> Result<RuntimeProjectionPage030> {
+    let mut db = pool.acquire().await?;
+    read_on(host, &mut db, query, continuation).await
+}
+
+/// An observer may already hold a snapshot spanning multiple projections.
+pub(crate) async fn read_on(
+    host: &HostState,
+    db: &mut SqliteConnection,
+    query: RuntimeProjectionQuery030,
+    continuation: Option<RuntimeProjectionContinuation030>,
+) -> Result<RuntimeProjectionPage030> {
+    Ok(
+        read_view(host, db, query, Selection::Page(continuation.as_ref()))
+            .await?
+            .0,
+    )
+}
+
+/// Read one Deliver activation regardless of the page it would appear on.
+/// The caller checks its retained event and admission in the same transaction.
+pub(crate) async fn read_delivery_on(
+    host: &HostState,
+    db: &mut SqliteConnection,
+    query: RuntimeProjectionQuery030,
+    event_id: &str,
+) -> Result<(RuntimeProjectionPage030, FlowState030)> {
+    read_view(host, db, query, Selection::Delivery(event_id)).await
+}
+
+enum Selection<'a> {
+    Page(Option<&'a RuntimeProjectionContinuation030>),
+    Delivery(&'a str),
+}
+
+async fn read_view(
+    host: &HostState,
+    db: &mut SqliteConnection,
+    query: RuntimeProjectionQuery030,
+    selection: Selection<'_>,
+) -> Result<(RuntimeProjectionPage030, FlowState030)> {
     // Observation does not require a live executor or grant authority to resume.
     // Read capture and state together so a page describes one committed revision.
-    let mut tx = pool.begin().await?;
+    let mut tx = db.begin().await?;
     let row = sqlx::query("SELECT s.capture_json,r.plan_json,
-        CASE WHEN r.state_json ->> '$.stopping' THEN r.state_json
+        CASE WHEN ? OR r.state_json ->> '$.stopping' THEN r.state_json
             ELSE json_set(r.state_json, '$.events', json('{}')) END AS state_json,
         r.source_json,r.snapshot_id,r.epoch,
         (SELECT json_group_array(h.effect_id) FROM engine_flow030_handoffs h
@@ -225,12 +271,25 @@ pub(crate) async fn read(
           AND p.intent_ms IS NOT NULL AND p.result IS NULL) AS private_mcp_unresolved,
         EXISTS(SELECT 1 FROM engine_flow030_interruptions i WHERE i.system_id=r.system_id) AS interrupted,
         EXISTS(SELECT 1 FROM engine_flow030_owners o WHERE o.system_id=r.system_id AND o.status='revoked') AS revoked FROM engine_start030_requests s JOIN engine_flow030_runs r ON r.system_id=s.system_id AND r.invocation_id=s.invocation_id WHERE s.system_id=?")
+        .bind(matches!(selection, Selection::Delivery(_)))
         .bind(&query.system_start_id).fetch_optional(&mut *tx).await?
         .ok_or_else(|| failure("NOT_FOUND", "systemStartId", "Native flow capture is absent"))?;
     let capture: crate::persistence::start030::StartCapture030 =
         serde_json::from_str(row.try_get("capture_json")?)?;
     let mut state: crate::persistence::flow030::FlowState030 =
         serde_json::from_str(row.try_get("state_json")?)?;
+    // Both fields are echoed by observation, including the read-only replay
+    // report when state differs from the journal. Keep their wire types
+    // closed even if stored state is malformed. "interrupted" is derived
+    // below from the host interruption record, never from a flow verdict.
+    crate::persistence::decimal(&state.revision)?;
+    crate::persistence::require(
+        matches!(
+            state.verdict.as_deref(),
+            None | Some("succeeded" | "failed" | "cancelled")
+        ),
+        "Invalid flow verdict",
+    )?;
     let source: EngineSourceRevision = serde_json::from_str(row.try_get("source_json")?)?;
     if capture.source != query.source
         || capture.identity.system_start_id != query.system_start_id
@@ -261,8 +320,9 @@ pub(crate) async fn read(
     let plan: FlowPlan030 = serde_json::from_str(&capture.compiled_plan_json)?;
     let handoffs = serde_json::from_str(row.try_get("handoffs")?)?;
     let current = argentic_core::uses_040_flow(&plan.versions.contract);
+    let inline_events = !state.events.is_empty();
     if current && state.stopping {
-        crate::persistence::flow_store030::hydrate_steer_consumptions(&mut tx, &mut state)
+        crate::persistence::flow_store030::hydrate_steer_resolutions(&mut tx, &mut state)
             .await
             .map_err(|_| failure("CORRELATION", "projection", "Retained steer proof differs"))?;
     }
@@ -295,8 +355,26 @@ pub(crate) async fn read(
         ))?;
         snapshot_version = Some(format!("{:x}", Sha256::digest(facts)));
     }
-    let total =
-        state.instances.len() + state.activations.len() + state.groups.len() + state.paths.len();
+    let (continuation, first, total, limit) = match selection {
+        Selection::Page(continuation) => (
+            continuation,
+            0,
+            state.instances.len()
+                + state.activations.len()
+                + state.groups.len()
+                + state.paths.len(),
+            PAGE_SIZE,
+        ),
+        Selection::Delivery(event_id) => {
+            let id = state.identity.delivery_activation_id(event_id);
+            // The projector sorts by ID within each section but preserves
+            // the reducer's original sequence number on the message.
+            let first =
+                state.instances.len() + state.activations.iter().filter(|a| a.id < id).count();
+            let len = usize::from(state.activations.iter().any(|a| a.id == id));
+            (None, first, len, len)
+        }
+    };
     let mut page = page(
         scope,
         continuation,
@@ -305,7 +383,11 @@ pub(crate) async fn read(
         total,
         |offset| {
             runtime_projection030::project_runtime_page030(
-                &plan, &state, &handoffs, offset, PAGE_SIZE,
+                &plan,
+                &state,
+                &handoffs,
+                first + offset,
+                limit,
             )
             .map_err(|error| failure("CORRELATION", "projection", &error.to_string()))
         },
@@ -345,7 +427,12 @@ pub(crate) async fn read(
             && state.activations.iter().any(|activation| {
                 activation.physical && !private_mcp_resolved.contains(&activation.id)
             }));
-    Ok(page)
+    if !inline_events {
+        // Steer hydration only materializes a subset of a detached journal.
+        // Keep the original representation for subsequent event lookups.
+        state.events.clear();
+    }
+    Ok((page, state))
 }
 
 #[cfg(test)]
@@ -363,7 +450,7 @@ mod tests {
         let total = view.instances.len();
         page(
             scope,
-            continuation,
+            continuation.as_ref(),
             &revision,
             snapshot_version,
             total,
@@ -432,6 +519,21 @@ mod tests {
             true
         );
         let next = first.next_page.unwrap();
+        let mut exact_pages = view.clone();
+        exact_pages.instances = (0..200).map(instance).collect();
+        for offset in [0, 1, 99, 101, 200, u32::MAX] {
+            let mut cursor = next.clone();
+            cursor.offset = offset;
+            let error = test_page(
+                scope.clone(),
+                Some(cursor),
+                exact_pages.clone(),
+                version.clone(),
+            )
+            .unwrap_err();
+            assert_eq!(error.code, "CONFLICT", "offset {offset}");
+            assert_eq!(error.pointer, "continuation");
+        }
         assert_eq!(
             test_page(
                 scope.clone(),

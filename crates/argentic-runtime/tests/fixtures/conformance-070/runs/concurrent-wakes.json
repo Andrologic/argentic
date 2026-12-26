@@ -1,0 +1,30 @@
+{
+  "description": "Two simultaneous attempts to wake one activation admit one follow-up.",
+  "document": "0.7.0/cases/application-follow-up.json",
+  "timeline": [
+    {"work": "send", "tool": {"content": {"receipt": "R-1"}}},
+    {"elapse": 86400000},
+    {"work": "review", "returns": {"text": "Complete."}},
+    {"elapse": 86400000, "wakeAttempts": 2},
+    {"running": [{"step": "followUp"}]},
+    {"work": "followUp", "tool": {"content": {"status": "pending"}}}
+  ],
+  "expect": {
+    "run": "succeeded",
+    "starts": {"send": 1, "review": 1, "wait": 1, "followUp": 1},
+    "joins": [
+      {
+        "join": "gather",
+        "outcome": "done",
+        "atMs": 172800000,
+        "branches": {"wait": {"data": {"status": "pending"}}, "review": {"text": "Complete."}}
+      }
+    ],
+    "cancelled": [],
+    "failures": [],
+    "calls": [
+      {"step": "send", "atMs": 0, "arguments": {}},
+      {"step": "followUp", "atMs": 172800000, "arguments": {"receipt": "R-1"}}
+    ]
+  }
+}

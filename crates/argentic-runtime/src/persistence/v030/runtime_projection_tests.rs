@@ -454,7 +454,7 @@ fn message_projection_distinguishes_queue_consumption_and_steer_fallback() {
 
 #[test]
 fn stopped_projection_rejects_malformed_retained_event_json() {
-    use super::super::flow030::{EventRecord030, FlowReceipt030};
+    use super::super::flow030::{EventRecord030, FlowReceipt030, SteerRecord030, WorkRef030};
 
     let (mut plan, mut state) = setup();
     plan.versions.contract = argentic_core::AGSDL_040.into();
@@ -462,10 +462,34 @@ fn stopped_projection_rejects_malformed_retained_event_json() {
     state
         .activations
         .push(activation("delivery", vec![], "running", true));
-    state.events.insert("ack".into(), EventRecord030 {
-        event_json: r#"{"kind":{"SteerConsumed":{"delivery_activation_id":"delivery"}},"metadata":1e9999}"#.into(),
-        receipt: FlowReceipt030 { event_id: "ack".into(), revision: "1".into(), effect_ids: vec![] },
+    let key = steer_event_id("offer", true);
+    let work = WorkRef030 {
+        activation_id: "target".into(),
+        start_effect_id: "start-target".into(),
+        agent_instance_id: Some("instance".into()),
+    };
+    let event = json!({"kind":{"SteerConsumed":{"delivery_activation_id":"delivery","effect_id":"offer","work":work}},"metadata":0}).to_string()
+        .replace("\"metadata\":0", "\"metadata\":1e9999");
+    state.steer_deliveries.push(SteerRecord030 {
+        effect_id: "offer".into(),
+        work,
+        delivery_activation_id: "delivery".into(),
+        status: "withdrawn".into(),
+        resolved_event_id: Some("stop".into()),
+        reason: Some("delivery-cancelled".into()),
     });
+    state.events.insert(
+        key.clone(),
+        EventRecord030 {
+            event_json: event.clone(),
+            receipt: FlowReceipt030 {
+                event_id: key.clone(),
+                revision: "1".into(),
+                effect_ids: vec![],
+                wait_started_at_ms: None,
+            },
+        },
+    );
     let view = project_runtime030(&plan, &state, &Default::default()).unwrap();
     assert!(view.activations[0]
         .message
@@ -475,14 +499,19 @@ fn stopped_projection_rejects_malformed_retained_event_json() {
         .iter()
         .any(|status| status == "consumed"));
     for bad_event in [
-        "{",
-        r#"{"kind":{"SteerConsumed":{"delivery_activation_id":42}}}"#,
+        "{".into(),
+        r#"{"kind":{"SteerConsumed":{"delivery_activation_id":42}}}"#.into(),
+        event.replace("target", "unrelated"),
+        event.replace("offer", "unrelated"),
+        event
+            .replace("SteerConsumed", "SteerFailed")
+            .replace("\"work\":", "\"code\":\"unknown\",\"work\":"),
     ] {
-        state.events.get_mut("ack").unwrap().event_json = bad_event.into();
+        state.events.get_mut(&key).unwrap().event_json = bad_event;
         let error = project_runtime030(&plan, &state, &Default::default()).unwrap_err();
         assert_eq!(
             error.to_string(),
-            r#"Captured flow projection is invalid at event "ack" (revision 1)"#
+            format!(r#"Captured flow projection is invalid at event "{key}" (revision 1)"#)
         );
     }
 }

@@ -1,0 +1,54 @@
+{
+  "contract": "agsdl-0.5.0",
+  "id": "input-enum-nested",
+  "agents": {},
+  "mcpServers": {
+    "venues": {
+      "url": "https://venues.example.org/mcp"
+    }
+  },
+  "flow": {
+    "entry": "lookup",
+    "steps": {
+      "lookup": {
+        "type": "call",
+        "mcp": {
+          "server": "venues",
+          "tool": "quotes"
+        },
+        "arguments": {
+          "city": {
+            "input": [
+              "cities",
+              1,
+              "city"
+            ]
+          }
+        }
+      }
+    },
+    "input": {
+      "type": "object",
+      "properties": {
+        "cities": {
+          "type": "array",
+          "enum": [
+            [
+              {
+                "city": "Paris"
+              },
+              {
+                "name": "A"
+              }
+            ],
+            [
+              {
+                "name": "A"
+              }
+            ]
+          ]
+        }
+      }
+    }
+  }
+}

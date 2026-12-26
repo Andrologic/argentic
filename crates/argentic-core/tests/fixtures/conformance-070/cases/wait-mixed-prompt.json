@@ -1,0 +1,17 @@
+{
+  "contract": "agsdl-0.7.0",
+  "id": "wait-mixed-prompt",
+  "agents": {
+    "a": {"harness": "example", "permissions": "read-only"},
+    "lead": {"harness": "example", "permissions": "read-only", "instructs": true}
+  },
+  "flow": {
+    "entry": "start",
+    "steps": {
+      "start": {"type": "approval", "next": {"design": "design", "skip": "delay"}},
+      "design": {"type": "agent", "agent": "lead", "next": "delay"},
+      "delay": {"type": "wait", "durationMs": 1, "next": "end"},
+      "end": {"type": "agent", "agent": "a", "next": []}
+    }
+  }
+}

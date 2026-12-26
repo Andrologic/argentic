@@ -2,8 +2,11 @@
 //! This does not authenticate live host inputs or re-run the compiler, providers,
 //! preparation/content policies, calls or protocol schema validators.
 use crate::persistence::{flow030::*, flow_store030};
+#[path = "delivery_readback030.rs"]
+mod delivery;
 #[path = "replay_human030.rs"]
 mod human;
+pub(crate) use delivery::{delivery_mismatch, delivery_receipt};
 #[path = "replay_work030.rs"]
 mod work;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -17,7 +20,7 @@ use std::{
 /// Host evidence still requires its own verifier, even when replay succeeds.
 const fn limits(work: &'static str) -> [&'static str; 7] {
     [
-        "031-032: Start delivery registry and UI intents",
+        "031-032: cross-run Start delivery uniqueness and UI intents (the current Start is compared with retained key and delivery records when available)",
         "033/035: native owner fencing, generation lifecycle, handoff and no-admission authentication (only settlement correlation is checked)",
         "034: engine_flow030_preparations, engine_flow030_occurrence_provenance",
         work,
@@ -88,6 +91,19 @@ fn parse<T: DeserializeOwned>(field: &str, raw: &str) -> Result<T> {
             std::any::type_name::<T>(),
             json!({"error":error.to_string(),"value":raw}),
         )
+    })
+}
+
+// The event and receipt columns are constrained to valid JSON. Preserve
+// a storage failure for retry, even on an earlier operator event unrelated
+// to the checkpoint. A readable event of the wrong shape is a divergence.
+fn parse_event_column<T: DeserializeOwned>(field: &str, raw: &str) -> Result<T> {
+    parse(field, raw).map_err(|error| {
+        if serde_json::from_str::<serde::de::IgnoredAny>(raw).is_err() {
+            storage("Unreadable flow event or receipt")
+        } else {
+            error
+        }
     })
 }
 
@@ -189,6 +205,10 @@ enum KindRead {
         #[serde(with = "PreparedRead")]
         result: PreparedResult030,
     },
+    Wake {
+        activation_id: String,
+        now_ms: u64,
+    },
     SteerConsumed {
         effect_id: String,
         work: WorkRef030,
@@ -238,14 +258,30 @@ struct CaptureRead {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StartRead {
+    #[serde(default, deserialize_with = "present_id")]
+    request_id: Option<String>,
+    #[serde(default, deserialize_with = "present_id")]
+    profile: Option<String>,
     source: Value,
     entry: Option<EntryRead>,
+    #[serde(flatten)]
+    metadata: BTreeMap<String, serde::de::IgnoredAny>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct EntryRead {
+    #[serde(default, deserialize_with = "present_id")]
+    delivery_id: Option<String>,
     message_json: String,
 }
+
+// The earliest replay fixtures omit keys. Explicit null is never a key.
+fn present_id<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    String::deserialize(de).map(Some)
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct StartReceiptRead {
@@ -417,16 +453,15 @@ pub(crate) async fn verify_human_path030(
     let plan: FlowPlan030 =
         serde_json::from_str(row.try_get("plan_json").map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
-    let result = human::verify(&mut db, &state, &plan, "{}")
+    let result = human::verify(&mut db, &state, &plan, "{}", None)
         .await
         .map_err(|e| e.to_string());
     db.close().await.map_err(|e| e.to_string())?;
     result
 }
 
-// The adoption transaction must validate all retained work before changing
-// owners. Pending human clock tickets are reconciled by the new owner, so
-// the offline human projection cannot be required at this point.
+// Validate the work prefix alone. Standalone adoption additionally checks
+// the clock and pending deliveries with restart_history_with_clocks.
 pub(crate) async fn restart_history_matches(
     db: &mut SqliteConnection,
     id: &FlowIdentity030,
@@ -437,6 +472,43 @@ pub(crate) async fn restart_history_matches(
             "STORAGE",
             "recovery",
             "Cannot read the retained work journal",
+        )),
+        Err(_) => Ok(false),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RecoveryApprovals<'a> {
+    paused: &'a BTreeSet<String>,
+    // Each entry is an authenticated inert Start. Only these visits may
+    // finish an opening or deliver a retained answer. A stopped branch
+    // can retain an undelivered answer but never resumes its waiter.
+    active: &'a BTreeMap<String, String>,
+}
+
+/// Check all three journals before transferring a standalone run. The
+/// adoption transaction can prove one exact native reservation without
+/// completing it. The adopting broker alone can finish a live ticket.
+pub(crate) async fn restart_history_with_clocks(
+    db: &mut SqliteConnection,
+    id: &FlowIdentity030,
+    paused: &BTreeSet<String>,
+    active: &BTreeMap<String, String>,
+) -> crate::persistence::Result<bool> {
+    match verify_with_approval_tail(
+        db,
+        &id.system_start_id,
+        &id.flow_invocation_id,
+        true,
+        Some(RecoveryApprovals { paused, active }),
+    )
+    .await
+    {
+        Ok(_) => Ok(true),
+        Err(error) if error.field == "database" => Err(crate::persistence::failure(
+            "STORAGE",
+            "recovery",
+            "Cannot read the retained approval journal",
         )),
         Err(_) => Ok(false),
     }
@@ -466,14 +538,37 @@ pub(crate) async fn verify_recovered_call(
         })
 }
 
+/// Compare the complete retained journals without returning private proof data
+/// to the standalone operator. Only a local field label crosses this boundary.
+pub(crate) async fn compare_snapshot(
+    db: &mut SqliteConnection,
+    system: &str,
+    invocation: &str,
+) -> std::result::Result<(), String> {
+    verify(db, system, invocation, true)
+        .await
+        .map(drop)
+        .map_err(|error| error.field)
+}
+
 async fn verify(
     db: &mut SqliteConnection,
     system: &str,
     invocation: &str,
     with_work: bool,
 ) -> Result<human::HumanProjection030> {
+    verify_with_approval_tail(db, system, invocation, with_work, None).await
+}
+
+async fn verify_with_approval_tail(
+    db: &mut SqliteConnection,
+    system: &str,
+    invocation: &str,
+    with_work: bool,
+    approvals: Option<RecoveryApprovals<'_>>,
+) -> Result<human::HumanProjection030> {
     let (state, plan, capture) = verify_flow(db, system, invocation, with_work).await?;
-    human::verify(db, &state, &plan, &capture)
+    human::verify(db, &state, &plan, &capture, approvals)
         .await
         .map_err(|error| {
             // A failed query cannot establish divergence. A successful query
@@ -500,6 +595,125 @@ async fn verify(
         })
 }
 
+async fn verify_start_keys(
+    db: &mut SqliteConnection,
+    system: &str,
+    key: &str,
+    request: &StartRead,
+    registry: &Value,
+) -> Result<()> {
+    // Historical minimal records have only source and entry, and no captured
+    // registry. Removing requestId from a native request must not opt it out.
+    let minimal = request.request_id.is_none()
+        && request.profile.is_none()
+        && request.metadata.is_empty()
+        && (registry.is_null() || registry.as_object().is_some_and(|map| map.is_empty()));
+    if crate::persistence::opaque(key).is_err()
+        || (!minimal && request.request_id.as_deref() != Some(key))
+    {
+        return Err(mismatch(
+            "start.requestId",
+            "retained request key",
+            "missing or different key",
+        ));
+    }
+
+    // External hosts may predate 031 or use their own migration ledger.
+    let (entries, records_entries, links, versioned): (bool, bool, bool, bool) = sqlx::query_as(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='engine_start030_entries'),
+                EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='engine_start030_record_entry'),
+                EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='engine_start_request_links'),
+                EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='argentic_schema_revision')",
+    )
+    .fetch_one(&mut *db)
+    .await
+    .map_err(storage)?;
+    if !minimal
+        && (versioned || links || request.profile.is_some())
+        && request.profile.as_deref() != Some("macro-agsdl-030-v1")
+    {
+        return Err(mismatch(
+            "start.profile",
+            "native Start profile",
+            "missing or different profile",
+        ));
+    }
+    if links {
+        let bound: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM engine_start_request_links WHERE system_id=? AND request_id=?)",
+        )
+        .bind(system)
+        .bind(key)
+        .fetch_one(&mut *db)
+        .await
+        .map_err(storage)?;
+        if !bound {
+            return Err(mismatch(
+                "start.requestLink",
+                "original Start key",
+                "missing or different link",
+            ));
+        }
+        crate::persistence::start030::check_request_key(db, key)
+            .await
+            .map_err(|error| {
+                if error.code == "STORAGE" {
+                    storage(error)
+                } else {
+                    mismatch("start.requestLink", "unique Start key", "displaced request")
+                }
+            })?;
+    } else if versioned {
+        let revision: String = sqlx::query_scalar("SELECT revision FROM argentic_schema_revision")
+            .fetch_one(&mut *db)
+            .await
+            .map_err(storage)?;
+        if revision
+            .strip_prefix("standalone-")
+            .and_then(|v| v.parse::<u32>().ok())
+            .is_some_and(|v| v >= 24)
+        {
+            return Err(mismatch(
+                "start.requestLink",
+                "Start key registry",
+                "missing table",
+            ));
+        }
+    }
+
+    let delivery = request
+        .entry
+        .as_ref()
+        .and_then(|entry| entry.delivery_id.as_deref());
+    let invalid_delivery = || {
+        mismatch(
+            "start.entry.deliveryId",
+            "matching Start delivery",
+            "missing or different delivery",
+        )
+    };
+    if delivery.is_some_and(|id| crate::persistence::opaque(id).is_err())
+        || (request.entry.is_some() && delivery.is_none() && (entries || !minimal))
+        || (!entries && (records_entries || links || versioned))
+    {
+        return Err(invalid_delivery());
+    }
+    if entries {
+        // A replayed file may no longer enforce the one-row-per-system constraint.
+        let retained: Vec<String> = sqlx::query_scalar(
+            "SELECT delivery_id FROM engine_start030_entries WHERE system_id=? LIMIT 2",
+        )
+        .bind(system)
+        .fetch_all(db)
+        .await
+        .map_err(storage)?;
+        if retained.as_slice() != delivery.as_slice() {
+            return Err(invalid_delivery());
+        }
+    }
+    Ok(())
+}
+
 async fn verify_flow(
     db: &mut SqliteConnection,
     system: &str,
@@ -519,6 +733,22 @@ async fn verify_flow(
     let plan: FlowPlan030 = parse("run.plan", plan_json)?;
     let source: Value = parse("run.source", run.try_get("source_json").map_err(storage)?)?;
     equal("run.source", &plan.source, &source)?;
+    // Keyed answers are written atomically with the native submission.
+    // They can be checked even when an unfinished clock ticket prevents
+    // ordinary recovery from replaying the full human projection.
+    crate::engine::human::answer_keys::verify(db, system, invocation)
+        .await
+        .map_err(|error| {
+            if error.code == "STORAGE" {
+                storage(error)
+            } else {
+                mismatch(
+                    "human.answerId",
+                    "matching submission and receipt",
+                    error.code,
+                )
+            }
+        })?;
     let mut stored: FlowState030 = parse("run.state", run.try_get("state_json").map_err(storage)?)?;
     equal("run.identity", &identity, &stored.identity)?;
     flow_store030::hydrate_event_records(db, &mut stored)
@@ -531,7 +761,7 @@ async fn verify_flow(
                 format!("{e:?}"),
             ),
         })?;
-    let start = sqlx::query("SELECT snapshot_id,capture_epoch,capture_json,request_json,receipt_json FROM engine_start030_requests WHERE system_id=? AND invocation_id=?")
+    let start = sqlx::query("SELECT request_id,snapshot_id,capture_epoch,capture_json,request_json,receipt_json FROM engine_start030_requests WHERE system_id=? AND invocation_id=?")
         .bind(system).bind(invocation).fetch_optional(&mut *db).await.map_err(storage)?
         .ok_or_else(|| mismatch("start.capture", "stored capture", Value::Null))?;
     let capture_json: String = start.try_get("capture_json").map_err(storage)?;
@@ -571,6 +801,14 @@ async fn verify_flow(
         .map(|raw| parse("start.registry", raw))
         .transpose()?
         .unwrap_or(Value::Null);
+    verify_start_keys(
+        db,
+        system,
+        start.try_get("request_id").map_err(storage)?,
+        &request,
+        &registry,
+    )
+    .await?;
     crate::capture::verify_model_overrides(&plan, &registry).map_err(|_| {
         mismatch(
             "start.modelOverrides",
@@ -626,8 +864,12 @@ async fn verify_flow(
         let result = (|| {
             let diagnostic: Option<String> = row.try_get("diagnostic_json").map_err(storage)?;
             let receipt: Option<String> = row.try_get("receipt_json").map_err(storage)?;
+            let accepted = receipt
+                .as_deref()
+                .map(|raw| parse_event_column::<FlowReceipt030>("event.receipt", raw))
+                .transpose()?;
             let raw: &str = row.try_get("event_json").map_err(storage)?;
-            let event = parse::<ReadEvent>("event", raw)?.0;
+            let event = parse_event_column::<ReadEvent>("event", raw)?.0;
             equal("event.id", &event_id, &event.event_id)?;
             if blocked
                 && !matches!(&event.kind, FlowEventKind030::Stop)
@@ -660,10 +902,13 @@ async fn verify_flow(
             // executable must return a negative verdict even for such captures.
             let was_stopping = state.stopping;
             let reduced = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                if receipt.is_some() {
+                if let Some(record) = &accepted {
                     let empty = FlowState030::new(state.identity.clone());
                     let before = std::mem::replace(&mut state, empty);
-                    argentic_core::flow::reduce_owned(&plan, before, &event)
+                    match record.wait_started_at_ms {
+                        Some(at) => argentic_core::flow::reduce_owned_at(&plan, before, &event, at),
+                        None => argentic_core::flow::reduce_owned(&plan, before, &event),
+                    }
                 } else {
                     reduce(&plan, &state, &event)
                 }
@@ -712,12 +957,8 @@ async fn verify_flow(
                 }
             };
             equal("event.diagnostic", &None::<String>, &diagnostic)?;
-            let receipt: FlowReceipt030 = parse(
-                "event.receipt",
-                receipt
-                    .as_deref()
-                    .ok_or_else(|| mismatch("event.receipt", "accepted event", Value::Null))?,
-            )?;
+            let receipt =
+                accepted.ok_or_else(|| mismatch("event.receipt", "accepted event", Value::Null))?;
             if index == 0 && request.entry.is_some() {
                 equal(
                     "start.receipt.enter",
@@ -833,6 +1074,19 @@ async fn verify_flow(
     // state rows. An older inline binding must still match the recomputation.
     flow_store030::bind_recomputed_plan(&mut state, &stored, plan_json);
     equal("run.state", &state, &stored)?;
+    crate::engine::human::presentation::verify(db, system, invocation, &plan)
+        .await
+        .map_err(|error| {
+            if error.code == "STORAGE" {
+                storage(error)
+            } else {
+                mismatch(
+                    "human.presentation",
+                    "approval from the captured Start",
+                    error.code,
+                )
+            }
+        })?;
     for (effect, row) in produced.iter().zip(&outbox) {
         let event_id: String = row.try_get("event_id").map_err(storage)?;
         verify_settlement(db, &state, &work_results, effect, row)
@@ -981,6 +1235,14 @@ async fn verify_physical_end(
                 )
             })?,
         )?;
+        let approval = work.agent_instance_id.is_none()
+            && state.activations.iter().any(|activation| {
+                activation.id == work.activation_id
+                    && activation.agent.is_none()
+                    && plan.steps.iter().any(|step| {
+                        step.r#type == "approval" && Some(&step.address) == activation.step.as_ref()
+                    })
+            });
         if event.event_id.starts_with("reopened-approval-stop:")
             || receipt["kind"] == "nativeReopenedApprovalStop030"
         {
@@ -994,16 +1256,7 @@ async fn verify_physical_end(
                     &receipt["kind"],
                 ));
             }
-            let local_approval = argentic_core::uses_040_flow(&plan.versions.contract)
-                && work.agent_instance_id.is_none()
-                && state.activations.iter().any(|activation| {
-                    activation.id == work.activation_id
-                        && activation.agent.is_none()
-                        && plan.steps.iter().any(|step| {
-                            step.r#type == "approval"
-                                && Some(&step.address) == activation.step.as_ref()
-                        })
-                });
+            let local_approval = approval && argentic_core::uses_040_flow(&plan.versions.contract);
             equal("reopenedApproval.local", &true, &local_approval)?;
             equal("reopenedApproval.stopping", &true, &stopping)?;
             equal("reopenedApproval.startHandoff", &1, &handoff)?;
@@ -1029,6 +1282,21 @@ async fn verify_physical_end(
             .await
             .map_err(storage)?;
             equal("reopenedApproval.revokedStopped", &true, &revoked_stopped)?;
+        } else if approval && handoff == 1 && receipt["kind"] == "nativeOwnedHandoff030" {
+            // A quorum may stop a waiter that never receives an answer
+            // or expires. Verify the join independently of its clock state,
+            // including after the owner has been fenced.
+            equal(
+                "approvalStop.eventId",
+                &format!("approval-stop:{stop}"),
+                &event.event_id,
+            )?;
+            equal(
+                "approvalStop.nativeReceiptId",
+                &format!("flow030:{}:{}", id.system_start_id, work.start_effect_id),
+                &evidence.native_receipt_id,
+            )?;
+            equal("approvalStop.joined", &true, &evidence.descendants_joined)?;
         }
         if event.event_id.starts_with("reopened-call-stop:")
             || receipt["kind"] == "nativeReopenedCallStop030"

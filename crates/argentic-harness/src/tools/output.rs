@@ -235,19 +235,21 @@ impl ToolOutput {
     // the default 4 KiB history preview.
     pub(crate) const MAX_SHELL_EXCERPT_BYTES: usize = 512;
 
-    pub(crate) fn for_work(credential: Option<&str>) -> Self {
+    pub(super) fn for_direct_calls(credential: Option<&str>) -> Self {
         Self {
             credential: credential.map(Arc::from),
+            read_versions: Some(Arc::default()),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn for_work(credential: Option<&str>) -> Self {
+        Self {
             available: Some(Arc::new(AtomicUsize::new(MAX_ARTIFACT_BYTES_PER_WORK))),
-            read_budget: None,
-            cramped_read: Arc::default(),
             publication_failures: Some(Arc::default()),
             revision: Some(Arc::default()),
-            shell_revision: None,
-            recent_reads: Arc::default(),
-            work_resources: None,
-            read_versions: Some(Arc::default()),
             guidance: Some(Arc::default()),
+            ..Self::for_direct_calls(credential)
         }
     }
 

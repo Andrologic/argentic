@@ -100,7 +100,7 @@ pub(crate) type SteerDeliveryPort030 = Arc<
     dyn Fn(
             FlowEffect030,
             Option<(FlowWorkAttempt030, crate::engine::steer::SteerSender030)>,
-            bool,
+            flow::DispatchCapacity030,
         ) -> BoxFuture<'static, Result<bool>>
         + Send
         + Sync,
@@ -110,6 +110,8 @@ pub(crate) type SteerDeliveryPort030 = Arc<
 /// finish_agent_work030 obtains that fact from the native ownership registry.
 #[derive(Clone)]
 pub struct WorkEventSink030 {
+    pub(crate) retry: super::admission::RetrySignal,
+    pub(crate) plan_operator: Option<flow::operator::AgentOperator030>,
     attempt: FlowWorkAttempt030,
     emitter: EventEmitter030,
     sequence: Arc<AtomicU64>,
@@ -236,7 +238,7 @@ pub(crate) fn native_steer_port030(
     app: Option<HostState>,
     pool: SqlitePool,
 ) -> SteerDeliveryPort030 {
-    Arc::new(move |effect, recipient, starts_allowed| {
+    Arc::new(move |effect, recipient, capacity| {
         let (app, pool) = (app.clone(), pool.clone());
         let task = tokio::spawn(async move {
             let app = app.ok_or_else(|| {
@@ -249,7 +251,7 @@ pub(crate) fn native_steer_port030(
                 &pool,
                 &effect.identity,
                 &effect.id,
-                starts_allowed,
+                &capacity,
             )
             .await?
             else {
@@ -300,6 +302,8 @@ pub(crate) async fn start_agent_work030(
     tasks: &StreamTasks,
     owner: &EngineOwner,
     effect: &FlowEffect030,
+    capacity: &flow::DispatchCapacity030,
+    retry: super::admission::RetrySignal,
     executor_for: impl FnOnce(&PreparedEffectiveAgentWork030) -> Result<Arc<dyn AgentExecutor030>>,
     emitter: EventEmitter030,
     cancel: CancellationToken,
@@ -311,9 +315,16 @@ pub(crate) async fn start_agent_work030(
     let effective = prepared.policy().clone();
     let policy = executor.prepare(prepared)?;
     let plan_lock = policy.plan_lock();
-    let claim = flow::claim_expected(host.flow030(), host, pool, &effect.identity, &effect.id)
-        .await?
-        .ok_or_else(|| failure("STALE_REFERENCE", "work", "Expected agent start changed"))?;
+    let claim = flow::claim_expected_with_start_capacity(
+        host.flow030(),
+        host,
+        pool,
+        &effect.identity,
+        &effect.id,
+        capacity,
+    )
+    .await?
+    .ok_or_else(|| failure("STALE_REFERENCE", "work", "Expected agent start changed"))?;
     if claim.effect() != effect {
         return Err(failure(
             "CORRELATION",
@@ -328,6 +339,7 @@ pub(crate) async fn start_agent_work030(
     let operator_parked = parked.clone();
     let operator_host = host.clone();
     let operator_pool = pool.clone();
+    let diagnostic_pool = config.retain_executor_failures.then(|| pool.clone());
     #[cfg(test)]
     let test_host = host.clone();
     let mut started = None;
@@ -339,16 +351,19 @@ pub(crate) async fn start_agent_work030(
     claim
         .handoff_agent(tasks, policy, |attempt| {
             started = Some(attempt.clone());
+            let control = flow::operator::AgentOperator030::new(
+                operator_host, operator_pool, attempt.clone(), commands, operator_parked,
+            );
             let events = WorkEventSink030 {
+                retry,
+                plan_operator: plan_lock.as_ref().map(|_| control.clone()),
                 attempt: attempt.clone(),
                 emitter,
                 sequence: Arc::new(AtomicU64::new(0)),
                 serial: Default::default(),
             };
             let work = AgentWork030 {
-                operator: flow::operator::AgentOperator030::new(
-                    operator_host, operator_pool, attempt.clone(), commands, operator_parked,
-                ),
+                operator: control,
                 attempt,
                 capture: inspection.capture,
                 effect,
@@ -374,7 +389,7 @@ pub(crate) async fn start_agent_work030(
                         let stopping = events.emit(serde_json::json!({"kind":"stop","reason":"TIMEOUT"}), &CancellationToken::new()).await;
                         work_cancel.cancel();
                         let result = running.await;
-                        if matches!(&result, Err(error) if error.code == super::ARGENTIC_STOP_CLEANUP_UNCERTAIN) {
+                        if matches!(&result, Err(error) if matches!(error.code.as_str(), super::ARGENTIC_STOP_CLEANUP_UNCERTAIN | "MCP_TERMINATION_UNCERTAIN")) {
                             result
                         } else {
                             stopping.and(result)
@@ -416,6 +431,9 @@ pub(crate) async fn start_agent_work030(
                                 &CancellationToken::new(),
                             )
                             .await;
+                        if let Some(pool) = &diagnostic_pool {
+                            diagnostics::record_executor_failure(pool, &events.attempt, error).await;
+                        }
                         if let Err(error) = diagnostics::at(&events.attempt, Stage::ExecutorStop, failure) {
                             #[cfg(test)]
                             test_host.flow030().operator_test_yield("work.failure.rejected").await;
@@ -556,6 +574,8 @@ mod tests {
     async fn diagnostic_work_event_submission_and_check_keep_their_original_errors() {
         for kind in ["visibleText", "submit", "check"] {
             let sink = WorkEventSink030 {
+                retry: Default::default(),
+                plan_operator: None,
                 attempt: FlowWorkAttempt030::registry_fixture030("diagnostic-work"),
                 sequence: Default::default(),
                 serial: Default::default(),

@@ -1,0 +1,22 @@
+{
+  "description": "The stop at hour 29 survives downtime from hour 30 to hour 72.",
+  "document": "0.7.0/cases/application-follow-up.json",
+  "timeline": [
+    {"work": "send", "tool": {"content": {"receipt": "R-1"}}},
+    {"elapse": 86400000},
+    {"work": "review", "returns": {"text": "Complete."}},
+    {"elapse": 18000000},
+    {"stopRun": true},
+    {"elapse": 3600000},
+    {"hostRestart": "resume", "offlineMs": 151200000},
+    {"running": []}
+  ],
+  "expect": {
+    "run": "cancelled",
+    "starts": {"send": 1, "review": 1, "wait": 1},
+    "joins": [],
+    "cancelled": [{"step": "wait"}],
+    "failures": [],
+    "calls": [{"step": "send", "atMs": 0, "arguments": {}}]
+  }
+}

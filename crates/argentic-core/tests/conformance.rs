@@ -1,5 +1,5 @@
 use argentic_core::{
-    validate_document_json, AGSDL_030, AGSDL_040, AGSDL_050, RUN_INPUT_PROTOTYPE,
+    validate_document_json, AGSDL_030, AGSDL_040, AGSDL_050, AGSDL_070, RUN_INPUT_PROTOTYPE,
     SUPPORTED_CONTRACTS,
 };
 use serde_json::{json, Value};
@@ -55,6 +55,167 @@ fn check_diagnostics(name: &str, report: &Value, expected: &Value) {
             .map(|code| code.as_str().unwrap())
             .collect();
         assert_eq!(actual, wanted, "{name} {field}");
+    }
+}
+
+#[test]
+fn published_agsdl_050_and_070_cases_match_the_pinned_reader() {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let example = include_bytes!("fixtures/conformance-040/modules/example/module.json");
+    let limited = include_bytes!("fixtures/conformance-040/modules/limited/module.json");
+    let mut failures = Vec::new();
+    for (directory, count) in [("conformance-050", 44), ("conformance-070", 43)] {
+        let dir = fixtures.join(directory);
+        let expected: Value =
+            serde_json::from_slice(&fs::read(dir.join("expected.json")).unwrap()).unwrap();
+        let cases = dir.join("cases");
+        let expected = expected.as_object().unwrap();
+        assert_eq!(expected.len(), count);
+        assert_eq!(cases.read_dir().unwrap().count(), count);
+        for (name, expected) in expected {
+            let bytes = fs::read(cases.join(format!("{name}.json"))).unwrap();
+            let report: Value = match argentic_core::validate_portable_document_json(
+                &bytes,
+                Some(&[example, limited]),
+            ) {
+                Ok(report) => serde_json::from_str(&report).unwrap(),
+                Err(error) => {
+                    failures.push(format!("{directory}/{name}: {error:?}"));
+                    continue;
+                }
+            };
+            for (severity, field) in [("error", "errors"), ("warning", "warnings")] {
+                let codes: BTreeSet<_> = report["diagnostics"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|d| d["severity"] == severity)
+                    .map(|d| d["code"].as_str().unwrap())
+                    .collect();
+                if json!(codes) != expected[field] {
+                    failures.push(format!(
+                        "{directory}/{name}: expected {field} {}, got {codes:?}",
+                        expected[field]
+                    ));
+                }
+            }
+            assert_eq!(
+                report["valid"],
+                report["diagnostics"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|d| d["severity"] != "error"),
+                "{name}"
+            );
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn composition_diagnostics_identify_the_use_that_owns_the_route() {
+    let document = include_bytes!("fixtures/conformance-050/cases/composition-input.json");
+    let report: Value =
+        serde_json::from_str(&validate_document_json(document, None).unwrap()).unwrap();
+    assert_eq!(
+        report["diagnostics"][0]["step"],
+        json!(["lookup", "lookup"])
+    );
+
+    // The selection was authored outside the body which supplies its value.
+    let document = include_bytes!("fixtures/conformance-040/cases/compose-output-fanout.json");
+    let module = include_bytes!("fixtures/conformance-040/modules/example/module.json");
+    let report: Value =
+        serde_json::from_str(&validate_document_json(document, Some(&[module])).unwrap()).unwrap();
+    let diagnostic = &report["diagnostics"][0];
+    assert_eq!(diagnostic["code"], "MESSAGE_PATH");
+    assert_eq!(
+        diagnostic["path"],
+        "/flow/steps/plan/next/listed/message/resources/file/from"
+    );
+    assert!(diagnostic.get("step").is_none());
+}
+
+#[test]
+fn handled_error_is_a_normal_join_input_after_a_wait() {
+    let mut document = json!({
+        "contract":AGSDL_070, "id":"handled", "agents":{},
+        "mcpServers":{"m":{"url":"https://example.org/mcp"}},
+        "flow":{"entry":"s","steps":{
+            "s":{"type":"call","command":"start","next":["b","c"]},
+            "b":{"type":"call","command":"b","next":[],"onError":"later"},
+            "later":{"type":"wait","durationMs":1,"next":"merge"},
+            "c":{"type":"call","command":"c","next":"merge"},
+            "merge":{"type":"join","next":"q"},
+            "q":{"type":"call","mcp":{"server":"m","tool":"test"},"arguments":{
+                "code":{"path":["branches","b","error","code"]}
+            }}
+        }}
+    });
+    let validate = |doc: &Value| {
+        serde_json::from_str::<Value>(
+            &validate_document_json(doc.to_string().as_bytes(), None).unwrap(),
+        )
+        .unwrap()
+    };
+    let report = validate(&document);
+    assert_eq!(report["valid"], true, "{report}");
+    assert_eq!(report["joins"]["merge"]["branches"], json!(["b", "c"]));
+    document["flow"]["steps"]["b"]["next"] = json!("later");
+    let report = validate(&document);
+    check_diagnostics(
+        "mixed error",
+        &report,
+        &json!({"errors":["MESSAGE_PATH"],"warnings":[]}),
+    );
+}
+
+#[test]
+fn wait_diagnostics_report_the_authored_field() {
+    for (field, source) in [
+        (
+            "durationMs",
+            include_str!("fixtures/conformance-070/cases/missing-durationMs.json"),
+        ),
+        (
+            "next",
+            include_str!("fixtures/conformance-070/cases/missing-next.json"),
+        ),
+    ] {
+        let report: Value =
+            serde_json::from_str(&validate_document_json(source.as_bytes(), None).unwrap())
+                .unwrap();
+        assert_eq!(report["diagnostics"][0]["path"], "/flow/steps/delay");
+        assert!(
+            report["diagnostics"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains(field),
+            "{report}"
+        );
+    }
+}
+
+#[test]
+fn private_mcp_requests_remain_limited_to_argentic_050() {
+    for source in [
+        include_str!("fixtures/conformance-050/cases/extension-true.json"),
+        include_str!("fixtures/conformance-050/cases/extension-false.json"),
+    ] {
+        let report: Value =
+            serde_json::from_str(&validate_document_json(source.as_bytes(), None).unwrap())
+                .unwrap();
+        assert_eq!(report["valid"], true, "{report}");
+        let modern = source.replace(AGSDL_050, AGSDL_070);
+        let report: Value =
+            serde_json::from_str(&validate_document_json(modern.as_bytes(), None).unwrap())
+                .unwrap();
+        check_diagnostics(
+            "private extension",
+            &report,
+            &json!({"errors":["SHAPE"],"warnings":[]}),
+        );
     }
 }
 
@@ -195,7 +356,7 @@ fn unknown_document_contract_names_the_request_and_every_supported_edition() {
 #[test]
 fn unsupported_module_contract_lists_only_module_editions() {
     let source = br#"{"contract":"agsdl-0.5.0","id":"test","agents":{}}"#;
-    for edition in ["agsdl-1.0.0", AGSDL_050, RUN_INPUT_PROTOTYPE] {
+    for edition in ["agsdl-1.0.0", AGSDL_050, AGSDL_070, RUN_INPUT_PROTOTYPE] {
         let module = std::str::from_utf8(EXAMPLE)
             .unwrap()
             .replace(AGSDL_030, edition);
@@ -208,7 +369,7 @@ fn unsupported_module_contract_lists_only_module_editions() {
             error.message.contains(AGSDL_030) && error.message.contains(AGSDL_040),
             "{error:?}"
         );
-        for document_only in [AGSDL_050, RUN_INPUT_PROTOTYPE] {
+        for document_only in [AGSDL_050, AGSDL_070, RUN_INPUT_PROTOTYPE] {
             assert_eq!(
                 error.message.matches(document_only).count(),
                 usize::from(edition == document_only),

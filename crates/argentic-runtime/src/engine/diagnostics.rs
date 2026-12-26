@@ -145,20 +145,8 @@ pub(crate) fn turn_error(error: &Value) -> &'static str {
     }
 }
 
-/// Only a value from this closed list enters the diagnostic. The existing work
-/// protocol keeps its own closed AGENT_FAILED terminal code unchanged.
-pub(crate) fn fixed_code(error: &EngineFailure) -> &'static str {
-    if error.code == "CORRELATION" {
-        return if error.pointer == "approvalMethod" {
-            "CODEX_APPROVAL_METHOD_UNQUALIFIED"
-        } else {
-            "AGENT_CORRELATION"
-        };
-    }
-    // EngineFailure conversions discard SQL/JSON details before reaching us.
-    // Preserve their category and native guard categories without exporting any
-    // original message, pointer, work payload or unrecognized code.
-    const ENGINE_CODES: &[(&str, &str)] = &[
+fn engine_codes() -> &'static [(&'static str, &'static str)] {
+    &[
         ("STORAGE", "ENGINE_STORAGE"),
         ("AUTHORITY", "ENGINE_AUTHORITY"),
         ("PERMISSION", "ENGINE_PERMISSION"),
@@ -205,16 +193,18 @@ pub(crate) fn fixed_code(error: &EngineFailure) -> &'static str {
             "UNSPECIFIED_SHARED_CANCELLATION",
             "ENGINE_UNSPECIFIED_SHARED_CANCELLATION",
         ),
-    ];
-    if let Some((_, code)) = ENGINE_CODES
-        .iter()
-        .find(|(source, _)| *source == error.code)
-    {
-        return code;
-    }
-    const CODES: &[&str] = &[
+    ]
+}
+
+fn native_codes() -> &'static [&'static str] {
+    &[
         "ARGENTIC_PROVIDER",
         "ARGENTIC_PROVIDER_CONFIG",
+        "ARGENTIC_SESSION_CHECKPOINT_UNAVAILABLE",
+        "ARGENTIC_SESSION_CONTEXT_CHANGED",
+        "ARGENTIC_SESSION_HISTORY",
+        "ARGENTIC_SESSION_KEY_UNAVAILABLE",
+        "ARGENTIC_SESSION_PROVIDER_CHANGED",
         "ARGENTIC_WORK_FAILED",
         "REVIEW_DENIAL_LIMIT",
         "ARGENTIC_STOP_CLEANUP_UNCERTAIN",
@@ -263,6 +253,10 @@ pub(crate) fn fixed_code(error: &EngineFailure) -> &'static str {
         "CODEX_APPROVAL_METHOD_UNQUALIFIED",
         "NATIVE_UNCERTAIN",
         "HARNESS_CAPABILITY",
+        "HARNESS_CREDENTIAL_REQUIRED",
+        "HARNESS_NOT_INSTALLED",
+        "HARNESS_REFUSED",
+        "CLI_HARNESS_FAILED",
         "MCP_APPROVAL_UNAVAILABLE",
         "MCP_BRIDGE_UNAVAILABLE",
         "MCP_ENDPOINT_REFUSED",
@@ -285,12 +279,68 @@ pub(crate) fn fixed_code(error: &EngineFailure) -> &'static str {
         "CONTENT_SCHEME",
         "INVALID_SKILL",
         "INVALID_SOURCE",
-    ];
-    CODES
+    ]
+}
+
+/// Only a value from this closed list enters the diagnostic. The existing work
+/// protocol keeps its own closed AGENT_FAILED terminal code unchanged.
+pub(crate) fn fixed_code(error: &EngineFailure) -> &'static str {
+    if error.code == "CORRELATION" {
+        return if error.pointer == "approvalMethod" {
+            "CODEX_APPROVAL_METHOD_UNQUALIFIED"
+        } else {
+            "AGENT_CORRELATION"
+        };
+    }
+    if let Some((_, code)) = engine_codes()
+        .iter()
+        .find(|(source, _)| *source == error.code)
+    {
+        return code;
+    }
+    native_codes()
         .iter()
         .copied()
         .find(|code| *code == error.code)
         .unwrap_or("UNCLASSIFIED_FAILURE")
+}
+
+/// Read from the same closed vocabulary, never from an arbitrary stored string.
+pub(crate) fn retained_code(value: &str) -> Option<&'static str> {
+    native_codes()
+        .iter()
+        .copied()
+        .chain(engine_codes().iter().map(|(_, code)| *code))
+        .chain([
+            "CODEX_APPROVAL_METHOD_UNQUALIFIED",
+            "AGENT_CORRELATION",
+            "UNCLASSIFIED_FAILURE",
+        ])
+        .find(|code| *code == value)
+}
+
+/// Best-effort observation after the work controller has handled the failure.
+/// A storage problem cannot change the outcome or hold a physical join open.
+pub(crate) async fn record_executor_failure(
+    pool: &sqlx::SqlitePool,
+    attempt: &crate::engine::flow::FlowWorkAttempt030,
+    error: &EngineFailure,
+) {
+    let write = sqlx::query(
+        "INSERT INTO engine_executor_failures (system_id,invocation_id,activation_id,code)
+         SELECT system_id,invocation_id,activation_id,? FROM engine_flow030_work_admissions
+         WHERE system_id=? AND invocation_id=? AND activation_id=?
+           AND start_effect_id=? AND owner_epoch=? AND generation=?",
+    )
+    .bind(fixed_code(error))
+    .bind(&attempt.identity().system_start_id)
+    .bind(&attempt.identity().flow_invocation_id)
+    .bind(&attempt.work().activation_id)
+    .bind(attempt.start_effect_id())
+    .bind(&attempt.owner().owner_epoch)
+    .bind(attempt.generation())
+    .execute(pool);
+    let _ = tokio::time::timeout(Duration::from_millis(100), write).await;
 }
 
 pub(crate) fn entry(
@@ -435,12 +485,22 @@ mod tests {
         for code in [
             "SYNTHETIC_PRIVATE",
             "CODEX_SYNTHETIC_PRIVATE",
+            "ARGENTIC_SESSION_SYNTHETIC_PRIVATE",
             "STORAGE\nSYNTHETIC_PRIVATE",
         ] {
             assert_eq!(
                 fixed_code(&crate::persistence::failure(code, "", "")),
                 "UNCLASSIFIED_FAILURE"
             );
+            assert_eq!(retained_code(code), None);
+        }
+        for code in native_codes()
+            .iter()
+            .copied()
+            .chain(engine_codes().iter().map(|(_, code)| *code))
+        {
+            assert!(code.len() <= 96);
+            assert_eq!(retained_code(code), Some(code));
         }
     }
     #[test]
@@ -454,6 +514,16 @@ mod tests {
         assert!(!serde_json::to_string(&malformed)
             .unwrap()
             .contains("SYNTHETIC_PRIVATE"));
+        for code in [
+            "ARGENTIC_SESSION_CHECKPOINT_UNAVAILABLE",
+            "ARGENTIC_SESSION_CONTEXT_CHANGED",
+            "ARGENTIC_SESSION_HISTORY",
+            "ARGENTIC_SESSION_KEY_UNAVAILABLE",
+            "ARGENTIC_SESSION_PROVIDER_CHANGED",
+        ] {
+            let error = crate::persistence::failure(code, "SYNTHETIC_PRIVATE", "SYNTHETIC_PRIVATE");
+            assert_eq!(fixed_code(&error), code);
+        }
         for (code, expected) in [
             ("RUNTIME_UNAVAILABLE", "ENGINE_RUNTIME_UNAVAILABLE"),
             ("AUTHORITY", "ENGINE_AUTHORITY"),

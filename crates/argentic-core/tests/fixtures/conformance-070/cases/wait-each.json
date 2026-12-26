@@ -1,0 +1,17 @@
+{
+  "contract": "agsdl-0.7.0",
+  "id": "wait-each",
+  "agents": {},
+  "flow": {
+    "entry": "start",
+    "steps": {
+      "start": {
+        "type": "call",
+        "command": "prepare",
+        "next": {"step": "delay", "each": ["data", "value"]},
+        "parse": "lines"
+      },
+      "delay": {"type": "wait", "durationMs": 1, "next": []}
+    }
+  }
+}

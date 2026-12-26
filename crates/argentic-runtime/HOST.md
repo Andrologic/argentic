@@ -6,6 +6,11 @@ provider. Codex preflight and Start require both `--codex` and an explicit comma
 The host offers no HTTP fallback, automatically approved action or fabricated
 native receipt. Default tests use synthetic inputs only.
 
+Use `--claude-code-config FILE` for `harness: "claude-code"` and
+`--opencode-config FILE` for `harness: "opencode"`. You can combine them
+with each other, `--codex` and `--argentic-config FILE` in the same process.
+See [Claude Code and OpenCode](#claude-code-and-opencode) for a two-agent example.
+
 For documents with `harness: "argentic"`, pass `--argentic-config FILE` to
 register the Argentic harness with a provider configuration and opt into it
 for preflight and Start. Follow the [Argentic configuration recipe](../argentic-harness/README.md#try-it).
@@ -16,8 +21,8 @@ cleanup deadline. If it expires, the host reports
 `ARGENTIC_STOP_CLEANUP_UNCERTAIN` and the run projection records a Stop
 quarantine. Other runs can still execute.
 
-AgSDL 0.5.0 projects use `agsdl-project-2` and portable archives use
-`agsdl-archive-2`. The assembled document retains `agsdl-0.5.0`, including
+AgSDL 0.5.0 and 0.7.0 projects use `agsdl-project-2` and portable archives use
+`agsdl-archive-2`. The assembled document retains the authored contract, including
 `flow.input` when declared. Preflight and Start validate the `input` JSON
 resource of the entry message before creating the run. The compiled plan
 retains the validated value and the authored contract. The crate version
@@ -33,9 +38,10 @@ project and archive markers in the table have the prefix `agsdl-`.
 | Document edition | Accepted input formats | Rust Host API executors | `argentic-host` stdio executors |
 | --- | --- | --- | --- |
 | `agsdl-0.3.0` | JSON document | Codex, human | Codex, human |
-| `agsdl-0.4.0` | JSON document, `project-1`, `project-2`, `archive-1` wrapping `project-1`, `archive-2`, legacy host-settings project or archive | Codex, Argentic, human | Codex, Argentic, human |
-| `agsdl-0.5.0` | JSON document, `project-2`, `archive-2` | Codex, Argentic, human | Codex, Argentic, human |
-| `agsdl-prototype-run-input` | JSON document, `project-prototype-run-input`, `archive-prototype-run-input` without history, `archive-2` re-export | Codex, Argentic, human | Codex, Argentic, human |
+| `agsdl-0.4.0` | JSON document, `project-1`, `project-2`, `archive-1` wrapping `project-1`, `archive-2`, legacy host-settings project or archive | Codex, Claude Code, OpenCode, Argentic, human | Codex, Claude Code, OpenCode, Argentic, human |
+| `agsdl-0.5.0` | JSON document, `project-2`, `archive-2` | Codex, Claude Code, OpenCode, Argentic, human | Codex, Claude Code, OpenCode, Argentic, human |
+| `agsdl-0.7.0` | JSON document, `project-2`, `archive-2` | Codex, Claude Code, OpenCode, Argentic, human | Codex, Claude Code, OpenCode, Argentic, human |
+| `agsdl-prototype-run-input` | JSON document, `project-prototype-run-input`, `archive-prototype-run-input` without history, `archive-2` re-export | Codex, Claude Code, OpenCode, Argentic, human | Codex, Claude Code, OpenCode, Argentic, human |
 
 - Every other edition and format combination is refused. The legacy
   `archive-prototype-host-settings` marker accepts
@@ -48,10 +54,16 @@ project and archive markers in the table have the prefix `agsdl-`.
 - Codex needs a qualified app-server, platform and policy. Stdio requires
   `--codex`. Codex action approvals have platform restrictions, and
   `planFirst: "ask"` is refused. See [Codex qualification and setup](#build-and-open).
+- Claude Code and OpenCode require a compatible local CLI and an operator
+  configuration. Preflight checks the installation and model selection
+  without sending a model request.
 - Argentic needs a configured provider, native capability qualification and
   explicit opt-in. Use `Host::with_argentic` plus the allowed harness set in
   Rust, or `--argentic-config FILE` in stdio. Argentic uses the 0.4 flow
-  lifecycle, which also applies to 0.5.0 and the run-input prototype.
+  lifecycle, which also applies to 0.5.0, 0.7.0 and the run-input prototype.
+- [AgSDL 0.7.0](../../docs/agsdl-070.md) adds durable `wait` steps. A wait
+  requires [restart support](#recovery-after-a-host-restart) from the first
+  open. Preflight checks the resolved graph before the run can start.
 - Human execution covers authored flow approvals. Provider questions and
   action approvals also need the selected adapter and policy to support them.
   Human-only flows need no provider opt-in. Both `standalone::Host` and stdio
@@ -60,6 +72,125 @@ project and archive markers in the table have the prefix `agsdl-`.
 - The [0.4.0 scenario tests](src/engine/host/conformance/mod.rs) record the
   scope of the native profile, including the skipped live Call restart
   and adapted steer-message expectations.
+
+## Claude Code and OpenCode
+
+The [review workflow](examples/fixtures/cli-review.json) runs two read-only
+agents. Claude Code summarizes a memo. OpenCode reads the same file to
+identify the deadline and any missing owner. Each agent has its own session.
+
+| AgSDL `harness` | Supported CLI versions on macOS and Linux | Example operator configuration |
+| --- | --- | --- |
+| `claude-code` | `claude` 2.1.x starting at 2.1.358 | [claude-code.json](examples/fixtures/claude-code.json) |
+| `opencode` | `opencode` 2.6.x starting at 2.6.7 | [opencode.json](examples/fixtures/opencode.json) |
+
+Install the [host](#build-and-open) and both trusted CLIs. Review the
+[policy](examples/fixtures/cli-policy.json) and profiles before running the
+example. The Claude profile reads `ANTHROPIC_API_KEY` from the host environment
+and sends the task and selected file content to Anthropic. The OpenCode
+profile expects an OpenAI-compatible Chat Completions server with tool
+calling at `http://127.0.0.1:8000/v1` serving the model `coder`. Adjust a
+private copy of the profile if your endpoint or model differs. Run from
+the repository root with the key already available to the host.
+
+```sh
+fixtures="$PWD/crates/argentic-runtime/examples/fixtures"
+demo=$(mktemp -d)
+mkdir "$demo/workspace"
+printf '%s\n' 'Publish the report by Friday. The owner is still undecided.' > "$demo/workspace/memo.txt"
+policy="$fixtures/cli-policy.json"
+argentic-host --data "$demo/data" --workspace "$demo/workspace" \
+  --source "$fixtures/cli-review.json" --policy "$policy" \
+  --approve-policy "$(shasum -a 256 "$policy" | cut -d ' ' -f 1)" \
+  --claude-code-config "$fixtures/claude-code.json" \
+  --opencode-config "$fixtures/opencode.json" --stop-on-exit
+```
+
+Send each command on its own line. Check the preflight response before
+starting. Keep stdin open until the run finishes.
+
+```jsonl
+{"op":"preflight","entry":{"deliveryId":"entry-1","messageJson":"{}"}}
+{"op":"start","requestId":"review-1","entry":{"deliveryId":"entry-1","messageJson":"{}"}}
+```
+
+Use [`inspect` and `response`](#commands) to read both replies. When no
+runs remain active, send `{"op":"quit","approved":[]}`.
+
+To include Codex, add an agent with `"harness": "codex"` and
+`"permissions": "read-only"`, then route a step to that agent. Use
+`--codex` alongside both configuration options and follow the
+[private login procedure](#build-and-open) for the chosen data directory.
+The read-only policy in this example is compatible with Codex 0.171.0
+and 0.180.0 on Linux ARM64 and macOS ARM64. On Linux, create a fresh
+directory outside `/tmp` for this variant, for example with
+`demo=$(mktemp -d "$HOME/argentic-demo.XXXXXX")`, before preparing the
+workspace and the private login.
+The [three-harness review](../../docs/revue-orchestree.md) combines a
+continuous author, two independent reviewers and a human decision.
+
+### CLI profile fields
+
+Keep the profile outside the workflow workspace. Only the operator chooses
+the executable, endpoint, credential source and model catalogue.
+
+| Field | Meaning |
+| --- | --- |
+| `executable` | Optional absolute path to the executable outside the workspace. Otherwise the host searches absolute directories on `PATH`. |
+| `models` | Nonempty list of unique Claude model IDs or aliases, or OpenCode `provider/model` names without variants. The operator must verify that the provider serves them. |
+| `defaultModel` | Model used when the agent omits `model.name`. A single configured model is the implicit default. |
+| `modelEfforts` | Map of model names to permitted `model.effort` values. Omit for no explicit effort. Claude accepts `low`, `medium`, `high`, `xhigh` and `max` where supported. OpenCode uses the level as a model variant. |
+| `apiKeyEnv` | Name of a host environment variable containing the key. Required for Claude Code. OpenCode can omit it for an endpoint that needs no key. |
+| `baseUrl` | Optional HTTPS or loopback HTTP endpoint without credentials, query or fragment. Claude uses the Anthropic API root. OpenCode uses an OpenAI-compatible base URL, typically ending in `/v1`. Omit to use the CLI's built-in provider. An OpenCode key or endpoint binds the profile to one provider. |
+| `maxTurns` | Positive CLI turn limit per invocation, default 40. An agent may lower it with `harnessSettings.maxTurns` for Claude Code or `harnessSettings.steps` for OpenCode. Other harness settings are refused. |
+
+In Rust, deserialize each profile as `harness::CliConfig030`. Register the
+adapters on the opened host and explicitly allow the names at both
+`preflight_with_harnesses` and `start_with_harnesses`.
+
+```rust
+use argentic_runtime::harness::CliHarness030;
+use std::collections::BTreeSet;
+
+let host = host
+    .with_cli(CliHarness030::ClaudeCode, claude_config)?
+    .with_cli(CliHarness030::OpenCode, opencode_config)?;
+let allowed_harnesses = BTreeSet::from(["claude-code".to_owned(), "opencode".to_owned()]);
+```
+
+### Sessions and tool access
+
+The adapter design follows the provider and session boundaries in
+[T3 Code at cfb8b77f](https://github.com/pingdotgg/t3code/tree/cfb8b77f1fdb48f6babaded43c1e034411747373).
+Argentic starts Claude Code in bare print mode and OpenCode in standalone
+JSON mode. It binds the configuration, version and executable digest to
+Start. The host checks the executable digest again before launch.
+Each instance gets a private temporary home and working directory.
+The host supplies the selected provider key and ignores personal CLI logins,
+project configuration and built-in file and shell tools.
+
+The CLI calls a private, authenticated MCP service on loopback. Argentic
+checks each tool call against the work's permissions. It owns file access,
+the sandboxed shell on supported platforms, publication, person approvals,
+selected skills and permitted MCP servers. The tool list stays fixed for
+the work. Once a CLI reads a text file, replacing it with `write` requires
+a complete read of the current version. A partial read still permits a
+targeted edit under the work's read and write permissions.
+External MCP servers still require the [host's MCP permissions
+and setup](#remote-endpoints-and-codex-equipment). Tool requests have a
+1 MiB body limit. CLI output is limited to 32 MiB per invocation.
+
+Instructions and reference data are labeled separately. The controller
+validates named results from `agsdl_submit_result` after the selected
+session reports success and the process exits cleanly. A correction reuses
+that session. Continuous instances can resume within the run. Use
+`instance: "new"` for a fresh conversation. The private CLI session does
+not survive a host restart. Accepted responses remain in the journal.
+
+Use queued delivery and a person for approval requests. These profiles
+do not implement mid-turn steering, `plan`, `planFirst` with `auto` or
+`ask`, `completionCheck` or model-based approval. An authored step
+timeout can bound the entire work, including corrections.
 
 ## Integrating from Rust
 
@@ -118,16 +249,23 @@ receipt IDs, revisions and cursors as opaque.
 | `preflight`, `preflight_with_harnesses` | Optional `EngineEntry`, Codex opt-in or allowed harness names | `PreflightReport` or `PreflightError` |
 | `start`, `start_with_harnesses`, `start_with_argentic_session_checkpoint` | Request ID, optional entry, harness opt-in and optional explicit checkpoint through the checkpoint method | `RetainedStart030` with receipt and native capture |
 | `runs`, `runs_page` | No arguments or an exclusive Start request-ID cursor | `Vec<RunRecord>` or `RunInventoryPage` |
+| `lookup_run` | Original Start request ID | `Option<RunInventoryEntry>` |
+| `lookup_delivery` | Run projection query and original delivery ID | `DeliveryLookup` with an optional `DeliveryStatus` |
 | `projection`, `humans` | Run query or human scope, with the corresponding optional continuation | `RuntimeProjectionPage030` or `HumanPage030` |
+| `inbox_page` | Optional borrowed `InboxContinuation` | `InboxPage` with open decision metadata across runs |
+| `verify` | Borrowed projection query | Replay status and first area of disagreement in one database snapshot |
 | `submit_person`, `control_run`, `deliver`, `stop` | `HumanSubmission`, `OperatorRequest`, `DeliveryRequest030` or `EngineStopRequest` | `HumanSubmissionReceipt`, `FlowReceipt030`, `DeliveryReceipt030` or `PublicStopState`, respectively |
 | `resolve_stop` | `StopResolution` referencing the original request from a previous host | Durable operator attestation |
 | `active_runs`, `shutdown_started` | No arguments | Run IDs that need shutdown consent or whether admission has closed |
 | `shutdown`, `drain_on_disconnect`, `close` | An approved run-ID list for shutdown. Disconnect drainage uses the caller's prior consent. | Completion or failure |
 | `read_argentic_session_checkpoint`, `read_argentic_publication_summary` | Run and activation IDs | Optional eligible checkpoint or publication summary |
-| `read_argentic_response` | Run and activation IDs | Accepted turn's text, finish mode and named results for Argentic |
+| `usage` | Borrowed projection query | [UsageReport](../../docs/usage.md) with retention and coverage by metric |
+| `read_argentic_response` | Run and activation IDs | Accepted turn's text, finish mode and named results for Argentic, Claude Code or OpenCode |
 | `read_argentic_publication_intents`, `read_agent_mcp_http_intents` | Run ID | Unsettled publication or HTTP intent records |
 | `with_max_in_flight_starts`, `with_max_active_runs`, `with_max_active_work_per_run`, `with_delivery_backlog_limits` | Positive admission, work or backlog limits | Configured host |
-| `with_harnesses`, `with_argentic`, `with_codex_auth_file` | Harness registry, Argentic configuration or native auth-file path | Configured host |
+| `with_limits`, `with_agent_limits` | Host or agent concurrency policy before Start | Configured host |
+| `capacity`, `agent_capacity` | No arguments | Process-local slots and queue counters |
+| `with_harnesses`, `with_argentic`, `with_cli`, `with_codex_auth_file` | Harness registry, Argentic configuration, CLI kind and configuration or native auth-file path | Configured host |
 | `with_mcp_secrets`, `with_mcp_http`, `with_agent_mcp_questions`, `with_argentic_publication_reports`, `with_argentic_session_checkpoints` | Secret provider, endpoint authorizer, report channel or explicit checkpoint opt-in | Configured host |
 
 | Lower-level Rust host | Input | Result |
@@ -163,13 +301,17 @@ numbers to floating point.
 
 ### Reading the accepted Argentic response
 
+Use `Host::read_response` to read any of the four built-in harnesses.
+`Host::read_argentic_response` retains its existing scope for Argentic,
+Claude Code and OpenCode. Both methods return the same response type.
+
 Use the Start receipt's `identity.system_start_id` and the activation ID from
 the run projection. The same IDs work after reopening the database with
 the same source, workspace and approved policy. No provider or session
 checkpoint is required for this read. Treat the response as private data.
 
 ```rust
-if let Some(response) = host.read_argentic_response(&system_id, &activation_id).await? {
+if let Some(response) = host.read_response(&system_id, &activation_id).await? {
     let text = response.text.as_deref();
     let report = response.results.get("report").map(|value| value.as_str());
     let mode = response.finished_by;
@@ -200,6 +342,53 @@ The host verifies the flow and work journals for the entire run
 in one SQLite snapshot. This costs more as the run grows. Missing or
 inconsistent evidence can invalidate the read even for another activation
 in the same run (`ARGENTIC_RESPONSE_INCOMPLETE`). No effect is executed.
+
+### Following a run
+
+Use the source captured at Start, including after a host restart. The first
+read anchors the runtime and human request pages to one SQLite read snapshot.
+
+```rust
+let mut subscription = host.subscribe(query.clone(), saved_cursor);
+loop {
+    let page = subscription.next(std::time::Duration::from_secs(25)).await?;
+    if let Some(snapshot) = page.snapshot {
+        replace_views(snapshot.projection, snapshot.humans).await?;
+    } else {
+        refresh_affected_views(&page.changes).await?;
+    }
+    save_cursor(&page.cursor).await?;
+}
+```
+
+Here the application supplies the view and cursor functions. For a one-shot
+read use `host.changes(&query, after.as_ref())`. Follow continuation pages
+with `projection` and `humans`. If a page reports `CONFLICT`, bootstrap again
+with no cursor. A replacement snapshot has reason `initial`, `expired`
+(history rotated) or `replaced` (the cursor no longer matches this history).
+Cursors are bound to one run, source and snapshot. Preserve all fields.
+
+The bounded index retains the latest 4,096 changes per run. It records
+committed changes in sequence order. Wall-clock milliseconds are for display.
+Each delta contains up to 128 notifications, with `hasMore` for immediate
+catch-up. An empty delta is a heartbeat. Apply each page before saving its
+cursor and allow for re-delivery if the client exits between those actions.
+A `completed` notification belongs to an activation. Read the projection for
+the workflow verdict and the human request page for the actual decision.
+A single transaction can produce several notifications.
+
+A waiting subscriber releases its database connection. With several
+subscribers, one reader groups commit hints for 10 ms and checks the latest
+sequence and stamp of each watched run in one indexed query. A change to
+one run wakes only the affected readers. They fetch their own committed
+pages. If the reader handling a hint disconnects, another can take over.
+Each subscription also rechecks its cursor after at most 500 ms of waiting
+in case the hint arrived before the commit was visible.
+
+Closing or cancelling an observer leaves the run and its execution authority
+with the host. The initial human page can contain private content. Deltas
+contain types, times and local identities only. The observation index can be
+discarded during downgrade without changing the replay evidence.
 
 ### Embedding with application-owned storage
 
@@ -466,10 +655,13 @@ wraps the entire source output in three levels (`resources/<name>/value`).
 A prepared message with 128 or more levels fails its target with
 `OUTPUT_LIMIT` for a fixed route or `FANOUT_LIMIT` for a fan-out. For an
 approval, the limit starts at 127 levels because the stored request wraps
-the message in an object. The target's `onError` applies. An ENTRY message
-does not go through route preparation: when the entry step is an approval,
-Start refuses a message of 127 or more levels with `INPUT_LIMIT`
-(`/entry/messageJson`) before committing the run. The human projection lists
+the message in an object. The target's `onError` applies.
+
+Preflight and Start check the resolved entry, including the actual
+recipient inside a composition. The compiler's general nesting budget
+applies first. The recipient check returns `INPUT_LIMIT` at
+`/entry/messageJson` from 127 levels for an approval or 128 for an agent,
+before the run commits. The human projection lists
 a stored request whose payload it cannot parse (an older runtime could store
 one past the depth limit) with the title `Content unavailable` and no
 choices. A source output or
@@ -542,8 +734,8 @@ and requires Bubblewrap, seccomp, pidfds and Landlock. Qualification probes
 both the isolated sandbox and the network relay and reports
 `MCP_SANDBOX_UNAVAILABLE` if either mode fails. Startup diagnostics stay in
 the host's debug logs.
-Direct call steps and the Codex adapter still require macOS ARM64 for local
-stdio. Windows reports `MCP_STDIO_UNAVAILABLE`.
+Direct call steps and the Codex, Claude Code and OpenCode adapters require
+macOS ARM64 for local stdio. Windows reports `MCP_STDIO_UNAVAILABLE`.
 
 An AgSDL project selects its program by a relative path or bare
 name listed in that server's `mcpFiles`. Argentic verifies the retained bytes
@@ -1060,10 +1252,10 @@ substituting this data root. The embedding API never imports credentials from
 Macro or a default Codex home. `CODEX_LOGIN_REQUIRED` is an unmet prerequisite,
 not a passing recipe. A model catalogue comes only from the native observation.
 Install the complete official same-release package. The 0.167.x packages
-and the macOS ARM64 package for 0.171.0 contain the executable
+and the macOS ARM64 packages for 0.171.0 and 0.180.0 contain the executable
 `codex-code-mode-host` and `codex-exec-server` siblings. The Linux ARM64
-package for 0.171.0 bundles `exec-server` in the main executable and
-supplies `codex-code-mode-host` as a sibling. Argentic checks the expected
+packages for 0.171.0 and 0.180.0 bundle `exec-server` in the main executable
+and supply `codex-code-mode-host` as a sibling. Argentic checks the expected
 helpers and binds their digests to the capture. An incomplete package
 reports `CODEX_PACKAGE_INCOMPLETE` before a model thread.
 
@@ -1127,11 +1319,32 @@ point it cannot read, such as another user's macFUSE mount or a disconnected
 network share; while such a mount exists, every Stop on that machine reports
 an incomplete inspection and keeps the process tree for a retry.
 
-For Codex 0.171.0 on macOS ARM64 or Linux ARM64, use the read-only host
-profile and the private login. On Linux, provision the login outside
-`/tmp`. The app-server gets a private temporary runtime directory for its
-Unix sockets. The profile keeps temporary roots and network denied for
-model tools.
+For Codex 0.171.0 and 0.180.0 on macOS ARM64 or Linux ARM64, use the
+read-only host profile and the private login. On Linux, keep both `--data`
+and `--workspace` outside `/tmp`. The tool sandbox denies reads beneath
+`/tmp`, even when the workspace is explicitly listed there. The app-server
+gets a private temporary runtime directory for its Unix sockets. The
+profile keeps temporary roots and network denied for model tools.
+
+On Linux ARM64, you can check the installed package without signing in.
+Set `ARGENTIC_CODEX_EXECUTABLE` to the absolute path of the native executable
+and run `cargo test --locked --lib physical_codex_linux_read_only_without_auth_or_model -- --ignored`
+in this crate. This offline test uses a new private directory in `/dev/shm`,
+Python 3 and local listeners. It checks the effective configuration, absence
+of an account, access to a workspace file and denied writes, private reads
+and network connections. Normal runs still require the account and model
+catalogue checks during preflight.
+
+With the same environment and the complete 0.180.0 package, the following
+test also exercises structured answers, retained context, per-turn usage
+and interruption across three app-server processes. Only this test injects
+a mock Responses provider on the loopback interface. It checks the provider
+and URL before sending a turn and uses no provider credentials.
+
+```sh
+cargo test --locked --lib -- --ignored --exact \
+  engine::executors::codex::protocol_tests::offline::real_offline_codex_resume_usage_and_interrupt
+```
 
 Alternatively, explicitly supply `--codex-auth-file /absolute/ordinary-home/auth.json`
 to the operator, or call `Host::with_codex_auth_file` before preflight/Start.
@@ -1153,6 +1366,131 @@ profile without stored auth. See [authentication limits and
 diagnostics](https://github.com/Andrologic/Macro/blob/develop/docs/agsdl-codex-native.md#explicit-existing-file-authentication).
 Do not expose credentials in operator input/output, logs or evidence. A status
 login or synthetic peer does not qualify this opt-in for product use.
+
+## Local server and multiple clients
+
+On Unix, add `--serve` to an approved host invocation to keep a workflow
+running after an operator disconnects. Use an owner-only data directory
+outside the workspace. Keep the server process under your own supervision.
+
+```sh
+argentic-host --data /private/host --workspace /project \
+  --source /plans/workflow.json --policy /private/policy.json \
+  --approve-policy "$approved_digest" --stop-on-exit --serve --resume-after-restart
+```
+
+Open a client from another terminal on the same machine.
+
+```sh
+argentic-host --connect --data /private/host
+```
+
+The server uses `engine.sock` inside the data directory. It requires a private
+directory (0700), a socket (0600) and the same effective user at both ends.
+**Every connected client is a trusted operator.** Clients can see private
+responses, answer questions, use the authorized harnesses and retire the
+host. Use a separate OS account when local processes are untrusted. Keep
+the pathname short enough for the platform's Unix socket limit. A second
+server cannot take over a live endpoint. After a crash the host can replace
+a dead socket once it owns both the directory lock and the same socket
+identity. A conflicting file or symlink prevents startup.
+
+The server ignores stdin and sends the standard `ready` record over each
+connection. The proxy also works in a pipeline. Use one JSON command per
+line with a final newline, at most 8 MiB including the newline. The server
+ignores an incomplete last line. The proxy sends complete queued commands
+before disconnecting and reads the remaining replies. A command may commit
+even if its reply was lost. Retry with the original idempotency keys.
+Each connection serializes its own commands. Use another connection for
+Stop or human answers while waiting for changes.
+
+A host accepts up to 32 simultaneous clients. It has 24 slots for long
+polls, keeping command capacity available. An excess subscription receives
+`CAPACITY`. A full server closes new connections. The server disconnects
+an idle input after five minutes or a stalled reply after ten seconds.
+A proxy that loses the connection before readiness or while expecting
+a reply exits unsuccessfully. Reconcile requests by their original IDs.
+Reconnect using the last applied cursor. A client disconnect never requests
+Stop. A successful `quit` closes the host for all clients. The server's
+`--stop-on-exit` consents to draining owned runs on Ctrl-C, SIGTERM or a
+fatal listener failure. Only unexpected exits use restart recovery.
+The host arms its signal listeners before opening storage. A signal received
+during restart takes effect after the current recovery batch and before
+the host accepts commands. Wait for the `ready` record before sending a Start.
+Without `--serve`, the existing stdio lifetime still applies.
+
+After `shutdown`, the server still accepts clients for inspection. The
+greeting then includes `shutdownStarted: true`. The `ready` flag confirms
+the connection. Check `capacity` again if another operator may have
+initiated shutdown since the greeting.
+
+For a continuous feed, give the proxy one complete `subscribe` command
+with a positive timeout or the default. For example, save the command
+as `watch.jsonl`, using the actual Start identity and source as the
+[command reference](#commands) shows.
+
+```sh
+argentic-host --connect --data /private/host --follow < watch.jsonl
+```
+
+The proxy prints readiness, then the snapshot or replay, then one page
+per response. It repeats the request with the returned cursor after
+flushing each page. On reconnection supply the last cursor the consumer
+has applied. Interrupting this proxy only detaches its subscription.
+
+## Concurrency and delivery limits
+
+Pass `--limits FILE` when starting either a server or a stdio host.
+`argentic-host --limits-schema` prints the [configuration schema](schema/host-limits.schema.json).
+Every limit is optional. Use positive integers written without a decimal point
+or exponent. This example allows four live runs and three agents
+at a time. Two of those agents can use the shared group.
+
+```json
+{
+  "maxInFlightStarts": 2,
+  "maxActiveRuns": 4,
+  "maxActiveWorkPerRun": 3,
+  "deliveryBacklog": {"messages": 100, "bytes": 1048576},
+  "agents": {
+    "global": 3,
+    "harnesses": {"codex": 1},
+    "groups": {
+      "shared": {"limit": 2, "harnesses": ["codex", "argentic"]}
+    }
+  }
+}
+```
+
+An optional `models` array narrows a group to exact model names in the
+captured plan. Each reservation occupies all matching groups. Use public
+labels for groups. The [scheduling guide](../../docs/scheduling.md)
+explains queue order, overlap and uncertain termination.
+
+A group may set `retryCooldownMs` to a positive integer in milliseconds.
+Each correlated retry reported by a matching harness defers new reservations
+for this group until that interval has elapsed. The host chooses the delay
+from its configuration. Existing grants and running work continue. A queued
+agent must clear every matching delay and capacity constraint. Supervisors
+wake automatically. These timers are local to the process and disabled by
+default. See [retry signals](../../docs/scheduling.md#ralentir-les-départs-après-un-nouvel-essai)
+for each harness.
+
+`capacity` returns `shutdownStarted`, the available Start and run slots
+(null if unbounded), the per-run ceiling and `agents` counters. Once
+shutdown starts both available slot counts are zero, even on an
+unbounded host. Occupancy still reflects cleanup in progress. Delayed groups
+also report `cooldownRemainingMs` rounded up to the next millisecond.
+The results can change immediately.
+No provider request is made. Read `runs` and `inspect` for durable state.
+Limits belong to the host. A client cannot raise them or enable a harness.
+
+On restart with `--limits` or `Host::with_limits`, the host checks the
+number of recovery candidates and prior physical handoffs before changing
+owners. A lower run or work ceiling can produce `RUN_CAPACITY`. Raise the
+indicated ceiling and reopen with the same restart options. This check is
+conservative and precedes individual eligibility checks. The original Rust
+setters still support adopting in Start order and interrupting excess runs.
 
 ## Integrating over stdio
 
@@ -1235,6 +1573,7 @@ reader and harness-specific codes pass through unchanged.
 | `NOT_FOUND` | No retained record matches the supplied identity. |
 | `OPERATOR_TRANSITION` | The current run or work state does not allow the requested transition. |
 | `PERMISSION` | The approved host policy refused the operation. |
+| `REPLAY_BUSY` | One verification is already running on this host. Retry after it completes. |
 | `RUNTIME_UNAVAILABLE`, `STORAGE` | Native ownership or execution storage is unavailable. |
 | `STORAGE_SCHEMA` | The standalone revision, migration ledger or DDL is incompatible. Use the host version that wrote the database or restore a compatible backup. |
 | `STOP_RECOVERY_QUARANTINED` | The run's retained Stop failed restart checks. Inspect the quarantined run and preserve its storage for investigation. |
@@ -1254,12 +1593,15 @@ and `inspect` include `stopRecoveryQuarantined: true`. Each command response has
 or an `interrupted` outcome. Shutdown errors also report `shutdownStarted`.
 Invalid commands leave the process available for another one.
 
-```json
+```jsonl
 {"op":"preflight","entry":{"deliveryId":"entry-1","messageJson":"{\"prompt\":\"Perform the bounded write-review.\"}"}}
 {"op":"start","requestId":"start-1","entry":{"deliveryId":"entry-1","messageJson":"{\"prompt\":\"Perform the bounded write-review.\"}"}}
 {"op":"runs"}
 {"op":"runs","page":{}}
 {"op":"runs","page":{"afterRequestId":"CURSOR"}}
+{"op":"lookupRun","requestId":"start-1"}
+{"op":"activeRuns"}
+{"op":"inbox"}
 ```
 
 Use a fresh `requestId` for each new Start and a fresh `entry.deliveryId`
@@ -1282,12 +1624,88 @@ request IDs strictly after its cursor. Refresh from the beginning to pick up
 new Starts inserted before that cursor. Rust callers can use
 `Host::runs_page` or the original `Host::runs`.
 
+The host checks the Start key, source, delivery ID and receipt against
+their retained records before returning an inventory entry. If a record
+disagrees, `ready` and paged `runs` omit that entry. The optional
+`unavailableRuns` counts omitted entries on this page. Follow the cursor
+even if the page contains no visible runs. Unpaged `runs` and a direct
+lookup of an inconsistent key fail with `CORRELATION`. A displaced key
+cannot be reused to start a second run. Keep the affected data directory
+for diagnosis and inspect other runs by their own keys.
+
+When you know the original Start key, `lookupRun` reads it directly by
+`requestId`. It returns the same page shape with zero or one matching run
+and `nextPage: null`. A missing key stays available for a future Start.
+This read also works after shutdown and across restarts. To check a
+specific input message and current approval policy, retry the original
+Start exactly while the host is accepting commands.
+Rust callers can use `Host::lookup_run`.
+
+Use `activeRuns` before `shutdown` or `quit`. It returns
+`{"systemStartIds":["run-1","run-2"]}`, the sorted list of this host's runs
+that still require shutdown consent. This includes approvals, waits, paused
+runs and work awaiting physical retirement. The inventory can therefore
+include runs with no active agent. The lookup grants no consent. Review
+each identity and supply only the approved IDs in `approved`. The host
+checks the current inventory again under its admission locks. If new work
+requires consent it returns `SHUTDOWN_ACTIVITY_CHANGED`. Refresh the list
+and review the new runs before retrying. After successful shutdown,
+`activeRuns` returns an empty list and `runs` still shows the history.
+
+`inbox` reads pending decisions across live runs in one transaction. Each
+entry identifies a Start by `startRequestId` and `systemStartId`, followed by
+the human `requestId`, its `revision`, the `kind` of interaction and the run's
+`paused` flag. The page omits messages, choices, plans, questions and answers.
+The host removes a submitted answer from the inbox before clock arbitration.
+Use `humans` on the selected run to read the full request, check its current
+state and present it to the person. The inbox never claims an invitation.
+
+```json
+{"result":{"requests":[{"startRequestId":"start-1","systemStartId":"run-1","requestId":"decision-1","revision":"0","kind":"flowChoice","openedAtMs":"1798234800000","timeoutMs":"60e3","paused":true}],"nextPage":null}}
+```
+
+The four kinds are `flowChoice`, `plan`, `actionApproval` and `question`.
+`openedAtMs` is a decimal UTC timestamp in milliseconds. `timeoutMs` is
+the exact duration as JSON number text, or null when there is no deadline.
+Pausing a run leaves its human deadlines running. Only the host clock
+determines expiration.
+
+A page covers at most 64 candidate requests ordered by run ID and request ID.
+`unavailableRequests`, when present, counts withheld records on that page.
+The host checks the original clock opening, work associations and authored
+answer limit before offering an agent decision. A damaged deadline withholds
+only that request. An action or question being withdrawn can temporarily
+appear unavailable until the clock confirms its disposition.
+Pass the entire `nextPage` as `continuation` until it is null, including after
+an empty page. On `CONFLICT` at `continuation`, discard the partial list and
+start again. A new decision, a submission, a change to the observed requests,
+a pause or a change of owner can invalidate the cursor. A clock tick alone
+leaves it usable. The [operator client](../../docs/revue-orchestree.md#retrouver-les-exécutions-les-décisions-et-la-capacité)
+sorts the complete list by deadline. Use `review KEY --decision-id ID` to
+review one invitation, then return to the shell.
+
+A join with `remaining: "stop"` can close individual branches while the
+rest of the run stays live. Their outstanding requests leave the inbox
+and appear as `cancelled` in `humans`. Two answers may receive distinct
+receipts before a quorum closes a branch. Both keys still identify their
+original submissions. Only a consumed decision can advance its branch.
+An elapsed deadline on an already stopped approval never publishes a
+second result. Recovery checks the matching physical stop before allowing
+the other branches to continue.
+
 Retain the returned `receipt.identity.systemStartId` and the returned `source`.
 Replace `SYSTEM` and `SOURCE_OBJECT` below with those actual values. Never invent
 snapshot identities, human request ids, revisions or decisions.
 
 ```text
 {"op":"inspect","query":{"systemStartId":"SYSTEM","source":SOURCE_OBJECT,"snapshotId":null}}
+{"op":"verify","query":{"systemStartId":"SYSTEM","source":SOURCE_OBJECT}}
+{"op":"changes","query":{"systemStartId":"SYSTEM","source":SOURCE_OBJECT}}
+{"op":"usage","query":{"systemStartId":"SYSTEM","source":SOURCE_OBJECT}}
+{"op":"subscribe","query":{"systemStartId":"SYSTEM","source":SOURCE_OBJECT},"after":CURSOR_OBJECT,"waitMs":25000}
+{"op":"capabilities"}
+{"op":"capacity"}
+{"op":"session","systemStartId":"SYSTEM","activationId":"ACTIVATION"}
 {"op":"response","systemStartId":"SYSTEM","activationId":"ACTIVATION"}
 {"op":"humans","scope":{"systemStartId":"SYSTEM","source":SOURCE_OBJECT}}
 {"op":"answer","input":{"scope":{"systemStartId":"SYSTEM","source":SOURCE_OBJECT},"requestId":"ACTUAL_REQUEST","expectedRevision":"ACTUAL_REVISION","answerId":"review-1","answer":{"kind":"decision","decision":"yes","comment":"Reviewed the exact command and file grant."}}}
@@ -1295,9 +1713,54 @@ snapshot identities, human request ids, revisions or decisions.
 {"op":"quit","approved":["SYSTEM"]}
 ```
 
-`response` returns the final reply of an Argentic activation without its
-progress messages. Take `ACTIVATION` from the `id` of an `activation` item in
-`inspect`, whose `workText` joins every visible message of the work.
+`changes` returns the initial snapshot and a cursor. Send this exact cursor
+in `after` to read the next page. `subscribe` has the same output. It waits
+for one page or a heartbeat (default 25 seconds, maximum 30 seconds).
+Send a new command after each reply. A missing cursor always requests an
+immediate snapshot. When `hasMore` is true, the next call returns without
+waiting. See [Following a run](#following-a-run) for rotation and resync.
+
+`verify` compares the retained flow, handoffs, agent work and human clock
+journals in a single SQLite read transaction. Use it on demand, since the
+cost grows with the full history. The reply includes the selected scope,
+flow revision and workflow verdict. Its separate `status` means the following.
+
+| Status | Interpretation |
+| --- | --- |
+| `consistent` | The retained evidence checked by replay agreed in this snapshot. |
+| `unsettled` | A mismatch was observed while work or settlement could still be active. A verdict can precede the final clock acknowledgement. Check again after settlement. |
+| `diverged` | A mismatch remained on a terminal run after supervision ended. Preserve the directory and investigate before further use. |
+
+`difference` is null on agreement. Otherwise it names the first area,
+one of `capture`, `flow`, `work`, `effect` or `human`. The report omits
+comparison values and transcripts. A foreign snapshot or an unreadable
+projection fails the command. Verification neither executes tools nor
+attests to external effects, provider identity, checkpoint contents or
+authority to resume. See the [offline verifier](#retained-work-tickets-and-decisions)
+for the scope of the comparison and detailed diagnostics on a quiesced copy.
+
+`capabilities` lists the session operations of registered adapters in
+`harnesses` and the operator opt-ins in `allowedHarnesses`. Use `preflight`
+for a specific workflow. `session` reads an activation's captured profile,
+instance, prior activation, delivery, phase, operator state, response and
+checkpoint eligibility. It does not expose a credential or a remote session
+handle. Older captures can have a null profile. See the
+[session contract](../../docs/harness-sessions.md).
+
+For `session` and `response`, choose an `inspect` item with
+`kind: "activation"` and a non-null `value.agent`. Use `value.id` as
+`ACTIVATION`. Approvals, joins, waits and compositions have no agent session.
+The session reports the AgSDL work failure as `failureCode`. A standalone
+host can also retain an optional `executorFailureCode`, for example
+`CLI_HARNESS_FAILED`. A `diagnostic` notification with an activation ID
+signals that the code has been recorded. Read the session after the work
+has settled. The host limits this extra write to 100 ms. Missing diagnostics
+leave the work result and replay unchanged. The fixed categories on the
+server's stderr can help trace failures at earlier execution stages.
+
+`response` returns the accepted reply of an Argentic, Codex, Claude Code
+or OpenCode activation without its progress messages. The `workText` field
+in `inspect` joins every visible message of the work.
 
 ```json
 {"result":{"response":{"finishedBy":"turnEnded","results":{},"text":"coast-37"}}}
@@ -1307,10 +1770,25 @@ progress messages. Take `ACTIVATION` from the `id` of an `activation` item in
 document encoded as a string, so parse it separately. `text` is null when the
 accepted turn was silent. `response` itself is null while the activation is
 unfinished, and after a failure or a cancellation. The conditions and errors
-are those of [`read_argentic_response`](#reading-the-accepted-argentic-response).
+follow [`Host::read_response`](#reading-the-accepted-argentic-response).
+An older Codex transcript without unique proof of the final message can
+return `ARGENTIC_RESPONSE_INCOMPLETE`.
 
-Read every human request before answering. Native action approvals use `decision`
-with `yes` or `no`; ordinary flow choices use `{"kind":"approval","choice":"yes","comment":"..."}`.
+Read every human request before answering. For Claude Code and OpenCode
+tool approvals, parse the request's `flowJson` and inspect its
+`content.actionJson`. The legacy top-level `content` can contain an empty
+question. Native action approvals use `decision` with `yes` or `no`.
+Ordinary flow choices use `{"kind":"approval","choice":"yes","comment":"..."}`.
+The host checks the title, description, choices, message, visit and deadline
+against the captured approval and its Start. If these disagree, `humans`
+keeps the request visible with unavailable content and no choices. A new
+answer fails with `CORRELATION`, and restart cannot adopt the run.
+Each submitted flow decision must match the resolution in its original
+clock receipt. A binary decision or a protocol question must match its
+opening ticket before the host presents it or records a submission.
+If these checks fail, the row reports `status: "unavailable"` and omits
+`flowJson`. Do not infer a choice from that row. Run `verify` to check
+the retained journal.
 Question answers use `{"kind":"question","answerJson":"..."}`. These are person
 submissions, not callbacks authorizing a physical response. The engine correlates
 and consumes them under its existing guards. A final result is validated by the
@@ -1322,15 +1800,25 @@ behavior. Keys are scoped to a run. Reuse the same scope, request ID, revision
 and answer to recover the original receipt, including after the request
 closes or the host restarts. Keep the same encoded `answerJson` on a retry
 of a question. Reusing the key for a different payload returns `CONFLICT`
-at `answerId`. The receipt attests durable submission. Read `humans` to
+at `answerId`. Receipt lookup, replay and recovery check the original
+submission, including the request and its source. A mismatched receipt
+returns `CORRELATION`. Only an open request accepts a new answer. Earlier
+hosts could record a second submission at revision one and reject it
+during arbitration. Its original receipt remains retrievable, while
+`humans` shows the accepted answer.
+The receipt attests durable submission. Read `humans` to
 check the outcome. An application-owned `Engine` pool needs the
 [answer ID table](assets/schema/human_answer_ids.sql) in its own migration
 history before accepting keyed submissions.
 
 `inspect` and `humans` accept the returned `nextPage` as `continuation`. Revisions
-and scopes must still match. Pass the entire continuation unchanged. If a
-human cursor predates this host upgrade or returns `CONFLICT`, restart at the
-first page. `deliver` accepts the existing `DeliveryRequest030`
+and scopes must still match. Pass the entire continuation unchanged.
+`inspect` returns up to 100 items per page. Valid continuation offsets are
+positive multiples of 100 below the total item count. A legacy unversioned
+AgSDL 0.3.0 cursor can also request page one at offset zero until the host
+records an interruption. Restart at the
+first page on `CONFLICT` or if a human cursor predates this host upgrade.
+`deliver` accepts the existing `DeliveryRequest030`
 contract from `api`.
 `shutdown` has the same `approved` list as `quit` but keeps inspection available.
 
@@ -1345,14 +1833,15 @@ is ready, the host queues the regular response. Otherwise it queues an
 
 Treat `interrupted` or a missing command response as an uncertain outcome. A
 Start past the commit boundary keeps its worker through commit and supervisor
-attachment. After reopening the same data directory, search `ready.runs` by
-`requestId` and follow `runsNextPage` through `runs` pages. A matching record
+attachment. After reopening the same data directory, call `lookupRun`
+with the original Start `requestId`. A matching record
 contains the committed receipt. If you re-send the identical Start with its
 original `requestId` under the same source, workspace and permissions, the
 host returns the committed receipt without starting another run. For an
 answer, inspect the human request and its revision before submitting again.
-For a delivery or operator action, inspect the run and correlate the retained
-state with the original operation.
+For a delivery, call [`lookupDelivery`](#looking-up-a-message) with the original
+run and key. For an operator action, inspect the run and correlate the
+retained state with the original operation.
 
 Disconnect drainage records describe host shutdown. A standalone
 `{"drained":true}` confirms that the host drained and closed. All shutdown
@@ -1397,7 +1886,8 @@ The host should restrict access to these reports because they can contain
 workspace paths. Delivery is best effort. A full or closed channel does not
 delay Stop. The report is diagnostic evidence and does not authorize replay.
 
-`standalone::Host::with_argentic_session_checkpoints` opts into staging
+`--retain-checkpoints` or `standalone::Host::with_argentic_session_checkpoints`
+opts into staging
 conversation history for completed continuous Argentic work in the private
 engine database. Each row carries the source run, activation, instance
 and owner identifiers. Staging the newest point in an instance also
@@ -1410,6 +1900,29 @@ successful result with a confirmed physical join, and no active physical
 work in the source run. A newer started work on the same instance makes an
 older point ineligible. The returned transcript is private workspace data.
 
+For a new run seeded with that conversation, use the two IDs of a
+`session` with `checkpoint: "retained"`. Supply a new request ID and a new
+entry delivery ID. The operator protocol accepts this reference only.
+
+```json
+{"op":"startFromCheckpoint","requestId":"follow-up","entry":{"deliveryId":"entry-2","messageJson":"{\"prompt\":\"Review the updated draft.\"}"},"checkpoint":{"systemStartId":"SYSTEM","activationId":"ACTIVATION"}}
+```
+
+The new run starts at its entry. The first matching continuous Argentic
+instance receives the earlier history. Its source, permissions, workspace,
+approved policy bytes and provider catalogue must still match. Before
+admission and again before use, the host replays the source flow and agent
+work and checks the transcript against the originating attempt. An interrupted
+source may still have outstanding human clock work. No human authorizations
+are imported.
+Legacy single-work records without a digest retain their earlier eligibility
+checks. The executor verifies the live provider binding before sending history.
+An exact retry returns the new run's receipt. Changing the checkpoint under
+the same request ID returns `CORRELATION`. Neither this command nor
+`--retain-checkpoints` enables automatic restart. `--resume-after-restart`
+also enables retention. A workflow with durable waits cannot import a
+cross-run checkpoint. See [restart eligibility](#recovery-after-a-host-restart).
+
 `standalone::Host::read_agent_mcp_http_intents` reads unsettled HTTP
 tool dispatch intents for a run belonging to the current source. Each
 record contains the activation ID and a host-generated attempt ID. The
@@ -1421,7 +1934,56 @@ the host did not record. Runs from before intent recording may lack
 evidence. The result carries no permission to replay the tool and
 contains no tool parameters or remote credentials.
 
+### Looking up a message
+
+`lookupDelivery` takes the same `query` as `inspect` and the exact
+`deliveryId` used for `deliver`. Each key is local to one run and contains
+1 to 128 UTF-8 bytes. Whitespace and Unicode normalization matter.
+Use `lookupRun` for the initial Start, including its entry.
+
+```json
+{"op":"lookupDelivery","query":{"systemStartId":"sys","source":{"owner":{"projectId":"project","planId":"plan","branch":"main"},"revision":"1","sourceSha256":"sha"},"snapshotId":"snapshot"},"deliveryId":"message-1"}
+```
+
+The read works after shutdown and reopening. It never submits a message or
+releases a hold. A null `delivery` means the read snapshot contains no accepted
+delivery for that key. A simultaneous send may still commit. To retry a send,
+repeat the entire original request, including the exact `messageJson`.
+
+The outer `revision`, `verdict`, `stopping` and `terminationUncertain` describe
+the run at read time. The host includes `paused` and `stopAttested` when true.
+The nested `delivery` identifies the original `eventId`, `acceptedRevision` and
+`activationId`. It reports the agent, instance, mode, sequence, phase and
+statuses without disclosing the message or the answer. The host checks this
+delivery against its retained evidence in one read transaction. Use `verify`
+for a full replay.
+
+- `admitted` records a handoff for a separate mission. It cannot confirm
+  receipt by a provider.
+- `consumed` means the mission returned a result or the steer was confirmed.
+  A failed mission also has a result. Check the verdict separately. An operator
+  attestation can coexist with `terminationUncertain` after a restart.
+- `targetActivationId` records the intended recipient of a steer. Only
+  confirmed steering sets `steeredInto`. A fallback can start a separate
+  mission and retain the original target.
+- `steerFailure` reports a failed attempt. After Stop, a late confirmation
+  or failure remains visible through `lookupDelivery`, `inspect` and `session`.
+
 ## AgSDL 0.4.0 delivery and cancellation
+
+A graphless Start has no entry. It can wait for the first `deliver` while
+occupying a run slot. Stop can cancel it before any message arrives, even
+while paused. A server shutdown reports unfinished runs as interrupted.
+After delivery, the run ends when its remaining work finishes.
+
+New graphless plans record `macro-agsdl-runtime/030.3` so replay can
+distinguish the old Stop rule. Previous versions could leave a Stop
+pending forever before the first delivery. Startup fences those empty
+runs as interrupted and preserves the original journal. Retrying a recorded
+Stop key confirms that no work remains, including for aliases of the
+original Stop. The run stays interrupted and accepts no new Stop key.
+Startup also interrupts older idle runs with no Stop, which the new host
+cannot safely adopt. Use a new Start key to open a new run.
 
 An accepted steer remains pending until the adapter proves receipt by the
 target work. A confirmed message is reported as delivered. Definite
@@ -1435,6 +1997,11 @@ the matching input notification arrives or the evidence deadline expires.
 A hold can commit while an admitted steer is awaiting confirmation. The
 receipt retains the checkpoint where the provider send was admitted and
 the later checkpoint where the host recorded the outcome.
+
+Use a unique `requestId` for each Stop in the entire data directory, even
+after a restart. Retrying the same ID for the same run retrieves its Stop
+state. Reusing the ID on another run returns `CORRELATION` at `requestId`
+and leaves that run untouched.
 
 A 0.4.0 `stop` response with kind `requested` acknowledges a durable whole-run
 stop. Poll `inspect` for `stopping: true` while the executors are still
@@ -1452,12 +2019,19 @@ the process and its descendants before routing the recipient's result.
 
 ## Operator controls for AgSDL 0.4.0
 
+These controls also apply to 0.5.0, 0.7.0 and the run-input prototype.
+Check the captured `session.capabilities.operatorHold` and the capabilities
+of all executors in the run. Claude Code, OpenCode and runs equipped with
+MCP servers cannot be held.
+
 The Rust embedding API is `Engine::control_run(&self, pool: &SqlitePool,
 request: OperatorRequest) -> Result<FlowReceipt030>`. The standalone
 `Host::control_run(&self, request: OperatorRequest)` returns the same
 receipt. Supply the exact scope from `inspect` and a request ID. Each
-distinct action gets a new ID. Retrying the same action and ID returns
-its original receipt. Before dispatch resumes after a lost commit
+distinct action gets a new ID. Retrying the same action and ID under a live
+owner returns its original receipt. After reopening a completed run there
+is no active owner. A control command can return `RUNTIME_UNAVAILABLE`.
+Use `inspect` to consult the retained outcome. Before dispatch resumes after a lost commit
 acknowledgement, the supervisor checks the exact durable control or delivery
 event. Changing the action under that ID returns `CONFLICT`. An
 `OPERATOR_TRANSITION` response means the action cannot
@@ -1466,7 +2040,7 @@ run in the current state.
 The JSON-lines command is `controlRun`. Its input is an `OperatorRequest`
 with `scope`, `requestId` and `action`. The action takes one of these forms.
 
-```json
+```jsonl
 {"kind":"interruptWork","activationId":"ACTIVATION"}
 {"kind":"resumeWork","activationId":"ACTIVATION"}
 {"kind":"pauseRun"}
@@ -1475,16 +2049,24 @@ with `scope`, `requestId` and `action`. The action takes one of these forms.
 
 - **Interrupt.** Use the current activation ID from the instance projection.
   The receipt records the request. Display `operatorWorks[activationId].kind`
-  as `holding` until Codex confirms the end of the turn, then `held`. The
+  as `holding` until the executor confirms the hold, then `held`. The
   activation stays open and retains its machine-time budget, conversation
-  and remaining corrections. An automatic plan reported before Codex
+  and remaining corrections. Codex interrupts its current turn.
+  An automatic plan reported before Codex
   confirms the turn ended carries over to the continued work. An action
   approval for the interrupted turn closes. The journal retains a recorded
   answer or a timeout reached at the hold and records when the turn closed
   before delivery.
   Any effects already committed remain in place.
+- **Native Argentic.** A request or tool already admitted can finish. At the
+  next safe boundary the harness waits before a new tool, completion check
+  or HTTP attempt, including a retry. The hold suspends the active turn
+  deadline. A pending plan review remains visible and can be answered or
+  expire. Its decision takes effect after release. An individual interrupt
+  also holds a final answer. A run pause alone allows a result needing no
+  further checks to finish with routing deferred until resume.
 - **Resume an agent.** Once held, use `resumeWork` to continue on the same
-  Codex thread. A person can also use the existing `deliver` operation on a
+  conversation. A person can also use the existing `deliver` operation on a
   held shared or named instance. A `steer` attempts receipt by the continued
   work through the ordinary steer evidence path. A `queue` releases the hold
   and appends the message in arrival order for its own work. In a flow,
@@ -1556,16 +2138,56 @@ a confirmed response stays reserved; while its call's termination is uncertain,
 the human projection reports that request as `uncertain` with
 `phase: "afterResolution"` rather than `resolved`.
 
-Use `--resume-after-restart` with stdio or `Host::open_resuming` in Rust to
+Use `--resume-after-restart` with stdio or the Unix server, or
+`Host::open_resuming` in Rust, to
 resume eligible runs in editions with the 0.4 flow model. The source, workspace
 and exact approved policy must match the Start capture. A pending authored
 approval keeps its request ID, revision, choices and original deadline. Time
 spent offline counts toward that deadline. The new owner restores the local
 waiter and evaluates any outstanding clock ticket.
 
-The host considers candidates in committed Start order. It loads a list of
-row IDs, then decodes one capture at a time until the active-run limit is
-reached. Runs beyond the limit are interrupted. The host computes the capture
+An AgSDL 0.7.0 `wait` records its absolute UTC deadline at entry. Read
+`waitDeadlineMs` on the waiting activation in `inspect`. The branch keeps
+its graph concurrency slot and releases the executor. Time offline or
+paused counts toward the deadline. The host can wake an overdue branch
+once the run resumes. Stop cancels it. The [wait guide](../../docs/wait-runtime.md)
+details joins, composition and recovery evidence.
+
+In this wait profile, built-in Codex, Claude Code and OpenCode agents may
+use `"instance": "new"` on each external step. The host verifies completed
+missions and their physical termination. Subsequent steps get fresh
+instances. An unfinished external delivery or an uncertain effect blocks
+recovery. No profile restores a live CLI conversation.
+
+The same graph can use multiple native Argentic conversations and fresh
+Argentic instances. The host restores each shared or named conversation
+from its own latest verified history. Fresh instances contribute only
+their results and spending. Use the built-in adapters to enable this
+profile. The resolved plan must contain a wait.
+
+For both fresh and continuing agents, a restart can complete the local
+route calculation after a joined result, including one relayed by nested
+compositions or deferred by a pause. The exact preparation must still be
+pending with no previous claim or content read. Recovery matches every
+retained agent source to its original work, even if a later turn in the
+same conversation has already produced a newer checkpoint.
+
+If the plan includes a fresh Argentic instance or several distinct native
+conversations, the host records one private budget receipt per successful
+Argentic activation. Each writer samples the shared allowance under the
+SQLite writer lock, so the order of agent starts and physical ends can
+differ. An intermediate receipt may have no balance while another request
+is reserved. Resumption requires a receipt for every admitted Argentic
+work and a final balance under the original request limit. The host
+restores remaining requests and charged tokens once for the whole run.
+Public `usage` counters never supply this balance. `verify` replays public
+journals. The host checks private budget receipts during recovery.
+
+The host considers candidates in committed Start order. With `--limits` or
+`Host::with_limits`, a [capacity check](#concurrency-and-delivery-limits)
+can refuse the entire open before any transfer. The original individual
+Rust setters interrupt runs beyond the configured ceilings. The host loads
+a list of row IDs, then decodes one capture at a time. It computes the capture
 digest before taking the SQLite write lock and verifies both the digest and
 the exact capture inside the ownership transaction. The ID list and prepared
 executors still grow with the number of runs.
@@ -1579,22 +2201,24 @@ private session checkpoints. Rust hosts can also retain them in advance with
 
 Before transferring ownership, the host checks each activation's admission,
 permissions, settled handoff and accepted result with joined descendants.
-In the same transaction, it replays the flow even when the approval precedes
-all agent work. Replay checks the entry message against the Start capture
-and verifies all retained work decisions, including earlier activations whose
-conversation payloads have been retired. A missing journal or a divergent
-receipt prevents adoption. A long history
+In the same transaction, it replays the flow and the human clock, even
+when the approval precedes all agent work. Replay checks the entry message
+against the Start capture, the timing and delivery of past decisions and
+the evidence for activations whose conversation payloads have been retired.
+A missing journal or a divergent receipt prevents adoption. A long history
 can delay readiness. The host holds the exclusive host lock throughout
 startup, but defers acquiring the SQLite writer until the first ownership
 change. If another connection commits during replay, SQLite refuses to
 promote the stale snapshot. Opening fails with `STORAGE` and that run keeps
-its previous owner. Pending human clock tickets are reconciled separately
-after the transfer.
-Each work must have ended before the next started. Only native approval waiters
-may still be active. The host checks the captured Argentic harness version,
-configuration and provider credential, then restores the latest conversation,
-remaining wire requests and cumulative charged tokens once. Older rows retain
-only evidence of continuity.
+its previous owner. If a final clock ticket is pending, the host checks
+the exact reservation and computes its outcome without committing it.
+Only the new owner can finish the pending operation after transfer.
+Within each continuous Argentic instance, the previous work must have
+ended before the next started. Only native approval waiters may still have
+active handoffs. The host checks the captured Argentic harness version,
+configuration and provider credential before restoring a history. Older
+rows retain only evidence of continuity. For a single continuous Argentic
+conversation, the latest history still carries the budget.
 
 Finish active Argentic runs before replacing the harness. A version
 mismatch can interrupt recovery of a previously admitted work even when
@@ -1604,12 +2228,10 @@ stop the host and back up its entire private data directory.
 Recovery interrupts the run if a checkpoint is missing, the latest budget is
 absent, or a run with several activations lacks the digest binding the latest
 conversation and budget to the final attempt. Older single-work checkpoints
-with a budget remain eligible. A new instance, work on different instances,
-or agent work after a cross-run checkpoint import also prevents recovery.
-A Codex handoff interrupts the run because its instance-to-thread mapping
-lived in memory.
-A run with more pending native approvals than the new host's
-active-work limit is interrupted before ownership transfers. Starts
+with a budget remain eligible. Agent work after a cross-run checkpoint
+import prevents recovery. Outside the 0.7.0 wait profile described above,
+a fresh Argentic instance, multiple Argentic instances or a CLI handoff
+interrupt the run even when the agents have finished. Starts
 captured before the approved policy digest was recorded also interrupt. The
 published `restart-resumes-run` scenario requires live Call resumption and is
 skipped. The [subprocess regression](tests/host_restart.rs) covers native flow
@@ -1965,10 +2587,24 @@ identity are rechecked with retained input guards. Changes are refused until a
 new process explicitly approves its inputs. `close` succeeds only after a
 successful native shutdown; dropping the host is not a Stop receipt.
 
+### Cross-harness usage
+
+Send `{"op":"usage","query":…}` with the same query as `inspect`. The
+[usage guide](../../docs/usage.md) covers counters, confidence and groupings.
+Each page includes up to 100 activation details. Pass `nextPage` back as
+`continuation` with the original query until `nextPage` is absent. On
+`CONFLICT`, discard the pages and start over. The aggregate totals on each
+page already cover **all** admissions in that snapshot. Never add totals
+across pages. Unknown counters stay null.
+The report only attributes amounts supplied by the harness. A missing cost
+does not mean a free request. A usage notification can precede settlement.
+
 ### Argentic provider usage journal
 
 The `engine_argentic_usage` table in the standalone SQLite store records
-usage for native Argentic activations. Its key is
+usage for native Argentic activations. For Codex, Claude Code and OpenCode,
+it retains a single `harness.workUsage` sample summary at sequence zero for
+each measured attempt. Its key is
 `(system_id, invocation_id, activation_id, attempt_id, sequence)`. For one
 attempt, read `entry_json` in ascending `sequence` order.
 
@@ -2013,7 +2649,7 @@ before opening it with a new binary. Opening `post-042` validates the complete
 DDL of the baseline and any previously installed optional groups. The host
 records recognized groups without rebuilding their data, installs missing
 groups in migration order, and backfills human request counts from retained
-requests. The DDL, the `standalone-017` revision and the records in
+requests. The DDL, the `standalone-025` revision and the records in
 `argentic_schema_migrations` commit together. Each record contains a migration
 ID, a UTC timestamp and a SHA-256 checksum of that migration's SQL. Opening a
 versioned file checks both the complete DDL and every ledger row before recovery.
@@ -2029,6 +2665,79 @@ Earlier CLI builds may report this as `STORAGE`. Use the newer binary or
 restore the pre-upgrade backup. The rollback steps
 below apply only when the target host supports the remaining objects and
 retained journal formats.
+
+### Roll back to standalone-017
+
+Revision `standalone-018` adds a rolling observation index. Revision
+`standalone-019` also tracks human clock decisions, including withdrawal
+of an answer reserved for delivery, and the opening of private MCP prompts.
+It refreshes observers of existing requests during the upgrade. Revision
+`standalone-020` stores an executor failure category when available.
+Revision `standalone-021` records run-scoped digests of new Codex threads
+in resumable AgSDL 0.7.0 runs. Revision `standalone-022` checks new threads
+across all runs sharing this host database, even without automatic recovery.
+It preserves and checks earlier digests. A duplicate fails before the first
+turn on the reused thread. No native handle can be recovered from the binding
+table. Finish any such run before downgrading. Revision `standalone-023`
+indexes human clock tickets by request so a page can check its own
+approvals without scanning unrelated clock events. Embedders can install
+the [optional request index](assets/schema/human_event_request.sql) in
+their own migration.
+
+Revision `standalone-024` keeps a separate [Start key index](assets/schema/start_request_links.sql)
+and checks the original delivery when looking up a run. A delivery ID
+claimed by a retained Start remains reserved if a registry row goes missing.
+An exact retry compares the initial message and receipt with the event
+journal and its retained record. Upgrading preserves
+the keys present in the old file. The index cannot reconstruct a key that
+was already changed consistently in all copies before the upgrade.
+
+Revision `standalone-025` stores [ordered Argentic budget receipts](assets/schema/argentic_run_checkpoints.sql)
+for durable waits that involve fresh or multiple native conversations. The
+receipts contain no conversation history. Finish any such run before
+downgrading. Older binaries cannot restore its shared allowance.
+
+Close the host and back up the entire data directory. Restore a backup if the target
+version cannot read the retained runs, including their document editions.
+For compatible runs the following transaction discards the observation
+index, executor diagnostics, Start key links, Codex bindings and Argentic
+run budget receipts. Clients will need fresh snapshots.
+Run it before either of the older downgrade procedures below.
+
+```sql
+BEGIN IMMEDIATE;
+DROP TABLE IF EXISTS engine_argentic_run_checkpoints;
+DROP INDEX IF EXISTS engine_start_claimed_delivery;
+DROP INDEX IF EXISTS engine_start_displaced_keys;
+DROP TRIGGER IF EXISTS engine_start_request_link_insert;
+DROP TABLE IF EXISTS engine_start_request_links;
+DROP INDEX IF EXISTS engine_flow030_human_event_request_v1;
+DROP TABLE IF EXISTS engine_codex_thread_bindings;
+DROP TABLE IF EXISTS engine_executor_failures;
+DROP TRIGGER IF EXISTS engine_change_private_call_open;
+DROP TRIGGER IF EXISTS engine_change_human_clock;
+DROP TRIGGER engine_change_start;
+DROP TRIGGER engine_change_flow;
+DROP TRIGGER engine_change_handoff;
+DROP TRIGGER engine_change_admission;
+DROP TRIGGER engine_change_work;
+DROP TRIGGER engine_change_call;
+DROP TRIGGER engine_change_private_call;
+DROP TRIGGER engine_change_usage;
+DROP TRIGGER engine_change_request;
+DROP TRIGGER engine_change_resolution;
+DROP TRIGGER engine_change_submission;
+DROP TRIGGER engine_change_answer;
+DROP TRIGGER engine_change_interrupted;
+DROP TRIGGER engine_change_owner;
+DROP TRIGGER engine_change_quarantine;
+DROP TRIGGER engine_change_stop_resolution;
+DROP VIEW engine_run_change_input;
+DROP TABLE engine_run_changes;
+DELETE FROM argentic_schema_migrations WHERE id IN ('018-run-changes', '019-observation-coverage', '020-executor-failures', '021-codex-bindings', '022-codex-profile', '023-human-event-request', '024-start-request-links', '025-argentic-run-checkpoints');
+UPDATE argentic_schema_revision SET revision='standalone-017';
+COMMIT;
+```
 
 ### Roll back to standalone-011
 
@@ -2222,9 +2931,11 @@ The report uses a file-backed SQLite WAL with 1,000 synthetic inventory rows
 plus the fixture run, 64 KiB of private payload per synthetic capture,
 1,500 activations and 4,000 retained events in the long run, and 1,024 human
 requests with two submissions each. The long reducer state is 3.53 MB.
-These are local Linux ARM64 measurements with Rust 1.97.1 and an unoptimized
-test profile. Read timings are medians of seven samples. Each append includes
-one committed transaction. The baseline is `806454b`.
+The original inventory optimization was measured locally on Linux ARM64
+with Rust 1.97.1 and an unoptimized test profile. Read timings are medians
+of seven samples. Each append includes one committed transaction. The
+baseline is `806454b`. This comparison predates the additional checks on
+approval presentations and their corresponding clock events.
 
 | Operation | Baseline (ms) | Updated (ms) |
 | --- | ---: | ---: |
@@ -2241,6 +2952,14 @@ Inventory queries read the existing source identity and receipt columns.
 Human pages use indexes for the request order and newest submission. Runtime
 inspection constructs only the requested items and reads retained steer
 proofs when needed for a stopping run.
+
+The current report also times `lookup_run` near the end of the inventory
+and three reads on the same long run. `changes_initial` returns the first
+100 projection items and 64 human requests in one snapshot.
+`changes_page_128` returns a full page of changes with one change still
+pending. The test fetches that last change and checks its exact cursor.
+`changes_idle` reads at that cursor and returns an empty page. These are
+direct host calls, excluding the transport and any subscription delay.
 
 Run the same report locally with the command below. Linux CI prints the report
 and checks fixture correctness without enforcing timing thresholds.
@@ -2312,10 +3031,11 @@ JavaScript numbers. Start uses the existing immediate transaction, generation
 checks, correlation, idempotency barrier and post-commit readback.
 
 Codex supports 0.167.x on macOS ARM64 and Linux ARM64. The exact 0.171.0
-release also supports the read-only profile with private login on both
-platforms. Documents combining Codex and approval steps require macOS
-ARM64. The standalone JSON-lines operator supports the Codex and Argentic
-harnesses with their respective opt-ins. Direct host calls and network content
+and 0.180.0 releases also support the read-only profile with private login
+on both platforms.
+Authored flow approvals run on the host on both platforms. This grants no
+additional Codex tool permissions. The standalone JSON-lines operator supports Codex, Claude Code, OpenCode
+and Argentic with their respective opt-ins. Direct host calls and network content
 fetches are unavailable. The Rust `Host` builder accepts
 `with_mcp_http` and `with_mcp_secrets`; Codex agent equipment and Argentic MCP
 discovery both use these callbacks for endpoint consent and secrets.

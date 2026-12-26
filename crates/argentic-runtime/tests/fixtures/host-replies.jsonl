@@ -13,8 +13,13 @@
 {"result":{"drained":true}}
 {"interrupted":{"op":"start","outcome":"uncertain","requestId":"start-1"}}
 {"interrupted":{"deliveryId":"delivery","op":"deliver","outcome":"uncertain","systemStartId":"sys"}}
+{"interrupted":{"deliveryId":"delivery","op":"lookupDelivery","outcome":"uncertain","systemStartId":"sys"}}
+{"result":{"delivery":null,"deliveryId":"delivery","revision":"2","scope":{"snapshotId":"snapshot","source":{"owner":{"branch":"main","planId":"plan","projectId":"project"},"revision":"1","sourceSha256":"sha"},"systemStartId":"sys"},"stopping":false,"terminationUncertain":false,"verdict":null}}
+{"result":{"delivery":{"acceptedRevision":"1","activationId":"act","admitted":true,"agentName":"agent","delivery":"queue","eventId":"event","instance":null,"phase":"running","sequence":"0","statuses":["sent","delivered"],"steerFailure":null,"steeredInto":null,"targetActivationId":null},"deliveryId":"delivery","revision":"2","scope":{"snapshotId":"snapshot","source":{"owner":{"branch":"main","planId":"plan","projectId":"project"},"revision":"1","sourceSha256":"sha"},"systemStartId":"sys"},"stopping":false,"terminationUncertain":false,"verdict":null}}
 {"error":{"code":"INVALID_COMMAND","message":"Unknown command"},"shutdownStarted":false}
 {"error":{"code":"INPUT_LIMIT","message":"Command exceeds 8 MiB; closing input and draining owned runs."}}
+{"ready":true,"runs":[],"runsNextPage":"start-100","source":{"owner":{"branch":"main","planId":"plan","projectId":"project"},"revision":"1","sourceSha256":"sha"},"unavailableRuns":100}
+{"result":{"nextPage":"start-100","runs":[],"unavailableRuns":100}}
 {"error":{"code":"CONFLICT","message":"Projection changed since the previous page","pointer":"continuation","work":null},"shutdownStarted":false}
 {"error":{"code":"SHUTDOWN_PENDING","message":"Retirement is incomplete","pointer":"host","work":null},"retryingDrain":true,"shutdownStarted":true}
 {"drained":true}
@@ -23,3 +28,8 @@
 {"result":{"response":{"finishedBy":"submit","results":{"amount":"9007199254740993123456789.0012300e+99","report":"\"0\""},"text":"coast-37"}}}
 {"result":{"response":{"finishedBy":"turnEnded","results":{},"text":null}}}
 {"result":{"response":null}}
+{"result":{"systemStartIds":["run-1","run-2"]}}
+{"result":{"nextPage":{"cursor":"cursor","offset":64},"requests":[{"kind":"flowChoice","openedAtMs":"5000","paused":true,"requestId":"approval","revision":"0","startRequestId":"start-1","systemStartId":"run-1","timeoutMs":"60e3"}],"unavailableRequests":1}}
+{"result":{"nextPage":null,"requests":[]}}
+{"interrupted":{"op":"inbox","outcome":"uncertain"}}
+{"result":{"changes":[{"kind":"humanOpened","recordedAtMs":"1798234800000","requestId":"approval1","sequence":"42"}],"cursor":{"scope":{"snapshotId":"snapshot","source":{"owner":{"branch":"main","planId":"plan","projectId":"project"},"revision":"1","sourceSha256":"sha"},"systemStartId":"sys"},"sequence":"42","stamp":"345da19aa3f7a16dbefeec1fb305c957"},"hasMore":false}}

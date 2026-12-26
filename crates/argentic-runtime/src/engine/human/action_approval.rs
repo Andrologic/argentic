@@ -251,12 +251,38 @@ impl CommandApprovals030 for AgentActionHumans030 {
             host.flow030()
                 .supervisor_registry()
                 .wake(&attempt.identity().system_start_id);
-            while !broker.resolution_ready(&ticket).await? {
-                tokio::select! {
-                    _ = cancel.cancelled() => return Err(failure("STOP_PENDING", "plan", "Plan review was stopped")),
-                    _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+            // Waiting for a plan is already a safe boundary. Park only
+            // outside broker transactions. The person and their deadline
+            // remain live, but the decision cannot unlock work until resume.
+            let wait = async {
+                let mut operator = events.plan_operator.clone();
+                loop {
+                    if broker.resolution_ready(&ticket).await? {
+                        if let Some(control) = operator.as_mut() {
+                            while control.admit_turn().await?.is_none() {
+                                let hold = control.requested().await;
+                                control.park(hold).await?;
+                            }
+                        }
+                        return Result::Ok(());
+                    }
+                    let delay = tokio::time::sleep(Duration::from_millis(25));
+                    if let Some(control) = operator.as_mut() {
+                        tokio::select! {
+                            biased;
+                            hold = control.requested() => control.park(hold).await?,
+                            _ = delay => {}
+                        }
+                    } else {
+                        delay.await;
+                    }
                 }
-            }
+            };
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(failure("STOP_PENDING", "plan", "Plan review was stopped")),
+                result = wait => result?,
+            };
             let decision = broker.take_resolution(host, &ticket).await?;
             let receipt = events.emit(decision.plan_event()?, cancel).await?;
             lock.resolve(attempt, &decision).await?;

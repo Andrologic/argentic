@@ -488,7 +488,8 @@ async fn entry_call_routes_once_across_process_restart() {
                     .execute(&pool).await.unwrap();
                 config.clone()
             } else if case == HumanReadUnavailable {
-                // Only the post-transfer human replay reads this column.
+                // Presentation replay needs the accepted submission before
+                // ownership can transfer, even on a route with no decisions.
                 sqlx::query("ALTER TABLE engine_flow030_human_submissions RENAME COLUMN accepted TO unavailable_accepted")
                     .execute(&pool).await.unwrap();
                 config.clone()
@@ -520,10 +521,7 @@ async fn entry_call_routes_once_across_process_restart() {
             .fetch_one(&pool)
             .await
             .unwrap();
-            let transferred = matches!(
-                case,
-                ClockUnavailable | HumanReadUnavailable | ReplayUnavailable
-            );
+            let transferred = matches!(case, ClockUnavailable | ReplayUnavailable);
             assert_eq!(counts, (i64::from(transferred), 0), "{case:?}");
             assert_eq!(*calls.lock().unwrap(), prefix, "{case:?}");
             if case == ReplayUnavailable {

@@ -565,6 +565,14 @@ notice before the next request, the read does not establish a new version.
 Retry it alone or in a smaller batch. Two different revisions read in one
 batch require a fresh read.
 
+For an external agent making sequential `Registry::read_tool` calls, build
+a fresh registry per work with `with_direct_read_tracking(credential)`.
+The Claude Code and OpenCode adapters enable this option. It shares the
+displayed file ranges and versions across calls and redacts the provider
+credential before pagination. Each completed direct read updates the
+tracked view. Only the native model loop knows when a whole batch of tool
+results reaches the next model request.
+
 The check is optimistic. It uses file identity, length, modification time
 and, on Unix, the change time. A change invisible to those fields can go
 undetected. A page establishes a version, but replacing the file with

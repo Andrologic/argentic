@@ -28,6 +28,46 @@ fn requests(trace: &Path, method: &str) -> Vec<Value> {
 }
 
 #[tokio::test]
+async fn codex_only_delays_matching_admissions_for_a_correlated_retry() {
+    for mode in ["current", "foreign", "terminal"] {
+        let doc = json!({"contract":"agsdl-0.3.0","id":"retry","agents":{
+            "worker":{"harness":"codex","permissions":"read-only"}},
+            "flow":{"entry":"work","steps":{"work":{"type":"agent","agent":"worker"}}}});
+        let mut f = Fixture::with_document(doc).await;
+        f.config = f
+            .config
+            .with_agent_limits(
+                serde_json::from_value(json!({"groups":{
+                    "team":{"limit":1,"harnesses":["codex"],"retryCooldownMs":60000}
+                }}))
+                .unwrap(),
+            )
+            .unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let trace = temp.path().join("trace.jsonl");
+        let mut result = envelope(json!({"results":{}}));
+        result["_retry"] = json!(mode);
+        std::fs::write(
+            trace.with_extension("jsonl.script"),
+            serde_json::to_vec(&vec![result]).unwrap(),
+        )
+        .unwrap();
+        let view = run(&f, Arc::new(executor(&f, &trace, None))).await;
+        assert_eq!(
+            view.state.verdict.as_deref(),
+            Some(if mode == "foreign" {
+                "failed"
+            } else {
+                "succeeded"
+            })
+        );
+        let group = f.config.agent_capacity().groups["team"];
+        assert_eq!(group.active, 0);
+        assert_eq!(group.cooldown_remaining_ms.is_some(), mode == "current");
+    }
+}
+
+#[tokio::test]
 async fn automatic_plan_uses_the_native_event_for_each_admitted_work() {
     for native_plan in ["current", "missing", "foreign"] {
         let document = json!({"contract":"agsdl-0.3.0","id":"automatic-plan","agents":{
@@ -738,7 +778,7 @@ async fn codex_shared_named_new_and_runs_use_the_reducer_instances() {
     let f = Fixture::with_document_in_run(document.clone(), "run-one").await;
     let trace_root = tempfile::tempdir().unwrap();
     let trace = trace_root.path().join("requests.jsonl");
-    let script = vec![
+    let mut script = vec![
         envelope(json!({"choice":"first"})),
         envelope(json!({})),
         envelope(json!({})),
@@ -749,6 +789,10 @@ async fn codex_shared_named_new_and_runs_use_the_reducer_instances() {
         envelope(json!({"choice":"last"})),
         envelope(json!({})),
     ];
+    script[0]["_usage"] =
+        json!({"inputTokens":9,"outputTokens":3,"cachedInputTokens":1,"reasoningOutputTokens":1});
+    script[7]["_usage"] =
+        json!({"inputTokens":22,"outputTokens":8,"cachedInputTokens":3,"reasoningOutputTokens":1});
     std::fs::write(
         trace.with_extension("jsonl.script"),
         serde_json::to_vec(&script).unwrap(),
@@ -763,6 +807,18 @@ async fn codex_shared_named_new_and_runs_use_the_reducer_instances() {
     let updates = requests(&trace, "thread/inject_items");
     let turns = requests(&trace, "turn/start");
     assert_eq!((starts.len(), resumes.len(), turns.len()), (6, 2, 8));
+    let input: Vec<i64> = sqlx::query_scalar(
+        "SELECT entry_json ->> '$.usage.inputTokens' FROM engine_argentic_usage
+         WHERE entry_json ->> '$.usage.inputTokens' IS NOT NULL ORDER BY rowid",
+    )
+    .fetch_all(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        input,
+        [9, 13],
+        "charge only new tokens in a resumed Codex thread"
+    );
     assert_eq!(updates.len(), 2);
     assert_eq!(updates[1]["threadId"], turns[0]["threadId"]);
     let current = updates[1]["items"][0]["content"][0]["text"]

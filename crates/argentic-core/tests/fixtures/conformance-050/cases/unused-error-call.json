@@ -1,0 +1,40 @@
+{
+  "contract": "agsdl-0.5.0",
+  "id": "unused-error-call",
+  "agents": {
+    "a": {
+      "harness": "example",
+      "permissions": "full"
+    }
+  },
+  "mcpServers": {
+    "m": {
+      "url": "https://e.example/m"
+    }
+  },
+  "flow": {
+    "entry": "write",
+    "steps": {
+      "q": {
+        "type": "call",
+        "mcp": {
+          "server": "m",
+          "tool": "t"
+        },
+        "arguments": {
+          "n": {
+            "path": [
+              "text"
+            ]
+          }
+        }
+      },
+      "write": {
+        "type": "agent",
+        "agent": "a",
+        "onError": []
+      }
+    },
+    "onError": "q"
+  }
+}

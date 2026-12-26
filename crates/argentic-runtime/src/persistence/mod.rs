@@ -12,8 +12,29 @@ use sqlx::{Connection, Sqlite, SqliteConnection, Transaction};
 
 pub type Result<T> = std::result::Result<T, EngineFailure>;
 impl From<sqlx::Error> for EngineFailure {
-    fn from(_: sqlx::Error) -> Self {
-        failure("STORAGE", "", "Execution storage operation failed")
+    fn from(error: sqlx::Error) -> Self {
+        // A raw SQLite error can disclose statements, paths or private data.
+        // Preserve the stable wire code, but distinguish resource exhaustion,
+        // a missing row and numeric SQLite result codes for operator triage.
+        let detail = match error {
+            sqlx::Error::Database(db) => db
+                .code()
+                .and_then(|code| code.parse::<u32>().ok())
+                .map(|code| format!("SQLite {code}"))
+                .unwrap_or_else(|| "database".into()),
+            sqlx::Error::Io(e) => format!("I/O {:?}", e.kind()),
+            sqlx::Error::PoolTimedOut => "pool timeout".into(),
+            sqlx::Error::PoolClosed => "pool closed".into(),
+            sqlx::Error::WorkerCrashed => "worker stopped".into(),
+            sqlx::Error::RowNotFound => "row missing".into(),
+            sqlx::Error::Protocol(_) => "protocol".into(),
+            _ => "storage".into(),
+        };
+        failure(
+            "STORAGE",
+            "",
+            &format!("Execution storage operation failed ({detail})"),
+        )
     }
 }
 impl From<serde_json::Error> for EngineFailure {

@@ -54,6 +54,41 @@ pub enum Instance030 {
 }
 record!(#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 Step030 {address:Address030,scope:Address030,r#type:String,declaration_json:String,agent:Option<String>,instance:Option<Instance030>,delivery:Option<String>,max_visits_json:Option<String>,timeout_ms_json:Option<String>,submission_contract_json:Option<String>});
+impl Step030 {
+    /// Exact positive AgSDL 0.7 wait duration, including exponent notation.
+    pub fn wait_duration_ms(&self) -> Option<u64> {
+        if self.r#type != "wait" {
+            return None;
+        }
+        let declaration = crate::exact::decode(&self.declaration_json).ok()?;
+        let step = declaration.as_object()?;
+        if step.get("type")?.as_str()? != "wait"
+            || !step.contains_key("next")
+            || step.iter().any(|(name, _)| {
+                !matches!(
+                    name,
+                    "type"
+                        | "title"
+                        | "description"
+                        | "maxVisits"
+                        | "durationMs"
+                        | "next"
+                        | "onError"
+                )
+            })
+        {
+            return None;
+        }
+        let duration = step.get("durationMs")?.as_number()?;
+        let bound = crate::exact::BigInteger::parse("9007199254740991")?;
+        crate::integers::bounded_integer030(duration.raw(), &bound)
+            .ok()?
+            .to_js_string()
+            .parse::<u64>()
+            .ok()
+            .filter(|n| *n > 0)
+    }
+}
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
@@ -217,6 +252,11 @@ pub enum FlowEventKind030 {
         evidence: PhysicalEvidence030,
     },
     Operator(OperatorEvent030),
+    /// Wall time sampled by the host in the transaction resolving this wait.
+    Wake {
+        activation_id: String,
+        now_ms: u64,
+    },
     Stop,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -269,7 +309,17 @@ pub struct FlowEvent030 {
     pub kind: FlowEventKind030,
 }
 record!(#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-FlowReceipt030 {event_id:String,revision:String,effect_ids:Vec<String>});
+FlowReceipt030 {event_id:String,revision:String,effect_ids:Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wait_started_at_ms: Option<u64>
+});
+record!(
+    #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+    Wait030 {
+        started_at_ms: u64,
+        deadline_ms: u64
+    }
+);
 record!(EventRecord030 {
     event_json: String,
     receipt: FlowReceipt030
@@ -400,7 +450,8 @@ record!(FlowState030 {identity:FlowIdentity030,revision:String,plan_json:Option<
     #[serde(default, skip_serializing_if = "Option::is_none")] last_event_id:Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")] paused:bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] operator_holds:BTreeMap<String,OperatorHold030>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")] operator_deferred:Vec<DeferredOperator030>
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] operator_deferred:Vec<DeferredOperator030>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] waits:BTreeMap<String, Wait030>
 });
 impl FlowState030 {
     pub fn new(identity: FlowIdentity030) -> Self {
@@ -415,6 +466,7 @@ impl FlowState030 {
             paused: false,
             operator_holds: BTreeMap::new(),
             operator_deferred: vec![],
+            waits: BTreeMap::new(),
             verdict: None,
             unhandled_failure: false,
             activations: vec![],

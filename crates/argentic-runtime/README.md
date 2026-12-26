@@ -18,7 +18,7 @@ triggers removed by migration 042 or by dropping their 0.2 owner tables. The
 Start-entry recording trigger remains. Standalone databases apply the
 ordered migrations in `src/sqlite.rs` and store their IDs, UTC timestamps and
 SHA-256 checksums in `argentic_schema_migrations`. The current revision in
-`argentic_schema_revision` is `standalone-017`.
+`argentic_schema_revision` is `standalone-025`.
 
 Macro retains every historical migration, its identities, ordering and backup
 validation. UI intentions, their 032/042 migrations and all other application
@@ -74,7 +74,9 @@ attestations and source verification. `human` owns answers and deadlines, while
 diagnostics read those results. `executors/codex` owns the Codex adapter's
 admission, session, turn handling and steer receipts. It uses the Codex
 app-server client and profile code in `src/agsdl_host_codex`. The Argentic
-adapter lives beside the engine tree. Both register through `harness`. The
+adapter and the [Claude Code and OpenCode adapters](HOST.md#claude-code-and-opencode)
+share the input resolver and native tool registry in `src/agsdl_host_argentic030`.
+All adapters register through `harness`. The
 `030` suffix on existing Rust types and persisted identifiers is shared by
 several AgSDL editions.
 
@@ -83,6 +85,10 @@ Each crate has its own workspace and lockfile. Runtime uses the sibling
 The default Rust suite uses native calculations and bundled fixtures. Its
 existing HTTP tests start synthetic local servers. Tests requiring a real
 provider or assigned QA profile remain explicitly ignored.
+On Unix the CLI test peers run under `/usr/bin/python3`. On Linux ARM64 the
+[Codex test peer](tests/support/codex_peer.py) needs Python 3.11 or later
+to parse the app-server flags with `tomllib`. These tests use no provider
+account or installed CLI.
 
 The `editor-parity` development feature preserves the existing TypeScript oracle
 replay. It requires Bun and an explicit `ARGENTIC_EDITOR_ROOT` pointing to an
@@ -99,7 +105,28 @@ configuration/command tests and TypeScript wire assertions live in Macro.
 [HOST.md](HOST.md) documents the standalone JSON-lines executable, the small
 `standalone::Host` API, exact policy approval, real Codex write-review inputs,
 human answers, Stop/drain and restart behavior. Its fixtures contain no registry,
-authority or credentials. Codex execution is an explicit operator action.
+authority or credentials. Each executable harness requires explicit operator opt-in.
+
+For a complete example, follow the [operator guide](../../docs/revue-orchestree.md).
+Start a Unix server, detach a client and reconnect to a pending human decision.
+Use `runs` for the Start keys, `capacity` for admission limits and `inbox`
+to find pending decisions across runs without exposing their contents.
+The [provider-free example](examples/fixtures/deux-verifications.json)
+includes a five-second wait. The [client](examples/operate.py) can inspect,
+pause, resume and stop a run that supports these controls.
+Use `deliver` to address a shared or named instance and `delivery` to check
+the receipt by its original key after reconnecting.
+The [three-harness review](examples/fixtures/revue-en-trois-versions.json)
+uses a continuous author and two independent reviewers. The host can bound
+[concurrency](../../docs/scheduling.md), inspect [sessions](../../docs/harness-sessions.md)
+and report [usage](../../docs/usage.md). Use `verify` to compare a retained
+run with its journals without issuing another model request.
+
+[AgSDL 0.7.0](../../docs/agsdl-070.md) adds durable `wait` steps. Enable
+`--resume-after-restart` or `Host::open_resuming` on the first open and on
+every restart. The host can resume multiple Argentic conversations and
+restore their shared budget alongside completed independent CLI missions.
+See the [recovery conditions](../../docs/wait-runtime.md).
 
 From the repository root, install the executable with
 `cargo install --locked --path crates/argentic-runtime`. `sqlite::open_file`

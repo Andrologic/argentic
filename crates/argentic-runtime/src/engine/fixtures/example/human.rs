@@ -77,8 +77,14 @@ pub(super) async fn settle_humans030(
 ) -> Result<()> {
     let host = app;
     let mut failures = Vec::new();
-    for request in humans.broker.pending_resolutions().await? {
-        let decision = humans.broker.take_resolution(host, &request).await?;
+    for (request, _) in humans.broker.pending_resolutions().await? {
+        let Some(decision) = humans
+            .broker
+            .take_pending_resolution(host, &request)
+            .await?
+        else {
+            continue;
+        };
         if decision.kind() == "approval" {
             let id = decision.payload()["work"]["activationId"]
                 .as_str()

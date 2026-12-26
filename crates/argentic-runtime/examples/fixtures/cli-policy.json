@@ -1,0 +1,6 @@
+{
+  "owner": { "projectId": "standalone-project", "planId": "cli-review", "branch": "standalone" },
+  "sourceRevision": "1",
+  "permissions": "read-only",
+  "readOnly": true
+}

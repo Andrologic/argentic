@@ -19,8 +19,8 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    Chunk, DeliveryStatus, Message, ModelName, ProviderError, ProviderStream, Request, ToolChoice,
-    TurnLimits, LM_STUDIO_ENGINE_INTERRUPTION,
+    Chunk, DeliveryProgress, DeliveryStatus, Message, ModelName, ProviderError, ProviderStream,
+    Request, ToolChoice, TurnLimits, LM_STUDIO_ENGINE_INTERRUPTION,
 };
 
 pub(super) const MAX_EVENT_BYTES: usize = 1024 * 1024;
@@ -64,7 +64,11 @@ pub fn validate_credential_endpoint(endpoint: &Url) -> Result<(), ProviderError>
 ///
 /// Create a separate pool for each runtime driving provider requests.
 #[derive(Clone)]
-pub struct HttpClient(Arc<ClientPools>);
+pub struct HttpClient {
+    pools: Arc<ClientPools>,
+    retry_observer: Option<Arc<dyn Fn() + Send + Sync>>,
+    attempt_gate: Option<Arc<dyn super::HttpAttemptGate>>,
+}
 
 #[derive(Default)]
 struct ClientPools {
@@ -84,9 +88,66 @@ impl HttpClient {
     }
 
     fn with_initial_pool(counted: bool) -> Result<Self, ProviderError> {
-        let client = Self(Arc::default());
+        let client = Self {
+            pools: Arc::default(),
+            retry_observer: None,
+            attempt_gate: None,
+        };
         client.client(counted, false)?;
         Ok(client)
+    }
+
+    /// Observe the start of transport backoff on this handle and its future
+    /// clones. Existing handles still share the connection pools only. The
+    /// callback must return promptly and receives no request or response data.
+    /// Compatibility fallbacks for unsupported parameters do not trigger it.
+    pub fn with_retry_observer(mut self, observer: impl Fn() + Send + Sync + 'static) -> Self {
+        self.retry_observer = Some(Arc::new(observer));
+        self
+    }
+
+    /// Check the work's operator before every wire attempt, including HTTP
+    /// retries and parameter fallbacks. A steer can supply the initial guard.
+    pub fn with_attempt_gate(mut self, gate: Arc<dyn super::HttpAttemptGate>) -> Self {
+        self.attempt_gate = Some(gate);
+        self
+    }
+
+    async fn retry_wait(
+        &self,
+        budget: &mut TurnBudget,
+        delivery: &DeliveryProgress,
+        cancel: &CancellationToken,
+        delay: Duration,
+    ) -> Result<(), ProviderError> {
+        budget.check(cancel)?;
+        if let Some(observer) = &self.retry_observer {
+            observer();
+        }
+        let resume_at = tokio::time::Instant::now() + delay;
+        if let Some(gate) = &self.attempt_gate {
+            // Retry-After is a wall-clock minimum. Time spent held can
+            // satisfy it, without spending the active turn allowance.
+            loop {
+                let held = budget
+                    .wait(cancel, async {
+                        tokio::select! {
+                            _ = gate.hold_requested() => true,
+                            _ = tokio::time::sleep_until(resume_at) => false,
+                        }
+                    })
+                    .await?;
+                if !held {
+                    return Ok(());
+                }
+                delivery
+                    .park_transport(gate.as_ref(), &mut budget.deadline, cancel)
+                    .await?;
+            }
+        }
+        budget
+            .wait(cancel, tokio::time::sleep_until(resume_at))
+            .await
     }
 
     fn build(counted: bool, direct_loopback: bool) -> Result<Client, ProviderError> {
@@ -117,11 +178,11 @@ impl HttpClient {
 
     fn client(&self, counted: bool, direct_loopback: bool) -> Result<&Client, ProviderError> {
         let pool = if direct_loopback {
-            &self.0.authenticated_loopback
+            &self.pools.authenticated_loopback
         } else if counted {
-            &self.0.counted
+            &self.pools.counted
         } else {
-            &self.0.standard
+            &self.pools.standard
         };
         pool.get_or_init(|| Self::build(counted || direct_loopback, direct_loopback))
             .as_ref()
@@ -213,7 +274,7 @@ impl HttpStream {
         effort_field: &str,
     ) -> Result<ProviderStream, ProviderError> {
         let delivery = request.delivery.clone();
-        let budget = TurnBudget::new(request.limits, self.idle_timeout);
+        let mut budget = TurnBudget::new(request.limits, self.idle_timeout);
         if let Some(fields) = body.as_object_mut() {
             if request
                 .tool_choice_rejected
@@ -228,7 +289,7 @@ impl HttpStream {
                 delivery.record_effort_fallback();
             }
         }
-        let mut retries = 0;
+        let mut retries = delivery.retry_offset;
         let mut full_tools = None;
         // An earlier request in this session saw the named choice refused.
         if request
@@ -242,7 +303,11 @@ impl HttpStream {
         let client = self
             .client
             .client(delivery.limits_attempts(), self.authenticated_loopback)?;
-        let mut uncertain_attempt = false;
+        // Only a rebuilt body carries a previous send from this HTTP
+        // exchange. A caller's initial status is not a wire attempt.
+        let mut uncertain_attempt =
+            delivery.retry_offset != 0 && delivery.status() == DeliveryStatus::Uncertain;
+        let mut first_admitted = delivery.renew_steer.is_some();
         loop {
             let wire = client
                 .post(self.endpoint.clone())
@@ -250,14 +315,55 @@ impl HttpStream {
                 .json(&body)
                 .build()
                 .map_err(transport)?;
+            let first = std::mem::take(&mut first_admitted);
+            let mut admission = if first {
+                None
+            } else if let Some(gate) = &self.client.attempt_gate {
+                loop {
+                    if let Some(guard) = budget.wait(&cancel, gate.admit()).await?? {
+                        break Some(guard);
+                    }
+                    delivery
+                        .park_transport(gate.as_ref(), &mut budget.deadline, &cancel)
+                        .await?;
+                }
+            } else {
+                None
+            };
+            // A sender can withdraw or time out during backoff as well as a
+            // hold. Its offer has its own admission under the same run lock.
+            if let Some(renew) = delivery
+                .renew_steer
+                .as_ref()
+                .filter(|_| !first && delivery.status() != DeliveryStatus::Accepted)
+            {
+                drop(admission);
+                admission = budget
+                    .wait(&cancel, async {
+                        let (permit, receive) = tokio::sync::oneshot::channel();
+                        renew
+                            .send(super::SteerRetry { retries, permit })
+                            .await
+                            .map_err(|_| ProviderError::Cancelled)?;
+                        receive.await.map_err(|_| ProviderError::Cancelled)
+                    })
+                    .await??;
+            }
             budget.check(&cancel)?;
             delivery.charge_attempt()?;
             delivery.report(DeliveryStatus::Uncertain);
+            let send = async {
+                let request = tokio::time::timeout(self.idle_timeout, client.execute(wire));
+                tokio::pin!(request);
+                let first = futures::poll!(&mut request);
+                drop(admission);
+                match first {
+                    std::task::Poll::Ready(result) => result,
+                    std::task::Poll::Pending => request.await,
+                }
+            };
             let response = budget
-                .wait(
-                    &cancel,
-                    tokio::time::timeout(self.idle_timeout, client.execute(wire)),
-                )
+                .wait(&cancel, send)
                 .await?
                 .map_err(|_| {
                     uncertain_attempt = true;
@@ -286,7 +392,9 @@ impl HttpStream {
                 Err((retryable, error)) => {
                     if retryable {
                         if let Some(delay) = backoff(retries, None) {
-                            budget.retry_wait(&cancel, delay).await?;
+                            self.client
+                                .retry_wait(&mut budget, &delivery, &cancel, delay)
+                                .await?;
                             retries += 1;
                             continue;
                         }
@@ -330,7 +438,9 @@ impl HttpStream {
                         retry_backoff().filter(|_| error.retry_before_first_chunk())
                     {
                         drop(output);
-                        budget.retry_wait(&cancel, delay).await?;
+                        self.client
+                            .retry_wait(&mut budget, &delivery, &cancel, delay)
+                            .await?;
                         retries += 1;
                         continue;
                     }
@@ -410,7 +520,9 @@ impl HttpStream {
                 retry_backoff().filter(|_| status.as_u16() == 429 || status.is_server_error())
             {
                 drop(response);
-                budget.retry_wait(&cancel, delay).await?;
+                self.client
+                    .retry_wait(&mut budget, &delivery, &cancel, delay)
+                    .await?;
                 retries += 1;
                 continue;
             }
@@ -517,15 +629,6 @@ impl TurnBudget {
                 .map_err(|_| ProviderError::ResponseTooLarge)?;
         }
         Ok(chunk)
-    }
-
-    async fn retry_wait(
-        &self,
-        cancel: &CancellationToken,
-        delay: Duration,
-    ) -> Result<(), ProviderError> {
-        self.wait(cancel, tokio::time::sleep(delay.min(self.remaining())))
-            .await
     }
 
     fn remaining(&self) -> Duration {
@@ -1460,6 +1563,104 @@ pub(super) mod tests {
         Ok(())
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_hold_interrupts_backoff_without_resetting_retry_after() -> Result<(), ProviderError>
+    {
+        struct Hold {
+            confirmed: std::sync::OnceLock<tokio::time::Instant>,
+            duration: Duration,
+        }
+
+        #[async_trait::async_trait]
+        impl crate::providers::HttpAttemptGate for Hold {
+            async fn admit(
+                &self,
+            ) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>, ProviderError> {
+                unreachable!("waiting for the retry cannot admit a wire attempt")
+            }
+
+            async fn hold_requested(&self) {
+                if self.confirmed.get().is_some() {
+                    std::future::pending::<()>().await;
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+
+            async fn wait_until_resumed(&self) -> Result<(), ProviderError> {
+                assert!(self.confirmed.set(tokio::time::Instant::now()).is_ok());
+                tokio::time::sleep(self.duration).await;
+                Ok(())
+            }
+        }
+
+        let client = HttpClient::for_counted_run()?;
+        for seconds in [2, 12] {
+            let gate = Arc::new(Hold {
+                confirmed: Default::default(),
+                duration: Duration::from_secs(seconds),
+            });
+            let client = client.clone().with_attempt_gate(gate.clone());
+            let start = tokio::time::Instant::now();
+            let mut budget = TurnBudget::new(
+                TurnLimits {
+                    timeout: Duration::from_secs(6),
+                    ..Default::default()
+                },
+                DEFAULT_STREAM_IDLE_TIMEOUT,
+            );
+            let delivery = DeliveryProgress::default();
+            client
+                .retry_wait(
+                    &mut budget,
+                    &delivery,
+                    &CancellationToken::new(),
+                    Duration::from_secs(5),
+                )
+                .await?;
+            assert_eq!(
+                gate.confirmed.get().copied(),
+                Some(start + Duration::from_secs(1))
+            );
+            assert_eq!(start.elapsed(), Duration::from_secs(5.max(1 + seconds)));
+            assert_eq!(delivery.held_time(), gate.duration);
+            assert_eq!(budget.deadline, start + Duration::from_secs(6 + seconds));
+            assert_eq!(delivery.wire_attempts(), 0);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retry_observers_are_local_to_a_handle_and_its_descendants() -> Result<(), ProviderError>
+    {
+        let pool = HttpClient::for_counted_run()?;
+        let observations = Arc::new(AtomicUsize::new(0));
+        let count = observations.clone();
+        let observed = pool.clone().with_retry_observer(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        });
+        let mut budget = TurnBudget::new(TurnLimits::default(), DEFAULT_STREAM_IDLE_TIMEOUT);
+        let delivery = DeliveryProgress::default();
+        let cancel = CancellationToken::new();
+        for handle in [&observed, &pool, &observed.clone()] {
+            assert!(std::ptr::eq(
+                pool.client(true, false)?,
+                handle.client(true, false)?,
+            ));
+            handle
+                .retry_wait(&mut budget, &delivery, &cancel, Duration::ZERO)
+                .await?;
+        }
+        cancel.cancel();
+        assert!(matches!(
+            observed
+                .retry_wait(&mut budget, &delivery, &cancel, Duration::ZERO)
+                .await,
+            Err(ProviderError::Cancelled)
+        ));
+        assert_eq!(observations.load(Ordering::SeqCst), 2);
+        Ok(())
+    }
+
     #[test]
     fn initial_pool_matches_the_requests_and_the_other_pool_is_lazy() -> Result<(), ProviderError> {
         for counted in [false, true] {
@@ -1473,15 +1674,15 @@ pub(super) mod tests {
                 http.client(counted, false)?,
                 clone.client(counted, false)?
             ));
-            assert_eq!(http.0.standard.get().is_some(), !counted);
-            assert_eq!(http.0.counted.get().is_some(), counted);
+            assert_eq!(http.pools.standard.get().is_some(), !counted);
+            assert_eq!(http.pools.counted.get().is_some(), counted);
 
             assert!(std::ptr::eq(
                 http.client(!counted, false)?,
                 clone.client(!counted, false)?
             ));
-            assert!(http.0.standard.get().is_some());
-            assert!(http.0.counted.get().is_some());
+            assert!(http.pools.standard.get().is_some());
+            assert!(http.pools.counted.get().is_some());
         }
         Ok(())
     }

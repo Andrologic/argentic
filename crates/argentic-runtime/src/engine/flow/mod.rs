@@ -1096,7 +1096,7 @@ pub(crate) struct FlowControl030 {
 
 mod delivery;
 pub(crate) mod stop;
-pub(crate) use delivery::deliver030;
+pub(crate) use delivery::{deliver030, delivery_event_id};
 pub use delivery::{DeliveryReceipt030, DeliveryRequest030};
 
 pub(crate) mod operator;
@@ -1108,6 +1108,7 @@ mod outbox;
 mod ownership;
 pub(crate) mod recovery;
 pub(crate) mod route_preparation;
+pub(crate) mod wait;
 
 #[cfg(test)]
 pub(crate) use commit::apply_native_event;
@@ -1118,9 +1119,10 @@ pub(crate) use commit::{
 use commit::{reconcile_events_tx, resolve_native_event_commit_tx};
 
 #[cfg(test)]
-pub(crate) use outbox::claim_next;
+pub(crate) use outbox::{claim_expected, claim_next};
 pub(crate) use outbox::{
-    claim_expected, claim_expected_stop_work, claim_expected_with_start_capacity, dispatch_eligible,
+    claim_expected_stop_work, claim_expected_with_start_capacity, handoff_approval,
+    DispatchCapacity030,
 };
 pub(crate) use ownership::{check_owner, Authority, VerifiedCapture};
 

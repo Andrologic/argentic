@@ -1,0 +1,6 @@
+{
+  "models": ["sonnet"],
+  "apiKeyEnv": "ANTHROPIC_API_KEY",
+  "modelEfforts": { "sonnet": ["medium", "high"] },
+  "maxTurns": 16
+}

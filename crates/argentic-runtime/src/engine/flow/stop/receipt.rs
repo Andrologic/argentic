@@ -3,7 +3,7 @@
 use super::super::{
     reconcile_events_tx, refused, store_error, unavailable, uncertain, FlowControl030, FlowHost030,
 };
-use super::recovery::{mark_interrupted_tx, pending_clock_ticket};
+use super::recovery::{interrupted_before_delivery, mark_interrupted_tx, pending_clock_ticket};
 use crate::persistence::{
     self as repository,
     dto::EngineStopRequest,
@@ -155,11 +155,19 @@ pub(super) async fn read_system_stop_tx(
     .fetch_optional(&mut *db)
     .await?;
     let Some(row) = row else { return Ok(None) };
+    // Stop keys, unlike controlRun IDs, are unique across the data store.
+    // A caller can retry an old key after a restart on a different run.
+    if row.try_get::<&str, _>("system_id")? != request.system_start_id {
+        return Err(failure(
+            "CORRELATION",
+            "requestId",
+            "This Stop request ID belongs to another run. Choose a new ID unique to this data directory",
+        ));
+    }
     let receipt: NativeSystemStopReceipt030 = serde_json::from_str(row.try_get("receipt_json")?)?;
     let state: FlowState030 = serde_json::from_str(row.try_get("state_json")?)?;
     let identity = &receipt.identity;
-    if row.try_get::<&str, _>("system_id")? != request.system_start_id
-        || row.try_get::<String, _>("request_json")? != serde_json::to_string(request)?
+    if row.try_get::<String, _>("request_json")? != serde_json::to_string(request)?
         || receipt.request_id != request.request_id
         || identity.system_start_id != request.system_start_id
         || identity.flow_invocation_id != row.try_get::<&str, _>("invocation_id")?
@@ -195,22 +203,23 @@ pub(crate) async fn read_retained_stop(
     use repository::public::PublicStopState;
     validate_system_stop_request(request)?;
     let mut db = pool.acquire().await?;
-    let retained = read_system_stop_tx(&mut db, request, Some(current_generation)).await?;
-    let resolution = if retained.is_some() {
-        super::resolution::read(&mut db, &request.system_start_id).await?
-    } else {
-        None
+    let Some((receipt, state)) =
+        read_system_stop_tx(&mut db, request, Some(current_generation)).await?
+    else {
+        return Ok(None);
     };
-    Ok(retained.map(|(receipt, state)| {
-        let request_id = receipt.request_id;
-        if resolution.is_some() {
-            PublicStopState::OperatorAttested { request_id }
-        } else if state.verdict.is_some() && !state.activations.iter().any(|work| work.physical) {
-            PublicStopState::Confirmed { request_id }
-        } else {
-            PublicStopState::Uncertain { request_id }
-        }
-    }))
+    let request_id = receipt.request_id;
+    let resolution = super::resolution::read(&mut db, &request.system_start_id).await?;
+    let status = if resolution.is_some() {
+        PublicStopState::OperatorAttested { request_id }
+    } else if (state.verdict.is_some() && !state.activations.iter().any(|work| work.physical))
+        || interrupted_before_delivery(&mut db, &state).await?
+    {
+        PublicStopState::Confirmed { request_id }
+    } else {
+        PublicStopState::Uncertain { request_id }
+    };
+    Ok(Some(status))
 }
 
 /// Product request identity is durable and idempotent. A second request on an

@@ -1,6 +1,7 @@
 //! Public view of a captured 0.3 reducer state, including terminal call results.
 //! Authorization, atomic reads and pagination remain the native host's responsibility.
 use super::flow030::{FlowPlan030, FlowState030, Frame030, Instance030};
+use super::flow_store030::{steer_event_id, steer_resolution, SteerResolution};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -15,7 +16,7 @@ macro_rules! dto {
 dto!(pub(crate) RuntimeProjection030 { system_start_id:String, flow_invocation_id:String, snapshot_id:String, revision:String, stopping:bool, verdict:Option<String>, instances:Vec<RuntimeInstance030>, activations:Vec<RuntimeActivation030>, groups:Vec<RuntimeGroup030>, paths:Vec<RuntimePath030> });
 dto!(pub RuntimeInstance030 { id:String, agent:String, selector_kind:String, selector_name:Option<String>, current_activation_id:Option<String>, queue_activation_ids:Vec<String>, discarded:bool });
 dto!(pub RuntimeMessage030 { sequence:String, delivery:String, sender:String, message_json:String, statuses:Vec<String>, target_activation_id:Option<String>, #[serde(default, skip_serializing_if = "Option::is_none")] steer_failure:Option<String> });
-dto!(pub RuntimeActivation030 { id:String, step:Option<Vec<String>>, agent:Option<String>, instance_id:Option<String>, phase:String, physical:bool, physical_wait_group_ids:Vec<String>, stop_requested:bool, context:Vec<RuntimeFrame030>, path_ids:Vec<String>, compose_activation_ids:Vec<String>, nearest_fanout_index:Option<String>, #[serde(default, skip_serializing_if = "Option::is_none")] call_result_json:Option<String>, #[serde(default, skip_serializing_if = "Option::is_none")] message:Option<RuntimeMessage030>, #[serde(default, skip_serializing_if = "Option::is_none")] work_text:Option<String> });
+dto!(pub RuntimeActivation030 { id:String, step:Option<Vec<String>>, agent:Option<String>, instance_id:Option<String>, phase:String, physical:bool, physical_wait_group_ids:Vec<String>, stop_requested:bool, context:Vec<RuntimeFrame030>, path_ids:Vec<String>, compose_activation_ids:Vec<String>, nearest_fanout_index:Option<String>, #[serde(default, skip_serializing_if = "Option::is_none")] wait_deadline_ms:Option<String>, #[serde(default, skip_serializing_if = "Option::is_none")] call_result_json:Option<String>, #[serde(default, skip_serializing_if = "Option::is_none")] message:Option<RuntimeMessage030>, #[serde(default, skip_serializing_if = "Option::is_none")] work_text:Option<String> });
 dto!(pub RuntimeGroup030 { id:String, join:Vec<String>, origin_activation_id:String, activation_id:String, decision:Option<String>, released:bool, context:Vec<RuntimeFrame030>, parent_path_ids:Vec<String>, branches:Vec<RuntimeBranch030> });
 dto!(pub RuntimeBranch030 { name:String, fanout:bool, path_ids:Vec<String> });
 dto!(pub RuntimePath030 { id:String, batch_id:Option<String>, phase:String, context:Vec<RuntimeFrame030>, nearest_fanout_index:Option<String>, memberships:Vec<RuntimeMembership030> });
@@ -122,6 +123,59 @@ fn sorted_page<'a, T>(
     Ok(sorted.into_iter().skip(start).take(len))
 }
 
+#[derive(Default)]
+pub(crate) struct SteerOutcome<'a> {
+    pub target: Option<&'a str>,
+    pub consumed: bool,
+    pub failure: Option<String>,
+    fallback: bool,
+}
+
+/// A Stop can withdraw a pending offer after the provider request was
+/// written. The reducer keeps the withdrawal and journals any later proof.
+/// Inspection and session readback must observe both in the same snapshot.
+pub(crate) fn steer_outcomes(
+    state: &FlowState030,
+    current: bool,
+) -> Result<BTreeMap<String, SteerOutcome<'_>>, ProjectionError030> {
+    let mut outcomes = BTreeMap::new();
+    for delivery in &state.steer_deliveries {
+        let mut outcome = SteerOutcome {
+            target: Some(&delivery.work.activation_id),
+            consumed: delivery.status == "consumed",
+            fallback: delivery.status == "fallback",
+            failure: delivery
+                .reason
+                .clone()
+                .filter(|_| delivery.status == "failed"),
+        };
+        if current && state.stopping && delivery.status == "withdrawn" {
+            let id = steer_event_id(&delivery.effect_id, true);
+            if let Some(record) = state.events.get(&id) {
+                let invalid = || ProjectionError030::InvalidEvent {
+                    id: id.clone(),
+                    revision: record.receipt.revision.clone(),
+                };
+                let body = argentic_core::durable_json::value(&record.event_json)
+                    .map_err(|_| invalid())?;
+                match steer_resolution(delivery, &body["kind"]).map_err(|_| invalid())? {
+                    SteerResolution::Consumed => outcome.consumed = true,
+                    SteerResolution::Refused("not-received") => (),
+                    SteerResolution::Refused(code) => outcome.failure = Some(code.into()),
+                }
+            }
+        }
+        if outcomes
+            .insert(delivery.delivery_activation_id.clone(), outcome)
+            .is_some()
+        {
+            return Err(ProjectionError030::InvalidState);
+        }
+    }
+
+    Ok(outcomes)
+}
+
 #[cfg(test)]
 pub(crate) fn project_runtime030(
     plan: &FlowPlan030,
@@ -211,29 +265,11 @@ pub(crate) fn project_runtime_page030(
         .collect::<Vec<_>>();
     let activation_page: Vec<_> =
         sorted_page(&state.activations, |a| &a.id, &mut offset, &mut limit)?.collect();
-    let confirmed_after_stop = if argentic_core::uses_040_flow(&plan.versions.contract)
-        && state.stopping
-        && activation_page
-            .iter()
-            .any(|(_, a)| a.message_json.is_some() && a.agent.is_some())
+    let steers = if activation_page
+        .iter()
+        .any(|(_, a)| a.message_json.is_some() && a.agent.is_some())
     {
-        let mut deliveries = std::collections::BTreeSet::new();
-        for (event_id, record) in &state.events {
-            let invalid_event = || ProjectionError030::InvalidEvent {
-                id: event_id.clone(),
-                revision: record.receipt.revision.clone(),
-            };
-            if let Some(id) = argentic_core::durable_json::at_path(
-                &record.event_json,
-                &["kind", "SteerConsumed", "delivery_activation_id"],
-            )
-            .map_err(|_| invalid_event())?
-            {
-                let id = serde_json::from_str::<String>(id.get()).map_err(|_| invalid_event())?;
-                deliveries.insert(id);
-            }
-        }
-        deliveries
+        steer_outcomes(state, argentic_core::uses_040_flow(&plan.versions.contract))?
     } else {
         Default::default()
     };
@@ -246,6 +282,7 @@ pub(crate) fn project_runtime_page030(
                 agent: a.agent.clone(),
                 instance_id: a.instance_id.clone(),
                 phase: a.phase.clone(),
+                wait_deadline_ms: state.waits.get(&a.id).map(|w| w.deadline_ms.to_string()),
                 physical: a.physical,
                 physical_wait_group_ids: a.physical_wait_groups.clone(),
                 stop_requested: a.stop_effect_id.is_some(),
@@ -265,19 +302,15 @@ pub(crate) fn project_runtime_page030(
                     .as_ref()
                     .filter(|_| a.agent.is_some())
                     .map(|raw| {
-                        let steer = state
-                            .steer_deliveries
-                            .iter()
-                            .find(|s| s.delivery_activation_id == a.id);
+                        let steer = steers.get(&a.id);
                         let mut statuses = vec!["sent".into()];
                         if a.phase == "queued" {
                             statuses.push("queued".into());
                         }
-                        if steer.is_some_and(|s| s.status == "fallback") {
+                        if steer.is_some_and(|s| s.fallback) {
                             statuses.push("fallback".into());
                         }
-                        let consumed = steer.is_some_and(|s| s.status == "consumed")
-                            || confirmed_after_stop.contains(&a.id);
+                        let consumed = steer.is_some_and(|s| s.consumed);
                         let started = a.start_effect_id.as_ref().is_some_and(|id| {
                             !argentic_core::uses_040_flow(&plan.versions.contract)
                                 || handoffs.contains(id)
@@ -309,10 +342,8 @@ pub(crate) fn project_runtime_page030(
                                 .unwrap_or_else(|| "host".into()),
                             message_json: raw.clone(),
                             statuses,
-                            target_activation_id: steer.map(|s| s.work.activation_id.clone()),
-                            steer_failure: steer
-                                .filter(|s| s.status == "failed")
-                                .and_then(|s| s.reason.clone()),
+                            target_activation_id: steer.and_then(|s| s.target).map(str::to_owned),
+                            steer_failure: steer.and_then(|s| s.failure.clone()),
                         }
                     }),
                 work_text: a

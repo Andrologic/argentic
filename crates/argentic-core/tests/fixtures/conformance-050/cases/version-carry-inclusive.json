@@ -1,0 +1,11 @@
+{
+  "contract": "agsdl-0.5.0",
+  "id": "version-carry-inclusive",
+  "agents": {
+    "editor": {
+      "harness": "example",
+      "permissions": "read-only",
+      "harnessVersion": ">1.0.999999999999999999 <=1.1.0"
+    }
+  }
+}
