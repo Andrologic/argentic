@@ -122,6 +122,132 @@ fn route_input_floor(capture: &StartCapture030, producer: &Producer030) -> usize
         + argentic_core::json_string_bytes(&capture.compiled_plan_json)
 }
 
+/// An accepted wait can leave later batch members queued across generations.
+/// The previous writer's preparation is evidence for one position, never a
+/// claim on a Start. Reproduce the pure calculation from the retained native
+/// material and bind it to both the settled effect and the accepted event.
+pub(super) async fn retained_occurrence(
+    db: &mut SqliteConnection,
+    reference: &PrepareRef030,
+    producer: &Producer030,
+    occurrence: &DeliveryOccurrence030,
+) -> flow_store030::StoreResult<bool> {
+    let id = &reference.identity;
+    let row = sqlx::query(
+        "SELECT p.result_json,p.source_json,p.content_receipts_json,p.owner_epoch,p.generation,
+                s.owner_epoch AS source_epoch,s.generation AS source_generation,
+                a.owner_epoch AS current_epoch,a.generation AS current_generation,
+                a.capture_sha256,c.capture_json,o.effect_id,o.effect_json,o.settlement_json,
+                e.event_json,v.provenance_json
+         FROM engine_flow030_preparations p
+         JOIN engine_flow030_route_source_attestations s USING(system_id,invocation_id,prepare_id,producer_json,source_json)
+         JOIN engine_flow030_owners a USING(system_id,invocation_id,capture_sha256)
+         JOIN engine_start030_requests c USING(system_id,invocation_id)
+         JOIN engine_flow030_outbox o ON o.system_id=p.system_id AND o.invocation_id=p.invocation_id
+             AND o.effect_id=s.preparation_effect_id AND o.owner_epoch=p.owner_epoch
+         JOIN engine_flow030_events e ON e.system_id=p.system_id AND e.invocation_id=p.invocation_id
+             AND e.event_id='prepared:' || p.native_receipt_id
+         JOIN engine_flow030_occurrence_provenance v ON v.system_id=p.system_id AND v.invocation_id=p.invocation_id
+             AND v.native_receipt_id=p.native_receipt_id
+         WHERE p.system_id=?1 AND p.invocation_id=?2 AND p.prepare_id=?3 AND p.native_receipt_id=?4
+           AND p.reference_json=?5 AND p.producer_json=?6 AND v.target_ordinal=?7 AND v.item_index=?8
+           AND o.status='settled' AND o.settlement_json IS NOT NULL AND s.native_receipt_id<>''
+           AND e.receipt_json IS NOT NULL AND e.diagnostic_json IS NULL
+           AND EXISTS(SELECT 1 FROM engine_flow030_events w WHERE w.system_id=?1 AND w.invocation_id=?2
+             AND w.receipt_json ->> '$.waitStartedAtMs' IS NOT NULL AND w.diagnostic_json IS NULL)",
+    )
+    .bind(&id.system_start_id)
+    .bind(&id.flow_invocation_id)
+    .bind(&reference.prepare_id)
+    .bind(&occurrence.native_receipt_id)
+    .bind(serde_json::to_string(reference)?)
+    .bind(serde_json::to_string(producer)?)
+    .bind(i64::try_from(occurrence.target_ordinal).map_err(|_| StoreError030::Authority)?)
+    .bind(&occurrence.item_index)
+    .fetch_optional(&mut *db)
+    .await?;
+    let Some(row) = row else { return Ok(false) };
+    let writer = (row.try_get("owner_epoch")?, row.try_get("generation")?);
+    let current = (
+        row.try_get("current_epoch")?,
+        row.try_get("current_generation")?,
+    );
+    if writer != current
+        && !super::recovery::previous_owner(db, id, writer.0, Some(writer.1)).await?
+    {
+        return Ok(false);
+    }
+    let source = (
+        row.try_get("source_epoch")?,
+        row.try_get("source_generation")?,
+    );
+    if !super::wait::route_owner_matches(db, reference, producer, source, writer).await? {
+        return Ok(false);
+    }
+    let capture_json: &str = row.try_get("capture_json")?;
+    let capture: StartCapture030 = serde_json::from_str(capture_json)?;
+    let effect: super::FlowEffect030 = serde_json::from_str(row.try_get("effect_json")?)?;
+    let settlement: Value = serde_json::from_str(row.try_get("settlement_json")?)?;
+    if capture.identity != *id
+        || capture.versions.contract != argentic_core::AGSDL_070
+        || crate::source::sha256(capture_json.as_bytes())
+            != row.try_get::<&str, _>("capture_sha256")?
+        || effect.identity != *id
+        || effect.id != row.try_get::<&str, _>("effect_id")?
+        || !matches!(effect.kind, FlowEffectKind030::PrepareRoute {reference: r, producer: p}
+                     if r == *reference && p == *producer)
+        || settlement
+            != json!({"kind":"nativeRoutePrepared030","prepareId":reference.prepare_id,
+                                 "nativeReceiptId":occurrence.native_receipt_id})
+    {
+        return Ok(false);
+    }
+    let material = NativeRouteMaterial030 {
+        source_json: row.try_get("source_json")?,
+        content_receipts_json: row.try_get("content_receipts_json")?,
+    };
+    let Some(input) = route_input(
+        &capture,
+        reference,
+        producer,
+        &material,
+        &occurrence.native_receipt_id,
+    )
+    .map_err(|_| StoreError030::Authority)?
+    else {
+        return Ok(false);
+    };
+    let reply = crate::calculation::route(&input).map_err(|_| StoreError030::Authority)?;
+    let crate::engine::route::HostRouteOutput030::Ready { result_json } =
+        serde_json::from_str(&reply)?
+    else {
+        return Ok(false);
+    };
+    if result_json != row.try_get::<&str, _>("result_json")? {
+        return Ok(false);
+    }
+    let RoutePreparationOutput030::Ready {
+        batches,
+        provenance,
+    } = serde_json::from_str(&result_json)?
+    else {
+        return Ok(false);
+    };
+    let Some(proof) = provenance.iter().find(|p| p.occurrence == *occurrence) else {
+        return Ok(false);
+    };
+    let event: Value = argentic_core::durable_json::value(row.try_get("event_json")?)?;
+    let expected = FlowEventKind030::Prepared {
+        reference: reference.clone(),
+        native_receipt_id: occurrence.native_receipt_id.clone(),
+        result: PreparedResult030::Ready { batches },
+    };
+    Ok(
+        serde_json::to_string(proof)? == row.try_get::<&str, _>("provenance_json")?
+            && event["kind"] == serde_json::to_value(expected)?,
+    )
+}
+
 pub(crate) async fn check_persisted_occurrence(
     db: &mut SqliteConnection,
     id: &FlowIdentity030,
@@ -144,14 +270,8 @@ pub(crate) async fn check_persisted_occurrence(
     if recorded != (owner_epoch, generation) {
         let reference: PrepareRef030 = serde_json::from_str(row.try_get("reference_json")?)?;
         if reference.identity != *id
-            || !super::wait::route_owner_matches(
-                db,
-                &reference,
-                &producer,
-                recorded,
-                (owner_epoch, generation),
-            )
-            .await?
+            || !super::recovery::previous_owner(db, id, recorded.0, Some(recorded.1)).await?
+            || !retained_occurrence(db, &reference, &producer, occurrence).await?
         {
             return Err(StoreError030::Authority);
         }

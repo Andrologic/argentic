@@ -469,3 +469,55 @@ async fn shared_conversation_crosses_an_approval_and_a_wait_in_a_composition() {
     assert!(after.child.wait().await.unwrap().success());
     replay(root, &identity, 1).await;
 }
+
+#[tokio::test]
+async fn sequential_approval_batch_releases_only_the_next_item_after_restart() {
+    let temp = fixture_for_contract(
+        "agsdl-0.7.0",
+        json!({
+            "entry":"first","steps":{
+                "first":{"type":"approval","title":"First","next":{"yes":{
+                    "step":"review","each":["message","resources","list"],"concurrency":1
+                }}},
+                "review":{"type":"approval","title":"Review","next":{"yes":"delay"}},
+                "delay":{"type":"wait","durationMs":900,"next":"gather"},
+                "gather":{"type":"join"}
+            }
+        }),
+    );
+    let root = temp.path();
+    let mut before = Process::open(root, POLICY, true).await;
+    let started = before.result(json!({
+        "op":"start","requestId":"fanout",
+        "entry":{"deliveryId":"entry","messageJson":json!({"resources":{"list":["A","B"]}}).to_string()}
+    })).await;
+    let identity = &started["receipt"]["identity"];
+    let scope = json!({"systemStartId":identity["systemStartId"],"source":started["source"]});
+    let first = before.approval(&scope, None).await;
+    before.result(answer(&scope, &first, "release")).await;
+    let original = before.approval(&scope, Some(&first["id"])).await;
+    let item = |approval: &Value| {
+        serde_json::from_str::<Value>(approval["content"]["message"].as_str().unwrap()).unwrap()
+            ["item"]
+            .clone()
+    };
+    assert_eq!(item(&original), "A");
+    before.result(answer(&scope, &original, "A")).await;
+    let (_, deadline) = waiting(&mut before, &scope).await;
+    before.child.kill().await.unwrap();
+
+    let mut after = Process::open(root, POLICY, true).await;
+    let next = after.approval(&scope, None).await;
+    assert!(now_ms() >= deadline);
+    assert_eq!(item(&next), "B");
+    after.result(answer(&scope, &next, "B")).await;
+    assert_eq!(verdict(&mut after, &scope, identity).await, "succeeded");
+    assert_eq!(
+        after.result(json!({"op":"humans","scope":scope})).await["total"],
+        "3"
+    );
+    after.result(json!({"op":"quit","approved":[]})).await;
+    assert!(after.child.wait().await.unwrap().success());
+    assert_eq!(owner_transfers(root).await, 1);
+    replay(root, identity, 2).await;
+}

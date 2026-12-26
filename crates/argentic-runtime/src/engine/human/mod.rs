@@ -395,11 +395,7 @@ impl HumanBroker030 {
             .bind(&self.identity.system_start_id).bind(&self.identity.flow_invocation_id).bind(effect_id).fetch_one(&mut *tx).await?;
         let effect: FlowEffect030 = serde_json::from_str(&raw)?;
         let FlowEffectKind030::Start {
-            work,
-            step,
-            agent,
-            message_json,
-            ..
+            work, step, agent, ..
         } = &effect.kind
         else {
             return Err(failure("CORRELATION", "humanClock", "Not a Start"));
@@ -505,39 +501,26 @@ impl HumanBroker030 {
             validation::ms(&started)? <= validation::ms(&now)?,
             "Handoff time exceeds admission",
         )?;
-        let raw_owned = serde_json::to_string(&owned)?;
         let previous: Option<String> = sqlx::query_scalar("SELECT work_json FROM engine_flow030_clock_works WHERE system_id=? AND invocation_id=? AND activation_id=?")
             .bind(&self.identity.system_start_id).bind(&self.identity.flow_invocation_id).bind(owned.work_id()).fetch_optional(&mut *tx).await?;
         if let Some(previous) = previous {
-            require(previous == raw_owned, "Conflicting clock admission")?;
+            require(
+                previous == serde_json::to_string(&owned)?,
+                "Conflicting clock admission",
+            )?;
             tx.commit().await?;
             return Ok((owned, remote_mcp));
         }
-        sqlx::query("INSERT INTO engine_flow030_clock_works(system_id,invocation_id,activation_id,start_effect_id,owner_epoch,generation,kind,work_json,admitted_ms,timeout_json,answer_timeout_json) VALUES(?,?,?,?,?,?,?,?,?,?,?)")
-            .bind(&self.identity.system_start_id).bind(&self.identity.flow_invocation_id).bind(owned.work_id()).bind(effect_id)
-            .bind(&self.owner.owner_epoch).bind(&self.generation).bind(kind).bind(&raw_owned).bind(&started).bind(&timeout).bind(&answer_timeout).execute(&mut *tx).await?;
-        let event = if kind == "approval" {
-            let choices = declaration
-                .get("next")
-                .and_then(Value::as_object)
-                .map(|m| m.keys().cloned().collect::<Vec<_>>())
-                .unwrap_or_default();
-            require(!choices.is_empty(), "Approval choices absent")?;
-            let payload = json!({"choices":choices,"message":message_json.as_ref().map(|s| argentic_core::durable_json::value(s)).transpose()?.unwrap_or(json!({})),"title":declaration["title"],"description":declaration["description"],"step":step,"work":work});
-            let request = self
-                .insert_request(
-                    &mut tx,
-                    "approval",
-                    &[owned.work_id().into()],
-                    payload,
-                    json!({"openedAtMs":started,"timeoutMs":timeout}),
-                    &started,
-                )
-                .await?;
-            json!({"kind":"approval","requestId":request,"workId":owned.work_id(),"choices":choices,"timeoutMs":timeout,"startedAtMs":started})
-        } else {
-            json!({"kind":"admit","workId":owned.work_id(),"timeoutMs":timeout,"answerTimeoutMs":answer_timeout,"startedAtMs":started})
-        };
+        let event = Self::insert_clock_admission(
+            &mut tx,
+            &owned,
+            &effect,
+            &declaration,
+            &started,
+            timeout.as_deref(),
+            answer_timeout.as_deref(),
+        )
+        .await?;
         self.reserve(&mut tx, event, &now).await?;
         #[cfg(test)]
         host.flow030()
@@ -550,6 +533,60 @@ impl HumanBroker030 {
             .await;
         Ok((owned, remote_mcp))
     }
+    async fn insert_clock_admission(
+        db: &mut SqliteConnection,
+        owned: &OwnedHumanWork030,
+        effect: &FlowEffect030,
+        declaration: &Value,
+        started: &str,
+        timeout: Option<&str>,
+        answer_timeout: Option<&str>,
+    ) -> Result<Value> {
+        let FlowEffectKind030::Start {
+            work,
+            message_json,
+            step,
+            ..
+        } = &effect.kind
+        else {
+            return Err(failure("CORRELATION", "humanClock", "Not a Start"));
+        };
+        let identity = &owned.identity;
+        let inserted = sqlx::query("INSERT INTO engine_flow030_clock_works(system_id,invocation_id,activation_id,start_effect_id,owner_epoch,generation,kind,work_json,admitted_ms,timeout_json,answer_timeout_json) VALUES(?,?,?,?,?,?,?,?,?,?,?)")
+            .bind(&identity.system_start_id).bind(&identity.flow_invocation_id).bind(owned.work_id()).bind(&effect.id)
+            .bind(&owned.owner.owner_epoch).bind(&owned.generation).bind(&owned.kind).bind(serde_json::to_string(owned)?)
+            .bind(started).bind(timeout).bind(answer_timeout).execute(&mut *db).await?;
+        require(
+            inserted.rows_affected() == 1,
+            "Clock admission was not recorded",
+        )?;
+        if owned.kind != "approval" {
+            return Ok(
+                json!({"kind":"admit","workId":owned.work_id(),"timeoutMs":timeout,"answerTimeoutMs":answer_timeout,"startedAtMs":started}),
+            );
+        }
+        let choices = declaration
+            .get("next")
+            .and_then(Value::as_object)
+            .map(|m| m.keys().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
+        require(!choices.is_empty(), "Approval choices absent")?;
+        let payload = json!({"choices":choices,"message":message_json.as_ref().map(|s| argentic_core::durable_json::value(s)).transpose()?.unwrap_or(json!({})),"title":declaration["title"],"description":declaration["description"],"step":step,"work":work});
+        let request = Self::insert_request(
+            identity,
+            db,
+            "approval",
+            &[owned.work_id().into()],
+            payload,
+            json!({"openedAtMs":started,"timeoutMs":timeout}),
+            started,
+        )
+        .await?;
+        Ok(
+            json!({"kind":"approval","requestId":request,"workId":owned.work_id(),"choices":choices,"timeoutMs":timeout,"startedAtMs":started}),
+        )
+    }
+
     async fn verify_work(&self, db: &mut SqliteConnection, work: &OwnedHumanWork030) -> Result<()> {
         require(
             work.identity == self.identity
@@ -583,7 +620,7 @@ impl HumanBroker030 {
         )
     }
     async fn insert_request(
-        &self,
+        identity: &FlowIdentity030,
         db: &mut SqliteConnection,
         kind: &str,
         works: &[String],
@@ -600,8 +637,12 @@ impl HumanBroker030 {
             ));
         }
         let id = uuid();
-        sqlx::query("INSERT INTO engine_flow030_human_requests(system_id,invocation_id,request_id,kind,work_ids_json,payload_json,opened_ms,deadline_json) VALUES(?,?,?,?,?,?,?,?)")
-            .bind(&self.identity.system_start_id).bind(&self.identity.flow_invocation_id).bind(&id).bind(kind).bind(json!(works).to_string()).bind(payload_json).bind(now).bind(deadline.to_string()).execute(db).await?;
+        let inserted = sqlx::query("INSERT INTO engine_flow030_human_requests(system_id,invocation_id,request_id,kind,work_ids_json,payload_json,opened_ms,deadline_json) VALUES(?,?,?,?,?,?,?,?)")
+            .bind(&identity.system_start_id).bind(&identity.flow_invocation_id).bind(&id).bind(kind).bind(json!(works).to_string()).bind(payload_json).bind(now).bind(deadline.to_string()).execute(db).await?;
+        require(
+            inserted.rows_affected() == 1,
+            "Human request was not recorded",
+        )?;
         Ok(id)
     }
     /// The owned executor supplies an attested payload (planId/text or native
@@ -646,16 +687,16 @@ impl HumanBroker030 {
         let timeout: Option<String> = sqlx::query_scalar("SELECT answer_timeout_json FROM engine_flow030_clock_works WHERE system_id=? AND invocation_id=? AND activation_id=?")
             .bind(&self.identity.system_start_id).bind(&self.identity.flow_invocation_id).bind(work.work_id()).fetch_one(&mut *tx).await?;
         let now = self.clock.now_ms().to_string();
-        let request_id = self
-            .insert_request(
-                &mut tx,
-                kind,
-                &[work.work_id().into()],
-                payload,
-                json!({"openedAtMs":now,"timeoutMs":timeout}),
-                &now,
-            )
-            .await?;
+        let request_id = Self::insert_request(
+            &self.identity,
+            &mut tx,
+            kind,
+            &[work.work_id().into()],
+            payload,
+            json!({"openedAtMs":now,"timeoutMs":timeout}),
+            &now,
+        )
+        .await?;
         self.reserve(&mut tx, json!({"kind":"open","requestId":request_id,"requestKind":kind,"reviewer":"person","workIds":[work.work_id()]}), &now).await?;
         tx.commit().await?;
         Ok(request_id)

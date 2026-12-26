@@ -73,6 +73,24 @@ l’attente déjà consommée. Si la coupure survient avant la livraison
 suivante, la reprise vérifie la route, son auteur et l’absence d’admission
 du destinataire. Une opération au résultat incertain reste interrompue.
 
+Pour un lot avec `concurrency: 1`, le premier élément peut atteindre une
+attente pendant que le second reste en file. Après redémarrage, la fin de
+l’attente libère la place et le second élément garde son index et son
+producteur. Argentic relit les reçus privés du propriétaire précédent,
+recalcule la préparation avec les données capturées et vérifie son accord
+avec la transition enregistrée. Il ne consulte aucun fournisseur pour
+cette vérification. La même règle s’applique si la coupure survient juste
+après le réveil, avant la prise en charge du second élément.
+
+Une approbation peut être confiée au moteur juste avant la coupure, sans
+que sa demande ait été publiée. L’hôte peut encore inscrire cette demande
+lors du transfert de propriété si la remise et son horodatage sont intacts,
+si aucun enregistrement de demande ou d’admission n’existe pour ce travail
+et si l’horloge ne comporte aucune opération en suspens. Le temps écoulé
+hors ligne compte dans le délai initial de l’approbation. Une demande
+déjà inscrite conserve son identifiant. Une preuve absente ou
+contradictoire entraîne l’interruption de l’exécution.
+
 ## Vérifications reproductibles
 
 Depuis `crates/argentic-runtime`, ces tests couvrent trois périmètres.
@@ -89,11 +107,13 @@ Il associe le moteur et le journal natifs à une horloge virtuelle et à des
 exécuteurs de test. Le transport MCP simulé compte les appels et leurs
 arguments indépendamment des reçus. Son budget de 24 heures virtuelles
 permet la réception prévue au bout de cinq heures. Les limites des appels
-réels restent celles de l’hôte. Deux tests supplémentaires provoquent
-des coupures pendant la préparation de la route et après un dépassement
-de `maxVisits` traité par `onError`. Ce profil ne revendique pas les deux
-extensions facultatives `resumeCall` et `resumeSession`. Le deuxième groupe
-vérifie les refus avant démarrage. Le troisième tue et rouvre le processus
+réels restent celles de l’hôte. Des tests supplémentaires provoquent des
+coupures pendant la préparation de la route, avant la livraison d’un
+élément en file et après un dépassement de `maxVisits` traité par
+`onError`. Ce profil ne revendique pas les deux extensions facultatives
+`resumeCall` et `resumeSession`. Le deuxième groupe vérifie les refus avant
+démarrage et la reprise avant publication d’une approbation parallèle.
+Le troisième tue et rouvre le processus
 réel avec une base privée temporaire. Ses tests de conversation utilisent
 un serveur de modèle simulé sur l’interface de bouclage locale.
 

@@ -239,7 +239,7 @@ async fn approval_checkpoint(
     };
     let private: Value = serde_json::from_str(&capture.private_capture_json)?;
     // restartable_effects already proved that any remaining occurrence is
-    // a never-admitted recipient of a committed Wake. It has no history yet.
+    // a never-admitted recipient with its original preparation. It has no history yet.
     let pending = |a: &Activation030| {
         capture.versions.contract == argentic_core::AGSDL_070
             && a.physical
@@ -568,6 +568,150 @@ mod waits {
     use super::*;
     use crate::standalone::HostOptions;
     use std::collections::BTreeSet;
+
+    #[tokio::test]
+    async fn restart_finishes_only_the_unpublished_parallel_approval_at_its_original_time() {
+        use crate::persistence::{dto::EngineEntry, public030::HumanScope030};
+        use crate::standalone::HumanSubmission;
+        use std::time::Duration;
+        use tokio::time::timeout;
+
+        let document = json!({
+            "contract":"agsdl-0.7.0","id":"cross-approval","agents":{},
+            "flow":{"entry":"root","steps":{
+                "root":{"type":"approval","title":"Root","next":{"yes":["left","right"]}},
+                "left":{"type":"approval","title":"Left","timeoutMs":86400000,"next":{"yes":"gather"}},
+                "right":{"type":"wait","durationMs":100,"next":"gather"},
+                "gather":{"type":"join"}
+            }}
+        });
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        let workspace = temp.path().join("workspace");
+        let policy = temp.path().join("policy.json");
+        let source = temp.path().join("source.json");
+        let approval = br#"{"owner":{"projectId":"project","planId":"plan","branch":"standalone"},"sourceRevision":"1","permissions":"workspace","readOnly":false}"#;
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(&policy, approval).unwrap();
+        std::fs::write(&source, document.to_string()).unwrap();
+        let digest = crate::source::sha256(approval);
+        let allowed = BTreeSet::new();
+        let open = || {
+            Host::open_resuming(
+                HostOptions::new(&data, &workspace, &source, &policy, &digest),
+                &allowed,
+                Ok,
+            )
+        };
+        let host = open().await.unwrap();
+        let start = host
+            .start(
+                "start".into(),
+                Some(EngineEntry {
+                    delivery_id: "entry".into(),
+                    message_json: r#"{"prompt":"Review"}"#.into(),
+                }),
+                false,
+            )
+            .await
+            .unwrap();
+        let id = start.receipt.identity;
+        let scope = HumanScope030 {
+            system_start_id: id.system_start_id.clone(),
+            source: start.capture.source,
+        };
+        let submit = |request: crate::persistence::public030::PublicHumanRequest030,
+                      answer: &str| HumanSubmission {
+            answer_id: Some(answer.to_owned()),
+            scope: scope.clone(),
+            request_id: request.id,
+            expected_revision: request.revision,
+            answer: crate::api::HumanAnswer030::Approval {
+                choice: "yes".into(),
+                comment: "Approved".into(),
+            },
+        };
+        let root = timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(request) = host
+                    .humans(scope.clone(), None)
+                    .await
+                    .unwrap()
+                    .requests
+                    .into_iter()
+                    .next()
+                {
+                    break request;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let runtime = host.engine.flow030();
+        let gap = runtime.install_operator_test_hook("approval.admission");
+        host.submit_person(submit(root, "first")).await.unwrap();
+        timeout(Duration::from_secs(10), gap.reached())
+            .await
+            .unwrap();
+        let (effect, started, receipt): (String, String, String) = sqlx::query_as(
+            "SELECT h.effect_id,t.started_ms,h.receipt_json FROM engine_flow030_handoffs h
+             JOIN engine_flow030_handoff_clock t ON t.start_effect_id=h.effect_id
+             WHERE NOT EXISTS(SELECT 1 FROM engine_flow030_clock_works w WHERE w.start_effect_id=h.effect_id)",
+        ).fetch_one(&host.pool).await.unwrap();
+        runtime
+            .supervisors
+            .crash_operator_fixture(&id.system_start_id)
+            .await;
+        host.tasks
+            .cancel_owned(&format!("flow030:{}:{effect}", id.system_start_id))
+            .await
+            .unwrap();
+        host.pool.close().await;
+        drop(host);
+
+        let after = open().await.unwrap();
+        let page = after.humans(scope.clone(), None).await.unwrap();
+        assert_eq!(page.total, "2", "{page:?}");
+        let mut open_requests = page.requests.into_iter().filter(|e| e.status == "open");
+        let left = open_requests.next().unwrap();
+        assert!(open_requests.next().is_none());
+        let recorded: (String, String, String) = sqlx::query_as(
+            "SELECT h.receipt_json,w.admitted_ms,r.opened_ms FROM engine_flow030_clock_works w
+             JOIN engine_flow030_handoffs h ON h.effect_id=w.start_effect_id
+             JOIN engine_flow030_human_requests r ON r.work_ids_json=json_array(w.activation_id)
+             WHERE w.start_effect_id=? AND r.request_id=?",
+        )
+        .bind(&effect)
+        .bind(&left.id)
+        .fetch_one(&after.pool)
+        .await
+        .unwrap();
+        assert_eq!(recorded, (receipt, started.clone(), started));
+        after.submit_person(submit(left, "second")).await.unwrap();
+        timeout(
+            Duration::from_secs(10),
+            after.engine.flow030().supervisors.wait(&id.system_start_id),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let verdict: String =
+            sqlx::query_scalar("SELECT state_json ->> '$.verdict' FROM engine_flow030_runs")
+                .fetch_one(&after.pool)
+                .await
+                .unwrap();
+        assert_eq!(verdict, "succeeded");
+        after.shutdown(&[]).await.unwrap();
+        after.close().await.unwrap();
+        let replay = crate::persistence::replay_verify030::verify_path030(
+            &data.join("engine.sqlite"),
+            &id.system_start_id,
+            &id.flow_invocation_id,
+        )
+        .await;
+        assert!(replay.ok, "{replay:?}");
+    }
 
     #[tokio::test]
     async fn unsupported_graph_and_unrepresentable_wait_refuse_before_start() {

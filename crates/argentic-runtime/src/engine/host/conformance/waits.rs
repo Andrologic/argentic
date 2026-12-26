@@ -564,3 +564,95 @@ fn handled_visit_limit_crosses_a_second_wait_and_an_offline_interval() {
         f.pool.close().await;
     });
 }
+
+#[test]
+fn queued_fanout_member_retains_its_original_preparation_across_two_restarts() {
+    run(|| async {
+        let document = scenarios::WAIT_DOCUMENTS
+            .iter()
+            .find(|(file, _)| *file == "fanout-bounded.json")
+            .unwrap()
+            .1;
+        let mut f = Fixture::new(&format!(
+            r#"{{"document":{document},"entry":{{}},"timeline":[]}}"#
+        ))
+        .await;
+        let waiting = segment(
+            &f,
+            "fanout-restart",
+            vec![
+                timeline_event(json!({"work":"start","returns":{"results":{"items":["A","B"]}}})),
+                timeline_event(json!({"work":"review","item":0,"returns":{"text":"first"}})),
+                TimelineEvent030::HostRestart("resume".into()),
+            ],
+            "",
+        )
+        .await;
+        assert_eq!(waiting.state.waits.len(), 1);
+        let receipt = &waiting.state.batches[0].items[1].occurrence;
+        let original: (String, String, String) = sqlx::query_as(
+            "SELECT owner_epoch,generation,result_json FROM engine_flow030_preparations WHERE native_receipt_id=?",
+        ).bind(&receipt.native_receipt_id).fetch_one(&f.pool).await.unwrap();
+        resume(&mut f, &waiting).await;
+        assert!(
+            flow::wait::wake_due(&f.host, &f.pool, &f.owner, &f.identity)
+                .await
+                .unwrap()
+        );
+        let next = flow::inspect_run(f.host.flow030(), &f.host, &f.pool, &f.owner)
+            .await
+            .unwrap();
+        let pending = next
+            .flow
+            .state
+            .activations
+            .iter()
+            .find(|a| a.physical)
+            .unwrap();
+        assert_eq!(pending.occurrence.as_ref(), Some(receipt));
+        assert_eq!(pending.item_json.as_deref(), Some("\"B\""));
+
+        // A crash after Wake and before the next physical claim still
+        // requires the original producer, even when the item index is valid.
+        let mut connection = f.pool.acquire().await.unwrap();
+        let mut other = pending.producer.clone().unwrap();
+        other.activation_id.push_str("different");
+        let unauthorized = flow::route_preparation::check_persisted_occurrence(
+            &mut connection,
+            &f.identity,
+            receipt,
+            &Some(other),
+            &f.owner.owner_epoch,
+            &next.generation,
+        )
+        .await;
+        assert!(matches!(
+            unauthorized,
+            Err(crate::persistence::flow_store030::StoreError030::Authority)
+        ));
+        drop(connection);
+        resume(&mut f, &next.flow).await;
+        let done = segment(
+            &f,
+            "fanout-restart",
+            vec![
+                timeline_event(json!({"work":"review","item":1,"returns":{"text":"second"}})),
+                timeline_event(json!({"elapse":10})),
+            ],
+            "",
+        )
+        .await;
+        assert_eq!(done.state.verdict.as_deref(), Some("succeeded"));
+        let observed = projection::project(&f, &done).await;
+        assert_eq!(observed["starts"], json!({"start":1,"review":2,"delay":2}));
+        assert_eq!(
+            observed["joins"][0]["branches"]["review"],
+            json!([{"item":"A","text":"first","results":{}},{"item":"B","text":"second","results":{}}])
+        );
+        let retained: (String, String, String) = sqlx::query_as(
+            "SELECT owner_epoch,generation,result_json FROM engine_flow030_preparations WHERE native_receipt_id=?",
+        ).bind(&receipt.native_receipt_id).fetch_one(&f.pool).await.unwrap();
+        assert_eq!(retained, original);
+        f.pool.close().await;
+    });
+}

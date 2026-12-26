@@ -73,6 +73,105 @@ impl HumanBroker030 {
         .await
     }
 
+    /// Exclusive restart only. The caller has authenticated the settled,
+    /// IO-free approval handoff against the captured plan and active visit.
+    /// A gap before the native clock transaction is recoverable only when
+    /// no request, clock admission or ticket exists for this work.
+    pub(crate) async fn reserve_recovered_approval_tx(
+        db: &mut SqliteConnection,
+        effect: &crate::persistence::flow030::FlowEffect030,
+        step: &crate::persistence::flow030::Step030,
+        writer: (&str, &str),
+        now: u64,
+    ) -> Result<bool> {
+        use crate::persistence::flow030::FlowEffectKind030;
+        let FlowEffectKind030::Start {
+            work,
+            step: Some(address),
+            agent: None,
+            ..
+        } = &effect.kind
+        else {
+            return Ok(false);
+        };
+        if step.r#type != "approval"
+            || step.address != *address
+            || work.agent_instance_id.is_some()
+            || work.start_effect_id != effect.id
+        {
+            return Ok(false);
+        }
+        let id = &effect.identity;
+        let row = sqlx::query(
+            "SELECT c.*,h.started_ms FROM engine_flow030_clock c
+             JOIN engine_flow030_handoff_clock h USING(system_id,invocation_id)
+             JOIN engine_flow030_owners a ON a.system_id=h.system_id AND a.invocation_id=h.invocation_id
+               AND a.owner_epoch=h.owner_epoch AND a.generation=h.generation AND a.status='live'
+             WHERE c.system_id=?1 AND c.invocation_id=?2 AND h.start_effect_id=?3
+               AND h.owner_epoch=?4 AND h.generation=?5
+               AND NOT EXISTS(SELECT 1 FROM engine_flow030_clock_works
+                 WHERE system_id=?1 AND invocation_id=?2 AND (activation_id=?6 OR start_effect_id=?3))
+               AND NOT EXISTS(SELECT 1 FROM engine_flow030_work_admissions
+                 WHERE system_id=?1 AND invocation_id=?2 AND (activation_id=?6 OR start_effect_id=?3))
+               AND NOT EXISTS(SELECT 1 FROM engine_flow030_clock_controls
+                 WHERE system_id=?1 AND invocation_id=?2 AND activation_id=?6)
+               AND NOT EXISTS(SELECT 1 FROM engine_flow030_human_requests r,json_each(r.work_ids_json) w
+                 WHERE r.system_id=?1 AND r.invocation_id=?2 AND w.value=?6)
+               AND NOT EXISTS(SELECT 1 FROM engine_flow030_clock_events
+                 WHERE system_id=?1 AND invocation_id=?2 AND (output_json IS NULL
+                   OR json_extract(ticket_json ->> '$.eventJson','$.event.workId')=?6))",
+        )
+        .bind(&id.system_start_id)
+        .bind(&id.flow_invocation_id)
+        .bind(&work.start_effect_id)
+        .bind(writer.0)
+        .bind(writer.1)
+        .bind(&work.activation_id)
+        .fetch_optional(&mut *db)
+        .await?;
+        let Some(row) = row else { return Ok(false) };
+        let started: &str = row.try_get("started_ms")?;
+        let journal = (row.try_get("owner_epoch")?, row.try_get("generation")?);
+        if validation::ms(started)? > now
+            || (journal != writer
+                && !crate::engine::flow::recovery::previous_owner(
+                    db,
+                    id,
+                    journal.0,
+                    Some(journal.1),
+                )
+                .await?)
+        {
+            return Ok(false);
+        }
+        let owner = |epoch: &str| EngineOwner {
+            system_start_id: id.system_start_id.clone(),
+            owner_epoch: epoch.into(),
+        };
+        let owned = super::OwnedHumanWork030 {
+            identity: id.clone(),
+            owner: owner(writer.0),
+            generation: writer.1.into(),
+            reference: work.clone(),
+            kind: "approval".into(),
+            provider_attempt_id: None,
+        };
+        let declaration = argentic_core::durable_json::value(&step.declaration_json)?;
+        let answer_timeout = declaration.get("answerTimeoutMs").map(Value::to_string);
+        let event = Self::insert_clock_admission(
+            db,
+            &owned,
+            effect,
+            &declaration,
+            started,
+            step.timeout_ms_json.as_deref(),
+            answer_timeout.as_deref(),
+        )
+        .await?;
+        Self::reserve_ticket(db, id, &owner(journal.0), &row, event, &now.to_string()).await?;
+        Ok(true)
+    }
+
     async fn reserve_ticket(
         db: &mut SqliteConnection,
         identity: &FlowIdentity030,

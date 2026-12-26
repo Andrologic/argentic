@@ -170,7 +170,15 @@ pub(crate) async fn adopt<T>(
     }
     let (approvals, call_route) = match profile {
         Profile::Standalone(limit) => {
-            let Some(approvals) = restartable_effects(&mut tx, &state, &plan, &epoch).await? else {
+            let Some(approvals) = restartable_effects(
+                &mut tx,
+                &state,
+                &plan,
+                &epoch,
+                host.flow030().humans.clock().now_ms(),
+            )
+            .await?
+            else {
                 return Ok(None);
             };
             if limit.is_some_and(|limit| approvals.len() > limit.get() as usize) {
@@ -288,6 +296,7 @@ async fn restartable_effects(
     state: &FlowState030,
     plan: &FlowPlan030,
     epoch: &str,
+    now: u64,
 ) -> Result<Option<BTreeMap<String, String>>> {
     let id = &state.identity;
     let rows = sqlx::query(
@@ -397,10 +406,11 @@ async fn restartable_effects(
                 };
                 if plan.versions.contract != argentic_core::AGSDL_070
                     || activation.occurrence.as_ref() != Some(occurrence)
-                    || !super::wait::emitted_by_wake(
+                    || !super::route_preparation::retained_occurrence(
                         db,
                         &preparation.reference,
                         &preparation.producer,
+                        occurrence,
                     )
                     .await
                     .map_err(super::store_error)?
@@ -411,6 +421,8 @@ async fn restartable_effects(
                     "SELECT EXISTS(SELECT 1 FROM engine_flow030_work_admissions
                      WHERE system_id=?1 AND invocation_id=?2 AND start_effect_id=?3)
                      OR EXISTS(SELECT 1 FROM engine_flow030_clock_works
+                     WHERE system_id=?1 AND invocation_id=?2 AND start_effect_id=?3)
+                     OR EXISTS(SELECT 1 FROM engine_flow030_handoff_clock
                      WHERE system_id=?1 AND invocation_id=?2 AND start_effect_id=?3)",
                 )
                 .bind(&id.system_start_id)
@@ -426,13 +438,17 @@ async fn restartable_effects(
         }
         // The reducer tracks approval waiters as physical for Stop. The native
         // approval executor registers only a cancellable, IO-free future.
+        let Some(declaration) = plan
+            .steps
+            .iter()
+            .find(|entry| Some(&entry.address) == step.as_ref() && entry.r#type == "approval")
+        else {
+            return Ok(None);
+        };
         if status != "settled"
             || agent.is_some()
             || work.agent_instance_id.is_some()
-            || !plan
-                .steps
-                .iter()
-                .any(|entry| Some(&entry.address) == step.as_ref() && entry.r#type == "approval")
+            || row.try_get::<bool, _>("call_reserved")?
         {
             return Ok(None);
         }
@@ -466,7 +482,24 @@ async fn restartable_effects(
         .bind(&work.activation_id).bind(effect_id).bind(effect_epoch).bind(generation)
         .fetch_one(&mut *db).await?;
         if request_count != 1 {
-            return Ok(None);
+            // The native approval task is inert. A crash can land after
+            // handoff but before the clock transaction publishes the request.
+            // Keep the original deadline and commit the missing reservation
+            // atomically with adoption. Never reissue the Start.
+            if request_count != 0
+                || plan.versions.contract != argentic_core::AGSDL_070
+                || !plan.steps.iter().any(|entry| entry.r#type == "wait")
+                || !crate::engine::human::HumanBroker030::reserve_recovered_approval_tx(
+                    db,
+                    &effect,
+                    declaration,
+                    (effect_epoch, generation),
+                    now,
+                )
+                .await?
+            {
+                return Ok(None);
+            }
         }
         approvals.insert(work.activation_id.clone(), effect_id.to_owned());
     }
