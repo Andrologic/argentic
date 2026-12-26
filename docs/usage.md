@@ -26,11 +26,40 @@ changement de révision. Après un événement `usage` de `changes` ou de
 |---|---|
 | `totals` | Toutes les activations d’agents admises, même si les mesures manquent. |
 | `byHarness`, `byAgent`, `byModel` | Trois ventilations du même total. Chaque clé provient du plan capturé au démarrage. |
-| `activations` | Les 100 premières admissions dans l’ordre lexicographique des identifiants d’activation, avec l’agent, le harnais, le modèle, le statut et les mesures. |
-| `detailsTruncated` | Vaut `true` lorsque des admissions supplémentaires contribuent aux totaux. |
+| `activations` | Jusqu’à 100 admissions par page dans l’ordre lexicographique des identifiants d’activation, avec l’agent, le harnais, le modèle, le statut et les mesures. |
+| `detailsTruncated` | Vaut `true` tant qu’il reste des détails à lire après cette page. |
+| `nextPage` | Curseur à transmettre tel quel dans le champ `continuation` de la commande `usage` suivante. Ce champ est absent sur la dernière page. |
+
+## Lire toutes les admissions
+
+Avec 101 admissions, le premier rapport contient 100 détails et un curseur.
+Renvoyez la même commande `usage` avec `continuation` à côté de `query`
+pour lire le dernier détail. Chaque page contient les mêmes totaux pour
+les 101 admissions. **Concaténez uniquement les listes `activations`.**
+
+En Rust, la méthode `Host::usage` renvoie la première page. Pour recueillir
+tous les détails, réutilisez le curseur de chaque réponse.
+
+```rust
+let mut page = host.usage(&query).await?;
+let mut details = page.activations;
+while let Some(next) = page.next_page {
+    page = host.usage_page(&query, Some(&next)).await?;
+    details.extend(page.activations);
+}
+```
+
+Le curseur lie la position à l’exécution, à la source, à l’instantané de
+démarrage, à la révision du workflow et aux mesures de toutes les admissions.
+Il reste valable après réouverture si ces données sont inchangées.
+En cas de nouvelle admission ou de mesure tardive, l’hôte renvoie
+`CONFLICT` sur `continuation`. Abandonnez les pages déjà lues et repartez
+de la première, sans curseur. Pour un workflow très actif, attendez que
+ses compteurs se stabilisent avant de parcourir toutes les pages.
 
 La limite des détails correspond à la taille d’une page de projection.
-Les lignes du journal sont lues en flux. Les approbations humaines et les
+Chaque page relit en flux le journal complet pour vérifier le curseur et
+calculer les totaux. Les approbations humaines et les
 travaux encore en file n’ont pas d’admission d’agent. Les demandes de
 résumé, de revue ou de délégation internes à un harnais sont rattachées au
 modèle de l’activation qui les a déclenchées. Le journal ne permet pas

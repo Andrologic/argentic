@@ -5,6 +5,7 @@ use futures::TryStreamExt;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{value::RawValue, Value};
+use sha2::{Digest, Sha256};
 use sqlx::Row;
 use std::collections::BTreeMap;
 
@@ -69,10 +70,26 @@ pub struct UsageReport {
     pub by_agent: BTreeMap<String, UsageTotals>,
     /// Totals keyed by the model assigned to each activation at Start.
     pub by_model: BTreeMap<String, UsageTotals>,
-    /// First 100 admissions in ascending activation ID order.
+    /// Up to 100 admissions in ascending activation ID order.
     pub activations: Vec<ActivationUsage>,
-    /// Further admissions were included only in the totals.
+    /// Further admissions contribute to the totals beyond this page.
     pub details_truncated: bool,
+    /// Pass this value unchanged to `Host::usage_page` for the next details.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_page: Option<UsageContinuation>,
+}
+
+/// A position in one run's complete usage report. Restart at page one on
+/// `CONFLICT`, including when telemetry advanced without a flow transition.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UsageContinuation {
+    /// Captured run, source and snapshot.
+    pub scope: api::RuntimeProjectionScope030,
+    /// Opaque fingerprint of the ordered details, flow revision and position.
+    pub cursor: String,
+    /// Number of admissions already returned.
+    pub offset: u32,
 }
 
 /// Totals for one group, including disjoint counts of degraded activations.
@@ -555,16 +572,22 @@ impl<'a> Admission<'a> {
 }
 
 #[derive(Default)]
-struct Report {
+struct Report<'a> {
     all: Group,
     harness: BTreeMap<String, Group>,
     agent: BTreeMap<String, Group>,
     model: BTreeMap<String, Group>,
     details: Vec<ActivationUsage>,
+    continuation: Option<&'a UsageContinuation>,
+    snapshot: Sha256,
 }
 
-impl Report {
-    fn include(&mut self, admission: Admission<'_>) {
+impl Report<'_> {
+    fn offset(&self) -> u32 {
+        self.continuation.map_or(0, |next| next.offset)
+    }
+
+    fn include(&mut self, admission: Admission<'_>) -> Result<()> {
         let agent = admission.agent;
         let (status, metrics) = admission.journal.finish(agent.harness == "argentic");
         self.all.observe(status, &metrics);
@@ -577,34 +600,80 @@ impl Report {
                 .or_default()
                 .observe(status, &metrics);
         }
-        if self.details.len() < DETAIL_LIMIT {
-            self.details.push(ActivationUsage {
-                activation_id: admission.id,
-                agent: agent.agent_name.clone(),
-                harness: agent.harness.clone(),
-                model: agent.model_name.clone(),
-                status,
-                metrics: metrics.publish(),
-            });
+        let detail = ActivationUsage {
+            activation_id: admission.id,
+            agent: agent.agent_name.clone(),
+            harness: agent.harness.clone(),
+            model: agent.model_name.clone(),
+            status,
+            metrics: metrics.publish(),
+        };
+        // Telemetry can change independently of the flow revision. Bind the
+        // cursor to the ordered public rows, including those outside the page.
+        // Hashing just the totals would miss redistribution between agents.
+        serde_json::to_writer(&mut self.snapshot, &detail)?;
+        if self.all.activations > u64::from(self.offset()) && self.details.len() < DETAIL_LIMIT {
+            self.details.push(detail);
         }
+        Ok(())
     }
 
-    fn publish(self, scope: api::RuntimeProjectionScope030, revision: String) -> UsageReport {
+    fn publish(
+        mut self,
+        scope: api::RuntimeProjectionScope030,
+        revision: String,
+    ) -> Result<UsageReport> {
+        serde_json::to_writer(&mut self.snapshot, &(&scope, &revision))?;
+        let cursor = |offset: u32| {
+            let hash = self
+                .snapshot
+                .clone()
+                .chain_update(offset.to_be_bytes())
+                .finalize();
+            format!("{hash:x}")
+        };
+        if let Some(next) = self.continuation {
+            if next.scope != scope
+                || next.offset == 0
+                || !next.offset.is_multiple_of(DETAIL_LIMIT as u32)
+                || u64::from(next.offset) >= self.all.activations
+                || next.cursor != cursor(next.offset)
+            {
+                return Err(failure(
+                    "CONFLICT",
+                    "continuation",
+                    "Usage snapshot or position changed",
+                ));
+            }
+        }
+        let end = u64::from(self.offset()) + self.details.len() as u64;
+        let next_page = if end < self.all.activations {
+            let offset = u32::try_from(end)
+                .map_err(|_| failure("INPUT_LIMIT", "continuation", "Usage report is too large"))?;
+            Some(UsageContinuation {
+                scope: scope.clone(),
+                cursor: cursor(offset),
+                offset,
+            })
+        } else {
+            None
+        };
         let groups = |map: BTreeMap<String, Group>| {
             map.into_iter()
                 .map(|(key, group)| (key, group.publish()))
                 .collect()
         };
-        UsageReport {
+        Ok(UsageReport {
             scope,
             revision,
-            details_truncated: self.all.activations > DETAIL_LIMIT as u64,
+            details_truncated: next_page.is_some(),
+            next_page,
             totals: self.all.publish(),
             by_harness: groups(self.harness),
             by_agent: groups(self.agent),
             by_model: groups(self.model),
             activations: self.details,
-        }
+        })
     }
 }
 
@@ -612,6 +681,17 @@ impl Host {
     /// Read one consistent snapshot of retained usage, also after restart.
     /// No provider is contacted. This does not start, resume or settle work.
     pub async fn usage(&self, query: &api::RuntimeProjectionQuery030) -> Result<UsageReport> {
+        self.usage_page(query, None).await
+    }
+
+    /// Read up to 100 admission details and the full totals. Pass the last
+    /// response's `next_page` unchanged. On `CONFLICT`, discard previous pages
+    /// and restart with `None` to avoid mixing different snapshots.
+    pub async fn usage_page(
+        &self,
+        query: &api::RuntimeProjectionQuery030,
+        continuation: Option<&UsageContinuation>,
+    ) -> Result<UsageReport> {
         let mut tx = self.pool.begin().await?;
         let page =
             crate::engine::projection::read_on(&self.engine, &mut tx, query.clone(), None).await?;
@@ -639,12 +719,17 @@ impl Host {
 
         // The journal is optional. Stream by the admission and journal keys,
         // keeping only the current activation, fixed-size details and groups.
-        // Normal entries are under 1 KiB. Bound unexpected payloads before
-        // bringing them into the host and report them as inconsistent.
+        // The native handoff contains the admitted work identity and bounded
+        // envelope metadata. Never decode a receipt larger than a complete
+        // work transition. Journal entries normally fit in 1 KiB and attempt
+        // IDs are UUIDs. An oversized ID cannot match a nonempty native ID.
         let mut rows = sqlx::query(
             "SELECT a.activation_id,a.start_effect_id,a.capture_sha256,
-                    o.settlement_json AS receipt_json,
-                    u.attempt_id,u.sequence,
+                    CASE WHEN length(CAST(o.settlement_json AS BLOB)) <= ?3
+                         THEN o.settlement_json END AS receipt_json,
+                    CASE WHEN length(CAST(u.attempt_id AS BLOB)) > 512
+                         THEN '' ELSE u.attempt_id END AS attempt_id,
+                    u.sequence,
                     CASE WHEN length(CAST(u.entry_json AS BLOB)) <= 65536
                          THEN u.entry_json END AS entry_json
              FROM engine_flow030_work_admissions a
@@ -660,19 +745,23 @@ impl Host {
               AND o.effect_json ->> '$.kind.work.activationId'=a.activation_id
               AND o.effect_json ->> '$.kind.agent'=h.receipt_json ->> '$.workAttempt.agent'
              LEFT JOIN engine_argentic_usage u USING(system_id,invocation_id,activation_id)
-             WHERE a.system_id=? AND a.invocation_id=?
+             WHERE a.system_id=?1 AND a.invocation_id=?2
              ORDER BY a.activation_id,u.attempt_id,u.sequence",
         )
         .bind(&page.scope.system_start_id)
         .bind(&page.flow_invocation_id)
+        .bind(argentic_core::MAX_WORK_TRANSITION_BYTES as i64)
         .fetch(&mut *tx);
-        let mut report = Report::default();
+        let mut report = Report {
+            continuation,
+            ..Default::default()
+        };
         let mut current: Option<Admission<'_>> = None;
         while let Some(row) = rows.try_next().await? {
             let id: &str = row.try_get("activation_id")?;
             if current.as_ref().is_none_or(|a| a.id != id) {
                 if let Some(admission) = current.take() {
-                    report.include(admission);
+                    report.include(admission)?;
                 }
                 current = Some(Admission::start(&row, &identity, &capture_digest, &agents)?);
             }
@@ -682,9 +771,9 @@ impl Host {
         }
         drop(rows);
         if let Some(admission) = current {
-            report.include(admission);
+            report.include(admission)?;
         }
         tx.commit().await?;
-        Ok(report.publish(page.scope, page.revision))
+        report.publish(page.scope, page.revision)
     }
 }

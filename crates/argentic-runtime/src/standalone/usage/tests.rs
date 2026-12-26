@@ -246,9 +246,11 @@ fn external_interruption_retains_elapsed_time_and_distinguishes_zero_from_unknow
     verify(m.elapsed_ms, Some("75"), Complete);
 }
 
-#[test]
-fn detail_cap_does_not_limit_exact_totals_or_groups() {
-    let mut report = Report::default();
+fn detail_page(count: usize, continuation: Option<&UsageContinuation>) -> Result<UsageReport> {
+    let mut report = Report {
+        continuation,
+        ..Default::default()
+    };
     let mut row = external();
     row["usage"]["inputTokens"] = json!(u64::MAX);
     let agent = Agent {
@@ -261,18 +263,18 @@ fn detail_cap_does_not_limit_exact_totals_or_groups() {
         harness: "claude-code".into(),
         model_name: "m".into(),
     };
-    for index in 0..=DETAIL_LIMIT {
+    for index in 0..count {
         let agent = if index == DETAIL_LIMIT { &last } else { &agent };
         let mut journal = Journal::default();
         journal.record(&agent.harness, 0, &row.to_string());
         report.include(Admission {
-            id: index.to_string(),
+            id: format!("{index:03}"),
             agent,
             attempt: "private".into(),
             journal,
-        });
+        })?;
     }
-    let report = report.publish(
+    report.publish(
         serde_json::from_value(json!({
             "systemStartId":"run", "snapshotId":"s",
             "source":{"owner":{"projectId":"p","planId":"f","branch":"b"},
@@ -280,16 +282,70 @@ fn detail_cap_does_not_limit_exact_totals_or_groups() {
         }))
         .unwrap(),
         "1".into(),
-    );
+    )
+}
+
+#[test]
+fn detail_cap_does_not_limit_exact_totals_or_groups() {
+    let full = detail_page(100, None).unwrap();
+    assert_eq!(full.activations.len(), 100);
+    assert!(!full.details_truncated);
+    assert!(full.next_page.is_none());
+    let report = detail_page(101, None).unwrap();
     assert_eq!(report.activations.len(), DETAIL_LIMIT);
     assert!(report.details_truncated);
     assert_eq!(report.by_agent["b"].activations, "1");
     assert_eq!(report.by_harness["opencode"].activations, "100");
     assert_eq!(report.by_model["m"], report.totals);
     assert_eq!(report.totals.activations, "101");
-    let json = serde_json::to_value(report).unwrap();
+    let json = serde_json::to_value(&report).unwrap();
+    assert!(!json.to_string().contains("private"));
+    let next: UsageContinuation = serde_json::from_value(json["nextPage"].clone()).unwrap();
+    let last = detail_page(101, Some(&next)).unwrap();
+    assert_eq!(last.totals, report.totals);
+    assert_eq!(last.activations[0].agent, "b");
     assert_eq!(
         json["totals"]["metrics"]["inputTokens"]["value"],
         (u128::from(u64::MAX) * 101).to_string()
     );
+}
+
+#[test]
+fn continuation_is_bound_to_all_admissions_scope_and_exact_position() {
+    let first = detail_page(201, None).unwrap();
+    let next = first.next_page.clone().unwrap();
+    let second = detail_page(201, Some(&next)).unwrap();
+    let third = detail_page(201, second.next_page.as_ref()).unwrap();
+    assert!(second.details_truncated);
+    assert!(third.next_page.is_none());
+    assert_eq!(first.totals, third.totals);
+    assert!(first
+        .activations
+        .iter()
+        .chain(&second.activations)
+        .chain(&third.activations)
+        .map(|a| a.activation_id.as_str())
+        .eq((0..201).map(|i| format!("{i:03}"))));
+
+    // The full first page is unchanged by a new admission at the end.
+    assert_eq!(detail_page(202, Some(&next)).unwrap_err().code, "CONFLICT");
+    for offset in [0, 1, 200, u32::MAX] {
+        let changed = UsageContinuation {
+            offset,
+            ..next.clone()
+        };
+        assert_eq!(
+            detail_page(201, Some(&changed)).unwrap_err().code,
+            "CONFLICT"
+        );
+    }
+    let mut foreign = next.clone();
+    foreign.scope.snapshot_id.push('x');
+    assert_eq!(
+        detail_page(201, Some(&foreign)).unwrap_err().code,
+        "CONFLICT"
+    );
+    let mut stale = next;
+    stale.cursor.clear();
+    assert_eq!(detail_page(201, Some(&stale)).unwrap_err().code, "CONFLICT");
 }
