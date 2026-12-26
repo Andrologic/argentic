@@ -720,7 +720,7 @@ mod waits {
         flow030::FlowIdentity030,
         public030::{HumanScope030, PublicHumanRequest030},
     };
-    use crate::standalone::{HostOptions, HumanSubmission, ReplayStatus};
+    use crate::standalone::{HostOptions, HumanSubmission, ReplayArea, ReplayStatus};
     use std::{collections::BTreeSet, time::Duration};
     use tokio::time::timeout;
 
@@ -742,7 +742,20 @@ mod waits {
     #[tokio::test]
     async fn paused_approval_settles_only_an_exact_pending_clock_ack() {
         for damaged in [false, true] {
-            crash_before_clock_ack(damaged).await;
+            crash_before_clock_ack(Review::Parallel, damaged).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn fenced_terminal_approval_verifies_the_exact_ack_without_finishing_it() {
+        for (contract, expires) in [
+            ("agsdl-0.7.0", false),
+            ("agsdl-0.7.0", true),
+            ("agsdl-0.5.0", false),
+        ] {
+            for damaged in [false, true] {
+                crash_before_clock_ack(Review::Terminal { contract, expires }, damaged).await;
+            }
         }
     }
 
@@ -803,13 +816,18 @@ mod waits {
         }
     }
 
-    async fn review() -> (tempfile::TempDir, Host, FlowIdentity030, HumanSubmission) {
-        let (temp, host, id, answer, _) = review_with_deadline(false).await;
-        (temp, host, id, answer)
+    #[derive(Clone, Copy)]
+    enum Review {
+        Parallel,
+        Expiring,
+        Terminal {
+            contract: &'static str,
+            expires: bool,
+        },
     }
 
-    async fn review_with_deadline(
-        expires: bool,
+    async fn review(
+        kind: Review,
     ) -> (
         tempfile::TempDir,
         Host,
@@ -826,7 +844,19 @@ mod waits {
                 "gather":{"type":"join"}
             }}
         });
-        if expires {
+        let expires = matches!(
+            kind,
+            Review::Expiring | Review::Terminal { expires: true, .. }
+        );
+        if let Review::Terminal { contract, .. } = kind {
+            document["contract"] = json!(contract);
+            document["flow"]["steps"] = json!({
+                "root":{"type":"approval","title":"Root","next":{"yes":[]}}
+            });
+            if expires {
+                document["flow"]["steps"]["root"]["timeoutMs"] = json!(480);
+            }
+        } else if expires {
             document["flow"]["steps"] = json!({
                 "root":{"type":"approval","title":"Root","timeoutMs":480,"next":{"yes":"left"},"onError":"delay"},
                 "delay":{"type":"wait","durationMs":100,"next":"left"},
@@ -879,20 +909,33 @@ mod waits {
         (temp, host, id, submit(&scope, root, "first"), clock)
     }
 
-    async fn crash_before_clock_ack(damaged: bool) {
-        let (temp, host, id, answer) = review().await;
+    async fn crash_before_clock_ack(kind: Review, damaged: bool) {
+        let (temp, host, id, answer, clock) = review(kind).await;
+        let terminal = matches!(kind, Review::Terminal { .. });
+        let verdict = if clock.is_some() {
+            "failed"
+        } else {
+            "succeeded"
+        };
         let runtime = host.engine.flow030();
         let query = RuntimeProjectionQuery030 {
             system_start_id: id.system_start_id.clone(),
             source: answer.scope.source.clone(),
             snapshot_id: None,
         };
-        host.control_run(operator(&id, &answer.scope, OperatorAction::PauseRun))
-            .await
-            .unwrap();
-        let gap = runtime.install_nth_operator_test_hook("clock.reserved", 2);
+        if !terminal {
+            host.control_run(operator(&id, &answer.scope, OperatorAction::PauseRun))
+                .await
+                .unwrap();
+        }
+        let gap = runtime.install_operator_test_hook("approval.acknowledged");
         let request = answer.request_id.clone();
-        host.submit_person(answer).await.unwrap();
+        if let Some(clock) = clock {
+            clock.advance_to(480).unwrap();
+            runtime.supervisors.wake(&id.system_start_id);
+        } else {
+            host.submit_person(answer).await.unwrap();
+        }
         timeout(Duration::from_secs(10), gap.reached())
             .await
             .unwrap();
@@ -943,13 +986,33 @@ mod waits {
         host.pool.close().await;
         drop(host);
         let after = open_review(&temp).await;
-        assert_eq!(after.runs().await.unwrap()[0].interrupted, damaged);
+        assert_eq!(
+            after.runs().await.unwrap()[0].interrupted,
+            !terminal && damaged
+        );
         let owners: i64 = sqlx::query_scalar("SELECT count(*) FROM engine_flow030_previous_owners")
             .fetch_one(&after.pool)
             .await
             .unwrap();
-        assert_eq!(owners, i64::from(!damaged));
-        if !damaged {
+        assert_eq!(owners, i64::from(!terminal && !damaged));
+        if terminal {
+            let report = after.verify(&query).await.unwrap();
+            assert_eq!(report.verdict.as_deref(), Some(verdict));
+            if damaged {
+                assert_eq!(report.status, ReplayStatus::Diverged);
+                assert_eq!(report.difference, Some(ReplayArea::Human));
+            } else {
+                assert_eq!(report.status, ReplayStatus::Consistent);
+            }
+            assert_eq!(after.verify(&query).await.unwrap(), report);
+            let undecided: String = sqlx::query_scalar(
+                "SELECT ticket_json FROM engine_flow030_clock_events WHERE output_json IS NULL",
+            )
+            .fetch_one(&after.pool)
+            .await
+            .unwrap();
+            assert_eq!(undecided, serde_json::to_string(&ticket).unwrap());
+        } else if !damaged {
             let committed: bool = sqlx::query_scalar(
                 "SELECT output_json IS NOT NULL FROM engine_flow030_clock_events WHERE ticket_json=?",
             )
@@ -976,13 +1039,18 @@ mod waits {
 
     async fn crash_after_resume(expires: bool) {
         for (attested, damaged) in [(false, false), (true, false), (true, true)] {
-            let (temp, host, id, answer, clock) = review_with_deadline(expires).await;
+            let (temp, host, id, answer, clock) = review(if expires {
+                Review::Expiring
+            } else {
+                Review::Parallel
+            })
+            .await;
             let scope = answer.scope.clone();
             host.control_run(operator(&id, &scope, OperatorAction::PauseRun))
                 .await
                 .unwrap();
             let runtime = host.engine.flow030();
-            let ack = runtime.install_nth_operator_test_hook("clock.reserved", 2);
+            let ack = runtime.install_operator_test_hook("approval.acknowledged");
             if let Some(clock) = clock {
                 clock.advance_to(480).unwrap();
                 runtime.supervisors.wake(&id.system_start_id);
@@ -1135,7 +1203,7 @@ mod waits {
     }
 
     async fn approval_crash(point: &'static str, damaged: bool) {
-        let (temp, host, id, answer) = review().await;
+        let (temp, host, id, answer, _) = review(Review::Parallel).await;
         let scope = answer.scope.clone();
         let runtime = host.engine.flow030();
         let gap = runtime.install_operator_test_hook(point);

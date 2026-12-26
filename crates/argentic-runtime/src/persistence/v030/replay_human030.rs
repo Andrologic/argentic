@@ -83,6 +83,47 @@ fn compact_output(
     )?)
 }
 
+// A terminal run has no supervisor to finish a reserved clock calculation.
+// Only its final, physically joined approval can explain an unfinished ack.
+// The request, resolution, answer and work snapshots are verified below.
+fn terminal_approval_ack(state: &FlowState030, request: &Request) -> Result<()> {
+    let id = format!("human:{}:terminal", request.id);
+    let record = state.events.get(&id).ok_or("Missing terminal approval")?;
+    let ReadEvent(event) = serde_json::from_str(&record.event_json)?;
+    let FlowEventKind030::WorkResult {
+        work,
+        physical: Some(proof),
+        ..
+    } = event.kind
+    else {
+        return Err("Missing terminal approval proof".into());
+    };
+    require(
+        request.kind == "approval"
+            && request.acknowledged
+            && request.works.as_slice() == [work.activation_id.as_str()]
+            && state.last_event_id.as_ref() == Some(&id)
+            && record.receipt.revision == state.revision
+            && record.receipt.event_id == id
+            && event.event_id == id
+            && event.identity == state.identity
+            && proof.native_receipt_id == request.id
+            && proof.descendants_joined
+            && work.agent_instance_id.is_none()
+            && state.activations.iter().any(|a| {
+                a.id == work.activation_id
+                    && a.agent.is_none()
+                    && a.instance_id.is_none()
+                    && a.start_effect_id.as_ref() == Some(&work.start_effect_id)
+                    && a.stop_effect_id.is_none()
+                    && !a.physical
+                    && a.phase == "done"
+                    && a.result.is_some()
+            }),
+        "Unrelated terminal acknowledgment",
+    )
+}
+
 pub(super) async fn verify(
     db: &mut SqliteConnection,
     state: &FlowState030,
@@ -719,9 +760,9 @@ pub(super) async fn verify(
                 superseded_retirement = event["workId"].as_str().map(str::to_owned);
             }
             // The broker reserves the ack in the same commit that marks
-            // delivery acknowledged. Only adoption can reconcile its still
-            // undecided output. Replay here proves the entire committed prefix.
-            let adopting = if let Some(approvals) = paused_approvals {
+            // delivery acknowledged. Verify the exact reservation, including
+            // its native serialization, before accepting an undecided tail.
+            let expected = if let Some(approvals) = paused_approvals {
                 require(
                     compact
                         && state.paused
@@ -733,7 +774,7 @@ pub(super) async fn verify(
                         && !approvals.is_empty(),
                     "Invalid paused clock owner",
                 )?;
-                let expected = match kind {
+                Some(match kind {
                     "ack" => {
                         let request = event["requestId"]
                             .as_str()
@@ -746,7 +787,26 @@ pub(super) async fn verify(
                     }
                     "tick" => json!({"kind":"tick"}),
                     _ => return Err("Unexpected pending clock operation".into()),
-                };
+                })
+            } else if compact
+                && kind == "ack"
+                && !state.paused
+                && !state.stopping
+                && matches!(state.verdict.as_deref(), Some("succeeded" | "failed"))
+                && native_owner.try_get::<&str, _>("status")? == "revoked"
+                && !interrupted
+                && stop.is_none()
+            {
+                let request = requests
+                    .iter()
+                    .find(|r| event["requestId"] == r.id)
+                    .ok_or("Missing terminal request")?;
+                terminal_approval_ack(state, request)?;
+                Some(json!({"kind":"ack","requestId":request.id}))
+            } else {
+                None
+            };
+            let verified_tail = if let Some(expected) = expected {
                 let expected_event = serde_json::to_string(&json!({
                     "owner":owner, "eventId":ticket.event_id, "nowMs":now.to_string(), "event":expected
                 }))?;
@@ -759,10 +819,10 @@ pub(super) async fn verify(
                         && ticket.event_json == expected_event
                         && serde_json::to_string(&ticket)?
                             == row.try_get::<&str, _>("ticket_json")?,
-                    "Invalid paused clock reservation",
+                    "Invalid native clock reservation",
                 )?;
-                // Execute only the pure clock calculation. The broker will
-                // apply the exact ticket after transfer, without redelivery.
+                // This calculation is read-only. Only a resumed, paused run
+                // will subsequently apply the ticket, without redelivery.
                 let output = compact_output(&segment, &ticket)?;
                 let receipt = argentic_core::durable_json::value(&output.receipt_json)?;
                 validate_projection(
@@ -786,7 +846,7 @@ pub(super) async fn verify(
                     || fenced_stop
                     || legacy_interrupted_hold
                     || terminal_call_retirement
-                    || adopting)
+                    || verified_tail)
                     && index + 1 == events.len(),
                 "Uncommitted clock ticket",
             )?;

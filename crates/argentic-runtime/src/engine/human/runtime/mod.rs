@@ -205,6 +205,10 @@ impl HumanBroker030 {
         drop(_gate);
         drop(lease);
         self.acknowledge(host, decision).await?;
+        #[cfg(test)]
+        host.flow030()
+            .operator_test_yield("approval.acknowledged")
+            .await;
         self.pump(host, &CancellationToken::new()).await?;
         Ok(())
     }

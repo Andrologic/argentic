@@ -61,11 +61,20 @@ l’historique complet de sa conversation est disponible. La préparation
 de la route vérifie le reçu du propriétaire qui a effectué le travail.
 
 Une coupure peut laisser l’horloge avec un dernier calcul réservé après
-l’acquittement de la réponse. La vérification publique le signale comme
-inachevé. À la réouverture, l’hôte peut terminer le calcul pur d’un
+l’acquittement de la réponse. Tant que le propriétaire de l’exécution
+est actif, la vérification publique signale ce calcul comme inachevé.
+À la réouverture d’une exécution en pause, l’hôte peut terminer le calcul d’un
 acquittement ou d’une observation de l’heure si la réservation correspond
 exactement au journal et à la demande acquittée. Toute autre lacune
 empêche la reprise de ce résultat.
+
+Si la dernière approbation a déjà fixé le verdict par une réponse ou
+une expiration, l’hôte révoque l’ancien propriétaire à la réouverture.
+La vérification rapproche alors la réservation d’acquittement de la demande,
+du dernier événement du flux et du reçu de fin physique. Elle refait le
+calcul de l’horloge en lecture seule. La réservation reste sans résultat
+enregistré et aucune réponse n’est renvoyée. Une preuve absente ou
+contradictoire entraîne le statut `diverged`.
 
 Si la coupure arrive juste après la validation de `resumeRun`, la préparation
 de la route peut rester en file. L’hôte vérifie que la pause a précédé le
