@@ -30,6 +30,19 @@ de vie AgSDL 0.4 ou ultérieur et la prise en charge par tous les exécuteurs
 de l’exécution. Un agent équipé de serveurs MCP désactive ce contrôle.
 Un arrêt local ne prouve pas l’annulation d’un effet distant déjà envoyé.
 
+Avec Argentic, la commande passe de `holding` à `held` dès que l’agent peut
+suspendre son travail. Il peut terminer une opération déjà engagée.
+L’agent attend la reprise avant le prochain outil, contrôle de fin ou envoi
+HTTP. Il peut confirmer la pause pendant le délai d’une nouvelle tentative.
+Ce délai continue à s’écouler, tout comme celui d’une décision humaine.
+Un plan en attente reste visible et on peut y répondre pendant la pause.
+L’agent applique la décision à la reprise.
+
+Si une réponse finale arrive pendant `pauseRun` et ne demande plus de
+contrôle, le moteur peut la conserver et différer la suite du workflow.
+Une interruption individuelle antérieure bloque aussi cette réponse
+jusqu’à la reprise.
+
 Le préflight retient les capacités communes à l’adaptateur et à
 l’installation. Une étape qui demande `steer` à Claude Code ou à OpenCode
 échoue à la validation avec `HARNESS_UNSUPPORTED`. Après le démarrage,

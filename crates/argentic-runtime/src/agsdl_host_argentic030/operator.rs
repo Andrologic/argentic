@@ -50,7 +50,14 @@ impl HttpAttemptGate for Gate {
         Ok(guard)
     }
 
+    async fn hold_requested(&self) {
+        self.operator.clone().requested().await;
+    }
+
     async fn wait_until_resumed(&self) -> Result<(), ProviderError> {
+        if self.reviewer {
+            return Err(ProviderError::Cancelled);
+        }
         park(&self.operator)
             .await
             .map_err(|_| ProviderError::Invalid("Cannot confirm native work interruption".into()))

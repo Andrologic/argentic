@@ -73,7 +73,8 @@ async fn exercise(boundary: Boundary, pause_run: bool, stop: bool) {
     if let Some(first) = response {
         match boundary {
             Boundary::Read => tool(first, "read", json!({"path":"memo.txt"})),
-            Boundary::Retry => first.throttle(0, axum::body::Body::empty()),
+            // Stopping must not wait for a long Retry-After to elapse.
+            Boundary::Retry => first.throttle(if stop { 32 } else { 1 }, axum::body::Body::empty()),
             Boundary::Answer => submit(first, "single answer"),
             Boundary::InterruptThenPause => {
                 host.result(control("pauseRun")).await;

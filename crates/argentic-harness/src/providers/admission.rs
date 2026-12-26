@@ -16,6 +16,12 @@ pub trait HttpAttemptGate: Send + Sync {
     /// Return the admission guard or `None` if an operator has closed the gate.
     async fn admit(&self) -> Result<Option<OwnedMutexGuard<()>>, ProviderError>;
 
+    /// Optional wakeup while the transport has no request in flight, e.g.
+    /// during Retry-After. A wakeup is followed by wait_until_resumed.
+    async fn hold_requested(&self) {
+        std::future::pending().await
+    }
+
     /// Confirm the hold and wait for release. Admission is checked again
     /// afterwards. Cancellation can drop this future at any time.
     async fn wait_until_resumed(&self) -> Result<(), ProviderError>;
@@ -59,6 +65,19 @@ impl RequestClock {
 }
 
 impl DeliveryProgress {
+    pub(super) async fn park_transport(
+        &self,
+        gate: &dyn HttpAttemptGate,
+        deadline: &mut Instant,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<(), ProviderError> {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(ProviderError::Cancelled),
+            held = self.stats.clock.hold(gate, deadline) => held,
+        }
+    }
+
     pub(crate) fn held_time(&self) -> Duration {
         self.stats.clock.lock().elapsed
     }

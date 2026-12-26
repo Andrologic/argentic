@@ -19,8 +19,8 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    Chunk, DeliveryStatus, Message, ModelName, ProviderError, ProviderStream, Request, ToolChoice,
-    TurnLimits, LM_STUDIO_ENGINE_INTERRUPTION,
+    Chunk, DeliveryProgress, DeliveryStatus, Message, ModelName, ProviderError, ProviderStream,
+    Request, ToolChoice, TurnLimits, LM_STUDIO_ENGINE_INTERRUPTION,
 };
 
 pub(super) const MAX_EVENT_BYTES: usize = 1024 * 1024;
@@ -115,7 +115,8 @@ impl HttpClient {
 
     async fn retry_wait(
         &self,
-        budget: &TurnBudget,
+        budget: &mut TurnBudget,
+        delivery: &DeliveryProgress,
         cancel: &CancellationToken,
         delay: Duration,
     ) -> Result<(), ProviderError> {
@@ -123,8 +124,29 @@ impl HttpClient {
         if let Some(observer) = &self.retry_observer {
             observer();
         }
+        let resume_at = tokio::time::Instant::now() + delay;
+        if let Some(gate) = &self.attempt_gate {
+            // Retry-After is a wall-clock minimum. Time spent held can
+            // satisfy it, without spending the active turn allowance.
+            loop {
+                let held = budget
+                    .wait(cancel, async {
+                        tokio::select! {
+                            _ = gate.hold_requested() => true,
+                            _ = tokio::time::sleep_until(resume_at) => false,
+                        }
+                    })
+                    .await?;
+                if !held {
+                    return Ok(());
+                }
+                delivery
+                    .park_transport(gate.as_ref(), &mut budget.deadline, cancel)
+                    .await?;
+            }
+        }
         budget
-            .wait(cancel, tokio::time::sleep(delay.min(budget.remaining())))
+            .wait(cancel, tokio::time::sleep_until(resume_at))
             .await
     }
 
@@ -281,7 +303,10 @@ impl HttpStream {
         let client = self
             .client
             .client(delivery.limits_attempts(), self.authenticated_loopback)?;
-        let mut uncertain_attempt = delivery.status() == DeliveryStatus::Uncertain;
+        // Only a rebuilt body carries a previous send from this HTTP
+        // exchange. A caller's initial status is not a wire attempt.
+        let mut uncertain_attempt =
+            delivery.retry_offset != 0 && delivery.status() == DeliveryStatus::Uncertain;
         let mut first_admitted = delivery.renew_steer.is_some();
         loop {
             let wire = client
@@ -298,11 +323,9 @@ impl HttpStream {
                     if let Some(guard) = budget.wait(&cancel, gate.admit()).await?? {
                         break Some(guard);
                     }
-                    tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
-                        held = delivery.stats.clock.hold(gate.as_ref(), &mut budget.deadline) => held?,
-                    }
+                    delivery
+                        .park_transport(gate.as_ref(), &mut budget.deadline, &cancel)
+                        .await?;
                 }
             } else {
                 None
@@ -369,7 +392,9 @@ impl HttpStream {
                 Err((retryable, error)) => {
                     if retryable {
                         if let Some(delay) = backoff(retries, None) {
-                            self.client.retry_wait(&budget, &cancel, delay).await?;
+                            self.client
+                                .retry_wait(&mut budget, &delivery, &cancel, delay)
+                                .await?;
                             retries += 1;
                             continue;
                         }
@@ -413,7 +438,9 @@ impl HttpStream {
                         retry_backoff().filter(|_| error.retry_before_first_chunk())
                     {
                         drop(output);
-                        self.client.retry_wait(&budget, &cancel, delay).await?;
+                        self.client
+                            .retry_wait(&mut budget, &delivery, &cancel, delay)
+                            .await?;
                         retries += 1;
                         continue;
                     }
@@ -493,7 +520,9 @@ impl HttpStream {
                 retry_backoff().filter(|_| status.as_u16() == 429 || status.is_server_error())
             {
                 drop(response);
-                self.client.retry_wait(&budget, &cancel, delay).await?;
+                self.client
+                    .retry_wait(&mut budget, &delivery, &cancel, delay)
+                    .await?;
                 retries += 1;
                 continue;
             }
@@ -1534,6 +1563,72 @@ pub(super) mod tests {
         Ok(())
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_hold_interrupts_backoff_without_resetting_retry_after() -> Result<(), ProviderError>
+    {
+        struct Hold {
+            confirmed: std::sync::OnceLock<tokio::time::Instant>,
+            duration: Duration,
+        }
+
+        #[async_trait::async_trait]
+        impl crate::providers::HttpAttemptGate for Hold {
+            async fn admit(
+                &self,
+            ) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>, ProviderError> {
+                unreachable!("waiting for the retry cannot admit a wire attempt")
+            }
+
+            async fn hold_requested(&self) {
+                if self.confirmed.get().is_some() {
+                    std::future::pending::<()>().await;
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+
+            async fn wait_until_resumed(&self) -> Result<(), ProviderError> {
+                assert!(self.confirmed.set(tokio::time::Instant::now()).is_ok());
+                tokio::time::sleep(self.duration).await;
+                Ok(())
+            }
+        }
+
+        let client = HttpClient::for_counted_run()?;
+        for seconds in [2, 12] {
+            let gate = Arc::new(Hold {
+                confirmed: Default::default(),
+                duration: Duration::from_secs(seconds),
+            });
+            let client = client.clone().with_attempt_gate(gate.clone());
+            let start = tokio::time::Instant::now();
+            let mut budget = TurnBudget::new(
+                TurnLimits {
+                    timeout: Duration::from_secs(6),
+                    ..Default::default()
+                },
+                DEFAULT_STREAM_IDLE_TIMEOUT,
+            );
+            let delivery = DeliveryProgress::default();
+            client
+                .retry_wait(
+                    &mut budget,
+                    &delivery,
+                    &CancellationToken::new(),
+                    Duration::from_secs(5),
+                )
+                .await?;
+            assert_eq!(
+                gate.confirmed.get().copied(),
+                Some(start + Duration::from_secs(1))
+            );
+            assert_eq!(start.elapsed(), Duration::from_secs(5.max(1 + seconds)));
+            assert_eq!(delivery.held_time(), gate.duration);
+            assert_eq!(budget.deadline, start + Duration::from_secs(6 + seconds));
+            assert_eq!(delivery.wire_attempts(), 0);
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn retry_observers_are_local_to_a_handle_and_its_descendants() -> Result<(), ProviderError>
     {
@@ -1543,18 +1638,23 @@ pub(super) mod tests {
         let observed = pool.clone().with_retry_observer(move || {
             count.fetch_add(1, Ordering::SeqCst);
         });
-        let budget = TurnBudget::new(TurnLimits::default(), DEFAULT_STREAM_IDLE_TIMEOUT);
+        let mut budget = TurnBudget::new(TurnLimits::default(), DEFAULT_STREAM_IDLE_TIMEOUT);
+        let delivery = DeliveryProgress::default();
         let cancel = CancellationToken::new();
         for handle in [&observed, &pool, &observed.clone()] {
             assert!(std::ptr::eq(
                 pool.client(true, false)?,
                 handle.client(true, false)?,
             ));
-            handle.retry_wait(&budget, &cancel, Duration::ZERO).await?;
+            handle
+                .retry_wait(&mut budget, &delivery, &cancel, Duration::ZERO)
+                .await?;
         }
         cancel.cancel();
         assert!(matches!(
-            observed.retry_wait(&budget, &cancel, Duration::ZERO).await,
+            observed
+                .retry_wait(&mut budget, &delivery, &cancel, Duration::ZERO)
+                .await,
             Err(ProviderError::Cancelled)
         ));
         assert_eq!(observations.load(Ordering::SeqCst), 2);
