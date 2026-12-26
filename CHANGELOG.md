@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Unix hosts support `--serve` and `--connect`. Client disconnects preserve
+  owned work. `changes` and `subscribe` resume from the last applied cursor.
+  Use `capabilities` and `session` for current and captured adapter profiles.
+  The stdio `response` command now also reads verified Codex results. Update
+  exhaustive matches of `Command`, `Operation` and `CommandResult`.
+  [Local server](crates/argentic-runtime/HOST.md#local-server-and-multiple-clients)
 - Standalone hosts retain up to 4,096 committed changes per run. Rust
   clients can bootstrap both the run and its human requests in one read,
   then reconnect using a durable cursor. Back up the private directory

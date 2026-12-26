@@ -1235,3 +1235,7 @@ async fn cli_skills_are_selected_and_activated_through_the_registered_host_reade
     process.result(json!({"op":"quit","approved":[]})).await;
     assert!(process.child.wait().await.unwrap().success());
 }
+
+#[cfg(unix)]
+#[path = "host_restart/local.rs"]
+mod local;

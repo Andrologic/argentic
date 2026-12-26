@@ -836,7 +836,11 @@ impl Host {
         Self::open_configured(options, Some(allowed_harnesses), configure).await
     }
 
-    async fn open_configured(
+    /// Configure an exclusively locked host before it recovers any work.
+    /// Pass the allowed harnesses to opt into restart recovery. With `None`
+    /// the host applies the same interruption policy as [Self::open_with_options].
+    /// The callback can bind a private local endpoint and fail before adoption.
+    pub async fn open_configured(
         options: HostOptions<'_>,
         resume: Option<&BTreeSet<String>>,
         configure: impl FnOnce(Self) -> Result<Self>,
@@ -1750,6 +1754,11 @@ impl Host {
             .await?;
         self.engine.resolve_stop(&self.pool, resolution).await
     }
+    /// Canonical path of the private directory locked when this host was opened.
+    pub fn data_directory(&self) -> &Path {
+        self.context.root()
+    }
+
     /// List native runs that still require consent to shut down.
     pub async fn active_runs(&self) -> Result<Vec<String>> {
         self.engine.shutdown_active_runs(&self.pool).await

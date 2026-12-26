@@ -11,6 +11,23 @@ use tokio::{
     sync::{mpsc, oneshot},
 };
 
+#[cfg(unix)]
+#[path = "argentic_host/local.rs"]
+mod local;
+
+const MAX_LINE_BYTES: u64 = 8 * 1024 * 1024;
+
+async fn ready(host: &Host) -> persistence::Result<Reply> {
+    let page = host.runs_page(None).await?;
+    Ok(Reply::Ready(Ready {
+        ready: true,
+        quarantined_stops: host.quarantined_stops(),
+        source: host.source().await,
+        runs: page.runs,
+        runs_next_page: page.next_page,
+    }))
+}
+
 async fn retire(host: &Host, approved: &[String]) -> persistence::Result<()> {
     tokio::time::timeout(std::time::Duration::from_secs(10), host.shutdown(approved))
         .await
@@ -50,13 +67,32 @@ async fn execute(
             query,
             continuation,
         } => CommandResult::Inspect(host.projection(query, continuation).await?),
+        Command::Changes { query, after } => {
+            CommandResult::Changes(Box::new(host.changes(&query, after.as_ref()).await?))
+        }
+        Command::Subscribe {
+            query,
+            after,
+            wait_ms,
+        } => {
+            let wait = Duration::from_millis(wait_ms.unwrap_or(25_000));
+            CommandResult::Changes(Box::new(host.subscribe(query, after).next(wait).await?))
+        }
+        Command::Capabilities {} => CommandResult::Capabilities(CapabilitiesResult {
+            harnesses: host.session_capabilities(),
+            allowed_harnesses: allowed.clone(),
+        }),
+        Command::Session {
+            system_start_id,
+            activation_id,
+        } => CommandResult::Session(Box::new(
+            host.session(&system_start_id, &activation_id).await?,
+        )),
         Command::Response {
             system_start_id,
             activation_id,
         } => CommandResult::Response(ResponseResult {
-            response: host
-                .read_argentic_response(&system_start_id, &activation_id)
-                .await?,
+            response: host.read_response(&system_start_id, &activation_id).await?,
         }),
         Command::Humans {
             scope,
@@ -116,9 +152,24 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     if args.is_empty() || args.iter().any(|a| a == "--help") {
-        println!("argentic-host --data DIR --workspace DIR --source FILE_OR_PROJECT --policy FILE --approve-policy SHA256 --stop-on-exit [--resume-after-restart] [--codex] [--codex-auth-file FILE] [--argentic-config FILE] [--claude-code-config FILE] [--opencode-config FILE]\nJSON-lines commands: preflight, start, runs, inspect, response, humans, answer, controlRun, deliver, stop, resolveStop, shutdown, quit.\n--version or -V prints the host, core and harness versions.\n--schema prints the JSON-lines protocol schema.\n--codex opts into the Codex harness for preflight and start.\n--argentic-config FILE loads the Argentic provider configuration and opts into the Argentic harness for preflight and start.\n--claude-code-config FILE and --opencode-config FILE opt into isolated CLI profiles for preflight and start.\n--codex-auth-file opts into native, memory-only reuse of an existing ChatGPT file session, without its configuration or refresh writes.\n--stop-on-exit consents to native Stop/drain of this process's runs on EOF, Ctrl-C, Unix SIGTERM or output disconnection.\n--resume-after-restart retains private checkpoints for continuous Argentic sessions and resumes eligible unfinished runs after an unexpected host exit.");
+        println!("argentic-host --data DIR --workspace DIR --source FILE_OR_PROJECT --policy FILE --approve-policy SHA256 --stop-on-exit [--serve] [--resume-after-restart] [--codex] [--codex-auth-file FILE] [--argentic-config FILE] [--claude-code-config FILE] [--opencode-config FILE]\nargentic-host --connect --data DIR\nJSON-lines commands: preflight, start, runs, inspect, changes, subscribe, capabilities, session, response, humans, answer, controlRun, deliver, stop, resolveStop, shutdown, quit.\n--version or -V prints the host, core and harness versions.\n--schema prints the JSON-lines protocol schema.\n--codex opts into the Codex harness for preflight and start.\n--argentic-config FILE loads the Argentic provider configuration and opts into the Argentic harness for preflight and start.\n--claude-code-config FILE and --opencode-config FILE opt into isolated CLI profiles for preflight and start.\n--codex-auth-file opts into native, memory-only reuse of an existing ChatGPT file session, without its configuration or refresh writes.\n--stop-on-exit consents to native Stop/drain of this process's runs on EOF, Ctrl-C, Unix SIGTERM or output disconnection.\n--serve keeps the host alive across client disconnects on a private Unix socket. Only the server process drains on Ctrl-C or SIGTERM.\n--connect attaches stdin and stdout to a running Unix host. Closing the client detaches it.\n--resume-after-restart retains private checkpoints for continuous Argentic sessions and resumes eligible unfinished runs after an unexpected host exit.");
         return Ok(());
     }
+    if args.iter().any(|arg| arg == "--connect") {
+        let path = match args.as_slice() {
+            [connect, data, path] if connect == "--connect" && data == "--data" => path,
+            [data, path, connect] if connect == "--connect" && data == "--data" => path,
+            _ => return Err("Use --connect with --data DIR only".into()),
+        };
+        #[cfg(unix)]
+        return Ok(local::connect(path.as_ref()).await?);
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            return Err("Local client mode requires Unix sockets".into());
+        }
+    }
+    let mut serve_local = false;
     let mut data = None;
     let mut workspace = None;
     let mut source = None;
@@ -137,6 +188,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 allowed.insert("codex".into());
             }
             "--stop-on-exit" => stop_on_exit = true,
+            "--serve" => serve_local = true,
             "--resume-after-restart" => resume_after_restart = true,
             name @ ("--data"
             | "--workspace"
@@ -183,6 +235,25 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
+    let (data, workspace, source, policy, approved) = (
+        data.ok_or("Missing --data")?,
+        workspace.ok_or("Missing --workspace")?,
+        source.ok_or("Missing --source")?,
+        policy.ok_or("Missing --policy")?,
+        approved.ok_or("Missing --approve-policy")?,
+    );
+    #[cfg(not(unix))]
+    if serve_local {
+        return Err("Local server mode requires Unix sockets".into());
+    }
+    #[cfg(unix)]
+    let candidate = if serve_local {
+        Some(local::Candidate::check(&data).await?)
+    } else {
+        None
+    };
+    #[cfg(unix)]
+    let mut endpoint = None;
     let configure = |host: Host| {
         let host = match auth_file {
             Some(path) => host.with_codex_auth_file(path),
@@ -195,22 +266,20 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         for (kind, config) in cli_configs {
             host = host.with_cli(kind, config)?;
         }
+        #[cfg(unix)]
+        if let Some(candidate) = candidate {
+            endpoint = Some(candidate.bind(&host)?);
+        }
         Ok(host)
     };
-    let (data, workspace, source, policy, approved) = (
-        data.ok_or("Missing --data")?,
-        workspace.ok_or("Missing --workspace")?,
-        source.ok_or("Missing --source")?,
-        policy.ok_or("Missing --policy")?,
-        approved.ok_or("Missing --approve-policy")?,
-    );
     let options = HostOptions::new(&data, &workspace, &source, &policy, &approved);
-    let host = if resume_after_restart {
-        Host::open_resuming(options, &allowed, configure).await
-    } else {
-        Host::open_with_options(options).await.and_then(configure)
+    let host = Host::open_configured(options, resume_after_restart.then_some(&allowed), configure)
+        .await
+        .map_err(|e| format!("{}: {}", e.code, e.message))?;
+    #[cfg(unix)]
+    if let Some(endpoint) = endpoint {
+        return endpoint.serve(host, allowed).await;
     }
-    .map_err(|e| format!("{}: {}", e.code, e.message))?;
     serve(
         &host,
         tokio::io::BufReader::new(tokio::io::stdin()),
@@ -276,20 +345,10 @@ async fn serve<F: Future<Output = persistence::Result<(CommandResult, bool)>>>(
         });
     tokio::pin!(interrupt);
     let closing_notice = 'commands: {
-        let ready = async {
-            let page = host.runs_page(None).await?;
-            Ok::<_, persistence::dto::EngineFailure>(Reply::Ready(Ready {
-                ready: true,
-                quarantined_stops: host.quarantined_stops(),
-                source: host.source().await,
-                runs: page.runs,
-                runs_next_page: page.next_page,
-            }))
-        };
         let mut response = tokio::select! {
             biased;
             signal = &mut interrupt => break 'commands signal.err().map(|_| signal_listener_error()),
-            response = ready => response.map_err(|e| e.code)?,
+            response = ready(host) => response.map_err(|e| e.code)?,
         };
         loop {
             // The previous record has been acknowledged. Queue the response
@@ -307,7 +366,7 @@ async fn serve<F: Future<Output = persistence::Result<(CommandResult, bool)>>>(
                 break 'commands None;
             }
             let mut line = String::new();
-            let mut bounded = (&mut input).take(8 * 1024 * 1024 + 1);
+            let mut bounded = (&mut input).take(MAX_LINE_BYTES + 1);
             let read = tokio::select! {
                 biased;
                 signal = &mut interrupt => break 'commands signal.err().map(|_| signal_listener_error()),
@@ -324,7 +383,7 @@ async fn serve<F: Future<Output = persistence::Result<(CommandResult, bool)>>>(
                     ))
                 }
             }
-            if line.len() > 8 * 1024 * 1024 {
+            if line.len() as u64 > MAX_LINE_BYTES {
                 break 'commands Some(protocol_error(
                     ProtocolErrorCode::InputLimit,
                     "Command exceeds 8 MiB; closing input and draining owned runs.",

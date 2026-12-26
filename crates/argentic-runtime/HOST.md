@@ -285,6 +285,10 @@ numbers to floating point.
 
 ### Reading the accepted Argentic response
 
+Use `Host::read_response` to read any of the four built-in harnesses.
+`Host::read_argentic_response` retains its existing scope for Argentic,
+Claude Code and OpenCode. Both methods return the same response type.
+
 The same API covers the Argentic, Claude Code and OpenCode adapters. Read
 Codex messages through the run projection.
 
@@ -1321,6 +1325,53 @@ diagnostics](https://github.com/Andrologic/Macro/blob/develop/docs/agsdl-codex-n
 Do not expose credentials in operator input/output, logs or evidence. A status
 login or synthetic peer does not qualify this opt-in for product use.
 
+## Local server and multiple clients
+
+On Unix, add `--serve` to an approved host invocation to keep a workflow
+running after an operator disconnects. Use an owner-only data directory
+outside the workspace. Keep the server process under your own supervision.
+
+```sh
+argentic-host --data /private/host --workspace /project \
+  --source /plans/workflow.json --policy /private/policy.json \
+  --approve-policy "$approved_digest" --stop-on-exit --serve --resume-after-restart
+```
+
+Open a client from another terminal on the same machine.
+
+```sh
+argentic-host --connect --data /private/host
+```
+
+The server uses `engine.sock` inside the data directory. It requires a private
+directory (0700), a socket (0600) and the same effective user at both ends.
+**Every connected client is a trusted operator.** Clients can see private
+responses, answer questions, use the authorized harnesses and retire the
+host. Use a separate OS account when local processes are untrusted. Keep
+the pathname short enough for the platform's Unix socket limit. A second
+server cannot take over a live endpoint. After a crash the host can replace
+a dead socket once it owns both the directory lock and the same socket
+identity. A conflicting file or symlink prevents startup.
+
+The server ignores stdin and sends the standard `ready` record over each
+connection. The proxy also works in a pipeline. Use one JSON command per
+line with a final newline, at most 8 MiB including the newline. The server
+ignores an incomplete last line. The proxy sends complete queued commands
+before disconnecting and reads the remaining replies. A command may commit
+even if its reply was lost. Retry with the original idempotency keys.
+Each connection serializes its own commands. Use another connection for
+Stop or human answers while waiting for changes.
+
+A host accepts up to 32 simultaneous clients. It has 24 slots for long
+polls, keeping command capacity available. An excess subscription receives
+`CAPACITY`. A full server closes new connections. The server disconnects
+an idle input after five minutes or a stalled reply after ten seconds.
+Reconnect using the last applied cursor. A client disconnect never requests
+Stop. A successful `quit` closes the host for all clients. The server's
+`--stop-on-exit` consents to draining owned runs on Ctrl-C, SIGTERM or a
+fatal listener failure. Only unexpected exits use restart recovery.
+Without `--serve`, the existing stdio lifetime still applies.
+
 ## Integrating over stdio
 
 Build or install the binary as shown in [Build and open](#build-and-open). Start the host
@@ -1455,6 +1506,10 @@ snapshot identities, human request ids, revisions or decisions.
 
 ```text
 {"op":"inspect","query":{"systemStartId":"SYSTEM","source":SOURCE_OBJECT,"snapshotId":null}}
+{"op":"changes","query":{"systemStartId":"SYSTEM","source":SOURCE_OBJECT}}
+{"op":"subscribe","query":{"systemStartId":"SYSTEM","source":SOURCE_OBJECT},"after":CURSOR_OBJECT,"waitMs":25000}
+{"op":"capabilities"}
+{"op":"session","systemStartId":"SYSTEM","activationId":"ACTIVATION"}
 {"op":"response","systemStartId":"SYSTEM","activationId":"ACTIVATION"}
 {"op":"humans","scope":{"systemStartId":"SYSTEM","source":SOURCE_OBJECT}}
 {"op":"answer","input":{"scope":{"systemStartId":"SYSTEM","source":SOURCE_OBJECT},"requestId":"ACTUAL_REQUEST","expectedRevision":"ACTUAL_REVISION","answerId":"review-1","answer":{"kind":"decision","decision":"yes","comment":"Reviewed the exact command and file grant."}}}
@@ -1462,8 +1517,23 @@ snapshot identities, human request ids, revisions or decisions.
 {"op":"quit","approved":["SYSTEM"]}
 ```
 
-`response` returns the final reply of an Argentic, Claude Code or OpenCode
-activation without its progress messages. Take `ACTIVATION` from the `id` of
+`changes` returns the initial snapshot and a cursor. Send this exact cursor
+in `after` to read the next page. `subscribe` has the same output. It waits
+for one page or a heartbeat (default 25 seconds, maximum 30 seconds).
+Send a new command after each reply. A missing cursor always requests an
+immediate snapshot. When `hasMore` is true, the next call returns without
+waiting. See [Following a run](#following-a-run) for rotation and resync.
+
+`capabilities` lists the session operations of registered adapters in
+`harnesses` and the operator opt-ins in `allowedHarnesses`. Use `preflight`
+for a specific workflow. `session` reads an activation's captured profile,
+instance, prior activation, delivery, phase, operator state, response and
+checkpoint eligibility. It does not expose a credential or a remote session
+handle. Older captures can have a null profile. See the
+[session contract](../../docs/harness-sessions.md).
+
+`response` returns the accepted reply of an Argentic, Codex, Claude Code
+or OpenCode activation without its progress messages. Take `ACTIVATION` from the `id` of
 an `activation` item in `inspect`, whose `workText` joins every visible message
 of the work.
 
@@ -1475,7 +1545,9 @@ of the work.
 document encoded as a string, so parse it separately. `text` is null when the
 accepted turn was silent. `response` itself is null while the activation is
 unfinished, and after a failure or a cancellation. The conditions and errors
-are those of [`read_argentic_response`](#reading-the-accepted-argentic-response).
+follow [`Host::read_response`](#reading-the-accepted-argentic-response).
+An older Codex transcript without unique proof of the final message can
+return `ARGENTIC_RESPONSE_INCOMPLETE`.
 
 Read every human request before answering. For Claude Code and OpenCode
 tool approvals, parse the request's `flowJson` and inspect its

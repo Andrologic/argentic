@@ -1,0 +1,254 @@
+//! Exercise the real executable, the client proxy and raw Unix peers.
+use super::*;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use tokio::net::UnixStream;
+
+fn server(root: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_argentic-host"));
+    command
+        .current_dir(root)
+        .args([
+            "--serve",
+            "--stop-on-exit",
+            "--resume-after-restart",
+            "--data",
+            "data",
+            "--workspace",
+            "workspace",
+            "--source",
+            "source.json",
+            "--policy",
+            "policy.json",
+            "--approve-policy",
+            &format!("{:x}", Sha256::digest(POLICY)),
+        ])
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null());
+    command
+}
+
+async fn listen(root: &Path) -> Child {
+    let mut child = server(root).spawn().unwrap();
+    timeout(Duration::from_secs(30), async {
+        loop {
+            assert_eq!(child.try_wait().unwrap(), None, "Server exited at startup");
+            if let Ok(stream) = UnixStream::connect(root.join("data/engine.sock")).await {
+                let mut lines = BufReader::new(stream).lines();
+                let line = lines.next_line().await.unwrap().expect("missing greeting");
+                let ready: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(ready["ready"], true);
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("Local server did not start");
+    child
+}
+
+async fn attach(root: &Path) -> Process {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_argentic-host"))
+        .args(["--connect", "--data"])
+        .arg(root.join("data"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut process = Process {
+        input: child.stdin.take().unwrap(),
+        output: BufReader::new(child.stdout.take().unwrap()).lines(),
+        child,
+    };
+    assert_eq!(process.read().await["ready"], true);
+    process
+}
+
+async fn clean_exit(child: &mut Child) {
+    let status = timeout(Duration::from_secs(12), child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(status.success(), "{status}");
+}
+
+#[tokio::test]
+async fn closing_or_losing_a_client_does_not_cancel_an_approval() {
+    let temp = fixture(wait_flow(3_600_000));
+    let root = temp.path();
+    let mut host = listen(root).await;
+    let path = root.join("data/engine.sock");
+    let metadata = std::fs::symlink_metadata(&path).unwrap();
+    assert!(metadata.file_type().is_socket());
+    assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+    let mut first = attach(root).await;
+    let (identity, scope) = start(&mut first).await;
+    let request = first.approval(&scope, None).await;
+    let page = first.result(json!({"op":"changes","query":scope})).await;
+    assert_eq!(
+        page["snapshot"]["humans"]["requests"][0]["id"],
+        request["id"]
+    );
+    drop(first.input);
+    assert_eq!(first.output.next_line().await.unwrap(), None);
+    clean_exit(&mut first.child).await;
+    assert_eq!(host.try_wait().unwrap(), None);
+
+    let mut observer = attach(root).await;
+    let mut operator = attach(root).await;
+    assert_eq!(start(&mut operator).await.0, identity);
+    let retried = operator.approval(&scope, None).await;
+    assert_eq!(retried["id"], request["id"]);
+    assert_eq!(retried["revision"], request["revision"]);
+    let sub = json!({"op":"subscribe","query":scope,"after":page["cursor"],"waitMs":6000});
+    observer
+        .input
+        .write_all(format!("{sub}\n").as_bytes())
+        .await
+        .unwrap();
+    let submission = answer(&scope, &request, "operator-1");
+    let receipt = operator.result(submission.clone()).await;
+    let delta = observer.read().await;
+    assert!(
+        !delta["result"]["changes"].as_array().unwrap().is_empty(),
+        "{delta}"
+    );
+    assert_eq!(verdict(&mut operator, &scope, &identity).await, "succeeded");
+    assert_eq!(receipt, operator.result(submission).await);
+    let replay = observer
+        .result(json!({"op":"changes","query":scope,"after":page["cursor"]}))
+        .await;
+    assert_eq!(
+        replay["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|change| change["kind"] == "answerSubmitted")
+            .count(),
+        1
+    );
+    let info = observer.result(json!({"op":"capabilities"})).await;
+    assert_eq!(info["allowedHarnesses"], json!([]));
+    assert!(info["harnesses"].is_object());
+    let latest = observer.result(json!({"op":"changes","query":scope})).await;
+    let idle = json!({"op":"subscribe","query":scope,"after":latest["cursor"],"waitMs":30000});
+    observer
+        .input
+        .write_all(format!("{idle}\n").as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(
+        operator.result(json!({"op":"quit","approved":[]})).await["drained"],
+        true
+    );
+    clean_exit(&mut host).await;
+    clean_exit(&mut operator.child).await;
+    clean_exit(&mut observer.child).await;
+    assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn stale_socket_and_lost_start_reply_survive_process_restart() {
+    let temp = fixture(wait_flow(3_600_000));
+    let root = temp.path();
+    let mut host = listen(root).await;
+    let path = root.join("data/engine.sock");
+    let mut writer = attach(root).await;
+    let command = json!({"op":"start","requestId":"start-approval-run",
+                         "entry":{"deliveryId":"entry","messageJson":"{\"prompt\":\"Review this\"}"}});
+    writer
+        .input
+        .write_all(format!("{command}\n").as_bytes())
+        .await
+        .unwrap();
+    drop(writer.input);
+    clean_exit(&mut writer.child).await;
+    // The operator never read the Start reply.
+    let mut operator = attach(root).await;
+    assert_eq!(
+        operator
+            .result(json!({"op":"runs"}))
+            .await
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let (identity, scope) = start(&mut operator).await;
+    let before = operator.approval(&scope, None).await;
+    let page = operator.result(json!({"op":"changes","query":scope})).await;
+    host.kill().await.unwrap();
+    clean_exit(&mut operator.child).await;
+    assert!(path.exists());
+    let mut restarted = listen(root).await;
+    let mut operator = attach(root).await;
+    let after = operator.approval(&scope, None).await;
+    assert_eq!(before["id"], after["id"]);
+    assert_eq!(before["revision"], after["revision"]);
+    assert_eq!(start(&mut operator).await.0, identity);
+    let delta = operator
+        .result(json!({"op":"changes","query":scope,"after":page["cursor"]}))
+        .await;
+    assert!(delta.get("snapshot").is_none());
+    assert!(delta["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|change| change["kind"] == "ownership"));
+    operator
+        .result(
+            json!({"op":"stop","requestId":"stop-local","systemStartId":identity["systemStartId"]}),
+        )
+        .await;
+    assert_eq!(verdict(&mut operator, &scope, &identity).await, "cancelled");
+    operator.result(json!({"op":"quit","approved":[]})).await;
+    clean_exit(&mut restarted).await;
+}
+
+#[tokio::test]
+async fn private_endpoint_refuses_collisions_and_truncated_commands() {
+    use std::{fs, os::unix::fs::symlink};
+    let temp = fixture(wait_flow(3_600_000));
+    let root = temp.path();
+    let dir = root.join("data");
+    fs::create_dir(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = dir.join("engine.sock");
+    fs::write(&path, "keep").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(!server(root).output().await.unwrap().status.success());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "keep");
+    fs::rename(&path, dir.join("keep")).unwrap();
+    symlink("keep", &path).unwrap();
+    assert!(!server(root).output().await.unwrap().status.success());
+    assert!(fs::symlink_metadata(&path)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    fs::remove_file(&path).unwrap();
+
+    let mut host = listen(root).await;
+    assert!(!server(root).output().await.unwrap().status.success());
+    let mut peer = BufReader::new(UnixStream::connect(&path).await.unwrap());
+    let mut line = String::new();
+    peer.read_line(&mut line).await.unwrap();
+    peer.get_mut()
+        .write_all(b"{\"op\":\"quit\",\"approved\":[]}")
+        .await
+        .unwrap();
+    peer.get_mut().shutdown().await.unwrap();
+    assert_eq!(peer.read_line(&mut line).await.unwrap(), 0);
+    let mut client = attach(root).await;
+    assert_eq!(
+        client.send(json!({"op":"unknown"})).await["error"]["code"],
+        "INVALID_COMMAND"
+    );
+    assert_eq!(client.result(json!({"op":"runs"})).await, json!([]));
+    fs::rename(&path, dir.join("old.sock")).unwrap();
+    fs::write(&path, "replacement").unwrap();
+    client.result(json!({"op":"quit","approved":[]})).await;
+    clean_exit(&mut host).await;
+    assert_eq!(fs::read_to_string(&path).unwrap(), "replacement");
+}

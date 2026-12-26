@@ -10,6 +10,168 @@
     }
   ],
   "definitions": {
+    "ActivationSession": {
+      "description": "A point-in-time view of one agent activation. Deliberately excludes native session handles, prompts, model output and provider authentication details.",
+      "type": "object",
+      "required": [
+        "activationId",
+        "adapterId",
+        "agent",
+        "checkpoint",
+        "delivery",
+        "harness",
+        "harnessVersion",
+        "model",
+        "phase",
+        "physical",
+        "response",
+        "revision",
+        "selector",
+        "systemStartId"
+      ],
+      "properties": {
+        "activationId": {
+          "description": "Local activation within that Start.",
+          "type": "string"
+        },
+        "adapterId": {
+          "description": "Native adapter identity fixed for this run.",
+          "type": "string"
+        },
+        "agent": {
+          "description": "Agent name from the frozen plan.",
+          "type": "string"
+        },
+        "capabilities": {
+          "description": "Adapter profile retained at Start. Absent for legacy observations.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SessionCapabilities"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "checkpoint": {
+          "description": "Eligibility of retained history for an explicit new Start.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/SessionCheckpointStatus"
+            }
+          ]
+        },
+        "delivery": {
+          "description": "Requested AgSDL message delivery.",
+          "type": "string"
+        },
+        "discarded": {
+          "description": "Whether the assigned instance has been discarded.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "failureCode": {
+          "description": "Provider-independent failure category when a work failure was joined.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "harness": {
+          "description": "AgSDL harness name.",
+          "type": "string"
+        },
+        "harnessVersion": {
+          "description": "Installed version observed at Start.",
+          "type": "string"
+        },
+        "instanceId": {
+          "description": "Local instance assigned by the reducer, absent before admission.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "model": {
+          "description": "Actual selected model, including any Start override.",
+          "type": "string"
+        },
+        "modelEffort": {
+          "description": "Model effort when selected.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "operator": {
+          "description": "Operator hold state for the activation, when present.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/OperatorWorkState"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "phase": {
+          "description": "Last committed activation phase.",
+          "type": "string"
+        },
+        "physical": {
+          "description": "The reducer still awaits physical completion. This does not imply that any process survived a host interruption.",
+          "type": "boolean"
+        },
+        "previousActivationId": {
+          "description": "Last earlier activation in this instance with its own Start effect. This is a history link, independent of provider availability.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "response": {
+          "description": "Availability of the accepted answer and named results.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/SessionResponseStatus"
+            }
+          ]
+        },
+        "revision": {
+          "description": "Flow revision of the read snapshot.",
+          "type": "string"
+        },
+        "runVerdict": {
+          "description": "Terminal run verdict, including an interruption recorded on reopen.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "selector": {
+          "description": "Requested instance selection, defaulting to shared.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/Instance030"
+            }
+          ]
+        },
+        "steeredInto": {
+          "description": "Activation that consumed this message as a steer, when confirmed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "systemStartId": {
+          "description": "Owner of the captured session.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
     "ArgenticFinish": {
       "description": "How the accepted turn proposed completion.",
       "oneOf": [
@@ -21,7 +183,7 @@
           ]
         },
         {
-          "description": "The assistant called `agsdl_submit_result`, possibly alongside text.",
+          "description": "The assistant submitted structured results, possibly alongside text.",
           "type": "string",
           "enum": [
             "submit"
@@ -30,7 +192,7 @@
       ]
     },
     "ArgenticResponse": {
-      "description": "The accepted turn of a successful Argentic, Claude Code or OpenCode activation.",
+      "description": "The accepted turn of a successful agent activation.",
       "type": "object",
       "required": [
         "finishedBy",
@@ -108,6 +270,318 @@
         "prepared": {
           "description": "Placeholder left null by the compiler.",
           "type": "null"
+        }
+      },
+      "additionalProperties": false
+    },
+    "CapabilitiesResult": {
+      "description": "Adapter declarations. Only opted-in harnesses can be used, subject to preflight.",
+      "type": "object",
+      "required": [
+        "allowedHarnesses",
+        "harnesses"
+      ],
+      "properties": {
+        "allowedHarnesses": {
+          "description": "Explicit operator opt-ins for preflight, Start and optional recovery.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
+        },
+        "harnesses": {
+          "description": "Registered session adapters, without querying any external providers.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/SessionCapabilities"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "ChangeCursor": {
+      "description": "Keep the entire cursor. The stamp distinguishes different histories even if a database backup has subsequently reached the same sequence number.",
+      "type": "object",
+      "required": [
+        "scope",
+        "sequence",
+        "stamp"
+      ],
+      "properties": {
+        "scope": {
+          "description": "Immutable run, source and snapshot identities.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/RuntimeProjectionScope030"
+            }
+          ]
+        },
+        "sequence": {
+          "description": "Last change included, as an exact decimal string.",
+          "type": "string"
+        },
+        "stamp": {
+          "description": "Opaque identifier for this position.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "ChangeKind": {
+      "description": "Committed facts that invalidate one or more run views. A work result is local to its activation. Only the projection determines the run verdict.",
+      "oneOf": [
+        {
+          "description": "Baseline for a run that predates the observation index.",
+          "type": "string",
+          "enum": [
+            "snapshot"
+          ]
+        },
+        {
+          "description": "Start capture committed.",
+          "type": "string",
+          "enum": [
+            "started"
+          ]
+        },
+        {
+          "description": "A flow transition, including delivery confirmation.",
+          "type": "string",
+          "enum": [
+            "flow"
+          ]
+        },
+        {
+          "description": "A route was prepared.",
+          "type": "string",
+          "enum": [
+            "route"
+          ]
+        },
+        {
+          "description": "A delivery entered the flow.",
+          "type": "string",
+          "enum": [
+            "delivery"
+          ]
+        },
+        {
+          "description": "Operator hold, pause or resumption.",
+          "type": "string",
+          "enum": [
+            "control"
+          ]
+        },
+        {
+          "description": "A wait reached its deadline.",
+          "type": "string",
+          "enum": [
+            "waitElapsed"
+          ]
+        },
+        {
+          "description": "Native work admission.",
+          "type": "string",
+          "enum": [
+            "admitted"
+          ]
+        },
+        {
+          "description": "A work journal advanced.",
+          "type": "string",
+          "enum": [
+            "work"
+          ]
+        },
+        {
+          "description": "An activation returned a successful result.",
+          "type": "string",
+          "enum": [
+            "completed"
+          ]
+        },
+        {
+          "description": "An activation returned an error.",
+          "type": "string",
+          "enum": [
+            "failed"
+          ]
+        },
+        {
+          "description": "Physical termination was recorded.",
+          "type": "string",
+          "enum": [
+            "ended"
+          ]
+        },
+        {
+          "description": "An effect was handed off.",
+          "type": "string",
+          "enum": [
+            "handoff"
+          ]
+        },
+        {
+          "description": "Call state changed.",
+          "type": "string",
+          "enum": [
+            "call"
+          ]
+        },
+        {
+          "description": "A human request opened.",
+          "type": "string",
+          "enum": [
+            "humanOpened"
+          ]
+        },
+        {
+          "description": "A human request changed, including its resolution or delivery.",
+          "type": "string",
+          "enum": [
+            "humanChanged"
+          ]
+        },
+        {
+          "description": "The host retained an answer for arbitration.",
+          "type": "string",
+          "enum": [
+            "answerSubmitted"
+          ]
+        },
+        {
+          "description": "The host decided on a submitted answer.",
+          "type": "string",
+          "enum": [
+            "answerDecided"
+          ]
+        },
+        {
+          "description": "Usage telemetry became available.",
+          "type": "string",
+          "enum": [
+            "usage"
+          ]
+        },
+        {
+          "description": "A diagnostic was recorded.",
+          "type": "string",
+          "enum": [
+            "diagnostic"
+          ]
+        },
+        {
+          "description": "A whole-run Stop entered the flow.",
+          "type": "string",
+          "enum": [
+            "stopping"
+          ]
+        },
+        {
+          "description": "A run was interrupted.",
+          "type": "string",
+          "enum": [
+            "interrupted"
+          ]
+        },
+        {
+          "description": "The run changed owners or an owner was revoked.",
+          "type": "string",
+          "enum": [
+            "ownership"
+          ]
+        },
+        {
+          "description": "A Stop could not be reconciled.",
+          "type": "string",
+          "enum": [
+            "quarantined"
+          ]
+        },
+        {
+          "description": "An operator resolved an uncertain Stop.",
+          "type": "string",
+          "enum": [
+            "stopResolved"
+          ]
+        }
+      ]
+    },
+    "ChangePage": {
+      "description": "A replacement snapshot, an ordered delta or an empty heartbeat.",
+      "type": "object",
+      "required": [
+        "changes",
+        "cursor",
+        "hasMore"
+      ],
+      "properties": {
+        "changes": {
+          "description": "Committed changes since the supplied cursor, oldest first.",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/RunChange"
+          }
+        },
+        "cursor": {
+          "description": "Save this cursor only after applying the complete page.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/ChangeCursor"
+            }
+          ]
+        },
+        "hasMore": {
+          "description": "More committed changes were available at read time.",
+          "type": "boolean"
+        },
+        "snapshot": {
+          "description": "Present on the first read or if replay is impossible.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ChangeSnapshot"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "ChangeSnapshot": {
+      "description": "First pages at the same committed point. Use inspect and humans to fetch further pages. A stale continuation requires a fresh cursorless read.",
+      "type": "object",
+      "required": [
+        "humans",
+        "projection",
+        "reason"
+      ],
+      "properties": {
+        "humans": {
+          "description": "First human page, including any retained decisions on that page.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/HumanPage030"
+            }
+          ]
+        },
+        "projection": {
+          "description": "First runtime page.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/RuntimeProjectionPage030"
+            }
+          ]
+        },
+        "reason": {
+          "description": "Reason for refreshing the entire view.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/SnapshotReason"
+            }
+          ]
         }
       },
       "additionalProperties": false
@@ -238,7 +712,131 @@
           "additionalProperties": false
         },
         {
-          "description": "Read the accepted turn of a successful Argentic, Claude Code or OpenCode activation.",
+          "description": "Read the initial snapshot or a page of committed changes.",
+          "type": "object",
+          "required": [
+            "op",
+            "query"
+          ],
+          "properties": {
+            "after": {
+              "description": "Last applied cursor. Omit for an initial snapshot.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/ChangeCursor"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "changes"
+              ]
+            },
+            "query": {
+              "description": "Captured run identity.",
+              "allOf": [
+                {
+                  "$ref": "#/definitions/RuntimeProjectionQuery030"
+                }
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Wait for one page of committed changes. Repeat with its cursor to follow.",
+          "type": "object",
+          "required": [
+            "op",
+            "query"
+          ],
+          "properties": {
+            "after": {
+              "description": "Last applied cursor. Omit for an immediate snapshot.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/ChangeCursor"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "subscribe"
+              ]
+            },
+            "query": {
+              "description": "Captured run identity.",
+              "allOf": [
+                {
+                  "$ref": "#/definitions/RuntimeProjectionQuery030"
+                }
+              ]
+            },
+            "waitMs": {
+              "description": "Idle timeout in milliseconds. Defaults to 25000 and accepts 0 to 30000.",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "maximum": 30000.0,
+              "minimum": 0.0
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "List adapter capabilities and the allowed harnesses for this host.",
+          "type": "object",
+          "required": [
+            "op"
+          ],
+          "properties": {
+            "op": {
+              "type": "string",
+              "enum": [
+                "capabilities"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Inspect the local session for an agent activation.",
+          "type": "object",
+          "required": [
+            "activationId",
+            "op",
+            "systemStartId"
+          ],
+          "properties": {
+            "activationId": {
+              "description": "Activation identifier from the run projection.",
+              "type": "string"
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "session"
+              ]
+            },
+            "systemStartId": {
+              "description": "Run identifier returned by Start.",
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Read the accepted turn of a successful agent activation.",
           "type": "object",
           "required": [
             "activationId",
@@ -518,7 +1116,31 @@
           ]
         },
         {
-          "description": "Accepted turn of an Argentic, Claude Code or OpenCode activation.",
+          "description": "First pages of a snapshot, committed changes or an idle heartbeat.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/ChangePage"
+            }
+          ]
+        },
+        {
+          "description": "Static session profiles and operator opt-ins.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/CapabilitiesResult"
+            }
+          ]
+        },
+        {
+          "description": "Activation and its assigned session.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/ActivationSession"
+            }
+          ]
+        },
+        {
+          "description": "Accepted turn of a successful agent activation.",
           "allOf": [
             {
               "$ref": "#/definitions/ResponseResult"
@@ -1221,6 +1843,14 @@
         },
         "revision": {
           "type": "string"
+        },
+        "waitStartedAtMs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
         }
       },
       "additionalProperties": false
@@ -1629,6 +2259,7 @@
               "enum": [
                 "preflight",
                 "runs",
+                "capabilities",
                 "shutdown",
                 "quit"
               ]
@@ -1663,6 +2294,9 @@
             "op": {
               "enum": [
                 "inspect",
+                "changes",
+                "subscribe",
+                "session",
                 "response",
                 "humans"
               ]
@@ -1934,7 +2568,35 @@
           ]
         },
         {
-          "description": "Read the accepted turn of a successful Argentic, Claude Code or OpenCode activation.",
+          "description": "Read committed changes or a consistent initial snapshot.",
+          "type": "string",
+          "enum": [
+            "changes"
+          ]
+        },
+        {
+          "description": "Wait for changes or a heartbeat.",
+          "type": "string",
+          "enum": [
+            "subscribe"
+          ]
+        },
+        {
+          "description": "List adapter capabilities.",
+          "type": "string",
+          "enum": [
+            "capabilities"
+          ]
+        },
+        {
+          "description": "Inspect an activation session.",
+          "type": "string",
+          "enum": [
+            "session"
+          ]
+        },
+        {
+          "description": "Read the accepted turn of a successful agent activation.",
           "type": "string",
           "enum": [
             "response"
@@ -2586,7 +3248,7 @@
       ]
     },
     "ResponseResult": {
-      "description": "The accepted turn of an Argentic, Claude Code or OpenCode activation.",
+      "description": "The accepted turn of a successful agent activation.",
       "type": "object",
       "properties": {
         "response": {
@@ -2639,6 +3301,48 @@
           "items": {
             "$ref": "#/definitions/Target030"
           }
+        }
+      },
+      "additionalProperties": false
+    },
+    "RunChange": {
+      "description": "An ordered, content-free notification. Fetch the corresponding attested view for its current value before taking an action.",
+      "type": "object",
+      "required": [
+        "kind",
+        "recordedAtMs",
+        "sequence"
+      ],
+      "properties": {
+        "activationId": {
+          "description": "Activation to refresh when applicable.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "description": "Which fact changed.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/ChangeKind"
+            }
+          ]
+        },
+        "recordedAtMs": {
+          "description": "Host recording time in Unix milliseconds, as an exact decimal string.",
+          "type": "string"
+        },
+        "requestId": {
+          "description": "Human request to refresh when applicable.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sequence": {
+          "description": "Sequence within this run. Wall-clock order is not reliable.",
+          "type": "string"
         }
       },
       "additionalProperties": false
@@ -2849,6 +3553,12 @@
         },
         "stopRequested": {
           "type": "boolean"
+        },
+        "waitDeadlineMs": {
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "workText": {
           "type": [
@@ -3486,6 +4196,145 @@
         }
       },
       "additionalProperties": false
+    },
+    "SessionCapabilities": {
+      "description": "Session operations exposed by a host adapter. A registered profile is an upper bound. An installation, document or policy can further restrict it.",
+      "type": "object",
+      "required": [
+        "acceptedResponse",
+        "changeModel",
+        "containedStop",
+        "continuity",
+        "newInstance",
+        "operatorHold",
+        "queue",
+        "restartCheckpoint",
+        "steer"
+      ],
+      "properties": {
+        "acceptedResponse": {
+          "description": "Identify the final turn and validated results in the work journal.",
+          "type": "boolean"
+        },
+        "changeModel": {
+          "description": "Change the model of an existing instance without another Start.",
+          "type": "boolean"
+        },
+        "containedStop": {
+          "description": "Stop the local work and join its contained descendants.",
+          "type": "boolean"
+        },
+        "continuity": {
+          "description": "Preserve shared or named instance history within one live supervisor.",
+          "type": "boolean"
+        },
+        "newInstance": {
+          "description": "Isolate the history of each `instance: new` activation.",
+          "type": "boolean"
+        },
+        "operatorHold": {
+          "description": "Interrupt and resume work under the same live operator and supervisor.",
+          "type": "boolean"
+        },
+        "queue": {
+          "description": "Serialize successive work on the same instance.",
+          "type": "boolean"
+        },
+        "restartCheckpoint": {
+          "description": "Support restoring a verified checkpoint after process exit. This requires retained evidence for the particular activation.",
+          "type": "boolean"
+        },
+        "steer": {
+          "description": "Attempt delivery to a running turn with the AgSDL queue fallback.",
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "SessionCheckpointStatus": {
+      "description": "State of an explicit import into a new Start, independent of live holds.",
+      "oneOf": [
+        {
+          "description": "The host cannot restore an external provider session from this adapter.",
+          "type": "string",
+          "enum": [
+            "unsupported"
+          ]
+        },
+        {
+          "description": "No eligible, readable checkpoint is retained for this activation.",
+          "type": "string",
+          "enum": [
+            "unavailable"
+          ]
+        },
+        {
+          "description": "The latest accepted history is eligible for revalidation at Start. No permission, live credential or remote session is implied.",
+          "type": "string",
+          "enum": [
+            "retained"
+          ]
+        }
+      ]
+    },
+    "SessionResponseStatus": {
+      "description": "Whether the accepted turn can be read separately from visible history.",
+      "oneOf": [
+        {
+          "description": "There is no successful joined result for this activation.",
+          "type": "string",
+          "enum": [
+            "notAccepted"
+          ]
+        },
+        {
+          "description": "[`Host::read_response`] can return this turn, including a silent one.",
+          "type": "string",
+          "enum": [
+            "available"
+          ]
+        },
+        {
+          "description": "The journal proves success but cannot isolate a unique final answer.",
+          "type": "string",
+          "enum": [
+            "incomplete"
+          ]
+        },
+        {
+          "description": "This adapter has no supported response reader.",
+          "type": "string",
+          "enum": [
+            "unsupported"
+          ]
+        }
+      ]
+    },
+    "SnapshotReason": {
+      "description": "Why a client must initialize its local state from the supplied snapshot.",
+      "oneOf": [
+        {
+          "description": "No cursor was supplied.",
+          "type": "string",
+          "enum": [
+            "initial"
+          ]
+        },
+        {
+          "description": "The requested position fell outside the retained history.",
+          "type": "string",
+          "enum": [
+            "expired"
+          ]
+        },
+        {
+          "description": "The same sequence no longer names the same history.",
+          "type": "string",
+          "enum": [
+            "replaced"
+          ]
+        }
+      ]
     },
     "SourceDiagnostic": {
       "type": "object",

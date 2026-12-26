@@ -23,6 +23,24 @@ Chaque agent déclare son `harness` dans le workflow. L’opérateur active les 
 
 L’[exemple de relecture](crates/argentic-runtime/examples/fixtures/cli-review.json) fait travailler Claude Code puis OpenCode sur un même fichier en lecture seule. Les deux utilisent les outils et les permissions d’Argentic. Ces profils nécessitent AgSDL 0.4.0, 0.5.0 ou le prototype d’entrée de flow. Le [guide de configuration](crates/argentic-runtime/HOST.md#claude-code-and-opencode) détaille les versions compatibles, l’accès aux modèles et les limites de chaque profil.
 
+## Piloter une exécution depuis plusieurs clients
+
+Sur Unix, lancez l’hôte avec `--serve --stop-on-exit` pour qu’une fermeture du
+terminal client laisse le workflow actif. Chaque client se connecte avec
+`argentic-host --connect --data DIR`. Tous les clients du même utilisateur
+ont les droits de l’opérateur. Réservez ce répertoire privé à l’hôte.
+
+- `capabilities` indique les harnais enregistrés et autorisés. `preflight` vérifie le workflow choisi.
+- `changes` lit l’état et les demandes humaines. `subscribe` reprend au dernier curseur enregistré.
+- `session` décrit l’activation et son instance. `response` relit le tour accepté.
+- `--resume-after-restart` active la reprise des exécutions éligibles après un arrêt brutal de l’hôte.
+
+Avant d’ouvrir une base existante avec cette version de développement,
+arrêtez l’hôte et sauvegardez son répertoire privé. La migration
+`standalone-018` ajoute le journal des changements.
+[Guide du serveur local](crates/argentic-runtime/HOST.md#local-server-and-multiple-clients)
+et [retour à la révision 017](crates/argentic-runtime/HOST.md#roll-back-to-standalone-017).
+
 ## Version 0.3.0
 
 Le cœur, le runtime et le harnais Rust passent ensemble en **0.3.0**.

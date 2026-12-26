@@ -1,4 +1,7 @@
-use super::{ArgenticResponse, RunInventoryEntry, RunInventoryPage, RunRecord};
+use super::{
+    ActivationSession, ArgenticResponse, ChangeCursor, ChangePage, RunInventoryEntry,
+    RunInventoryPage, RunRecord, SessionCapabilities,
+};
 use crate::{
     api::{
         DeliveryReceipt030, DeliveryRequest030, EngineEntry, EngineSourceRevision, HumanSubmission,
@@ -50,7 +53,36 @@ pub enum Command {
         /// Cursor received from the previous page.
         continuation: Option<RuntimeProjectionContinuation030>,
     },
-    /// Read the accepted turn of a successful Argentic, Claude Code or OpenCode activation.
+    /// Read the initial snapshot or a page of committed changes.
+    Changes {
+        /// Captured run identity.
+        query: RuntimeProjectionQuery030,
+        /// Last applied cursor. Omit for an initial snapshot.
+        after: Option<ChangeCursor>,
+    },
+    /// Wait for one page of committed changes. Repeat with its cursor to follow.
+    Subscribe {
+        /// Captured run identity.
+        query: RuntimeProjectionQuery030,
+        /// Last applied cursor. Omit for an immediate snapshot.
+        after: Option<ChangeCursor>,
+        /// Idle timeout in milliseconds. Defaults to 25000 and accepts 0 to 30000.
+        #[serde(rename = "waitMs")]
+        #[schemars(range(max = 30000))]
+        wait_ms: Option<u64>,
+    },
+    /// List adapter capabilities and the allowed harnesses for this host.
+    Capabilities {},
+    /// Inspect the local session for an agent activation.
+    Session {
+        /// Run identifier returned by Start.
+        #[serde(rename = "systemStartId")]
+        system_start_id: String,
+        /// Activation identifier from the run projection.
+        #[serde(rename = "activationId")]
+        activation_id: String,
+    },
+    /// Read the accepted turn of a successful agent activation.
     Response {
         /// Run identifier returned by Start.
         #[serde(rename = "systemStartId")]
@@ -116,6 +148,19 @@ impl Command {
             Self::Inspect { query, .. } => {
                 (Operation::Inspect, Some(&query.system_start_id), None, None)
             }
+            Self::Changes { query, .. } => {
+                (Operation::Changes, Some(&query.system_start_id), None, None)
+            }
+            Self::Subscribe { query, .. } => (
+                Operation::Subscribe,
+                Some(&query.system_start_id),
+                None,
+                None,
+            ),
+            Self::Capabilities {} => (Operation::Capabilities, None, None, None),
+            Self::Session {
+                system_start_id, ..
+            } => (Operation::Session, Some(system_start_id), None, None),
             Self::Response {
                 system_start_id, ..
             } => (Operation::Response, Some(system_start_id), None, None),
@@ -182,7 +227,15 @@ pub enum Operation {
     Runs,
     /// Read a page of a retained run projection.
     Inspect,
-    /// Read the accepted turn of a successful Argentic, Claude Code or OpenCode activation.
+    /// Read committed changes or a consistent initial snapshot.
+    Changes,
+    /// Wait for changes or a heartbeat.
+    Subscribe,
+    /// List adapter capabilities.
+    Capabilities,
+    /// Inspect an activation session.
+    Session,
+    /// Read the accepted turn of a successful agent activation.
     Response,
     /// Read a page of attested human requests.
     Humans,
@@ -239,7 +292,17 @@ pub struct StartResult {
     pub source: EngineSourceRevision,
 }
 
-/// The accepted turn of an Argentic, Claude Code or OpenCode activation.
+/// Adapter declarations. Only opted-in harnesses can be used, subject to preflight.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CapabilitiesResult {
+    /// Registered session adapters, without querying any external providers.
+    pub harnesses: std::collections::BTreeMap<String, SessionCapabilities>,
+    /// Explicit operator opt-ins for preflight, Start and optional recovery.
+    pub allowed_harnesses: std::collections::BTreeSet<String>,
+}
+
+/// The accepted turn of a successful agent activation.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ResponseResult {
@@ -293,9 +356,12 @@ fn interrupt_correlation_schema() -> Vec<schemars::schema::Schema> {
 
     let fields = ["systemStartId", "requestId", "deliveryId"];
     let cases: [(&[Operation], &[&str]); 5] = [
-        (&[Preflight, Runs, Shutdown, Quit], &[]),
+        (&[Preflight, Runs, Capabilities, Shutdown, Quit], &[]),
         (&[Start], &["requestId"]),
-        (&[Inspect, Response, Humans], &["systemStartId"]),
+        (
+            &[Inspect, Changes, Subscribe, Session, Response, Humans],
+            &["systemStartId"],
+        ),
         (
             &[Answer, ControlRun, Stop, ResolveStop],
             &["systemStartId", "requestId"],
@@ -394,7 +460,13 @@ pub enum CommandResult {
     RunsPage(RunInventoryPage),
     /// Retained runtime state.
     Inspect(RuntimeProjectionPage030),
-    /// Accepted turn of an Argentic, Claude Code or OpenCode activation.
+    /// First pages of a snapshot, committed changes or an idle heartbeat.
+    Changes(Box<ChangePage>),
+    /// Static session profiles and operator opt-ins.
+    Capabilities(CapabilitiesResult),
+    /// Activation and its assigned session.
+    Session(Box<ActivationSession>),
+    /// Accepted turn of a successful agent activation.
     Response(ResponseResult),
     /// Attested human requests.
     Humans(HumanPage030),
@@ -549,6 +621,8 @@ mod tests {
             json!({"result":{"response":{"text":"done","finishedBy":"submit","results":{"n":1}}}}),
             json!({"result":{"response":null,"text":"done"}}),
             json!({"interrupted":{"op":"response","outcome":"uncertain"}}),
+            json!({"interrupted":{"op":"subscribe","outcome":"uncertain"}}),
+            json!({"interrupted":{"op":"changes","outcome":"uncertain","systemStartId":"sys","deliveryId":"d"}}),
             json!({"interrupted":{"op":"start","outcome":"uncertain"}}),
             json!({"interrupted":{"op":"start","outcome":"uncertain","requestId":"r","deliveryId":"d"}}),
             json!({"interrupted":{"op":"deliver","outcome":"uncertain","systemStartId":"run","deliveryId":null}}),
