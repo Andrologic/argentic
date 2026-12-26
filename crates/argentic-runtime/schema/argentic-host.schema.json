@@ -352,6 +352,25 @@
       },
       "additionalProperties": false
     },
+    "ArgenticSessionCheckpoint": {
+      "description": "Identifies an accepted work from which to restore one continuous session.",
+      "type": "object",
+      "required": [
+        "activationId",
+        "systemStartId"
+      ],
+      "properties": {
+        "activationId": {
+          "description": "Last accepted activation in the continuous instance.",
+          "type": "string"
+        },
+        "systemStartId": {
+          "description": "Run whose retained history is eligible for import.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
     "Branch030": {
       "type": "object",
       "required": [
@@ -777,6 +796,47 @@
           "additionalProperties": false
         },
         {
+          "description": "Admit a new run with a retained continuous Argentic conversation.",
+          "type": "object",
+          "required": [
+            "checkpoint",
+            "op",
+            "requestId"
+          ],
+          "properties": {
+            "checkpoint": {
+              "description": "Last accepted activation of the previous continuous instance.",
+              "allOf": [
+                {
+                  "$ref": "#/definitions/ArgenticSessionCheckpoint"
+                }
+              ]
+            },
+            "entry": {
+              "description": "New entry delivery, when the flow has an entry.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/EngineEntry"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "startFromCheckpoint"
+              ]
+            },
+            "requestId": {
+              "description": "Idempotency key for the new run.",
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
           "description": "List retained Starts.",
           "type": "object",
           "required": [
@@ -826,6 +886,31 @@
               "type": "string",
               "enum": [
                 "inspect"
+              ]
+            },
+            "query": {
+              "description": "Captured run identity.",
+              "allOf": [
+                {
+                  "$ref": "#/definitions/RuntimeProjectionQuery030"
+                }
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Replay one run in a read-only snapshot and compare retained evidence.",
+          "type": "object",
+          "required": [
+            "op",
+            "query"
+          ],
+          "properties": {
+            "op": {
+              "type": "string",
+              "enum": [
+                "verify"
               ]
             },
             "query": {
@@ -1281,6 +1366,14 @@
           "allOf": [
             {
               "$ref": "#/definitions/RuntimeProjectionPage030"
+            }
+          ]
+        },
+        {
+          "description": "Full replay comparison for the selected run.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/ReplayReport"
             }
           ]
         },
@@ -2507,7 +2600,8 @@
             "deliveryId": false,
             "op": {
               "enum": [
-                "start"
+                "start",
+                "startFromCheckpoint"
               ]
             },
             "requestId": {
@@ -2525,6 +2619,7 @@
             "op": {
               "enum": [
                 "inspect",
+                "verify",
                 "changes",
                 "subscribe",
                 "usage",
@@ -2786,6 +2881,13 @@
           ]
         },
         {
+          "description": "Admit a new run with a retained continuous Argentic conversation.",
+          "type": "string",
+          "enum": [
+            "startFromCheckpoint"
+          ]
+        },
+        {
           "description": "List retained Starts.",
           "type": "string",
           "enum": [
@@ -2797,6 +2899,13 @@
           "type": "string",
           "enum": [
             "inspect"
+          ]
+        },
+        {
+          "description": "Compare the retained journals for a run.",
+          "type": "string",
+          "enum": [
+            "verify"
           ]
         },
         {
@@ -3382,6 +3491,122 @@
         }
       },
       "additionalProperties": false
+    },
+    "ReplayArea": {
+      "description": "Which part of the journal first failed comparison. All labels are local constants. Raw messages, paths, comparison values and event IDs stay private.",
+      "oneOf": [
+        {
+          "description": "Start capture, compiled plan or source identity.",
+          "type": "string",
+          "enum": [
+            "capture"
+          ]
+        },
+        {
+          "description": "Flow transition, event or state.",
+          "type": "string",
+          "enum": [
+            "flow"
+          ]
+        },
+        {
+          "description": "Agent admission, decision or work journal.",
+          "type": "string",
+          "enum": [
+            "work"
+          ]
+        },
+        {
+          "description": "Effect, settlement, handoff or physical evidence.",
+          "type": "string",
+          "enum": [
+            "effect"
+          ]
+        },
+        {
+          "description": "Human request and durable clock arbitration.",
+          "type": "string",
+          "enum": [
+            "human"
+          ]
+        }
+      ]
+    },
+    "ReplayReport": {
+      "description": "A read-only comparison. It does not certify external side effects, authenticate provider responses or grant permission to restart a run.",
+      "type": "object",
+      "required": [
+        "revision",
+        "scope",
+        "status"
+      ],
+      "properties": {
+        "difference": {
+          "description": "First category that could not be matched, if any.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ReplayArea"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "revision": {
+          "description": "Flow revision at the start of the read transaction.",
+          "type": "string"
+        },
+        "scope": {
+          "description": "Source and run from the checked snapshot.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/RuntimeProjectionScope030"
+            }
+          ]
+        },
+        "status": {
+          "description": "Result of replaying the retained flow, agent work and clock journals.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/ReplayStatus"
+            }
+          ]
+        },
+        "verdict": {
+          "description": "Workflow verdict in the same snapshot, independent of consistency.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "ReplayStatus": {
+      "description": "Outcome for the exact snapshot and revision returned by the host.",
+      "oneOf": [
+        {
+          "description": "Flow, agent work and human/clock histories agree with retained state.",
+          "type": "string",
+          "enum": [
+            "consistent"
+          ]
+        },
+        {
+          "description": "A mismatch was observed while work or settlement could still be in progress.",
+          "type": "string",
+          "enum": [
+            "unsettled"
+          ]
+        },
+        {
+          "description": "A mismatch was observed for a terminal run after supervision ended.",
+          "type": "string",
+          "enum": [
+            "diverged"
+          ]
+        }
+      ]
     },
     "Reply": {
       "description": "One line emitted by the host. A command receives at most one result or interrupted record. Readiness and disconnect notices are independent of commands.",

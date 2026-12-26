@@ -1992,10 +1992,12 @@ async fn resumed_argentic_work_compacts_an_old_mission_without_repository_guidan
         activation_id: state["activations"][0]["id"].as_str().unwrap().into(),
     };
 
-    // Simulate history recorded when the provider had a larger context window.
+    // Simulate a single-work checkpoint from before digests, recorded when
+    // the provider had a larger context window. A bound transcript cannot
+    // be rewritten without invalidating the import.
     let seeded = sqlx::query(
         "UPDATE engine_argentic_session_checkpoints
-         SET history = CAST(json_replace(CAST(history AS TEXT), '$.messages[0].User', ?) AS BLOB)
+         SET history = CAST(json_replace(json_remove(CAST(history AS TEXT), '$.restartDigest'), '$.messages[0].User', ?) AS BLOB)
          WHERE system_id = ? AND activation_id = ?
            AND json_type(CAST(history AS TEXT), '$.messages[0].User') = 'text'",
     )

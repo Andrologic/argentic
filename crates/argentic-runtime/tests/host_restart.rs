@@ -86,8 +86,13 @@ impl Process {
     }
 
     async fn open_with_env(root: &Path, policy: &[u8], resume: bool, env: &[(&str, &str)]) -> Self {
-        let mut child = Self::command(root, policy, resume)
-            .envs(env.iter().copied())
+        let mut command = Self::command(root, policy, resume);
+        command.envs(env.iter().copied());
+        Self::spawn(command).await
+    }
+
+    async fn spawn(mut command: Command) -> Self {
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .kill_on_drop(true)
@@ -1251,6 +1256,9 @@ mod waits;
 
 #[path = "host_restart/limits.rs"]
 mod limits;
+
+#[path = "host_restart/verification.rs"]
+mod verification;
 
 #[cfg(unix)]
 #[path = "host_restart/local.rs"]

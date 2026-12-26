@@ -1,6 +1,7 @@
 use super::{
-    ActivationSession, ArgenticResponse, ChangeCursor, ChangePage, HostCapacity, RunInventoryEntry,
-    RunInventoryPage, RunRecord, SessionCapabilities, UsageReport,
+    ActivationSession, ArgenticResponse, ArgenticSessionCheckpoint, ChangeCursor, ChangePage,
+    HostCapacity, ReplayReport, RunInventoryEntry, RunInventoryPage, RunRecord,
+    SessionCapabilities, UsageReport,
 };
 use crate::{
     api::{
@@ -41,6 +42,16 @@ pub enum Command {
         /// Entry delivery, when the flow has an entry.
         entry: Option<EngineEntry>,
     },
+    /// Admit a new run with a retained continuous Argentic conversation.
+    StartFromCheckpoint {
+        /// Idempotency key for the new run.
+        #[serde(rename = "requestId")]
+        request_id: String,
+        /// New entry delivery, when the flow has an entry.
+        entry: Option<EngineEntry>,
+        /// Last accepted activation of the previous continuous instance.
+        checkpoint: ArgenticSessionCheckpoint,
+    },
     /// List retained Starts.
     Runs {
         /// Page query. Omit it for an unpaged inventory.
@@ -52,6 +63,11 @@ pub enum Command {
         query: RuntimeProjectionQuery030,
         /// Cursor received from the previous page.
         continuation: Option<RuntimeProjectionContinuation030>,
+    },
+    /// Replay one run in a read-only snapshot and compare retained evidence.
+    Verify {
+        /// Captured run identity.
+        query: RuntimeProjectionQuery030,
     },
     /// Read the initial snapshot or a page of committed changes.
     Changes {
@@ -151,6 +167,9 @@ impl Command {
         let (op, system_start_id, request_id, delivery_id) = match self {
             Self::Preflight { .. } => (Operation::Preflight, None, None, None),
             Self::Start { request_id, .. } => (Operation::Start, None, Some(request_id), None),
+            Self::StartFromCheckpoint { request_id, .. } => {
+                (Operation::StartFromCheckpoint, None, Some(request_id), None)
+            }
             Self::Runs { .. } => (Operation::Runs, None, None, None),
             Self::Inspect { query, .. } => {
                 (Operation::Inspect, Some(&query.system_start_id), None, None)
@@ -165,6 +184,7 @@ impl Command {
                 None,
             ),
             Self::Usage { query } => (Operation::Usage, Some(&query.system_start_id), None, None),
+            Self::Verify { query } => (Operation::Verify, Some(&query.system_start_id), None, None),
             Self::Capacity {} => (Operation::Capacity, None, None, None),
             Self::Capabilities {} => (Operation::Capabilities, None, None, None),
             Self::Session {
@@ -232,10 +252,14 @@ pub enum Operation {
     Preflight,
     /// Admit a run under a caller-supplied request ID.
     Start,
+    /// Admit a new run with a retained continuous Argentic conversation.
+    StartFromCheckpoint,
     /// List retained Starts.
     Runs,
     /// Read a page of a retained run projection.
     Inspect,
+    /// Compare the retained journals for a run.
+    Verify,
     /// Read committed changes or a consistent initial snapshot.
     Changes,
     /// Wait for changes or a heartbeat.
@@ -373,10 +397,10 @@ fn interrupt_correlation_schema() -> Vec<schemars::schema::Schema> {
             &[Preflight, Runs, Capacity, Capabilities, Shutdown, Quit],
             &[],
         ),
-        (&[Start], &["requestId"]),
+        (&[Start, StartFromCheckpoint], &["requestId"]),
         (
             &[
-                Inspect, Changes, Subscribe, Usage, Session, Response, Humans,
+                Inspect, Verify, Changes, Subscribe, Usage, Session, Response, Humans,
             ],
             &["systemStartId"],
         ),
@@ -478,6 +502,8 @@ pub enum CommandResult {
     RunsPage(RunInventoryPage),
     /// Retained runtime state.
     Inspect(RuntimeProjectionPage030),
+    /// Full replay comparison for the selected run.
+    Verify(Box<ReplayReport>),
     /// First pages of a snapshot, committed changes or an idle heartbeat.
     Changes(Box<ChangePage>),
     /// Measurements and coverage by agent, harness and model.
@@ -648,6 +674,8 @@ mod tests {
             json!({"interrupted":{"op":"subscribe","outcome":"uncertain"}}),
             json!({"interrupted":{"op":"changes","outcome":"uncertain","systemStartId":"sys","deliveryId":"d"}}),
             json!({"interrupted":{"op":"start","outcome":"uncertain"}}),
+            json!({"interrupted":{"op":"startFromCheckpoint","outcome":"uncertain","systemStartId":"old","requestId":"new"}}),
+            json!({"interrupted":{"op":"verify","outcome":"uncertain"}}),
             json!({"interrupted":{"op":"start","outcome":"uncertain","requestId":"r","deliveryId":"d"}}),
             json!({"interrupted":{"op":"deliver","outcome":"uncertain","systemStartId":"run","deliveryId":null}}),
         ] {

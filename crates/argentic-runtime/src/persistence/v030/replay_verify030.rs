@@ -470,6 +470,19 @@ pub(crate) async fn verify_recovered_call(
         })
 }
 
+/// Compare the complete retained journals without returning private proof data
+/// to the standalone operator. Only a local field label crosses this boundary.
+pub(crate) async fn compare_snapshot(
+    db: &mut SqliteConnection,
+    system: &str,
+    invocation: &str,
+) -> std::result::Result<(), String> {
+    verify(db, system, invocation, true)
+        .await
+        .map(drop)
+        .map_err(|error| error.field)
+}
+
 async fn verify(
     db: &mut SqliteConnection,
     system: &str,

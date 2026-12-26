@@ -96,8 +96,9 @@ périmètre Argentic, Claude Code et OpenCode.
 
 ## Réutiliser un historique Argentic
 
-Activez la conservation avant le démarrage avec
-`Host::with_argentic_session_checkpoints()` ou `Host::open_resuming`.
+Activez la conservation avant le démarrage avec `--retain-checkpoints`
+ou `Host::with_argentic_session_checkpoints()`. Les options de reprise
+automatique `--resume-after-restart` et `Host::open_resuming` l’activent aussi.
 Le champ `checkpoint` indique `unsupported` pour les harnais externes,
 `unavailable` en l’absence de point admissible ou `retained` si
 l’historique est lisible et candidat à un nouvel import. Seul le dernier
@@ -112,3 +113,23 @@ catalogue. L’exécuteur vérifie encore l’identité du fournisseur avant
 d’envoyer l’historique. Une lecture de session ne réexécute aucun outil.
 Les transcriptions et réponses peuvent contenir des données privées de
 l’espace de travail.
+
+En ligne de commande, utilisez les identifiants de l’exécution précédente
+et choisissez de nouveaux identifiants pour la demande et son entrée.
+
+```json
+{"op":"startFromCheckpoint","requestId":"suite-1","entry":{"deliveryId":"entree-2","messageJson":"{\"prompt\":\"Relis la nouvelle version.\"}"},"checkpoint":{"systemStartId":"run-id","activationId":"activation-id"}}
+```
+
+Le workflow repart de son entrée. La première activation de la même
+instance continue reçoit l’historique. Répétez la commande à l’identique
+en cas de perte de connexion pour retrouver le même reçu. L’import ne
+convient pas aux workflows contenant une attente durable.
+
+Pour contrôler les journaux d’une exécution, envoyez `verify` avec la même
+`query` que pour `inspect`. Le résultat contient le verdict du workflow
+et un état de cohérence distinct. Si `status` vaut `unsettled`, relancez
+la vérification après la dernière confirmation du superviseur. Une
+divergence persistante indique la première catégorie concernée sans
+révéler les valeurs comparées. Cette commande ne rejoue aucun effet
+externe et ne donne aucune autorisation de reprendre l’exécution.

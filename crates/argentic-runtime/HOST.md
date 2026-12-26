@@ -241,6 +241,7 @@ receipt IDs, revisions and cursors as opaque.
 | `start`, `start_with_harnesses`, `start_with_argentic_session_checkpoint` | Request ID, optional entry, harness opt-in and optional explicit checkpoint through the checkpoint method | `RetainedStart030` with receipt and native capture |
 | `runs`, `runs_page` | No arguments or an exclusive Start request-ID cursor | `Vec<RunRecord>` or `RunInventoryPage` |
 | `projection`, `humans` | Run query or human scope, with the corresponding optional continuation | `RuntimeProjectionPage030` or `HumanPage030` |
+| `verify` | Borrowed projection query | Replay status and first area of disagreement in one database snapshot |
 | `submit_person`, `control_run`, `deliver`, `stop` | `HumanSubmission`, `OperatorRequest`, `DeliveryRequest030` or `EngineStopRequest` | `HumanSubmissionReceipt`, `FlowReceipt030`, `DeliveryReceipt030` or `PublicStopState`, respectively |
 | `resolve_stop` | `StopResolution` referencing the original request from a previous host | Durable operator attestation |
 | `active_runs`, `shutdown_started` | No arguments | Run IDs that need shutdown consent or whether admission has closed |
@@ -1395,7 +1396,8 @@ has applied. Interrupting this proxy only detaches its subscription.
 
 Pass `--limits FILE` when starting either a server or a stdio host.
 `argentic-host --limits-schema` prints the [configuration schema](schema/host-limits.schema.json).
-Every limit is optional. This example allows four live runs and three agents
+Every limit is optional. Use positive integers written without a decimal point
+or exponent. This example allows four live runs and three agents
 at a time. Two of those agents can use the shared group.
 
 ```json
@@ -1512,6 +1514,7 @@ reader and harness-specific codes pass through unchanged.
 | `NOT_FOUND` | No retained record matches the supplied identity. |
 | `OPERATOR_TRANSITION` | The current run or work state does not allow the requested transition. |
 | `PERMISSION` | The approved host policy refused the operation. |
+| `REPLAY_BUSY` | One verification is already running on this host. Retry after it completes. |
 | `RUNTIME_UNAVAILABLE`, `STORAGE` | Native ownership or execution storage is unavailable. |
 | `STORAGE_SCHEMA` | The standalone revision, migration ledger or DDL is incompatible. Use the host version that wrote the database or restore a compatible backup. |
 | `STOP_RECOVERY_QUARANTINED` | The run's retained Stop failed restart checks. Inspect the quarantined run and preserve its storage for investigation. |
@@ -1565,6 +1568,7 @@ snapshot identities, human request ids, revisions or decisions.
 
 ```text
 {"op":"inspect","query":{"systemStartId":"SYSTEM","source":SOURCE_OBJECT,"snapshotId":null}}
+{"op":"verify","query":{"systemStartId":"SYSTEM","source":SOURCE_OBJECT}}
 {"op":"changes","query":{"systemStartId":"SYSTEM","source":SOURCE_OBJECT}}
 {"op":"usage","query":{"systemStartId":"SYSTEM","source":SOURCE_OBJECT}}
 {"op":"subscribe","query":{"systemStartId":"SYSTEM","source":SOURCE_OBJECT},"after":CURSOR_OBJECT,"waitMs":25000}
@@ -1584,6 +1588,25 @@ for one page or a heartbeat (default 25 seconds, maximum 30 seconds).
 Send a new command after each reply. A missing cursor always requests an
 immediate snapshot. When `hasMore` is true, the next call returns without
 waiting. See [Following a run](#following-a-run) for rotation and resync.
+
+`verify` compares the retained flow, handoffs, agent work and human clock
+journals in a single SQLite read transaction. Use it on demand, since the
+cost grows with the full history. The reply includes the selected scope,
+flow revision and workflow verdict. Its separate `status` means the following.
+
+| Status | Interpretation |
+| --- | --- |
+| `consistent` | The retained evidence checked by replay agreed in this snapshot. |
+| `unsettled` | A mismatch was observed while work or settlement could still be active. A verdict can precede the final clock acknowledgement. Check again after settlement. |
+| `diverged` | A mismatch remained on a terminal run after supervision ended. Preserve the directory and investigate before further use. |
+
+`difference` is null on agreement. Otherwise it names the first area,
+one of `capture`, `flow`, `work`, `effect` or `human`. The report omits
+comparison values and transcripts. A foreign snapshot or an unreadable
+projection fails the command. Verification neither executes tools nor
+attests to external effects, provider identity, checkpoint contents or
+authority to resume. See the [offline verifier](#retained-work-tickets-and-decisions)
+for the scope of the comparison and detailed diagnostics on a quiesced copy.
 
 `capabilities` lists the session operations of registered adapters in
 `harnesses` and the operator opt-ins in `allowedHarnesses`. Use `preflight`
@@ -1701,7 +1724,8 @@ The host should restrict access to these reports because they can contain
 workspace paths. Delivery is best effort. A full or closed channel does not
 delay Stop. The report is diagnostic evidence and does not authorize replay.
 
-`standalone::Host::with_argentic_session_checkpoints` opts into staging
+`--retain-checkpoints` or `standalone::Host::with_argentic_session_checkpoints`
+opts into staging
 conversation history for completed continuous Argentic work in the private
 engine database. Each row carries the source run, activation, instance
 and owner identifiers. Staging the newest point in an instance also
@@ -1713,6 +1737,26 @@ by run and activation. It requires the same captured source, an accepted
 successful result with a confirmed physical join, and no active physical
 work in the source run. A newer started work on the same instance makes an
 older point ineligible. The returned transcript is private workspace data.
+
+For a new run seeded with that conversation, use the two IDs of a
+`session` with `checkpoint: "retained"`. Supply a new request ID and a new
+entry delivery ID. The operator protocol accepts this reference only.
+
+```json
+{"op":"startFromCheckpoint","requestId":"follow-up","entry":{"deliveryId":"entry-2","messageJson":"{\"prompt\":\"Review the updated draft.\"}"},"checkpoint":{"systemStartId":"SYSTEM","activationId":"ACTIVATION"}}
+```
+
+The new run starts at its entry. The first matching continuous Argentic
+instance receives the earlier history. Its source, permissions, workspace
+and provider catalogue must still match. The host checks the transcript
+against the originating attempt before admission and again before use.
+Legacy single-work records without a digest retain their earlier eligibility
+checks. The executor verifies the live provider binding before sending history.
+An exact retry returns the new run's receipt. Changing the checkpoint under
+the same request ID returns `CORRELATION`. Neither this command nor
+`--retain-checkpoints` enables automatic restart. `--resume-after-restart`
+also enables retention. A workflow with durable waits cannot import a
+cross-run checkpoint. See [restart eligibility](#recovery-after-a-host-restart).
 
 `standalone::Host::read_agent_mcp_http_intents` reads unsettled HTTP
 tool dispatch intents for a run belonging to the current source. Each

@@ -94,10 +94,12 @@ mod limits;
 pub use limits::{DeliveryBacklogLimits, HostCapacity, HostLimits};
 mod observation;
 mod recovery;
+mod verification;
 pub use observation::{
     ChangeCursor, ChangeKind, ChangePage, ChangeSnapshot, RunChange, RunSubscription,
     SnapshotReason,
 };
+pub use verification::{ReplayArea, ReplayReport, ReplayStatus};
 #[cfg(windows)]
 pub(crate) mod windows_storage;
 
@@ -512,6 +514,7 @@ pub struct Host {
     shutdown_complete: Arc<AtomicBool>,
     start_slots: Option<Arc<Semaphore>>,
     protect_recovery_capacity: bool,
+    replay_slot: Arc<Semaphore>,
     quarantined: u32,
     durable_waits: bool,
 }
@@ -996,6 +999,7 @@ impl Host {
             shutdown_complete: Arc::new(AtomicBool::new(false)),
             start_slots: None,
             protect_recovery_capacity: false,
+            replay_slot: Arc::new(Semaphore::new(1)),
             quarantined: 0,
             durable_waits: resume.is_some(),
         })?;
@@ -1443,6 +1447,7 @@ impl Host {
             shutdown_complete: self.shutdown_complete.clone(),
             start_slots: None,
             protect_recovery_capacity: self.protect_recovery_capacity,
+            replay_slot: self.replay_slot.clone(),
             quarantined: self.quarantined,
             durable_waits: self.durable_waits,
         };

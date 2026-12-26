@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- `verify` compares retained journals in a live read-only snapshot.
+  `--retain-checkpoints` and `startFromCheckpoint` expose explicit Argentic
+  conversation imports to operators. Imported histories with a recorded
+  digest are checked against the originating attempt before admission and use.
+  [Commands](crates/argentic-runtime/HOST.md#commands)
+
 - `--limits FILE` applies host, harness, model group and delivery limits
   before recovery. `capacity` shows current occupancy and demand.
   [Scheduling](docs/scheduling.md) and [configuration schema](crates/argentic-runtime/schema/host-limits.schema.json)

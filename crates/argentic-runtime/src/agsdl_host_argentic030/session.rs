@@ -37,10 +37,12 @@ use crate::{
 const MAX_IDLE_JSON_BYTES: usize = 64 * 1024 * 1024;
 
 /// Identifies an accepted work from which to restore one continuous session.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ArgenticSessionCheckpoint {
+    /// Run whose retained history is eligible for import.
     pub system_start_id: String,
+    /// Last accepted activation in the continuous instance.
     pub activation_id: String,
 }
 
@@ -296,7 +298,8 @@ impl RestartCheckpoint {
             &capture.identity.system_start_id,
             &self.activation,
             Some(&provider),
-            Some(&self),
+            &self.attempt,
+            self.multiple,
         )?;
         executor.run_requests = budget
             .and_then(|budget| budget.restore(executor.run_requests.limit()))
@@ -322,6 +325,15 @@ pub(crate) async fn prepare_resume(
         &checkpoint.system_start_id,
         &checkpoint.activation_id,
         CheckpointUse::Import,
+    )
+    .await?;
+    // Validate the retained transcript before reserving a new Start. The
+    // executor repeats this check with the live provider before transmission.
+    checked_history(
+        &mut tx,
+        &checkpoint.system_start_id,
+        &checkpoint.activation_id,
+        None,
     )
     .await?;
     tx.commit().await?;
@@ -372,8 +384,11 @@ pub(crate) async fn retained_checkpoint(
             _ => Err(error),
         };
     }
-    let raw = checkpoint_bytes(db, system_id, activation_id).await?;
-    Ok(decode_checkpoint(&raw, system_id, activation_id, None, None).is_ok())
+    match checked_history(db, system_id, activation_id, None).await {
+        Ok(_) => Ok(true),
+        Err(error) if error.code == "ARGENTIC_SESSION_CHECKPOINT_UNAVAILABLE" => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 async fn load_checkpoint(
@@ -396,23 +411,38 @@ async fn load_checkpoint(
         },
     )
     .await?;
-    let raw = checkpoint_bytes(&mut tx, system_id, activation_id).await?;
+    let history = checked_history(&mut tx, system_id, activation_id, provider).await?;
     tx.commit().await?;
-    decode_checkpoint(&raw, system_id, activation_id, provider, None).map(|(history, _)| history)
+    Ok(history)
 }
 
-async fn checkpoint_bytes(
+async fn checked_history(
     db: &mut SqliteConnection,
     system_id: &str,
     activation_id: &str,
-) -> Result<Vec<u8>> {
-    Ok(sqlx::query_scalar(
-        "SELECT history FROM engine_argentic_session_checkpoints WHERE system_id=? AND activation_id=?",
+    provider: Option<&ProviderCredential<'_>>,
+) -> Result<Vec<Message>> {
+    let (raw, attempt, multiple): (Vec<u8>, Option<String>, bool) = sqlx::query_as(
+        "SELECT c.history, h.receipt_json ->> '$.workAttempt.providerAttemptId',
+                EXISTS(SELECT 1 FROM engine_argentic_session_checkpoints p
+                       WHERE p.system_id=c.system_id AND p.invocation_id=c.invocation_id
+                         AND p.instance_id=c.instance_id AND p.activation_id<>c.activation_id)
+         FROM engine_argentic_session_checkpoints c
+         JOIN engine_flow030_work_admissions a USING(system_id,invocation_id,activation_id,owner_epoch)
+         JOIN engine_flow030_handoffs h ON h.system_id=a.system_id AND h.invocation_id=a.invocation_id
+              AND h.effect_id=a.start_effect_id AND h.owner_epoch=a.owner_epoch AND h.generation=a.generation
+         WHERE c.system_id=? AND c.activation_id=?",
     )
     .bind(system_id)
     .bind(activation_id)
-    .fetch_one(db)
-    .await?)
+    .fetch_optional(db)
+    .await?
+    .ok_or_else(unavailable)?;
+    let attempt = attempt
+        .filter(|id| !id.is_empty())
+        .ok_or_else(unavailable)?;
+    decode_checkpoint(&raw, system_id, activation_id, provider, &attempt, multiple)
+        .map(|(history, _)| history)
 }
 
 fn decode_checkpoint(
@@ -420,7 +450,8 @@ fn decode_checkpoint(
     system_id: &str,
     activation_id: &str,
     provider: Option<&ProviderCredential<'_>>,
-    restart: Option<&RestartCheckpoint>,
+    attempt: &str,
+    multiple: bool,
 ) -> Result<(Vec<Message>, Option<RunRequestCheckpoint>)> {
     let raw = std::str::from_utf8(raw).map_err(|_| unavailable())?;
     let (messages, budget, digest) = if raw.starts_with('[') {
@@ -446,11 +477,11 @@ fn decode_checkpoint(
     {
         return Err(unavailable());
     }
-    if let Some(restart) = restart {
+    if !raw.starts_with('[') {
         match digest {
-            Some(stored) if stored == restart_digest(&restart.attempt, &budget, &history)? => (),
+            Some(stored) if stored == restart_digest(attempt, &budget, &history)? => (),
             // Older single-work runs already supported restart with a budget.
-            None if !restart.multiple => (),
+            None if !multiple => (),
             _ => return Err(unavailable()),
         }
     }

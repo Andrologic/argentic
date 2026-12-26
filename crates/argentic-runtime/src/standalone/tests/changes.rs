@@ -30,6 +30,33 @@ async fn waiting(f: &Fixture) -> (Host, api::RuntimeProjectionQuery030, HumanSub
 }
 
 #[tokio::test]
+async fn replay_backpressure_keeps_observation_and_answers_available() {
+    let f = Fixture::new(&WAIT.replace("agsdl-0.3.0", "agsdl-0.7.0"));
+    let (host, query, input) = waiting(&f).await;
+    let slot = host.replay_slot.try_acquire().unwrap();
+    assert_eq!(
+        host.verify(&query).await.unwrap_err().kind(),
+        api::HostErrorCode::ReplayBusy
+    );
+    let before = host.changes(&query, None).await.unwrap();
+    host.submit_person(input).await.unwrap();
+    await_verdict(&host.pool, &query.system_start_id).await;
+    drop(slot);
+    host.engine
+        .flow030()
+        .supervisors
+        .wait(&query.system_start_id)
+        .await
+        .unwrap();
+    let report = host.verify(&query).await.unwrap();
+    assert_eq!(report.scope, before.cursor.scope);
+    assert_eq!(report.status, ReplayStatus::Consistent);
+    assert_eq!(report.verdict.as_deref(), Some("succeeded"));
+    host.shutdown(&[]).await.unwrap();
+    host.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn observes_committed_decisions_once_across_clients_and_restart() {
     let f = Fixture::new(&WAIT.replace("agsdl-0.3.0", "agsdl-0.4.0"));
     let (host, query, input) = waiting(&f).await;

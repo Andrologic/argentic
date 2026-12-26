@@ -59,6 +59,19 @@ async fn execute(
                 source: run.capture.source,
             })
         }
+        Command::StartFromCheckpoint {
+            request_id,
+            entry,
+            checkpoint,
+        } => {
+            let run = host
+                .start_with_argentic_session_checkpoint(request_id, entry, allowed, checkpoint)
+                .await?;
+            CommandResult::Start(StartResult {
+                receipt: run.receipt,
+                source: run.capture.source,
+            })
+        }
         Command::Runs { page: None } => CommandResult::Runs(host.runs().await?),
         Command::Runs { page: Some(page) } => {
             CommandResult::RunsPage(host.runs_page(page.after_request_id.as_deref()).await?)
@@ -67,6 +80,7 @@ async fn execute(
             query,
             continuation,
         } => CommandResult::Inspect(host.projection(query, continuation).await?),
+        Command::Verify { query } => CommandResult::Verify(Box::new(host.verify(&query).await?)),
         Command::Changes { query, after } => {
             CommandResult::Changes(Box::new(host.changes(&query, after.as_ref()).await?))
         }
@@ -211,7 +225,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     if args.is_empty() || args.iter().any(|a| a == "--help") {
-        println!("argentic-host --data DIR --workspace DIR --source FILE_OR_PROJECT --policy FILE --approve-policy SHA256 --stop-on-exit [--serve] [--limits FILE] [--resume-after-restart] [--codex] [--codex-auth-file FILE] [--argentic-config FILE] [--claude-code-config FILE] [--opencode-config FILE]\nargentic-host --connect --data DIR [--follow]\nJSON-lines commands: preflight, start, runs, inspect, changes, subscribe, usage, capacity, capabilities, session, response, humans, answer, controlRun, deliver, stop, resolveStop, shutdown, quit.\n--version or -V prints the host, core and harness versions.\n--schema prints the JSON-lines protocol schema.\n--limits FILE sets host admission and delivery quotas. --limits-schema prints its JSON schema.\n--codex opts into the Codex harness for preflight and start.\n--argentic-config FILE loads the Argentic provider configuration and opts into the Argentic harness for preflight and start.\n--claude-code-config FILE and --opencode-config FILE opt into isolated CLI profiles for preflight and start.\n--codex-auth-file opts into native, memory-only reuse of an existing ChatGPT file session, without its configuration or refresh writes.\n--stop-on-exit consents to native Stop/drain of this process's runs on EOF, Ctrl-C, Unix SIGTERM or output disconnection.\n--serve keeps the host alive across client disconnects on a private Unix socket. Only the server process drains on Ctrl-C or SIGTERM.\n--connect attaches stdin and stdout to a running Unix host. Closing the client detaches it.\n--follow repeats one subscribe command from stdin, forwarding replies until interrupted.\n--resume-after-restart retains private checkpoints for continuous Argentic sessions and resumes eligible unfinished runs after an unexpected host exit.");
+        println!("argentic-host --data DIR --workspace DIR --source FILE_OR_PROJECT --policy FILE --approve-policy SHA256 --stop-on-exit [--serve] [--limits FILE] [--retain-checkpoints] [--resume-after-restart] [--codex] [--codex-auth-file FILE] [--argentic-config FILE] [--claude-code-config FILE] [--opencode-config FILE]\nargentic-host --connect --data DIR [--follow]\nJSON-lines commands: preflight, start, startFromCheckpoint, runs, inspect, verify, changes, subscribe, usage, capacity, capabilities, session, response, humans, answer, controlRun, deliver, stop, resolveStop, shutdown, quit.\n--version or -V prints the host, core and harness versions.\n--schema prints the JSON-lines protocol schema.\n--limits FILE sets host admission and delivery quotas. --limits-schema prints its JSON schema.\n--codex opts into the Codex harness for preflight and start.\n--argentic-config FILE loads the Argentic provider configuration and opts into the Argentic harness for preflight and start.\n--claude-code-config FILE and --opencode-config FILE opt into isolated CLI profiles for preflight and start.\n--codex-auth-file opts into native, memory-only reuse of an existing ChatGPT file session, without its configuration or refresh writes.\n--stop-on-exit consents to native Stop/drain of this process's runs on EOF, Ctrl-C, Unix SIGTERM or output disconnection.\n--serve keeps the host alive across client disconnects on a private Unix socket. Only the server process drains on Ctrl-C or SIGTERM.\n--connect attaches stdin and stdout to a running Unix host. Closing the client detaches it.\n--follow repeats one subscribe command from stdin, forwarding replies until interrupted.\n--retain-checkpoints retains private continuous Argentic histories for startFromCheckpoint.\n--resume-after-restart retains private checkpoints for continuous Argentic sessions and resumes eligible unfinished runs after an unexpected host exit.");
         return Ok(());
     }
     if args.iter().any(|arg| arg == "--connect") {
@@ -251,6 +265,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut cli_configs = Vec::new();
     let mut stop_on_exit = false;
     let mut resume_after_restart = false;
+    let mut retain_checkpoints = false;
     let mut auth_file = None;
     let mut i = 0;
     while i < args.len() {
@@ -261,6 +276,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             "--stop-on-exit" => stop_on_exit = true,
             "--serve" => serve_local = true,
             "--resume-after-restart" => resume_after_restart = true,
+            "--retain-checkpoints" => retain_checkpoints = true,
             name @ ("--data"
             | "--limits"
             | "--workspace"
@@ -333,6 +349,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(unix)]
     let mut endpoint = None;
     let configure = |host: Host| {
+        let host = if retain_checkpoints {
+            host.with_argentic_session_checkpoints()
+        } else {
+            host
+        };
         let host = match limits {
             Some(limits) => host.with_limits(limits)?,
             None => host,
