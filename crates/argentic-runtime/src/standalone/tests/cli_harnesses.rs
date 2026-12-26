@@ -5,6 +5,9 @@ use CliHarness030::{ClaudeCode, OpenCode};
 #[path = "review_workflow.rs"]
 mod review_workflow;
 
+#[path = "cli_wait_recovery.rs"]
+mod waits;
+
 fn profile(kind: CliHarness030, url: &str) -> CliConfig030 {
     let (model, endpoint) = match kind {
         ClaudeCode => ("claude-sonnet-4-6", url.trim_end_matches("/v1")),

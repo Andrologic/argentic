@@ -41,9 +41,14 @@ et l’empreinte de l’exécutable. Il contrôle les permissions de chaque
 mission, son résultat validé, la fin de ses descendants, les preuves des
 routes empruntées, les horloges et les décisions humaines. L’hôte refuse
 la reprise si un travail externe reste actif, si une preuve est incomplète
-ou si le résultat d’un effet est incertain. Une coupure entre la fin
-physique d’un agent et la préparation initiale de sa route peut aussi
-entraîner une interruption.
+ou si le résultat d’un effet est incertain.
+
+Une coupure juste après la réussite d’un agent externe peut laisser la
+préparation de sa route directe en file. L’hôte peut terminer ce calcul
+local si le reçu de fin désigne cette opération précise, si elle n’a pas
+encore été revendiquée et si aucune lecture de contenu n’a commencé.
+Il vérifie toute attestation de source existante et conserve la sortie
+du producteur, même si une seconde coupure survient pendant l’attente.
 
 Si une approbation est en cours de publication ou de résolution, sa
 réservation d’horloge peut rester inachevée lors de la coupure. En présence

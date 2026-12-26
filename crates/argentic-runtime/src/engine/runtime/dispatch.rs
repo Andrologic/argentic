@@ -34,6 +34,10 @@ pub(crate) async fn dispatch_source_route030(
     ownership: SourceOwnership030<'_>,
     cancelled: &CancellationToken,
 ) -> Result<Apply030> {
+    #[cfg(test)]
+    host.flow030()
+        .operator_test_yield("route.source.selected")
+        .await;
     let joined = match ownership {
         SourceOwnership030::Agent(joined) => Some(joined),
         _ => None,
@@ -182,6 +186,10 @@ pub(crate) async fn dispatch_source_route030(
     drop(db);
     drop(gate);
     drop(lease);
+    #[cfg(test)]
+    host.flow030()
+        .operator_test_yield("route.source.committed")
+        .await;
     flow::route_preparation::prepare_route(
         host.flow030(),
         host,

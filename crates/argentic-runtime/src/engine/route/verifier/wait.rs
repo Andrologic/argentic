@@ -23,7 +23,7 @@ pub(crate) async fn wait_source_origin_tx(
     let id = &capture.identity;
     if kind == "agentWork" {
         if let Some(origin) =
-            resumed_agent_origin(db, capture, reference, producer, source_json).await?
+            recovered_agent_origin(db, capture, reference, producer, source_json).await?
         {
             return Ok(Some(origin));
         }
@@ -57,18 +57,18 @@ pub(crate) async fn wait_source_origin_tx(
     )))
 }
 
-/// A completed agent can be checkpointed while its result is deferred.
-/// The previous owner admitted the work, but the new owner prepares its
+/// An agent may finish before a pause ends or before a fresh external
+/// result is routed. The previous owner admitted the work, but the new owner prepares its
 /// first route. verify_accepted_work still checks the exact physical receipt,
 /// submitted output, agent and instructions against this original writer.
-async fn resumed_agent_origin(
+async fn recovered_agent_origin(
     db: &mut SqliteConnection,
     capture: &StartCapture030,
     reference: &PrepareRef030,
     producer: &Producer030,
     source_json: &str,
 ) -> Verified<Option<(EngineOwner, String)>> {
-    use crate::engine::flow::wait::{emitted_by_resume, emitted_by_wake};
+    use crate::engine::flow::wait::{emitted_by_external_work, emitted_by_resume, emitted_by_wake};
     let id = &capture.identity;
     let capture_sha = sha(&serde_json::to_vec(capture)?);
     let prior: Option<(String, String)> = sqlx::query_as(
@@ -92,21 +92,24 @@ async fn resumed_agent_origin(
         },
         generation,
     );
-    if emitted_by_resume(db, reference, producer).await? {
+    if emitted_by_resume(db, reference, producer).await?
+        || emitted_by_external_work(db, reference, producer).await?
+    {
         return Ok(Some(origin));
     }
     if !emitted_by_wake(db, reference, producer).await? {
         return Ok(None);
     }
-    // A wait following ResumeRun must carry exactly the previously attested
-    // producer and source, even if the wait also crossed another restart.
+    // A wait can follow an adopted ResumeRun or the first preparation of
+    // a finished external result. Retain the exact source across later cuts.
     let resumed = sqlx::query(
         "SELECT p.reference_json,p.owner_epoch,p.generation,
                 s.owner_epoch AS source_epoch,s.generation AS source_generation
          FROM engine_flow030_route_source_attestations s
          JOIN engine_flow030_preparations p USING(system_id,invocation_id,prepare_id,source_json,producer_json)
          JOIN engine_flow030_outbox e ON e.system_id=s.system_id AND e.invocation_id=s.invocation_id
-            AND e.effect_id=s.preparation_effect_id AND e.event_id LIKE 'operator:%' AND e.status='settled'
+            AND e.effect_id=s.preparation_effect_id AND e.status='settled'
+            AND (e.event_id LIKE 'operator:%' OR e.event_id LIKE 'work030:terminal:%')
             AND e.owner_epoch=p.owner_epoch
          JOIN engine_flow030_owners a USING(system_id,invocation_id,capture_sha256)
          WHERE s.system_id=? AND s.invocation_id=? AND s.receipt_kind='agentWork'
@@ -127,7 +130,8 @@ async fn resumed_agent_origin(
         // preparation committed by the replacement writer. Check both.
         let reference: PrepareRef030 = serde_json::from_str(previous.try_get("reference_json")?)?;
         if reference.identity == *id
-            && emitted_by_resume(db, &reference, producer).await?
+            && (emitted_by_resume(db, &reference, producer).await?
+                || emitted_by_external_work(db, &reference, producer).await?)
             && crate::engine::flow::wait::route_owner_matches(
                 db,
                 &reference,

@@ -89,7 +89,7 @@ pub(crate) async fn wake_due(
     }
 }
 
-/// Both Wake and ResumeRun must have emitted this specific preparation
+/// An accepted event must have emitted this specific preparation
 /// in the same revision as the accepted event and its receipt.
 fn prepare_receipt(
     row: &sqlx::sqlite::SqliteRow,
@@ -243,6 +243,89 @@ pub(crate) async fn emitted_by_resume(
         && event["kind"] == serde_json::json!({"Operator":"ResumeRun"}))
 }
 
+/// A fresh external agent can finish just before its first route is prepared.
+/// Its physical result and that pure preparation are committed together. An
+/// unrelated notification, start or previous session never grants this right.
+pub(crate) async fn emitted_by_external_work(
+    db: &mut sqlx::SqliteConnection,
+    reference: &super::PrepareRef030,
+    producer: &super::Producer030,
+) -> flow_store030::StoreResult<bool> {
+    use crate::persistence::flow030::{FlowPlan030, Instance030};
+    if producer.kind != "agent"
+        || reference.route.kind != "normal"
+        || reference.activation_id != producer.activation_id
+        || Some(&reference.route.source) != producer.step.as_ref()
+    {
+        return Ok(false);
+    }
+    let id = &reference.identity;
+    let rows = sqlx::query(
+        "SELECT o.effect_id,o.effect_json,e.event_id,e.event_json,e.receipt_json,
+                r.plan_json,h.receipt_json AS handoff,a.start_effect_id
+         FROM engine_flow030_outbox o JOIN engine_flow030_events e USING(system_id,invocation_id,event_id)
+         JOIN engine_flow030_runs r USING(system_id,invocation_id)
+         JOIN engine_flow030_work_admissions a USING(system_id,invocation_id)
+         JOIN engine_flow030_handoffs h ON h.system_id=a.system_id AND h.invocation_id=a.invocation_id
+            AND h.effect_id=a.start_effect_id AND h.owner_epoch=a.owner_epoch AND h.generation=a.generation
+         WHERE o.system_id=? AND o.invocation_id=? AND o.effect_json ->> '$.kind.reference.prepareId'=?
+           AND a.activation_id=? AND e.event_id LIKE 'work030:terminal:%'
+           AND e.receipt_json IS NOT NULL AND e.diagnostic_json IS NULL",
+    )
+    .bind(&id.system_start_id)
+    .bind(&id.flow_invocation_id)
+    .bind(&reference.prepare_id)
+    .bind(&producer.activation_id)
+    .fetch_all(&mut *db)
+    .await?;
+    let [row] = rows.as_slice() else {
+        return Ok(false);
+    };
+    let Some((event, receipt)) = prepare_receipt(row, reference, producer)? else {
+        return Ok(false);
+    };
+    let plan: FlowPlan030 = serde_json::from_str(row.try_get("plan_json")?)?;
+    let handoff = argentic_core::durable_json::value(row.try_get("handoff")?)?;
+    let attempt = &handoff["workAttempt"];
+    let Some(attempt_id) = attempt["providerAttemptId"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(false);
+    };
+    let Some(agent) = attempt["agent"].as_str() else {
+        return Ok(false);
+    };
+    let physical = format!("physical:{attempt_id}");
+    let terminal = super::work_terminal_event_id030(id, &physical)
+        .map_err(|_| flow_store030::StoreError030::Authority)?;
+    let start: &str = row.try_get("start_effect_id")?;
+    let work = &event["kind"]["WorkResult"];
+    Ok(plan.versions.contract == argentic_core::AGSDL_070
+        && plan.steps.iter().any(|s| s.r#type == "wait")
+        && plan.steps.iter().any(|s| {
+            s.r#type == "agent"
+                && Some(&s.address) == producer.step.as_ref()
+                && s.instance == Some(Instance030::New)
+                && s.agent.as_deref() == Some(agent)
+        })
+        && plan.agents.iter().any(|a| {
+            a["agentName"] == agent
+                && matches!(
+                    a["harness"].as_str(),
+                    Some("codex" | "claude-code" | "opencode")
+                )
+        })
+        && receipt.event_id == terminal
+        && work["work"]["activationId"] == producer.activation_id
+        && work["work"]["startEffectId"] == start
+        && work["work"]["agentInstanceId"].as_str().is_some()
+        && work["work"]["agentInstanceId"] == attempt["work"]["agentInstanceId"]
+        && work["result"]["Completed"]["output_json"] == producer.output_json
+        && work["physical"]
+            == serde_json::json!({"native_receipt_id":physical,"descendants_joined":true}))
+}
+
 /// Preparing a route is local. Its claim, receipt and admission of the
 /// resulting effects commit together. Never reuse a pending row if a
 /// preparation receipt already exists or its originating event is unknown.
@@ -262,7 +345,8 @@ pub(crate) async fn unclaimed_continuation(
     .await?;
     Ok(absent
         && (emitted_by_wake(db, reference, producer).await?
-            || emitted_by_resume(db, reference, producer).await?))
+            || emitted_by_resume(db, reference, producer).await?
+            || emitted_by_external_work(db, reference, producer).await?))
 }
 
 /// A process can die between attesting, preparing and claiming the next
@@ -278,5 +362,6 @@ pub(crate) async fn route_owner_matches(
         || (super::recovery::previous_owner(db, &reference.identity, recorded.0, Some(recorded.1))
             .await?
             && (emitted_by_wake(db, reference, producer).await?
-                || emitted_by_resume(db, reference, producer).await?)))
+                || emitted_by_resume(db, reference, producer).await?
+                || emitted_by_external_work(db, reference, producer).await?)))
 }

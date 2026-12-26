@@ -497,7 +497,15 @@ async fn verify_discarded(
     for &work in discarded {
         let name = work.agent.as_ref().ok_or_else(unavailable)?;
         let instance = work.instance_id.as_ref().ok_or_else(unavailable)?;
-        if (work.phase != "done" && deferred.agents.get(instance) != Some(&work.id))
+        // The outbox and the source verifier independently authenticate
+        // this unclaimed preparation and its originating WorkResult.
+        let preparing = work.phase == "preparing"
+            && state.preparations.iter().any(|p| {
+                p.status == "pending"
+                    && p.reference.activation_id == work.id
+                    && p.producer.activation_id == work.id
+            });
+        if (work.phase != "done" && !preparing && deferred.agents.get(instance) != Some(&work.id))
             || work.physical
             || work.stop_effect_id.is_some()
             || work.step.is_none()
