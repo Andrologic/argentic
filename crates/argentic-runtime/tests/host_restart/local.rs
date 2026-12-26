@@ -150,6 +150,63 @@ async fn closing_or_losing_a_client_does_not_cancel_an_approval() {
 }
 
 #[tokio::test]
+async fn termination_after_bind_drains_the_whole_recovery_batch() {
+    let temp = fixture(wait_flow(3_600_000));
+    let root = temp.path();
+    // Seed via stdio so the socket can belong only to the new process.
+    let mut previous = Process::open(root, POLICY, true).await;
+    let mut pending = Vec::new();
+    for i in 0..5 {
+        let run = previous
+            .result(json!({
+                "op":"start","requestId":format!("start-{i}"),
+                "entry":{"deliveryId":format!("entry-{i}"),"messageJson":"{}"}
+            }))
+            .await;
+        let identity = run["receipt"]["identity"].clone();
+        let scope = json!({"systemStartId":identity["systemStartId"],"source":run["source"]});
+        let request = previous.approval(&scope, None).await;
+        pending.push((identity, scope, request));
+    }
+    previous.child.kill().await.unwrap();
+    let path = root.join("data/engine.sock");
+    let mut child = server(root).spawn().unwrap();
+    let _peer = timeout(Duration::from_secs(30), async {
+        loop {
+            assert!(child.try_wait().unwrap().is_none());
+            if let Ok(peer) = UnixStream::connect(&path).await {
+                return peer;
+            }
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("Server never bound its socket");
+    // Do not wait for a greeting. The socket precedes recovery.
+    let pid = child.id().unwrap();
+    // SAFETY: this is our own unreaped child process and a valid signal.
+    assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) }, 0);
+    let status = timeout(Duration::from_secs(45), child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(status.success(), "{status}");
+    assert!(!path.exists());
+    let mut reopened = Process::open(root, POLICY, true).await;
+    for (identity, scope, request) in pending {
+        assert_eq!(
+            verdict(&mut reopened, &scope, &identity).await,
+            "interrupted"
+        );
+        let page = reopened.result(json!({"op":"humans","scope":scope})).await;
+        assert_eq!(page["requests"][0]["id"], request["id"]);
+        assert_eq!(page["requests"][0]["status"], "cancelled");
+    }
+    reopened.result(json!({"op":"quit","approved":[]})).await;
+    clean_exit(&mut reopened.child).await;
+}
+
+#[tokio::test]
 async fn stale_socket_and_lost_start_reply_survive_process_restart() {
     let temp = fixture(wait_flow(3_600_000));
     let root = temp.path();

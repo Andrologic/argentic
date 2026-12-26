@@ -1376,6 +1376,9 @@ Reconnect using the last applied cursor. A client disconnect never requests
 Stop. A successful `quit` closes the host for all clients. The server's
 `--stop-on-exit` consents to draining owned runs on Ctrl-C, SIGTERM or a
 fatal listener failure. Only unexpected exits use restart recovery.
+The host arms its signal listeners before opening storage. A signal received
+during restart takes effect after the current recovery batch and before
+the host accepts commands. Wait for the `ready` record before sending a Start.
 Without `--serve`, the existing stdio lifetime still applies.
 
 For a continuous feed, give the proxy one complete `subscribe` command

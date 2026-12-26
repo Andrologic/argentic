@@ -144,6 +144,7 @@ impl Endpoint {
         self,
         host: Host,
         allowed: BTreeSet<String>,
+        signal: impl std::future::Future<Output = io::Result<()>>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let server = Arc::new(Server {
             host,
@@ -152,7 +153,6 @@ impl Endpoint {
             waiters: Semaphore::new(MAX_WAITERS),
         });
         let mut clients = JoinSet::new();
-        let signal = wait_for_interrupt();
         tokio::pin!(signal);
         let cause = loop {
             tokio::select! {

@@ -376,18 +376,27 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         Ok(host)
     };
     let options = HostOptions::new(&data, &workspace, &source, &policy, &approved);
+    // Signal registration is lazy. Install both listeners before opening
+    // storage, then keep the same future alive across the adoption batch.
+    // Let recovery finish before draining, even if a signal arrives after
+    // the socket binds or after the first ownership transfer.
+    let interrupt = wait_for_interrupt();
+    tokio::pin!(interrupt);
+    if let std::task::Poll::Ready(result) = futures::poll!(&mut interrupt) {
+        return Ok(result?);
+    }
     let host = Host::open_configured(options, resume_after_restart.then_some(&allowed), configure)
         .await
         .map_err(|e| format!("{}: {}", e.code, e.message))?;
     #[cfg(unix)]
     if let Some(endpoint) = endpoint {
-        return endpoint.serve(host, allowed).await;
+        return endpoint.serve(host, allowed, interrupt).await;
     }
     serve(
         &host,
         tokio::io::BufReader::new(tokio::io::stdin()),
         |value| write_wire_line(io::stdout().lock(), &value).is_ok(),
-        wait_for_interrupt(),
+        interrupt,
         |command| execute(&host, command, &allowed),
     )
     .await
