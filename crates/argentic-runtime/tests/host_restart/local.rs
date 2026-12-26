@@ -80,12 +80,12 @@ async fn example_operator_detaches_without_deciding_and_reads_the_final_choice_a
     let root = temp.path();
     let mut host = listen(root).await;
     let mut observer = attach(root).await;
-    let operator = async |action: &str, input: &str, success: bool| {
+    let client = async |action: &str, request: &str, input: &str, success: bool| {
         let mut child = Command::new("python3")
             .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/operate.py"))
             .args([
                 action,
-                "demo",
+                request,
                 "--host",
                 env!("CARGO_BIN_EXE_argentic-host"),
                 "--data",
@@ -114,6 +114,9 @@ async fn example_operator_detaches_without_deciding_and_reads_the_final_choice_a
         assert_eq!(out.status.success(), success, "{out:?}");
         String::from_utf8(out.stdout).unwrap()
     };
+    let operator = async |action: &str, input: &str, success: bool| {
+        client(action, "demo", input, success).await
+    };
     operator("review", "", false).await;
     assert_eq!(observer.result(json!({"op":"runs"})).await, json!([]));
     let started = operator("start", "", true).await;
@@ -136,6 +139,25 @@ async fn example_operator_detaches_without_deciding_and_reads_the_final_choice_a
         assert!(response.contains("Verdict du workflow"), "{response}");
         assert!(response.contains("Rejeu"), "{response}");
         assert!(response.contains("costNanoUsd"), "{response}");
+    }
+    // The operator must see the actual JSON number, including integers
+    // beyond Python's conversion limit, distinctly from quoted text.
+    let big = "9".repeat(4_301);
+    let message = format!(
+        r#"{{"resources":{{"input":{{"mediaType":"application/json","value":{{"big":{big},"amount":123.00,"label":"123.00","tag":"\udb40\udc67"}}}}}}}}"#
+    );
+    observer
+        .result(json!({"op":"start","requestId":"numbers",
+            "entry":{"deliveryId":"numbers","messageJson":message}}))
+        .await;
+    let numbers = client("review", "numbers", "yes\n\n", true).await;
+    for token in [
+        big.as_str(),
+        r#""amount":123.00"#,
+        r#""label":"123.00""#,
+        r#""tag":"\udb40\udc67""#,
+    ] {
+        assert!(numbers.contains(token), "{numbers}");
     }
     observer
         .result(json!({"op":"shutdown","approved":[]}))

@@ -14,13 +14,31 @@ class ReplayBusy(RuntimeError):
     """Un autre client utilise le créneau de vérification de l’hôte."""
 
 
-def display(value, indent=None):
+def terminal_text(text):
     """Les textes des agents restent des données, même dans un terminal."""
-    text = json.dumps(value, ensure_ascii=False, indent=indent)
     return "".join(
-        f"\\u{ord(c):04x}" if c != "\n" and unicodedata.category(c).startswith("C") else c
+        json.dumps(c, ensure_ascii=True)[1:-1]
+        if c != "\n" and unicodedata.category(c).startswith("C") else c
         for c in text
     )
+
+
+def display(value, indent=None):
+    return terminal_text(json.dumps(value, ensure_ascii=False, indent=indent))
+
+
+def display_message(source):
+    # L’encodeur standard ne conserve ni les décimales arbitraires ni -0.
+    # Dès qu’un nombre apparaît, garder le JSON exact reçu de l’hôte.
+    has_number = False
+
+    def number(token):
+        nonlocal has_number
+        has_number = True
+        return token
+
+    message = json.loads(source, parse_int=number, parse_float=number)
+    return terminal_text(source) if has_number else display(message, indent=2)
 
 
 @contextmanager
@@ -83,9 +101,7 @@ def decision(request):
     if content.get("description"):
         print(display(content["description"]))
     if content.get("messageJson"):
-        # Conserver les décimales du dossier sans les arrondir en virgule flottante.
-        message = json.loads(content["messageJson"], parse_float=str)
-        print(display(message, indent=2))
+        print(display_message(content["messageJson"]))
     choices = content["choices"]
     print("Choix disponibles", display(choices))
     choice = input("Votre choix (Entrée pour quitter) > ")
