@@ -423,6 +423,10 @@ async fn restartable_effects(
                 {
                     return Ok(None);
                 }
+            }
+            // The initial Start has no upstream preparation. Its lack of
+            // any admission or handoff evidence is equally important.
+            if plan.versions.contract == argentic_core::AGSDL_070 {
                 let admitted: bool = sqlx::query_scalar(
                     "SELECT EXISTS(SELECT 1 FROM engine_flow030_work_admissions
                      WHERE system_id=?1 AND invocation_id=?2 AND (start_effect_id=?3 OR activation_id=?4))
@@ -442,7 +446,7 @@ async fn restartable_effects(
                 if admitted {
                     return Ok(None);
                 }
-                if agent.is_some() {
+                if occurrence.is_some() && agent.is_some() {
                     recipients.insert(effect_id.to_owned(), activation);
                 }
             }

@@ -124,14 +124,90 @@ fn terminal_approval_ack(state: &FlowState030, request: &Request) -> Result<()> 
     )
 }
 
+fn native_id(value: &str) -> bool {
+    uuid::Uuid::try_parse(value).is_ok_and(|id| {
+        id.get_version_num() == 4
+            && id.get_variant() == uuid::Variant::RFC4122
+            && id.to_string() == value
+    })
+}
+
+/// Reconstruct the exact presentation from the accepted activation and
+/// the captured plan. A person must see the same question after adoption.
+fn verified_presentation(
+    row: &sqlx::sqlite::SqliteRow,
+    activation: &Activation030,
+    declaration: &Value,
+    choices: &[&String],
+) -> Result<()> {
+    let message = activation
+        .message_json
+        .as_ref()
+        .map(|s| argentic_core::durable_json::value(s))
+        .transpose()?
+        .unwrap_or(json!({}));
+    let payload = json!({
+        "choices":choices,"message":message,"title":declaration["title"],
+        "description":declaration["description"],"step":activation.step,
+        "work":{"activationId":activation.id,"startEffectId":activation.start_effect_id,
+            "agentInstanceId":activation.instance_id}
+    })
+    .to_string();
+    require(
+        native_id(row.try_get("request_id")?)
+            && row.try_get::<&str, _>("kind")? == "approval"
+            && row.try_get::<&str, _>("payload_json")? == payload,
+        "Approval presentation differs from the capture",
+    )
+}
+
+fn undelivered_ticket(
+    kind: &str,
+    event: &Value,
+    openings: &BTreeMap<String, Value>,
+    requests: &[Request],
+    submissions: &[Submission],
+) -> Result<Value> {
+    let request = requests
+        .iter()
+        .find(|r| event["requestId"] == r.id)
+        .ok_or("Pending approval absent")?;
+    let opening = openings
+        .get(&request.id)
+        .ok_or("Unrelated pending approval")?;
+    require(
+        request.kind == "approval" && !request.acknowledged && request.resolution.is_none(),
+        "Approval has already been resolved",
+    )?;
+    if kind == "approval" {
+        return Ok(opening.clone());
+    }
+    let submission = submissions.last().ok_or("Pending submission absent")?;
+    let HumanAnswer030::Approval { choice, comment } = &submission.answer else {
+        return Err("Not an approval submission".into());
+    };
+    require(
+        submission.request == request.id
+            && submission.accepted.is_none()
+            && opening["choices"]
+                .as_array()
+                .is_some_and(|keys| keys.iter().any(|key| key == choice)),
+        "Unrelated pending answer",
+    )?;
+    Ok(json!({"kind":"approvalAnswer","requestId":request.id,
+        "nativeReceiptId":submission.id,"choice":choice,"comment":comment}))
+}
+
 pub(super) async fn verify(
     db: &mut SqliteConnection,
     state: &FlowState030,
     plan: &FlowPlan030,
     capture_json: &str,
-    paused_approvals: Option<&BTreeSet<String>>,
+    recovery: Option<RecoveryApprovals<'_>>,
 ) -> Result<HumanProjection030> {
     let id = &state.identity;
+    let active = recovery.and_then(|scope| scope.active);
+    let mut openings = BTreeMap::new();
     let mut document = None;
     let mut host_budget_calls = std::collections::BTreeSet::new();
     let exists: i64 = sqlx::query_scalar(
@@ -190,6 +266,27 @@ pub(super) async fn verify(
     let work_rows = index_rows(work_rows, "activation_id")?;
     let request_rows=sqlx::query("SELECT * FROM engine_flow030_human_requests WHERE system_id=? AND invocation_id=? ORDER BY rowid").bind(&id.system_start_id).bind(&id.flow_invocation_id).fetch_all(&mut *db).await?;
     let request_rows = index_rows(request_rows, "request_id")?;
+    if active.is_some() {
+        // Every external-profile handoff has a native clock, including
+        // agents without an authored timeout. A missing row cannot turn
+        // a completed attempt into an apparently empty work history.
+        let matching: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM engine_flow030_clock_works w
+             JOIN engine_flow030_handoffs h USING(system_id,invocation_id,owner_epoch,generation)
+             WHERE w.system_id=? AND w.invocation_id=? AND h.effect_id=w.start_effect_id
+               AND h.receipt_json ->> '$.kind'='nativeOwnedHandoff030'
+               AND json_type(w.work_json,'$.providerAttemptId') IS NOT NULL
+               AND (w.work_json ->> '$.providerAttemptId') IS (h.receipt_json ->> '$.workAttempt.providerAttemptId')"
+        )
+        .bind(&id.system_start_id)
+        .bind(&id.flow_invocation_id)
+        .fetch_one(&mut *db)
+        .await?;
+        require(
+            matching == admitted.len() as i64 && admitted.len() == work_rows.len(),
+            "Native clock handoff differs",
+        )?;
+    }
     if clocks.is_empty() {
         require(
             !requires_clock && events.is_empty() && work_rows.is_empty() && request_rows.is_empty(),
@@ -466,12 +563,43 @@ pub(super) async fn verify(
                 if kind == "approval" {
                     let choices = declaration["next"]
                         .as_object()
-                        .ok_or("Approval choices absent")?;
+                        .ok_or("Approval choices absent")?
+                        .keys()
+                        .collect::<Vec<_>>();
                     require(
-                        !choices.is_empty()
-                            && event["choices"] == json!(choices.keys().collect::<Vec<_>>()),
+                        !choices.is_empty() && event["choices"] == json!(choices),
                         "Approval ticket choices differ",
                     )?;
+                    if let Some(active) = active {
+                        let request_id = event["requestId"].as_str().ok_or("Missing approval")?;
+                        let row = request_rows
+                            .get(request_id)
+                            .ok_or("Approval request absent")?;
+                        verified_presentation(row, activation, &declaration, &choices)?;
+                        if let Some(effect) = active.get(work_id) {
+                            require(
+                                effect == start
+                                    && activation.physical
+                                    && activation.phase == "running"
+                                    && activation.result.is_none()
+                                    && activation.agent.is_none()
+                                    && activation.instance_id.is_none()
+                                    && activation.stop_effect_id.is_none()
+                                    && !state
+                                        .events
+                                        .contains_key(&format!("human:{request_id}:terminal"))
+                                    && row.try_get::<&str, _>("delivery")? == "pending",
+                                "Approval has already been delivered",
+                            )?;
+                            let opening = json!({"kind":"approval","requestId":request_id,
+                                "workId":work_id,"choices":choices,"timeoutMs":timeout,"startedAtMs":started});
+                            require(
+                                *event == opening
+                                    && openings.insert(request_id.to_owned(), opening).is_none(),
+                                "Opening differs from the retained approval",
+                            )?;
+                        }
+                    }
                 }
                 let agent_declaration = activation
                     .agent
@@ -580,10 +708,22 @@ pub(super) async fn verify(
                 "Native answer receipt",
             )?;
             let answer: HumanAnswer030 = serde_json::from_str(row.try_get("answer_json")?)?;
-            require(
-                ["person", "synthetic-person"].contains(&row.try_get::<&str, _>("origin")?),
-                "Answer origin differs",
-            )?;
+            let origin = row.try_get::<&str, _>("origin")?;
+            if active.is_some() {
+                let serialized = serde_json::to_string(&answer)?;
+                require(
+                    origin == "person"
+                        && native_id(receipt_id)
+                        && serialized.len() <= 65_536
+                        && row.try_get::<&str, _>("answer_json")? == serialized,
+                    "Retained answer differs from the native submission",
+                )?;
+            } else {
+                require(
+                    ["person", "synthetic-person"].contains(&origin),
+                    "Answer origin differs",
+                )?;
+            }
             let matches = match &answer {
                 HumanAnswer030::Approval { choice, comment } => {
                     kind == "approvalAnswer"
@@ -762,30 +902,33 @@ pub(super) async fn verify(
             // The broker reserves the ack in the same commit that marks
             // delivery acknowledged. Verify the exact reservation, including
             // its native serialization, before accepting an undecided tail.
-            let expected = if let Some(approvals) = paused_approvals {
+            let expected = if let Some(scope) = recovery {
                 require(
                     compact
-                        && state.paused
                         && !state.stopping
                         && state.verdict.is_none()
                         && plan.versions.contract == argentic_core::AGSDL_070
                         && native_owner.try_get::<&str, _>("status")? == "live"
                         && !interrupted
-                        && !approvals.is_empty(),
-                    "Invalid paused clock owner",
+                        && stop.is_none(),
+                    "Invalid recovering clock owner",
                 )?;
+                let paused = state.paused && !scope.paused.is_empty();
                 Some(match kind {
-                    "ack" => {
+                    "ack" if paused => {
                         let request = event["requestId"]
                             .as_str()
                             .ok_or("Missing paused approval")?;
                         require(
-                            approvals.contains(request),
+                            scope.paused.contains(request),
                             "Unrelated paused acknowledgment",
                         )?;
                         json!({"kind":"ack","requestId":request})
                     }
-                    "tick" => json!({"kind":"tick"}),
+                    "tick" if paused => json!({"kind":"tick"}),
+                    "approval" | "approvalAnswer" => {
+                        undelivered_ticket(kind, event, &openings, &requests, &submissions)?
+                    }
                     _ => return Err("Unexpected pending clock operation".into()),
                 })
             } else if compact
@@ -811,18 +954,15 @@ pub(super) async fn verify(
                     "owner":owner, "eventId":ticket.event_id, "nowMs":now.to_string(), "event":expected
                 }))?;
                 require(
-                    uuid::Uuid::try_parse(&ticket.event_id).is_ok_and(|id| {
-                        id.get_version_num() == 4
-                            && id.get_variant() == uuid::Variant::RFC4122
-                            && id.to_string() == ticket.event_id
-                    }) && ticket.options_json == r#"{"maxSliceMs":2147483647}"#
+                    native_id(&ticket.event_id)
+                        && ticket.options_json == r#"{"maxSliceMs":2147483647}"#
                         && ticket.event_json == expected_event
                         && serde_json::to_string(&ticket)?
                             == row.try_get::<&str, _>("ticket_json")?,
                     "Invalid native clock reservation",
                 )?;
-                // This calculation is read-only. Only a resumed, paused run
-                // will subsequently apply the ticket, without redelivery.
+                // Read-only. Only the adopting broker can finish a live ticket.
+                // A terminal acknowledgment is never applied by verification.
                 let output = compact_output(&segment, &ticket)?;
                 let receipt = argentic_core::durable_json::value(&output.receipt_json)?;
                 validate_projection(
@@ -958,7 +1098,9 @@ pub(super) async fn verify(
         "Final clock differs",
     )?;
     require(
-        works.len() == work_rows.len() && requests.len() == request_rows.len(),
+        works.len() == work_rows.len()
+            && requests.len() == request_rows.len()
+            && active.is_none_or(|active| active.len() == openings.len()),
         "Orphan clock facts",
     )?;
     let submission_rows=sqlx::query("SELECT receipt_id,accepted FROM engine_flow030_human_submissions WHERE system_id=? AND invocation_id=?").bind(&id.system_start_id).bind(&id.flow_invocation_id).fetch_all(&mut *db).await?;
@@ -1012,6 +1154,8 @@ pub(super) async fn verify(
                 "answerTimeout"
             });
             let delivery: &str = row.try_get("delivery")?;
+            let pending_approval =
+                delivery == "pending" && !r.acknowledged && openings.contains_key(&r.id);
             let fenced_before_delivery = (stop.is_some() || interrupted)
                 && !r.acknowledged
                 && matches!(delivery, "pending" | "reserved");
@@ -1067,6 +1211,7 @@ pub(super) async fn verify(
                             && (closed_asks.contains(&r.id)
                                 || abandoned_questions.contains(&r.id)))
                         || fenced_before_delivery
+                        || pending_approval
                         || terminal_before_ack
                         || call_failed_before_ack),
                 "Resolution/readback differs",
@@ -1131,7 +1276,7 @@ pub(super) async fn verify(
                 };
                 require(
                     serde_json::to_value(&a.result)? == expected
-                        || (fenced_before_delivery && a.result.is_none()),
+                        || ((fenced_before_delivery || pending_approval) && a.result.is_none()),
                     "Approval terminal differs",
                 )?;
             } else if resolution["expired"] == true {

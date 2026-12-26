@@ -261,6 +261,7 @@ impl Host {
                 db,
                 &state.identity,
                 &deferred.approvals,
+                (!external.is_empty()).then_some(approvals),
             )
             .await?
         };
@@ -581,13 +582,23 @@ async fn verified_checkpoint(
     let document = argentic_core::durable_json::value(&capture.authored_source)?;
     let plan: FlowPlan030 = serde_json::from_str(&capture.compiled_plan_json)?;
     let private: Value = serde_json::from_str(&capture.private_capture_json)?;
-    // restartable_effects already proved that any remaining occurrence is
-    // a never-admitted recipient with its original preparation. It has no history yet.
+    // restartable_effects proved the Start never left the queue. The
+    // approval at entry is the one recipient with no previous preparation.
     let pending = |a: &Activation030| {
         capture.versions.contract == argentic_core::AGSDL_070
             && a.physical
-            && a.occurrence.is_some()
             && !approvals.contains_key(&a.id)
+            && (a.occurrence.is_some()
+                || (!external.is_empty()
+                    && handoffs == 0
+                    && state.activations.len() == 1
+                    && a.agent.is_none()
+                    && a.producer.is_none()
+                    && a.step == plan.entry
+                    && plan
+                        .steps
+                        .iter()
+                        .any(|s| s.r#type == "approval" && Some(&s.address) == a.step.as_ref())))
     };
     let continuing = capture.versions.contract == argentic_core::AGSDL_070
         && (!deferred.is_empty()

@@ -1,4 +1,4 @@
-//! Two exact process boundaries without a timing race or a real provider.
+//! Exact recovery boundaries without a timing race or a real provider.
 use super::*;
 
 async fn resumable(f: &Fixture) -> Host {
@@ -111,5 +111,229 @@ async fn only_an_unclaimed_route_can_continue_the_same_completed_cli_work() {
             if fault.is_some() { (0, 1) } else { (2, 2) }
         );
         close(&after).await;
+    }
+}
+
+async fn answer_for(host: &Host, run: &RetainedStart030) -> HumanSubmission {
+    let scope = persistence::public030::HumanScope030 {
+        system_start_id: run.receipt.identity.system_start_id.clone(),
+        source: run.capture.source.clone(),
+    };
+    until(async || open_approval(host, &scope).await.is_some()).await;
+    let request = open_approval(host, &scope).await.unwrap();
+    HumanSubmission {
+        answer_id: Some("review".into()),
+        scope,
+        request_id: request.id,
+        expected_revision: request.revision,
+        answer: api::HumanAnswer030::Approval {
+            choice: "yes".into(),
+            comment: "Approved".into(),
+        },
+    }
+}
+
+async fn corrupt_approval(host: &Host, fault: &str) {
+    let (trigger,sql) = match fault {
+        "receipt" => (Some("engine_flow030_clock_ticket_immutable"), "UPDATE engine_flow030_clock_events SET ticket_json=json_set(ticket_json,'$.eventJson',json_set(ticket_json ->> '$.eventJson','$.event.extra',1)) WHERE output_json IS NULL"),
+        "payload" => (Some("engine_flow030_human_payload_immutable"), "UPDATE engine_flow030_human_requests SET payload_json=json_set(payload_json,'$.title','Unrelated')"),
+        "attempt" => (Some("engine_flow030_clock_work_immutable"), "UPDATE engine_flow030_clock_works SET work_json=json_set(work_json,'$.providerAttemptId','unrelated') WHERE kind='agent'"),
+        "origin" => (Some("engine_flow030_human_submission_immutable"), "UPDATE engine_flow030_human_submissions SET origin='synthetic-person'"),
+        "submission" => (Some("engine_flow030_human_submission_immutable"), "UPDATE engine_flow030_human_submissions SET answer_json=json_set(answer_json,'$.comment','Different')"),
+        "reserved" => (None, "UPDATE engine_flow030_human_requests SET delivery='reserved'"),
+        "uncertain" => (None, "UPDATE engine_flow030_outbox SET status='uncertain' WHERE status='pending'"),
+        _ => unreachable!(),
+    };
+    let mut tx = host.pool.begin().await.unwrap();
+    let restore = if let Some(name) = trigger {
+        let ddl: String =
+            sqlx::query_scalar("SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?")
+                .bind(name)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP TRIGGER {name}")))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        Some(ddl)
+    } else {
+        None
+    };
+    let changed = sqlx::query(sql).execute(&mut *tx).await.unwrap();
+    assert_eq!(changed.rows_affected(), 1);
+    if let Some(ddl) = restore {
+        sqlx::query(sqlx::AssertSqlSafe(ddl))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
+    tx.commit().await.unwrap();
+}
+
+async fn approval_boundary(point: &'static str, fault: Option<&str>) {
+    let mut doc = workflow(ClaudeCode);
+    doc["contract"] = json!("agsdl-0.7.0");
+    let prior = matches!(point, "approval.admission" | "clock.reserved" | "clock.ack");
+    doc["flow"]["entry"] = json!(if prior { "first" } else { "gate" });
+    let steps = &mut doc["flow"]["steps"];
+    steps["read"]["prompt"] = json!("Draft");
+    if prior {
+        steps["first"] = steps["read"].clone();
+        steps["first"]["next"] = json!("gate");
+    }
+    steps["gate"] = json!({"type":"approval","title":"Review","description":"Draft","timeoutMs":86400000,"next":{"yes":"delay","no":[]}});
+    steps["delay"] = json!({"type":"wait","durationMs":20,"next":"read"});
+    let f = Fixture::new(&doc.to_string());
+    let before = resumable(&f).await;
+    let runtime = before.engine.flow030();
+    let answered = point.starts_with("clock.");
+    let mut gap = (!answered).then(|| runtime.install_operator_test_hook(point));
+    let run = start_cli(&before, &[ClaudeCode]).await;
+    let system = &run.receipt.identity.system_start_id;
+    let mut pending = None;
+    if answered {
+        let answer = answer_for(&before, &run).await;
+        // A request row becomes visible before its first pure calculation
+        // ends. Wait for that writer before observing the answer transaction.
+        let broker = runtime
+            .humans
+            .existing_broker(&run.receipt.identity)
+            .await
+            .unwrap();
+        let _operation = broker.operation.lock().await;
+        runtime.supervisors.crash_operator_fixture(system).await;
+        gap = Some(runtime.install_operator_test_hook(point));
+        pending = Some(Box::pin(before.submit_person(answer)));
+    }
+    let gap = gap.unwrap();
+    tokio::time::timeout(WAIT_FOR, async {
+        if let Some(answer) = pending.as_mut() {
+            tokio::select! {
+                _=gap.reached()=>(),
+                r=answer=>panic!("expected a pending {point}, got {r:?}"),
+            }
+        } else {
+            gap.reached().await;
+        }
+    })
+    .await
+    .unwrap();
+    if !answered {
+        runtime.supervisors.crash_operator_fixture(system).await;
+    }
+    drop(pending);
+    let status:(Option<String>,Option<String>,Option<String>,i64)=sqlx::query_as(
+        "SELECT (SELECT request_id FROM engine_flow030_human_requests),
+                (SELECT ticket_json ->> '$.eventJson' ->> '$.event.kind' FROM engine_flow030_clock_events WHERE output_json IS NULL),
+                (SELECT delivery FROM engine_flow030_human_requests),
+                (SELECT count(*) FROM engine_flow030_human_resolution_proofs)"
+    ).fetch_one(&before.pool).await.unwrap();
+    assert_eq!(
+        status.0.is_some(),
+        !matches!(point, "approval.claim" | "approval.admission")
+    );
+    assert_eq!(
+        status.1.as_deref(),
+        match point {
+            "clock.reserved" => Some("approvalAnswer"),
+            "approval.clock.ack" => Some("approval"),
+            _ => None,
+        }
+    );
+    assert_eq!(status.2.as_deref(), status.0.as_ref().map(|_| "pending"));
+    assert_eq!(status.3, i64::from(point == "clock.ack"));
+    if point != "approval.claim" {
+        let effect:String=sqlx::query_scalar("SELECT effect_id FROM engine_flow030_outbox WHERE effect_json ->> '$.kind.step[0]'='gate'").fetch_one(&before.pool).await.unwrap();
+        before
+            .tasks
+            .cancel_owned(&format!("flow030:{system}:{effect}"))
+            .await
+            .unwrap();
+    }
+    if let Some(fault) = fault {
+        corrupt_approval(&before, fault).await;
+    }
+    before.pool.close().await;
+    drop(before);
+    let after = resumable(&f).await;
+    assert_eq!(
+        after.runs().await.unwrap()[0].interrupted,
+        fault.is_some(),
+        "{point} {fault:?}"
+    );
+    if fault.is_none() {
+        if !answered {
+            let answer = answer_for(&after, &run).await;
+            if let Some(expected) = status.0 {
+                assert_eq!(answer.request_id, expected);
+            }
+            after.submit_person(answer).await.unwrap();
+        }
+        let state = finish(&after, &run).await;
+        assert_eq!(state["verdict"], "succeeded", "{state}");
+        let query = api::RuntimeProjectionQuery030 {
+            system_start_id: system.clone(),
+            source: run.capture.source.clone(),
+            snapshot_id: None,
+        };
+        assert_eq!(
+            after.verify(&query).await.unwrap().status,
+            crate::standalone::ReplayStatus::Consistent
+        );
+    }
+    let counts: (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM engine_flow030_previous_owners),
+                (SELECT count(*) FROM engine_flow030_work_admissions),
+                (SELECT count(*) FROM engine_flow030_human_requests),
+                (SELECT count(*) FROM engine_flow030_human_submissions)",
+    )
+    .fetch_one(&after.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        counts,
+        if fault.is_some() {
+            (
+                0,
+                i64::from(prior),
+                i64::from(point != "approval.claim"),
+                i64::from(answered),
+            )
+        } else {
+            (1, i64::from(prior) + 1, 1, 1)
+        }
+    );
+    close(&after).await;
+}
+
+#[tokio::test]
+async fn recover_an_external_graph_before_publishing_its_first_approval() {
+    for point in ["approval.claim", "approval.admission", "approval.clock.ack"] {
+        approval_boundary(point, None).await;
+    }
+}
+
+#[tokio::test]
+async fn recover_an_approval_answer_only_while_it_has_not_been_delivered() {
+    for point in ["clock.reserved", "clock.ack"] {
+        approval_boundary(point, None).await;
+    }
+}
+
+#[tokio::test]
+async fn reject_an_inconsistent_or_already_reserved_approval_before_adopting() {
+    for (point, fault) in [
+        ("approval.claim", "uncertain"),
+        ("approval.clock.ack", "payload"),
+        ("approval.clock.ack", "receipt"),
+        ("clock.reserved", "receipt"),
+        ("clock.reserved", "submission"),
+        ("clock.ack", "attempt"),
+        ("clock.ack", "origin"),
+        ("clock.ack", "payload"),
+        ("clock.ack", "reserved"),
+    ] {
+        approval_boundary(point, Some(fault)).await;
     }
 }

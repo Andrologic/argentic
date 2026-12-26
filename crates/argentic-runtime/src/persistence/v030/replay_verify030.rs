@@ -446,20 +446,29 @@ pub(crate) async fn restart_history_matches(
     }
 }
 
+#[derive(Clone, Copy)]
+struct RecoveryApprovals<'a> {
+    paused: &'a BTreeSet<String>,
+    // Only the external 0.7 wait profile reconciles an unfinished opening
+    // or an undelivered answer. Each entry is an authenticated inert Start.
+    active: Option<&'a BTreeMap<String, String>>,
+}
+
 /// A paused Result or discarded external instance must prove its human
-/// and clock journals as well as work. Only a paused approval can justify
-/// an exact outstanding acknowledgment or tick for the adopting broker.
+/// and clock journals as well as work. A private adoption check may
+/// reconcile one exact native reservation without completing it.
 pub(crate) async fn restart_history_with_clocks(
     db: &mut SqliteConnection,
     id: &FlowIdentity030,
-    approvals: &BTreeSet<String>,
+    paused: &BTreeSet<String>,
+    active: Option<&BTreeMap<String, String>>,
 ) -> crate::persistence::Result<bool> {
     match verify_with_approval_tail(
         db,
         &id.system_start_id,
         &id.flow_invocation_id,
         true,
-        Some(approvals),
+        Some(RecoveryApprovals { paused, active }),
     )
     .await
     {
@@ -524,7 +533,7 @@ async fn verify_with_approval_tail(
     system: &str,
     invocation: &str,
     with_work: bool,
-    approvals: Option<&BTreeSet<String>>,
+    approvals: Option<RecoveryApprovals<'_>>,
 ) -> Result<human::HumanProjection030> {
     let (state, plan, capture) = verify_flow(db, system, invocation, with_work).await?;
     human::verify(db, &state, &plan, &capture, approvals)

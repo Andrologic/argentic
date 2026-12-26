@@ -50,9 +50,17 @@ encore été revendiquée et si aucune lecture de contenu n’a commencé.
 Il vérifie toute attestation de source existante et conserve la sortie
 du producteur, même si une seconde coupure survient pendant l’attente.
 
-Si une approbation est en cours de publication ou de résolution, sa
-réservation d’horloge peut rester inachevée lors de la coupure. En présence
-d’un agent externe, le contrôle du journal peut alors refuser la reprise.
+Dans ce profil, l’hôte reconstitue aussi chaque approbation à partir du
+plan et du message d’origine. Il vérifie le titre, la description, les
+choix, l’étape et le travail, y compris pour les décisions passées. Une
+approbation d’entrée encore en file doit être restée sans remise.
+
+L’hôte peut terminer le dernier calcul de l’horloge lors de l’ouverture
+d’une demande ou de l’enregistrement d’une réponse. La réservation doit
+correspondre exactement à cette demande et, pour une réponse, au reçu
+de la personne. Une décision déjà enregistrée peut être remise une seule
+fois tant que sa livraison reste en attente (`pending`). Si le processus
+a déjà réservé la livraison (`reserved`), la reprise est refusée.
 
 La réouverture ne lance aucune commande de fournisseur et ne reproduit
 aucune mission terminée. Pour Codex, l’hôte conserve une empreinte privée
@@ -210,12 +218,13 @@ contradictoire entraîne l’interruption de l’exécution.
 
 ## Vérifications reproductibles
 
-Depuis `crates/argentic-runtime`, ces tests couvrent trois périmètres.
+Depuis `crates/argentic-runtime`, ces tests couvrent quatre périmètres.
 
 ```sh
 cargo test --lib host::conformance::waits
 cargo test --lib standalone::recovery::waits
 cargo test --test host_restart waits::
+cargo test --lib cli_harnesses::waits
 ```
 
 Le premier groupe rejoue les 18 scénarios obligatoires du
@@ -236,6 +245,10 @@ avec et sans attestation de source.
 Le troisième arrête brutalement puis relance le processus réel avec une
 base privée temporaire. Ses tests de conversation utilisent un serveur de
 modèle simulé sur l’interface de bouclage locale.
+Le quatrième groupe utilise un exécutable simulé de Claude Code sur Linux
+ou macOS. Il interrompt le moteur avant et après l’attestation de source,
+pendant la publication de la demande et autour de la réponse humaine.
+Il vérifie le refus de reprise lorsque les preuves sont altérées.
 
 Le test de conversation partagée reprend le graphe
 [`wait-composition`](../crates/argentic-core/tests/fixtures/conformance-070/cases/wait-composition.json)
