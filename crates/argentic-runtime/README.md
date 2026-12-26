@@ -85,6 +85,10 @@ Each crate has its own workspace and lockfile. Runtime uses the sibling
 The default Rust suite uses native calculations and bundled fixtures. Its
 existing HTTP tests start synthetic local servers. Tests requiring a real
 provider or assigned QA profile remain explicitly ignored.
+On Unix the CLI test peers run under `/usr/bin/python3`. On Linux ARM64 the
+[Codex test peer](tests/support/codex_peer.py) needs Python 3.11 or later
+to parse the app-server flags with `tomllib`. These tests use no provider
+account or installed CLI.
 
 The `editor-parity` development feature preserves the existing TypeScript oracle
 replay. It requires Bun and an explicit `ARGENTIC_EDITOR_ROOT` pointing to an
