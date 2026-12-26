@@ -1366,11 +1366,27 @@ A host accepts up to 32 simultaneous clients. It has 24 slots for long
 polls, keeping command capacity available. An excess subscription receives
 `CAPACITY`. A full server closes new connections. The server disconnects
 an idle input after five minutes or a stalled reply after ten seconds.
+A proxy that loses the connection before readiness or while expecting
+a reply exits unsuccessfully. Reconcile requests by their original IDs.
 Reconnect using the last applied cursor. A client disconnect never requests
 Stop. A successful `quit` closes the host for all clients. The server's
 `--stop-on-exit` consents to draining owned runs on Ctrl-C, SIGTERM or a
 fatal listener failure. Only unexpected exits use restart recovery.
 Without `--serve`, the existing stdio lifetime still applies.
+
+For a continuous feed, give the proxy one complete `subscribe` command
+with a positive timeout or the default. For example, save the command
+as `watch.jsonl`, using the actual Start identity and source as the
+[command reference](#commands) shows.
+
+```sh
+argentic-host --connect --data /private/host --follow < watch.jsonl
+```
+
+The proxy prints readiness, then the snapshot or replay, then one page
+per response. It repeats the request with the returned cursor after
+flushing each page. On reconnection supply the last cursor the consumer
+has applied. Interrupting this proxy only detaches its subscription.
 
 ## Integrating over stdio
 
@@ -2256,7 +2272,7 @@ before opening it with a new binary. Opening `post-042` validates the complete
 DDL of the baseline and any previously installed optional groups. The host
 records recognized groups without rebuilding their data, installs missing
 groups in migration order, and backfills human request counts from retained
-requests. The DDL, the `standalone-018` revision and the records in
+requests. The DDL, the `standalone-019` revision and the records in
 `argentic_schema_migrations` commit together. Each record contains a migration
 ID, a UTC timestamp and a SHA-256 checksum of that migration's SQL. Opening a
 versioned file checks both the complete DDL and every ledger row before recovery.
@@ -2275,7 +2291,10 @@ retained journal formats.
 
 ### Roll back to standalone-017
 
-Revision `standalone-018` adds a rolling observation index. Close the host
+Revision `standalone-018` adds a rolling observation index. Revision
+`standalone-019` also tracks human clock decisions, including withdrawal
+of an answer reserved for delivery, and the opening of private MCP prompts.
+It refreshes observers of existing requests during the upgrade. Close the host
 and back up the entire data directory. Restore a backup if the target
 version cannot read the retained runs, including their document editions.
 For compatible runs the following transaction discards only the observation
@@ -2284,6 +2303,8 @@ older downgrade procedures below.
 
 ```sql
 BEGIN IMMEDIATE;
+DROP TRIGGER IF EXISTS engine_change_private_call_open;
+DROP TRIGGER IF EXISTS engine_change_human_clock;
 DROP TRIGGER engine_change_start;
 DROP TRIGGER engine_change_flow;
 DROP TRIGGER engine_change_handoff;
@@ -2302,7 +2323,7 @@ DROP TRIGGER engine_change_quarantine;
 DROP TRIGGER engine_change_stop_resolution;
 DROP VIEW engine_run_change_input;
 DROP TABLE engine_run_changes;
-DELETE FROM argentic_schema_migrations WHERE id='018-run-changes';
+DELETE FROM argentic_schema_migrations WHERE id IN ('018-run-changes', '019-observation-coverage');
 UPDATE argentic_schema_revision SET revision='standalone-017';
 COMMIT;
 ```

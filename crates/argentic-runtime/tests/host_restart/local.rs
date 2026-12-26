@@ -134,8 +134,8 @@ async fn closing_or_losing_a_client_does_not_cancel_an_approval() {
     assert!(info["harnesses"].is_object());
     let latest = observer.result(json!({"op":"changes","query":scope})).await;
     let idle = json!({"op":"subscribe","query":scope,"after":latest["cursor"],"waitMs":30000});
-    observer
-        .input
+    let mut slow = raw_peer(root).await;
+    slow.get_mut()
         .write_all(format!("{idle}\n").as_bytes())
         .await
         .unwrap();
@@ -251,4 +251,190 @@ async fn private_endpoint_refuses_collisions_and_truncated_commands() {
     client.result(json!({"op":"quit","approved":[]})).await;
     clean_exit(&mut host).await;
     assert_eq!(fs::read_to_string(&path).unwrap(), "replacement");
+}
+
+async fn raw_peer(root: &Path) -> BufReader<UnixStream> {
+    let mut socket = BufReader::new(
+        UnixStream::connect(root.join("data/engine.sock"))
+            .await
+            .unwrap(),
+    );
+    let mut greeting = String::new();
+    socket.read_line(&mut greeting).await.unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&greeting).unwrap()["ready"],
+        true
+    );
+    socket
+}
+
+#[tokio::test]
+async fn subscriptions_release_disconnected_clients_and_honor_half_closes() {
+    let temp = fixture(wait_flow(3_600_000));
+    let root = temp.path();
+    let mut host = listen(root).await;
+    let mut client = attach(root).await;
+    let (identity, scope) = start(&mut client).await;
+    let request = client.approval(&scope, None).await;
+    client.result(answer(&scope, &request, "saturated")).await;
+    assert_eq!(verdict(&mut client, &scope, &identity).await, "succeeded");
+    // A live clock or pending handoff could legitimately release all waiters
+    // during the test. Freeze this run and keep observation available.
+    client.result(json!({"op":"shutdown","approved":[]})).await;
+    let after = client.result(json!({"op":"changes","query":scope})).await["cursor"].clone();
+    let long = json!({"op":"subscribe","query":scope,"after":after,"waitMs":30000});
+    let short = json!({"op":"subscribe","query":scope,"after":after,"waitMs":25});
+    let mut sockets = Vec::new();
+    // Whichever subscription is scheduled last must be rejected. Probing
+    // with a short poll can itself take the final slot from a long poll.
+    for _ in 0..25 {
+        let mut peer = raw_peer(root).await;
+        peer.get_mut()
+            .write_all(format!("{long}\n").as_bytes())
+            .await
+            .unwrap();
+        sockets.push(peer);
+    }
+    {
+        use futures::{stream::FuturesUnordered, StreamExt};
+        let mut replies: FuturesUnordered<_> = sockets
+            .iter_mut()
+            .map(|socket| async move {
+                let mut line = String::new();
+                socket.read_line(&mut line).await.unwrap();
+                serde_json::from_str::<Value>(&line).unwrap()
+            })
+            .collect();
+        let rejection = timeout(Duration::from_secs(3), replies.next())
+            .await
+            .expect("waiter budget was not applied")
+            .unwrap();
+        assert_eq!(rejection["error"]["code"], "CAPACITY");
+    }
+    assert_eq!(
+        client.send(short.clone()).await["error"]["code"],
+        "CAPACITY"
+    );
+    assert_eq!(
+        client
+            .result(json!({"op":"runs"}))
+            .await
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    drop(sockets);
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let response = client.send(short.clone()).await;
+            if response["result"]["cursor"] == after {
+                break;
+            }
+            assert_eq!(response["error"]["code"], "CAPACITY");
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("disconnected observers retained all permits");
+    let mut peer = raw_peer(root).await;
+    peer.get_mut()
+        .write_all(format!("{short}\n").as_bytes())
+        .await
+        .unwrap();
+    peer.get_mut().shutdown().await.unwrap();
+    let mut line = String::new();
+    peer.read_line(&mut line).await.unwrap();
+    let ack: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(ack["result"]["cursor"], after);
+    client.result(json!({"op":"quit","approved":[]})).await;
+    clean_exit(&mut host).await;
+}
+
+#[tokio::test]
+async fn saturated_server_does_not_report_a_successful_empty_connection() {
+    let temp = fixture(wait_flow(3_600_000));
+    let root = temp.path();
+    let mut host = listen(root).await;
+    let mut sockets = Vec::new();
+    for _ in 0..32 {
+        sockets.push(raw_peer(root).await);
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_argentic-host"))
+        .args(["--connect", "--data"])
+        .arg(root.join("data"))
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let mut last = sockets.pop().unwrap();
+    last.get_mut()
+        .write_all(b"{\"op\":\"quit\",\"approved\":[]}\n")
+        .await
+        .unwrap();
+    clean_exit(&mut host).await;
+}
+
+#[tokio::test]
+async fn follow_reissues_the_cursor_and_detaches_without_stopping_the_host() {
+    let temp = fixture(wait_flow(3_600_000));
+    let root = temp.path();
+    let mut host = listen(root).await;
+    let mut client = attach(root).await;
+    let (_, scope) = start(&mut client).await;
+    let request = client.approval(&scope, None).await;
+    let mut follow = Command::new(env!("CARGO_BIN_EXE_argentic-host"))
+        .args(["--connect", "--follow", "--data"])
+        .arg(root.join("data"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(follow.stdout.take().unwrap()).lines();
+    let mut input = follow.stdin.take().unwrap();
+    let command = json!({"op":"subscribe","waitMs":100,"query":scope});
+    input
+        .write_all(format!("{command}\n").as_bytes())
+        .await
+        .unwrap();
+    drop(input);
+    let next = |line: Option<String>| serde_json::from_str::<Value>(&line.unwrap()).unwrap();
+    timeout(Duration::from_secs(10), async {
+        assert_eq!(next(lines.next_line().await.unwrap())["ready"], true);
+        let page = next(lines.next_line().await.unwrap());
+        assert_eq!(page["result"]["snapshot"]["reason"], "initial");
+        let mut applied = page["result"]["cursor"].clone();
+        loop {
+            let update = next(lines.next_line().await.unwrap());
+            assert!(update["result"].get("snapshot").is_none());
+            if update["result"]["changes"] == json!([]) {
+                assert_eq!(applied, update["result"]["cursor"]);
+                break;
+            }
+            applied = update["result"]["cursor"].clone();
+        }
+        client.result(answer(&scope, &request, "follow")).await;
+        loop {
+            let delta = next(lines.next_line().await.unwrap());
+            if delta["result"]["changes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|change| change["kind"] == "answerDecided")
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    follow.kill().await.unwrap();
+    assert_eq!(host.try_wait().unwrap(), None);
+    client
+        .result(json!({"op":"quit","approved":[scope["systemStartId"]]}))
+        .await;
+    clean_exit(&mut host).await;
 }

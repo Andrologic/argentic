@@ -36,8 +36,9 @@ ont les droits de l’opérateur. Réservez ce répertoire privé à l’hôte.
 - `--resume-after-restart` active la reprise des exécutions éligibles après un arrêt brutal de l’hôte.
 
 Avant d’ouvrir une base existante avec cette version de développement,
-arrêtez l’hôte et sauvegardez son répertoire privé. La migration
-`standalone-018` ajoute le journal des changements.
+arrêtez l’hôte et sauvegardez son répertoire privé. Les migrations
+vers `standalone-019` ajoutent le journal des changements et le suivi de
+l’horloge des demandes humaines.
 [Guide du serveur local](crates/argentic-runtime/HOST.md#local-server-and-multiple-clients)
 et [retour à la révision 017](crates/argentic-runtime/HOST.md#roll-back-to-standalone-017).
 

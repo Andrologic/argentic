@@ -243,6 +243,26 @@ async fn send(stream: &mut UnixStream, reply: Reply, limit: Duration) -> bool {
     )
 }
 
+// Read EOF alone can also mean the peer has finished sending a pipeline.
+// A zero-byte probe never injects data and still succeeds on a half-closed
+// stream. Only abandon read-only polls when replies are no longer possible.
+async fn peer_gone(socket: &UnixStream) {
+    if socket.readable().await.is_err() {
+        return;
+    }
+    loop {
+        if let Err(e) = socket.try_write(&[]) {
+            if !matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ) {
+                return;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(75)).await;
+    }
+}
+
 async fn handle(server: Arc<Server>, socket: UnixStream) -> bool {
     let mut socket = BufReader::new(socket);
     let initial = match ready(&server.host).await {
@@ -283,6 +303,10 @@ async fn handle(server: Arc<Server>, socket: UnixStream) -> bool {
             _ => (),
         }
         let (reply, quit) = match serde_json::from_slice::<Command>(&line) {
+            Ok(command @ Command::Subscribe { .. }) => tokio::select! {
+                answer = process(&server, command) => answer,
+                _ = peer_gone(socket.get_ref()) => return false,
+            },
             Ok(command) => process(&server, command).await,
             Err(e) => (
                 protocol_error(
@@ -304,35 +328,108 @@ async fn handle(server: Arc<Server>, socket: UnixStream) -> bool {
     }
 }
 
-pub(super) async fn connect(data: &Path) -> io::Result<()> {
+pub(super) async fn connect(data: &Path, follow: bool) -> io::Result<()> {
     let path = directory(data)?.join(SOCKET);
     let id = Identity::read(&path)?;
     let socket = UnixStream::connect(&path).await?;
     if !same_owner(&socket) || Identity::read(&path)? != id {
         return Err(io::Error::other("Local host identity changed"));
     }
-    let (mut reader, mut writer) = socket.into_split();
-    let upload = async {
-        tokio::io::copy(&mut tokio::io::stdin(), &mut writer).await?;
-        writer.shutdown().await?;
-        // Closing input preserves replies to all complete commands.
-        std::future::pending::<io::Result<()>>().await
-    };
-    let download = async {
-        let mut out = tokio::io::stdout();
-        let mut bytes = [0; 16 * 1024];
-        loop {
-            let count = reader.read(&mut bytes).await?;
-            if count == 0 {
+    tokio::select! {
+        result = proxy(socket, follow) => result,
+        result = wait_for_interrupt() => result,
+    }
+}
+
+// Read one reply per request, including the initial readiness record. EOF
+// during either record is an uncertain outcome, never a successful command.
+async fn proxy(socket: UnixStream, follow: bool) -> io::Result<()> {
+    let mut socket = BufReader::new(socket);
+    let mut input = BufReader::new(tokio::io::stdin());
+    let mut output = tokio::io::stdout();
+    forward(&mut socket, &mut output, false).await?;
+    let mut subscription = None;
+    loop {
+        let mut line = Vec::new();
+        if let Some(command) = &subscription {
+            serde_json::to_writer(&mut line, command)?;
+            line.push(b'\n');
+        } else {
+            let mut bounded = (&mut input).take(MAX_LINE_BYTES + 1);
+            let count = tokio::select! {
+                result = bounded.read_until(b'\n', &mut line) => result?,
+                result = socket.fill_buf() => {
+                    if result?.is_empty() { return Ok(()) }
+                    return Err(io::Error::other("Unexpected local server record"));
+                }
+            };
+            if count == 0 && !follow {
                 return Ok(());
             }
-            out.write_all(&bytes[..count]).await?;
-            out.flush().await?;
+            if count == 0 || count as u64 > MAX_LINE_BYTES || !line.ends_with(b"\n") {
+                return Err(io::Error::other(
+                    "Expected a complete JSON line up to 8 MiB",
+                ));
+            }
+            if follow {
+                match serde_json::from_slice::<Command>(&line)? {
+                    cmd @ Command::Subscribe { wait_ms, .. } if wait_ms != Some(0) => {
+                        subscription = Some(cmd);
+                    }
+                    _ => {
+                        return Err(io::Error::other(
+                            "--follow expects one subscribe command with a positive waitMs",
+                        ))
+                    }
+                }
+            }
         }
-    };
-    tokio::select! {
-        result = download => result,
-        result = upload => result,
-        result = wait_for_interrupt() => result,
+        socket.get_mut().write_all(&line).await?;
+        let reply = forward(&mut socket, &mut output, follow).await?;
+        if let Some(Command::Subscribe { after, .. }) = &mut subscription {
+            // Only the cursor is needed. Skip private snapshot content.
+            #[derive(serde::Deserialize)]
+            struct Ack {
+                result: Option<Position>,
+            }
+            #[derive(serde::Deserialize)]
+            struct Position {
+                cursor: argentic_runtime::standalone::ChangeCursor,
+            }
+            let ack: Ack = serde_json::from_slice(&reply)?;
+            let page = ack
+                .result
+                .ok_or_else(|| io::Error::other("Subscription ended without a cursor"))?;
+            *after = Some(page.cursor);
+        }
+    }
+}
+
+async fn forward(
+    socket: &mut BufReader<UnixStream>,
+    out: &mut tokio::io::Stdout,
+    collect: bool,
+) -> io::Result<Vec<u8>> {
+    let mut line = Vec::new();
+    loop {
+        let bytes = socket.fill_buf().await?;
+        if bytes.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "Local host disconnected before a complete reply. Reconcile any pending command.",
+            ));
+        }
+        let end = bytes.iter().position(|&b| b == b'\n');
+        let count = end.map_or(bytes.len(), |i| i + 1);
+        let chunk = &bytes[..count];
+        if collect {
+            line.extend_from_slice(chunk);
+        }
+        out.write_all(chunk).await?;
+        socket.consume(count);
+        if end.is_some() {
+            out.flush().await?;
+            return Ok(line);
+        }
     }
 }

@@ -741,7 +741,8 @@ async fn opens_and_replays_a_pre_checkpoint_standalone_directory() {
         snapshot_id: None,
     };
     let page = host.changes(&query, None).await.unwrap();
-    assert_eq!(page.cursor.sequence, "1");
+    // The original snapshot and the one-time refresh of the human clock.
+    assert_eq!(page.cursor.sequence, "2");
     let humans = host.humans(scope, None).await.unwrap();
     assert_eq!(humans.total, "1");
     assert_eq!(page.snapshot.unwrap().humans, humans);

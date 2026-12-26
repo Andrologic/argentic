@@ -380,6 +380,20 @@ async fn check_scenario(scenario: Scenario) {
         assert_eq!(request.url, url);
         assert_eq!(request.addresses, [addr]);
         assert!(state.requests.lock().unwrap().is_empty());
+        if scenario == Scenario::Supplied {
+            // Prepared, launched and private prompt opened. Intent and result
+            // are still absent while the host waits for this decision.
+            let recorded: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM engine_run_changes
+                 WHERE system_id=? AND activation_id=? AND kind='call' AND request_id IS NULL",
+            )
+            .bind(&request.system_start_id)
+            .bind(&request.activation_id)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+            assert_eq!(recorded, 3);
+        }
         card_id = Some(request.call_id);
         match scenario {
             Scenario::Stopped => {

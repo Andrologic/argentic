@@ -18,7 +18,7 @@ triggers removed by migration 042 or by dropping their 0.2 owner tables. The
 Start-entry recording trigger remains. Standalone databases apply the
 ordered migrations in `src/sqlite.rs` and store their IDs, UTC timestamps and
 SHA-256 checksums in `argentic_schema_migrations`. The current revision in
-`argentic_schema_revision` is `standalone-018`.
+`argentic_schema_revision` is `standalone-019`.
 
 Macro retains every historical migration, its identities, ordering and backup
 validation. UI intentions, their 032/042 migrations and all other application

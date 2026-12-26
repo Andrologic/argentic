@@ -152,17 +152,28 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     if args.is_empty() || args.iter().any(|a| a == "--help") {
-        println!("argentic-host --data DIR --workspace DIR --source FILE_OR_PROJECT --policy FILE --approve-policy SHA256 --stop-on-exit [--serve] [--resume-after-restart] [--codex] [--codex-auth-file FILE] [--argentic-config FILE] [--claude-code-config FILE] [--opencode-config FILE]\nargentic-host --connect --data DIR\nJSON-lines commands: preflight, start, runs, inspect, changes, subscribe, capabilities, session, response, humans, answer, controlRun, deliver, stop, resolveStop, shutdown, quit.\n--version or -V prints the host, core and harness versions.\n--schema prints the JSON-lines protocol schema.\n--codex opts into the Codex harness for preflight and start.\n--argentic-config FILE loads the Argentic provider configuration and opts into the Argentic harness for preflight and start.\n--claude-code-config FILE and --opencode-config FILE opt into isolated CLI profiles for preflight and start.\n--codex-auth-file opts into native, memory-only reuse of an existing ChatGPT file session, without its configuration or refresh writes.\n--stop-on-exit consents to native Stop/drain of this process's runs on EOF, Ctrl-C, Unix SIGTERM or output disconnection.\n--serve keeps the host alive across client disconnects on a private Unix socket. Only the server process drains on Ctrl-C or SIGTERM.\n--connect attaches stdin and stdout to a running Unix host. Closing the client detaches it.\n--resume-after-restart retains private checkpoints for continuous Argentic sessions and resumes eligible unfinished runs after an unexpected host exit.");
+        println!("argentic-host --data DIR --workspace DIR --source FILE_OR_PROJECT --policy FILE --approve-policy SHA256 --stop-on-exit [--serve] [--resume-after-restart] [--codex] [--codex-auth-file FILE] [--argentic-config FILE] [--claude-code-config FILE] [--opencode-config FILE]\nargentic-host --connect --data DIR [--follow]\nJSON-lines commands: preflight, start, runs, inspect, changes, subscribe, capabilities, session, response, humans, answer, controlRun, deliver, stop, resolveStop, shutdown, quit.\n--version or -V prints the host, core and harness versions.\n--schema prints the JSON-lines protocol schema.\n--codex opts into the Codex harness for preflight and start.\n--argentic-config FILE loads the Argentic provider configuration and opts into the Argentic harness for preflight and start.\n--claude-code-config FILE and --opencode-config FILE opt into isolated CLI profiles for preflight and start.\n--codex-auth-file opts into native, memory-only reuse of an existing ChatGPT file session, without its configuration or refresh writes.\n--stop-on-exit consents to native Stop/drain of this process's runs on EOF, Ctrl-C, Unix SIGTERM or output disconnection.\n--serve keeps the host alive across client disconnects on a private Unix socket. Only the server process drains on Ctrl-C or SIGTERM.\n--connect attaches stdin and stdout to a running Unix host. Closing the client detaches it.\n--follow repeats one subscribe command from stdin, forwarding replies until interrupted.\n--resume-after-restart retains private checkpoints for continuous Argentic sessions and resumes eligible unfinished runs after an unexpected host exit.");
         return Ok(());
     }
     if args.iter().any(|arg| arg == "--connect") {
-        let path = match args.as_slice() {
-            [connect, data, path] if connect == "--connect" && data == "--data" => path,
-            [data, path, connect] if connect == "--connect" && data == "--data" => path,
-            _ => return Err("Use --connect with --data DIR only".into()),
-        };
+        let mut it = args.iter().map(String::as_str);
+        let mut data = None;
+        let mut follow = false;
+        let mut connect = false;
+        while let Some(flag) = it.next() {
+            match flag {
+                "--connect" if !connect => connect = true,
+                "--data" if data.is_none() => data = Some(it.next().ok_or("Missing --data value")?),
+                "--follow" if !follow => follow = true,
+                _ => return Err("Use --connect with --data DIR and optionally --follow".into()),
+            }
+        }
+        if !connect {
+            return Err("Missing --connect".into());
+        }
+        let path = data.ok_or("Missing --data")?;
         #[cfg(unix)]
-        return Ok(local::connect(path.as_ref()).await?);
+        return Ok(local::connect(path.as_ref(), follow).await?);
         #[cfg(not(unix))]
         {
             let _ = path;
@@ -583,10 +594,14 @@ fn main() {
 }
 
 fn run_on_runtime<F: std::future::Future>(future: F) -> F::Output {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("Tokio runtime");
+    // A client only relays a single stream. Avoid a worker per CPU for each
+    // attached terminal, especially when many observers wait concurrently.
+    let mut builder = if std::env::args_os().skip(1).any(|arg| arg == "--connect") {
+        tokio::runtime::Builder::new_current_thread()
+    } else {
+        tokio::runtime::Builder::new_multi_thread()
+    };
+    let runtime = builder.enable_all().build().expect("Tokio runtime");
     let result = runtime.block_on(future);
     // Tokio's blocking stdin read may outlive an interrupted command loop.
     // Drain attempts and final output have already finished by this point.

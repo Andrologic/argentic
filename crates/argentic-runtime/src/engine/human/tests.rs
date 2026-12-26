@@ -1941,6 +1941,12 @@ async fn agent_question_with_reserved_but_unsent_answer_needs_withdrawal_proof()
         )
     };
     assert!(replay().await.is_err());
+    let last_change = || async {
+        sqlx::query_as::<_, (i64,String)>(
+            "SELECT sequence,kind FROM engine_run_changes WHERE system_id=? ORDER BY sequence DESC LIMIT 1",
+        ).bind(&id.system_start_id).fetch_one(&f.broker.pool).await.unwrap()
+    };
+    let (before, _) = last_change().await;
     let (withdrawn, ()) = tokio::join!(
         f.broker
             .withdraw_request(&f.host, &work, &ticket.id, "question"),
@@ -1954,6 +1960,9 @@ async fn agent_question_with_reserved_but_unsent_answer_needs_withdrawal_proof()
         }
     );
     withdrawn.unwrap();
+    let (after, kind) = last_change().await;
+    assert!(after > before);
+    assert_eq!(kind, "humanChanged");
     // A second cleanup after the first commit must not need a new clock job.
     tokio::time::timeout(
         std::time::Duration::from_secs(2),
@@ -1963,6 +1972,7 @@ async fn agent_question_with_reserved_but_unsent_answer_needs_withdrawal_proof()
     .await
     .unwrap()
     .unwrap();
+    assert_eq!(last_change().await.0, after);
     let result = replay().await;
     assert!(result.is_ok(), "{result:?}");
     assert!(f.broker.take_resolution(&f.host, &ticket.id).await.is_err());
