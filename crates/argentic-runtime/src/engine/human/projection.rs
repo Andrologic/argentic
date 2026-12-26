@@ -3,7 +3,7 @@ use crate::persistence::{dto::EngineSourceRevision, failure, public030::*, Resul
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use sqlx::{Row, SqliteConnection, SqlitePool};
+use sqlx::{Connection, Row, SqliteConnection, SqlitePool};
 use std::collections::BTreeSet;
 
 const CONTENT_UNAVAILABLE: &str = "Content unavailable";
@@ -54,7 +54,18 @@ pub(crate) async fn read(
     scope: HumanScope030,
     continuation: Option<HumanContinuation030>,
 ) -> Result<HumanPage030> {
-    let mut tx = pool.begin().await?;
+    let mut db = pool.acquire().await?;
+    read_on(host, &mut db, scope, continuation).await
+}
+
+/// Keep human decisions on the same connection as the observation cursor.
+pub(crate) async fn read_on(
+    host: &crate::engine::host::HostState,
+    db: &mut SqliteConnection,
+    scope: HumanScope030,
+    continuation: Option<HumanContinuation030>,
+) -> Result<HumanPage030> {
+    let mut tx = db.begin().await?;
     let system = &scope.system_start_id;
     let row = sqlx::query(
         "SELECT r.source_json,r.snapshot_id,r.invocation_id,

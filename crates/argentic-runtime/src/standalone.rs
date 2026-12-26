@@ -83,7 +83,12 @@ pub struct AgentMcpHttpIntent {
 mod response;
 pub use response::{ArgenticFinish, ArgenticResponse};
 
+mod observation;
 mod recovery;
+pub use observation::{
+    ChangeCursor, ChangeKind, ChangePage, ChangeSnapshot, RunChange, RunSubscription,
+    SnapshotReason,
+};
 #[cfg(windows)]
 pub(crate) mod windows_storage;
 
@@ -491,6 +496,7 @@ impl<'a> HostOptions<'a> {
 pub struct Host {
     engine: Engine,
     pool: SqlitePool,
+    changed: Arc<tokio::sync::Notify>,
     tasks: StreamTasks,
     policies: Policies,
     context: HostContext,
@@ -948,7 +954,9 @@ impl Host {
             policy_digest,
         };
         inputs.verify()?;
-        let pool = crate::sqlite::open_standalone(&data.join("engine.sqlite")).await?;
+        let changed = Arc::new(tokio::sync::Notify::new());
+        let pool =
+            crate::sqlite::open_standalone(&data.join("engine.sqlite"), changed.clone()).await?;
         let journal_mode: String = sqlx::query_scalar("PRAGMA journal_mode")
             .fetch_one(&pool)
             .await?;
@@ -965,6 +973,7 @@ impl Host {
         let mut host = configure(Self {
             engine,
             pool,
+            changed,
             tasks: StreamTasks::default(),
             policies,
             context,
@@ -1382,6 +1391,7 @@ impl Host {
         let owner = Self {
             engine: self.engine.clone(),
             pool: self.pool.clone(),
+            changed: self.changed.clone(),
             tasks: self.tasks.clone(),
             policies: self.policies.clone(),
             context: self.context.clone(),
@@ -2175,6 +2185,7 @@ mod tests {
         }
     }
     mod argentic_tests;
+    mod changes;
     mod observation_benchmark;
     mod recovery_cleanup;
 

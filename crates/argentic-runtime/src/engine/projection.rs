@@ -13,7 +13,7 @@ use crate::persistence::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::{Row, SqlitePool};
+use sqlx::{Connection, Row, SqliteConnection, SqlitePool};
 use std::collections::BTreeSet;
 
 const PAGE_SIZE: usize = 100;
@@ -205,9 +205,20 @@ pub(crate) async fn read(
     query: RuntimeProjectionQuery030,
     continuation: Option<RuntimeProjectionContinuation030>,
 ) -> Result<RuntimeProjectionPage030> {
+    let mut db = pool.acquire().await?;
+    read_on(host, &mut db, query, continuation).await
+}
+
+/// An observer may already hold a snapshot spanning multiple projections.
+pub(crate) async fn read_on(
+    host: &HostState,
+    db: &mut SqliteConnection,
+    query: RuntimeProjectionQuery030,
+    continuation: Option<RuntimeProjectionContinuation030>,
+) -> Result<RuntimeProjectionPage030> {
     // Observation does not require a live executor or grant authority to resume.
     // Read capture and state together so a page describes one committed revision.
-    let mut tx = pool.begin().await?;
+    let mut tx = db.begin().await?;
     let row = sqlx::query("SELECT s.capture_json,r.plan_json,
         CASE WHEN r.state_json ->> '$.stopping' THEN r.state_json
             ELSE json_set(r.state_json, '$.events', json('{}')) END AS state_json,

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Standalone hosts retain up to 4,096 committed changes per run. Rust
+  clients can bootstrap both the run and its human requests in one read,
+  then reconnect using a durable cursor. Back up the private directory
+  before upgrading to `standalone-018`.
+  [Observation](crates/argentic-runtime/HOST.md#following-a-run) and
+  [rollback](crates/argentic-runtime/HOST.md#roll-back-to-standalone-017)
 - Workflows can mix Claude Code and OpenCode with Codex and Argentic on the
   0.4.0, 0.5.0 and run-input prototype editions. The new `--claude-code-config`
   and `--opencode-config` options select private CLI profiles. Both adapters

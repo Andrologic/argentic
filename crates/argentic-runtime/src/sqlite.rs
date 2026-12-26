@@ -4,14 +4,15 @@ use sqlx::{
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
     Connection, SqliteConnection, SqlitePool,
 };
-use std::{path::Path, time::Duration};
+use std::{path::Path, sync::Arc, time::Duration};
+use tokio::sync::Notify;
 
 pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Initial engine-only schema equivalent to Macro after its migration 042.
 /// Macro keeps its migration ledger and must not replay this initializer.
 pub const INITIAL_SCHEMA: &str = include_str!("../assets/schema/post042.sql");
-pub const SCHEMA_REVISION: &str = "standalone-017";
+pub const SCHEMA_REVISION: &str = "standalone-018";
 const LEGACY_REVISION: &str = "post-042";
 const REVISION_SCHEMA: &str =
     "CREATE TABLE argentic_schema_revision (revision TEXT PRIMARY KEY NOT NULL)";
@@ -204,6 +205,10 @@ const MIGRATIONS: &[Migration] = &[
         include_str!("../assets/schema/retain_previous_owners.sql"),
     ),
     Migration::new("017-private-mcp", PRIVATE_MCP_SCHEMA),
+    Migration::new(
+        "018-run-changes",
+        include_str!("../assets/schema/run_changes.sql"),
+    ),
 ];
 
 #[cfg(test)]
@@ -277,14 +282,34 @@ fn options() -> SqliteConnectOptions {
         .busy_timeout(BUSY_TIMEOUT)
 }
 async fn connect(options: SqliteConnectOptions) -> Result<SqlitePool, sqlx::Error> {
+    connect_observed(options, None).await
+}
+
+async fn connect_observed(
+    options: SqliteConnectOptions,
+    changed: Option<Arc<Notify>>,
+) -> Result<SqlitePool, sqlx::Error> {
     // Keep a connection alive for the entire pool lifetime, including idle runs.
-    SqlitePoolOptions::new()
+    let mut pool = SqlitePoolOptions::new()
         .min_connections(1)
         .max_connections(4)
         .max_lifetime(None)
-        .idle_timeout(None)
-        .connect_with(options)
-        .await
+        .idle_timeout(None);
+    if let Some(changed) = changed {
+        pool = pool.after_connect(move |db, _| {
+            let changed = changed.clone();
+            Box::pin(async move {
+                // This hint can arrive before COMMIT is visible or even before
+                // a rollback. A subscriber only delivers committed index rows.
+                db.lock_handle().await?.set_commit_hook(move || {
+                    changed.notify_waiters();
+                    true
+                });
+                Ok(())
+            })
+        });
+    }
+    pool.connect_with(options).await
 }
 async fn initialize(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     let mut connection = pool.acquire().await?;
@@ -352,7 +377,10 @@ pub(crate) fn require_private(
     Ok(())
 }
 
-pub(crate) async fn open_standalone(path: &Path) -> crate::persistence::Result<SqlitePool> {
+pub(crate) async fn open_standalone(
+    path: &Path,
+    changed: Arc<Notify>,
+) -> crate::persistence::Result<SqlitePool> {
     let mut exists = false;
     for candidate in [
         path.to_path_buf(),
@@ -380,7 +408,7 @@ pub(crate) async fn open_standalone(path: &Path) -> crate::persistence::Result<S
         }
     }
     if !exists {
-        return Ok(create_file(path).await?);
+        return Ok(create_observed(path, Some(changed)).await?);
     }
     // Check read-only first so an incompatible populated database is untouched.
     let mut reader =
@@ -392,20 +420,29 @@ pub(crate) async fn open_standalone(path: &Path) -> crate::persistence::Result<S
     if empty {
         // The standalone lock is held. initialize rechecks emptiness inside
         // BEGIN IMMEDIATE before submitting any schema changes.
-        Ok(create_file(path).await?)
+        Ok(create_observed(path, Some(changed)).await?)
     } else {
-        open_file(path).await.map_err(|error| match error {
-            sqlx::Error::Protocol(message) => {
-                crate::persistence::failure("STORAGE_SCHEMA", "data", &message)
-            }
-            other => other.into(),
-        })
+        open_observed(path, Some(changed))
+            .await
+            .map_err(|error| match error {
+                sqlx::Error::Protocol(message) => {
+                    crate::persistence::failure("STORAGE_SCHEMA", "data", &message)
+                }
+                other => other.into(),
+            })
     }
 }
 
 /// Initialize a new standalone file database. Existing Macro databases are
 /// migrated by Macro and attached to Engine explicitly, never initialized here.
 pub async fn create_file(path: &Path) -> Result<SqlitePool, sqlx::Error> {
+    create_observed(path, None).await
+}
+
+async fn create_observed(
+    path: &Path,
+    changed: Option<Arc<Notify>>,
+) -> Result<SqlitePool, sqlx::Error> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -421,11 +458,12 @@ pub async fn create_file(path: &Path) -> Result<SqlitePool, sqlx::Error> {
             Err(e) => return Err(e.into()),
         }
     }
-    let pool = connect(
+    let pool = connect_observed(
         options()
             .filename(path)
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal),
+        changed,
     )
     .await?;
     initialize(&pool).await?;
@@ -435,6 +473,13 @@ pub async fn create_file(path: &Path) -> Result<SqlitePool, sqlx::Error> {
 /// Validate and upgrade only standalone databases. Callers must exclude other
 /// application processes. Macro uses its own migration history and opener.
 pub async fn open_file(path: &Path) -> Result<SqlitePool, sqlx::Error> {
+    open_observed(path, None).await
+}
+
+async fn open_observed(
+    path: &Path,
+    changed: Option<Arc<Notify>>,
+) -> Result<SqlitePool, sqlx::Error> {
     let mut reader =
         SqliteConnection::connect_with(&options().filename(path).read_only(true)).await?;
     let mut snapshot = reader.begin().await?;
@@ -442,7 +487,7 @@ pub async fn open_file(path: &Path) -> Result<SqlitePool, sqlx::Error> {
     snapshot.commit().await?;
     reader.close().await?;
 
-    let pool = connect(options().filename(path).create_if_missing(false)).await?;
+    let pool = connect_observed(options().filename(path).create_if_missing(false), changed).await?;
     // Verify the same snapshot we upgrade. The revision, all changes and all
     // ledger rows commit together, including adoption of any legacy groups.
     let mut connection = pool.acquire().await?;
@@ -611,6 +656,20 @@ async fn validate_existing(db: &mut SqliteConnection) -> Result<StandaloneSchema
 }
 
 #[cfg(test)]
+pub(crate) fn changes_rollback_sql() -> &'static str {
+    let (_, section) = include_str!("../HOST.md")
+        .split_once("### Roll back to standalone-017")
+        .unwrap();
+    section
+        .split("```sql")
+        .nth(1)
+        .unwrap()
+        .split_once("```")
+        .unwrap()
+        .0
+}
+
+#[cfg(test)]
 pub(crate) fn ledger_rollback_sql() -> &'static str {
     let (_, section) = include_str!("../HOST.md")
         .split_once("### Roll back the migration ledger")
@@ -731,6 +790,10 @@ mod tests {
         (
             "017-private-mcp",
             "fa2024067d38c114ac964aafb979ccfec52aa27606dd0ed09215386715caa306",
+        ),
+        (
+            "018-run-changes",
+            "0787cd5280beb0888b4ae8d3109a40131ebfb569054b44a401ddd177f5d21eff",
         ),
     ];
 
@@ -896,7 +959,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         const HISTORY: &str =
             "SELECT id, applied_at, checksum FROM argentic_schema_migrations ORDER BY id";
-        for prefix in [1, 11] {
+        for prefix in [1, 11, 17] {
             let revision = format!("standalone-{prefix:03}");
             let path = temp.path().join(format!("{revision}.sqlite"));
             let pool = legacy_file(&path).await;
@@ -975,6 +1038,10 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("engine.sqlite");
         let pool = create_file(&path).await.unwrap();
+        sqlx::raw_sql(changes_rollback_sql())
+            .execute(&pool)
+            .await
+            .unwrap();
         sqlx::raw_sql(
             "DROP TABLE engine_flow030_previous_owners;
              DELETE FROM argentic_schema_migrations
@@ -1004,6 +1071,10 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("engine.sqlite");
         let pool = create_file(&path).await.unwrap();
+        sqlx::raw_sql(changes_rollback_sql())
+            .execute(&pool)
+            .await
+            .unwrap();
         sqlx::raw_sql(previous_release_rollback_sql())
             .execute(&pool)
             .await
@@ -1023,6 +1094,7 @@ mod tests {
         let path = temp.path().join("engine.sqlite");
         let pool = create_file(&path).await.unwrap();
         for script in [
+            changes_rollback_sql(),
             ledger_rollback_sql(),
             journal_rollback_sql(),
             human_observation_rollback_sql(),
@@ -1053,6 +1125,7 @@ mod tests {
                 "015-previous-owners",
                 "016-retain-previous-owners",
                 "017-private-mcp",
+                "018-run-changes",
             ]
         );
         drop(connection);

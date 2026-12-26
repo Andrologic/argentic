@@ -326,6 +326,47 @@ in one SQLite snapshot. This costs more as the run grows. Missing or
 inconsistent evidence can invalidate the read even for another activation
 in the same run (`ARGENTIC_RESPONSE_INCOMPLETE`). No effect is executed.
 
+### Following a run
+
+Use the source captured at Start, including after a host restart. The first
+read anchors the runtime and human request pages to one SQLite read snapshot.
+
+```rust
+let mut subscription = host.subscribe(query.clone(), saved_cursor);
+loop {
+    let page = subscription.next(std::time::Duration::from_secs(25)).await?;
+    if let Some(snapshot) = page.snapshot {
+        replace_views(snapshot.projection, snapshot.humans).await?;
+    } else {
+        refresh_affected_views(&page.changes).await?;
+    }
+    save_cursor(&page.cursor).await?;
+}
+```
+
+Here the application supplies the view and cursor functions. For a one-shot
+read use `host.changes(&query, after.as_ref())`. Follow continuation pages
+with `projection` and `humans`. If a page reports `CONFLICT`, bootstrap again
+with no cursor. A replacement snapshot has reason `initial`, `expired`
+(history rotated) or `replaced` (the cursor no longer matches this history).
+Cursors are bound to one run, source and snapshot. Preserve all fields.
+
+The bounded index retains the latest 4,096 changes per run. It records
+committed changes in sequence order. Wall-clock milliseconds are for display.
+Each delta contains up to 128 notifications, with `hasMore` for immediate
+catch-up. An empty delta is a heartbeat. Apply each page before saving its
+cursor and allow for re-delivery if the client exits between those actions.
+A `completed` notification belongs to an activation. Read the projection for
+the workflow verdict and the human request page for the actual decision.
+A single transaction can produce several notifications.
+
+A waiting subscriber releases its database connection. A commit hint wakes
+readers, with a timer as a fallback. Closing or cancelling an observer leaves
+the run and its execution authority with the host. The initial human page
+can contain private content. Deltas contain types, times and local identities
+only. The observation index can be discarded during downgrade without
+changing the replay evidence.
+
 ### Embedding with application-owned storage
 
 In a native host that owns its own storage, open a trusted local path with
@@ -2143,7 +2184,7 @@ before opening it with a new binary. Opening `post-042` validates the complete
 DDL of the baseline and any previously installed optional groups. The host
 records recognized groups without rebuilding their data, installs missing
 groups in migration order, and backfills human request counts from retained
-requests. The DDL, the `standalone-017` revision and the records in
+requests. The DDL, the `standalone-018` revision and the records in
 `argentic_schema_migrations` commit together. Each record contains a migration
 ID, a UTC timestamp and a SHA-256 checksum of that migration's SQL. Opening a
 versioned file checks both the complete DDL and every ledger row before recovery.
@@ -2159,6 +2200,40 @@ Earlier CLI builds may report this as `STORAGE`. Use the newer binary or
 restore the pre-upgrade backup. The rollback steps
 below apply only when the target host supports the remaining objects and
 retained journal formats.
+
+### Roll back to standalone-017
+
+Revision `standalone-018` adds a rolling observation index. Close the host
+and back up the entire data directory. Restore a backup if the target
+version cannot read the retained runs, including their document editions.
+For compatible runs the following transaction discards only the observation
+index. Clients will need fresh snapshots. Run it before either of the
+older downgrade procedures below.
+
+```sql
+BEGIN IMMEDIATE;
+DROP TRIGGER engine_change_start;
+DROP TRIGGER engine_change_flow;
+DROP TRIGGER engine_change_handoff;
+DROP TRIGGER engine_change_admission;
+DROP TRIGGER engine_change_work;
+DROP TRIGGER engine_change_call;
+DROP TRIGGER engine_change_private_call;
+DROP TRIGGER engine_change_usage;
+DROP TRIGGER engine_change_request;
+DROP TRIGGER engine_change_resolution;
+DROP TRIGGER engine_change_submission;
+DROP TRIGGER engine_change_answer;
+DROP TRIGGER engine_change_interrupted;
+DROP TRIGGER engine_change_owner;
+DROP TRIGGER engine_change_quarantine;
+DROP TRIGGER engine_change_stop_resolution;
+DROP VIEW engine_run_change_input;
+DROP TABLE engine_run_changes;
+DELETE FROM argentic_schema_migrations WHERE id='018-run-changes';
+UPDATE argentic_schema_revision SET revision='standalone-017';
+COMMIT;
+```
 
 ### Roll back to standalone-011
 

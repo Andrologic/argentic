@@ -693,6 +693,7 @@ async fn opens_and_replays_a_pre_checkpoint_standalone_directory() {
     let host = f.open().await.unwrap();
     // Restore a pre-checkpoint schema before writing the legacy journals.
     for script in [
+        crate::sqlite::changes_rollback_sql(),
         crate::sqlite::ledger_rollback_sql(),
         crate::sqlite::journal_rollback_sql(),
     ] {
@@ -734,7 +735,16 @@ async fn opens_and_replays_a_pre_checkpoint_standalone_directory() {
         "macro-agsdl-human-clock-journal/1"
     );
     drop(db);
-    assert_eq!(host.humans(scope, None).await.unwrap().total, "1");
+    let query = api::RuntimeProjectionQuery030 {
+        system_start_id: scope.system_start_id.clone(),
+        source: scope.source.clone(),
+        snapshot_id: None,
+    };
+    let page = host.changes(&query, None).await.unwrap();
+    assert_eq!(page.cursor.sequence, "1");
+    let humans = host.humans(scope, None).await.unwrap();
+    assert_eq!(humans.total, "1");
+    assert_eq!(page.snapshot.unwrap().humans, humans);
     host.shutdown(&[]).await.unwrap();
     host.close().await.unwrap();
     let after = persistence::replay_verify030::verify_path030(
@@ -898,7 +908,7 @@ async fn wal_admission_does_not_block_another_run() {
     host.close().await.unwrap();
 }
 
-async fn next_approval(pool: &SqlitePool, system: &str) -> (String, String) {
+pub(super) async fn next_approval(pool: &SqlitePool, system: &str) -> (String, String) {
     let result = tokio::time::timeout(std::time::Duration::from_secs(8), async {
         loop {
             let request = sqlx::query_as(
@@ -949,7 +959,7 @@ async fn approve(host: &Host, scope: &HumanScope030, request: (String, String), 
     .unwrap();
 }
 
-async fn await_verdict(pool: &SqlitePool, system: &str) {
+pub(super) async fn await_verdict(pool: &SqlitePool, system: &str) {
     tokio::time::timeout(std::time::Duration::from_secs(8), async {
         loop {
             let verdict: Option<String> = sqlx::query_scalar(
