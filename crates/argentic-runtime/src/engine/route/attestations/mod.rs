@@ -387,9 +387,27 @@ impl RouteAttestor030 {
         if reference.route.kind == "error" || error_output.is_some() {
             // An onError route may leave a body through an output. The selected
             // outer route is normal, but its actual producer is still a failure.
+            let previous = if reference.route.kind == "normal" {
+                let material = source_json(
+                    producer,
+                    &SourceKind030::Error,
+                    None,
+                    json!({"instructions":[]}),
+                );
+                crate::engine::route::verifier::wait_source_origin_tx(
+                    db, capture, reference, producer, &material,
+                )
+                .await
+                .map_err(verification_error)?
+            } else {
+                None
+            };
+            let (origin, writer) = previous
+                .as_ref()
+                .map_or((owner, generation), |(o, g)| (o, g.as_str()));
             if reference.route.kind != "error" {
                 crate::engine::route::verifier::verify_native_failure_source_tx(
-                    db, capture, producer, owner,
+                    db, capture, producer, origin,
                 )
                 .await
                 .map_err(verification_error)?;
@@ -405,7 +423,7 @@ impl RouteAttestor030 {
             {
                 require(
                     crate::engine::route::verifier::verify_native_failure_source_tx(
-                        db, capture, producer, owner,
+                        db, capture, producer, origin,
                     )
                     .await
                     .map_err(verification_error)?,
@@ -415,7 +433,7 @@ impl RouteAttestor030 {
             return match producer.kind.as_str() {
                 "approval" | "compose" => {
                     crate::engine::route::verifier::verify_human_compose_source_tx(
-                        db, capture, producer, owner, generation,
+                        db, capture, producer, origin, writer,
                     )
                     .await
                     .map_err(verification_error)?;

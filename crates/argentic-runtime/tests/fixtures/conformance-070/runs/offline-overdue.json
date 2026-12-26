@@ -1,0 +1,35 @@
+{
+  "description": "Restart at hour 72 wakes the overdue wait once. Another restart leaves the decision intact.",
+  "document": "0.7.0/cases/application-follow-up.json",
+  "timeline": [
+    {"work": "send", "tool": {"content": {"receipt": "R-1"}}},
+    {"elapse": 86400000},
+    {"work": "review", "returns": {"text": "Complete."}},
+    {"elapse": 21600000},
+    {"hostRestart": "resume", "offlineMs": 151200000},
+    {"running": [{"step": "followUp"}]},
+    {"work": "followUp", "tool": {"content": {"status": "pending"}}},
+    {"runState": "succeeded"},
+    {"elapse": 3600000},
+    {"hostRestart": "resume", "offlineMs": 3600000},
+    {"running": []}
+  ],
+  "expect": {
+    "run": "succeeded",
+    "starts": {"send": 1, "review": 1, "wait": 1, "followUp": 1},
+    "joins": [
+      {
+        "join": "gather",
+        "outcome": "done",
+        "atMs": 259200000,
+        "branches": {"wait": {"data": {"status": "pending"}}, "review": {"text": "Complete."}}
+      }
+    ],
+    "cancelled": [],
+    "failures": [],
+    "calls": [
+      {"step": "send", "atMs": 0, "arguments": {}},
+      {"step": "followUp", "atMs": 259200000, "arguments": {"receipt": "R-1"}}
+    ]
+  }
+}

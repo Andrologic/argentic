@@ -1,8 +1,8 @@
 use super::*;
 
-/// A completed producer's original native join was consumed before entry to
-/// the wait. Only accept that same attested output from a recorded previous
-/// owner. Never manufacture a live executor, join handle or new authority.
+/// The original output or handled failure was attested before entry to
+/// the wait. Only accept that same evidence from a recorded previous owner.
+/// Never manufacture a live executor, join handle or new authority.
 pub(crate) async fn wait_source_origin_tx(
     db: &mut SqliteConnection,
     capture: &StartCapture030,
@@ -10,12 +10,16 @@ pub(crate) async fn wait_source_origin_tx(
     producer: &Producer030,
     source_json: &str,
 ) -> Verified<Option<(EngineOwner, String)>> {
-    if capture.versions.contract != argentic_core::AGSDL_070
-        || !matches!(producer.kind.as_str(), "agent" | "call")
-        || reference.route.kind != "normal"
-    {
+    if capture.versions.contract != argentic_core::AGSDL_070 || reference.route.kind != "normal" {
         return Ok(None);
     }
+    let source = argentic_core::durable_json::value(source_json)?;
+    let kind = match source["kind"].as_str() {
+        Some("error") => "error",
+        Some("agent") if producer.kind == "agent" => "agentWork",
+        Some("call") if producer.kind == "call" => "call",
+        _ => return Ok(None),
+    };
     let id = &capture.identity;
     let history: Option<(String, String)> = sqlx::query_as(
         "SELECT s.owner_epoch,s.generation FROM engine_flow030_route_source_attestations s
@@ -27,7 +31,7 @@ pub(crate) async fn wait_source_origin_tx(
     )
     .bind(&id.system_start_id)
     .bind(&id.flow_invocation_id)
-    .bind(if producer.kind == "agent" { "agentWork" } else { "call" })
+    .bind(kind)
     .bind(serde_json::to_string(producer)?)
     .bind(source_json)
     .bind(sha(&serde_json::to_vec(capture)?))

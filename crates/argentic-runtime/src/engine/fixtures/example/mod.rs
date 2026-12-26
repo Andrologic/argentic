@@ -1019,7 +1019,10 @@ impl ExampleObservation030 {
         }
         // This module describes the pinned conformance language. Only the
         // separately observed capabilities qualify this in-process QA adapter.
-        let module = if document["contract"] == argentic_core::AGSDL_040 {
+        let module = if document["contract"]
+            .as_str()
+            .is_some_and(argentic_core::uses_040_flow)
+        {
             include_str!("../../../../tests/fixtures/conformance-040/modules/example/module.json")
         } else {
             include_str!("../../../../tests/fixtures/conformance/modules/example/module.json")

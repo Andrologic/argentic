@@ -1,0 +1,18 @@
+{
+  "description": "A wait reached via onError forwards the original error to a call.",
+  "document": "0.7.0/cases/error-delay.json",
+  "timeline": [
+    {"work": "start", "fails": "CALL_FAILED"},
+    {"running": [{"step": "delay"}]},
+    {"elapse": 1},
+    {"work": "check", "tool": {"content": {}}}
+  ],
+  "expect": {
+    "run": "succeeded",
+    "starts": {"start": 1, "delay": 1, "check": 1},
+    "joins": [],
+    "cancelled": [],
+    "failures": [{"step": "start", "code": "CALL_FAILED"}],
+    "calls": [{"step": "check", "atMs": 1, "arguments": {"code": "CALL_FAILED"}}]
+  }
+}

@@ -1,0 +1,32 @@
+{
+  "description": "The check runs at hour 48 while the review continues until hour 60.",
+  "document": "0.7.0/cases/application-follow-up.json",
+  "timeline": [
+    {"work": "send", "tool": {"content": {"receipt": "R-1"}}},
+    {"elapse": 169200000},
+    {"running": [{"step": "wait"}, {"step": "review"}]},
+    {"elapse": 3600000},
+    {"running": [{"step": "followUp"}, {"step": "review"}]},
+    {"work": "followUp", "tool": {"content": {"status": "pending"}}},
+    {"elapse": 43200000},
+    {"work": "review", "returns": {"text": "Complete."}}
+  ],
+  "expect": {
+    "run": "succeeded",
+    "starts": {"send": 1, "review": 1, "wait": 1, "followUp": 1},
+    "joins": [
+      {
+        "join": "gather",
+        "outcome": "done",
+        "atMs": 216000000,
+        "branches": {"wait": {"data": {"status": "pending"}}, "review": {"text": "Complete."}}
+      }
+    ],
+    "cancelled": [],
+    "failures": [],
+    "calls": [
+      {"step": "send", "atMs": 0, "arguments": {}},
+      {"step": "followUp", "atMs": 172800000, "arguments": {"receipt": "R-1"}}
+    ]
+  }
+}

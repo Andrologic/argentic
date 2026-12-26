@@ -1,0 +1,95 @@
+# Exploiter les attentes AgSDL dans Argentic
+
+Le [guide AgSDL 0.7.0](agsdl-070.md) donne un document de départ. Pour
+l’exécuter avec `argentic-host`, activez `--resume-after-restart` dès la
+première ouverture. En Rust, utilisez `Host::open_resuming`. Conservez le
+même répertoire privé, le même document, le même espace de travail et la
+même politique approuvée lors de la réouverture.
+
+Le contrôle préalable (`preflight`) renvoie `HOST_CAPABILITY` si l’hôte ne
+peut pas restaurer le graphe ou représenter les échéances. Le profil
+autonome sait reprendre les approbations et une conversation Argentic
+partagée ou nommée. Il refuse les appels directs, les agents sans point
+de restauration vérifiable, les instances `new`, les conversations
+importées d’une autre exécution et les conversations multiples dans un
+graphe avec attente.
+Une session continue exige aussi la [vérification de ses reçus et de son
+budget](harness-sessions.md) à la reprise.
+
+## Suivre une attente
+
+Dans le résultat de `inspect`, cherchez un élément de type `activation`.
+Une attente active possède par exemple les champs suivants, extraits de
+`items[].value`.
+
+```json
+{
+  "step": ["delai"],
+  "phase": "waiting",
+  "physical": false,
+  "waitDeadlineMs": "1798243260000"
+}
+```
+
+`waitDeadlineMs` est une chaîne décimale en millisecondes depuis l’époque
+Unix, en UTC. Utilisez un entier 64 bits ou `BigInt` pour la lire sans
+perte de précision. Le champ disparaît lorsque l’attente se termine.
+L’activation reste visible dans l’historique. Pendant l’attente, sa
+branche garde sa place dans la limite de parallélisme du graphe.
+L’attente ne mobilise aucun exécuteur.
+
+L’horloge UTC détermine le premier instant admissible. Les corrections de
+l’horloge système peuvent avancer ou reculer cet instant. Une pause
+suspend la progression du graphe et laisse courir le délai. Après
+`resumeRun`, une attente échue peut immédiatement progresser. Un arrêt
+déjà enregistré l’emporte sur le réveil, même à heure identique.
+
+## Reprendre après une coupure
+
+1. Rouvrez l’hôte avec les mêmes autorisations et la reprise activée.
+   Une ouverture accidentelle sans option de reprise échoue lorsqu’une
+   attente active est encore enregistrée.
+2. Retrouvez l’exécution par son identifiant ou sa clé de démarrage
+   d’origine. Vérifiez le verdict, la pause éventuelle et les activations.
+3. En cas d’interruption, vérifiez les reçus de l’effet externe avant toute
+   intervention. Une réponse perdue ne permet pas de déduire qu’un envoi
+   a échoué. Argentic ne le renvoie pas automatiquement.
+
+Le réducteur inscrit le début de l’attente dans le reçu de la transition
+qui l’admet, sous `waitStartedAtMs`. Le journal et l’état SQLite reçoivent
+l’activation, son producteur, le groupe et l’échéance dans la même
+transaction. Le vérificateur de rejeu utilise ce reçu pour recalculer la
+date limite. Les reçus des transitions sans nouvelle attente restent
+inchangés.
+
+Le superviseur réconcilie les opérations déjà engagées avant de traiter
+les échéances. Il relit l’activation et l’heure sous le verrou d’admission
+dans une transaction d’écriture. L’événement de réveil et les effets qu’il
+autorise sont enregistrés ensemble. Une seconde tentative retrouve
+l’attente déjà consommée. Si la coupure survient avant la livraison
+suivante, la reprise vérifie la route, son auteur et l’absence d’admission
+du destinataire. Une opération au résultat incertain reste interrompue.
+
+## Vérifications reproductibles
+
+Depuis `crates/argentic-runtime`, ces tests couvrent trois périmètres.
+
+```sh
+cargo test --lib host::conformance::waits
+cargo test --lib standalone::recovery::waits
+cargo test --test host_restart waits::
+```
+
+Le premier groupe rejoue les 18 scénarios obligatoires du
+[corpus AgSDL 0.7.0](../crates/argentic-runtime/tests/fixtures/conformance-070/runs).
+Il associe le moteur et le journal natifs à une horloge virtuelle et à des
+exécuteurs de test. Le transport MCP simulé compte les appels et leurs
+arguments indépendamment des reçus. Son budget de 24 heures virtuelles
+permet la réception prévue au bout de cinq heures. Les limites des appels
+réels restent celles de l’hôte. Deux tests supplémentaires provoquent
+des coupures pendant la préparation de la route et après un dépassement
+de `maxVisits` traité par `onError`. Ce profil ne revendique pas les deux
+extensions facultatives `resumeCall` et `resumeSession`. Le deuxième groupe
+vérifie les refus avant démarrage. Le troisième tue et rouvre le processus
+réel avec une base privée temporaire. Ses tests de conversation utilisent
+un serveur de modèle simulé sur l’interface de bouclage locale.

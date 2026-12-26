@@ -1,0 +1,25 @@
+{
+  "description": "The report starts only after the remaining wait ends.",
+  "document": "0.7.0/cases/quorum-wait.json",
+  "timeline": [
+    {"work": "start", "command": {"exitCode": 0}},
+    {"work": "review", "returns": {"choice": "approve"}},
+    {"running": [{"step": "delay"}]},
+    {"elapse": 10},
+    {"running": [{"step": "report"}]},
+    {"work": "report", "returns": {}}
+  ],
+  "expect": {
+    "run": "succeeded",
+    "starts": {"start": 1, "delay": 1, "review": 1, "report": 1},
+    "joins": [
+      {
+        "join": "vote",
+        "outcome": "reached",
+        "branches": {"review": {"choice": "approve"}}
+      }
+    ],
+    "cancelled": [],
+    "failures": []
+  }
+}

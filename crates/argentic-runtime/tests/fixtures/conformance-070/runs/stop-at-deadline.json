@@ -1,0 +1,20 @@
+{
+  "description": "A stop committed at hour 48 before polling the timer prevents continuation.",
+  "document": "0.7.0/cases/application-follow-up.json",
+  "timeline": [
+    {"work": "send", "tool": {"content": {"receipt": "R-1"}}},
+    {"elapse": 86400000},
+    {"work": "review", "returns": {"text": "Complete."}},
+    {"elapse": 86400000, "beforeWake": "stopRun"},
+    {"elapse": 3600000},
+    {"running": []}
+  ],
+  "expect": {
+    "run": "cancelled",
+    "starts": {"send": 1, "review": 1, "wait": 1},
+    "joins": [],
+    "cancelled": [{"step": "wait"}],
+    "failures": [],
+    "calls": [{"step": "send", "atMs": 0, "arguments": {}}]
+  }
+}

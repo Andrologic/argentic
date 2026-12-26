@@ -216,20 +216,19 @@ impl SqlRouteMaterialVerifier030 {
                         producer.kind.as_str()
                     },
         )?;
+        let historical = if matches!(kind, "agentWork" | "error") {
+            wait_source_origin_tx(db, capture, reference, producer, &material.source_json).await?
+        } else {
+            None
+        };
+        let (origin, writer) = historical
+            .as_ref()
+            .map_or((&self.owner, &self.generation), |(o, g)| (o, g));
         if kind == "agentWork" {
             let event_id: &str = row
                 .try_get::<Option<&str>, _>("work_event_id")?
                 .ok_or(StoreError030::Authority)?;
-            let historical =
-                wait_source_origin_tx(db, capture, reference, producer, &material.source_json)
-                    .await?;
-            let (owner, generation) = historical
-                .as_ref()
-                .map_or((&self.owner, &self.generation), |(owner, generation)| {
-                    (owner, generation)
-                });
-            verify_accepted_work(db, capture, producer, &source, event_id, owner, generation)
-                .await?;
+            verify_accepted_work(db, capture, producer, &source, event_id, origin, writer).await?;
         } else {
             require(
                 row.try_get::<Option<&str>, _>("work_event_id")?.is_none()
@@ -238,18 +237,11 @@ impl SqlRouteMaterialVerifier030 {
             )?;
             let prestart_failure = kind == "error"
                 && producer.kind != "join"
-                && verify_native_failure_source_tx(db, capture, producer, &self.owner).await?;
+                && verify_native_failure_source_tx(db, capture, producer, origin).await?;
             if prestart_failure {
                 // The accepted failure has no physical work to join.
             } else if producer.kind == "approval" || producer.kind == "compose" {
-                verify_human_compose_source_tx(
-                    db,
-                    capture,
-                    producer,
-                    &self.owner,
-                    &self.generation,
-                )
-                .await?;
+                verify_human_compose_source_tx(db, capture, producer, origin, writer).await?;
                 if producer.kind == "approval" && kind == "human" {
                     require(
                         source.pointer("/provenance/prompt")
@@ -271,7 +263,7 @@ impl SqlRouteMaterialVerifier030 {
                 verify_call_source_tx(db, capture, producer, &self.owner, &self.generation).await?;
             } else if kind == "error" && producer.kind == "join" && reference.route.kind != "error"
             {
-                verify_native_failure_source_tx(db, capture, producer, &self.owner).await?;
+                verify_native_failure_source_tx(db, capture, producer, origin).await?;
             } else if kind == "error" && producer.kind == "join" {
                 verify_join_error_source_tx(
                     db,
