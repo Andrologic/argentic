@@ -16,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 pub(crate) mod admission;
 pub(crate) mod approvals;
+pub(crate) mod bindings;
 pub(crate) mod registration;
 
 mod context;

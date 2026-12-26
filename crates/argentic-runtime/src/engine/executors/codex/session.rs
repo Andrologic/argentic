@@ -373,6 +373,7 @@ impl CodexExecutor030 {
         key: &(String, String),
         instructions: &str,
         approval_policy: &str,
+        retain: Option<&SteerContext030>,
     ) -> HostResult<String> {
         let auth_source = self.config.codex_auth_file().map(Path::to_path_buf);
         let external_auth = auth_source.is_some();
@@ -421,6 +422,9 @@ impl CodexExecutor030 {
             // Append the current work's requirements at the same authority.
             let current = format!("For this work, follow these developer instructions and result requirements. Result requirements from earlier works are no longer current.\n\n{instructions}");
             client.request("thread/inject_items", json!({"threadId":thread,"items":[{"type":"message","role":"developer","content":[{"type":"input_text","text":current}]}]})).await?;
+        }
+        if let Some(context) = retain.filter(|_| previous.is_none()) {
+            super::bindings::record(context, &thread).await?;
         }
         // A fresh instance must not inherit another instance's provider
         // history. Check and bind under one lock, including concurrent starts.

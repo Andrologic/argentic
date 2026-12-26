@@ -12,7 +12,7 @@ pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Initial engine-only schema equivalent to Macro after its migration 042.
 /// Macro keeps its migration ledger and must not replay this initializer.
 pub const INITIAL_SCHEMA: &str = include_str!("../assets/schema/post042.sql");
-pub const SCHEMA_REVISION: &str = "standalone-020";
+pub const SCHEMA_REVISION: &str = "standalone-021";
 const LEGACY_REVISION: &str = "post-042";
 const REVISION_SCHEMA: &str =
     "CREATE TABLE argentic_schema_revision (revision TEXT PRIMARY KEY NOT NULL)";
@@ -216,6 +216,10 @@ const MIGRATIONS: &[Migration] = &[
     Migration::new(
         "020-executor-failures",
         include_str!("../assets/schema/executor_failures.sql"),
+    ),
+    Migration::new(
+        "021-codex-bindings",
+        include_str!("../assets/schema/codex_bindings.sql"),
     ),
 ];
 
@@ -811,6 +815,10 @@ mod tests {
             "020-executor-failures",
             "ecc3d0bb0304b2ee22cdc1d86704ae55a2550e8a6db0be0f64e4944039324fb6",
         ),
+        (
+            "021-codex-bindings",
+            "74b06d3c93d10708216a229e1286ac37561945067e6d5a157a1e6fc7d326e52c",
+        ),
     ];
 
     #[test]
@@ -975,7 +983,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         const HISTORY: &str =
             "SELECT id, applied_at, checksum FROM argentic_schema_migrations ORDER BY id";
-        for prefix in [1, 11, 17, 18] {
+        for prefix in [1, 11, 17, 18, 19, 20] {
             let revision = format!("standalone-{prefix:03}");
             let path = temp.path().join(format!("{revision}.sqlite"));
             let pool = legacy_file(&path).await;
@@ -1144,6 +1152,7 @@ mod tests {
                 "018-run-changes",
                 "019-observation-coverage",
                 "020-executor-failures",
+                "021-codex-bindings",
             ]
         );
         drop(connection);

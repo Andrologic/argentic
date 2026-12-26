@@ -2425,7 +2425,7 @@ before opening it with a new binary. Opening `post-042` validates the complete
 DDL of the baseline and any previously installed optional groups. The host
 records recognized groups without rebuilding their data, installs missing
 groups in migration order, and backfills human request counts from retained
-requests. The DDL, the `standalone-020` revision and the records in
+requests. The DDL, the `standalone-021` revision and the records in
 `argentic_schema_migrations` commit together. Each record contains a migration
 ID, a UTC timestamp and a SHA-256 checksum of that migration's SQL. Opening a
 versioned file checks both the complete DDL and every ledger row before recovery.
@@ -2449,14 +2449,19 @@ Revision `standalone-018` adds a rolling observation index. Revision
 of an answer reserved for delivery, and the opening of private MCP prompts.
 It refreshes observers of existing requests during the upgrade. Revision
 `standalone-020` stores an executor failure category when available.
+Revision `standalone-021` records run-scoped digests of new Codex threads
+in resumable AgSDL 0.7.0 runs. This prevents a fresh instance from accepting
+a previously used thread after a restart. No native handle can be recovered
+from the binding table. Finish any such run before downgrading.
 Close the host and back up the entire data directory. Restore a backup if the target
 version cannot read the retained runs, including their document editions.
 For compatible runs the following transaction discards the observation
-index and executor diagnostics. Clients will need fresh snapshots.
+index, executor diagnostics and Codex bindings. Clients will need fresh snapshots.
 Run it before either of the older downgrade procedures below.
 
 ```sql
 BEGIN IMMEDIATE;
+DROP TABLE IF EXISTS engine_codex_thread_bindings;
 DROP TABLE IF EXISTS engine_executor_failures;
 DROP TRIGGER IF EXISTS engine_change_private_call_open;
 DROP TRIGGER IF EXISTS engine_change_human_clock;
@@ -2478,7 +2483,7 @@ DROP TRIGGER engine_change_quarantine;
 DROP TRIGGER engine_change_stop_resolution;
 DROP VIEW engine_run_change_input;
 DROP TABLE engine_run_changes;
-DELETE FROM argentic_schema_migrations WHERE id IN ('018-run-changes', '019-observation-coverage', '020-executor-failures');
+DELETE FROM argentic_schema_migrations WHERE id IN ('018-run-changes', '019-observation-coverage', '020-executor-failures', '021-codex-bindings');
 UPDATE argentic_schema_revision SET revision='standalone-017';
 COMMIT;
 ```

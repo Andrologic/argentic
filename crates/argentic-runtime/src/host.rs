@@ -276,6 +276,8 @@ pub struct HostContext {
     pub(crate) agent_admission: crate::engine::runtime::admission::AgentAdmission,
     argentic_publication_reports: Option<tokio::sync::mpsc::Sender<ArgenticPublicationReport>>,
     pub(crate) argentic_session_checkpoints: bool,
+    // Opt-in resumable standalone runs fence discarded Codex threads.
+    pub(crate) retain_codex_bindings: bool,
     // Only the standalone migration ledger installs the operator diagnostics.
     pub(crate) retain_executor_failures: bool,
 }
@@ -308,6 +310,7 @@ impl HostContext {
             agent_admission: Default::default(),
             argentic_publication_reports: None,
             argentic_session_checkpoints: false,
+            retain_codex_bindings: false,
             retain_executor_failures: false,
         }
     }
