@@ -1750,9 +1750,12 @@ entry delivery ID. The operator protocol accepts this reference only.
 ```
 
 The new run starts at its entry. The first matching continuous Argentic
-instance receives the earlier history. Its source, permissions, workspace
-and provider catalogue must still match. The host checks the transcript
-against the originating attempt before admission and again before use.
+instance receives the earlier history. Its source, permissions, workspace,
+approved policy bytes and provider catalogue must still match. Before
+admission and again before use, the host replays the source flow and agent
+work and checks the transcript against the originating attempt. An interrupted
+source may still have outstanding human clock work. No human authorizations
+are imported.
 Legacy single-work records without a digest retain their earlier eligibility
 checks. The executor verifies the live provider binding before sending history.
 An exact retry returns the new run's receipt. Changing the checkpoint under

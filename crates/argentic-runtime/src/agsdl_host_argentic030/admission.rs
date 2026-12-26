@@ -155,7 +155,10 @@ pub(super) fn validate_document(document: &Value, location: Option<&url::Url>) -
         .as_str()
         .is_some_and(argentic_core::uses_040_flow)
     {
-        return Err(unsupported("/contract", "contracts other than AgSDL 0.4.0"));
+        return Err(unsupported(
+            "/contract",
+            "contracts outside the AgSDL 0.4, 0.5, 0.7 and run-input prototype editions",
+        ));
     }
     crate::agsdl_host_content030::validate_text_sources(document, location)
 }

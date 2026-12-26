@@ -88,6 +88,9 @@ impl Host {
                         "Cannot read the retained journal",
                     ));
                 }
+                Some("run") if field == "run.state" || field.starts_with("run.state.") => {
+                    ReplayArea::Flow
+                }
                 Some("capture" | "start" | "run") => ReplayArea::Capture,
                 Some("work") => ReplayArea::Work,
                 Some(

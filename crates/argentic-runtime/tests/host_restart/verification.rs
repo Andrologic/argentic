@@ -56,6 +56,40 @@ async fn read_only_replay_checks_active_and_settled_runs_without_disclosing_a_mi
     )
     .await
     .unwrap();
+    let intact: String = sqlx::query_scalar("SELECT state_json FROM engine_flow030_runs")
+        .fetch_one(&mut db)
+        .await
+        .unwrap();
+    for (field, invalid) in [
+        ("$.revision", "PRIVATE revision"),
+        ("$.revision", "001"),
+        ("$.verdict", "PRIVATE verdict"),
+        ("$.verdict", "interrupted"),
+    ] {
+        sqlx::query("UPDATE engine_flow030_runs SET state_json=json_set(?, ?, ?)")
+            .bind(&intact)
+            .bind(field)
+            .bind(invalid)
+            .execute(&mut db)
+            .await
+            .unwrap();
+        let response = host.send(json!({"op":"verify","query":scope})).await;
+        assert_eq!(response["error"]["code"], "CORRELATION", "{response}");
+        assert!(!response.to_string().contains("PRIVATE"));
+    }
+    sqlx::query("UPDATE engine_flow030_runs SET state_json=json_set(?,'$.revision','99')")
+        .bind(&intact)
+        .execute(&mut db)
+        .await
+        .unwrap();
+    let modified = settled_report(&mut host, &scope).await;
+    assert_eq!(modified["status"], "diverged", "{modified}");
+    assert_eq!(modified["difference"], "flow");
+    sqlx::query("UPDATE engine_flow030_runs SET state_json=?")
+        .bind(intact)
+        .execute(&mut db)
+        .await
+        .unwrap();
     // Change only a journal copy, leaving the operator projection intact.
     let rows = sqlx::query(
         "UPDATE engine_flow030_events SET event_json=json_set(event_json,'$.expectedRevision','PRIVATE-incorrect') WHERE event_id='start:enter'",
@@ -110,12 +144,26 @@ async fn operator_can_import_a_continuous_checkpoint_once_under_a_new_start_key(
 
     // Using an existing checkpoint does not implicitly opt into retaining
     // the new history or resuming unrelated runs on the next restart.
-    let mut host = Process::open(root, POLICY, false).await;
     let next = json!({
         "op":"startFromCheckpoint", "requestId":"follow-up",
         "entry":{"deliveryId":"entry-2","messageJson":"{\"prompt\":\"Next request\"}"},
         "checkpoint":{"systemStartId":previous,"activationId":activation}
     });
+    // Reapproving different bytes is a different policy even when the
+    // parsed permissions happen to be identical.
+    let updated = [POLICY, b"\n"].concat();
+    std::fs::write(root.join("policy.json"), &updated).unwrap();
+    let mut changed_policy = Process::open(root, &updated, false).await;
+    assert_eq!(
+        changed_policy.send(next.clone()).await["error"]["code"],
+        "ARGENTIC_SESSION_CONTEXT_CHANGED"
+    );
+    changed_policy
+        .result(json!({"op":"quit","approved":[]}))
+        .await;
+    assert!(changed_policy.child.wait().await.unwrap().success());
+    std::fs::write(root.join("policy.json"), POLICY).unwrap();
+    let mut host = Process::open(root, POLICY, false).await;
     let mut wrong = next.clone();
     wrong["checkpoint"]["activationId"] = json!("other");
     assert_eq!(
@@ -149,6 +197,30 @@ async fn operator_can_import_a_continuous_checkpoint_once_under_a_new_start_key(
     )
     .await
     .unwrap();
+    let mut damaged = next.clone();
+    damaged["requestId"] = json!("fresh-import");
+    damaged["entry"]["deliveryId"] = json!("entry-3");
+    let system = previous.as_str().unwrap();
+    let initial: String = sqlx::query_scalar(
+        "SELECT event_json FROM engine_flow030_events WHERE system_id=? AND event_id='start:enter'",
+    )
+    .bind(system)
+    .fetch_one(&mut db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE engine_flow030_events SET event_json=json_set(event_json,'$.expectedRevision','invalid') WHERE system_id=? AND event_id='start:enter'",
+    ).bind(system).execute(&mut db).await.unwrap();
+    assert_eq!(verify(&mut reopened, &scope).await["status"], "diverged");
+    assert_eq!(reopened.result(next.clone()).await, response);
+    assert_eq!(
+        reopened.send(damaged.clone()).await["error"]["code"],
+        "ARGENTIC_SESSION_CHECKPOINT_UNAVAILABLE"
+    );
+    sqlx::query(
+        "UPDATE engine_flow030_events SET event_json=? WHERE system_id=? AND event_id='start:enter'",
+    ).bind(initial).bind(system).execute(&mut db).await.unwrap();
+    assert_eq!(verify(&mut reopened, &scope).await["status"], "consistent");
     // The history is still valid JSON, but no longer matches the original
     // provider attempt. No additional checkpoint was retained on the import.
     let changed = sqlx::query(
@@ -161,10 +233,7 @@ async fn operator_can_import_a_continuous_checkpoint_once_under_a_new_start_key(
         .await;
     assert_eq!(session["checkpoint"], "unavailable");
     // A prior receipt remains idempotent. A fresh import is refused before Start.
-    assert_eq!(reopened.result(next.clone()).await, response);
-    let mut damaged = next;
-    damaged["requestId"] = json!("fresh-import");
-    damaged["entry"]["deliveryId"] = json!("entry-3");
+    assert_eq!(reopened.result(next).await, response);
     assert_eq!(
         reopened.send(damaged).await["error"]["code"],
         "ARGENTIC_SESSION_CHECKPOINT_UNAVAILABLE"

@@ -129,6 +129,8 @@ pub(crate) fn unavailable() -> EngineFailure {
 enum CheckpointUse {
     Inspect,
     Import,
+    /// Host::session already replayed the same activation in this transaction.
+    VerifiedSession,
 }
 
 async fn eligible_checkpoint(
@@ -175,6 +177,8 @@ async fn eligible_checkpoint(
     let capture: StartCapture030 = serde_json::from_str(&capture)?;
     let state: FlowState030 = serde_json::from_str(&state)?;
     if capture.source != *source
+        || capture.identity.system_start_id != system_id
+        || capture.identity != state.identity
         || (state.verdict.is_none() && !interrupted)
         || state.activations.iter().any(|work| work.physical)
         || super::publication::instance_has_intent(db, &capture.identity, &instance).await?
@@ -219,6 +223,15 @@ async fn eligible_checkpoint(
             state.id == instance && !state.discarded && state.selector != Instance030::New
         })
         .ok_or_else(unavailable)?;
+    // A readable transcript alone is not proof of an accepted result. Replay
+    // the source flow and work in this snapshot before import and before use.
+    // An interrupted source can still have an unsettled human clock ticket.
+    if purpose != CheckpointUse::VerifiedSession
+        && !crate::persistence::replay_verify030::restart_history_matches(db, &capture.identity)
+            .await?
+    {
+        return Err(unavailable());
+    }
     Ok((capture, session.agent, session.selector))
 }
 
@@ -342,6 +355,7 @@ pub(crate) async fn prepare_resume(
         "callScopeJson",
         "callPermissionsJson",
         "nativeCatalogueJson",
+        "hostPolicySha256",
     ] {
         if !current[key].is_string() || prior[key] != current[key] {
             return Err(failure(
@@ -376,8 +390,14 @@ pub(crate) async fn retained_checkpoint(
     system_id: &str,
     activation_id: &str,
 ) -> Result<bool> {
-    if let Err(error) =
-        eligible_checkpoint(db, source, system_id, activation_id, CheckpointUse::Import).await
+    if let Err(error) = eligible_checkpoint(
+        db,
+        source,
+        system_id,
+        activation_id,
+        CheckpointUse::VerifiedSession,
+    )
+    .await
     {
         return match error.code.as_str() {
             "ARGENTIC_SESSION_CHECKPOINT_UNAVAILABLE" => Ok(false),

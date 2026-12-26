@@ -215,6 +215,11 @@ pub(crate) fn fixed_code(error: &EngineFailure) -> &'static str {
     const CODES: &[&str] = &[
         "ARGENTIC_PROVIDER",
         "ARGENTIC_PROVIDER_CONFIG",
+        "ARGENTIC_SESSION_CHECKPOINT_UNAVAILABLE",
+        "ARGENTIC_SESSION_CONTEXT_CHANGED",
+        "ARGENTIC_SESSION_HISTORY",
+        "ARGENTIC_SESSION_KEY_UNAVAILABLE",
+        "ARGENTIC_SESSION_PROVIDER_CHANGED",
         "ARGENTIC_WORK_FAILED",
         "REVIEW_DENIAL_LIMIT",
         "ARGENTIC_STOP_CLEANUP_UNCERTAIN",
@@ -439,6 +444,7 @@ mod tests {
         for code in [
             "SYNTHETIC_PRIVATE",
             "CODEX_SYNTHETIC_PRIVATE",
+            "ARGENTIC_SESSION_SYNTHETIC_PRIVATE",
             "STORAGE\nSYNTHETIC_PRIVATE",
         ] {
             assert_eq!(
@@ -458,6 +464,16 @@ mod tests {
         assert!(!serde_json::to_string(&malformed)
             .unwrap()
             .contains("SYNTHETIC_PRIVATE"));
+        for code in [
+            "ARGENTIC_SESSION_CHECKPOINT_UNAVAILABLE",
+            "ARGENTIC_SESSION_CONTEXT_CHANGED",
+            "ARGENTIC_SESSION_HISTORY",
+            "ARGENTIC_SESSION_KEY_UNAVAILABLE",
+            "ARGENTIC_SESSION_PROVIDER_CHANGED",
+        ] {
+            let error = crate::persistence::failure(code, "SYNTHETIC_PRIVATE", "SYNTHETIC_PRIVATE");
+            assert_eq!(fixed_code(&error), code);
+        }
         for (code, expected) in [
             ("RUNTIME_UNAVAILABLE", "ENGINE_RUNTIME_UNAVAILABLE"),
             ("AUTHORITY", "ENGINE_AUTHORITY"),

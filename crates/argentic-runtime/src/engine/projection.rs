@@ -242,6 +242,18 @@ pub(crate) async fn read_on(
         serde_json::from_str(row.try_get("capture_json")?)?;
     let mut state: crate::persistence::flow030::FlowState030 =
         serde_json::from_str(row.try_get("state_json")?)?;
+    // Both fields are echoed by observation, including the read-only replay
+    // report when state differs from the journal. Keep their wire types
+    // closed even if stored state is malformed. "interrupted" is derived
+    // below from the host interruption record, never from a flow verdict.
+    crate::persistence::decimal(&state.revision)?;
+    crate::persistence::require(
+        matches!(
+            state.verdict.as_deref(),
+            None | Some("succeeded" | "failed" | "cancelled")
+        ),
+        "Invalid flow verdict",
+    )?;
     let source: EngineSourceRevision = serde_json::from_str(row.try_get("source_json")?)?;
     if capture.source != query.source
         || capture.identity.system_start_id != query.system_start_id

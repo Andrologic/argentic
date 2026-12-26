@@ -108,8 +108,11 @@ et l’instance ne doit avoir aucune publication ni requête MCP en suspens.
 
 La méthode Rust `Host::start_with_argentic_session_checkpoint` prend
 un `ArgenticSessionCheckpoint` formé des deux identifiants. Il exige la
-même source, les mêmes autorisations, le même périmètre et le même
-catalogue. L’exécuteur vérifie encore l’identité du fournisseur avant
+même source, les mêmes octets du fichier de politique approuvé, les mêmes
+autorisations, le même périmètre et le même catalogue. L’hôte contrôle
+les journaux du workflow et des agents avant le démarrage puis à la
+lecture de l’historique. Une décision humaine ne se transfère pas à la
+nouvelle exécution. L’exécuteur vérifie encore l’identité du fournisseur avant
 d’envoyer l’historique. Une lecture de session ne réexécute aucun outil.
 Les transcriptions et réponses peuvent contenir des données privées de
 l’espace de travail.
