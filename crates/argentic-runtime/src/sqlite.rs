@@ -325,7 +325,9 @@ async fn connect_observed(
                 // This hint can arrive before COMMIT is visible or even before
                 // a rollback. A subscriber only delivers committed index rows.
                 db.lock_handle().await?.set_commit_hook(move || {
-                    changed.notify_waiters();
+                    // A single waiting reader dispatches for all observers.
+                    // Keep a permit across handoffs between readers.
+                    changed.notify_one();
                     true
                 });
                 Ok(())

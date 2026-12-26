@@ -38,6 +38,7 @@ répondre aux demandes avec `review`. Il propose aussi des commandes
 explicites de pause, de reprise et d’arrêt.
 
 - `capabilities` indique les harnais enregistrés et autorisés. `preflight` vérifie le workflow choisi.
+- `lookupRun` retrouve le reçu d’un démarrage par son `requestId`, même après une coupure.
 - `changes` lit l’état et les demandes humaines. `subscribe` reprend au dernier curseur enregistré. `--connect --follow` entretient l’abonnement.
 - [`session`](docs/harness-sessions.md) décrit l’activation et son instance. `response` relit le tour accepté.
 - [`usage`](docs/usage.md) détaille les jetons, les coûts déclarés et les mesures manquantes par agent, modèle et harnais.

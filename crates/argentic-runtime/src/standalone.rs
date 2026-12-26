@@ -507,7 +507,7 @@ impl<'a> HostOptions<'a> {
 pub struct Host {
     engine: Engine,
     pool: SqlitePool,
-    changed: Arc<tokio::sync::Notify>,
+    signals: Arc<observation::Signals>,
     tasks: StreamTasks,
     policies: Policies,
     context: HostContext,
@@ -979,9 +979,10 @@ impl Host {
             policy_digest,
         };
         inputs.verify()?;
-        let changed = Arc::new(tokio::sync::Notify::new());
+        let signals = Arc::new(observation::Signals::default());
         let pool =
-            crate::sqlite::open_standalone(&data.join("engine.sqlite"), changed.clone()).await?;
+            crate::sqlite::open_standalone(&data.join("engine.sqlite"), signals.committed.clone())
+                .await?;
         let journal_mode: String = sqlx::query_scalar("PRAGMA journal_mode")
             .fetch_one(&pool)
             .await?;
@@ -1000,7 +1001,7 @@ impl Host {
         let mut host = configure(Self {
             engine,
             pool,
-            changed,
+            signals,
             tasks: StreamTasks::default(),
             policies,
             context,
@@ -1486,7 +1487,7 @@ impl Host {
         let owner = Self {
             engine: self.engine.clone(),
             pool: self.pool.clone(),
-            changed: self.changed.clone(),
+            signals: self.signals.clone(),
             tasks: self.tasks.clone(),
             policies: self.policies.clone(),
             context: self.context.clone(),

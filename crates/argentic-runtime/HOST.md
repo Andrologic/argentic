@@ -378,12 +378,18 @@ A `completed` notification belongs to an activation. Read the projection for
 the workflow verdict and the human request page for the actual decision.
 A single transaction can produce several notifications.
 
-A waiting subscriber releases its database connection. A commit hint wakes
-readers, with a timer as a fallback. Closing or cancelling an observer leaves
-the run and its execution authority with the host. The initial human page
-can contain private content. Deltas contain types, times and local identities
-only. The observation index can be discarded during downgrade without
-changing the replay evidence.
+A waiting subscriber releases its database connection. With several
+subscribers, one reader groups commit hints for 10 ms and checks the latest
+sequence and stamp of each watched run in one indexed query. A change to
+one run wakes only the affected readers. They fetch their own committed
+pages. If the reader handling a hint disconnects, another can take over.
+Each subscription also rechecks its cursor after at most 500 ms of waiting
+in case the hint arrived before the commit was visible.
+
+Closing or cancelling an observer leaves the run and its execution authority
+with the host. The initial human page can contain private content. Deltas
+contain types, times and local identities only. The observation index can be
+discarded during downgrade without changing the replay evidence.
 
 ### Embedding with application-owned storage
 
@@ -2782,9 +2788,11 @@ The report uses a file-backed SQLite WAL with 1,000 synthetic inventory rows
 plus the fixture run, 64 KiB of private payload per synthetic capture,
 1,500 activations and 4,000 retained events in the long run, and 1,024 human
 requests with two submissions each. The long reducer state is 3.53 MB.
-These are local Linux ARM64 measurements with Rust 1.97.1 and an unoptimized
-test profile. Read timings are medians of seven samples. Each append includes
-one committed transaction. The baseline is `806454b`.
+The original inventory optimization was measured locally on Linux ARM64
+with Rust 1.97.1 and an unoptimized test profile. Read timings are medians
+of seven samples. Each append includes one committed transaction. The
+baseline is `806454b`. This comparison predates the additional checks on
+approval presentations and their corresponding clock events.
 
 | Operation | Baseline (ms) | Updated (ms) |
 | --- | ---: | ---: |
@@ -2801,6 +2809,14 @@ Inventory queries read the existing source identity and receipt columns.
 Human pages use indexes for the request order and newest submission. Runtime
 inspection constructs only the requested items and reads retained steer
 proofs when needed for a stopping run.
+
+The current report also times `lookup_run` near the end of the inventory
+and three reads on the same long run. `changes_initial` returns the first
+100 projection items and 64 human requests in one snapshot.
+`changes_page_128` returns a full page of changes with one change still
+pending. The test fetches that last change and checks its exact cursor.
+`changes_idle` reads at that cursor and returns an empty page. These are
+direct host calls, excluding the transport and any subscription delay.
 
 Run the same report locally with the command below. Linux CI prints the report
 and checks fixture correctness without enforcing timing thresholds.

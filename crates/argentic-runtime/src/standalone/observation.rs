@@ -12,6 +12,9 @@ use sqlx::{Row, SqliteConnection};
 use std::time::Duration;
 use tokio::time::Instant;
 
+mod signals;
+pub(super) use signals::Signals;
+
 const PAGE_SIZE: i64 = 128;
 const MAX_WAIT: Duration = Duration::from_secs(30);
 
@@ -159,23 +162,32 @@ impl RunSubscription<'_> {
             return Err(failure("INPUT_LIMIT", "waitMs", "Wait exceeds 30000 ms"));
         }
         let deadline = Instant::now() + wait;
+        // Register before the first read to close the read-to-wait race.
+        // A listener has its own stored permit, including during that read.
+        let listener = self
+            .after
+            .as_ref()
+            .filter(|_| !wait.is_zero())
+            .map(|cursor| {
+                self.host.signals.listen(
+                    &self.query.system_start_id,
+                    &cursor.sequence,
+                    &cursor.stamp,
+                )
+            });
         loop {
-            let notified = self.host.changed.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
             let page = self.host.changes(&self.query, self.after.as_ref()).await?;
-            if page.snapshot.is_some() || !page.changes.is_empty() || Instant::now() >= deadline {
+            let Some(listener) = listener.as_ref().filter(|_| {
+                page.snapshot.is_none() && page.changes.is_empty() && Instant::now() < deadline
+            }) else {
                 self.after = Some(page.cursor.clone());
                 return Ok(page);
-            }
+            };
             // The hook can run just before SQLite publishes the transaction.
             // Recheck on a bounded timer too. Neither path holds a pool slot.
             let check = (Instant::now() + Duration::from_millis(500)).min(deadline);
             tokio::select! {
-                _ = notified => {
-                    let coalesce = (Instant::now() + Duration::from_millis(10)).min(deadline);
-                    tokio::time::sleep_until(coalesce).await;
-                }
+                _ = listener.wait(&self.host.pool) => {}
                 _ = tokio::time::sleep_until(check) => {}
                 _ = self.host.pool.close_event() => {
                     return Err(failure("RUNTIME_UNAVAILABLE", "host", "Observation host closed"));
@@ -210,6 +222,15 @@ impl Host {
         let scope = &head.scope;
         let reason = match after {
             None => SnapshotReason::Initial,
+            Some(cursor) if cursor == &head => {
+                tx.commit().await?;
+                return Ok(ChangePage {
+                    cursor: head,
+                    snapshot: None,
+                    changes: Vec::new(),
+                    has_more: false,
+                });
+            }
             Some(cursor) => {
                 if &cursor.scope != scope {
                     return Err(failure(
