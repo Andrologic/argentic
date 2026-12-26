@@ -1,0 +1,356 @@
+use super::*;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn document(ms: u64) -> tempfile::TempDir {
+    fixture_for_contract(
+        "agsdl-0.7.0",
+        json!({
+            "entry":"review","steps":{
+                "review":{"type":"approval","title":"Review","timeoutMs":86400000,"next":{"yes":"delay","no":[]}},
+                "delay":{"type":"wait","durationMs":ms,"next":"again"},
+                "again":{"type":"wait","durationMs":1,"next":"confirm"},
+                "confirm":{"type":"approval","title":"Confirm","timeoutMs":86400000,"next":{"yes":[],"no":[]}}
+            }
+        }),
+    )
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis()
+        .try_into()
+        .unwrap()
+}
+
+async fn waiting(process: &mut Process, scope: &Value) -> (Value, u64) {
+    timeout(Duration::from_secs(8), async {
+        loop {
+            let page = process.result(json!({"op":"inspect","query":scope})).await;
+            assert!(page["verdict"].is_null(), "{page}");
+            for item in page["items"].as_array().unwrap() {
+                let active = &item["value"];
+                if item["kind"] == "activation" && active["phase"] == "waiting" {
+                    assert_eq!(active["physical"], false);
+                    let deadline = active["waitDeadlineMs"].as_str().unwrap().parse().unwrap();
+                    return (page["scope"].clone(), deadline);
+                }
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+async fn begin_delay(process: &mut Process) -> (Value, Value, Value, u64) {
+    let (identity, scope) = start(process).await;
+    let review = process.approval(&scope, None).await;
+    process.result(answer(&scope, &review, "review")).await;
+    let (projection, deadline) = waiting(process, &scope).await;
+    (identity, scope, projection, deadline)
+}
+
+async fn replay(root: &Path, identity: &Value, wakes: i64) {
+    let database = root.join("data/engine.sqlite");
+    let result = verify_path030(
+        &database,
+        identity["systemStartId"].as_str().unwrap(),
+        identity["flowInvocationId"].as_str().unwrap(),
+    )
+    .await;
+    assert!(result.ok, "{result:?}");
+    let mut db = fixture_connection(root).await;
+    let (total, distinct): (i64, i64) = sqlx::query_as(
+        "SELECT count(*), count(DISTINCT event_json ->> '$.kind.Wake.activation_id')
+         FROM engine_flow030_events WHERE json_type(event_json,'$.kind.Wake') IS NOT NULL",
+    )
+    .fetch_one(&mut db)
+    .await
+    .unwrap();
+    assert_eq!((total, distinct), (wakes, wakes));
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn requires_durable_opt_in_before_start() {
+    let temp = document(10);
+    let mut process = Process::open(temp.path(), POLICY, false).await;
+    let entry = json!({"deliveryId":"entry","messageJson":"{}"});
+    for request in [
+        json!({"op":"preflight","entry":entry}),
+        json!({"op":"start","requestId":"rejected","entry":entry}),
+    ] {
+        let reply = process.send(request).await;
+        assert_eq!(reply["error"]["code"], "HOST_CAPABILITY", "{reply}");
+        assert!(reply["error"]["message"].as_str().unwrap().contains("wait"));
+    }
+    process.child.kill().await.unwrap();
+    let mut db = fixture_connection(temp.path()).await;
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM engine_flow030_runs")
+        .fetch_one(&mut db)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[tokio::test]
+async fn deadline_survives_two_restarts_and_overdue_wakes_once() {
+    let temp = document(3000);
+    let root = temp.path();
+    let mut before = Process::open(root, POLICY, true).await;
+    let (identity, scope, projection, deadline) = begin_delay(&mut before).await;
+    before.child.kill().await.unwrap();
+    let digest = format!("{:x}", Sha256::digest(POLICY));
+    let refused = Host::open_with_options(HostOptions::new(
+        &root.join("data"),
+        &root.join("workspace"),
+        &root.join("source.json"),
+        &root.join("policy.json"),
+        &digest,
+    ))
+    .await;
+    assert_eq!(refused.err().unwrap().code, "HOST_CAPABILITY");
+    let mut fresh = Process::open(root, POLICY, true).await;
+    assert_eq!(waiting(&mut fresh, &scope).await, (projection, deadline));
+    assert!(now_ms() < deadline);
+    fresh.child.kill().await.unwrap();
+    sleep(Duration::from_millis(
+        deadline.saturating_sub(now_ms()) + 10,
+    ))
+    .await;
+    let mut after = Process::open(root, POLICY, true).await;
+    let confirm = after.approval(&scope, None).await;
+    assert!(now_ms() >= deadline);
+    assert_eq!(
+        after.result(json!({"op":"humans","scope":scope})).await["total"],
+        "2"
+    );
+    after.result(answer(&scope, &confirm, "confirm")).await;
+    assert_eq!(verdict(&mut after, &scope, &identity).await, "succeeded");
+    after.result(json!({"op":"quit","approved":[]})).await;
+    assert!(after.child.wait().await.unwrap().success());
+    assert_eq!(owner_transfers(root).await, 2);
+    replay(root, &identity, 2).await;
+}
+
+#[tokio::test]
+async fn pause_and_stop_suppress_an_overdue_wake_after_restart() {
+    let temp = document(1500);
+    let root = temp.path();
+    let mut process = Process::open(root, POLICY, true).await;
+    let (identity, scope, projection, deadline) = begin_delay(&mut process).await;
+    process
+        .result(json!({"op":"controlRun","input":{"scope":projection,
+        "requestId":"pause","action":{"kind":"pauseRun"}}}))
+        .await;
+    process.child.kill().await.unwrap();
+    sleep(Duration::from_millis(
+        deadline.saturating_sub(now_ms()) + 10,
+    ))
+    .await;
+    let mut after = Process::open(root, POLICY, true).await;
+    assert_eq!(waiting(&mut after, &scope).await, (projection, deadline));
+    after
+        .result(json!({"op":"stop","systemStartId":identity["systemStartId"],"requestId":"stop"}))
+        .await;
+    assert_eq!(verdict(&mut after, &scope, &identity).await, "cancelled");
+    after.result(json!({"op":"quit","approved":[]})).await;
+    assert!(after.child.wait().await.unwrap().success());
+    replay(root, &identity, 0).await;
+}
+
+#[tokio::test]
+async fn max_safe_duration_keeps_the_exact_absolute_deadline() {
+    let duration = 9_007_199_254_740_991;
+    let temp = document(duration);
+    let mut process = Process::open(temp.path(), POLICY, true).await;
+    let at = now_ms();
+    let (identity, _, _, deadline) = begin_delay(&mut process).await;
+    assert!((at..=now_ms()).contains(&(deadline - duration)));
+    process
+        .result(json!({"op":"stop","systemStartId":identity["systemStartId"],"requestId":"stop"}))
+        .await;
+    process.result(json!({"op":"quit","approved":[]})).await;
+    assert!(process.child.wait().await.unwrap().success());
+    replay(temp.path(), &identity, 0).await;
+}
+
+fn agent_document(server: &mock_chat::Server, second_instance: &str) -> tempfile::TempDir {
+    let temp = agent_fixture(server, 2);
+    let path = temp.path().join("source.json");
+    let mut doc: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    doc["contract"] = json!("agsdl-0.7.0");
+    doc["flow"] = json!({"entry":"first","steps":{
+        "first":{"type":"agent","agent":"worker","instance":"alpha","prompt":"First mission","next":"delay"},
+        "delay":{"type":"wait","durationMs":1800,"next":"again"},
+        "again":{"type":"wait","durationMs":1,"next":"second"},
+        "second":{"type":"agent","agent":"worker","instance":second_instance,"prompt":"Second mission","next":[]}
+    }});
+    std::fs::write(path, doc.to_string()).unwrap();
+    temp
+}
+
+#[tokio::test]
+async fn agent_output_and_budget_cross_wait_without_a_second_send() {
+    let mut server = mock_chat::Server::start().await;
+    let temp = agent_document(&server, "alpha");
+    let root = temp.path();
+    let mut before = Process::open(root, POLICY, true).await;
+    let (identity, scope) = start(&mut before).await;
+    submit(server.next().await, "First result");
+    let (_, deadline) = waiting(&mut before, &scope).await;
+    before.child.kill().await.unwrap();
+    let mut after = Process::open(root, POLICY, true).await;
+    let second = server.next_for("wait continuation").await;
+    assert!(now_ms() >= deadline);
+    let history = second.body["messages"].to_string();
+    for marker in [
+        "Review this",
+        "Result accepted.",
+        "Second mission",
+        "Message from first",
+    ] {
+        assert_eq!(history.matches(marker).count(), 1, "{history}");
+    }
+    // The receipt belongs to the restored conversation, and the same
+    // value is separately delivered as the original producer's result.
+    let delivered = second.body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .filter(|message| {
+            message["content"]
+                .as_str()
+                .is_some_and(|s| s.contains("First result"))
+        })
+        .count();
+    assert_eq!(delivered, 1);
+    submit(second, "Second result");
+    assert_eq!(verdict(&mut after, &scope, &identity).await, "succeeded");
+    let budget = checkpoint_budget(&root.join("data/engine.sqlite")).await;
+    assert_eq!(budget["remaining"], 0);
+    after.result(json!({"op":"quit","approved":[]})).await;
+    assert!(after.child.wait().await.unwrap().success());
+    replay(root, &identity, 2).await;
+}
+
+#[tokio::test]
+async fn rejects_an_unrestorable_conversation_before_the_first_request() {
+    let mut server = mock_chat::Server::start().await;
+    for instance in ["new", "beta"] {
+        let temp = agent_document(&server, instance);
+        let mut process = Process::open(temp.path(), POLICY, true).await;
+        let entry = json!({"deliveryId":"entry","messageJson":"{}"});
+        let rejected = process
+            .send(json!({"op":"start","requestId":"rejected","entry":entry}))
+            .await;
+        assert_eq!(rejected["error"]["code"], "HOST_CAPABILITY", "{rejected}");
+        assert!(timeout(Duration::from_millis(100), server.receive())
+            .await
+            .is_err());
+    }
+}
+
+#[tokio::test]
+async fn imported_session_cannot_claim_wait_recovery() {
+    let temp = document(10);
+    let root = temp.path();
+    let digest = format!("{:x}", Sha256::digest(POLICY));
+    let host = Host::open_resuming(
+        HostOptions::new(
+            &root.join("data"),
+            &root.join("workspace"),
+            &root.join("source.json"),
+            &root.join("policy.json"),
+            &digest,
+        ),
+        &Default::default(),
+        Ok,
+    )
+    .await
+    .unwrap();
+    let refused = host
+        .start_with_argentic_session_checkpoint(
+            "foreign".into(),
+            Some(argentic_runtime::api::EngineEntry {
+                delivery_id: "entry".into(),
+                message_json: "{}".into(),
+            }),
+            &Default::default(),
+            argentic_runtime::standalone::ArgenticSessionCheckpoint {
+                system_start_id: "another-run".into(),
+                activation_id: "previous".into(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "HOST_CAPABILITY");
+    assert_eq!(refused.pointer, "checkpoint");
+    host.shutdown(&[]).await.unwrap();
+    host.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn overdue_wait_continues_once_after_explicit_resume() {
+    let temp = document(1500);
+    let root = temp.path();
+    let mut before = Process::open(root, POLICY, true).await;
+    let (identity, scope, projection, deadline) = begin_delay(&mut before).await;
+    before
+        .result(json!({"op":"controlRun","input":{"scope":projection,
+            "requestId":"pause","action":{"kind":"pauseRun"}}}))
+        .await;
+    before.child.kill().await.unwrap();
+    sleep(Duration::from_millis(
+        deadline.saturating_sub(now_ms()) + 10,
+    ))
+    .await;
+    let mut after = Process::open(root, POLICY, true).await;
+    assert_eq!(
+        waiting(&mut after, &scope).await,
+        (projection.clone(), deadline)
+    );
+    let resume = json!({"op":"controlRun","input":{"scope":projection,
+        "requestId":"resume","action":{"kind":"resumeRun"}}});
+    let receipt = after.result(resume.clone()).await;
+    let confirm = after.approval(&scope, None).await;
+    assert_eq!(after.result(resume).await, receipt);
+    after.result(answer(&scope, &confirm, "confirm")).await;
+    assert_eq!(verdict(&mut after, &scope, &identity).await, "succeeded");
+    after.result(json!({"op":"quit","approved":[]})).await;
+    assert!(after.child.wait().await.unwrap().success());
+    replay(root, &identity, 2).await;
+}
+
+#[tokio::test]
+async fn missing_wait_admission_receipt_blocks_owner_transfer() {
+    let temp = document(86_400_000);
+    let root = temp.path();
+    let mut before = Process::open(root, POLICY, true).await;
+    let (identity, scope, _, _) = begin_delay(&mut before).await;
+    before.child.kill().await.unwrap();
+    let mut db = fixture_connection(root).await;
+    let changed = sqlx::query(
+        "UPDATE engine_flow030_events
+         SET receipt_json=json_remove(receipt_json,'$.waitStartedAtMs')
+         WHERE json_type(receipt_json,'$.waitStartedAtMs') IS NOT NULL",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(changed.rows_affected(), 1);
+    db.close().await.unwrap();
+
+    let mut after = Process::open(root, POLICY, true).await;
+    assert_eq!(owner_transfers(root).await, 0);
+    assert_eq!(verdict(&mut after, &scope, &identity).await, "interrupted");
+    assert_eq!(
+        after.result(json!({"op":"humans","scope":scope})).await["total"],
+        "1"
+    );
+    after.result(json!({"op":"quit","approved":[]})).await;
+    assert!(after.child.wait().await.unwrap().success());
+}

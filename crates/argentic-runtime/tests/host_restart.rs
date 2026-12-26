@@ -1236,6 +1236,9 @@ async fn cli_skills_are_selected_and_activated_through_the_registered_host_reade
     assert!(process.child.wait().await.unwrap().success());
 }
 
+#[path = "host_restart/waits.rs"]
+mod waits;
+
 #[cfg(unix)]
 #[path = "host_restart/local.rs"]
 mod local;
