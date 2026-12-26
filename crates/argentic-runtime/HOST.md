@@ -646,10 +646,13 @@ wraps the entire source output in three levels (`resources/<name>/value`).
 A prepared message with 128 or more levels fails its target with
 `OUTPUT_LIMIT` for a fixed route or `FANOUT_LIMIT` for a fan-out. For an
 approval, the limit starts at 127 levels because the stored request wraps
-the message in an object. The target's `onError` applies. An ENTRY message
-does not go through route preparation: when the entry step is an approval,
-Start refuses a message of 127 or more levels with `INPUT_LIMIT`
-(`/entry/messageJson`) before committing the run. The human projection lists
+the message in an object. The target's `onError` applies.
+
+Preflight and Start check the resolved entry, including the actual
+recipient inside a composition. The compiler's general nesting budget
+applies first. The recipient check returns `INPUT_LIMIT` at
+`/entry/messageJson` from 127 levels for an approval or 128 for an agent,
+before the run commits. The human projection lists
 a stored request whose payload it cannot parse (an older runtime could store
 one past the depth limit) with the title `Content unavailable` and no
 choices. A source output or
@@ -1691,9 +1694,12 @@ The host checks the title, description, choices, message, visit and deadline
 against the captured approval and its Start. If these disagree, `humans`
 keeps the request visible with unavailable content and no choices. A new
 answer fails with `CORRELATION`, and restart cannot adopt the run.
-If a submitted flow decision has no matching proof, the row reports
-`status: "unavailable"` and omits `flowJson`. Do not infer a choice from
-that row. Run `verify` to check the retained journal.
+Each submitted flow decision must match the resolution in its original
+clock receipt. A binary decision or a protocol question must match its
+opening ticket before the host presents it or records a submission.
+If these checks fail, the row reports `status: "unavailable"` and omits
+`flowJson`. Do not infer a choice from that row. Run `verify` to check
+the retained journal.
 Question answers use `{"kind":"question","answerJson":"..."}`. These are person
 submissions, not callbacks authorizing a physical response. The engine correlates
 and consumes them under its existing guards. A final result is validated by the

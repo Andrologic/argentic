@@ -818,6 +818,12 @@ impl HumanBroker030 {
         .await?;
         let state: FlowState030 = serde_json::from_str(&raw_state)?;
         let kind: &str = row.try_get("kind")?;
+        if kind != "approval" {
+            require(
+                tickets::matches_open(&row, kind, &work_ids)?,
+                "Human request opening differs",
+            )?;
+        }
         require(
             !state.stopping
                 && state.verdict.is_none()
@@ -891,7 +897,8 @@ impl HumanBroker030 {
         db: &mut SqliteConnection,
         id: &str,
     ) -> Result<sqlx::sqlite::SqliteRow> {
-        Ok(sqlx::query("SELECT * FROM engine_flow030_human_requests WHERE system_id=? AND invocation_id=? AND request_id=?")
+        Ok(sqlx::query(concat!("SELECT r.*,", tickets::open_proof!(),
+            " FROM engine_flow030_human_requests r WHERE r.system_id=? AND r.invocation_id=? AND r.request_id=?"))
             .bind(&self.identity.system_start_id).bind(&self.identity.flow_invocation_id).bind(id).fetch_one(db).await?)
     }
     pub(crate) async fn owned_work(&self, id: &str) -> Result<OwnedHumanWork030> {

@@ -117,6 +117,87 @@ async fn reject_altered_approval(change_id: bool) {
 }
 
 #[tokio::test]
+async fn relabelled_approval_never_accepts_a_binary_decision() {
+    let temp = fixture(wait_flow(3_600_000));
+    let root = temp.path();
+    let mut before = Process::open(root, POLICY, true).await;
+    let (_, scope) = start(&mut before).await;
+    let request = before.approval(&scope, None).await;
+    assert_eq!(
+        settled_report(&mut before, &scope).await["status"],
+        "consistent"
+    );
+    corrupt(
+        root,
+        Some("engine_flow030_human_payload_immutable"),
+        "UPDATE engine_flow030_human_requests
+         SET kind='plan',payload_json=json_object('text','PRIVATE')",
+    )
+    .await;
+    let page = before.result(json!({"op":"humans","scope":scope})).await;
+    assert_eq!(page["requests"][0]["status"], "unavailable");
+    assert!(page["requests"][0].get("flowJson").is_none());
+    assert!(!page.to_string().contains("PRIVATE"));
+    let mut input = answer(&scope, &request, "binary");
+    input["input"]["answer"] = json!({"kind":"decision","decision":"yes","comment":""});
+    for _ in 0..2 {
+        let response = before.send(input.clone()).await;
+        assert_eq!(response["error"]["code"], "CORRELATION", "{response}");
+    }
+    before.child.kill().await.unwrap();
+    let mut db = fixture_connection(root).await;
+    let counts: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM engine_flow030_human_submissions),
+                (SELECT count(*) FROM engine_human_answer_ids)",
+    )
+    .fetch_one(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(counts, (0, 0));
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn matching_resolution_copies_still_require_the_original_clock_decision() {
+    let temp = fixture(wait_flow(3_600_000));
+    let root = temp.path();
+    let mut host = Process::open(root, POLICY, true).await;
+    let (identity, scope) = start(&mut host).await;
+    let request = host.approval(&scope, None).await;
+    let mut command = answer(&scope, &request, "without-key");
+    command["input"].as_object_mut().unwrap().remove("answerId");
+    host.result(command).await;
+    assert_eq!(verdict(&mut host, &scope, &identity).await, "succeeded");
+    assert_eq!(
+        settled_report(&mut host, &scope).await["status"],
+        "consistent"
+    );
+    corrupt(
+        root,
+        Some("engine_flow030_human_resolution_immutable"),
+        "UPDATE engine_flow030_human_requests
+         SET resolution_json=json_set(resolution_json,'$.operatorCancelled',json('true'))",
+    )
+    .await;
+    corrupt(
+        root,
+        Some("engine_flow030_human_proof_immutable"),
+        "UPDATE engine_flow030_human_resolution_proofs
+         SET resolution_json=json_set(resolution_json,'$.operatorCancelled',json('true'))",
+    )
+    .await;
+    let page = host.result(json!({"op":"humans","scope":scope})).await;
+    assert_eq!(page["requests"][0]["status"], "unavailable");
+    assert!(page["requests"][0].get("flowJson").is_none());
+    assert_eq!(
+        settled_report(&mut host, &scope).await["difference"],
+        "human"
+    );
+    host.result(json!({"op":"quit","approved":[]})).await;
+    assert!(host.child.wait().await.unwrap().success());
+}
+
+#[tokio::test]
 async fn consumed_approval_needs_its_clock_before_transferring_the_next_visit() {
     for (contract, trigger, mutation) in [
         (

@@ -152,7 +152,7 @@ pub(crate) async fn read_on(
     };
     // Older hosts could record a rejected submission after accepting a
     // different answer. Prefer the accepted one, then the newest pending one.
-    let rows = sqlx::query(
+    let rows = sqlx::query(concat!(
         "WITH page AS MATERIALIZED (
             SELECT rowid FROM engine_flow030_human_requests
             WHERE system_id=?1 AND invocation_id=?2 AND rowid>=?3
@@ -160,7 +160,8 @@ pub(crate) async fn read_on(
             ORDER BY rowid LIMIT ?5
          )
          SELECT r.rowid AS request_rowid,r.request_id,r.kind,r.payload_json,r.work_ids_json,
-            r.resolution_json,r.delivery,r.deadline_json,r.revision,
+            r.resolution_json,r.delivery,r.deadline_json,r.revision,r.opened_ms,",
+            super::tickets::open_proof!(), ",
             s.receipt_id,s.received_ms,s.origin,s.answer_json,s.accepted,
             CASE WHEN r.kind='question' AND r.delivery='reserved' THEN EXISTS(
                 SELECT 1 FROM engine_flow030_clock_events e
@@ -182,8 +183,8 @@ pub(crate) async fn read_on(
              WHERE system_id=r.system_id AND invocation_id=r.invocation_id
                 AND request_id=r.request_id ORDER BY (accepted IS 1) DESC,rowid DESC LIMIT 1
          )
-         ORDER BY r.rowid",
-    )
+         ORDER BY r.rowid"
+    ))
     .bind(system)
     .bind(invocation)
     .bind(after.unwrap_or(i64::MIN))
@@ -225,24 +226,39 @@ pub(crate) async fn read_on(
                 json!({"title":CONTENT_UNAVAILABLE,"description":"The stored request content cannot be read.",
                     "message":null,"choices":[],"plan":CONTENT_UNAVAILABLE,"question":CONTENT_UNAVAILABLE})
             });
-        let work_ids: Vec<String> = serde_json::from_str(row.try_get("work_ids_json")?)?;
-        if kind == "approval"
+        // A broken visit must not hide another actionable request on the page.
+        // An empty list cannot authorize an answer.
+        let work_ids: Vec<String> =
+            serde_json::from_str(row.try_get("work_ids_json")?).unwrap_or_default();
+        let invalid_decision = kind == "approval"
             && !readable
             && (row.try_get::<Option<&str>, _>("receipt_id")?.is_some()
-                || row.try_get::<Option<&str>, _>("resolution_json")?.is_some())
+                || row.try_get::<Option<&str>, _>("resolution_json")?.is_some());
+        if work_ids.is_empty()
+            || invalid_decision
+            || (kind != "approval" && !super::tickets::matches_open(&row, kind, &work_ids)?)
         {
-            // There is no trustworthy receipt to put in the typed decision.
-            // Keep the row and its place on the page, without inventing one.
+            // Keep the place on the page without exposing an unverified
+            // invitation to act or a decision that cannot be attributed.
             requests.push(PublicHumanRequest030 {
                 id,
                 revision: row.try_get("revision")?,
                 status: "unavailable".into(),
                 work_ids,
-                content: HumanContent030::Approval {
-                    message: "null".into(),
-                    title: CONTENT_UNAVAILABLE.into(),
-                    description: "The decision cannot be verified.".into(),
-                    choices: Vec::new(),
+                content: match kind {
+                    "approval" => HumanContent030::Approval {
+                        message: "null".into(),
+                        title: CONTENT_UNAVAILABLE.into(),
+                        description: "The decision cannot be verified.".into(),
+                        choices: Vec::new(),
+                    },
+                    "plan" => HumanContent030::Plan {
+                        plan: CONTENT_UNAVAILABLE.into(),
+                    },
+                    _ => HumanContent030::Question {
+                        question: CONTENT_UNAVAILABLE.into(),
+                        expected_response: String::new(),
+                    },
                 },
                 flow_json: None,
             });

@@ -11,9 +11,11 @@ use sqlx::{sqlite::SqliteRow, Row};
 macro_rules! event {
     ($column:literal, $condition:literal) => {
         concat!(
-            "(SELECT CASE count(*) WHEN 1 THEN ",
+            "(SELECT CASE count(*) WHEN 1 THEN CASE WHEN
+                 (e.ticket_json ->> '$.eventId')=e.event_id AND
+                 json_extract(e.ticket_json ->> '$.eventJson', '$.eventId')=e.event_id THEN ",
             $column,
-            " END
+            " END END
               FROM engine_flow030_clock_events e
               WHERE e.system_id=r.system_id AND e.invocation_id=r.invocation_id
                 AND CAST(CASE WHEN json_valid(e.ticket_json ->> '$.eventJson')
@@ -25,6 +27,40 @@ macro_rules! event {
     };
 }
 pub(super) use event;
+
+// Binary decisions and MCP questions use an open ticket. A mutated
+// approval row must never turn into an invitation to accept an action.
+macro_rules! open_proof {
+    () => {
+        concat!(
+            "CASE WHEN r.kind<>'approval' THEN ",
+            $crate::engine::human::tickets::event!(
+                "e.ticket_json ->> '$.eventJson'",
+                "json_extract(e.ticket_json ->> '$.eventJson', '$.event.kind')='open'"
+            ),
+            " END AS open_event"
+        )
+    };
+}
+pub(super) use open_proof;
+
+pub(super) fn matches_open(row: &SqliteRow, kind: &str, works: &[String]) -> Result<bool> {
+    let Some(raw) = row.try_get::<Option<&str>, _>("open_event")? else {
+        return Ok(false);
+    };
+    let envelope = argentic_core::durable_json::value(raw)?;
+    let event = &envelope["event"];
+    // Only protocol questions can acquire associations after opening.
+    Ok(envelope["nowMs"] == row.try_get::<&str, _>("opened_ms")?
+        && event["requestId"] == row.try_get::<&str, _>("request_id")?
+        && event["requestKind"] == kind
+        && event["reviewer"] == "person"
+        && event["workIds"]
+            .as_array()
+            .is_some_and(|ids| ids.len() == 1 && ids[0].is_string())
+        && !works.is_empty()
+        && (kind == "question" || event["workIds"] == json!(works)))
+}
 
 macro_rules! answer_proof {
     () => {

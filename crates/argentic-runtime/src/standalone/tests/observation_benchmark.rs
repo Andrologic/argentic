@@ -179,13 +179,13 @@ async fn seed_humans(pool: &SqlitePool, system: &str, invocation: &str, count: i
             .bind(system).bind(invocation).bind(approval_id(index)).bind(&visit).bind(payload.to_string())
             .execute(&mut *tx).await.unwrap();
         let id = approval_id(index);
-        let opening = json!({"event":{"kind":"approval","requestId":id,"workId":visit,
+        let opening = json!({"eventId":id,"event":{"kind":"approval","requestId":id,"workId":visit,
             "startedAtMs":"0","timeoutMs":"86400000","choices":["no","yes"]}});
         sqlx::query("INSERT INTO engine_flow030_clock_events VALUES(?,?,?,?, '{}')")
             .bind(system)
             .bind(invocation)
             .bind(&id)
-            .bind(json!({"eventJson":opening.to_string()}).to_string())
+            .bind(json!({"eventId":id,"eventJson":opening.to_string()}).to_string())
             .execute(&mut *tx)
             .await
             .unwrap();
@@ -201,17 +201,20 @@ async fn seed_humans(pool: &SqlitePool, system: &str, invocation: &str, count: i
             let receipt = receipt_id(index, (i + 1) as i64);
             let now = (i + 1).to_string();
             let answer = json!({"kind":"approval","choice":choice,"comment":""});
-            let event = json!({"nowMs":now,"event":{"kind":"approvalAnswer","choice":choice,
+            let event = json!({"eventId":receipt,"nowMs":now,"event":{"kind":"approvalAnswer","choice":choice,
                 "comment":"","requestId":id,"nativeReceiptId":receipt}});
+            let mut decision = json!({"requestId":id,"answer":answer,"resolvedAtMs":now,
+                "expired":false,"workActions":[]});
             let output = accepted.map(|value| {
-                let result = json!({"nativeAnswers":[{"accepted":value,"requestId":id,"nativeReceiptId":receipt}]});
+                let result = json!({"nativeAnswers":[{"accepted":value,"requestId":id,"nativeReceiptId":receipt}],
+                    "pendingResolutions": value.then_some(&decision).into_iter().collect::<Vec<_>>() });
                 json!({"receiptJson":result.to_string()}).to_string()
             });
             sqlx::query("INSERT INTO engine_flow030_clock_events VALUES(?,?,?,?,?)")
                 .bind(system)
                 .bind(invocation)
                 .bind(&receipt)
-                .bind(json!({"eventJson":event.to_string()}).to_string())
+                .bind(json!({"eventId":receipt,"eventJson":event.to_string()}).to_string())
                 .bind(output)
                 .execute(&mut *tx)
                 .await
@@ -230,9 +233,8 @@ async fn seed_humans(pool: &SqlitePool, system: &str, invocation: &str, count: i
             .await
             .unwrap();
             if accepted == Some(true) {
-                let resolution = json!({"requestId":id,"answer":answer,"resolvedAtMs":now,
-                    "reason":"answer","expired":false,"workActions":[]})
-                .to_string();
+                decision["reason"] = json!("answer");
+                let resolution = decision.to_string();
                 sqlx::query(
                     "UPDATE engine_flow030_human_requests
                     SET revision='1',delivery='acknowledged',resolution_json=? WHERE request_id=?",
@@ -618,6 +620,9 @@ async fn human_pages_match_unpaged_approval_and_question_facts() {
         ) VALUES('run-0000','flow','question','question','["work"]',
             '{"question":"Which file?","expectedResponse":"A file name","schema":{"type":"string"}}',
             '0','{"openedAtMs":"0","timeoutMs":1000}','2','{"resolvedAtMs":"1"}','acknowledged');
+        INSERT INTO engine_flow030_clock_events VALUES('run-0000','flow','open-question',
+            json_object('eventId','open-question','eventJson',
+            '{"eventId":"open-question","nowMs":"0","event":{"kind":"open","requestId":"question","requestKind":"question","reviewer":"person","workIds":["work"]}}'),'{}');
         INSERT INTO engine_flow030_human_submissions
             VALUES('run-0000','flow','question:answer','question','1','synthetic-person',
             '{"kind":"question","answerJson":"\"notes.txt\""}',1);"#,

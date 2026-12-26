@@ -116,15 +116,31 @@ fn decision_matches(row: &SqliteRow, request: &str) -> Result<bool> {
             && accepted.is_none()
             && row.try_get::<&str, _>("delivery")? == "pending");
     };
-    let resolution = argentic_core::durable_json::value(raw)?;
+    // Both stored snapshots must agree with the decision in the clock
+    // receipt. Only the local reason was added when storing it.
+    let Some(recorded) = row.try_get::<Option<&str>, _>("clock_resolution")? else {
+        return Ok(false);
+    };
+    let mut resolution = argentic_core::durable_json::value(raw)?;
+    let Some(reason) = resolution
+        .as_object_mut()
+        .and_then(|object| object.remove("reason"))
+    else {
+        return Ok(false);
+    };
+    if resolution != argentic_core::durable_json::value(recorded)? {
+        return Ok(false);
+    }
     if revision != "1" || resolution["requestId"] != request {
         return Ok(false);
     }
     if resolution["expired"] == true {
-        return Ok(resolution["reason"] == "approvalTimeout" && accepted != Some(1));
+        return Ok(reason == "approvalTimeout" && accepted != Some(1));
     }
     Ok(accepted == Some(1)
-        && resolution["reason"] == "answer"
+        && row.try_get::<Option<&str>, _>("proof_receipt_id")?
+            == row.try_get::<Option<&str>, _>("receipt_id")?
+        && reason == "answer"
         && resolution["answer"] == serde_json::to_value(answer)?
         && resolution["resolvedAtMs"] == row.try_get::<&str, _>("received_ms")?)
 }
@@ -134,6 +150,13 @@ fn decision_matches(row: &SqliteRow, request: &str) -> Result<bool> {
 const APPROVALS: &str = concat!("SELECT r.system_id,r.invocation_id,r.request_id,r.work_ids_json,
             r.payload_json,r.opened_ms,r.deadline_json,r.revision,r.delivery,r.resolution_json,
             p.resolution_json AS proof_resolution,
+            CASE WHEN json_valid(pe.ticket_json ->> '$.eventJson')
+              THEN json_extract(pe.ticket_json ->> '$.eventJson','$.event.nativeReceiptId')
+            END AS proof_receipt_id,
+            (SELECT CASE count(*) WHEN 1 THEN j.value END
+             FROM json_each(CASE WHEN json_valid(pe.output_json ->> '$.receiptJson')
+                 THEN pe.output_json ->> '$.receiptJson' END,'$.pendingResolutions') j
+             WHERE CASE WHEN j.type='object' THEN j.value ->> '$.requestId' END=r.request_id) AS clock_resolution,
             w.admitted_ms,w.timeout_json,w.start_effect_id,o.effect_json,
             s.receipt_id,s.received_ms,s.accepted,s.answer_json,",
      tickets::event!("e.ticket_json ->> '$.eventJson'",
@@ -147,6 +170,8 @@ const APPROVALS: &str = concat!("SELECT r.system_id,r.invocation_id,r.request_id
      LEFT JOIN engine_flow030_outbox o ON o.system_id=w.system_id AND o.invocation_id=w.invocation_id
         AND o.effect_id=w.start_effect_id
      LEFT JOIN engine_flow030_human_resolution_proofs p USING(system_id,invocation_id,request_id)
+     LEFT JOIN engine_flow030_clock_events pe ON pe.system_id=p.system_id
+        AND pe.invocation_id=p.invocation_id AND pe.event_id=p.event_id
      LEFT JOIN engine_flow030_human_submissions s ON s.rowid=(
         SELECT rowid FROM engine_flow030_human_submissions
         WHERE system_id=r.system_id AND invocation_id=r.invocation_id AND request_id=r.request_id
