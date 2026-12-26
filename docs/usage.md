@@ -142,7 +142,10 @@ prudente s’applique aussi à un tour réellement silencieux.
 Une mesure intermédiaire de Claude Code peut signaler une lacune dans
 le bilan global. Ces mesures ne sont jamais ajoutées une seconde fois.
 Pour Codex, une estimation locale de la taille du contexte ne constitue
-pas une observation de la consommation du modèle.
+pas une observation de la consommation du modèle. En cas de pause ou
+d’arrêt, l’hôte retient aussi les compteurs du tour en cours reçus pendant
+l’interruption, jusqu’à la fin du tour ou à l’expiration du délai d’arrêt.
+La reprise utilise le dernier total connu du fil pour calculer la différence.
 OpenCode peut aussi produire un coût nul en l’absence de tarif connu.
 Argentic traite ce montant comme inconnu. Pour Claude Code, une lacune
 ou une baisse du montant cumulé impose de retrouver une référence avant

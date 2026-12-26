@@ -21,6 +21,7 @@ pub(crate) mod registration;
 
 mod context;
 mod session;
+mod signals;
 mod steer;
 mod turn;
 mod usage;

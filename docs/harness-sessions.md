@@ -43,6 +43,13 @@ contrôle, le moteur peut la conserver et différer la suite du workflow.
 Une interruption individuelle antérieure bloque aussi cette réponse
 jusqu’à la reprise.
 
+Avec Codex, la pause devient effective quand le tour en cours se termine.
+Si Codex demande encore le chargement d’une compétence pendant
+l’interruption, l’hôte refuse la demande sans transmettre le contenu de
+la compétence. La reprise ouvre un nouveau tour dans la même conversation.
+Jusqu’à la fin du tour interrompu, l’hôte enregistre les dernières mesures
+et applique le délai de groupe configuré si Codex signale un nouvel essai.
+
 Le préflight retient les capacités communes à l’adaptateur et à
 l’installation. Une étape qui demande `steer` à Claude Code ou à OpenCode
 échoue à la validation avec `HARNESS_UNSUPPORTED`. Après le démarrage,

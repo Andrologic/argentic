@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -I
-"""Local Codex app-server peer for sequential standalone restart tests."""
+"""Local Codex app-server peer for standalone restart and interruption tests."""
 
 import json
 from pathlib import Path
@@ -11,7 +11,7 @@ def emit(**frame):
     print(json.dumps(frame), flush=True)
 
 
-def finish(thread, turn, number):
+def report_usage(thread, turn, number):
     last = dict(
         inputTokens=13, cachedInputTokens=2, outputTokens=5, reasoningOutputTokens=1, totalTokens=18
     )
@@ -21,6 +21,10 @@ def finish(thread, turn, number):
         method="thread/tokenUsage/updated",
         params=dict(threadId=thread, turnId=turn, tokenUsage=usage),
     )
+
+
+def finish(thread, turn, number):
+    report_usage(thread, turn, number)
     report = {"results": {"report": {"body": "verified"}}}
     text = json.dumps({"text": "Accepted", "submissionJson": json.dumps(report)})
     item = dict(type="agentMessage", id="item-" + turn, text=text, phase="final_answer")
@@ -39,9 +43,21 @@ flags = tomllib.loads("\n".join(sys.argv[i + 1] for i, arg in enumerate(sys.argv
 root = Path(__file__).parent
 log = root / "events"
 thread = None
+steer = None
+interrupt = root / "interrupt"
 for line in sys.stdin:
     frame = json.loads(line)
     if "id" not in frame:
+        continue
+    if frame["id"] == "late-skill":
+        reply = frame["result"]
+        assert reply["success"] is False and reply["contentItems"][0]["type"] == "inputText"
+        assert "Private skill body" not in json.dumps(reply)
+        (root / "declined").touch()
+        emit(
+            method="turn/completed",
+            params=dict(threadId=thread, turn=dict(id=turn, status="interrupted")),
+        )
         continue
     method = frame["method"]
     params = frame.get("params", {})
@@ -85,8 +101,42 @@ for line in sys.stdin:
         )
     elif method == "turn/start":
         assert thread and params["threadId"] == thread
-        turn = f"turn-{index}"
+        number = 1 + log.read_text().splitlines().count(f"turn/start {thread}")
+        turn = f"turn-{index}-{number}"
         result = {"turn": {"id": turn}}
+    elif method == "turn/steer":
+        assert params["threadId"] == thread and params["expectedTurnId"] == turn
+        steer = (frame["id"], params["clientUserMessageId"])
+        (root / "steering").touch()
+        continue
+    elif method == "turn/interrupt":
+        assert params == dict(threadId=thread, turnId=turn)
+        # Acknowledging the RPC does not mean all turn notifications have arrived.
+        emit(id=frame["id"], result={})
+        if steer:
+            emit(id=steer[0], result=dict(turnId=turn))
+            item = dict(type="userMessage", clientId=steer[1])
+            emit(method="item/completed", params=dict(threadId=thread, turnId=turn, item=item))
+        emit(
+            method="turn/completed",
+            params=dict(threadId=thread, turn=dict(id="different-turn", status="interrupted")),
+        )
+        report_usage(thread, "different-turn", 20)
+        report_usage(thread, turn, number)
+        report_usage(thread, turn, number)
+        emit(
+            method="error",
+            params=dict(threadId=thread, turnId=turn, willRetry=True, error=dict(message="retry")),
+        )
+        emit(
+            id="late-skill",
+            method="item/tool/call",
+            params=dict(
+                threadId=thread, turnId=turn, callId="late-call",
+                tool="agsdl_load_skill", arguments=dict(name="review"),
+            ),
+        )
+        continue
     else:
         raise AssertionError(method)
     if method in ("thread/start", "turn/start"):
@@ -96,4 +146,7 @@ for line in sys.stdin:
             print(method, thread, file=out)
     emit(id=frame["id"], result=result)
     if method == "turn/start":
-        finish(thread, turn, log.read_text().splitlines().count(f"turn/start {thread}"))
+        if interrupt.exists() and number == 1:
+            (root / "active").touch()
+        else:
+            finish(thread, turn, number)

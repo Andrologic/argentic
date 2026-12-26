@@ -118,6 +118,142 @@ async fn quit(mut host: Process) {
     assert!(host.child.wait().await.unwrap().success());
 }
 
+async fn wait_for_peer(root: &Path, marker: &str) {
+    let path = root.join("bin").join(marker);
+    timeout(Duration::from_secs(10), async {
+        while !path.exists() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("No {marker} signal from the Codex peer"));
+}
+
+async fn interrupt_with_late_notifications(action: &str, steer: bool) {
+    let temp = profile(false);
+    let root = temp.path();
+    let source = root.join("source.json");
+    let mut doc: Value = serde_json::from_slice(&fs::read(&source).unwrap()).unwrap();
+    doc.as_object_mut().unwrap().remove("flow");
+    doc["skills"] = json!({"review":{"uri":"workspace/review/SKILL.md"}});
+    doc["agents"]["worker"]["skills"] = json!(["review"]);
+    fs::create_dir(root.join("workspace/review")).unwrap();
+    fs::write(
+        root.join("workspace/review/SKILL.md"),
+        "---\nname: review\ndescription: Inspect a patch\n---\nPrivate skill body\n",
+    )
+    .unwrap();
+    fs::write(source, doc.to_string()).unwrap();
+    fs::write(root.join("bin/interrupt"), b"").unwrap();
+    fs::write(
+        root.join("limits.json"),
+        json!({"agents":{"groups":{"team":{
+            "limit":2,"harnesses":["codex"],"retryCooldownMs":60000
+        }}}})
+        .to_string(),
+    )
+    .unwrap();
+    let mut host = open(root).await;
+    let run = host.result(json!({"op":"start","requestId":"run"})).await;
+    let identity = &run["receipt"]["identity"];
+    let system = &identity["systemStartId"];
+    let scope =
+        json!({"systemStartId":system,"source":run["source"],"snapshotId":identity["snapshotId"]});
+    let delivery = |kind: &str| {
+        json!({"op":"deliver","input":{
+            "scope":scope,"agentName":"worker","instance":"alpha","deliveryId":kind,
+            "delivery":kind,"messageJson":"{\"prompt\":\"Review the draft\"}"
+        }})
+    };
+    host.result(delivery("queue")).await;
+    wait_for_peer(root, "active").await;
+    if steer {
+        host.result(delivery("steer")).await;
+        wait_for_peer(root, "steering").await;
+    }
+    let stopped = action == "stop";
+    if stopped {
+        host.result(json!({"op":"stop","requestId":"stop","systemStartId":system}))
+            .await;
+    } else {
+        let page = host.result(json!({"op":"inspect","query":scope})).await;
+        let id = &page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|it| it["kind"] == "activation")
+            .unwrap()["value"]["id"];
+        let control = |kind: &str| {
+            let mut action = json!({"kind":kind});
+            if kind.ends_with("Work") {
+                action["activationId"] = id.clone();
+            }
+            json!({"op":"controlRun","input":{"scope":scope,"requestId":kind,"action":action}})
+        };
+        host.result(control(action)).await;
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let row = host
+                    .result(json!({
+                        "op":"session","systemStartId":system,"activationId":id
+                    }))
+                    .await;
+                if row["operator"]["kind"] == "held" {
+                    break;
+                }
+                assert_eq!(row["operator"]["kind"], "holding", "{row}");
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("Codex did not confirm the interruption");
+        host.result(control(if action == "pauseRun" {
+            "resumeRun"
+        } else {
+            "resumeWork"
+        }))
+        .await;
+    }
+    let outcome = verdict(&mut host, &scope, identity).await;
+    assert_eq!(outcome, if stopped { "cancelled" } else { "succeeded" });
+    host.result(json!({"op":"shutdown","approved":[system]}))
+        .await;
+    assert!(root.join("bin/declined").exists());
+    assert_eq!(
+        events(root),
+        if stopped {
+            FIRST.to_string()
+        } else {
+            format!("{FIRST}turn/start thread-1\n")
+        }
+    );
+    let capacity = host.result(json!({"op":"capacity"})).await;
+    let team = &capacity["agents"]["groups"]["team"];
+    assert_eq!(team["active"], 0);
+    assert!(team["cooldownRemainingMs"].as_u64().unwrap() > 0);
+    let expected = if stopped {
+        json!({"coverage":"partial","value":"13"})
+    } else {
+        json!({"coverage":"complete","value":"26"})
+    };
+    assert_eq!(input_usage(&mut host, &scope).await, expected);
+    let report = host.result(json!({"op":"verify","query":scope})).await;
+    assert_eq!(report["status"], "consistent", "{report}");
+    quit(host).await;
+}
+
+#[tokio::test]
+async fn interrupted_turn_declines_late_skill_and_keeps_usage_and_retry_before_resume() {
+    interrupt_with_late_notifications("pauseRun", false).await;
+    interrupt_with_late_notifications("interruptWork", false).await;
+}
+
+#[tokio::test]
+async fn stop_observes_last_turn_signals_with_or_without_a_pending_steer() {
+    interrupt_with_late_notifications("stop", false).await;
+    interrupt_with_late_notifications("stop", true).await;
+}
+
 #[tokio::test]
 async fn restart_allows_only_a_fresh_codex_thread_after_approval_and_wait() {
     for reuse in [false, true] {

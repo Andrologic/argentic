@@ -6,6 +6,7 @@ use super::{
         skill_reply030,
     },
     missing,
+    signals::TurnSignals,
     steer::{PendingSteer030, SteerContext030},
     AdapterSink030, CodexExecutor030,
 };
@@ -129,7 +130,7 @@ impl CodexExecutor030 {
             self.usage.turn(key);
             let mut final_item = None;
             let mut ambiguous_answer = false;
-            let mut native_failure = None;
+            let mut signals = TurnSignals::new(&self.usage, key, &thread, &turn, steer.as_deref());
             let mut scope_declined = false;
             let mut deferred_native = std::collections::VecDeque::new();
             let mut deferred_bytes = 0usize;
@@ -266,22 +267,11 @@ impl CodexExecutor030 {
                 if event.get("id").is_some() {
                     if event["method"] == "item/tool/call" {
                         let context = steer.as_ref().ok_or_else(|| missing("skillOwner"))?;
-                        if !native_requests.insert(format!("tool:{}", event["id"]))
-                            || !native_requests
-                                .insert(format!("call:{}", required(&event["params"], "callId")?))
-                        {
-                            return Err(missing("duplicateSkillCall"));
-                        }
+                        let params = signals.register_skill(&event, &mut native_requests)?;
                         if let Some(sources) = &context.sources {
                             sources.check_ceiling().await?;
                         }
-                        let result = skill_reply030(
-                            &event["params"],
-                            &thread,
-                            &turn,
-                            &context.skills,
-                            cancel,
-                        )?;
+                        let result = skill_reply030(params, &context.skills, cancel)?;
                         client
                             .answer_request030(event["id"].clone(), result)
                             .await?;
@@ -337,6 +327,7 @@ impl CodexExecutor030 {
                                         let handle = async {
                                             if !client.handle_auth_request(&event).await?
                                                 && !pending_steer.receive(client, &event, &thread, &turn, &mut steer).await?
+                                                && !signals.observe(&event)?
                                             {
                                                 defer_native030(&mut deferred_native, &mut deferred_bytes, event)?;
                                             }
@@ -402,28 +393,11 @@ impl CodexExecutor030 {
                     defer_native030(&mut deferred_native, &mut deferred_bytes, event)?;
                     continue;
                 }
+                if signals.observe(&event)? {
+                    continue;
+                }
                 let method = event["method"].as_str().unwrap_or("");
                 let params = &event["params"];
-                if method == "thread/tokenUsage/updated" {
-                    self.usage.observe(key, &thread, &turn, params);
-                    continue;
-                }
-                if method == "error" {
-                    if params["threadId"] != thread || params["turnId"] != turn {
-                        return Err(missing("errorOwner"));
-                    }
-                    if params["willRetry"] == true && params["error"].is_object() {
-                        if let Some(context) = steer.as_ref() {
-                            context.retry.report();
-                        }
-                    }
-                    native_failure = Some(crate::agsdl_host_diagnostics030::turn_error(
-                        &params["error"],
-                    ));
-                    // Retry notifications are not a terminal result. Keep only
-                    // the fixed category until a correlated turn receipt ends.
-                    continue;
-                }
                 observe_plan030(
                     (auto_plan && !plan_presented).then_some(&mut observed_plan),
                     &event,
@@ -493,7 +467,7 @@ impl CodexExecutor030 {
                         } else if direct != "CODEX_TURN_FAILED" {
                             direct
                         } else {
-                            native_failure.unwrap_or(if scope_declined {
+                            signals.failure.unwrap_or(if scope_declined {
                                 "CODEX_TURN_FAILED_AFTER_SCOPE_DECLINE"
                             } else {
                                 "CODEX_TURN_FAILED"
@@ -514,8 +488,8 @@ impl CodexExecutor030 {
             if let Some(id) = hold_id {
                 interrupt_turn030(
                     client,
-                    &thread,
-                    &turn,
+                    &mut signals,
+                    &mut native_requests,
                     pending_steer,
                     &mut steer,
                     deferred_native,
@@ -624,7 +598,7 @@ impl CodexExecutor030 {
                 Some("correction") => {
                     if current_steer {
                         pending_steer
-                            .drain(client, &thread, &turn, &mut steer)
+                            .drain(client, &thread, &turn, &mut steer, None)
                             .await?;
                         *current_turn = None;
                     }
@@ -700,13 +674,14 @@ fn observe_plan030(
 
 async fn interrupt_turn030(
     client: &mut Client,
-    thread: &str,
-    turn: &str,
+    signals: &mut TurnSignals<'_>,
+    requests: &mut std::collections::BTreeSet<String>,
     pending: &mut PendingSteer030,
     steer: &mut Option<&mut SteerContext030>,
     mut deferred: std::collections::VecDeque<Value>,
     mut observed_plan: Option<&mut Option<Value>>,
 ) -> HostResult<()> {
+    let (thread, turn) = (signals.thread, signals.turn);
     let observe = async {
         client
             .begin_request("turn/interrupt", json!({"threadId":thread,"turnId":turn}))
@@ -722,31 +697,12 @@ async fn interrupt_turn030(
                 continue;
             }
             observe_plan030(observed_plan.as_deref_mut(), &event, thread, turn)?;
-            let params = &event["params"];
-            if event["method"] == "turn/completed"
-                && params["threadId"] == thread
-                && params["turn"]["id"] == turn
-                && matches!(
-                    params["turn"]["status"].as_str(),
-                    Some("completed" | "interrupted" | "failed")
-                )
-            {
-                client.check_auth_current().await?;
+            if signals.interrupted(client, &event, requests).await? {
                 if let Some(delivery) = &pending.delivery {
                     pending.turn_ended_while_counted =
                         delivery.observe_turn_end_while_counted().await?;
                 }
-                return Ok(());
-            }
-            if event.get("id").is_some() && event.get("method").is_some() {
-                let reply = match event["method"].as_str() {
-                    Some(
-                        "item/commandExecution/requestApproval" | "item/fileChange/requestApproval",
-                    ) => json!({"decision":"decline"}),
-                    Some("item/permissions/requestApproval") => json!({"permissions":{}}),
-                    _ => return Err(missing("approvalMethod")),
-                };
-                client.answer_request030(event["id"].clone(), reply).await?;
+                return HostResult::Ok(());
             }
         }
     };
@@ -759,7 +715,7 @@ async fn interrupt_turn030(
                 "Codex did not confirm that its turn ended",
             )
         })??;
-    pending.drain(client, thread, turn, steer).await
+    pending.drain(client, thread, turn, steer, None).await
 }
 
 /// A turn may end before the host has accepted its result. While the

@@ -6,6 +6,7 @@ use super::{
         append_resources, mission_text030, prompt_text, result_instructions030, skill_tool030,
     },
     mcp, missing,
+    signals::TurnSignals,
     steer::{PendingSteer030, SteerContext030},
     AdapterSink030, CodexExecutor030,
 };
@@ -325,16 +326,27 @@ impl CodexExecutor030 {
             if let (Some(thread), Some(turn)) = (&current_thread, &current_turn) {
                 let params = json!({"threadId":thread,"turnId":turn});
                 let drain_steer = current_steer && pending_steer.delivery.is_some();
+                let mut signals = TurnSignals::new(&self.usage, key, thread, turn, steer.as_ref());
                 let interrupt = async {
                     #[cfg(test)]
                     let observed = interrupt_observer.as_ref().map(|_| params.clone());
-                    let request = client.begin_request("turn/interrupt", params).await?;
+                    client.begin_request("turn/interrupt", params).await?;
                     #[cfg(test)]
                     if let (Some(operator), Some(observed)) = (&interrupt_observer, observed) {
                         operator.test_interrupt_sent(observed).await;
                     }
                     if !drain_steer {
-                        client.response(request).await?;
+                        let mut requests = Default::default();
+                        loop {
+                            let event = client.notification().await?;
+                            if !client.handle_auth_request(&event).await?
+                                && signals
+                                    .interrupted(&mut client, &event, &mut requests)
+                                    .await?
+                            {
+                                break;
+                            }
+                        }
                     }
                     Ok::<_, crate::persistence::dto::EngineFailure>(())
                 };
@@ -343,7 +355,13 @@ impl CodexExecutor030 {
                     // Keep one reader for both RPCs. A steer response or
                     // receipt can precede the interrupt response.
                     let _ = pending_steer
-                        .drain(&mut client, thread, turn, &mut steer.as_mut())
+                        .drain(
+                            &mut client,
+                            thread,
+                            turn,
+                            &mut steer.as_mut(),
+                            Some(&mut signals),
+                        )
                         .await;
                 }
             }

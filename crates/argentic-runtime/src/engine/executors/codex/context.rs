@@ -72,18 +72,13 @@ pub(super) fn skill_tool030() -> Value {
     json!({"type":"function","name":"agsdl_load_skill","description":"Load a skill selected for the current AgSDL work. Unselected skills are unavailable. Skills grant no permissions.","inputSchema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false},"deferLoading":false})
 }
 
-/// Native tool replies use only the recipient's captured bytes. There is no
-/// path argument, filesystem read, or grant derived from the model's request.
+/// After TurnSignals correlates the call, use only the recipient's captured
+/// bytes. No filesystem read or permission grant is derived from the request.
 pub(super) fn skill_reply030(
     params: &Value,
-    thread: &str,
-    turn: &str,
     skills: &[crate::content::SkillDescriptor],
     cancel: &CancellationToken,
 ) -> HostResult<Value> {
-    if required(params, "threadId")? != thread || required(params, "turnId")? != turn {
-        return Err(missing("skillOwner"));
-    }
     if cancel.is_cancelled() {
         return Err(failure(
             "STOP_PENDING",
