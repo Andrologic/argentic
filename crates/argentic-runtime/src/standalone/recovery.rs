@@ -10,8 +10,8 @@ use crate::{
         failure,
         flow030::{
             number, Activation030, DeferredOperator030, FlowEffect030, FlowEffectKind030,
-            FlowPlan030, FlowReceipt030, FlowState030, Instance030, Step030, WorkRef030,
-            WorkResultRecord030,
+            FlowPlan030, FlowReceipt030, FlowState030, Instance030, InstanceState030, Step030,
+            WorkRef030, WorkResultRecord030,
         },
         flow_store030::{event_record_tx, retained_event_matches, StoreError030},
         start030::StartCapture030,
@@ -51,8 +51,8 @@ impl Host {
     }
 
     /// Only advertise native wait support after checking the whole graph.
-    /// Standalone recovery can restore approvals and one continuous Argentic
-    /// conversation with its cumulative provider budget.
+    /// A later check on the resolved plan distinguishes fresh external
+    /// instances from the single checkpointed Argentic conversation.
     pub(super) fn qualify_waits(&self, document: &Value) -> Result<bool> {
         if document["contract"] != argentic_core::AGSDL_070 {
             return Ok(false);
@@ -103,38 +103,127 @@ impl Host {
     /// The compiler expands each composition at its call site and resolves
     /// forwarded parameter bindings. Two uses of one declaration can therefore
     /// refer to different conversations.
-    pub(super) fn qualify_wait_agents(&self, document: &Value, steps: &[Step030]) -> Result<()> {
+    pub(super) fn qualify_wait_agents(
+        &self,
+        document: &Value,
+        steps: &[Step030],
+        registry: &Value,
+    ) -> Result<BTreeSet<String>> {
+        let mut external = BTreeSet::new();
+        // An unreferenced composition can declare a wait without adding one
+        // to the executable graph. Keep ordinary approval recovery in that case.
+        if !steps.iter().any(|step| step.r#type == "wait") {
+            return Ok(external);
+        }
         let Some((pointer, _)) =
             crate::api::declared_steps(document).find(|(_, step)| step["type"] == "wait")
         else {
-            return Ok(());
+            return Ok(external);
         };
         let missing = || {
             failure(
                 "HOST_CAPABILITY",
                 &pointer,
-                "Durable wait requires a single checkpointable Argentic conversation for agent steps.",
+                "Durable wait requires one checkpointable Argentic conversation or fresh instances of the built-in Codex, Claude Code or OpenCode adapters.",
             )
         };
         let mut session = None;
         for step in steps.iter().filter(|step| step.r#type == "agent") {
             let name = step.agent.as_deref().ok_or_else(missing)?;
             let selector = step.instance.as_ref().ok_or_else(missing)?;
-            let harness = document["agents"][name]["harness"].as_str();
+            let harness = document["agents"][name]["harness"]
+                .as_str()
+                .ok_or_else(missing)?;
+            if selector == &Instance030::New {
+                // A missing selector means shared. Cross-check the declaration
+                // because the CLI also reads it when deciding to lease a session.
+                if step.delivery.is_some()
+                    || argentic_core::durable_json::value(&step.declaration_json)?["instance"]
+                        != "new"
+                {
+                    return Err(missing());
+                }
+                if external.insert(name.to_owned()) {
+                    self.context
+                        .harnesses()
+                        .require_discardable(registry, name, harness)
+                        .map_err(|_| missing())?;
+                }
+                continue;
+            }
             if !self.context.argentic_session_checkpoints
-                || harness != Some("argentic")
-                || !harness
-                    .and_then(|id| self.context.harnesses().get(id))
+                || harness != "argentic"
+                || !self
+                    .context
+                    .harnesses()
+                    .get(harness)
                     .and_then(|adapter| adapter.session_capabilities())
                     .is_some_and(|capabilities| capabilities.restart_checkpoint)
-                || selector == &Instance030::New
                 || session.is_some_and(|existing| existing != (name, selector))
             {
                 return Err(missing());
             }
             session = Some((name, selector));
         }
-        Ok(())
+        if !external.is_empty()
+            && session.is_some()
+            && !self.context.harnesses().has_native_argentic()
+        {
+            return Err(missing());
+        }
+        Ok(external)
+    }
+
+    /// Validate the installed profiles before opening the ownership
+    /// transaction. adopt() subsequently rechecks these exact capture bytes.
+    pub(super) async fn wait_recovery_agents(
+        &self,
+        capture: &StartCapture030,
+        document: &Value,
+        workspace: &std::path::Path,
+    ) -> Result<BTreeSet<String>> {
+        if !self.qualify_waits(document)? {
+            return Ok(BTreeSet::new());
+        }
+        let plan: FlowPlan030 = serde_json::from_str(&capture.compiled_plan_json)?;
+        let registry = argentic_core::durable_json::value(&capture.registry_json)?;
+        let external = self.qualify_wait_agents(document, &plan.steps, &registry)?;
+        let mut installed = BTreeMap::new();
+        for name in &external {
+            let frozen = plan
+                .agents
+                .iter()
+                .find(|a| a["agentName"] == *name)
+                .ok_or_else(unavailable)?;
+            let harness = document["agents"][name]["harness"]
+                .as_str()
+                .ok_or_else(unavailable)?;
+            let observed = crate::harness::captured_observation(&registry, frozen)?;
+            if capture.versions.contract != argentic_core::AGSDL_070
+                || plan.versions.contract != argentic_core::AGSDL_070
+                || frozen["harness"] != harness
+                || !observed["capabilities"].as_array().is_some_and(|caps| {
+                    caps.iter().any(|cap| {
+                        cap["name"] == "instance.new"
+                            && cap["support"] == "native"
+                            && cap["evidenceJson"] == frozen["evidenceJson"]
+                    })
+                })
+            {
+                return Err(unavailable());
+            }
+            if let Some(previous) = installed.insert(harness, &frozen["evidenceJson"]) {
+                if previous != &frozen["evidenceJson"] {
+                    return Err(unavailable());
+                }
+            } else {
+                self.context
+                    .harnesses()
+                    .check_discardable_installation(&self.context, workspace, harness, frozen)
+                    .await?;
+            }
+        }
+        Ok(external)
     }
 
     pub(super) async fn prepare_restart_executors(
@@ -144,33 +233,31 @@ impl Host {
         owner: &EngineOwner,
         state: &FlowState030,
         approvals: &BTreeMap<String, String>,
+        external: &BTreeSet<String>,
     ) -> Result<Option<Executors030>> {
         let mut deferred = PausedResults::default();
         if capture.versions.contract == argentic_core::AGSDL_070 {
             let Ok(plan) = serde_json::from_str::<FlowPlan030>(&capture.compiled_plan_json) else {
                 return Ok(None);
             };
-            let document = argentic_core::durable_json::value(&capture.authored_source)?;
-            if self.qualify_wait_agents(&document, &plan.steps).is_err() {
-                return Ok(None);
-            }
             let Some(results) = paused_results(db, state, &plan).await? else {
                 return Ok(None);
             };
             deferred = results;
         }
-        let checkpoint = match approval_checkpoint(db, capture, state, approvals, &deferred).await {
-            Ok(checkpoint) => checkpoint,
-            Err(error) if error.code == "STORAGE" => return Err(error),
-            Err(_) => return Ok(None),
-        };
+        let checkpoint =
+            match verified_checkpoint(db, capture, state, approvals, &deferred, external).await {
+                Ok(checkpoint) => checkpoint,
+                Err(error) if error.code == "STORAGE" => return Err(error),
+                Err(_) => return Ok(None),
+            };
         // Even an approval before the first handoff depends on the captured entry.
         // Preserve storage errors from the eligibility queries before replay.
-        let verified = if deferred.is_empty() {
+        let verified = if deferred.is_empty() && external.is_empty() {
             crate::persistence::replay_verify030::restart_history_matches(db, &state.identity)
                 .await?
         } else {
-            crate::persistence::replay_verify030::restart_paused_history_matches(
+            crate::persistence::replay_verify030::restart_history_with_clocks(
                 db,
                 &state.identity,
                 &deferred.approvals,
@@ -212,17 +299,17 @@ impl Host {
 #[derive(Default)]
 struct PausedResults {
     approvals: BTreeSet<String>,
-    agent: Option<String>,
+    agents: BTreeMap<String, String>,
 }
 
 impl PausedResults {
     fn is_empty(&self) -> bool {
-        self.approvals.is_empty() && self.agent.is_none()
+        self.approvals.is_empty() && self.agents.is_empty()
     }
 }
 
-/// A pause defers routing even after physical work has ended. Only one
-/// checkpointed agent result can be the idle conversation's last work.
+/// A pause defers routing even after physical work has ended. At most one
+/// result per instance can be the last work of that instance.
 async fn paused_results(
     db: &mut SqliteConnection,
     state: &FlowState030,
@@ -266,9 +353,15 @@ async fn paused_results(
             return Ok(None);
         }
         if a.agent.is_some() {
+            let Some(instance) = &a.instance_id else {
+                return Ok(None);
+            };
             if failed
                 || !matches!(a.result, Some(WorkResultRecord030::Completed { .. }))
-                || results.agent.replace(a.id.clone()).is_some()
+                || results
+                    .agents
+                    .insert(instance.clone(), a.id.clone())
+                    .is_some()
             {
                 return Ok(None);
             }
@@ -323,26 +416,141 @@ async fn acknowledged_approval(
     })
 }
 
+struct AgentHistory<'a> {
+    native: Option<&'a InstanceState030>,
+    works: Vec<&'a Activation030>,
+    discarded: Vec<&'a Activation030>,
+}
+
+fn agent_history<'a>(
+    state: &'a FlowState030,
+    external: &BTreeSet<String>,
+    pending: &impl Fn(&Activation030) -> bool,
+) -> Result<AgentHistory<'a>> {
+    // The reducer allocates exactly one instance per external Start. A new
+    // recipient may not have been claimed yet. A finished one must already
+    // be discarded. Neither can own a queue or inherit another instance.
+    let mut fresh = BTreeMap::new();
+    let mut native = None;
+    for session in &state.instances {
+        if external.contains(&session.agent) {
+            if session.selector != Instance030::New
+                || !session.queue.is_empty()
+                || fresh.insert(&session.id, session).is_some()
+            {
+                return Err(unavailable());
+            }
+        } else if native.replace(session).is_some() {
+            return Err(unavailable());
+        }
+    }
+    let mut works = Vec::new();
+    let mut discarded = Vec::new();
+    for work in state
+        .activations
+        .iter()
+        .filter(|a| a.agent.is_some() && a.start_effect_id.is_some())
+    {
+        let name = work.agent.as_ref().ok_or_else(unavailable)?;
+        let instance = work.instance_id.as_ref().ok_or_else(unavailable)?;
+        let unclaimed = pending(work);
+        if external.contains(name) {
+            let session = fresh.remove(instance).ok_or_else(unavailable)?;
+            if session.agent != *name
+                || work.selector != Some(Instance030::New)
+                || session.current.as_ref() != unclaimed.then_some(&work.id)
+                || session.discarded == unclaimed
+            {
+                return Err(unavailable());
+            }
+            if !unclaimed {
+                discarded.push(work);
+            }
+        } else if !unclaimed {
+            works.push(work);
+        }
+    }
+    if !fresh.is_empty() {
+        return Err(unavailable());
+    }
+    Ok(AgentHistory {
+        native,
+        works,
+        discarded,
+    })
+}
+
+async fn verify_discarded(
+    db: &mut SqliteConnection,
+    state: &FlowState030,
+    plan: &FlowPlan030,
+    private: &Value,
+    document: &Value,
+    discarded: &[&Activation030],
+    deferred: &PausedResults,
+) -> Result<()> {
+    // External works may overlap. Each must independently prove a successful
+    // submission, the original policy and a joined terminal event.
+    let mut policies = BTreeMap::new();
+    let mut finished_external = BTreeMap::new();
+    let mut codex_count = 0;
+    for &work in discarded {
+        let name = work.agent.as_ref().ok_or_else(unavailable)?;
+        let instance = work.instance_id.as_ref().ok_or_else(unavailable)?;
+        if (work.phase != "done" && deferred.agents.get(instance) != Some(&work.id))
+            || work.physical
+            || work.stop_effect_id.is_some()
+            || work.step.is_none()
+        {
+            return Err(unavailable());
+        }
+        let admission =
+            match policies.entry(name) {
+                std::collections::btree_map::Entry::Vacant(slot) => slot.insert(
+                    expected_admission(plan, private, &document["agents"][name])?,
+                ),
+                std::collections::btree_map::Entry::Occupied(slot) => slot.into_mut(),
+            };
+        let (_, attempt) =
+            completed_work(db, state, work, admission, "0", StoredHistory::Absent).await?;
+        if document["agents"][name]["harness"] == "codex" {
+            crate::engine::executors::codex::bindings::verify(db, &state.identity, work, &attempt)
+                .await?;
+            codex_count += 1;
+        }
+        finished_external.insert(work.id.as_str(), format!("physical:{attempt}"));
+    }
+    crate::engine::executors::codex::bindings::verify_count(db, &state.identity, codex_count)
+        .await?;
+    crate::engine::flow::route_preparation::verify_retained_routes(db, state, &finished_external)
+        .await
+        .map_err(|error| match error {
+            StoreError030::Sql(error) => crate::persistence::dto::EngineFailure::from(error),
+            _ => unavailable(),
+        })
+}
+
 // Called inside the same transaction that will transfer ownership.
 // Every Argentic handoff shares the run allowance. Only a single serial instance
 // can prove that its last idle snapshot covers every request.
-async fn approval_checkpoint(
+async fn verified_checkpoint(
     db: &mut SqliteConnection,
     capture: &StartCapture030,
     state: &FlowState030,
     approvals: &BTreeMap<String, String>,
     deferred: &PausedResults,
+    external: &BTreeSet<String>,
 ) -> Result<Option<RestartCheckpoint>> {
     let id = &state.identity;
-    let handoffs: Vec<Option<String>> = sqlx::query_scalar(
-        "SELECT h.receipt_json ->> '$.workAttempt.agent' FROM engine_flow030_handoffs h
+    let handoffs: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM engine_flow030_handoffs h
          LEFT JOIN engine_flow030_outbox o USING(system_id,invocation_id,effect_id)
          WHERE h.system_id=? AND h.invocation_id=? AND
            (json_type(h.receipt_json,'$.workAttempt') IS NOT NULL OR o.effect_json ->> '$.kind.agent' IS NOT NULL)",
     )
     .bind(&id.system_start_id)
     .bind(&id.flow_invocation_id)
-    .fetch_all(&mut *db)
+    .fetch_one(&mut *db)
     .await?;
     // A missing handoff must not turn a previously admitted run into a fresh one.
     let admissions: i64 = sqlx::query_scalar(
@@ -352,28 +560,18 @@ async fn approval_checkpoint(
     .bind(&id.flow_invocation_id)
     .fetch_one(&mut *db)
     .await?;
-    if admissions != handoffs.len() as i64 {
+    if admissions != handoffs {
         return Err(unavailable());
     }
-    if handoffs.is_empty() {
-        return if deferred.agent.is_none() {
+    if handoffs == 0 && external.is_empty() {
+        return if deferred.agents.is_empty() {
             Ok(None)
         } else {
             Err(unavailable())
         };
     }
     let document = argentic_core::durable_json::value(&capture.authored_source)?;
-    let mut agent = None;
-    for name in &handoffs {
-        let name = name.as_ref().ok_or_else(unavailable)?;
-        match document["agents"][name]["harness"].as_str() {
-            Some("argentic") => agent = Some(name),
-            _ => return Err(unavailable()),
-        }
-    }
-    let Some(agent) = agent else {
-        return Ok(None);
-    };
+    let plan: FlowPlan030 = serde_json::from_str(&capture.compiled_plan_json)?;
     let private: Value = serde_json::from_str(&capture.private_capture_json)?;
     // restartable_effects already proved that any remaining occurrence is
     // a never-admitted recipient with its original preparation. It has no history yet.
@@ -387,7 +585,7 @@ async fn approval_checkpoint(
         && (!deferred.is_empty()
             || state.preparations.iter().any(|p| p.status == "pending")
             || state.activations.iter().any(&pending));
-    if (approvals.is_empty() && state.waits.is_empty() && !continuing)
+    if (handoffs != 0 && approvals.is_empty() && state.waits.is_empty() && !continuing)
         || state
             .activations
             .iter()
@@ -397,13 +595,14 @@ async fn approval_checkpoint(
     {
         return Err(unavailable());
     }
-    let works: Vec<_> = state
-        .activations
-        .iter()
-        .filter(|a| a.agent.is_some() && a.start_effect_id.is_some() && !pending(a))
-        .collect();
-    let latest = *works.last().ok_or_else(unavailable)?;
-    let instance = latest.instance_id.as_deref().ok_or_else(unavailable)?;
+    let AgentHistory {
+        native,
+        works,
+        discarded,
+    } = agent_history(state, external, &pending)?;
+    if (works.len() + discarded.len()) as i64 != handoffs {
+        return Err(unavailable());
+    }
     let consistent: bool = sqlx::query_scalar(
         "SELECT (SELECT count(*) FROM engine_argentic_session_checkpoints WHERE system_id=?1 AND invocation_id=?2)=?3
           AND NOT EXISTS(SELECT 1 FROM engine_flow030_work_checks WHERE system_id=?1 AND invocation_id=?2 AND status!='ended')
@@ -414,13 +613,22 @@ async fn approval_checkpoint(
     )
     .bind(&id.system_start_id).bind(&id.flow_invocation_id).bind(works.len() as i64)
     .fetch_one(&mut *db).await?;
-    let [session] = state.instances.as_slice() else {
+    if !consistent {
         return Err(unavailable());
+    }
+    if !external.is_empty() {
+        verify_discarded(db, state, &plan, &private, &document, &discarded, deferred).await?;
+    }
+    let Some(&latest) = works.last() else {
+        return Ok(None);
     };
-    if !consistent
-        || works.len() != handoffs.len()
-        || deferred.agent.as_ref().is_some_and(|id| *id != latest.id)
-        || session.id != instance
+    let agent = latest.agent.as_ref().ok_or_else(unavailable)?;
+    let instance = latest.instance_id.as_ref().ok_or_else(unavailable)?;
+    let session = native.ok_or_else(unavailable)?;
+    let deferred_agent = deferred.agents.get(instance);
+    if document["agents"][agent]["harness"] != "argentic"
+        || deferred_agent.is_some_and(|id| *id != latest.id)
+        || session.id != *instance
         || session.agent != *agent
         || session.selector == Instance030::New
         || session
@@ -433,20 +641,20 @@ async fn approval_checkpoint(
                 db,
                 state,
                 session,
-                deferred.agent.as_deref(),
+                deferred_agent.map(String::as_str),
             )
             .await?)
     {
         return Err(unavailable());
     }
-    let admission = expected_admission(capture, &private, &document["agents"][agent])?;
+    let admission = expected_admission(&plan, &private, &document["agents"][agent])?;
     let mut previous_end = String::from("0");
     let mut attempt = String::new();
     for work in &works {
         if work.agent.as_ref() != Some(agent)
             || work.instance_id != latest.instance_id
             || work.selector.as_ref() != Some(&session.selector)
-            || (work.phase != "done" && deferred.agent.as_ref() != Some(&work.id))
+            || (work.phase != "done" && deferred_agent != Some(&work.id))
             || work.physical
             || work.stop_effect_id.is_some()
         {
@@ -458,7 +666,11 @@ async fn approval_checkpoint(
             work,
             &admission,
             &previous_end,
-            work.id == latest.id,
+            if work.id == latest.id {
+                StoredHistory::Latest
+            } else {
+                StoredHistory::Superseded
+            },
         )
         .await?;
     }
@@ -468,7 +680,7 @@ async fn approval_checkpoint(
 }
 
 struct Admission<'a> {
-    plan: FlowPlan030,
+    plan: &'a FlowPlan030,
     permissions: &'a str,
     scope: &'a str,
     evidence: Value,
@@ -477,7 +689,7 @@ struct Admission<'a> {
 // Rebuild the same effective policy as standalone admission, including resolved
 // paths. A different home or a changed directory grant must not inherit history.
 fn expected_admission<'a>(
-    capture: &StartCapture030,
+    plan: &'a FlowPlan030,
     private: &'a Value,
     agent: &Value,
 ) -> Result<Admission<'a>> {
@@ -506,7 +718,7 @@ fn expected_admission<'a>(
     .map_err(|_| unavailable())?;
     let policy = EffectivePolicy::new(requested, host.clone(), host);
     Ok(Admission {
-        plan: serde_json::from_str(&capture.compiled_plan_json)?,
+        plan,
         permissions,
         scope,
         evidence: json!({
@@ -516,13 +728,20 @@ fn expected_admission<'a>(
     })
 }
 
+enum StoredHistory {
+    // External instances never own native history, even an empty snapshot.
+    Absent,
+    Superseded,
+    Latest,
+}
+
 async fn completed_work(
     db: &mut SqliteConnection,
     state: &FlowState030,
     activation: &Activation030,
     admission: &Admission<'_>,
     previous_end: &str,
-    latest: bool,
+    history: StoredHistory,
 ) -> Result<(String, String)> {
     let id = &state.identity;
     let effect = activation
@@ -531,7 +750,8 @@ async fn completed_work(
         .ok_or_else(unavailable)?;
     let row = sqlx::query(
         "SELECT o.effect_json,o.event_id,h.receipt_json,h.generation,h.owner_epoch,
-                a.context_json,a.policy_evidence_json,a.contract_json
+                a.context_json,a.policy_evidence_json,a.contract_json,
+                c.instance_id AS checkpoint_instance,length(c.history)>0 AS has_history
          FROM engine_flow030_outbox o
          JOIN engine_flow030_handoffs h USING(system_id,invocation_id,effect_id,owner_epoch)
          JOIN engine_flow030_work_admissions a ON a.system_id=h.system_id AND a.invocation_id=h.invocation_id
@@ -540,10 +760,10 @@ async fn completed_work(
               AND w.activation_id=a.activation_id AND w.decision_json IS NOT NULL
               AND w.event_id='physical:' || (h.receipt_json ->> '$.workAttempt.providerAttemptId')
          JOIN engine_flow030_owners r ON r.system_id=a.system_id AND r.invocation_id=a.invocation_id AND r.capture_sha256=a.capture_sha256
-         JOIN engine_argentic_session_checkpoints c ON c.system_id=a.system_id AND c.invocation_id=a.invocation_id
+         LEFT JOIN engine_argentic_session_checkpoints c ON c.system_id=a.system_id AND c.invocation_id=a.invocation_id
               AND c.activation_id=a.activation_id AND c.owner_epoch=a.owner_epoch
-         WHERE o.system_id=? AND o.invocation_id=? AND o.effect_id=? AND a.activation_id=? AND c.instance_id=?
-           AND (length(c.history)>0)=? AND o.status='settled' AND o.settlement_json=h.receipt_json
+         WHERE o.system_id=? AND o.invocation_id=? AND o.effect_id=? AND a.activation_id=?
+           AND o.status='settled' AND o.settlement_json=h.receipt_json
            AND ((h.owner_epoch=r.owner_epoch AND h.generation=r.generation) OR EXISTS(
              SELECT 1 FROM engine_flow030_previous_owners p WHERE p.system_id=h.system_id AND p.invocation_id=h.invocation_id
                AND p.owner_epoch=h.owner_epoch AND p.generation=h.generation))",
@@ -552,11 +772,20 @@ async fn completed_work(
     .bind(&id.flow_invocation_id)
     .bind(effect)
     .bind(&activation.id)
-    .bind(&activation.instance_id)
-    .bind(latest)
     .fetch_optional(&mut *db)
     .await?
     .ok_or_else(unavailable)?;
+    let retained_history = match history {
+        StoredHistory::Absent => None,
+        StoredHistory::Superseded => Some(false),
+        StoredHistory::Latest => Some(true),
+    };
+    if row.try_get::<Option<bool>, _>("has_history")? != retained_history
+        || row.try_get::<Option<&str>, _>("checkpoint_instance")?
+            != retained_history.and(activation.instance_id.as_deref())
+    {
+        return Err(unavailable());
+    }
     let start: FlowEffect030 = serde_json::from_str(row.try_get("effect_json")?)?;
     let FlowEffectKind030::Start {
         work, step, agent, ..

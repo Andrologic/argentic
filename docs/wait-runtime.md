@@ -8,16 +8,56 @@ même politique approuvée lors de la réouverture.
 
 Le contrôle préalable (`preflight`) renvoie `HOST_CAPABILITY` si l’hôte ne
 peut pas restaurer le graphe ou représenter les échéances. Le profil
-autonome sait reprendre les approbations et une conversation Argentic
-partagée ou nommée. Il refuse les appels directs, les agents sans point
-de restauration vérifiable, les instances `new`, les conversations
-importées d’une autre exécution et les conversations multiples dans un
-graphe avec attente. Les paramètres d’agent des compositions sont résolus
-à chaque appel. Plusieurs appels peuvent donc partager une même conversation
+autonome sait reprendre les approbations et une seule conversation Argentic
+partagée ou nommée. Il refuse les appels directs, les instances Argentic
+`new` et les conversations importées d’une autre exécution. Les paramètres
+d’agent des compositions sont résolus à chaque appel. Plusieurs appels
+peuvent donc partager une même conversation
 si leurs liaisons et leurs sélecteurs d’instance désignent le même agent et
 la même instance à la compilation et à la reprise.
 Une session continue exige aussi la [vérification de ses reçus et de son
 budget](harness-sessions.md) à la reprise.
+
+## Utiliser plusieurs harnais
+
+Avec AgSDL 0.7.0, un graphe comportant une attente peut utiliser plusieurs
+agents Codex, Claude Code ou OpenCode. Déclarez `"instance": "new"` sur
+chaque étape de ces agents, y compris dans les compositions. Par exemple,
+`{"type":"agent","agent":"auteur","instance":"new","next":"delai"}`
+crée une instance pour cette seule mission. Transmettez le résultat à
+l’étape suivante par le graphe. Les sessions externes partagées ou nommées
+ne sont pas restaurables. Une conversation Argentic peut accompagner les
+agents externes et conserve son propre historique et son budget cumulé.
+
+Utilisez les adaptateurs intégrés et les mêmes options d’autorisation
+à chaque ouverture. Dans le SDK, Codex provient de
+`HarnessRegistry030::with_codex`, les profils Claude Code et OpenCode
+de `Host::with_cli` et la conversation Argentic de `Host::with_argentic`.
+L’inscription d’une extension par `HarnessRegistry030::register` ne confère
+pas ce droit de reprise, même si les noms et capacités annoncés coïncident.
+
+Avant le transfert, l’hôte vérifie le profil local, la version capturée
+et l’empreinte de l’exécutable. Il contrôle les permissions de chaque
+mission, son résultat validé, la fin de ses descendants, les preuves des
+routes empruntées, les horloges et les décisions humaines. L’hôte refuse
+la reprise si un travail externe reste actif, si une preuve est incomplète
+ou si le résultat d’un effet est incertain. Une coupure entre la fin
+physique d’un agent et la préparation initiale de sa route peut aussi
+entraîner une interruption.
+
+Si une approbation est en cours de publication ou de résolution, sa
+réservation d’horloge peut rester inachevée lors de la coupure. En présence
+d’un agent externe, le contrôle du journal peut alors refuser la reprise.
+
+La réouverture ne lance aucune commande de fournisseur et ne reproduit
+aucune mission terminée. Pour Codex, l’hôte conserve une empreinte privée
+de chaque conversation et vérifie son lien avec la mission. Une nouvelle
+instance doit obtenir un identifiant distinct. Claude Code et OpenCode
+isolent chaque instance dans son propre répertoire. Les données
+d’authentification du fournisseur sont vérifiées lors d’une nouvelle
+mission. Celle-ci peut échouer si elles ne sont plus disponibles. Ce
+profil de reprise ne s’applique ni aux éditions antérieures ni aux
+graphes sans attente dans le plan résolu.
 
 ## Suivre une attente
 

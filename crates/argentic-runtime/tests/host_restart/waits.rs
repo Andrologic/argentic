@@ -1,6 +1,10 @@
 use super::*;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+#[path = "waits/external.rs"]
+mod external;
+
 fn document(ms: u64) -> tempfile::TempDir {
     fixture_for_contract(
         "agsdl-0.7.0",

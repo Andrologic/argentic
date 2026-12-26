@@ -446,10 +446,10 @@ pub(crate) async fn restart_history_matches(
     }
 }
 
-/// A paused Result must prove its human and clock journals as well as work.
-/// Permit only an exact outstanding native acknowledgment or tick for the
-/// adopting broker. Ordinary read-only verification remains strict.
-pub(crate) async fn restart_paused_history_matches(
+/// A paused Result or discarded external instance must prove its human
+/// and clock journals as well as work. Only a paused approval can justify
+/// an exact outstanding acknowledgment or tick for the adopting broker.
+pub(crate) async fn restart_history_with_clocks(
     db: &mut SqliteConnection,
     id: &FlowIdentity030,
     approvals: &BTreeSet<String>,

@@ -669,7 +669,7 @@ impl Host {
     /// require an explicit "argentic" entry in the allowed harness set.
     pub fn with_argentic(mut self, config: crate::harness::ArgenticConfig030) -> Result<Self> {
         let mut registry = self.context.harnesses().clone();
-        registry.register(Arc::new(crate::harness::ArgenticAdapter030::new(config)?))?;
+        registry.register_argentic(crate::harness::ArgenticAdapter030::new(config)?)?;
         self.context = self.context.with_harnesses(registry);
         Ok(self)
     }
@@ -682,7 +682,7 @@ impl Host {
         config: crate::harness::CliConfig030,
     ) -> Result<Self> {
         let mut registry = self.context.harnesses().clone();
-        registry.register(Arc::new(crate::harness::CliAdapter030::new(kind, config)?))?;
+        registry.register_cli(crate::harness::CliAdapter030::new(kind, config)?)?;
         self.context = self.context.with_harnesses(registry);
         Ok(self)
     }
@@ -1072,19 +1072,26 @@ impl Host {
             let Ok(authored) = argentic_core::durable_json::value(&capture.authored_source) else {
                 continue;
             };
-            if self.qualify_waits(&authored).is_err()
-                || authored["agents"]
-                    .as_object()
-                    .into_iter()
-                    .flatten()
-                    .any(|(_, agent)| {
-                        agent["harness"].as_str().is_none_or(|id| {
-                            !allowed.contains(id) || self.context.harnesses().get(id).is_none()
-                        })
+            if authored["agents"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .any(|(_, agent)| {
+                    agent["harness"].as_str().is_none_or(|id| {
+                        !allowed.contains(id) || self.context.harnesses().get(id).is_none()
                     })
+                })
             {
                 continue;
             }
+            let external = match self
+                .wait_recovery_agents(&capture, &authored, &inputs.workspace)
+                .await
+            {
+                Ok(external) => external,
+                Err(error) if error.code == "STORAGE" => return Err(error),
+                Err(_) => continue,
+            };
             let (adoption, executors) = match recovery::adopt(
                 &self.engine,
                 &lease,
@@ -1092,7 +1099,7 @@ impl Host {
                 &capture,
                 recovery::Profile::Standalone(self.context.max_active_work_per_run),
                 async |db, owner, state, approvals| {
-                    self.prepare_restart_executors(db, &capture, owner, state, approvals)
+                    self.prepare_restart_executors(db, &capture, owner, state, approvals, &external)
                         .await
                 },
             )
@@ -1360,7 +1367,7 @@ impl Host {
                     "Durable wait requires a resolved plan.",
                 )
             })?;
-            self.qualify_wait_agents(&doc, &plan.steps)
+            self.qualify_wait_agents(&doc, &plan.steps, &registry)
                 .map_err(|error| inputs.opened.locate_error(error))?;
         }
         Ok(Prepared {

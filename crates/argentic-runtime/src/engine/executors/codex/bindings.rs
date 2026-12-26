@@ -2,8 +2,12 @@
 //! instance must still reject a thread already used by the same run, before
 //! turn/start. The journal stores no thread ID and cannot resume a thread.
 use super::{missing, steer::SteerContext030};
-use crate::persistence::{flow030::FlowIdentity030, Result};
+use crate::persistence::{
+    flow030::{Activation030, FlowIdentity030},
+    Result,
+};
 use sha2::{Digest, Sha256};
+use sqlx::SqliteConnection;
 
 fn digest(fields: &[&[u8]]) -> [u8; 32] {
     let mut hash = Sha256::new();
@@ -83,6 +87,55 @@ pub(super) async fn record(context: &SteerContext030, thread: &str) -> Result<()
     .execute(&pool)
     .await?;
     if inserted.rows_affected() != 1 {
+        return Err(missing("thread"));
+    }
+    Ok(())
+}
+
+pub(crate) async fn verify(
+    db: &mut SqliteConnection,
+    id: &FlowIdentity030,
+    work: &Activation030,
+    attempt: &str,
+) -> Result<()> {
+    let instance = work
+        .instance_id
+        .as_deref()
+        .ok_or_else(|| missing("instance"))?;
+    let start = work
+        .start_effect_id
+        .as_deref()
+        .ok_or_else(|| missing("effect"))?;
+    let (key, proof): (Vec<u8>, Vec<u8>) = sqlx::query_as(
+        "SELECT thread_digest,binding_digest FROM engine_codex_thread_bindings
+         WHERE system_id=? AND invocation_id=? AND activation_id=? AND instance_id=?",
+    )
+    .bind(&id.system_start_id)
+    .bind(&id.flow_invocation_id)
+    .bind(&work.id)
+    .bind(instance)
+    .fetch_optional(db)
+    .await?
+    .ok_or_else(|| missing("thread"))?;
+    if key.len() != 32 || proof != binding(id, &work.id, instance, start, attempt, &key) {
+        return Err(missing("thread"));
+    }
+    Ok(())
+}
+
+pub(crate) async fn verify_count(
+    db: &mut SqliteConnection,
+    id: &FlowIdentity030,
+    expected: usize,
+) -> Result<()> {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM engine_codex_thread_bindings WHERE system_id=? AND invocation_id=?",
+    )
+    .bind(&id.system_start_id)
+    .bind(&id.flow_invocation_id)
+    .fetch_one(db)
+    .await?;
+    if usize::try_from(count) != Ok(expected) {
         return Err(missing("thread"));
     }
     Ok(())

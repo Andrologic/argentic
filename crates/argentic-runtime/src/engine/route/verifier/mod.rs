@@ -474,7 +474,7 @@ pub(crate) async fn unique_agent_work_event_tx(
     Ok(event_id)
 }
 
-async fn verify_accepted_work(
+pub(in crate::engine) async fn verify_accepted_work(
     db: &mut SqliteConnection,
     capture: &StartCapture030,
     producer: &Producer030,

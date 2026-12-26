@@ -247,6 +247,34 @@ impl CliAdapter030 {
         ))
     }
 
+    fn check_version(&self, version: &str) -> Result<()> {
+        let range = self.kind.versions();
+        let supported =
+            semver::VersionReq::parse(&range.replace(' ', ", ")).expect("CLI version requirement");
+        if !semver::Version::parse(version).is_ok_and(|v| supported.matches(&v)) {
+            return Err(failure(
+                "HARNESS_VERSION",
+                "harness",
+                &format!("{} requires {range}", self.kind.name()),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn check_wait_installation(
+        &self,
+        workspace: &Path,
+        frozen: &Value,
+    ) -> Result<()> {
+        let version = frozen["harnessVersion"].as_str().ok_or_else(changed)?;
+        self.check_version(version)?;
+        let evidence = self.evidence(frozen, version)?;
+        if evidence["binaryDigest"] != self.binary(workspace).await?.digest {
+            return Err(changed());
+        }
+        Ok(())
+    }
+
     pub(super) async fn identify(&self, workspace: &Path) -> Result<(String, Value)> {
         if !cfg!(any(target_os = "linux", target_os = "macos")) {
             return Err(failure(
@@ -265,16 +293,7 @@ impl CliAdapter030 {
                     "Cannot verify the CLI version",
                 )
             })?;
-        let range = self.kind.versions();
-        let supported =
-            semver::VersionReq::parse(&range.replace(' ', ", ")).expect("CLI version requirement");
-        if !semver::Version::parse(&version).is_ok_and(|v| supported.matches(&v)) {
-            return Err(failure(
-                "HARNESS_VERSION",
-                "harness",
-                &format!("{} requires {range}", self.kind.name()),
-            ));
-        }
+        self.check_version(&version)?;
         self.config.credential()?;
         let evidence = json!({"adapterId":self.kind.adapter_id(),"version":version,
             "configDigest":self.config_digest()?, "binaryDigest":binary.digest});
