@@ -17,8 +17,9 @@ QUERY = {**SCOPE, "snapshotId": "snapshot"}
 
 
 def pending(name):
-    return {"id": name, "status": "open",
-            "flowJson": '{"content":{"kind":"flowChoice","choices":["yes","no"]}}'}
+    request = human("flowChoice", title="Approuver ?", choices=["yes", "no"])
+    flow = dict(json.loads(request["flowJson"]), id=name, workIds=["work-" + name])
+    return dict(request, id=name, workIds=flow["workIds"], flowJson=json.dumps(flow))
 
 
 def first(name, *, open_choice=True):
@@ -26,7 +27,7 @@ def first(name, *, open_choice=True):
         "items": [{"kind": "path"}] * 100, "verdict": None, "stopping": False,
         "nextPage": {"scope": QUERY, "offset": 100, "revision": name},
     }
-    rows = [{"status": "consumed"}] * 64
+    rows = [{"id": str(i), "status": "consumed"} for i in range(64)]
     if open_choice:
         rows[0] = pending(name)
     humans = {
@@ -68,6 +69,57 @@ def snapshot(*requests, verdict=None):
 
 
 class HumanReview(unittest.TestCase):
+    def test_equal_titles_identify_each_step_and_revision_before_input(self):
+        requests = [pending("a"), pending("b")]
+        page = snapshot(*requests)
+        works = [
+            {"id": "work-a", "step": ["administration"], "phase": "running", "nearestFanoutIndex": "0"},
+            {"id": "work-b", "step": ["exploitation"], "phase": "running", "agent": "agent-b"},
+        ]
+        page["snapshot"]["projection"]["items"] = [
+            {"kind": "activation", "value": work} for work in reversed(works)]
+        for i, request in enumerate(requests):
+            with self.subTest(i=i), redirect_stdout(io.StringIO()) as out:
+                selected = client.observe(Mock(return_value=page), QUERY, True,
+                                          {row["id"]: "submitted" for row in requests[:i]})
+                self.assertEqual(selected, request)
+
+                def answer(prompt):
+                    shown = out.getvalue()
+                    self.assertIn(f'Demande "{request["id"]}" révision "1"', shown)
+                    self.assertIn("Étape concernée " + client.display(works[i]["step"]), shown)
+                    self.assertNotIn("Étape concernée " + client.display(works[1-i]["step"]), shown)
+                    self.assertEqual('Agent "agent-b"' in shown, bool(i))
+                    self.assertEqual('Indice de l’élément "0"' in shown, i == 0)
+                    return "yes"
+
+                with patch("builtins.input", side_effect=answer):
+                    client.decision(selected)
+        for key in ("id", "workIds", "revision"):
+            with patch("builtins.input") as prompt, self.assertRaises(RuntimeError):
+                client.decision({**requests[0], key: "changed"})
+            prompt.assert_not_called()
+
+    def test_watch_reports_withdrawn_actions_once_and_does_not_resume_on_stop(self):
+        action = human("actionApproval")
+        cancelled = dict(action, status="cancelled")
+        paused = snapshot(cancelled)
+        paused["snapshot"]["projection"]["paused"] = True
+        stopping = snapshot(cancelled)
+        stopping["snapshot"]["projection"]["stopping"] = True
+        final = snapshot(verdict="cancelled")
+        for initial in ([snapshot(action)], []):
+            call = Mock(side_effect=[*initial, paused, paused, stopping, final])
+            with redirect_stdout(io.StringIO()) as out, patch.dict(
+                client.observe.__globals__, finish=Mock()
+            ):
+                self.assertIsNone(client.observe(call, QUERY, False, {}))
+                text = out.getvalue()
+                self.assertEqual(text.count("Décision annulée"), 1)
+                self.assertEqual(text.count("Arrêt en cours"), 1)
+                self.assertNotIn("Exécution reprise", text)
+                self.assertNotIn("restent ouvertes", text)
+
     def test_watch_stays_passive_even_for_unknown_requests_and_review_requires_opt_in(self):
         requests = [human("future"), human("plan", plan="A"), human("actionApproval"), question()]
         initial = snapshot(*requests)
@@ -76,14 +128,14 @@ class HumanReview(unittest.TestCase):
         call = Mock(side_effect=[initial, final, {"status": "consistent"}, final,
                                  {"totals": {"metrics": metrics}}])
         with patch("builtins.input") as prompt, redirect_stdout(io.StringIO()) as out:
-            self.assertIsNone(client.observe(call, QUERY, False, set()))
+            self.assertIsNone(client.observe(call, QUERY, False, {}))
             self.assertEqual(out.getvalue().count("Décision en attente"), len(requests))
             self.assertEqual([x.args[0] for x in call.call_args_list],
                              ["changes", "subscribe", "verify", "changes", "usage"])
             with self.assertRaisesRegex(RuntimeError, "--all-requests"):
-                client.observe(Mock(return_value=initial), QUERY, True, set())
+                client.observe(Mock(return_value=initial), QUERY, True, {})
             mixed = snapshot(*requests, pending("choice"))
-            self.assertEqual(client.observe(Mock(return_value=mixed), QUERY, True, set()),
+            self.assertEqual(client.observe(Mock(return_value=mixed), QUERY, True, {}),
                              pending("choice"))
             prompt.assert_not_called()
 
@@ -194,7 +246,7 @@ class HumanReview(unittest.TestCase):
     def test_a_receipt_or_an_uncertain_delivery_is_not_a_confirmed_decision(self):
         state = {"resolution": {"accepted": True, "answer": {"answer": {"decision": "yes"}}}}
         for kind, expected in (("submitted", "arbitrage en attente"), ("uncertain", "incertaine"),
-                               ("resolved", "accord (remise en attente)"), ("consumed", "accord")):
+                               ("resolved", "accord (remise non confirmée)"), ("consumed", "accord")):
             result = client.decision_outcome(dict(state, kind=kind))
             self.assertIn(expected, result)
             if kind in ("submitted", "uncertain"):
@@ -226,7 +278,7 @@ class ReviewPagination(unittest.TestCase):
         output = io.StringIO()
         args = SimpleNamespace(host="host", data="data")
         with client.connection(args) as call, redirect_stdout(output):
-            choice = client.observe(call, QUERY, True, set())
+            choice = client.observe(call, QUERY, True, {})
         self.assertEqual(choice, pending("last"))
         self.assertIn("current (running)", output.getvalue())
         for stale in ("conflict", "changed", "expired"):
@@ -250,14 +302,14 @@ class OperatorDisplay(unittest.TestCase):
             ("1e10000000000000000000000", "hors plage"),
         ):
             clock = {"kind": "available", "value": {"openedAtMs": "123", "timeoutMs": duration}}
-            flow = {"clock": clock,
-                    "content": {"kind": "flowChoice", "title": "Review", "choices": ["yes"]}}
+            request = pending("a")
+            flow = dict(json.loads(request["flowJson"]), clock=clock)
             with self.subTest(duration=duration), redirect_stdout(io.StringIO()) as out:
                 with patch("builtins.input", side_effect=["yes", ""]):
-                    answer = client.decision({"flowJson": json.dumps(flow)})
+                    answer = client.decision(dict(request, flowJson=json.dumps(flow)))
                 self.assertEqual(answer["choice"], "yes")
                 self.assertIn(expected, out.getvalue())
-                self.assertLess(len(out.getvalue()), 150)
+                self.assertLess(len(out.getvalue()), 200)
 
     def test_refusal_shows_a_single_bounded_diagnostic_without_the_capture(self):
         report = {"capturedRegistryJson": "private", "static": {"diagnostics": [
@@ -311,7 +363,7 @@ class OperatorDisplay(unittest.TestCase):
             replies = events + [{"status": "consistent"}, last, {"totals": {"metrics": metrics}}]
             call = Mock(side_effect=replies)
             with self.subTest(live=live), redirect_stdout(io.StringIO()) as out:
-                self.assertIsNone(client.observe(call, QUERY, not live, set()))
+                self.assertIsNone(client.observe(call, QUERY, not live, {}))
                 text = out.getvalue()
                 self.assertEqual(text.count("non confirmée"), 1)
                 self.assertEqual(text.count("quarantaine"), 1)
@@ -338,14 +390,14 @@ class OperatorDisplay(unittest.TestCase):
         humans = {"requests": requests, "nextPage": None}
         page = {"cursor": "cursor", "snapshot": {"projection": view, "humans": humans}}
         with redirect_stdout(io.StringIO()), self.assertRaisesRegex(RuntimeError, "vérifié"):
-            client.observe(Mock(return_value=page), QUERY, True, set())
+            client.observe(Mock(return_value=page), QUERY, True, {})
         view["verdict"] = "interrupted"
         requests[0] = {"id": "request", "status": "unavailable"}
         metrics = {"inputTokens": None, "outputTokens": None, "costNanoUsd": None}
         call = Mock(side_effect=[page, {"status": "diverged"}, page,
                                  {"totals": {"metrics": metrics}}])
         with redirect_stdout(io.StringIO()) as out:
-            client.observe(call, QUERY, False, set())
+            client.observe(call, QUERY, False, {})
             self.assertIn("Décision indisponible", out.getvalue())
             self.assertNotIn("→", out.getvalue())
 

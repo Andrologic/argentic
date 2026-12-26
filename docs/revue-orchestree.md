@@ -135,8 +135,12 @@ agents, relancez le client avec l’option explicite `--all-requests`.
 client review revue-1 --all-requests
 ```
 
-Le client affiche l’identifiant, la révision, les travaux concernés,
-l’heure d’ouverture en UTC et l’échéance éventuelle. Vérifiez le contenu
+Avant chaque choix, y compris pour les approbations du workflow, vérifiez
+l’étape concernée, l’agent éventuel, l’identifiant de la demande et sa
+révision. Deux branches peuvent afficher le même titre. Pour une étape
+répétée par `each`, le client affiche aussi l’indice disponible le plus
+proche. Si l’étape est inconnue, il affiche l’identifiant du travail. Pour une demande
+d’agent, il précise aussi l’heure d’ouverture en UTC. Lisez le contenu
 complet avant de saisir l’un des choix proposés.
 
 - Pour un **plan**, saisissez `approuver` ou `refuser`. Un refus avec
@@ -200,8 +204,12 @@ le dépôt, la résolution acceptée et la remise à son destinataire. Si la
 remise est incertaine, ne renvoyez pas la réponse et ne relancez pas l’outil.
 Le bilan ne reproduit pas le texte de la réponse MCP.
 
-Si l’opérateur a mis le workflow en pause, les décisions ouvertes restent
-accessibles avec `review`. Le client affiche leur échéance en UTC lorsque
+Pendant une pause, vous pouvez encore répondre aux demandes que l’hôte
+maintient ouvertes, notamment aux plans et aux choix du workflow. Une
+autorisation d’action peut être retirée pendant la suspension de l’agent.
+`watch` signale alors l’annulation de la demande. Il signale aussi les
+réponses d’autres clients et leur remise, sans reproduire le texte MCP.
+Le client affiche l’échéance des demandes en UTC lorsque
 l’horloge est disponible. Un délai trop grand pour être affiché laisse
 les choix accessibles. La pause ne repousse pas cette échéance. La
 réponse peut être enregistrée immédiatement. Seule une commande explicite

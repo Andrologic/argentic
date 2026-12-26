@@ -239,6 +239,11 @@ def decision(request, *, all_requests=False):
     flow = json.loads(request["flowJson"])
     content = flow["content"]
     kind = content.get("kind")
+    if (request.get("status") != "open" or (flow.get("state") or {}).get("kind") != "open"
+            or any(not flow.get(key) or flow[key] != request.get(key)
+                   for key in ("id", "revision", "workIds"))):
+        raise RuntimeError("Impossible de vérifier l’ouverture de la demande.")
+    print("Demande", display(request["id"]), "révision", display(request["revision"]))
     if kind == "flowChoice":
         print(display(content["title"]))
         show_expiry(flow)
@@ -255,14 +260,8 @@ def decision(request, *, all_requests=False):
         raise RuntimeError("Cette demande nécessite review avec --all-requests.")
     clock = flow.get("clock") or {}
     opened = (clock.get("value") or {}).get("openedAtMs")
-    if (clock.get("kind") != "available" or not isinstance(opened, str) or not opened.isdecimal()
-            or request.get("status") != "open"
-            or (flow.get("state") or {}).get("kind") != "open"
-            or any(not flow.get(key) or flow[key] != request.get(key)
-                   for key in ("id", "revision", "workIds"))):
+    if clock.get("kind") != "available" or not isinstance(opened, str) or not opened.isdecimal():
         raise RuntimeError("Impossible de vérifier l’ouverture de la demande.")
-    print("Demande", display(request["id"]), "révision", display(request["revision"]))
-    print("Travaux concernés", display(flow["workIds"]))
     print("Ouverture", deadline(int(opened)))
     show_expiry(flow)
     if kind == "question":
@@ -364,7 +363,7 @@ def decision_outcome(state):
     answer = (resolution.get("answer") or {}).get("answer") or {}
     if resolution.get("accepted") is not True:
         return "sans décision"
-    suffix = " (remise en attente)" if kind == "resolved" else ""
+    suffix = " (remise non confirmée)" if kind == "resolved" else ""
     if "choice" in answer:
         return display(answer["choice"]) + suffix
     if answer.get("decision") in ("yes", "no"):
@@ -465,10 +464,46 @@ def active_steps(call, query, view):
     return active
 
 
+def show_works(request, activations):
+    """Un même libellé peut désigner des décisions dans plusieurs branches."""
+    for identifier in request.get("workIds", []):
+        work = activations.get(identifier) or {}
+        if work.get("step"):
+            print("Étape concernée", display(work["step"]), flush=True)
+        if work.get("nearestFanoutIndex") is not None:
+            print("Indice de l’élément", display(work["nearestFanoutIndex"]), flush=True)
+        if work.get("agent"):
+            print("Agent", display(work["agent"]), flush=True)
+        if not work.get("step") or len(request["workIds"]) > 1:
+            print("Travail", display(identifier), flush=True)
+
+
+def report_transition(request, seen, paused):
+    identifier = request["id"]
+    status = request["status"]
+    previous = seen.get(identifier)
+    if previous == status:
+        return
+    seen[identifier] = status
+    if previous is None and (status == "consumed" or (status == "cancelled" and not paused)):
+        return
+    # Ne jamais reprendre le texte d’une réponse privée pour signaler une transition.
+    label = {
+        "unavailable": "Décision indisponible",
+        "submitted": "Réponse déposée, arbitrage en attente",
+        "resolved": "Décision enregistrée, remise en attente",
+        "consumed": "Remise confirmée",
+        "uncertain": "Remise incertaine, ne renvoyez pas la réponse",
+        "expired": "Échéance dépassée",
+        "cancelled": "Décision annulée",
+    }.get(status, "État de la demande inconnu")
+    print(label, display(identifier), flush=True)
+
+
 def observe(call, query, interactive, seen, *, all_requests=False):
     page = None
     previous = None
-    was_paused = False
+    last_state = "running"
     warned = set()
     while True:
         page = read_snapshot(call, query, page)
@@ -484,44 +519,50 @@ def observe(call, query, interactive, seen, *, all_requests=False):
         if view["verdict"] is not None or view.get("stopResolution") is not None:
             finish(call, query, page)
             return None
-        paused = bool(view.get("paused"))
-        if paused != was_paused:
-            if paused:
-                print("Exécution en pause. Les décisions restent ouvertes jusqu’à leur échéance. "
+        state = "stopping" if view["stopping"] else "paused" if view.get("paused") else "running"
+        if state != last_state:
+            if state == "stopping":
+                print("Arrêt en cours.", flush=True)
+            elif state == "paused":
+                print("Exécution en pause. Les échéances continuent de courir. "
+                      "Une demande d’action peut être retirée. "
                       "La suite attend la commande resumeRun.", flush=True)
             else:
                 print("Exécution reprise.", flush=True)
-            was_paused = paused
+            last_state = state
         active = active_steps(call, query, view)
         if active != previous:
             print("Étapes actives", display(active), flush=True)
             previous = active
+        activations = {item["value"].get("id"): item["value"] for item in view["items"]
+                       if item["kind"] == "activation"}
         blocked = None
         for request in humans["requests"]:
-            if request["status"] == "unavailable" and request["id"] not in seen:
-                print("Décision indisponible", display(request["id"]), flush=True)
-                seen.add(request["id"])
-            if request["status"] != "open" or request["id"] in seen:
+            if request["status"] != "open":
+                report_transition(request, seen, state == "paused")
+                continue
+            if request["id"] in seen or state == "stopping":
                 continue
             flow = json.loads(request.get("flowJson") or "{}")
             content = flow.get("content", {})
-            if interactive and not view["stopping"]:
-                if all_requests and flow.get("scope") != humans["scope"]:
-                    blocked = "La demande ne correspond pas à cette exécution."
-                elif content.get("kind") == "flowChoice":
-                    if content.get("choices"):
-                        return request
+            if interactive:
+                kind = content.get("kind")
+                if kind == "flowChoice" and not content.get("choices"):
                     blocked = "Le contenu de la décision ne peut pas être vérifié."
-                elif content.get("kind") in ("plan", "actionApproval", "question"):
-                    if all_requests:
-                        return request
+                elif kind not in ("flowChoice", "plan", "actionApproval", "question"):
+                    blocked = "Type de demande inconnu. Aucune réponse envoyée."
+                elif kind != "flowChoice" and not all_requests:
                     blocked = "Cette demande nécessite review avec --all-requests."
                 else:
-                    blocked = "Type de demande inconnu. Aucune réponse envoyée."
+                    if flow.get("scope") != humans["scope"]:
+                        raise RuntimeError("La demande ne correspond pas à cette exécution.")
+                    show_works(request, activations)
+                    return request
                 continue
             print("Décision en attente", request_label(content), display(request["id"]), flush=True)
+            show_works(request, activations)
             show_expiry(flow)
-            seen.add(request["id"])
+            seen[request["id"]] = "open"
         if blocked:
             raise RuntimeError(blocked)
         page = read_changes(call, query, page["cursor"], follow=True)
@@ -567,7 +608,7 @@ def main():
     print("Exécution", display(query), flush=True)
     if args.action == "start":
         return
-    seen = set()
+    seen = {}
     while True:
         with connection(args) as call:
             request = observe(call, query, args.action == "review", seen,
@@ -584,7 +625,7 @@ def main():
                 "answerId": "review-" + request["id"], "answer": answer,
             })
         print("Réponse déposée", display(receipt))
-        seen.add(request["id"])
+        seen[request["id"]] = "submitted"
 
 
 if __name__ == "__main__":
