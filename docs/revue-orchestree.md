@@ -1,0 +1,141 @@
+# Piloter une revue depuis le terminal
+
+Le [workflow de revue](../crates/argentic-runtime/examples/fixtures/revue-en-trois-versions.json)
+organise jusqu’à trois versions d’une proposition. Une personne lit la
+proposition et les deux avis avant de décider. Elle peut quitter le terminal
+pendant la rédaction, puis ouvrir le dossier depuis un autre terminal.
+
+| Étape | Responsable | Contexte reçu |
+|---|---|---|
+| Proposition | Claude Code | La question initiale, puis sa conversation et le dossier de la version précédente |
+| Architecture | Codex | La proposition en cours, dans une nouvelle conversation |
+| Tests | OpenCode | La même proposition, dans une autre nouvelle conversation |
+| Décision | Personne | La proposition et les deux rapports, même si leurs avis divergent |
+
+Les trois agents disposent du même accès en lecture seule aux fichiers.
+Les relecteurs peuvent travailler en parallèle si les places sont disponibles.
+La jonction attend les trois branches, dont celle qui transmet la proposition.
+Les rapports contiennent un avis, une justification et une liste de corrections.
+
+## Essayer les commandes sans modèle
+
+Depuis la racine du dépôt, sur Unix, compilez le binaire et préparez un
+répertoire temporaire privé. Lisez la politique de démonstration en lecture
+seule avant d’en approuver les octets. L’exemple utilise Python 3 et sa
+bibliothèque standard.
+
+```sh
+cargo build --locked --manifest-path crates/argentic-runtime/Cargo.toml \
+  --target-dir target --bin argentic-host
+host="$PWD/target/debug/argentic-host"
+fixtures="$PWD/crates/argentic-runtime/examples/fixtures"
+demo=$(mktemp -d)
+mkdir "$demo/workspace"
+policy="$fixtures/cli-policy.json"
+cat "$policy"
+printf 'Répertoire de données à utiliser dans le second terminal\n%s/data\n' "$demo"
+```
+
+Après vérification, lancez le serveur avec le scénario à une approbation.
+Laissez ce premier terminal ouvert.
+
+```sh
+"$host" --serve --stop-on-exit --data "$demo/data" \
+  --workspace "$demo/workspace" --source "$fixtures/human-only.json" \
+  --policy "$policy" --approve-policy "$(shasum -a 256 "$policy" | cut -d ' ' -f 1)"
+```
+
+Dans un second terminal à la racine du dépôt, affectez à `data` le chemin
+affiché. Le [client d’exemple](../crates/argentic-runtime/examples/operate.py)
+utilise exclusivement le protocole public de `--connect`.
+
+```sh
+data=/chemin/affiché/data
+client() {
+  python3 crates/argentic-runtime/examples/operate.py \
+    --host "$PWD/target/debug/argentic-host" --data "$data" "$@"
+}
+client start essai-1
+client review essai-1
+```
+
+Appuyez sur Entrée sans choisir pour vous détacher. Relancez
+`client review essai-1` et saisissez une des valeurs proposées, puis un
+commentaire. `client watch essai-1` suit l’activité sans répondre et affiche
+les décisions déjà prises à la fin. Après la fin de l’essai, fermez le serveur
+avec la commande suivante.
+
+```sh
+printf '%s\n' '{"op":"quit","approved":[]}' | "$PWD/target/debug/argentic-host" --connect --data "$data"
+```
+
+## Lancer la revue avec trois harnais
+
+Utilisez un **autre répertoire de données privé**. Installez le
+[profil Codex qualifié](../crates/argentic-runtime/HOST.md#build-and-open) et
+effectuez la connexion privée pour ce répertoire. Vérifiez les
+[profils Claude Code et OpenCode](../crates/argentic-runtime/HOST.md#claude-code-and-opencode).
+Celui de Claude Code lit `ANTHROPIC_API_KEY` et contacte Anthropic. Celui
+d’OpenCode attend le modèle `coder` sur `http://127.0.0.1:8000/v1`. Adaptez
+des copies privées si nécessaire. Des appels peuvent être facturés.
+
+Placez uniquement les fichiers que les trois fournisseurs peuvent consulter
+dans un espace de travail distinct. Par exemple, depuis le premier terminal,
+exportez les sources Rust du dernier commit dans un répertoire neuf.
+Remplacez le chemin de `data` par celui du profil Codex préparé plus haut.
+
+```sh
+data=/chemin/privé/revue
+workspace=$(mktemp -d)
+git archive HEAD README.md crates/argentic-core/src crates/argentic-runtime/src \
+  | tar -xf - -C "$workspace"
+"$host" --serve --stop-on-exit --data "$data" --workspace "$workspace" \
+  --source "$fixtures/revue-en-trois-versions.json" \
+  --policy "$policy" --approve-policy "$(shasum -a 256 "$policy" | cut -d ' ' -f 1)" \
+  --codex --claude-code-config "$fixtures/claude-code.json" \
+  --opencode-config "$fixtures/opencode.json"
+```
+
+Dans le second terminal, mettez à jour `data` avant de réutiliser la
+fonction `client`.
+
+```sh
+data=/chemin/privé/revue
+client start revue-1
+client review revue-1
+```
+
+- `reviser` renvoie à l’auteur la proposition, les deux avis et le
+  commentaire. Cette option disparaît après la deuxième révision.
+- `accepter` termine la revue avec accord.
+- `clore` termine la revue sans accord.
+
+**Le verdict technique `succeeded` peut correspondre à un refus.**
+Pour connaître le choix, lisez la résolution acceptée de la demande humaine.
+Le client décode `flowJson` et affiche
+`state.resolution.answer.answer.choice`. Un arrêt peut laisser
+`resolution.answer` à `null`. Un reçu de dépôt seul ne vaut pas décision.
+
+## Reprendre l’observation
+
+`watch` et `review` retrouvent le démarrage conservé par son `requestId`.
+Ils ne créent jamais d’exécution. `start` réutilise aussi une exécution
+existante pour cette clé. Pour une nouvelle revue, choisissez une clé neuve.
+Le client relit un instantané cohérent par `changes`, attend les changements
+par `subscribe` et renouvelle sa vue après une notification pertinente.
+Il libère la connexion pendant votre réflexion. Deux opérateurs qui répondent
+au même dossier restent soumis à sa révision et à l’arbitrage de l’hôte.
+
+Le client couvre les petites exécutions dont les étapes et les demandes
+tiennent sur une page. Il prend uniquement en charge les choix d’approbation
+déclarés dans le workflow. Pour une question d’agent, une autorisation d’outil,
+une entrée personnalisée ou un parcours paginé, utilisez les
+[commandes du protocole](../crates/argentic-runtime/HOST.md#commands).
+
+Fermer un client conserve le travail du serveur. Arrêter le serveur avec
+Ctrl-C déclenche le retrait des exécutions. Une panne de l’hôte interrompt
+cette revue dès lors qu’elle a utilisé les sessions des CLI externes.
+Les décisions enregistrées restent consultables. La
+[reprise durable](wait-runtime.md) exige un historique que l’hôte sait
+vérifier et restaurer. Les compteurs de [consommation](usage.md) dépendent
+des mesures effectivement fournies par chaque harnais.

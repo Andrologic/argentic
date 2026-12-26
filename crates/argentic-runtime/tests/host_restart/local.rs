@@ -75,6 +75,73 @@ async fn clean_exit(child: &mut Child) {
 }
 
 #[tokio::test]
+async fn example_operator_detaches_without_deciding_and_reads_the_final_choice_after_shutdown() {
+    let temp = fixture_for_contract("agsdl-0.7.0", wait_flow(3_600_000));
+    let root = temp.path();
+    let mut host = listen(root).await;
+    let mut observer = attach(root).await;
+    let operator = async |action: &str, input: &str, success: bool| {
+        let mut child = Command::new("python3")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/operate.py"))
+            .args([
+                action,
+                "demo",
+                "--host",
+                env!("CARGO_BIN_EXE_argentic-host"),
+                "--data",
+            ])
+            .arg(root.join("data"))
+            .env("PYTHONUTF8", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        if !input.is_empty() {
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(input.as_bytes())
+                .await
+                .unwrap();
+        }
+        let out = timeout(Duration::from_secs(30), child.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(out.status.success(), success, "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    operator("review", "", false).await;
+    assert_eq!(observer.result(json!({"op":"runs"})).await, json!([]));
+    let started = operator("start", "", true).await;
+    assert_eq!(operator("start", "", true).await, started);
+    assert!(operator("review", "\n", true)
+        .await
+        .contains("Choix disponibles"));
+    operator("review", "unknown\n", false).await;
+    let runs = observer.result(json!({"op":"runs"})).await;
+    assert_eq!(runs.as_array().unwrap().len(), 1);
+    let scope = json!({"systemStartId":runs[0]["receipt"]["identity"]["systemStartId"],"source":runs[0]["source"]});
+    let pending = observer.approval(&scope, None).await;
+    let response = operator("review", "yes\nApprouvé\n", true).await;
+    assert!(response.contains("→ \"yes\""), "{response}");
+    observer
+        .result(json!({"op":"shutdown","approved":[]}))
+        .await;
+    let replayed = operator("watch", "", true).await;
+    assert!(replayed.contains("→ \"yes\""), "{replayed}");
+    assert!(replayed.contains("Rejeu \"consistent\""), "{replayed}");
+    let final_page = observer.result(json!({"op":"humans","scope":scope})).await;
+    assert_eq!(final_page["requests"][0]["id"], pending["id"]);
+    assert_ne!(final_page["requests"][0]["status"], "open");
+    observer.result(json!({"op":"quit","approved":[]})).await;
+    clean_exit(&mut host).await;
+}
+
+#[tokio::test]
 async fn closing_or_losing_a_client_does_not_cancel_an_approval() {
     let temp = fixture(wait_flow(3_600_000));
     let root = temp.path();
