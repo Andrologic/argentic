@@ -403,7 +403,6 @@ fn codex_answer(history: &[Entry], proposal: &Value) -> Option<(Option<String>, 
             "final_answer" if !same_turn && !same_message => (),
             "commentary" if !same_message => (),
             "partial_answer" | "unknown" if !same_message && (!same_turn || final_id.is_some()) => {
-                ()
             }
             _ => return None,
         }
