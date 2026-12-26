@@ -118,6 +118,44 @@ async fn quit(mut host: Process) {
     assert!(host.child.wait().await.unwrap().success());
 }
 
+#[tokio::test]
+async fn preflight_distinguishes_an_unsupported_package_from_a_missing_login() {
+    let temp = profile(false);
+    let root = temp.path();
+    let cli = root.join("bin/codex");
+    let private = root.join("data/native-engines/codex-v1/codex/auth.json");
+    fs::remove_file(private).unwrap();
+    for (version, code, advice) in [
+        (
+            "0.180.1-private-build",
+            "CODEX_VERSION_UNQUALIFIED",
+            "0.180.0",
+        ),
+        ("0.167.0", "CODEX_LOGIN_REQUIRED", "Sign in"),
+    ] {
+        fs::write(
+            &cli,
+            include_str!("../support/codex_peer.py")
+                .replace("codex-cli 0.167.0", &format!("codex-cli {version}")),
+        )
+        .unwrap();
+        let mut host = open(root).await;
+        let reply = host
+            .send(json!({
+                "op":"preflight","entry":{"deliveryId":"check","messageJson":"{}"}
+            }))
+            .await;
+        assert_eq!(reply["error"]["code"], code, "{reply}");
+        assert!(
+            reply["error"]["message"].as_str().unwrap().contains(advice),
+            "{reply}"
+        );
+        assert!(!reply.to_string().contains("private-build"));
+        assert!(!root.join("bin/events").exists());
+        quit(host).await;
+    }
+}
+
 async fn wait_for_peer(root: &Path, marker: &str) {
     let path = root.join("bin").join(marker);
     timeout(Duration::from_secs(10), async {

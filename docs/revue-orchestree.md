@@ -87,10 +87,12 @@ Placez uniquement les fichiers que les trois fournisseurs peuvent consulter
 dans un espace de travail distinct. Par exemple, depuis le premier terminal,
 exportez les sources Rust du dernier commit dans un répertoire neuf.
 Remplacez le chemin de `data` par celui du profil Codex préparé plus haut.
+Sur Linux ARM64, le profil en lecture seule de Codex 0.171.0 et 0.180.0
+exige que les données et l’espace de travail restent hors de `/tmp`.
 
 ```sh
 data=/chemin/privé/revue
-workspace=$(mktemp -d)
+workspace=$(mktemp -d "$HOME/argentic-revue.XXXXXX")
 git archive HEAD README.md crates/argentic-core/src crates/argentic-runtime/src \
   | tar -xf - -C "$workspace"
 "$host" --serve --stop-on-exit --data "$data" --workspace "$workspace" \

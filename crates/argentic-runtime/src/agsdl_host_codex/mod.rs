@@ -124,6 +124,19 @@ pub(crate) async fn observe_catalogue030(
 ) -> Result<Option<CodexObservation030>> {
     let status = profile::status(manager).await;
     if !status.available {
+        // Do not suggest a login for a workspace that can never be used.
+        if let ("CODEX_LOGIN_REQUIRED", Some(version), Some(root)) = (
+            status.code.as_str(),
+            status.version.as_deref(),
+            scope["root"].as_str(),
+        ) {
+            profile::check_scope(
+                version,
+                manager.root(),
+                std::path::Path::new(root),
+                read_only,
+            )?;
+        }
         return Ok(None);
     }
     let version = status.version.ok_or_else(|| {
@@ -371,9 +384,21 @@ time.sleep(30)
     #[tokio::test]
     #[ignore = "requires a qualified read-only Codex macOS ARM64 package"]
     async fn physical_codex_macos_read_only_without_auth_or_model() {
+        check_read_only_profile(tempfile::tempdir().unwrap()).await;
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[tokio::test]
+    #[ignore = "requires a read-only Codex Linux ARM64 package, /dev/shm and Python 3"]
+    async fn physical_codex_linux_read_only_without_auth_or_model() {
+        // The private profile must be new and outside the denied /tmp tree.
+        check_read_only_profile(tempfile::tempdir_in("/dev/shm").unwrap()).await;
+    }
+
+    #[cfg(all(any(target_os = "macos", target_os = "linux"), target_arch = "aarch64"))]
+    async fn check_read_only_profile(temp: tempfile::TempDir) {
         use std::os::unix::{fs::PermissionsExt, net::UnixListener};
 
-        let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let manager = crate::test_context::context(root.join("config"));
         let workspace = root.join("workspace");
@@ -400,6 +425,10 @@ time.sleep(30)
             0o700
         );
         assert!(profile.app_server_command(&workspace, false, None).is_err());
+        #[cfg(target_os = "linux")]
+        assert!(profile
+            .app_server_command(std::path::Path::new("/tmp/workspace"), true, None)
+            .is_err());
         assert!(profile
             .app_server_command(runtime.path(), true, None)
             .is_err());
@@ -421,6 +450,8 @@ time.sleep(30)
             client.initialize().await?;
             client.preflight(&profile, workspace.to_str().unwrap(), true).await?;
 
+            assert_eq!(client.current_account_digest().await.unwrap_err().code, "CODEX_LOGIN_REQUIRED");
+            #[cfg(target_os = "macos")]
             let probe = r#"set -e
 test "$(/bin/cat "$1")" = synthetic
 if /bin/cat "$2" || /bin/cat "$3" || /usr/bin/touch "$4" ||
@@ -429,7 +460,31 @@ if /bin/cat "$2" || /bin/cat "$3" || /usr/bin/touch "$4" ||
 fi
 printf '%s' confined
 "#;
-            client.request("command/exec", json!({"command":["/bin/sh","-c",probe,"sandbox-probe",input,private,outside,workspace.join("forbidden"),port,socket],
+            #[cfg(target_os = "macos")]
+            let command = json!(["/bin/sh","-c",probe,"sandbox-probe",input,private,outside,workspace.join("forbidden"),port,socket]);
+            #[cfg(target_os = "linux")]
+            let command = json!(["/usr/bin/python3","-I","-B","-c",r#"
+import socket, sys
+from pathlib import Path
+source, private, outside, forbidden, port, local = sys.argv[1:]
+assert Path(source).read_text() == "synthetic"
+for path, mode in [(private, "r"), (outside, "r"), (forbidden, "x")]:
+    try:
+        with open(path, mode):
+            raise RuntimeError("unexpected file access")
+    except OSError:
+        pass
+for family, address in [(socket.AF_INET, ("127.0.0.1", int(port))), (socket.AF_UNIX, local)]:
+    try:
+        with socket.socket(family) as sock:
+            sock.settimeout(1)
+            sock.connect(address)
+            raise RuntimeError("unexpected connection")
+    except OSError:
+        pass
+print("confined", end="")
+"#,input,private,outside,workspace.join("forbidden"),port,socket]);
+            client.request("command/exec", json!({"command":command,
                 "cwd": profile.bootstrap, "permissionProfile":"macro-agsdl","timeoutMs":5000,"outputBytesCap":4096})).await
         }).await;
         process

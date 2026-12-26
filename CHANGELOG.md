@@ -54,8 +54,10 @@
   and `--opencode-config` options select private CLI profiles. Both adapters
   use Argentic's tool permissions and approvals and expose the accepted turn
   through `response`. [Setup and example](crates/argentic-runtime/HOST.md#claude-code-and-opencode)
-- Codex 0.180.0 on macOS ARM64 can run with the read-only profile and a
-  private login. The profile receipt identifies the exact read-only release.
+- Codex 0.180.0 on macOS ARM64 and Linux ARM64 can run with the read-only
+  profile and a private login. The profile receipt identifies the exact
+  read-only release. On Linux, 0.171.0 and 0.180.0 require private data
+  and workspace directories outside `/tmp`.
   [Codex setup](crates/argentic-runtime/HOST.md#build-and-open)
 
 - Argentic policies with `"reviewer": "model"` now also send shell, proxy
