@@ -1,0 +1,115 @@
+# Mesurer la consommation d’un workflow AgSDL
+
+La commande `usage` d’`argentic-host` et la méthode Rust
+`Host::usage(&query).await` lisent les compteurs conservés dans SQLite,
+y compris après redémarrage. La lecture ne lance aucun harnais et ne
+contacte aucun fournisseur. Elle ne modifie ni les budgets ni le verdict.
+
+## Lire le rapport
+
+Réutilisez l’objet `query` d’`inspect` avec le `systemStartId` et la
+`source` du démarrage. La première lecture peut omettre `snapshotId`.
+Les lectures suivantes peuvent réutiliser directement le champ `scope`
+du rapport. Un identifiant d’instantané ou une source qui ne correspond
+pas au démarrage entraîne une erreur `CORRELATION`.
+
+```jsonl
+{"op":"usage","query":{"systemStartId":"run-id","source":{"owner":{"projectId":"project","planId":"plan","branch":"standalone"},"revision":"1","sourceSha256":"empreinte-de-la-source"}}}
+```
+
+Le rapport décrit un seul instantané de la base. La révision du moteur
+figure dans `revision`. Le journal de consommation peut avancer sans
+changement de révision. Après un événement `usage` de `changes` ou de
+`subscribe`, relisez le rapport pour actualiser les compteurs.
+
+| Champ | Périmètre |
+|---|---|
+| `totals` | Toutes les activations d’agents admises, même si les mesures manquent. |
+| `byHarness`, `byAgent`, `byModel` | Trois ventilations du même total. Chaque clé provient du plan capturé au démarrage. |
+| `activations` | Les 100 premières admissions dans l’ordre lexicographique des identifiants d’activation, avec l’agent, le harnais, le modèle, le statut et les mesures. |
+| `detailsTruncated` | Vaut `true` lorsque des admissions supplémentaires contribuent aux totaux. |
+
+La limite des détails correspond à la taille d’une page de projection.
+Les lignes du journal sont lues en flux. Les approbations humaines et les
+travaux encore en file n’ont pas d’admission d’agent. Les demandes de
+résumé, de revue ou de délégation internes à un harnais sont rattachées au
+modèle de l’activation qui les a déclenchées. Le journal ne permet pas
+d’identifier séparément le modèle réel de chaque appel interne.
+
+## Interpréter la couverture
+
+Les compteurs sont des chaînes décimales exactes. Chaque entrée de
+`metrics` donne une `value` et sa `coverage`. Ces trois exemples
+distinguent un zéro déclaré, un sous-total et une mesure inconnue.
+
+```json
+{
+  "cacheReadTokens": {"value": "0", "coverage": "complete"},
+  "inputTokens": {"value": "930", "coverage": "partial"},
+  "costNanoUsd": {"value": null, "coverage": "unknown"}
+}
+```
+
+La couverture s’évalue séparément pour chaque compteur parmi les
+activations auxquelles il s’applique. Ainsi, l’absence d’un prix chez
+Codex rend un coût global partiel si Claude Code a déclaré un montant.
+Les tentatives réseau et le budget propres à Argentic restent évalués sur
+les seules activations Argentic.
+
+Chaque total contient le nombre d’admissions dans `activations` et trois
+décomptes disjoints. Le champ `status` du détail reprend les mêmes états.
+
+| État | Interprétation |
+|---|---|
+| `missing` | Aucune mesure conservée. Cela peut arriver en cours de travail ou sur une ancienne base. |
+| `partial` | Le journal comporte un trou, une fin absente ou des jetons d’entrée ou de sortie manquants. |
+| `inconsistent` | Une ligne est invalide, étrangère à la tentative admise ou contradictoire. Les valeurs utilisables restent signalées comme partielles. |
+| `complete` | Le journal est clos et continu pour les jetons d’entrée et de sortie. Un coût ou un détail facultatif peut encore être inconnu. |
+
+Une erreur d’exécution et une erreur de mesure ont des significations
+distinctes. Consultez `inspect` pour le verdict du workflow.
+
+## Éviter les doubles comptes
+
+Les jetons lus ou écrits en cache (`cacheReadTokens`,
+`cacheCreationTokens`) sont déjà inclus dans `inputTokens`. Les jetons
+de raisonnement (`reasoningTokens`) sont déjà inclus dans `outputTokens`.
+
+| Harnais | Origine des données |
+|---|---|
+| Argentic | Une ligne `argentic.providerUsage` par flux fournisseur. Le bilan `argentic.workUsage` confirme le budget de travail et les tentatives réseau. |
+| Codex | Variations des compteurs cumulés du fil pour le tour courant. Les répétitions sont écartées. Après une lacune, seul le dernier appel attribuable peut être retenu avec une couverture partielle. |
+| Claude Code | Les compteurs et le champ `total_cost_usd` des résultats terminaux reconnus, y compris les tours de correction. |
+| OpenCode | Les compteurs et le champ `cost` de chaque étape terminée et reconnue. |
+
+Pour Argentic, `chargedTokens` indique le débit du budget de travail.
+Ce débit peut comporter une estimation si le fournisseur ne donne pas sa
+consommation. Les compteurs de jetons déclarés restent alors incomplets.
+Le bilan final est utilisé une seule fois après contrôle des appels
+conservés. Un trou peut laisser le bilan exploitable sans permettre de
+reconstituer les appels perdus. En l’absence du bilan, le débit connu des
+appels reste partiel. Les totaux cumulés du workflow tels que
+`runChargedTokens` ne sont jamais additionnés.
+
+Les trois harnais externes conservent une ligne `harness.workUsage` par
+tentative. `costNanoUsd` additionne uniquement les montants déclarés par
+les harnais. Chaque montant en dollars est arrondi au milliardième de
+dollar le plus proche, avec arrondi supérieur à mi-chemin. Par exemple,
+`"1250000"` représente 0,00125 USD. Aucun tarif n’est appliqué par
+Argentic. Ces mesures ne garantissent pas le montant facturé. Le coût
+reste inconnu pour Argentic et Codex.
+
+## Lire les temps et les tentatives
+
+- `samples` compte les flux fournisseur d’Argentic ou les observations
+  traitées par le harnais externe. Ces unités diffèrent selon le harnais.
+- `wireAttempts` compte les tentatives réseau d’Argentic, reprises
+  comprises. `retries` en isole les reprises au sein de chaque flux.
+- `providerLatencyMs` additionne les durées des flux fournisseur d’Argentic.
+- `elapsedMs` additionne les durées mesurées par l’hôte pendant
+  l’exécution des harnais externes.
+
+Des activations et des appels peuvent s’exécuter en parallèle. La somme
+de leurs durées peut dépasser la durée écoulée du workflow.
+Le rapport exclut les messages, les arguments d’outils, les réponses et
+les identifiants externes de tentative ou de conversation.
