@@ -59,6 +59,10 @@ client start essai-1
 client review essai-1
 ```
 
+Si la compilation échoue, le client affiche le premier diagnostic bloquant
+avec son emplacement. La commande `preflight` donne accès au rapport complet,
+qui peut contenir le document et les profils des harnais.
+
 Appuyez sur Entrée sans choisir pour vous détacher. Relancez
 `client review essai-1` et saisissez une des valeurs proposées, puis un
 commentaire. `client watch essai-1` suit l’activité sans répondre et affiche
@@ -114,7 +118,9 @@ client review revue-1
 Pour connaître le choix, lisez la résolution acceptée de la demande humaine.
 Le client décode `flowJson` et affiche
 `state.resolution.answer.answer.choice`. Un arrêt peut laisser
-`resolution.answer` à `null`. Un reçu de dépôt seul ne vaut pas décision.
+`resolution.answer` à `null`. Le bilan distingue une échéance dépassée,
+une décision annulée et un choix accepté. Un reçu de dépôt seul ne vaut
+pas décision.
 
 ## Reprendre l’observation
 
@@ -123,6 +129,19 @@ Ils ne créent jamais d’exécution. `start` réutilise aussi une exécution
 existante pour cette clé. Pour une nouvelle revue, choisissez une clé neuve.
 Le client relit un instantané cohérent par `changes`, attend les changements
 par `subscribe` et renouvelle sa vue après une notification pertinente.
+
+Le client nomme les douze premières étapes actives et regroupe les autres
+par état. Un agent en attente d’admission peut déjà avoir la phase
+`running`. Pour savoir si l’hôte a confié le travail à l’exécuteur, le
+client consulte au plus une page de `usage` par actualisation. Si la
+révision a changé ou si la page tronquée ne contient pas l’agent,
+il indique « admission non vérifiée ». Consultez alors
+[`session.admitted`](harness-sessions.md#examiner-une-activation).
+L’admission ne garantit pas qu’une requête a atteint le fournisseur.
+
+Une interruption individuelle passe de « suspension en cours » à
+« suspendu ». L’opérateur peut alors utiliser `resumeWork`. En cas de
+pause globale, `resumeRun` libère les agents suspendus.
 
 Au-delà de 100 éléments dans la projection ou de 64 demandes humaines, le
 client parcourt les pages suivantes avec `inspect` et `humans`. Avant de vous
@@ -140,7 +159,8 @@ ne reporte jamais votre choix sur une nouvelle demande.
 
 Si l’opérateur a mis le workflow en pause, les décisions ouvertes restent
 accessibles avec `review`. Le client affiche leur échéance en UTC lorsque
-l’horloge est disponible. La pause ne repousse pas cette échéance. La
+l’horloge est disponible. Un délai trop grand pour être affiché laisse
+les choix accessibles. La pause ne repousse pas cette échéance. La
 réponse peut être enregistrée immédiatement. Seule une commande explicite
 [`resumeRun`](../crates/argentic-runtime/HOST.md#commands) permet au
 workflow de poursuivre son chemin. Le client de revue ne l’envoie jamais.
@@ -151,6 +171,13 @@ des pauses croissantes. Si le créneau reste occupé, le client signale que
 le rejeu est indisponible et affiche le verdict enregistré, les décisions
 et la consommation. Relancez `watch` pour vérifier le dossier plus tard.
 Ces tentatives ne renvoient jamais la réponse humaine.
+
+Après une panne pendant un arrêt, le client signale toute incertitude sur
+la fin du travail ou une mise en quarantaine de la récupération. Consultez
+[`inspect` et la procédure de récupération](../crates/argentic-runtime/HOST.md#stop-recovery).
+Si l’opérateur a attesté la fin du travail avec `resolveStop`, le suivi
+s’achève sans verdict AgSDL. Le rejeu du journal ne vérifie pas cette
+attestation. Le client ne l’affiche pas et ne l’envoie jamais.
 
 Le client prend uniquement en charge les choix d’approbation déclarés
 dans le workflow. Pour une question d’agent, une autorisation d’outil

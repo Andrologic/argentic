@@ -2,8 +2,10 @@
 """Client de démonstration pour les workflows d’approbation AgSDL."""
 
 import argparse
+from collections import Counter
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 import json
 import subprocess
 import sys
@@ -46,6 +48,38 @@ def display_message(source):
     return terminal_text(source) if has_number else display(message, indent=2)
 
 
+def brief(text):
+    return text if len(text) <= 240 else text[:239] + "…"
+
+
+def preparation_error(error):
+    """Un refus peut contenir tout le registre et le plan compilé."""
+    message = error.get("message", "")
+    diagnostic = error
+    if message.lstrip().startswith("{"):
+        try:
+            report = json.loads(message, parse_int=str)
+        except ValueError:
+            report = {}
+        findings = (
+            item for section in ("static", "runtime")
+            for item in report.get(section, {}).get("diagnostics", [])
+            if item.get("severity", "error") == "error"
+        )
+        diagnostic = next(findings, {})
+        message = diagnostic.get("message", "Consultez le rapport de preflight.")
+    else:
+        # Pour les projets, le diagnostic localisé précède le rapport.
+        message = message.partition(". Compile report: ")[0]
+
+    location = diagnostic.get("pointer") or diagnostic.get("path") or error.get("pointer") or ""
+    return "Préparation refusée. " + display({
+        "code": brief(diagnostic.get("code", error["code"])),
+        "pointer": brief(location),
+        "message": brief(message),
+    })
+
+
 @contextmanager
 def connection(args):
     command = [args.host, "--connect", "--data", args.data]
@@ -63,6 +97,8 @@ def connection(args):
             reply = read()
             if "result" not in reply:
                 error = reply.get("error", {})
+                if op in ("preflight", "start") and error.get("code") == "UNSUPPORTED":
+                    raise RuntimeError(preparation_error(error))
                 if op == "verify" and error.get("code") == "REPLAY_BUSY":
                     raise ReplayBusy(display(reply))
                 if (op in ("inspect", "humans") and "continuation" in fields
@@ -118,8 +154,17 @@ def show_expiry(flow):
     if clock.get("kind") == "available":
         value = clock["value"]
         if value.get("timeoutMs") is not None:
-            end = int(value["openedAtMs"]) + int(value["timeoutMs"])
-            print("Échéance de la décision", deadline(end), flush=True)
+            # AgSDL conserve l’écriture exacte du nombre, par exemple 60e3.
+            # Borner avant int() pour ne jamais développer un exposant géant.
+            expiry = "hors plage d’affichage"
+            try:
+                delay = Decimal(value["timeoutMs"])
+                if (delay.is_finite() and 0 <= delay < 2**64
+                        and delay == delay.to_integral_value()):
+                    expiry = deadline(int(value["openedAtMs"]) + int(delay))
+            except InvalidOperation:
+                pass
+            print("Échéance de la décision", expiry, flush=True)
 
 
 def decision(request):
@@ -192,6 +237,18 @@ def read_snapshot(call, query, page=None):
         delay = min(delay * 2, 0.25)
 
 
+def decision_outcome(state):
+    if state["kind"] == "expired":
+        return "échéance dépassée"
+    if state["kind"] == "cancelled":
+        return "décision annulée"
+    resolution = state.get("resolution") or {}
+    answer = (resolution.get("answer") or {}).get("answer") or {}
+    if resolution.get("accepted") and "choice" in answer:
+        return display(answer["choice"])
+    return "sans décision"
+
+
 def finish(call, query, page):
     # Plusieurs observateurs peuvent atteindre le verdict au même instant.
     # Réessayer uniquement la lecture, jamais le dépôt d’une décision.
@@ -213,15 +270,17 @@ def finish(call, query, page):
         pending -= 1
         page = call("subscribe", query=query, after=page["cursor"], waitMs=500)
     page = read_snapshot(call, query)
-    print("Verdict du workflow", display(page["snapshot"]["projection"]["verdict"]))
+    view = page["snapshot"]["projection"]
+    attested = view.get("stopResolution") is not None
+    if attested:
+        print("Arrêt attesté par un opérateur, sans verdict AgSDL.")
+    else:
+        print("Verdict du workflow", display(view["verdict"]))
     for request in page["snapshot"]["humans"]["requests"]:
         flow = json.loads(request["flowJson"] or "{}")
         if flow.get("content", {}).get("kind") == "flowChoice":
-            resolution = flow["state"].get("resolution") or {}
-            answer = (resolution.get("answer") or {}).get("answer") or {}
-            choice = answer.get("choice") if resolution.get("accepted") else None
-            print(display(flow["content"]["title"]), "→", display(choice))
-    print("Rejeu", display(status))
+            print(display(flow["content"]["title"]), "→", decision_outcome(flow["state"]))
+    print("Rejeu du journal (hors attestation)" if attested else "Rejeu", display(status))
     totals = call("usage", query=query)["totals"]
     metrics = totals.pop("metrics")
     print("Activité", display(totals))
@@ -229,15 +288,65 @@ def finish(call, query, page):
         print(name, display(metrics[name]))
 
 
+def active_steps(call, query, view):
+    """La phase running peut précéder l’admission ou masquer une suspension."""
+    active = []
+    others = Counter()
+    holds = view.get("operatorWorks", {})
+    admitted = None
+    for item in view["items"]:
+        if item["kind"] != "activation" or item["value"]["phase"] == "done":
+            continue
+        work = item["value"]
+        phase = work["phase"]
+        hold = holds.get(work.get("id"), {}).get("kind")
+        if hold == "holding":
+            phase = "suspension en cours"
+        elif hold == "held":
+            phase = "suspendu"
+            if not view.get("paused") and not view["stopping"]:
+                phase += ", reprise par resumeWork"
+        elif phase == "running" and work.get("agent") and work.get("physical"):
+            # Une seule page inclut les admissions même sans mesure de jetons.
+            # Une page tronquée ou plus récente ne prouve pas une absence.
+            if admitted is None:
+                report = call("usage", query=query)
+                current = report["revision"] == view["revision"]
+                rows = report["activations"] if current else []
+                admitted = {row["activationId"] for row in rows}
+                complete = current and not report["detailsTruncated"]
+            if work["id"] in admitted:
+                phase = "admis"
+            else:
+                phase = "en attente d’admission" if complete else "admission non vérifiée"
+        if len(active) >= 12:
+            others[phase] += 1
+            continue
+        label = brief("/".join(work["step"] or []) or work.get("agent") or "entrée")
+        if "waitDeadlineMs" in work:
+            label += " → " + deadline(int(work["waitDeadlineMs"]))
+        active.append(label + " (" + phase + ")")
+    active.extend(f"+{count} ({phase})" for phase, count in sorted(others.items()))
+    return active
+
+
 def observe(call, query, interactive, seen):
     page = None
     previous = None
     was_paused = False
+    warned = set()
     while True:
         page = read_snapshot(call, query, page)
         snapshot = page["snapshot"]
         view, humans = snapshot["projection"], snapshot["humans"]
-        if view["verdict"] is not None:
+        for flag, message in (
+            ("stopRecoveryQuarantined", "Récupération de l’arrêt en quarantaine."),
+            ("terminationUncertain", "Fin physique du travail non confirmée par l’hôte."),
+        ):
+            if view.get(flag) and flag not in warned:
+                print(message, flush=True)
+                warned.add(flag)
+        if view["verdict"] is not None or view.get("stopResolution") is not None:
             finish(call, query, page)
             return None
         paused = bool(view.get("paused"))
@@ -248,15 +357,7 @@ def observe(call, query, interactive, seen):
             else:
                 print("Exécution reprise.", flush=True)
             was_paused = paused
-        active = []
-        for item in view["items"]:
-            if item["kind"] == "activation":
-                work = item["value"]
-                if work["phase"] != "done":
-                    label = "/".join(work["step"] or []) or work["agent"] or "entrée"
-                    if "waitDeadlineMs" in work:
-                        label += " → " + deadline(int(work["waitDeadlineMs"]))
-                    active.append(label + " (" + work["phase"] + ")")
+        active = active_steps(call, query, view)
         if active != previous:
             print("Étapes actives", display(active), flush=True)
             previous = active
