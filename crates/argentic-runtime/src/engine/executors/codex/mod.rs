@@ -25,6 +25,8 @@ mod turn;
 
 #[cfg(test)]
 pub(in crate::engine) mod protocol_tests;
+#[cfg(test)]
+pub(crate) use protocol_tests::completed_work_fixture;
 
 pub(crate) use crate::agsdl_host_agent_mcp030 as mcp;
 

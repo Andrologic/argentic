@@ -415,10 +415,15 @@ impl CodexExecutor030 {
             let current = format!("For this work, follow these developer instructions and result requirements. Result requirements from earlier works are no longer current.\n\n{instructions}");
             client.request("thread/inject_items", json!({"threadId":thread,"items":[{"type":"message","role":"developer","content":[{"type":"input_text","text":current}]}]})).await?;
         }
-        self.threads
-            .lock()
-            .await
-            .insert(key.clone(), thread.clone());
+        // A fresh instance must not inherit another instance's provider
+        // history. Check and bind under one lock, including concurrent starts.
+        let mut threads = self.threads.lock().await;
+        if threads.get(key) != previous.as_ref()
+            || (previous.is_none() && threads.values().any(|bound| bound == &thread))
+        {
+            return Err(missing("thread"));
+        }
+        threads.insert(key.clone(), thread.clone());
         Ok(thread)
     }
 }
