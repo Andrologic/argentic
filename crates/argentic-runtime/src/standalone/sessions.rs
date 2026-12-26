@@ -89,6 +89,10 @@ pub struct ActivationSession {
     pub physical: bool,
     /// Provider-independent failure category when a work failure was joined.
     pub failure_code: Option<String>,
+    /// Optional closed diagnostic reported by the executor. Independent of
+    /// the work failure code and never used to replay or authorize a result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executor_failure_code: Option<String>,
     /// Terminal run verdict, including an interruption recorded on reopen.
     pub run_verdict: Option<String>,
     /// Operator hold state for the activation, when present.
@@ -200,6 +204,27 @@ impl VerifiedActivation {
                 .map(str::to_owned)
                 .ok_or_else(incomplete)
         };
+        let failure_code = match &activation.result {
+            Some(WorkResultRecord030::Failed { error }) => Some(error.code.clone()),
+            _ => None,
+        };
+        let executor_failure_code = if failure_code.is_some() {
+            let code: Option<String> = sqlx::query_scalar(
+                "SELECT code FROM engine_executor_failures
+                 WHERE system_id=? AND invocation_id=? AND activation_id=?
+                   AND length(CAST(code AS BLOB)) <= 96",
+            )
+            .bind(system)
+            .bind(&state.identity.flow_invocation_id)
+            .bind(&activation.id)
+            .fetch_optional(&mut *db)
+            .await?;
+            code.as_deref()
+                .and_then(crate::engine::diagnostics::retained_code)
+                .map(str::to_owned)
+        } else {
+            None
+        };
         Ok(ActivationSession {
             system_start_id: system.clone(),
             activation_id: activation.id.clone(),
@@ -219,10 +244,8 @@ impl VerifiedActivation {
             steered_into,
             phase: activation.phase.clone(),
             physical: activation.physical,
-            failure_code: match &activation.result {
-                Some(WorkResultRecord030::Failed { error }) => Some(error.code.clone()),
-                _ => None,
-            },
+            failure_code,
+            executor_failure_code,
             run_verdict: if interrupted {
                 Some("interrupted".into())
             } else {

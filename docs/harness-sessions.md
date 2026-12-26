@@ -47,8 +47,10 @@ nouveau départ.
 
 ## Examiner une activation
 
-Utilisez le `systemStartId` du reçu de démarrage et un `activationId` de la
-projection. Chaque ligne représente une commande JSON indépendante.
+Utilisez le `systemStartId` du reçu de démarrage. Dans la liste `items`
+d’`inspect`, choisissez une entrée de type `activation` dont `value.agent`
+est renseigné. Utilisez `value.id` comme `activationId`. Chaque ligne
+représente une commande JSON indépendante.
 
 ```jsonl
 {"op":"capabilities"}
@@ -69,6 +71,15 @@ profil. Réouvrir la base avec une autre installation ne remplace jamais
 cette observation. La lecture vérifie la source, l’espace de travail, la
 politique approuvée et l’historique de l’exécution dans un instantané
 SQLite. Elle n’ouvre aucune session de fournisseur.
+
+Après un échec, `failureCode` contient le code du protocole AgSDL.
+L’hôte autonome peut aussi renvoyer `executorFailureCode` pour préciser la
+cause. Par exemple, `AGENT_FAILED` peut s’accompagner de `CLI_HARNESS_FAILED`.
+Un événement `diagnostic` portant l’identifiant d’activation signale
+l’enregistrement de cette catégorie. Relisez la session après la fin du
+travail. Le champ reste absent si l’hôte ne dispose pas de la mesure.
+Le journal conserve une valeur issue d’une liste fermée. Il ne contient
+ni texte d’erreur brut ni identifiant de session du fournisseur.
 
 ## Récupérer la réponse acceptée
 

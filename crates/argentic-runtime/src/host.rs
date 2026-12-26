@@ -276,6 +276,8 @@ pub struct HostContext {
     pub(crate) agent_admission: crate::engine::runtime::admission::AgentAdmission,
     argentic_publication_reports: Option<tokio::sync::mpsc::Sender<ArgenticPublicationReport>>,
     pub(crate) argentic_session_checkpoints: bool,
+    // Only the standalone migration ledger installs the operator diagnostics.
+    pub(crate) retain_executor_failures: bool,
 }
 impl HostContext {
     pub(crate) const DEFAULT_REMOTE_MCP_TOOL_BUDGET_MS: NonZeroU64 =
@@ -306,6 +308,7 @@ impl HostContext {
             agent_admission: Default::default(),
             argentic_publication_reports: None,
             argentic_session_checkpoints: false,
+            retain_executor_failures: false,
         }
     }
     /// Store Linux command Call reap witnesses in a host-owned private data root.

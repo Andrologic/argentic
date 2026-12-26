@@ -1627,10 +1627,20 @@ checkpoint eligibility. It does not expose a credential or a remote session
 handle. Older captures can have a null profile. See the
 [session contract](../../docs/harness-sessions.md).
 
+For `session` and `response`, choose an `inspect` item with
+`kind: "activation"` and a non-null `value.agent`. Use `value.id` as
+`ACTIVATION`. Approvals, joins, waits and compositions have no agent session.
+The session reports the AgSDL work failure as `failureCode`. A standalone
+host can also retain an optional `executorFailureCode`, for example
+`CLI_HARNESS_FAILED`. A `diagnostic` notification with an activation ID
+signals that the code has been recorded. Read the session after the work
+has settled. The host limits this extra write to 100 ms. Missing diagnostics
+leave the work result and replay unchanged. The fixed categories on the
+server's stderr can help trace failures at earlier execution stages.
+
 `response` returns the accepted reply of an Argentic, Codex, Claude Code
-or OpenCode activation without its progress messages. Take `ACTIVATION` from the `id` of
-an `activation` item in `inspect`, whose `workText` joins every visible message
-of the work.
+or OpenCode activation without its progress messages. The `workText` field
+in `inspect` joins every visible message of the work.
 
 ```json
 {"result":{"response":{"finishedBy":"turnEnded","results":{},"text":"coast-37"}}}
@@ -2389,7 +2399,7 @@ before opening it with a new binary. Opening `post-042` validates the complete
 DDL of the baseline and any previously installed optional groups. The host
 records recognized groups without rebuilding their data, installs missing
 groups in migration order, and backfills human request counts from retained
-requests. The DDL, the `standalone-019` revision and the records in
+requests. The DDL, the `standalone-020` revision and the records in
 `argentic_schema_migrations` commit together. Each record contains a migration
 ID, a UTC timestamp and a SHA-256 checksum of that migration's SQL. Opening a
 versioned file checks both the complete DDL and every ledger row before recovery.
@@ -2411,15 +2421,17 @@ retained journal formats.
 Revision `standalone-018` adds a rolling observation index. Revision
 `standalone-019` also tracks human clock decisions, including withdrawal
 of an answer reserved for delivery, and the opening of private MCP prompts.
-It refreshes observers of existing requests during the upgrade. Close the host
-and back up the entire data directory. Restore a backup if the target
+It refreshes observers of existing requests during the upgrade. Revision
+`standalone-020` stores an executor failure category when available.
+Close the host and back up the entire data directory. Restore a backup if the target
 version cannot read the retained runs, including their document editions.
-For compatible runs the following transaction discards only the observation
-index. Clients will need fresh snapshots. Run it before either of the
-older downgrade procedures below.
+For compatible runs the following transaction discards the observation
+index and executor diagnostics. Clients will need fresh snapshots.
+Run it before either of the older downgrade procedures below.
 
 ```sql
 BEGIN IMMEDIATE;
+DROP TABLE IF EXISTS engine_executor_failures;
 DROP TRIGGER IF EXISTS engine_change_private_call_open;
 DROP TRIGGER IF EXISTS engine_change_human_clock;
 DROP TRIGGER engine_change_start;
@@ -2440,7 +2452,7 @@ DROP TRIGGER engine_change_quarantine;
 DROP TRIGGER engine_change_stop_resolution;
 DROP VIEW engine_run_change_input;
 DROP TABLE engine_run_changes;
-DELETE FROM argentic_schema_migrations WHERE id IN ('018-run-changes', '019-observation-coverage');
+DELETE FROM argentic_schema_migrations WHERE id IN ('018-run-changes', '019-observation-coverage', '020-executor-failures');
 UPDATE argentic_schema_revision SET revision='standalone-017';
 COMMIT;
 ```

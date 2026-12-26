@@ -336,6 +336,7 @@ pub(crate) async fn start_agent_work030(
     let operator_parked = parked.clone();
     let operator_host = host.clone();
     let operator_pool = pool.clone();
+    let diagnostic_pool = config.retain_executor_failures.then(|| pool.clone());
     #[cfg(test)]
     let test_host = host.clone();
     let mut started = None;
@@ -424,6 +425,9 @@ pub(crate) async fn start_agent_work030(
                                 &CancellationToken::new(),
                             )
                             .await;
+                        if let Some(pool) = &diagnostic_pool {
+                            diagnostics::record_executor_failure(pool, &events.attempt, error).await;
+                        }
                         if let Err(error) = diagnostics::at(&events.attempt, Stage::ExecutorStop, failure) {
                             #[cfg(test)]
                             test_host.flow030().operator_test_yield("work.failure.rejected").await;

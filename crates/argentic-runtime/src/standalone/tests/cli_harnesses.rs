@@ -660,10 +660,34 @@ async fn submitted_cli_results_need_correlated_success_and_screened_output() {
             .unwrap()
             .with_cli(kind, peer(&f, kind))
             .unwrap();
+        if task == "Wrong session" {
+            sqlx::query(
+                "CREATE TRIGGER reject_diagnostic BEFORE INSERT ON engine_executor_failures
+                 BEGIN SELECT RAISE(ABORT,'diagnostic not available'); END",
+            )
+            .execute(&host.pool)
+            .await
+            .unwrap();
+        }
         let run = start_cli(&host, &[kind]).await;
         let state = finish(&host, &run).await;
         assert_eq!(state["verdict"], "failed", "{state}");
         assert!(!state.to_string().contains("argentic-runtime"));
+        if task == "Wrong session" {
+            let session = host
+                .session(
+                    &run.receipt.identity.system_start_id,
+                    state["activations"][0]["id"].as_str().unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(session.failure_code.as_deref(), Some("AGENT_FAILED"));
+            assert!(session.executor_failure_code.is_none());
+            sqlx::query("DROP TRIGGER reject_diagnostic")
+                .execute(&host.pool)
+                .await
+                .unwrap();
+        }
         if matches!(task, "Turn limit" | "Late failure") {
             let report = host
                 .usage(&api::RuntimeProjectionQuery030 {
@@ -694,6 +718,35 @@ async fn submitted_cli_results_need_correlated_success_and_screened_output() {
             .iter()
             .any(|receipt| receipt.contains("verified")));
         close(&host).await;
+        if task == "Late failure" {
+            // Stderr and the CLI processes are gone. Only a fixed category
+            // should survive, separately from the work's terminal outcome.
+            let reopened = f.open().await.unwrap();
+            let system = &run.receipt.identity.system_start_id;
+            let activation = state["activations"][0]["id"].as_str().unwrap();
+            let session = reopened.session(system, activation).await.unwrap();
+            assert_eq!(session.failure_code.as_deref(), Some("AGENT_FAILED"));
+            assert_eq!(
+                session.executor_failure_code.as_deref(),
+                Some("CLI_HARNESS_FAILED")
+            );
+            let changes: Vec<String> = sqlx::query_scalar(
+                "SELECT activation_id FROM engine_run_changes WHERE system_id=? AND kind='diagnostic'",
+            )
+            .bind(system)
+            .fetch_all(&reopened.pool)
+            .await
+            .unwrap();
+            assert_eq!(changes, [activation]);
+            sqlx::query("UPDATE engine_executor_failures SET code='SYNTHETIC_PRIVATE'")
+                .execute(&reopened.pool)
+                .await
+                .unwrap();
+            let unknown = reopened.session(system, activation).await.unwrap();
+            assert!(unknown.executor_failure_code.is_none());
+            assert_eq!(unknown.failure_code, session.failure_code);
+            close(&reopened).await;
+        }
     }
 }
 

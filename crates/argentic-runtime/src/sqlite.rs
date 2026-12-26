@@ -12,7 +12,7 @@ pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Initial engine-only schema equivalent to Macro after its migration 042.
 /// Macro keeps its migration ledger and must not replay this initializer.
 pub const INITIAL_SCHEMA: &str = include_str!("../assets/schema/post042.sql");
-pub const SCHEMA_REVISION: &str = "standalone-019";
+pub const SCHEMA_REVISION: &str = "standalone-020";
 const LEGACY_REVISION: &str = "post-042";
 const REVISION_SCHEMA: &str =
     "CREATE TABLE argentic_schema_revision (revision TEXT PRIMARY KEY NOT NULL)";
@@ -212,6 +212,10 @@ const MIGRATIONS: &[Migration] = &[
     Migration::new(
         "019-observation-coverage",
         include_str!("../assets/schema/observation_coverage.sql"),
+    ),
+    Migration::new(
+        "020-executor-failures",
+        include_str!("../assets/schema/executor_failures.sql"),
     ),
 ];
 
@@ -803,6 +807,10 @@ mod tests {
             "019-observation-coverage",
             "ec76c836248c14d7cb510043a4e1efbf79e471976b78636de86623c95e1744d7",
         ),
+        (
+            "020-executor-failures",
+            "ecc3d0bb0304b2ee22cdc1d86704ae55a2550e8a6db0be0f64e4944039324fb6",
+        ),
     ];
 
     #[test]
@@ -1135,6 +1143,7 @@ mod tests {
                 "017-private-mcp",
                 "018-run-changes",
                 "019-observation-coverage",
+                "020-executor-failures",
             ]
         );
         drop(connection);

@@ -72,6 +72,13 @@
             "null"
           ]
         },
+        "executorFailureCode": {
+          "description": "Optional closed diagnostic reported by the executor. Independent of the work failure code and never used to replay or authorize a result.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "failureCode": {
           "description": "Provider-independent failure category when a work failure was joined.",
           "type": [

@@ -24,7 +24,8 @@
 - Standalone hosts retain up to 4,096 committed changes per run. Rust
   clients can bootstrap both the run and its human requests in one read,
   then reconnect using a durable cursor. Back up the private directory
-  before upgrading to `standalone-019`.
+  before upgrading to `standalone-020`. Failed agent sessions can expose
+  an optional `executorFailureCode` alongside the AgSDL work failure code.
   [Observation](crates/argentic-runtime/HOST.md#following-a-run) and
   [rollback](crates/argentic-runtime/HOST.md#roll-back-to-standalone-017)
 - Workflows can mix Claude Code and OpenCode with Codex and Argentic on the
