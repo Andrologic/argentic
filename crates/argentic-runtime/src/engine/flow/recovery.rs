@@ -298,6 +298,11 @@ async fn restartable_effects(
     epoch: &str,
     now: u64,
 ) -> Result<Option<BTreeMap<String, String>>> {
+    // Replaying older graphless plans intentionally preserves their original
+    // Stop rule. Never adopt an idle one that this host cannot retire.
+    if plan.entry.is_none() && !state.entered && !plan.can_stop_before_delivery() {
+        return Ok(None);
+    }
     let id = &state.identity;
     let rows = sqlx::query(
             "SELECT e.effect_id,e.effect_json,e.status,e.owner_epoch,e.settlement_json,

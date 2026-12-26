@@ -83,6 +83,9 @@ async fn mark_interrupted_except_tx(
     adopted_generation: Option<&str>,
 ) -> Result<()> {
     crate::engine::mcp_private::interrupt_cards(db, generation, system, adopted_generation).await?;
+    // A legacy Stop before the first graphless delivery emitted no RunEnded.
+    // There is nothing to recover if no activation or effect ever existed.
+    // Fence that run as interrupted without changing the historical receipt.
     let interrupted = sqlx::query_scalar::<_, String>(
         "INSERT OR IGNORE INTO engine_flow030_interruptions(system_id)
          SELECT o.system_id FROM engine_flow030_owners o
@@ -92,6 +95,11 @@ async fn mark_interrupted_except_tx(
          AND json_extract(r.state_json,'$.verdict') IS NULL
          AND NOT (json_extract(r.plan_json,'$.versions.contract') IN (SELECT value FROM json_each(?))
              AND json_extract(r.state_json,'$.stopping')
+             AND NOT (json_type(r.plan_json,'$.entry') IS 'null'
+                 AND json_extract(r.state_json,'$.entered') IS 0
+                 AND json_array_length(r.state_json,'$.activations') IS 0
+                 AND NOT EXISTS(SELECT 1 FROM engine_flow030_outbox e
+                     WHERE e.system_id=r.system_id AND e.invocation_id=r.invocation_id))
              AND EXISTS(SELECT 1 FROM engine_flow030_system_stop_requests s
                  WHERE s.system_id=r.system_id AND s.invocation_id=r.invocation_id AND s.event_id IS NOT NULL))
          RETURNING system_id"

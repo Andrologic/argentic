@@ -15,8 +15,15 @@ pub use types::*;
 // The captured plan selects the reducer rule during execution and replay.
 pub(crate) const SHARED_STOP_RUNTIME: &str = "macro-agsdl-runtime/030.1";
 pub(crate) const ENTRY_CONTENT_RUNTIME: &str = "macro-agsdl-runtime/030.2";
+pub(crate) const GRAPHLESS_STOP_RUNTIME: &str = "macro-agsdl-runtime/030.3";
 
 impl FlowPlan030 {
+    /// Older graphless plans could not complete a Stop before their first
+    /// delivery. A host must check this before adopting such an idle run.
+    pub fn can_stop_before_delivery(&self) -> bool {
+        self.entry.is_none() && self.versions.runtime == GRAPHLESS_STOP_RUNTIME
+    }
+
     fn supports_shared_stop(&self) -> bool {
         matches!(
             self.versions.runtime.as_str(),
@@ -2861,7 +2868,11 @@ impl Engine<'_> {
             .any(|a| a.physical || a.phase != "done")
             || self.state.groups.iter().any(|g| !g.released)
             || self.state.paths.iter().any(|p| p.phase == "pending");
-        if self.state.entered && !busy && self.state.verdict.is_none() {
+        // A graphless Start has no Enter event. Until the first delivery it
+        // must stay open for messages but still end on an explicit Stop.
+        // Older captures recorded that Stop without emitting RunEnded.
+        let empty_stop = self.state.stopping && self.plan.can_stop_before_delivery();
+        if (self.state.entered || empty_stop) && !busy && self.state.verdict.is_none() {
             let verdict = if self.state.stopping {
                 "cancelled"
             } else if self.state.unhandled_failure {
@@ -2969,6 +2980,37 @@ mod tests {
             (err.code.as_str(), err.pointer.as_str()),
             ("INPUT_LIMIT", "/entry/messageJson")
         );
+    }
+
+    #[test]
+    fn stopping_before_the_first_delivery_uses_the_captured_runtime_rule() {
+        let mut plan = plan();
+        let state = FlowState030::new(identity());
+        let stop = FlowEvent030 {
+            identity: state.identity.clone(),
+            event_id: "stop-idle".into(),
+            expected_revision: state.revision.clone(),
+            kind: FlowEventKind030::Stop,
+        };
+        for version in [
+            crate::compile::plan::RUNTIME,
+            SHARED_STOP_RUNTIME,
+            ENTRY_CONTENT_RUNTIME,
+        ] {
+            plan.versions.runtime = version.into();
+            let old = reduce(&plan, &state, &stop).unwrap();
+            assert!(old.state.stopping && old.state.verdict.is_none());
+            assert!(old.effects.is_empty() && old.receipt.effect_ids.is_empty());
+        }
+        plan.versions.runtime = GRAPHLESS_STOP_RUNTIME.into();
+        let stopped = reduce(&plan, &state, &stop).unwrap();
+        assert_eq!(stopped.state.verdict.as_deref(), Some("cancelled"));
+        assert!(!stopped.state.entered && stopped.state.activations.is_empty());
+        assert!(matches!(stopped.effects.as_slice(), [effect] if
+            matches!(&effect.kind, FlowEffectKind030::RunEnded { verdict } if verdict == "cancelled")));
+        let retry = reduce(&plan, &stopped.state, &stop).unwrap();
+        assert_eq!(retry.receipt, stopped.receipt);
+        assert!(retry.effects.is_empty());
     }
 
     #[test]

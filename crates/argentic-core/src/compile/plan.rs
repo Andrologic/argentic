@@ -476,15 +476,15 @@ pub(crate) fn finish(
             ("compiler", s(COMPILER)),
             (
                 "runtime",
-                s(
-                    if contract == crate::AGSDL_070 && document.contains_key("content") {
-                        crate::flow::ENTRY_CONTENT_RUNTIME
-                    } else if graph.has_shared_stop() {
-                        crate::argentic_core::flow::SHARED_STOP_RUNTIME
-                    } else {
-                        RUNTIME
-                    },
-                ),
+                s(if matches!(graph.entry, Value::Null) {
+                    crate::flow::GRAPHLESS_STOP_RUNTIME
+                } else if contract == crate::AGSDL_070 && document.contains_key("content") {
+                    crate::flow::ENTRY_CONTENT_RUNTIME
+                } else if graph.has_shared_stop() {
+                    crate::argentic_core::flow::SHARED_STOP_RUNTIME
+                } else {
+                    RUNTIME
+                }),
             ),
             ("registry", registry.get("version").clone()),
             ("profile", s(PROFILE)),

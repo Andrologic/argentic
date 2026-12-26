@@ -107,6 +107,72 @@ async fn operator_client(root: &Path, args: &[&str], input: &str, success: bool)
     String::from_utf8(out.stdout).unwrap()
 }
 
+fn graphless(provider: &mock_chat::Server) -> tempfile::TempDir {
+    let temp = agent_fixture(provider, 12);
+    let mut doc = mock_chat::document();
+    doc["contract"] = json!("agsdl-0.7.0");
+    doc.as_object_mut().unwrap().remove("flow");
+    std::fs::write(temp.path().join("source.json"), doc.to_string()).unwrap();
+    temp
+}
+
+#[tokio::test]
+async fn stop_and_server_exit_retire_graphless_runs_before_the_first_message() {
+    let provider = mock_chat::Server::start().await;
+    let temp = graphless(&provider);
+    let root = temp.path();
+    let mut host = listen(root).await;
+    let mut peer = attach(root).await;
+    let mut scopes = vec![];
+    for request in ["idle", "paused"] {
+        let run = peer.result(json!({"op":"start","requestId":request})).await;
+        let identity = &run["receipt"]["identity"];
+        let system = &identity["systemStartId"];
+        let scope = json!({"systemStartId":system,"source":run["source"],"snapshotId":identity["snapshotId"]});
+        if request == "idle" {
+            let stop = json!({"op":"stop","requestId":"stop-idle","systemStartId":system});
+            let receipt = peer.result(stop.clone()).await;
+            assert_eq!(peer.result(stop).await, receipt);
+            assert_eq!(verdict(&mut peer, &scope, identity).await, "cancelled");
+        } else {
+            peer.result(json!({"op":"controlRun","input":{"scope":scope,
+                "requestId":"hold","action":{"kind":"pauseRun"}}}))
+                .await;
+            assert_eq!(
+                peer.result(json!({"op":"activeRuns"})).await,
+                json!({"systemStartIds":[system]})
+            );
+        }
+        // An operator Stop is cancelled. Server retirement records a host
+        // interruption in addition to the underlying reducer's Stop.
+        scopes.push((
+            scope,
+            if request == "idle" {
+                "cancelled"
+            } else {
+                "interrupted"
+            },
+        ));
+    }
+    // SAFETY: this is our own unreaped server process and a valid signal.
+    assert_eq!(
+        unsafe { libc::kill(host.id().unwrap() as libc::pid_t, libc::SIGTERM) },
+        0
+    );
+    clean_exit(&mut host).await;
+    let mut reopened = Process::open(root, POLICY, true).await;
+    for (scope, expected) in scopes {
+        let page = reopened.result(json!({"op":"inspect","query":scope})).await;
+        assert_eq!(page["verdict"], expected, "{page}");
+        assert_eq!(page["items"], json!([]));
+        let report = reopened.result(json!({"op":"verify","query":scope})).await;
+        assert_eq!(report["status"], "consistent", "{report}");
+    }
+    reopened.result(json!({"op":"quit","approved":[]})).await;
+    clean_exit(&mut reopened.child).await;
+    assert!(!provider.has_pending_request());
+}
+
 #[tokio::test]
 async fn example_operator_reads_a_completed_agent_without_relaunching_it() {
     let mut provider = mock_chat::Server::start().await;

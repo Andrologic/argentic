@@ -1894,6 +1894,18 @@ contains no tool parameters or remote credentials.
 
 ## AgSDL 0.4.0 delivery and cancellation
 
+A graphless Start has no entry. It can wait for the first `deliver` while
+occupying a run slot. Stop can cancel it before any message arrives, even
+while paused. A server shutdown reports unfinished runs as interrupted.
+After delivery, the run ends when its remaining work finishes.
+
+New graphless plans record `macro-agsdl-runtime/030.3` so replay can
+distinguish the old Stop rule. Previous versions could leave a Stop
+pending forever before the first delivery. Startup fences those empty
+runs as interrupted and preserves the original journal. This also applies
+to older idle runs with no Stop, which the new host cannot safely adopt.
+Use a new Start key to open a new run.
+
 An accepted steer remains pending until the adapter proves receipt by the
 target work. A confirmed message is reported as delivered. Definite
 non-receipt after the target becomes unavailable returns the message to the

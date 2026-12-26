@@ -15,6 +15,10 @@
   changes, identifies the branch before a decision and shows withdrawn
   requests. It supports explicit pause, resume and Stop operations. Operators
   can list sessions, read accepted responses and inspect usage from the terminal.
+- A graphless run can be stopped before its first message, including during
+  a pause or host shutdown. The host can still replay earlier graphless
+  plans and retires their idle, never-started runs as interrupted.
+  [Compatibility](crates/argentic-runtime/HOST.md#agsdl-040-delivery-and-cancellation)
 
 - Native Argentic confirms operator holds at safe boundaries. Plan reviews
   remain visible while paused. HTTP retries recheck pending steering and
