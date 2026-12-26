@@ -76,7 +76,7 @@ admises vont de 1 à 4 294 967 295 millisecondes.
 
 | Harnais | Signal retenu pour le travail en cours |
 |---|---|
-| Argentic | Le transport HTTP du modèle principal entre en attente avant de réessayer. Les ajustements d’options incompatibles et le modèle de revue séparé sont exclus. |
+| Argentic | Le transport HTTP du modèle principal entre en attente avant de réessayer. Cela inclut les délégations et les revues qui utilisent ce même modèle. Les ajustements d’options incompatibles et les tentatives d’un autre modèle de revue sont exclus. |
 | Codex | Une erreur du fil et du tour actifs porte `willRetry: true`. |
 | Claude Code | La session initialisée signale une nouvelle tentative par `system/api_retry`. |
 | OpenCode | La session et l’étape actives correspondent à l’événement `retry`. |

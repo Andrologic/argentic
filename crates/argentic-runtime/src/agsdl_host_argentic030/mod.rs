@@ -650,17 +650,23 @@ impl Executor {
         let model: ModelName = agent_model_name
             .parse()
             .map_err(|_| config::invalid_model("model"))?;
-        // Keep backoff local to this work's frozen main model. Other work
-        // (including an override for the reviewer) shares only the pool.
         let operator = (self.supports_operator_hold()
             && argentic_core::uses_040_flow(&work.capture.versions.contract))
         .then_some(&work.operator);
-        let mut http = operator::gated(self.http.clone(), operator, false);
-        if events.retry.enabled() {
-            let retry = events.retry.clone();
-            http = http.with_retry_observer(move || retry.report());
-        }
-        let (provider, api_key) = self.config.provider(&model, http)?;
+        // A review can use the same frozen model as the agent. Its gate
+        // handles holds differently, but its retries affect the same groups.
+        let transport = |name: &str, reviewer| {
+            let http = operator::gated(self.http.clone(), operator, reviewer);
+            if name == agent_model_name && events.retry.enabled() {
+                let retry = events.retry.clone();
+                http.with_retry_observer(move || retry.report())
+            } else {
+                http
+            }
+        };
+        let (provider, api_key) = self
+            .config
+            .provider(&model, transport(agent_model_name, false))?;
         let provider_credential = session::credential::ProviderCredential {
             root: self.host.root(),
             value: api_key.as_deref(),
@@ -716,16 +722,14 @@ impl Executor {
             let model = name
                 .parse()
                 .map_err(|_| config::invalid_model("/reviewerModel"))?;
-            let (provider, reviewer_credential) = match self
-                .config
-                .provider(&model, operator::gated(self.http.clone(), operator, true))
-            {
-                Ok((provider, credential)) => (
-                    Some(provider),
-                    config::screened_credential(credential.as_deref()),
-                ),
-                Err(_) => (None, None),
-            };
+            let (provider, reviewer_credential) =
+                match self.config.provider(&model, transport(name, true)) {
+                    Ok((provider, credential)) => (
+                        Some(provider),
+                        config::screened_credential(credential.as_deref()),
+                    ),
+                    Err(_) => (None, None),
+                };
             Some(Arc::new(review::ModelReviewer {
                 reasoning_effort: self.config.reviewer_effort(&model),
                 model,

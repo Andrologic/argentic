@@ -7730,6 +7730,43 @@ async fn answer_person(
 }
 
 #[tokio::test]
+async fn review_backoff_signals_the_group_only_for_the_frozen_agent_model() {
+    for reviewer in [None, Some("local/gpt-5.5#fixture"), Some("local/reviewer")] {
+        let mut server = Server::start().await;
+        let (doc, mut cfg) = reviewer_fixture(&server);
+        if let Some(name) = reviewer {
+            cfg["reviewerModel"] = json!(name);
+        } else {
+            cfg.as_object_mut().unwrap().remove("reviewerModel");
+        }
+        let f = Fixture::new(&doc.to_string());
+        let host = open(&f, true)
+            .await
+            .with_agent_limits(retry_limits())
+            .unwrap()
+            .with_argentic(serde_json::from_value(cfg).unwrap())
+            .unwrap();
+        let run = start(&host).await;
+        write_memo(server.next().await);
+        let review = server.next().await;
+        assert!(review.body["tools"].as_array().is_none_or(Vec::is_empty));
+        let model = review.body["model"].clone();
+        review.throttle(0, Body::from("retry"));
+        let retry = server.next().await;
+        assert_eq!(retry.body["model"], model);
+        let delayed = host.agent_capacity().groups["team"]
+            .cooldown_remaining_ms
+            .is_some();
+        send_text(retry, &review_reply("DENY"));
+        submit_done(server.next().await);
+        completed(&finish(&host, &run).await);
+        assert!(!f.workspace.join("memo.txt").exists());
+        close(&host).await;
+        assert_eq!(delayed, reviewer != Some("local/reviewer"), "{reviewer:?}");
+    }
+}
+
+#[tokio::test]
 async fn model_reviewer_uses_the_active_model_in_isolation_and_respects_human_refusal() {
     let mut server = Server::start().await;
     let (doc, mut cfg) = reviewer_fixture(&server);
