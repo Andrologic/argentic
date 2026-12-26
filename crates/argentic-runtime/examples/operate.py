@@ -363,14 +363,37 @@ def mcp_answer(content):
     return {"kind": "question", "answerJson": json.dumps(answer, ensure_ascii=False)}
 
 
-def decision(request, *, all_requests=False):
-    flow = json.loads(request["flowJson"])
-    content = flow["content"]
-    kind = content.get("kind")
-    if (request.get("status") != "open" or (flow.get("state") or {}).get("kind") != "open"
+def open_flow(request):
+    try:
+        flow = json.loads(request.get("flowJson") or "{}")
+    except (ValueError, TypeError):
+        flow = None
+    if (request.get("status") != "open" or not isinstance(flow, dict)
+            or not isinstance(flow.get("content"), dict)
+            or not isinstance(flow.get("state"), dict) or flow["state"].get("kind") != "open"
+            or not isinstance(flow.get("workIds"), list)
+            or not all(isinstance(work, str) and work for work in flow["workIds"])
             or any(not flow.get(key) or flow[key] != request.get(key)
                    for key in ("id", "revision", "workIds"))):
         raise RuntimeError("Impossible de vérifier l’ouverture de la demande.")
+    return flow
+
+
+def decision_opened(flow):
+    clock = flow.get("clock") or {}
+    if (not isinstance(clock, dict) or clock.get("kind") != "available"
+            or not isinstance(clock.get("value"), dict)):
+        raise RuntimeError("Impossible de vérifier l’ouverture de la demande.")
+    opened = clock["value"].get("openedAtMs")
+    if not isinstance(opened, str) or not opened.isdecimal():
+        raise RuntimeError("Impossible de vérifier l’ouverture de la demande.")
+    return int(opened)
+
+
+def decision(request, *, all_requests=False):
+    flow = open_flow(request)
+    content = flow["content"]
+    kind = content.get("kind")
     print("Demande", display(request["id"]), "révision", display(request["revision"]))
     if kind == "flowChoice":
         print(display(content["title"]))
@@ -386,11 +409,7 @@ def decision(request, *, all_requests=False):
         return {"kind": "approval", "choice": choice, "comment": input("Commentaire > ")}
     if not all_requests:
         raise RuntimeError("Cette demande nécessite review avec --all-requests.")
-    clock = flow.get("clock") or {}
-    opened = (clock.get("value") or {}).get("openedAtMs")
-    if clock.get("kind") != "available" or not isinstance(opened, str) or not opened.isdecimal():
-        raise RuntimeError("Impossible de vérifier l’ouverture de la demande.")
-    print("Ouverture", deadline(int(opened)))
+    print("Ouverture", deadline(decision_opened(flow)))
     show_expiry(flow)
     if kind == "question":
         return mcp_answer(content)
@@ -543,7 +562,7 @@ def show_inbox(call):
     elif not rows:
         print("Aucune décision ouverte.")
     if rows:
-        print("Pour examiner une décision, utilisez review avec la clé de démarrage.")
+        print("Pour examiner une seule décision, utilisez review CLÉ --decision-id ID (champ demande).")
         if any(request["kind"] != "flowChoice" for request in requests):
             print("Pour les plans, les actions et les questions, ajoutez --all-requests.")
 
@@ -697,7 +716,26 @@ def report_transition(request, seen, paused):
     print(label, display(identifier), flush=True)
 
 
-def observe(call, query, interactive, seen, *, all_requests=False, once=False):
+def decision_by_id(snapshot, query, identifier):
+    """Ne retenir qu’une seule occurrence, même si une autre est déjà close."""
+    view, humans = snapshot["projection"], snapshot["humans"]
+    scope = {"source": query["source"], "systemStartId": query["systemStartId"]}
+    if (view.get("scope") != query or humans["scope"] != scope
+            or view["stopping"] or view["verdict"] is not None or view.get("stopResolution") is not None
+            or view.get("stopRecoveryQuarantined") or view.get("terminationUncertain")):
+        raise RuntimeError("Impossible de vérifier cette exécution. Aucune réponse envoyée.")
+    matches = [item for item in humans["requests"] if item["id"] == identifier]
+    if (len(matches) != 1 or matches[0]["status"] != "open"
+            or ("total" in humans and int(humans["total"]) != len(humans["requests"]))):
+        raise RuntimeError("Décision absente, close ou ambiguë. Aucune réponse envoyée. Consultez inbox.")
+    flow = open_flow(matches[0])
+    if flow.get("scope") != scope:
+        raise RuntimeError("Impossible de vérifier cette décision. Aucune réponse envoyée.")
+    decision_opened(flow)
+    return matches[0]
+
+
+def observe(call, query, interactive, seen, *, all_requests=False, once=False, decision_id=None):
     page = None
     previous = None
     last_state = "running"
@@ -706,6 +744,14 @@ def observe(call, query, interactive, seen, *, all_requests=False, once=False):
         page = read_snapshot(call, query, page)
         snapshot = page["snapshot"]
         view, humans = snapshot["projection"], snapshot["humans"]
+        activations = {item["value"].get("id"): item["value"] for item in view["items"]
+                       if item["kind"] == "activation"}
+        if decision_id is not None:
+            request = decision_by_id(snapshot, query, decision_id)
+            if view.get("paused"):
+                print("Exécution en pause. Les échéances continuent de courir.", flush=True)
+            show_works(request, activations)
+            return request
         for flag, message in (
             ("stopRecoveryQuarantined", "Récupération de l’arrêt en quarantaine."),
             ("terminationUncertain", "Fin physique du travail non confirmée par l’hôte."),
@@ -731,8 +777,6 @@ def observe(call, query, interactive, seen, *, all_requests=False, once=False):
         if active != previous:
             print("Étapes actives", display(active), flush=True)
             previous = active
-        activations = {item["value"].get("id"): item["value"] for item in view["items"]
-                       if item["kind"] == "activation"}
         if once:
             print("Révision", display(view["revision"]))
             for work in activations.values():
@@ -785,13 +829,9 @@ def decision_target(request):
 def check_current(call, query, request):
     """Un consentement porte sur la demande affichée avant la déconnexion."""
     snapshot = read_snapshot(call, query)["snapshot"]
-    view = snapshot["projection"]
-    if not view["stopping"] and view["verdict"] is None and not view.get("stopResolution"):
-        for current in snapshot["humans"]["requests"]:
-            if current["id"] == request["id"] and current["status"] == "open":
-                if decision_target(current) == decision_target(request):
-                    return
-    raise RuntimeError("La demande a changé ou a pris fin. Aucune réponse envoyée.")
+    current = decision_by_id(snapshot, query, request["id"])
+    if decision_target(current) != decision_target(request):
+        raise RuntimeError("La demande a changé ou a pris fin. Aucune réponse envoyée.")
 
 
 def control(call, query, args):
@@ -952,6 +992,8 @@ def main():
     parser.add_argument("--host", default="argentic-host", help="chemin du binaire")
     parser.add_argument("--all-requests", action="store_true",
                         help="avec review, inclure les plans, les actions et les questions MCP texte")
+    parser.add_argument("--decision-id", action="append", metavar="ID",
+                        help="avec review, examiner uniquement la demande indiquée par inbox puis quitter")
     entry = parser.add_mutually_exclusive_group()
     entry.add_argument("--entry-file", help="avec start, fichier du message JSON d’entrée en UTF-8")
     entry.add_argument("--no-entry", action="store_true", help="avec start, document sans graphe")
@@ -978,6 +1020,11 @@ def main():
         parser.error("Indiquez la clé de démarrage pour cette commande.")
     if args.all_requests and args.action != "review":
         parser.error("--all-requests s’utilise avec review")
+    if args.decision_id and (
+        args.action != "review" or len(args.decision_id) != 1 or not args.decision_id[0].strip()
+    ):
+        parser.error("--decision-id s’utilise une seule fois avec review et un identifiant non vide")
+    decision_id = args.decision_id[0] if args.decision_id else None
     if (args.entry_file is not None or args.no_entry) and args.action != "start":
         parser.error("--entry-file et --no-entry s’utilisent avec start")
     if args.action in (*controls, "deliver", "delivery"):
@@ -1009,7 +1056,10 @@ def main():
         identity = run["receipt"]["identity"]
         scope = {"source": run["source"], "systemStartId": identity["systemStartId"]}
         query = {**scope, "snapshotId": identity["snapshotId"]}
-        print("Exécution", display(query), flush=True)
+        if decision_id is not None:
+            print("Démarrage", display(args.request), "· systemStartId", display(scope["systemStartId"]), flush=True)
+        else:
+            print("Exécution", display(query), flush=True)
         if args.action in controls:
             return control(call, query, args)
         if args.action == "deliver":
@@ -1030,7 +1080,7 @@ def main():
     while True:
         with connection(args) as call:
             request = observe(call, query, args.action == "review", seen,
-                              all_requests=args.all_requests)
+                              all_requests=args.all_requests, decision_id=decision_id)
         if request is None:
             return
         # Ne réserver aucune connexion pendant la réflexion de la personne.
@@ -1043,6 +1093,8 @@ def main():
                 "answerId": "review-" + request["id"], "answer": answer,
             })
         print("Réponse déposée", display(receipt))
+        if decision_id is not None:
+            return
         seen[request["id"]] = "submitted"
 
 

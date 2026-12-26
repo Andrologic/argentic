@@ -105,9 +105,24 @@ courir le délai. Seul l’hôte confirme l’expiration.
 Les demandes indisponibles sont comptées à part. Si la liste change
 pendant la lecture, le client recommence, dans la limite de trois essais.
 
-Pour examiner les choix d’une exécution, utilisez `client review essai-1`
-avec la clé indiquée par `inbox`. Ajoutez `--all-requests` pour examiner
-aussi [les plans, les actions et les questions](#examiner-les-demandes-dun-agent).
+Pour examiner une seule décision, remplacez `essai-1` par la clé affichée
+après « Démarrage » et `ID` par la valeur de « demande » sur la même ligne
+de `client inbox`. Reprenez les valeurs exactes, sans les guillemets JSON.
+
+```sh
+client review essai-1 --decision-id ID
+```
+
+Ajoutez `--all-requests` pour les [demandes des agents](#examiner-les-demandes-dun-agent)
+(plans, autorisations d’action et questions MCP). Le client libère la
+connexion pendant la saisie et vérifie de nouveau la demande avant
+l’envoi. Si elle est absente, close, ambiguë ou modifiée, le client
+quitte sans répondre ni proposer une autre décision.
+
+Après le dépôt, le client quitte sans attendre le verdict. Vérifiez la
+suite avec `client status essai-1` ou `client watch essai-1`. Sans
+`--decision-id`, `review` continue de proposer les décisions au fil de
+l’exécution.
 
 `capacity` indique les places disponibles à cet instant et signale
 si l’hôte est en cours d’arrêt. La ligne « Global » donne les réservations

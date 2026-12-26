@@ -64,7 +64,7 @@ def question(name="day", **constraints):
 
 
 def snapshot(*requests, verdict=None):
-    projection = {"items": [], "verdict": verdict, "stopping": False, "nextPage": None}
+    projection = {"scope": QUERY, "items": [], "verdict": verdict, "stopping": False, "nextPage": None}
     humans = {"scope": SCOPE, "requests": requests, "nextPage": None}
     return {"cursor": "cursor", "snapshot": {"projection": projection, "humans": humans}}
 
@@ -199,6 +199,8 @@ class OperatorCommands(unittest.TestCase):
             ["pause", "--activation-id", "", "--operation-id", "pause"],
             ["stop", "--activation-id", "agent", "--operation-id", "stop"],
             ["review", "--operation-id", "new"], ["status", "--all-requests"],
+            ["review", "--decision-id"], ["review", "--decision-id", " "],
+            ["review", "--decision-id", "a", "--decision-id", "b"], ["watch", "--decision-id", "a"],
             ["watch", "--entry-file", "message.json"],
             ["session"], ["response"], ["session", "--activation-id", ""],
             ["response", "--activation-id", "  "], ["sessions", "--activation-id", "work"],
@@ -278,7 +280,7 @@ class HostReadouts(unittest.TestCase):
         self.assertIn("Autorisation d’action · échéance 1970-01-01 00:01:01.357 UTC", rows[2])
         self.assertIn("Question MCP · sans échéance", rows[3])
         self.assertIn("Décisions indisponibles 66", out)
-        self.assertIn("review", out)
+        self.assertIn("review CLÉ --decision-id ID", out)
         self.assertIn("--all-requests", out)
         for value in ("PRIVATE", "expirée", "dépassée"):
             self.assertNotIn(value, out)
@@ -364,6 +366,7 @@ class HostReadouts(unittest.TestCase):
     def test_only_host_reads_omit_the_key_and_they_reject_options_for_individual_runs(self):
         for args in [["status"], ["start", "--no-entry"], ["runs", "demo"], ["capacity", "demo"],
                      ["inbox", "demo"], ["inbox", "--all-requests"], ["inbox", "--operation-id", "id"],
+                     ["inbox", "--decision-id", "a"],
                      ["runs", "--operation-id", "id"], ["capacity", "--activation-id", "id"],
                      ["runs", "--no-entry"], ["capacity", "--agent", "a"], ["runs", "--all-requests"]]:
             with self.subTest(args=args), patch("sys.argv", ["operate.py", "--data", "data", *args]):
@@ -600,6 +603,104 @@ class OperatorReadouts(unittest.TestCase):
             for name, value in measures.items():
                 self.assertEqual(actual[name], value)
         self.assertNotIn("PRIVATE", out)
+
+
+class TargetedReview(unittest.TestCase):
+    def invoke(self, identifier, replies, *, answers=(), all_requests=False, error=None):
+        run = {"requestId": "demo", "source": SCOPE["source"], "receipt": {"identity": QUERY}}
+        call = Mock(side_effect=[{"runs": [run]}, *replies])
+        argv = ["operate.py", "review", "demo", "--data", "data", "--decision-id", identifier]
+        if all_requests:
+            argv.append("--all-requests")
+        connected = False
+        inputs = iter(answers)
+
+        @contextmanager
+        def connection(args):
+            nonlocal connected
+            connected = True
+            try:
+                yield call
+            finally:
+                connected = False
+
+        def read(prompt):
+            self.assertFalse(connected)
+            return next(inputs)
+
+        with patch.dict(client.main.__globals__, connection=connection), patch("sys.argv", argv):
+            with redirect_stdout(io.StringIO()) as out, patch("builtins.input", side_effect=read) as prompt:
+                with self.assertRaisesRegex(RuntimeError, error) if error else nullcontext():
+                    client.main()
+        self.assertEqual(prompt.call_count, len(answers))
+        self.assertEqual(call.call_count, len(replies) + 1)
+        self.assertNotIn("PRIVATE", out.getvalue())
+        self.assertEqual(sum(item.args[0] == "answer" for item in call.call_args_list), 0 if error else 1)
+        return out.getvalue(), call.call_args_list
+
+    def test_selects_only_the_second_page_target_and_returns_immediately_after_one_receipt(self):
+        target = pending("cible")
+        before = snapshot(pending("PRIVATE"))
+        cursor = {"scope": SCOPE, "offset": 1, "cursor": "next"}
+        before["snapshot"]["humans"].update(total="2", nextPage=cursor)
+        activations = [{"kind": "activation", "value": {"id": "work-" + name, "phase": "running", "step": [name]}}
+                       for name in ("PRIVATE", "cible")]
+        before["snapshot"]["projection"].update(paused=True, items=activations)
+        last = {"scope": SCOPE, "total": "2", "requests": [target], "nextPage": None}
+        verified = {"cursor": "stable", "changes": [], "hasMore": False}
+        after = snapshot(target, pending("PRIVATE"))
+        out, calls = self.invoke("cible", [before, last, verified, after, {"receipt": "ok"}], answers=["yes", "vu"])
+        self.assertEqual([item.args[0] for item in calls], ["lookupRun", "changes", "humans", "changes",
+                                                          "changes", "answer"])
+        self.assertEqual(calls[2].kwargs["continuation"], cursor)
+        self.assertEqual(calls[-1].kwargs["input"], {
+            "scope": SCOPE, "requestId": "cible", "expectedRevision": "1", "answerId": "review-cible",
+            "answer": {"kind": "approval", "choice": "yes", "comment": "vu"},
+        })
+        self.assertIn("Exécution en pause", out)
+        self.assertIn('Étape concernée ["cible"]', out)
+        self.assertIn('Demande "cible" révision "1"', out)
+        self.assertNotIn("Étapes actives", out)
+        self.assertEqual(out.count("Réponse déposée"), 1)
+
+    def test_no_fallback_before_the_prompt_or_after_a_race(self):
+        target, other = pending("cible"), pending("PRIVATE")
+        closed = dict(target, status="consumed")
+        flow = json.loads(target["flowJson"])
+        rejected = [snapshot(other), snapshot(closed, other), snapshot(target, closed), snapshot(target, target),
+                    snapshot(dict(target, status="uncertain"), other), snapshot(target, verdict="cancelled"),
+                    snapshot(dict(target, flowJson="invalid"), other)]
+        for field in ("stopping", "stopRecoveryQuarantined", "terminationUncertain"):
+            page = snapshot(target, other)
+            page["snapshot"]["projection"][field] = True
+            rejected.append(page)
+        for key in ("humans", "projection"):
+            page = snapshot(target, other)
+            page["snapshot"][key]["scope"] = {"systemStartId": "another"}
+            rejected.append(page)
+        for change in ({"scope": QUERY}, {"id": "other"}, {"revision": "2"}, {"workIds": ["other"]},
+                       {"clock": {"kind": "unavailable"}}, {"state": {"kind": "expired"}}):
+            rejected.append(snapshot(dict(target, flowJson=json.dumps(dict(flow, **change))), other))
+        for index, page in enumerate(rejected):
+            with self.subTest(case=index):
+                self.invoke("cible", [page], error="vérifier|absente")
+                self.invoke("cible", [snapshot(target), page], answers=["yes", ""], error="vérifier|absente")
+        changed = dict(flow, content=dict(flow["content"], title="nouveau choix"))
+        after = snapshot(dict(target, flowJson=json.dumps(changed)))
+        self.invoke("cible", [snapshot(target), after], answers=["yes", ""], error="a changé")
+
+    def test_agent_requests_keep_their_explicit_opt_in_and_consent_prompts(self):
+        raw = '{"nativeRequest":{"method":"read","params":{"n":1}}}'
+        action = human("actionApproval", title="Lecture", actionJson=raw)
+        for target, answers in [(human("plan", plan="A"), ["approuver", ""]), (action, ["autoriser", ""]),
+                                (question(), ["répondre", "lundi", "envoyer"])]:
+            page = snapshot(pending("PRIVATE"), target)
+            with self.subTest(kind=target["id"]):
+                self.invoke(target["id"], [page], error="--all-requests")
+                out, calls = self.invoke(target["id"], [page, page, {"receipt": "ok"}],
+                                         all_requests=True, answers=answers)
+                self.assertEqual(calls[-1].kwargs["input"]["requestId"], target["id"])
+                self.assertNotIn("lundi", out)
 
 
 class HumanReview(unittest.TestCase):
