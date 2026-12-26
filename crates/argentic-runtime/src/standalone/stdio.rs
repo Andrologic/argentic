@@ -644,6 +644,7 @@ mod tests {
             include_str!("../../tests/fixtures/host-stdio-030.jsonl"),
             include_str!("../../tests/fixtures/host-stdio-040.jsonl"),
             include_str!("../../tests/fixtures/host-stdio-050.jsonl"),
+            include_str!("../../tests/fixtures/host-stdio-070.jsonl"),
         ];
         for line in replies.into_iter().flat_map(str::lines) {
             let raw: Value = serde_json::from_str(line).unwrap();
