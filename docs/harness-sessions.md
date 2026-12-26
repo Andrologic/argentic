@@ -1,0 +1,105 @@
+# Sessions et réponses des agents AgSDL
+
+Une activation correspond à une demande de travail. L’instance détermine
+quelle conversation l’agent peut continuer. Deux agents qui utilisent le
+même modèle et le même nom d’instance conservent des historiques distincts.
+
+## Consulter les capacités
+
+La commande `capabilities` d’`argentic-host` distingue les adaptateurs
+enregistrés dans `harnesses` des autorisations explicites dans
+`allowedHarnesses`. En Rust, `Host::session_capabilities()` renvoie les
+profils déclarés sans lancer de programme externe. Le préflight vérifie
+l’installation et les capacités demandées par le document.
+
+| Opération | Argentic | Codex | Claude Code | OpenCode |
+|---|---|---|---|---|
+| Créer une instance isolée | Oui | Oui | Oui | Oui |
+| Continuer une instance partagée ou nommée pendant l’exécution | Oui | Oui | Oui | Oui |
+| Mettre un message en file avec `queue` | Oui | Oui | Oui | Oui |
+| Envoyer un message au tour en cours avec `steer` | Oui | Oui | Non | Non |
+| Interrompre temporairement et reprendre avec `controlRun` | Sous conditions | Sous conditions | Non | Non |
+| Arrêter le travail local et attendre la fin de ses processus | Oui | Oui | Oui | Oui |
+| Importer un historique vérifié après redémarrage | Sous conditions | Non | Non | Non |
+| Changer le modèle de l’instance pendant l’exécution | Non | Non | Non | Non |
+| Relire le tour accepté | Oui | Oui | Oui | Oui |
+
+Le modèle et son effort sont fixés au démarrage. Pour les changer, il faut
+une nouvelle exécution. Le contrôle temporaire d’un travail exige le cycle
+de vie AgSDL 0.4 ou ultérieur et la prise en charge par tous les exécuteurs
+de l’exécution. Un agent équipé de serveurs MCP désactive ce contrôle.
+Un arrêt local ne prouve pas l’annulation d’un effet distant déjà envoyé.
+
+Le préflight retient les capacités communes à l’adaptateur et à
+l’installation. Une étape qui demande `steer` à Claude Code ou à OpenCode
+échoue à la validation avec `HARNESS_UNSUPPORTED`. Après le démarrage,
+`deliver` refuse la même demande avec `HARNESS_CAPABILITY` sans consommer
+l’identifiant de livraison. Sur un harnais compatible, le moteur peut mettre le
+message en file si le tour est indisponible. `steeredInto` désigne la cible
+seulement après confirmation de réception.
+
+## Examiner une activation
+
+Utilisez le `systemStartId` du reçu de démarrage et un `activationId` de la
+projection. Chaque ligne représente une commande JSON indépendante.
+
+```jsonl
+{"op":"capabilities"}
+{"op":"session","systemStartId":"run-id","activationId":"activation-id"}
+{"op":"response","systemStartId":"run-id","activationId":"activation-id"}
+```
+
+`Host::session(run, activation).await` renvoie une `ActivationSession`.
+`instanceId` est local à l’exécution. Une activation `new` reçoit un
+identifiant distinct. `previousActivationId` relie les demandes de la même
+instance ayant déjà reçu un ordre de démarrage. Le champ `physical` indique
+que le moteur attend encore la fin physique du travail. Après une coupure,
+consultez aussi `runVerdict`, `operator` et la projection `inspect`.
+
+Le champ `capabilities` décrit le profil retenu au démarrage. Il vaut
+`null` pour une ancienne capture ou un adaptateur qui ne déclare pas de
+profil. Réouvrir la base avec une autre installation ne remplace jamais
+cette observation. La lecture vérifie la source, l’espace de travail, la
+politique approuvée et l’historique de l’exécution dans un instantané
+SQLite. Elle n’ouvre aucune session de fournisseur.
+
+## Récupérer la réponse acceptée
+
+`Host::read_response(run, activation).await` et `response` isolent le
+tour accepté, y compris si un contrôle de fin l’a validé ultérieurement.
+L’historique visible du flux peut inclure des messages de progression et
+des propositions refusées. Pour Codex, la relecture fait correspondre le
+tour natif, la phase `final_answer` et l’identifiant du message retenu.
+Les résultats nommés sont les fragments JSON validés par le contrôleur,
+avec leurs guillemets et la précision d’origine des nombres.
+
+| Champ `response` de la session | Comportement de la lecture |
+|---|---|
+| `notAccepted` | Réponse absente pour un travail en cours, annulé, échoué ou absorbé par un autre tour. |
+| `available` | Réponse avec `finishedBy`, `results` et `text`. Le champ `text` vaut `null` en cas de succès silencieux. |
+| `incomplete` | Le succès est établi mais le journal ne permet pas d’isoler la réponse. La lecture renvoie `ARGENTIC_RESPONSE_INCOMPLETE`. |
+| `unsupported` | Aucun lecteur compatible n’est disponible pour cet adaptateur. |
+
+Un ancien journal Codex avec du texte sans attribution peut être ambigu.
+Une preuve de succès manquante ou incohérente peut invalider les deux
+lectures. La méthode historique `Host::read_argentic_response` garde son
+périmètre Argentic, Claude Code et OpenCode.
+
+## Réutiliser un historique Argentic
+
+Activez la conservation avant le démarrage avec
+`Host::with_argentic_session_checkpoints()` ou `Host::open_resuming`.
+Le champ `checkpoint` indique `unsupported` pour les harnais externes,
+`unavailable` en l’absence de point admissible ou `retained` si
+l’historique est lisible et candidat à un nouvel import. Seul le dernier
+travail démarré d’une instance continue peut convenir. Il doit avoir réussi,
+l’exécution doit être terminée ou interrompue sans travail physique restant
+et l’instance ne doit avoir aucune publication ni requête MCP en suspens.
+
+La méthode Rust `Host::start_with_argentic_session_checkpoint` prend
+un `ArgenticSessionCheckpoint` formé des deux identifiants. Il exige la
+même source, les mêmes autorisations, le même périmètre et le même
+catalogue. L’exécuteur vérifie encore l’identité du fournisseur avant
+d’envoyer l’historique. Une lecture de session ne réexécute aucun outil.
+Les transcriptions et réponses peuvent contenir des données privées de
+l’espace de travail.

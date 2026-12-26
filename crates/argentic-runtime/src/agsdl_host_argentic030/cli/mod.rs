@@ -166,6 +166,10 @@ impl HarnessAdapter030 for CliAdapter030 {
     fn adapter_id(&self) -> &str {
         self.kind.adapter_id()
     }
+
+    fn session_capabilities(&self) -> Option<crate::harness::SessionCapabilities> {
+        Some(crate::harness::SessionCapabilities::CLI)
+    }
     fn module_json(&self) -> &str {
         &self.module
     }

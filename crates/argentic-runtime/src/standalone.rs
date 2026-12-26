@@ -83,6 +83,10 @@ pub struct AgentMcpHttpIntent {
 mod response;
 pub use response::{ArgenticFinish, ArgenticResponse};
 
+mod sessions;
+pub use crate::harness::SessionCapabilities;
+pub use sessions::{ActivationSession, SessionCheckpointStatus, SessionResponseStatus};
+
 mod observation;
 mod recovery;
 pub use observation::{
@@ -1228,6 +1232,9 @@ impl Host {
                     inputs.policy.read_only,
                     &mut observation,
                 )
+                .map_err(|error| inputs.opened.locate_error(error))?;
+            registered
+                .qualify_sessions(adapter, &doc, &mut observation)
                 .map_err(|error| inputs.opened.locate_error(error))?;
             let (entry, entries) = crate::capture::observed_registry(
                 &doc,

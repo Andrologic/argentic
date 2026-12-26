@@ -307,6 +307,10 @@ impl HarnessAdapter030 for ArgenticAdapter030 {
         ADAPTER
     }
 
+    fn session_capabilities(&self) -> Option<crate::harness::SessionCapabilities> {
+        Some(crate::harness::SessionCapabilities::ARGENTIC)
+    }
+
     fn module_json(&self) -> &str {
         argentic_core::harness_module(self.id()).expect("bundled Argentic module")
     }

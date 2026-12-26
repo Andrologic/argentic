@@ -67,6 +67,18 @@ async fn separate_turns_and_activations_survive_reopen() {
         host.read_argentic_response(system, pending).await.unwrap(),
         None
     );
+    let active = host.session(system, pending).await.unwrap();
+    assert!(active.physical);
+    assert_eq!(active.response, SessionResponseStatus::NotAccepted);
+    assert_eq!(active.checkpoint, SessionCheckpointStatus::Unavailable);
+    assert_eq!(active.previous_activation_id, None);
+    assert_eq!(active.selector, persistence::flow030::Instance030::New);
+    assert_eq!(active.model, "local/gpt-5.5#fixture");
+    assert_eq!(active.model_effort.as_deref(), Some("high"));
+    assert_eq!(
+        active.capabilities,
+        Some(host.session_capabilities()["argentic"])
+    );
     with_text(request, "0", "agsdl_submit_result", json!({}));
     let state = finish(&host, &run).await;
     assert_eq!(completed(&state)["text"], "Je vérifie.\ncoast-37");
@@ -81,6 +93,13 @@ async fn separate_turns_and_activations_survive_reopen() {
     assert!(first.results.is_empty());
     close(&host).await;
     let host = f.open().await.unwrap();
+    let closed = host.session(system, pending).await.unwrap();
+    assert_eq!(closed.instance_id, active.instance_id);
+    assert_eq!(closed.capabilities, active.capabilities);
+    assert_eq!(closed.discarded, Some(true));
+    assert_eq!(closed.response, SessionResponseStatus::Available);
+    assert_eq!(closed.run_verdict.as_deref(), Some("succeeded"));
+    assert!(!serde_json::to_string(&closed).unwrap().contains("coast-37"));
     assert_eq!(
         host.read_argentic_response(system, activation(&state, 0))
             .await
@@ -178,6 +197,10 @@ async fn rejected_text_never_fills_a_silent_or_report_only_submission() {
         sqlx::query("UPDATE engine_flow030_work_state SET state_json=json_remove(state_json,'$.events[#-1]')")
             .execute(&host.pool).await.unwrap();
         assert_eq!(
+            host.session(system, id).await.unwrap_err().code,
+            "ARGENTIC_RESPONSE_INCOMPLETE"
+        );
+        assert_eq!(
             host.read_argentic_response(system, id)
                 .await
                 .unwrap_err()
@@ -233,6 +256,10 @@ async fn required_text_correction_keeps_both_channels_and_checks_policy() {
     f.digest = digest(policy.as_bytes());
     let host = f.open().await.unwrap();
     assert_eq!(
+        host.session(system, id).await.unwrap_err().code,
+        "CAPTURE_CHANGED"
+    );
+    assert_eq!(
         host.read_argentic_response(system, id)
             .await
             .unwrap_err()
@@ -267,6 +294,10 @@ async fn failed_and_foreign_work_cannot_supply_a_response() {
     let state = finish(&host, &failed).await;
     assert_eq!(state["activations"][0]["result"]["kind"], "failed");
     let system = &failed.receipt.identity.system_start_id;
+    let session = host.session(system, activation(&state, 0)).await.unwrap();
+    assert_eq!(session.failure_code.as_deref(), Some("OUTPUT_INVALID"));
+    assert_eq!(session.response, SessionResponseStatus::NotAccepted);
+    assert_eq!(session.checkpoint, SessionCheckpointStatus::Unavailable);
     assert_eq!(
         host.read_argentic_response(system, activation(&state, 0))
             .await
@@ -280,5 +311,59 @@ async fn failed_and_foreign_work_cannot_supply_a_response() {
             .code,
         "CORRELATION"
     );
+    close(&host).await;
+}
+
+#[tokio::test]
+async fn session_links_only_the_same_instance_and_reports_the_latest_import_candidate() {
+    let mut server = Server::start().await;
+    let mut doc = free_document();
+    doc["flow"] = json!({"entry":"first","steps":{
+        "first":{"type":"agent","agent":"worker","instance":"alpha","next":"other"},
+        "other":{"type":"agent","agent":"worker","instance":"beta","next":"last"},
+        "last":{"type":"agent","agent":"worker","instance":"alpha","next":[]}
+    }});
+    let f = Fixture::new(&doc.to_string());
+    let host = open(&f, false)
+        .await
+        .with_argentic(server.config(None))
+        .unwrap()
+        .with_argentic_session_checkpoints();
+    let run = start(&host).await;
+    for text in ["first alpha", "only beta", "last alpha"] {
+        send_text(server.next().await, text);
+    }
+    let state = finish(&host, &run).await;
+    let system = &run.receipt.identity.system_start_id;
+    close(&host).await;
+    let host = f.open().await.unwrap();
+    let first = host.session(system, activation(&state, 0)).await.unwrap();
+    let other = host.session(system, activation(&state, 1)).await.unwrap();
+    let last = host.session(system, activation(&state, 2)).await.unwrap();
+    assert_eq!(first.instance_id, last.instance_id);
+    assert_ne!(other.instance_id, last.instance_id);
+    assert!(first.previous_activation_id.is_none() && other.previous_activation_id.is_none());
+    assert_eq!(
+        last.previous_activation_id.as_ref(),
+        Some(&first.activation_id)
+    );
+    assert_eq!(first.checkpoint, SessionCheckpointStatus::Unavailable);
+    assert_eq!(other.checkpoint, SessionCheckpointStatus::Retained);
+    assert_eq!(last.checkpoint, SessionCheckpointStatus::Retained);
+    assert_eq!(
+        host.read_response(system, &first.activation_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .text
+            .as_deref(),
+        Some("first alpha")
+    );
+    // A readable accepted response does not imply a usable retained history.
+    sqlx::query("UPDATE engine_argentic_session_checkpoints SET history=x'7B7D' WHERE system_id=? AND activation_id=?")
+        .bind(system).bind(&last.activation_id).execute(&host.pool).await.unwrap();
+    let damaged = host.session(system, &last.activation_id).await.unwrap();
+    assert_eq!(damaged.checkpoint, SessionCheckpointStatus::Unavailable);
+    assert_eq!(damaged.response, SessionResponseStatus::Available);
     close(&host).await;
 }

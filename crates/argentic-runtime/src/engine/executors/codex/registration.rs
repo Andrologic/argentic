@@ -26,6 +26,9 @@ impl HarnessAdapter030 for CodexAdapter030 {
     fn adapter_id(&self) -> &str {
         api::CODEX_ADAPTER
     }
+    fn session_capabilities(&self) -> Option<crate::harness::SessionCapabilities> {
+        Some(crate::harness::SessionCapabilities::CODEX)
+    }
     fn module_json(&self) -> &str {
         &self.0
     }

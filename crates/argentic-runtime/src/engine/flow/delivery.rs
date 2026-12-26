@@ -282,10 +282,17 @@ pub(crate) async fn deliver030(
             if let FlowEventKind030::Deliver {
                 agent,
                 instance,
+                delivery,
                 message_json,
                 ..
             } = &kind
             {
+                crate::harness::require_delivery(
+                    &capture.registry_json,
+                    &plan.agents,
+                    agent,
+                    delivery,
+                )?;
                 let hold = state
                     .instances
                     .iter()

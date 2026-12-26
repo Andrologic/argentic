@@ -352,6 +352,27 @@ pub(crate) async fn read_checkpoint(
     load_checkpoint(pool, source, system_id, activation_id, None).await
 }
 
+/// Inspect the same snapshot as the run projection. This only confirms an
+/// import candidate. The next Start must still match the catalogue, context
+/// and live provider binding before using any history.
+pub(crate) async fn retained_checkpoint(
+    db: &mut SqliteConnection,
+    source: &EngineSourceRevision,
+    system_id: &str,
+    activation_id: &str,
+) -> Result<bool> {
+    if let Err(error) =
+        eligible_checkpoint(db, source, system_id, activation_id, CheckpointUse::Import).await
+    {
+        return match error.code.as_str() {
+            "ARGENTIC_SESSION_CHECKPOINT_UNAVAILABLE" => Ok(false),
+            _ => Err(error),
+        };
+    }
+    let raw = checkpoint_bytes(db, system_id, activation_id).await?;
+    Ok(decode_checkpoint(&raw, system_id, activation_id, None, None).is_ok())
+}
+
 async fn load_checkpoint(
     pool: &SqlitePool,
     source: &EngineSourceRevision,

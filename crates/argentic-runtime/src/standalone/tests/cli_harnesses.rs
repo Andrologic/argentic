@@ -240,6 +240,107 @@ fn peer(f: &Fixture, kind: CliHarness030) -> CliConfig030 {
 }
 
 #[tokio::test]
+async fn cli_delivery_refuses_steer_before_and_after_start_without_consuming_the_id() {
+    for kind in [ClaudeCode, OpenCode] {
+        let mut doc = workflow(kind);
+        doc["flow"]["steps"]["read"]["instance"] = json!("shared");
+        doc["flow"]["steps"]["read"]["delivery"] = json!("steer");
+        let f = Fixture::new(&doc.to_string());
+        let allowed = BTreeSet::from([kind.name().to_owned()]);
+        let host = f
+            .open()
+            .await
+            .unwrap()
+            .with_cli(kind, peer(&f, kind))
+            .unwrap();
+        let error = host
+            .preflight_with_harnesses(entry().as_ref(), &allowed)
+            .await
+            .unwrap_err();
+        assert!(
+            error.report().is_some_and(|report| {
+                report
+                    .static_assessment
+                    .diagnostics
+                    .iter()
+                    .chain(&report.runtime.diagnostics)
+                    .any(|d| {
+                        d.code == "HARNESS_UNSUPPORTED" && d.message.contains("delivery steer")
+                    })
+            }),
+            "{:?}",
+            error
+                .report()
+                .map(|report| &report.static_assessment.diagnostics)
+        );
+        close(&host).await;
+
+        doc.as_object_mut().unwrap().remove("flow");
+        let f = Fixture::new(&doc.to_string());
+        let host = f
+            .open()
+            .await
+            .unwrap()
+            .with_cli(kind, peer(&f, kind))
+            .unwrap();
+        let run = host
+            .start_with_harnesses("start".into(), None, &allowed)
+            .await
+            .unwrap();
+        let mut request = api::DeliveryRequest030 {
+            scope: api::RuntimeProjectionScope030 {
+                system_start_id: run.receipt.identity.system_start_id.clone(),
+                source: run.capture.source.clone(),
+                snapshot_id: run.receipt.identity.snapshot_id,
+            },
+            delivery_id: "one".into(),
+            agent_name: "worker".into(),
+            instance: None,
+            delivery: "steer".into(),
+            message_json: json!({"prompt":"Fresh instance"}).to_string(),
+        };
+        assert_eq!(
+            host.deliver(request.clone()).await.unwrap_err().code,
+            "HARNESS_CAPABILITY"
+        );
+        request.delivery = "queue".into();
+        let receipt = host.deliver(request.clone()).await.unwrap();
+        let replay = host.deliver(request).await.unwrap();
+        assert_eq!(receipt.event_id, replay.event_id);
+        assert_eq!(receipt.revision, replay.revision);
+        let query = api::RuntimeProjectionQuery030 {
+            system_start_id: receipt.scope.system_start_id.clone(),
+            snapshot_id: Some(receipt.scope.snapshot_id.clone()),
+            source: receipt.scope.source.clone(),
+        };
+        let mut completed_id = None;
+        until(async || {
+            let page = host.projection(query.clone(), None).await.unwrap();
+            completed_id = page.items.into_iter().find_map(|item| match item {
+                api::RuntimeProjectionItem030::Activation { value }
+                    if value.phase == "done" && !value.physical =>
+                {
+                    Some(value.id)
+                }
+                _ => None,
+            });
+            completed_id.is_some()
+        })
+        .await;
+        let reply = host
+            .read_response(&query.system_start_id, &completed_id.unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply.text.as_deref(), Some("Ready."));
+        host.shutdown(&[receipt.scope.system_start_id])
+            .await
+            .unwrap();
+        host.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn mixed_cli_and_codex_workflow_routes_instances_tools_and_verified_results() {
     let mut doc = workflow(ClaudeCode);
     let mut writer = workflow(OpenCode)["agents"]["worker"].clone();
@@ -331,6 +432,45 @@ async fn mixed_cli_and_codex_workflow_routes_instances_tools_and_verified_result
     // Accepted CLI turns remain readable without registering the profiles again.
     let host = f.open().await.unwrap();
     for activation in state["activations"].as_array().unwrap() {
+        let session = host
+            .session(
+                &run.receipt.identity.system_start_id,
+                activation["id"].as_str().unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(session.response, SessionResponseStatus::Available);
+        assert_eq!(session.checkpoint, SessionCheckpointStatus::Unsupported);
+        if activation["agent"] == "auditor" {
+            // RoutingAdapter predates session profiles. A fresh registration
+            // of Codex must not replace the missing historical evidence.
+            assert_eq!(session.capabilities, None);
+        } else {
+            let caps = session.capabilities.unwrap();
+            assert!(caps.new_instance && caps.continuity && caps.queue && caps.contained_stop);
+            assert!(
+                !caps.steer
+                    && !caps.operator_hold
+                    && !caps.restart_checkpoint
+                    && !caps.change_model
+            );
+        }
+        if activation["step"] == json!(["resume"]) {
+            assert_eq!(
+                session.previous_activation_id.as_deref(),
+                state["activations"][1]["id"].as_str()
+            );
+        } else {
+            assert!(session.previous_activation_id.is_none());
+        }
+        let accepted = host
+            .read_response(
+                &run.receipt.identity.system_start_id,
+                activation["id"].as_str().unwrap(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
         let response = host
             .read_argentic_response(
                 &run.receipt.identity.system_start_id,
@@ -339,9 +479,12 @@ async fn mixed_cli_and_codex_workflow_routes_instances_tools_and_verified_result
             .await;
         if activation["agent"] == "auditor" {
             assert_eq!(response.unwrap_err().code, "CORRELATION");
+            assert_eq!(accepted.finished_by, ArgenticFinish::Submit);
+            assert!(accepted.text.is_none() && accepted.results.is_empty());
             continue;
         }
         let response = response.unwrap().unwrap();
+        assert_eq!(accepted, response);
         assert_eq!(response.text.as_deref(), Some("Ready."));
         assert_eq!(
             response.results["report"].as_str(),

@@ -7,6 +7,10 @@ use futures::future::BoxFuture;
 use serde_json::Value;
 use std::{collections::BTreeMap, sync::Arc};
 
+mod sessions;
+pub use sessions::SessionCapabilities;
+pub(crate) use sessions::{captured_observation, require_delivery};
+
 pub use crate::agsdl_host_argentic030::{
     ArgenticAdapter030, ArgenticConfig030, CliAdapter030, CliConfig030, CliHarness030,
 };
@@ -45,6 +49,13 @@ pub trait HarnessAdapter030: Send + Sync {
     fn id(&self) -> &str;
     fn adapter_id(&self) -> &str;
     fn module_json(&self) -> &str;
+
+    /// Session operations implemented by this adapter before qualification.
+    /// Older extensions may leave this unknown. Their existing AgSDL
+    /// observations still govern compilation and delivery admission.
+    fn session_capabilities(&self) -> Option<SessionCapabilities> {
+        None
+    }
 
     /// Local validation of an authored agent. Called before installation observation.
     fn qualify_agent(&self, _agent: &Value, _pointer: &str) -> Result<()> {
