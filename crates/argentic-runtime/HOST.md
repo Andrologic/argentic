@@ -21,8 +21,8 @@ cleanup deadline. If it expires, the host reports
 `ARGENTIC_STOP_CLEANUP_UNCERTAIN` and the run projection records a Stop
 quarantine. Other runs can still execute.
 
-AgSDL 0.5.0 projects use `agsdl-project-2` and portable archives use
-`agsdl-archive-2`. The assembled document retains `agsdl-0.5.0`, including
+AgSDL 0.5.0 and 0.7.0 projects use `agsdl-project-2` and portable archives use
+`agsdl-archive-2`. The assembled document retains the authored contract, including
 `flow.input` when declared. Preflight and Start validate the `input` JSON
 resource of the entry message before creating the run. The compiled plan
 retains the validated value and the authored contract. The crate version
@@ -40,6 +40,7 @@ project and archive markers in the table have the prefix `agsdl-`.
 | `agsdl-0.3.0` | JSON document | Codex, human | Codex, human |
 | `agsdl-0.4.0` | JSON document, `project-1`, `project-2`, `archive-1` wrapping `project-1`, `archive-2`, legacy host-settings project or archive | Codex, Claude Code, OpenCode, Argentic, human | Codex, Claude Code, OpenCode, Argentic, human |
 | `agsdl-0.5.0` | JSON document, `project-2`, `archive-2` | Codex, Claude Code, OpenCode, Argentic, human | Codex, Claude Code, OpenCode, Argentic, human |
+| `agsdl-0.7.0` | JSON document, `project-2`, `archive-2` | Codex, Claude Code, OpenCode, Argentic, human | Codex, Claude Code, OpenCode, Argentic, human |
 | `agsdl-prototype-run-input` | JSON document, `project-prototype-run-input`, `archive-prototype-run-input` without history, `archive-2` re-export | Codex, Claude Code, OpenCode, Argentic, human | Codex, Claude Code, OpenCode, Argentic, human |
 
 - Every other edition and format combination is refused. The legacy
@@ -59,7 +60,10 @@ project and archive markers in the table have the prefix `agsdl-`.
 - Argentic needs a configured provider, native capability qualification and
   explicit opt-in. Use `Host::with_argentic` plus the allowed harness set in
   Rust, or `--argentic-config FILE` in stdio. Argentic uses the 0.4 flow
-  lifecycle, which also applies to 0.5.0 and the run-input prototype.
+  lifecycle, which also applies to 0.5.0, 0.7.0 and the run-input prototype.
+- [AgSDL 0.7.0](../../docs/agsdl-070.md) adds durable `wait` steps. A wait
+  requires [restart support](#recovery-after-a-host-restart) from the first
+  open. Preflight checks the resolved graph before the run can start.
 - Human execution covers authored flow approvals. Provider questions and
   action approvals also need the selected adapter and policy to support them.
   Human-only flows need no provider opt-in. Both `standalone::Host` and stdio
@@ -118,7 +122,9 @@ To include Codex, add an agent with `"harness": "codex"` and
 `--codex` alongside both configuration options and follow the
 [private login procedure](#build-and-open) for the chosen data directory.
 The read-only policy in this example is compatible with Codex 0.180.0
-on macOS ARM64.
+on macOS ARM64 and Codex 0.171.0 on Linux ARM64 and macOS ARM64.
+The [three-harness review](../../docs/revue-orchestree.md) combines a
+continuous author, two independent reviewers and a human decision.
 
 ### CLI profile fields
 
@@ -1555,7 +1561,7 @@ and `inspect` include `stopRecoveryQuarantined: true`. Each command response has
 or an `interrupted` outcome. Shutdown errors also report `shutdownStarted`.
 Invalid commands leave the process available for another one.
 
-```json
+```jsonl
 {"op":"preflight","entry":{"deliveryId":"entry-1","messageJson":"{\"prompt\":\"Perform the bounded write-review.\"}"}}
 {"op":"start","requestId":"start-1","entry":{"deliveryId":"entry-1","messageJson":"{\"prompt\":\"Perform the bounded write-review.\"}"}}
 {"op":"runs"}
@@ -1878,7 +1884,7 @@ run in the current state.
 The JSON-lines command is `controlRun`. Its input is an `OperatorRequest`
 with `scope`, `requestId` and `action`. The action takes one of these forms.
 
-```json
+```jsonl
 {"kind":"interruptWork","activationId":"ACTIVATION"}
 {"kind":"resumeWork","activationId":"ACTIVATION"}
 {"kind":"pauseRun"}
@@ -1976,16 +1982,33 @@ a confirmed response stays reserved; while its call's termination is uncertain,
 the human projection reports that request as `uncertain` with
 `phase: "afterResolution"` rather than `resolved`.
 
-Use `--resume-after-restart` with stdio or `Host::open_resuming` in Rust to
+Use `--resume-after-restart` with stdio or the Unix server, or
+`Host::open_resuming` in Rust, to
 resume eligible runs in editions with the 0.4 flow model. The source, workspace
 and exact approved policy must match the Start capture. A pending authored
 approval keeps its request ID, revision, choices and original deadline. Time
 spent offline counts toward that deadline. The new owner restores the local
 waiter and evaluates any outstanding clock ticket.
 
-The host considers candidates in committed Start order. It loads a list of
-row IDs, then decodes one capture at a time until the active-run limit is
-reached. Runs beyond the limit are interrupted. The host computes the capture
+An AgSDL 0.7.0 `wait` records its absolute UTC deadline at entry. Read
+`waitDeadlineMs` on the waiting activation in `inspect`. The branch keeps
+its graph concurrency slot and releases the executor. Time offline or
+paused counts toward the deadline. The host can wake an overdue branch
+once the run resumes. Stop cancels it. The [wait guide](../../docs/wait-runtime.md)
+details joins, composition and recovery evidence.
+
+In this wait profile, built-in Codex, Claude Code and OpenCode agents may
+use `"instance": "new"` on each external step. The host verifies completed
+missions and their physical termination. Subsequent steps get fresh
+instances. One continuous Argentic conversation can accompany these agents.
+An unfinished external delivery or an uncertain effect blocks recovery.
+Other profiles cannot restore live CLI conversations.
+
+The host considers candidates in committed Start order. With `--limits` or
+`Host::with_limits`, a [capacity check](#concurrency-and-delivery-limits)
+can refuse the entire open before any transfer. The original individual
+Rust setters interrupt runs beyond the configured ceilings. The host loads
+a list of row IDs, then decodes one capture at a time. It computes the capture
 digest before taking the SQLite write lock and verifies both the digest and
 the exact capture inside the ownership transaction. The ID list and prepared
 executors still grow with the number of runs.
@@ -2010,8 +2033,9 @@ change. If another connection commits during replay, SQLite refuses to
 promote the stale snapshot. Opening fails with `STORAGE` and that run keeps
 its previous owner. Pending human clock tickets are reconciled separately
 after the transfer.
-Each work must have ended before the next started. Only native approval waiters
-may still be active. The host checks the captured Argentic harness version,
+Each use of the continuous Argentic instance must have ended before the
+next started. Only native approval waiters may still have active handoffs.
+The host checks the captured Argentic harness version,
 configuration and provider credential, then restores the latest conversation,
 remaining wire requests and cumulative charged tokens once. Older rows retain
 only evidence of continuity.
@@ -2024,12 +2048,10 @@ stop the host and back up its entire private data directory.
 Recovery interrupts the run if a checkpoint is missing, the latest budget is
 absent, or a run with several activations lacks the digest binding the latest
 conversation and budget to the final attempt. Older single-work checkpoints
-with a budget remain eligible. A new instance, work on different instances,
-or agent work after a cross-run checkpoint import also prevents recovery.
-A Codex handoff interrupts the run because its instance-to-thread mapping
-lived in memory.
-A run with more pending native approvals than the new host's
-active-work limit is interrupted before ownership transfers. Starts
+with a budget remain eligible. A new Argentic instance, work on different
+Argentic instances or agent work after a cross-run checkpoint import also
+prevents recovery. Outside the 0.7.0 wait profile described above, a CLI
+handoff interrupts the run even when the agent has finished. Starts
 captured before the approved policy digest was recorded also interrupt. The
 published `restart-resumes-run` scenario requires live Call resumption and is
 skipped. The [subprocess regression](tests/host_restart.rs) covers native flow

@@ -43,7 +43,8 @@ avant le premier démarrage. En cas de reprise, installez les limites dans
 la fonction de configuration de `Host::open_resuming`, avant le rattachement
 des superviseurs. Les clones du contexte partagent les mêmes compteurs.
 
-Écrivez chaque plafond en chiffres entiers, sans décimales ni exposant.
+Écrivez chaque plafond et le délai `retryCooldownMs` en chiffres entiers,
+sans décimales ni exposant.
 La valeur doit être strictement positive. Un plafond omis laisse
 ce niveau libre. Un groupe doit citer au moins un harnais. Les noms des
 harnais et des modèles correspondent exactement aux valeurs du plan figé

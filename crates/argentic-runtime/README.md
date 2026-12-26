@@ -103,6 +103,20 @@ configuration/command tests and TypeScript wire assertions live in Macro.
 human answers, Stop/drain and restart behavior. Its fixtures contain no registry,
 authority or credentials. Each executable harness requires explicit operator opt-in.
 
+For a complete example, follow the [operator guide](../../docs/revue-orchestree.md).
+Start a Unix server, detach a client and reconnect to a pending human decision.
+The [three-harness review](examples/fixtures/revue-en-trois-versions.json)
+uses a continuous author and two independent reviewers. The host can bound
+[concurrency](../../docs/scheduling.md), inspect [sessions](../../docs/harness-sessions.md)
+and report [usage](../../docs/usage.md). Use `verify` to compare a retained
+run with its journals without issuing another model request.
+
+[AgSDL 0.7.0](../../docs/agsdl-070.md) adds durable `wait` steps. Enable
+`--resume-after-restart` or `Host::open_resuming` on the first open and on
+every restart. [Recovery conditions](../../docs/wait-runtime.md) distinguish
+completed independent CLI missions from an Argentic conversation that
+can continue with its original budget.
+
 From the repository root, install the executable with
 `cargo install --locked --path crates/argentic-runtime`. `sqlite::open_file`
 validates the standalone revision, ledger and DDL and upgrades legacy files

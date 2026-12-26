@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- [AgSDL 0.7.0](docs/agsdl-070.md) supports documents, version 2 projects
+  and archives, entry resources and durable `wait` steps. The standalone
+  host requires restart support for waits. It can resume one continuous
+  Argentic instance alongside completed Codex, Claude Code and OpenCode
+  missions with `"instance": "new"`. See the [recovery rules](docs/wait-runtime.md).
+- The [operator example](docs/revue-orchestree.md) covers a human-only
+  decision and a three-harness review with up to three versions. The client
+  follows paginated changes, indicates admission and holds, and reports
+  interrupted work and attested stops.
+
 - Native Argentic confirms operator holds at safe boundaries. Plan reviews
   remain visible while paused. HTTP retries recheck pending steering and
   preserve both retry limits and usage accounting.
@@ -14,14 +24,16 @@
   [Commands](crates/argentic-runtime/HOST.md#commands)
 
 - `--limits FILE` applies host, harness, model group and delivery limits
-  before recovery. `capacity` shows current occupancy and demand.
+  before recovery. Groups can set `retryCooldownMs` to slow new admissions
+  after a correlated retry. `capacity` shows current occupancy and demand.
   [Scheduling](docs/scheduling.md) and [configuration schema](crates/argentic-runtime/schema/host-limits.schema.json)
 - `usage` reports retained token counts, elapsed times and declared costs by
   harness, agent and model. Each metric records its own coverage. Shared
   CLI sessions refuse ambiguous resumes after failures. OpenCode can retry
   a correlated step. [Usage](docs/usage.md) and [sessions](docs/harness-sessions.md)
-- Unix hosts support `--serve` and `--connect`. Client disconnects preserve
-  owned work. `changes` and `subscribe` resume from the last applied cursor.
+- Unix hosts support `--serve`, `--connect` and `--connect --follow`. Client
+  disconnects preserve owned work. `changes` and `subscribe` resume from
+  the last applied cursor. `activeRuns` lists the runs affected by shutdown.
   Use `capabilities` and `session` for current and captured adapter profiles.
   The stdio `response` command now also reads verified Codex results. Update
   exhaustive matches of `Command`, `Operation` and `CommandResult`.
@@ -37,7 +49,7 @@
   [Observation](crates/argentic-runtime/HOST.md#following-a-run) and
   [rollback](crates/argentic-runtime/HOST.md#roll-back-to-standalone-017)
 - Workflows can mix Claude Code and OpenCode with Codex and Argentic on the
-  0.4.0, 0.5.0 and run-input prototype editions. The new `--claude-code-config`
+  0.4.0, 0.5.0, 0.7.0 and run-input prototype editions. The new `--claude-code-config`
   and `--opencode-config` options select private CLI profiles. Both adapters
   use Argentic's tool permissions and approvals and expose the accepted turn
   through `response`. [Setup and example](crates/argentic-runtime/HOST.md#claude-code-and-opencode)
