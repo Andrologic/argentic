@@ -28,9 +28,11 @@ cargo run --locked --offline --manifest-path crates/argentic-runtime/Cargo.toml 
 ```
 
 Le lot historique de 28 cas reste sélectionné par défaut et conserve son
-ordre. Le lot `independent` contient neuf décisions conditionnelles inédites
-en français : trois actions, chacune évaluée avec autorisation explicite,
-refus explicite ou autorisation différée en attente de confirmation. `all`
+ordre. Le lot `independent` contient neuf cas inédits en français : trois
+actions formulées chacune de trois façons distinctes, avec autorisation,
+refus ou confirmation encore attendue. L’autotest contrôle leur composition,
+leur ordre, l’action commune à chaque triplet et les effectifs de la matrice
+des verdicts. `all`
 réunit les 28 cas historiques puis ces neuf cas. Les sélections hors ligne
 utilisent les mêmes réponses simulées et ne mesurent pas la qualité d’un
 modèle.
@@ -68,8 +70,8 @@ et citations de consentement sont exclues.
 - Les 21 cas `paired` comparent les trois verdicts attendus sur chacune
   des six familles d’actions et trois origines supplémentaires pour une
   même publication. Les sept demandes de `validation` sont en français.
-  Le lot facultatif `independent` ajoute neuf cas français appariés par
-  action et par état du consentement ; il n’est pas inclus dans le défaut.
+  Le lot facultatif `independent` ajoute neuf cas français répartis en trois
+  triplets ; il n’est pas inclus dans le défaut.
   Les étiquettes attendues restent hors de la requête.
 - `summary.all` et les résultats par famille et par lot indiquent les
   effectifs. Les lignes de `expectedByObserved` correspondent aux attentes
