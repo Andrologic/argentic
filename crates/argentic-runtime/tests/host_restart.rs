@@ -1077,46 +1077,51 @@ async fn checkpoint_storage_failure_leaves_the_previous_owner_for_retry() {
     before.child.kill().await.unwrap();
 
     let mut db = fixture_connection(root).await;
-    let (row, event): (i64, String) = sqlx::query_as(
-        "SELECT rowid, event_json FROM engine_flow030_events
+    let (row, event, receipt): (i64, String, String) = sqlx::query_as(
+        "SELECT rowid,event_json,receipt_json FROM engine_flow030_events
          WHERE json_type(event_json, '$.kind.WorkResult.result.Completed')='object'",
     )
     .fetch_one(&mut db)
     .await
     .unwrap();
-    // Simulate an unreadable accepted result during the checkpoint eligibility query.
-    sqlx::query("PRAGMA ignore_check_constraints=ON")
-        .execute(&mut db)
+    // A failed read of either column must leave the same owner available
+    // for a retry once the storage is readable again.
+    for (body, result) in [("{", receipt.as_str()), (event.as_str(), "{")] {
+        sqlx::query("PRAGMA ignore_check_constraints=ON")
+            .execute(&mut db)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE engine_flow030_events SET event_json=?,receipt_json=? WHERE rowid=?")
+            .bind(body)
+            .bind(result)
+            .bind(row)
+            .execute(&mut db)
+            .await
+            .unwrap();
+        db.close().await.unwrap();
+        let config =
+            serde_json::from_slice(&std::fs::read(root.join("argentic.json")).unwrap()).unwrap();
+        let error = Host::open_resuming(
+            HostOptions::new(
+                &root.join("data"),
+                &root.join("workspace"),
+                &root.join("source.json"),
+                &root.join("policy.json"),
+                &format!("{:x}", Sha256::digest(POLICY)),
+            ),
+            &["argentic".to_owned()].into(),
+            |host| host.with_argentic(config),
+        )
         .await
-        .unwrap();
-    sqlx::query("UPDATE engine_flow030_events SET event_json='{' WHERE rowid=?")
-        .bind(row)
-        .execute(&mut db)
-        .await
-        .unwrap();
-    db.close().await.unwrap();
-    let config =
-        serde_json::from_slice(&std::fs::read(root.join("argentic.json")).unwrap()).unwrap();
-    let error = Host::open_resuming(
-        HostOptions::new(
-            &root.join("data"),
-            &root.join("workspace"),
-            &root.join("source.json"),
-            &root.join("policy.json"),
-            &format!("{:x}", Sha256::digest(POLICY)),
-        ),
-        &["argentic".to_owned()].into(),
-        |host| host.with_argentic(config),
-    )
-    .await
-    .err()
-    .unwrap();
-    assert_eq!(error.code, "STORAGE");
-    assert_eq!(owner_transfers(root).await, 0);
-
-    let mut db = fixture_connection(root).await;
-    sqlx::query("UPDATE engine_flow030_events SET event_json=? WHERE rowid=?")
+        .err()
+        .expect("unreadable checkpoint evidence must abort recovery");
+        assert_eq!(error.code, "STORAGE");
+        assert_eq!(owner_transfers(root).await, 0);
+        db = fixture_connection(root).await;
+    }
+    sqlx::query("UPDATE engine_flow030_events SET event_json=?,receipt_json=? WHERE rowid=?")
         .bind(event)
+        .bind(receipt)
         .bind(row)
         .execute(&mut db)
         .await

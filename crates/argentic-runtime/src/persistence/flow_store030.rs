@@ -233,8 +233,9 @@ pub(crate) async fn accepted_record_tx(
     event: &str,
 ) -> StoreResult<Option<(EventRecord030, Value)>> {
     let id = &state.identity;
-    let journal: Option<(String, String)> = sqlx::query_as(
-        "SELECT event_json,receipt_json FROM engine_flow030_events
+    let journal: Option<(String, String, bool)> = sqlx::query_as(
+        "SELECT event_json,receipt_json,json_valid(event_json) AND json_valid(receipt_json)
+         FROM engine_flow030_events
          WHERE system_id=? AND invocation_id=? AND event_id=? AND receipt_json IS NOT NULL",
     )
     .bind(&id.system_start_id)
@@ -242,9 +243,15 @@ pub(crate) async fn accepted_record_tx(
     .bind(event)
     .fetch_optional(&mut *db)
     .await?;
+    // Both columns have a json_valid constraint. Distinguish unreadable
+    // storage from conflicting evidence before checking the detached digest.
+    // Recovery may fence a conflicting run but must leave a failed read retryable.
+    if matches!(journal, Some((_, _, false))) {
+        return Err(sqlx::Error::Decode("Unreadable committed flow event".into()).into());
+    }
     let (raw, receipt, record) = match (journal, event_record_tx(db, state, event).await?) {
         (None, None) => return Ok(None),
-        (Some((raw, receipt)), Some(record)) => (raw, receipt, record),
+        (Some((raw, receipt, true)), Some(record)) => (raw, receipt, record),
         _ => return Err(StoreError030::Conflict),
     };
     let receipt: FlowReceipt030 = serde_json::from_str(&receipt)?;
