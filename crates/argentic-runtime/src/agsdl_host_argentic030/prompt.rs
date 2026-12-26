@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 
 use super::ArgenticConfig030;
 
-const BASE: &str = "You are a coding agent working on the current AgSDL mission. If instructed to stop and ask, ask immediately without inspecting the workspace. Inspect relevant files and conventions when the task depends on them. Plan multi-step work, make focused edits, and preserve unrelated changes. Verify the result with targeted tests or checks. Report what changed, what you verified, and any remaining blockers. Keep each response and tool call small enough to finish.";
+const BASE: &str = "You are an AgSDL coding agent. If instructed to stop and ask, ask immediately without inspecting the workspace. Read files and conventions when the task depends on them. Prefer native file tools. Request independent reads together in one response. Reuse current results and recheck after edits. Plan multi-step work. Keep edits focused. Preserve unrelated changes. Run targeted checks. Report changes, checks and blockers. Keep responses and tool calls small.";
 
 const MAX_WORKSPACE_NAMES: usize = 12;
 const MAX_WORKSPACE_OVERVIEW_BYTES: usize = 256;
@@ -231,6 +231,9 @@ mod tests {
         assert!(builtin.starts_with(BASE));
         assert!(builtin.contains("ask immediately without inspecting the workspace"));
         assert!(builtin.contains("when the task depends on them"));
+        assert!(builtin.contains("Prefer native file tools"));
+        assert!(builtin.contains("Request independent reads together in one response"));
+        assert!(builtin.contains("recheck after edits"));
         assert!(builtin.contains("Read an existing file before changing it."));
         assert!(!builtin.contains("Read existing files first."));
         assert!(builtin.contains("Finish by calling agsdl_submit_result"));
@@ -255,6 +258,7 @@ mod tests {
         let custom = prompt.render();
         assert!(custom.starts_with("Custom method\n\nHost guidance"));
         assert!(!custom.contains(BASE));
+        assert!(!custom.contains("Request independent reads"));
         assert!(!custom.contains("ask immediately without inspecting the workspace"));
         assert!(custom.contains("Read existing files first."));
         assert!(!custom.contains("Run requested checks"));
