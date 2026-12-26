@@ -4275,7 +4275,7 @@ mod tests {
                      "human.readback"),
                     ("UPDATE engine_flow030_clock_events SET ticket_json=json_set(ticket_json,'$.eventJson',
                        json_set(ticket_json ->> '$.eventJson','$.event.choices',json('[\"other\"]')) || '')",
-                     "human.readback"),
+                     "human.presentation"),
                     ("UPDATE engine_flow030_clock SET receipt_json='{\"unexpected\":true}'",
                      "human.readback"),
                     ("UPDATE engine_flow030_clock SET observed_ms=(SELECT
