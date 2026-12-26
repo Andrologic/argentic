@@ -1381,6 +1381,11 @@ during restart takes effect after the current recovery batch and before
 the host accepts commands. Wait for the `ready` record before sending a Start.
 Without `--serve`, the existing stdio lifetime still applies.
 
+After `shutdown`, the server still accepts clients for inspection. The
+greeting then includes `shutdownStarted: true`. The `ready` flag confirms
+the connection. Check `capacity` again if another operator may have
+initiated shutdown since the greeting.
+
 For a continuous feed, give the proxy one complete `subscribe` command
 with a positive timeout or the default. For example, save the command
 as `watch.jsonl`, using the actual Start identity and source as the
@@ -1424,8 +1429,11 @@ captured plan. Each reservation occupies all matching groups. Use public
 labels for groups. The [scheduling guide](../../docs/scheduling.md)
 explains queue order, overlap and uncertain termination.
 
-`capacity` returns the available Start and run slots (null if unbounded),
-the per-run ceiling, and `agents` counters. These can change immediately.
+`capacity` returns `shutdownStarted`, the available Start and run slots
+(null if unbounded), the per-run ceiling and `agents` counters. Once
+shutdown starts both available slot counts are zero, even on an
+unbounded host. Occupancy still reflects cleanup in progress.
+The results can change immediately.
 No provider request is made. Read `runs` and `inspect` for durable state.
 Limits belong to the host. A client cannot raise them or enable a harness.
 

@@ -310,6 +310,40 @@ async fn private_endpoint_refuses_collisions_and_truncated_commands() {
     assert_eq!(fs::read_to_string(&path).unwrap(), "replacement");
 }
 
+#[tokio::test]
+async fn reconnecting_after_shutdown_reports_inspection_only_even_without_limits() {
+    let temp = fixture(wait_flow(3_600_000));
+    let root = temp.path();
+    let mut host = listen(root).await;
+    let mut client = attach(root).await;
+    let capacity = client.result(json!({"op":"capacity"})).await;
+    assert_eq!(capacity["shutdownStarted"], false);
+    assert_eq!(capacity["availableStartSlots"], Value::Null);
+    assert_eq!(capacity["availableRunSlots"], Value::Null);
+    client.result(json!({"op":"shutdown","approved":[]})).await;
+    drop(client.input);
+    clean_exit(&mut client.child).await;
+
+    let probe = Command::new(env!("CARGO_BIN_EXE_argentic-host"))
+        .args(["--connect", "--data"])
+        .arg(root.join("data"))
+        .output()
+        .await
+        .unwrap();
+    assert!(probe.status.success());
+    let greeting: Value = serde_json::from_slice(&probe.stdout).unwrap();
+    assert_eq!(greeting["ready"], true);
+    assert_eq!(greeting["shutdownStarted"], true);
+    let mut observer = attach(root).await;
+    let retired = observer.result(json!({"op":"capacity"})).await;
+    assert_eq!(retired["shutdownStarted"], true);
+    assert_eq!(retired["availableStartSlots"], 0);
+    assert_eq!(retired["availableRunSlots"], 0);
+    assert_eq!(observer.result(json!({"op":"runs"})).await, json!([]));
+    observer.result(json!({"op":"quit","approved":[]})).await;
+    clean_exit(&mut host).await;
+}
+
 async fn raw_peer(root: &Path) -> BufReader<UnixStream> {
     let mut socket = BufReader::new(
         UnixStream::connect(root.join("data/engine.sock"))

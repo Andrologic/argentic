@@ -52,6 +52,7 @@ async fn configured_host_limits_are_observable_and_idempotent_at_capacity() {
     );
     let mut host = Process::open(root, POLICY, true).await;
     let capacity = host.result(json!({"op":"capacity"})).await;
+    assert_eq!(capacity["shutdownStarted"], false);
     assert_eq!(capacity["availableStartSlots"], 2);
     assert_eq!(capacity["availableRunSlots"], 1);
     assert_eq!(capacity["maxActiveWorkPerRun"], 3);
@@ -85,8 +86,15 @@ async fn configured_host_limits_are_observable_and_idempotent_at_capacity() {
     .await
     .unwrap();
     let second = host.result(start_another("later")).await;
-    host.result(json!({"op":"quit","approved":[second["receipt"]["identity"]["systemStartId"]]}))
-        .await;
+    host.result(
+        json!({"op":"shutdown","approved":[second["receipt"]["identity"]["systemStartId"]]}),
+    )
+    .await;
+    let retired = host.result(json!({"op":"capacity"})).await;
+    assert_eq!(retired["shutdownStarted"], true);
+    assert_eq!(retired["availableStartSlots"], 0);
+    assert_eq!(retired["availableRunSlots"], 0);
+    host.result(json!({"op":"quit","approved":[]})).await;
     assert!(host.child.wait().await.unwrap().success());
 }
 

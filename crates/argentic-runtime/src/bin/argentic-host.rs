@@ -21,6 +21,7 @@ async fn ready(host: &Host) -> persistence::Result<Reply> {
     let page = host.runs_page(None).await?;
     Ok(Reply::Ready(Ready {
         ready: true,
+        shutdown_started: host.shutdown_started(),
         quarantined_stops: host.quarantined_stops(),
         source: host.source().await,
         runs: page.runs,

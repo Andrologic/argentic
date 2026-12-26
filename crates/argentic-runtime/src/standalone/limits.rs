@@ -36,9 +36,12 @@ pub struct DeliveryBacklogLimits {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HostCapacity {
-    /// Unreserved concurrent Start attempts, or null without a limit.
+    /// Once true, no new Start can be admitted on this host.
+    #[serde(default)]
+    pub shutdown_started: bool,
+    /// Available concurrent Start attempts. Zero during shutdown, null if unbounded.
     pub available_start_slots: Option<u32>,
-    /// Unreserved run slots, or null without a limit.
+    /// Available run slots. Zero during shutdown, null if unbounded.
     pub available_run_slots: Option<u32>,
     /// Maximum active work per run, including calls and approvals.
     pub max_active_work_per_run: Option<NonZeroU32>,
@@ -119,12 +122,16 @@ impl Host {
     /// Sample local admission capacity. The durable run inventory remains
     /// authoritative for shutdown and restart decisions.
     pub fn capacity(&self) -> HostCapacity {
+        let shutdown_started = self.shutdown_started();
+        let available = |slots| if shutdown_started { Some(0) } else { slots };
         HostCapacity {
-            available_start_slots: self
-                .start_slots
-                .as_ref()
-                .map(|s| s.available_permits() as u32),
-            available_run_slots: self.engine.flow030().supervisors.available_run_slots(),
+            shutdown_started,
+            available_start_slots: available(
+                self.start_slots
+                    .as_ref()
+                    .map(|s| s.available_permits() as u32),
+            ),
+            available_run_slots: available(self.engine.flow030().supervisors.available_run_slots()),
             max_active_work_per_run: self.context.max_active_work_per_run,
             agents: self.agent_capacity(),
         }

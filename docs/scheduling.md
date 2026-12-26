@@ -42,7 +42,8 @@ avant le premier démarrage. En cas de reprise, installez les limites dans
 la fonction de configuration de `Host::open_resuming`, avant le rattachement
 des superviseurs. Les clones du contexte partagent les mêmes compteurs.
 
-Chaque plafond est un entier strictement positif. Un plafond omis laisse
+Écrivez chaque plafond en chiffres entiers, sans décimales ni exposant.
+La valeur doit être strictement positive. Un plafond omis laisse
 ce niveau libre. Un groupe doit citer au moins un harnais. Les noms des
 harnais et des modèles correspondent exactement aux valeurs du plan figé
 au démarrage. Un filtre `models` vide ou absent couvre tous les modèles des
@@ -74,6 +75,12 @@ peut protéger temporairement la dernière place libérée dans l’un des
 groupes jusqu’à la libération de l’autre. Les travaux qui utilisent des
 ressources indépendantes continuent de progresser.
 
+Cette priorité suppose qu’une place de travail est disponible dans
+l’exécution elle-même. Quand toutes ses places sont occupées, l’hôte
+rend les ressources partagées aux autres exécutions. Une branche peut
+donc attendre plus longtemps si ses deux groupes ne se libèrent que
+pendant l’activité d’une autre branche qui occupe sa seule place locale.
+
 Les appels, les approbations humaines, l’horloge et les commandes de
 contrôle ne consomment aucune place d’agent. Le plafond de travaux par
 exécution, lorsqu’il existe, reste commun aux agents, aux appels et aux
@@ -102,6 +109,12 @@ disparaît du rapport.
 | `active` | Places réservées, y compris pendant la préparation, le travail physique et le nettoyage. |
 | `waiting` | Départs d’agents en attente observés au dernier passage de leur superviseur. |
 | `uncertain` | Part de `active` dont l’arrêt physique reste incertain. |
+
+Quand `capacity.shutdownStarted` vaut `true`, l’hôte refuse tout nouveau
+démarrage. Les champs `availableStartSlots` et `availableRunSlots` valent
+alors zéro, y compris si aucun plafond n’est configuré. Le message d’accueil
+d’une nouvelle connexion contient aussi `shutdownStarted: true`. On peut
+toujours consulter les exécutions et suivre la fin des nettoyages.
 
 Les compteurs de groupes peuvent se recouper. Utilisez `global` pour le
 total. La lecture ne garantit aucune place pour le prochain démarrage.

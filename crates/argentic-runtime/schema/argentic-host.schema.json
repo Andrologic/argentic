@@ -2205,7 +2205,7 @@
           ]
         },
         "availableRunSlots": {
-          "description": "Unreserved run slots, or null without a limit.",
+          "description": "Available run slots. Zero during shutdown, null if unbounded.",
           "type": [
             "integer",
             "null"
@@ -2214,7 +2214,7 @@
           "minimum": 0.0
         },
         "availableStartSlots": {
-          "description": "Unreserved concurrent Start attempts, or null without a limit.",
+          "description": "Available concurrent Start attempts. Zero during shutdown, null if unbounded.",
           "type": [
             "integer",
             "null"
@@ -2230,6 +2230,11 @@
           ],
           "format": "uint32",
           "minimum": 1.0
+        },
+        "shutdownStarted": {
+          "description": "Once true, no new Start can be admitted on this host.",
+          "default": false,
+          "type": "boolean"
         }
       },
       "additionalProperties": false
@@ -3480,6 +3485,10 @@
             "string",
             "null"
           ]
+        },
+        "shutdownStarted": {
+          "description": "Inspection is available, but new Starts are permanently closed.",
+          "type": "boolean"
         },
         "source": {
           "description": "Currently available source.",

@@ -307,6 +307,9 @@ pub struct Ready {
     /// Readiness flag, always true when emitted.
     #[schemars(schema_with = "true_schema")]
     pub ready: bool,
+    /// Inspection is available, but new Starts are permanently closed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shutdown_started: bool,
     /// Number of retained Stops needing operator attention, across all pages.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub quarantined_stops: u32,
