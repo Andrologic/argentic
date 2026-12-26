@@ -294,16 +294,19 @@ fn options() -> SqliteConnectOptions {
         .busy_timeout(BUSY_TIMEOUT)
 }
 async fn connect(options: SqliteConnectOptions) -> Result<SqlitePool, sqlx::Error> {
-    connect_observed(options, None).await
+    connect_observed(options, None, 1).await
 }
 
 async fn connect_observed(
     options: SqliteConnectOptions,
     changed: Option<Arc<Notify>>,
+    min_connections: u32,
 ) -> Result<SqlitePool, sqlx::Error> {
-    // Keep a connection alive for the entire pool lifetime, including idle runs.
+    // memdb needs a live connection. For files connect_with already opens
+    // one eagerly. A background minimum can race that first connection on
+    // PRAGMA journal_mode=WAL, which fails with SQLITE_BUSY on an empty file.
     let mut pool = SqlitePoolOptions::new()
-        .min_connections(1)
+        .min_connections(min_connections)
         .max_connections(4)
         .max_lifetime(None)
         .idle_timeout(None);
@@ -476,6 +479,7 @@ async fn create_observed(
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal),
         changed,
+        0,
     )
     .await?;
     initialize(&pool).await?;
@@ -499,7 +503,12 @@ async fn open_observed(
     snapshot.commit().await?;
     reader.close().await?;
 
-    let pool = connect_observed(options().filename(path).create_if_missing(false), changed).await?;
+    let pool = connect_observed(
+        options().filename(path).create_if_missing(false),
+        changed,
+        0,
+    )
+    .await?;
     // Verify the same snapshot we upgrade. The revision, all changes and all
     // ledger rows commit together, including adoption of any legacy groups.
     let mut connection = pool.acquire().await?;
@@ -865,9 +874,18 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("engine.sqlite");
         let pool = create_file(&path).await.unwrap();
+        assert_eq!(pool.options().get_min_connections(), 0);
         assert_current_ledger(&pool).await;
         pool.close().await;
         let pool = open_file(&path).await.unwrap();
+        assert_eq!(pool.options().get_min_connections(), 0);
+        assert_current_ledger(&pool).await;
+    }
+
+    #[tokio::test]
+    async fn only_memory_needs_a_permanent_connection() {
+        let pool = memory().await.unwrap();
+        assert_eq!(pool.options().get_min_connections(), 1);
         assert_current_ledger(&pool).await;
     }
 
