@@ -21,6 +21,8 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+mod offline;
 mod physical;
 #[cfg(unix)]
 mod process;

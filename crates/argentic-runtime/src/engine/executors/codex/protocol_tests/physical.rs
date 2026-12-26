@@ -2,6 +2,21 @@ use super::super::context::{output_schema030, result_instructions030};
 use super::*;
 use crate::agsdl_host_codex::protocol::required;
 
+pub(super) fn physical_tempdir(read_only_release: bool) -> tempfile::TempDir {
+    // The Linux read-only sandbox denies /tmp, even for an explicit workspace.
+    if !cfg!(target_os = "linux") || !read_only_release {
+        return tempfile::tempdir().unwrap();
+    }
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("argentic-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir_in("/dev/shm").unwrap()
+}
+
 /// Set MACRO_CODEX_TEST_CONFIG_ROOT to the Macro configuration root whose
 /// private Codex profile has been connected before running this test.
 #[tokio::test]
@@ -15,7 +30,7 @@ async fn real_private_codex_structured_turn() {
     .await
     .unwrap();
     let profile = profile::prepare_physical_qa(&config).await.unwrap();
-    let temp = tempfile::tempdir().unwrap();
+    let temp = physical_tempdir(profile.runtime.is_some());
     let root = temp.path().canonicalize().unwrap();
     let mut process =
         ContainedBackgroundProcess::spawn(profile.app_server_command(&root, true, None).unwrap())
@@ -103,7 +118,7 @@ async fn real_private_codex_steer_protocol() {
     .await
     .unwrap();
     let profile = profile::prepare_physical_qa(&config).await.unwrap();
-    let temp = tempfile::tempdir().unwrap();
+    let temp = physical_tempdir(profile.runtime.is_some());
     let root = temp.path().canonicalize().unwrap();
     let mut process =
         ContainedBackgroundProcess::spawn(profile.app_server_command(&root, true, None).unwrap())
