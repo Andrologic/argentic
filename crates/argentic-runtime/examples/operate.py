@@ -7,12 +7,14 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 import json
+import re
 import subprocess
 import sys
 import time
 import unicodedata
 
 MAX_LINE_BYTES = 8 * 1024 * 1024
+MAX_MESSAGE_BYTES = 1_000_000
 
 
 class ReplayBusy(RuntimeError):
@@ -142,34 +144,42 @@ def connection(args):
                 proxy.terminate()
 
 
+def read_message(path, limit):
+    # L’hôte valide le JSON. Conserver même les fins de ligne et l’écriture exacte des nombres.
+    with open(path, "rb") as stream:
+        data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise RuntimeError(f"Le message dépasse la limite de {limit} octets de l’hôte.")
+    return data.decode("utf-8")
+
+
 def locate(call, args):
     # Une reprise ne doit jamais provoquer un nouveau Start par inadvertance.
-    entry = {"deliveryId": args.request, "messageJson": "{}"}
-    if args.entry_file is not None:
-        # Conserver même les fins de ligne et l’écriture exacte des nombres.
-        with open(args.entry_file, "rb") as stream:
-            data = stream.read(MAX_LINE_BYTES + 1)
-        if len(data) > MAX_LINE_BYTES:
-            raise RuntimeError("Le message d’entrée dépasse la limite de 8 Mio de l’hôte.")
-        entry["messageJson"] = data.decode("utf-8")
     result = call("lookupRun", requestId=args.request)
     runs = result["runs"]
     if (result.get("unavailableRuns") or result.get("nextPage") is not None or len(runs) > 1
             or (runs and runs[0]["requestId"] != args.request)):
         raise RuntimeError("La recherche ne correspond pas à cette demande de démarrage.")
-    if runs and args.entry_file is None:
+    if runs and args.entry_file is None and not args.no_entry:
         return runs[0]
     if args.action != "start":
         raise RuntimeError("Exécution introuvable. Vérifiez le répertoire et l’identifiant.")
     if call("capacity").get("shutdownStarted"):
         raise RuntimeError("Cet hôte en cours d’arrêt accepte uniquement la consultation. Utilisez status.")
+    entry = None
+    if not args.no_entry:
+        message = "{}" if args.entry_file is None else read_message(args.entry_file, MAX_LINE_BYTES)
+        entry = {"deliveryId": args.request, "messageJson": message}
     if runs:
         # Seul l’hôte conserve le message d’origine et peut
         # vérifier que cette nouvelle soumission est identique.
         return call("start", requestId=args.request, entry=entry)
     report = call("preflight", entry=entry)
+    if args.no_entry and (report.get("plan") or {}).get("entry") is not None:
+        raise RuntimeError("Ce workflow exige un message d’entrée. Utilisez start sans --no-entry.")
+    entry_check = report.get("entryValidation")
     if not (report["static"]["valid"] and report["runtime"]["supported"]
-            and report["entryValidation"]["shapeValid"]):
+            and (entry_check["shapeValid"] if entry_check is not None else args.no_entry)):
         raise RuntimeError("Préparation refusée. Consultez le rapport de preflight.")
     return call("start", requestId=args.request, entry=entry)
 
@@ -666,8 +676,22 @@ def control(call, query, args):
     print("Reçu de la commande", display(args.operation_id), display(receipt))
 
 
+def deliver(call, query, args):
+    receipt = call("deliver", input={
+        "scope": query, "deliveryId": args.operation_id, "agentName": args.agent,
+        "instance": args.instance, "delivery": args.mode,
+        "messageJson": read_message(args.message_file, MAX_MESSAGE_BYTES),
+    })
+    if receipt["scope"] != query or receipt["deliveryId"] != args.operation_id:
+        raise RuntimeError("Reçu inattendu. Vérifiez la livraison avant tout nouvel envoi.")
+    print("Message enregistré par l’hôte", display({
+        key: receipt[key] for key in ("deliveryId", "eventId", "revision")
+    }))
+    print("Consultez sessions pour vérifier la remise à l’agent.")
+
+
 def show_sessions(call, query):
-    # Conserver uniquement les identifiants et libellés, jamais les messages.
+    # Conserver uniquement les métadonnées, jamais le contenu des messages.
     for attempt in range(3):
         first = call("inspect", query=query)
         if first["scope"] != query:
@@ -677,7 +701,12 @@ def show_sessions(call, query):
             for item in page_items(call, first, "inspect", "items", query=query):
                 if item["kind"] == "activation" and item["value"].get("agent"):
                     work = item["value"]
-                    agents.append((work["id"], work["agent"], work["step"], work["phase"]))
+                    message = work.get("message") or {}
+                    delivery = None
+                    if work["step"] is None and message.get("sender") == "host":
+                        keys = ("sequence", "delivery", "statuses", "targetActivationId", "steerFailure")
+                        delivery = {key: message[key] for key in keys if message.get(key) is not None}
+                    agents.append((work["id"], work["agent"], work["step"], work["phase"], delivery))
             break
         except PageChanged:
             if attempt == 2:
@@ -685,12 +714,14 @@ def show_sessions(call, query):
     print("Révision", display(first["revision"]))
     if not agents:
         print("Aucune activation d’agent.")
-    for identifier, name, step, phase in agents:
+    for identifier, name, step, phase, delivery in agents:
         if identifier.isprintable():
             print("Activation", identifier)
         else:
             print("Activation (chaîne JSON)", json.dumps(identifier, ensure_ascii=True))
         print("Agent", display(name), "étape", display(step), "phase", display(phase))
+        if delivery:
+            print("Remise", display(delivery))
 
 
 def show_usage(call, query):
@@ -733,30 +764,55 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     controls = ("pause", "resume", "stop")
     details = ("session", "response")
-    parser.add_argument("action", choices=["start", "status", "watch", "review", *controls,
+    parser.add_argument("action", choices=["start", "status", "watch", "review", *controls, "deliver",
                                           "sessions", *details, "usage"],
-                        help="sessions liste les activations, session détaille un travail, "
+                        help="deliver dépose un message. sessions liste les activations et les remises, "
+                        "session détaille un travail, "
                         "response lit son résultat accepté et usage récapitule la consommation")
     parser.add_argument("request", help="identifiant stable de la demande de démarrage")
     parser.add_argument("--data", required=True, help="répertoire du serveur local")
     parser.add_argument("--host", default="argentic-host", help="chemin du binaire")
     parser.add_argument("--all-requests", action="store_true",
                         help="avec review, inclure les plans, les actions et les questions MCP texte")
-    parser.add_argument("--entry-file", help="avec start, fichier du message JSON d’entrée en UTF-8")
-    parser.add_argument("--operation-id", help="clé stable obligatoire pour pause, resume et stop. "
+    entry = parser.add_mutually_exclusive_group()
+    entry.add_argument("--entry-file", help="avec start, fichier du message JSON d’entrée en UTF-8")
+    entry.add_argument("--no-entry", action="store_true", help="avec start, document sans graphe")
+    parser.add_argument("--operation-id", help="clé stable obligatoire pour deliver, pause, resume et stop. "
                         "Chaque arrêt exige une clé unique pour tout le répertoire de données")
     parser.add_argument("--activation-id", help="identifiant affiché par sessions, obligatoire pour "
                         "session et response, facultatif pour pause et resume")
+    delivery = parser.add_argument_group(
+        "deliver", "Le reçu confirme le dépôt auprès de l’hôte. "
+        "Une livraison peut libérer une suspension individuelle. "
+        "Dans un graphe, seule une instance suspendue peut être ciblée."
+    )
+    delivery.add_argument("--agent", help="nom exact de l’agent destinataire")
+    delivery.add_argument("--instance", help="nom de l’instance. Omettez ce paramètre pour l’instance "
+                                            "partagée. La valeur new est interdite")
+    delivery.add_argument("--mode", choices=("queue", "steer"),
+                          help="queue pour un nouveau travail, steer pour guider le travail en cours")
+    delivery.add_argument("--message-file", help="fichier JSON en UTF-8 de 1 000 000 octets au maximum")
     args = parser.parse_args()
     if args.all_requests and args.action != "review":
         parser.error("--all-requests s’utilise avec review")
-    if args.entry_file is not None and args.action != "start":
-        parser.error("--entry-file s’utilise avec start")
-    if args.action in controls:
+    if (args.entry_file is not None or args.no_entry) and args.action != "start":
+        parser.error("--entry-file et --no-entry s’utilisent avec start")
+    if args.action in (*controls, "deliver"):
         if not args.operation_id or not args.operation_id.strip():
             parser.error("Indiquez --operation-id pour cette commande.")
     elif args.operation_id is not None:
-        parser.error("--operation-id s’utilise avec pause, resume ou stop")
+        parser.error("--operation-id s’utilise avec deliver, pause, resume ou stop")
+    if args.action == "deliver":
+        if not (args.agent and args.agent.strip() and args.mode and args.message_file):
+            parser.error("Indiquez --agent, --mode et --message-file pour deliver.")
+        if len(args.operation_id.encode("utf-8")) > 128:
+            parser.error("La clé de livraison dépasse 128 octets.")
+        if args.instance is not None and (
+            args.instance == "new" or not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", args.instance)
+        ):
+            parser.error("Choisissez une instance nommée valide ou omettez --instance pour l’instance partagée.")
+    elif any(value is not None for value in (args.agent, args.instance, args.mode, args.message_file)):
+        parser.error("--agent, --instance, --mode et --message-file s’utilisent avec deliver")
     if args.action in details and args.activation_id is None:
         parser.error("Indiquez --activation-id à partir de la liste sessions")
     if args.activation_id is not None and (
@@ -771,6 +827,8 @@ def main():
         print("Exécution", display(query), flush=True)
         if args.action in controls:
             return control(call, query, args)
+        if args.action == "deliver":
+            return deliver(call, query, args)
         if args.action == "sessions":
             return show_sessions(call, query)
         if args.action in details:

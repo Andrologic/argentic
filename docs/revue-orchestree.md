@@ -121,16 +121,68 @@ Un nouvel envoi de fichier avec la même clé de démarrage doit reproduire
 ce texte à l’identique. Pour consulter une exécution, seul son identifiant
 est nécessaire.
 
-Ce client donne la même valeur à `requestId` et à `deliveryId`. Si un
+Pour un démarrage avec entrée, le client donne la même valeur à
+`requestId` et à `deliveryId`. Si un
 autre client a utilisé deux identifiants distincts, renvoyez sa commande
 JSONL d’origine pour vérifier le message. Pendant l’arrêt de l’hôte,
-utilisez `status` ou `start` sans fichier pour relire le reçu existant.
+utilisez `status` ou `start` sans option d’entrée pour relire le reçu existant.
 
 ```sh
 printf '%s\n' '{"resources":{"dossier":{"value":{"ville":"Lyon"}}}}' > "$data/entree-3.json"
 client start essai-3 --entry-file "$data/entree-3.json"
 client review essai-3
 ```
+
+## Envoyer un message à un agent
+
+Pour un document AgSDL **sans graphe** (champ `flow` absent), utilisez
+`start --no-entry`. L’exécution attend son premier message. Vous pouvez
+l’arrêter avec `stop` avant tout envoi. Cet exemple suppose que le serveur
+dispose d’un agent nommé `worker` et d’un fournisseur autorisé à traiter
+la consigne. Les appels au modèle peuvent être facturés.
+
+```sh
+printf '%s\n' '{"prompt":"Résume les consignes en une phrase."}' > "$data/consigne.json"
+client start atelier-1 --no-entry
+client deliver atelier-1 --agent worker --instance dossier-1 --mode queue \
+  --operation-id consigne-1 --message-file "$data/consigne.json"
+client sessions atelier-1
+client watch atelier-1
+```
+
+Le premier identifiant désigne une exécution existante. `deliver` ne la
+crée jamais. `--no-entry` et `--entry-file` s’excluent. Si vous répétez
+`start` avec l’une de ces options, l’hôte revérifie le démarrage initial.
+Une fois le dernier travail terminé, le document sans graphe peut déjà
+avoir son verdict. Envoyez les messages suivants avant cette clôture.
+
+- Sans `--instance`, la cible est l’instance partagée de cet agent. Dans
+  un document sans graphe, un nom inédit crée une instance distincte. Un
+  nom comporte 1 à 64 lettres ASCII, chiffres, tirets ou tirets bas. La
+  valeur `new` est réservée. Pour un travail isolé suspendu, utilisez
+  `resume` avec `--activation-id`.
+- `queue` crée un travail dans l’ordre d’arrivée. `steer` tente de joindre
+  le travail en cours sur les [harnais compatibles](harness-sessions.md).
+  Avec un graphe en AgSDL 0.4.0 ou ultérieur, ciblez exactement l’agent et
+  l’instance suspendus. **Ces deux modes lèvent la suspension individuelle**
+  une fois celle-ci confirmée. Une pause globale exige toujours `resume`.
+- Gardez la même clé `--operation-id` (128 octets maximum), la même cible,
+  le même mode et le même fichier JSON UTF-8 pour relire un reçu auprès de
+  l’hôte actif. La limite du message est de 1 000 000 octets, sous réserve
+  des [limites de la file](scheduling.md). Espaces, nombres et fins de
+  ligne comptent. Chaque nouveau message exige une clé distincte. Répéter
+  `deliver` peut déclencher l’envoi si la première tentative a échoué avant
+  l’enregistrement du message.
+
+Le reçu indique que l’hôte a enregistré la commande. Vérifiez la ligne
+`Remise` dans `sessions` pour suivre sa progression sans afficher le
+message. La liste est triée par identifiant. Le champ `sequence` indique
+l’ordre des activations. En AgSDL 0.4.0 et ultérieur, `delivered` indique
+la remise à l’exécuteur ou la confirmation du guidage en cours. Consultez
+`steeredInto` dans `session` pour retrouver le travail qui a consommé un
+`steer`. En cas de retour en file, `fallback` apparaît. Si `steerFailure`
+indique `STEER_UNCERTAIN`, ne renvoyez pas le message sous une nouvelle clé.
+Voir les [règles de livraison](../crates/argentic-runtime/HOST.md#agsdl-040-delivery-and-cancellation).
 
 ## Lancer la revue avec trois harnais
 

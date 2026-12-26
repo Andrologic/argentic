@@ -71,7 +71,8 @@ def snapshot(*requests, verdict=None):
 
 class OperatorCommands(unittest.TestCase):
     def test_only_a_host_without_lookup_falls_back_to_inventory_pages(self):
-        args = SimpleNamespace(action="review", request="z", data="data", host="host", entry_file=None)
+        args = SimpleNamespace(action="review", request="z", data="data", host="host",
+                               entry_file=None, no_entry=False)
         run = {"requestId": "z"}
         first_page = {"result": {"runs": [{"requestId": "a"}], "nextPage": "a"}}
         last_page = {"result": {"runs": [run], "nextPage": None}}
@@ -97,7 +98,7 @@ class OperatorCommands(unittest.TestCase):
             ] if pages else [])
 
     def test_exact_lookup_alone_decides_whether_a_request_exists(self):
-        args = SimpleNamespace(action="watch", request="revue-é", entry_file=None)
+        args = SimpleNamespace(action="watch", request="revue-é", entry_file=None, no_entry=False)
         run = {"requestId": args.request}
         call = Mock(return_value={"runs": [run], "nextPage": None})
         self.assertEqual(client.locate(call, args), run)
@@ -121,7 +122,7 @@ class OperatorCommands(unittest.TestCase):
             client.lookup_from_inventory(call, "z")
         known = {"runs": [{"requestId": "z"}], "nextPage": None}
         self.assertEqual(client.lookup_from_inventory(Mock(side_effect=[incomplete, known]), "z"), known)
-        args = SimpleNamespace(action="start", request="z", entry_file=None)
+        args = SimpleNamespace(action="start", request="z", entry_file=None, no_entry=False)
         call = Mock(return_value=dict(last, unavailableRuns=1))
         with self.assertRaisesRegex(RuntimeError, "recherche"):
             client.locate(call, args)
@@ -129,12 +130,50 @@ class OperatorCommands(unittest.TestCase):
 
     def test_checking_an_entry_during_shutdown_never_dispatches_start(self):
         for runs in [[], [{"requestId": "z"}]]:
-            args = SimpleNamespace(action="start", request="z", entry_file="entry.json")
+            args = SimpleNamespace(action="start", request="z", entry_file="entry.json", no_entry=False)
             call = Mock(side_effect=[{"runs": runs, "nextPage": None}, {"shutdownStarted": True}])
-            with patch("builtins.open", return_value=io.BytesIO(b"{}")):
-                with self.assertRaisesRegex(RuntimeError, "status"):
-                    client.locate(call, args)
+            with self.assertRaisesRegex(RuntimeError, "status"):
+                client.locate(call, args)
             self.assertEqual([invocation.args[0] for invocation in call.call_args_list], ["lookupRun", "capacity"])
+
+    def test_graphless_start_sends_null_and_revalidates_exact_retries(self):
+        run = {"requestId": "demo", "source": SCOPE["source"], "receipt": {"identity": QUERY}}
+        report = {"plan": {"entry": None}, "static": {"valid": True}, "runtime": {"supported": True}}
+        argv = ["operate.py", "start", "demo", "--data", "data", "--no-entry"]
+        for existing in [False, True]:
+            replies = [{"runs": [run] if existing else []}, {"shutdownStarted": False}]
+            call = Mock(side_effect=replies + ([run] if existing else [report, run]))
+            with patch.dict(client.main.__globals__, connection=lambda args: nullcontext(call)):
+                with patch("sys.argv", argv), redirect_stdout(io.StringIO()):
+                    client.main()
+            expected = ["lookupRun", "capacity", "start"] if existing else [
+                "lookupRun", "capacity", "preflight", "start"
+            ]
+            self.assertEqual([item.args[0] for item in call.call_args_list], expected)
+            if not existing:
+                self.assertEqual(call.call_args_list[2].kwargs, {"entry": None})
+            call.assert_called_with("start", requestId="demo", entry=None)
+
+        args = SimpleNamespace(action="start", request="demo", entry_file=None, no_entry=True)
+        call = Mock(side_effect=[{"runs": []}, {}, dict(report, plan={"entry": ["review"]})])
+        with self.assertRaisesRegex(RuntimeError, "exige un message"):
+            client.locate(call, args)
+        call.assert_called_with("preflight", entry=None)
+
+    def test_explicit_entry_replay_still_uses_exact_utf8(self):
+        args = SimpleNamespace(action="start", request="z", entry_file="entry.json", no_entry=False)
+        raw = '{"resources":{"dossier":{"value":{"clé":123.00}}}}\r\n'
+        call = Mock(side_effect=[{"runs": [{"requestId": "z"}]}, {}, {}])
+        with patch("builtins.open", return_value=io.BytesIO(raw.encode())):
+            client.locate(call, args)
+        call.assert_called_with("start", requestId="z", entry={"deliveryId": "z", "messageJson": raw})
+
+    def test_deliver_never_starts_a_run_when_the_request_is_missing(self):
+        args = SimpleNamespace(action="deliver", request="demo", entry_file=None, no_entry=False)
+        call = Mock(return_value={"runs": []})
+        with self.assertRaisesRegex(RuntimeError, "introuvable"):
+            client.locate(call, args)
+        call.assert_called_once_with("lookupRun", requestId="demo")
 
     def test_selecting_an_agent_never_falls_back_to_a_whole_run_control(self):
         run = {"requestId": "demo", "source": SCOPE["source"], "receipt": {"identity": QUERY}}
@@ -152,6 +191,8 @@ class OperatorCommands(unittest.TestCase):
             self.assertEqual(call.call_count, 2)
 
     def test_invalid_operation_flags_fail_before_opening_a_connection(self):
+        deliver = ["deliver", "--operation-id", "id", "--agent", "a", "--mode", "queue",
+                   "--message-file", "message.json"]
         for flags in [
             ["resume"], ["stop", "--operation-id", ""],
             ["pause", "--activation-id", "", "--operation-id", "pause"],
@@ -161,6 +202,14 @@ class OperatorCommands(unittest.TestCase):
             ["session"], ["response"], ["session", "--activation-id", ""],
             ["response", "--activation-id", "  "], ["sessions", "--activation-id", "work"],
             ["usage", "--entry-file", "message.json"],
+            ["watch", "--no-entry"], ["start", "--no-entry", "--entry-file", "entry.json"],
+            ["review", "--message-file", "note"], ["pause", "--operation-id", "id", "--agent", "a"],
+            ["start", "--mode", "queue"], ["status", "--instance", "test"],
+            deliver[:-2], ["deliver", *deliver[3:]], [*deliver, "--activation-id", "work"],
+            [*deliver, "--mode", "direct"], [*deliver, "--agent", " "],
+            [*deliver, "--instance", "new"], [*deliver, "--instance", ""],
+            [*deliver, "--instance", "démo"], [*deliver, "--instance", "a" * 65],
+            [*deliver, "--operation-id", "é" * 65],
         ]:
             argv = ["operate.py", flags[0], "demo", "--data", "data", *flags[1:]]
             with patch("sys.argv", argv), patch("subprocess.Popen") as proxy:
@@ -194,6 +243,57 @@ class OperatorReadouts(unittest.TestCase):
                 prompt.assert_not_called()
         self.assertEqual(call.call_args_list[0].args, ("lookupRun",))
         return out.getvalue(), call.call_args_list[1:]
+
+    def test_delivery_preserves_raw_message_and_prints_only_the_correlated_receipt(self):
+        raw = '{"prompt":[{"value":{"t":"PRIVATE-é","n":1.2300,"z":-0}}]}\r\n'
+        key = "é" * 64
+        receipt = {"deliveryId": key, "eventId": "event", "revision": "2", "scope": QUERY}
+        flags = ["--agent", "worker", "--message-file", "message.json", "--operation-id", key]
+        for mode, instance in [("queue", None), ("steer", "agent-0_test")]:
+            extra = ["--instance", instance] if instance else []
+            with patch("builtins.open", return_value=io.BytesIO(raw.encode())) as opened:
+                out, calls = self.invoke("deliver", [dict(receipt, messageJson=raw)],
+                                         *flags, "--mode", mode, *extra)
+            opened.assert_called_once_with("message.json", "rb")
+            self.assertEqual([item.args[0] for item in calls], ["deliver"])
+            self.assertEqual(calls[0].kwargs["input"], {
+                "deliveryId": key, "agentName": "worker", "instance": instance, "delivery": mode,
+                "scope": QUERY, "messageJson": raw,
+            })
+            self.assertIn("event", out)
+            self.assertIn("sessions", out)
+            self.assertNotIn("PRIVATE", out)
+        for invalid in [dict(receipt, deliveryId="other"), dict(receipt, scope=SCOPE)]:
+            with patch("builtins.open", return_value=io.BytesIO(b"{}")):
+                with self.assertRaisesRegex(RuntimeError, "Reçu inattendu"):
+                    self.invoke("deliver", [invalid], *flags, "--mode", "queue")
+
+    def test_delivery_enforces_a_utf8_byte_limit_before_sending(self):
+        args = SimpleNamespace(operation_id="id", agent="worker", instance=None, mode="queue",
+                               message_file="message.json")
+        raw = ("é" * 500_000).encode()
+        with patch("builtins.open", return_value=io.BytesIO(raw)):
+            self.assertEqual(len(client.read_message("f", client.MAX_MESSAGE_BYTES)), 500_000)
+        for payload, cause in [(raw + b"\n", RuntimeError), (b"\x80", UnicodeDecodeError)]:
+            call = Mock()
+            with patch("builtins.open", return_value=io.BytesIO(payload)), self.assertRaises(cause):
+                client.deliver(call, QUERY, args)
+            call.assert_not_called()
+
+    def test_sessions_expose_external_delivery_status_and_never_the_message(self):
+        message = {"sender": "host", "sequence": "7", "delivery": "steer", "statuses": ["sent"],
+                   "targetActivationId": "recipient", "steerFailure": "STEER_UNCERTAIN",
+                   "messageJson": "PRIVATE"}
+        page = dict(steps("current"), total="2")
+        entry = page["items"][0]["value"]
+        entry.update(agent="reader", id="work", message=dict(message, targetActivationId="entry-target"))
+        page["items"].append({"kind": "activation", "value": dict(entry, step=None, id="note", message=message)})
+        out, _ = self.invoke("sessions", [page])
+        self.assertEqual(out.count("Remise"), 1)
+        self.assertIn("recipient", out)
+        self.assertIn("STEER_UNCERTAIN", out)
+        self.assertNotIn("entry-target", out)
+        self.assertNotIn("PRIVATE", out)
 
     def test_sessions_enumerate_completed_agents_and_restart_from_a_changed_page(self):
         def agent(index):
