@@ -1320,6 +1320,17 @@ impl Host {
                 edition: edition.map(str::to_owned),
             });
         }
+        if durable_waits {
+            let plan = report.plan.as_ref().ok_or_else(|| {
+                failure(
+                    "HOST_CAPABILITY",
+                    "/flow",
+                    "Durable wait requires a resolved plan.",
+                )
+            })?;
+            self.qualify_wait_agents(&doc, &plan.steps)
+                .map_err(|error| inputs.opened.locate_error(error))?;
+        }
         Ok(Prepared {
             durable_waits,
             result: api::PreflightReport {
