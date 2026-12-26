@@ -84,22 +84,79 @@ def preparation_error(error):
     })
 
 
-def lookup_from_inventory(call, request):
-    """Un serveur en cours de travail peut précéder la commande lookupRun."""
+def inventory_pages(call):
+    """Le curseur peut désigner une ligne écartée, même sur une page vide."""
     page = {}
-    incomplete = False
     while True:
         result = call("runs", page=page)
+        after = result["nextPage"]
+        if after is not None and (
+            not isinstance(after, str) or ("afterRequestId" in page and after <= page["afterRequestId"])
+        ):
+            raise RuntimeError("Le curseur de l’inventaire n’avance plus.")
+        yield result
+        if after is None:
+            return
+        page = {"afterRequestId": after}
+
+
+def lookup_from_inventory(call, request):
+    """Un serveur en cours de travail peut précéder la commande lookupRun."""
+    incomplete = False
+    for result in inventory_pages(call):
         incomplete = incomplete or bool(result.get("unavailableRuns"))
         matches = [run for run in result["runs"] if run["requestId"] == request]
-        after = result["nextPage"]
-        if matches or after is None:
-            if incomplete and not matches:
-                raise RuntimeError("Inventaire incomplet. Impossible de confirmer l’absence de ce démarrage.")
+        if matches:
             return {"runs": matches, "nextPage": None}
-        if "afterRequestId" in page and after <= page["afterRequestId"]:
-            raise RuntimeError("Le curseur de l’inventaire n’avance plus.")
-        page = {"afterRequestId": after}
+    if incomplete:
+        raise RuntimeError("Inventaire incomplet. Impossible de confirmer l’absence de ce démarrage.")
+    return {"runs": [], "nextPage": None}
+
+
+def show_runs(call):
+    visible = unavailable = 0
+    for page in inventory_pages(call):
+        visible += len(page["runs"])
+        unavailable += page.get("unavailableRuns", 0)
+        for run in page["runs"]:
+            identity = run["receipt"]["identity"]
+            fields = ["Démarrage " + display(run["requestId"]),
+                      "systemStartId " + display(identity["systemStartId"])]
+            if run.get("interrupted"):
+                fields.append("interruption enregistrée")
+            if run.get("stopRecoveryQuarantined"):
+                fields.append("arrêt en quarantaine")
+            print(" · ".join(fields))
+    if unavailable:
+        print("Enregistrements indisponibles", unavailable)
+    elif not visible:
+        print("Aucun démarrage enregistré.")
+
+
+def show_capacity(call):
+    def slots(value, prefix=""):
+        return "sans plafond" if value is None else prefix + display(value)
+
+    def occupancy(row):
+        parts = [f"réservées {display(row['active'])}", f"dont incertaines {display(row['uncertain'])}",
+                 f"en attente {display(row['waiting'])}", slots(row["limit"], "plafond ")]
+        if row.get("cooldownRemainingMs") is not None:
+            parts.append(f"délai restant {display(row['cooldownRemainingMs'])} ms")
+        return " · ".join(parts)
+
+    report = call("capacity")
+    if report.get("shutdownStarted"):
+        print("Arrêt engagé. L’hôte refuse tout nouveau démarrage.")
+    print("Places de démarrage", slots(report["availableStartSlots"]),
+          "· places d’exécution", slots(report["availableRunSlots"]),
+          "· travaux par exécution", slots(report["maxActiveWorkPerRun"], "au plus "))
+    agents = report["agents"]
+    print("Places d’agents")
+    print("Global ·", occupancy(agents["global"]))
+    for key, label in (("harnesses", "Harnais"), ("groups", "Groupe"), ("runs", "Exécution")):
+        for name, row in agents[key].items():
+            print(label, display(name), "·", occupancy(row))
+    print("Instantané local. Aucune place garantie.")
 
 
 @contextmanager
@@ -123,6 +180,9 @@ def connection(args):
                 error = reply.get("error", {})
                 if op == "lookupRun" and error.get("code") == "INVALID_COMMAND":
                     return lookup_from_inventory(call, fields["requestId"])
+                if op in ("runs", "capacity"):
+                    code = error.get("code", "consultation interrompue")
+                    raise RuntimeError(f"Lecture de {op} impossible ({display(code)}).")
                 if op == "lookupDelivery":
                     code = error.get("code", "consultation interrompue")
                     raise RuntimeError(f"Lecture de la remise impossible ({display(code)}). Aucun message envoyé.")
@@ -805,15 +865,17 @@ def show_activation(call, query, args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    host_reads = {"runs": show_runs, "capacity": show_capacity}
     controls = ("pause", "resume", "stop")
     details = ("session", "response")
-    parser.add_argument("action", choices=["start", "status", "watch", "review", *controls, "deliver", "delivery",
-                                          "sessions", *details, "usage"],
-                        help="deliver dépose un message. delivery consulte sa remise sans renvoi. "
+    parser.add_argument("action", choices=[*host_reads, "start", "status", "watch", "review", *controls,
+                                          "deliver", "delivery", "sessions", *details, "usage"],
+                        help="runs liste les démarrages enregistrés et capacity indique la capacité de l’hôte. "
+                        "deliver dépose un message. delivery consulte sa remise sans renvoi. "
                         "sessions liste les activations et les remises, "
                         "session détaille un travail, "
                         "response lit son résultat accepté et usage récapitule la consommation")
-    parser.add_argument("request", help="identifiant stable de la demande de démarrage")
+    parser.add_argument("request", nargs="?", help="clé de démarrage obligatoire sauf pour runs et capacity")
     parser.add_argument("--data", required=True, help="répertoire du serveur local")
     parser.add_argument("--host", default="argentic-host", help="chemin du binaire")
     parser.add_argument("--all-requests", action="store_true",
@@ -836,7 +898,12 @@ def main():
     delivery.add_argument("--mode", choices=("queue", "steer"),
                           help="queue pour un nouveau travail, steer pour guider le travail en cours")
     delivery.add_argument("--message-file", help="fichier JSON en UTF-8 de 1 000 000 octets au maximum")
-    args = parser.parse_args()
+    args = parser.parse_intermixed_args()
+    if args.action in host_reads:
+        if args.request is not None:
+            parser.error("runs et capacity s’utilisent sans clé de démarrage")
+    elif args.request is None:
+        parser.error("Indiquez la clé de démarrage pour cette commande.")
     if args.all_requests and args.action != "review":
         parser.error("--all-requests s’utilise avec review")
     if (args.entry_file is not None or args.no_entry) and args.action != "start":
@@ -864,6 +931,8 @@ def main():
     ):
         parser.error("--activation-id exige un identifiant non vide et pause, resume, session ou response")
     with connection(args) as call:
+        if args.action in host_reads:
+            return host_reads[args.action](call)
         run = locate(call, args)
         identity = run["receipt"]["identity"]
         scope = {"source": run["source"], "systemStartId": identity["systemStartId"]}

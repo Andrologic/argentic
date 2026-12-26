@@ -239,6 +239,75 @@ class OperatorCommands(unittest.TestCase):
                 prompt.assert_not_called()
 
 
+class HostReadouts(unittest.TestCase):
+    def invoke(self, action, *replies):
+        greeting = {"ready": True, "runs": ["PRIVATE"]}
+        lines = b"".join(json.dumps(line).encode() + b"\n" for line in (greeting, *replies))
+        proxy = Mock(stdin=io.BytesIO(), stdout=io.BytesIO(lines))
+        argv = ["operate.py", "--data", "data", action]
+        with patch("sys.argv", argv), patch("subprocess.Popen", return_value=nullcontext(proxy)):
+            with redirect_stdout(io.StringIO()) as out, patch("builtins.input") as prompt:
+                client.main()
+                prompt.assert_not_called()
+        return out.getvalue(), [json.loads(line) for line in proxy.stdin.getvalue().splitlines()]
+
+    def test_runs_follows_withheld_pages_and_only_prints_public_identifiers_and_warnings(self):
+        first = {"runs": [], "nextPage": "PRIVATE", "unavailableRuns": 100}
+        run = {"requestId": "démo\n\x1b", "receipt": {"identity": dict(QUERY, systemStartId="r\u202e")},
+               "interrupted": True, "stopRecoveryQuarantined": True, "source": "PRIVATE", "messageJson": "PRIVATE"}
+        last = {"runs": [run], "nextPage": None, "unavailableRuns": 2}
+        out, commands = self.invoke("runs", {"result": first}, {"result": last})
+        self.assertEqual(commands, [{"op": "runs", "page": {}}, {"op": "runs", "page": {"afterRequestId": "PRIVATE"}}])
+        self.assertEqual(out, 'Démarrage "démo\\n\\u001b" · systemStartId "r\\u202e" · interruption enregistrée'
+                              ' · arrêt en quarantaine\nEnregistrements indisponibles 102\n')
+
+    def test_runs_distinguishes_empty_withheld_and_stalled_pages(self):
+        empty = {"runs": [], "nextPage": None}
+        self.assertIn("Aucun démarrage", self.invoke("runs", {"result": empty})[0])
+        withheld = dict(empty, unavailableRuns=1)
+        self.assertEqual(self.invoke("runs", {"result": withheld})[0], "Enregistrements indisponibles 1\n")
+        page = {"result": dict(withheld, nextPage="x")}
+        with self.assertRaisesRegex(RuntimeError, "curseur"):
+            self.invoke("runs", page, page)
+
+    def test_capacity_keeps_overlapping_groups_separate_and_distinguishes_shutdown_from_unlimited(self):
+        count = {"limit": 1, "active": 1, "uncertain": 1, "waiting": 2}
+        agents = {"global": dict(count, limit=None), "harnesses": {"codex": count},
+                  "groups": {"a": count, "b\t": dict(count, cooldownRemainingMs=400)},
+                  "runs": {"run": count}, "source": "PRIVATE"}
+        report = {"availableStartSlots": None, "availableRunSlots": 3, "maxActiveWorkPerRun": 1, "agents": agents}
+        out, commands = self.invoke("capacity", {"result": report})
+        self.assertEqual(commands, [{"op": "capacity"}])
+        self.assertIn("Places de démarrage sans plafond · places d’exécution 3 · travaux par exécution au plus 1", out)
+        self.assertNotIn("PRIVATE", out)
+        self.assertNotIn("Arrêt engagé", out)
+        for label in ["Global", 'Harnais "codex"', 'Groupe "a"', 'Groupe "b\\t"', 'Exécution "run"']:
+            self.assertIn(label + " · réservées 1 · dont incertaines 1 · en attente 2", out)
+        self.assertEqual(out.count("délai restant 400 ms"), 1)
+        closed = dict(report, shutdownStarted=True, availableStartSlots=0, availableRunSlots=0)
+        out, commands = self.invoke("capacity", {"result": closed})
+        self.assertIn("Arrêt engagé", out)
+        self.assertIn("Places de démarrage 0 · places d’exécution 0", out)
+        self.assertEqual(commands, [{"op": "capacity"}])
+
+    def test_host_read_errors_do_not_print_private_diagnostics(self):
+        for action in ("runs", "capacity"):
+            with self.subTest(action=action):
+                with self.assertRaisesRegex(RuntimeError, "STORAGE") as error:
+                    self.invoke(action, {"error": {"code": "STORAGE", "message": "PRIVATE"}})
+                self.assertNotIn("PRIVATE", str(error.exception))
+
+    def test_only_host_reads_omit_the_key_and_they_reject_options_for_individual_runs(self):
+        for args in [["status"], ["start", "--no-entry"], ["runs", "demo"], ["capacity", "demo"],
+                     ["runs", "--operation-id", "id"], ["capacity", "--activation-id", "id"],
+                     ["runs", "--no-entry"], ["capacity", "--agent", "a"], ["runs", "--all-requests"]]:
+            with self.subTest(args=args), patch("sys.argv", ["operate.py", "--data", "data", *args]):
+                with patch("subprocess.Popen") as proxy, redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit):
+                        client.main()
+                    proxy.assert_not_called()
+
+
 class OperatorReadouts(unittest.TestCase):
     def invoke(self, action, replies, *flags):
         run = {"requestId": "demo", "source": SCOPE["source"], "receipt": {"identity": QUERY}}

@@ -78,6 +78,32 @@ utilisez la commande suivante.
 printf '%s\n' '{"op":"quit","approved":[]}' | "$PWD/target/debug/argentic-host" --connect --data "$data"
 ```
 
+## Retrouver les exécutions et consulter la capacité
+
+Après une déconnexion, réutilisez le même répertoire de données.
+Ces deux commandes consultent l’hôte sans clé de démarrage.
+
+```sh
+client runs
+client capacity
+```
+
+`runs` parcourt l’inventaire par pages. Dans `client status essai-1`,
+remplacez `essai-1` par la clé affichée après « Démarrage ».
+Utilisez `status` pour connaître le verdict du workflow, y compris si
+`runs` signale une interruption enregistrée ou un arrêt en quarantaine.
+Les enregistrements indisponibles sont comptés séparément. Si des
+démarrages ont eu lieu pendant la lecture, relancez `runs`.
+
+`capacity` indique les places disponibles à cet instant et signale
+si l’hôte est en cours d’arrêt. La ligne « Global » donne les réservations
+d’agents, dont celles qui attendent une confirmation d’arrêt physique,
+et les départs en attente. Les lignes par exécution reprennent le
+`systemStartId` de `runs`. Un agent peut compter dans plusieurs groupes.
+Le délai restant d’un groupe est affiché en millisecondes. Le plafond
+de travaux par exécution inclut aussi les appels et les approbations.
+Cet [instantané local](scheduling.md#lire-la-capacité) ne réserve aucune place.
+
 ## Piloter une exécution
 
 `status` affiche l’état courant puis quitte le client. Il ne soumet aucune
