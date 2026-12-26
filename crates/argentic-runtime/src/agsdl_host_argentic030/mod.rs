@@ -18,7 +18,7 @@ mod prompt;
 pub(crate) mod publication;
 mod review;
 #[cfg(any(test, feature = "dev-support"))]
-pub use review::evaluate_reviews;
+pub use review::{evaluate_review_set, evaluate_reviews};
 pub(crate) mod run_checkpoint;
 pub(crate) mod session;
 mod tools;

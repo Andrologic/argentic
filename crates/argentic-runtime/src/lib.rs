@@ -105,7 +105,7 @@ use engine::work::completion as agsdl_host_completion030;
 mod agsdl_host_argentic030;
 #[cfg(feature = "dev-support")]
 #[doc(hidden)]
-pub use agsdl_host_argentic030::evaluate_reviews;
+pub use agsdl_host_argentic030::{evaluate_review_set, evaluate_reviews};
 mod agsdl_host_codex;
 mod agsdl_host_confinement;
 mod tasks;
