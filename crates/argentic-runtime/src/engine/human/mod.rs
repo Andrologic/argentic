@@ -1087,8 +1087,8 @@ impl HumanBroker030 {
             request_id: request_id.into(),
             work_ids: serde_json::from_str(row.try_get("work_ids_json")?)?,
             kind: row.try_get("kind")?,
-            payload: serde_json::from_str(row.try_get("payload_json")?)?,
-            resolution: serde_json::from_str(raw.as_deref().unwrap())?,
+            payload: argentic_core::durable_json::value(row.try_get("payload_json")?)?,
+            resolution: argentic_core::durable_json::value(raw.as_deref().unwrap())?,
         };
         if reserve {
             self.reserve_resolution(&mut tx, request_id).await?;

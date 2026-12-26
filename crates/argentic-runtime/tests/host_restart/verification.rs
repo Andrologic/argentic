@@ -25,6 +25,40 @@ async fn settled_report(host: &mut Process, scope: &Value) -> Value {
 }
 
 #[tokio::test]
+async fn approval_preserves_literal_json_keys_through_delivery_and_replay() {
+    let temp = fixture_for_contract("agsdl-0.7.0", wait_flow(3_600_000));
+    let root = temp.path();
+    let mut before = Process::open(root, POLICY, true).await;
+    let message = r#"{"resources":{"guide":{"value":{"$serde_json::private::Number":"hello","$serde_json::private::RawValue":"literal"}}}}"#;
+    let run = before
+        .result(json!({
+            "op":"start","requestId":"literal-keys",
+            "entry":{"deliveryId":"entry","messageJson":message}
+        }))
+        .await;
+    let identity = &run["receipt"]["identity"];
+    let scope = json!({"systemStartId":identity["systemStartId"],"source":run["source"]});
+    let request = before.approval(&scope, None).await;
+    assert_eq!(request["content"]["message"], message);
+    before.child.kill().await.unwrap();
+
+    let mut after = Process::open(root, POLICY, true).await;
+    let restored = after.approval(&scope, None).await;
+    assert_eq!(restored["id"], request["id"]);
+    assert_eq!(restored["content"]["message"], message);
+    let decision = answer(&scope, &request, "confirm");
+    let receipt = after.result(decision.clone()).await;
+    assert_eq!(verdict(&mut after, &scope, identity).await, "succeeded");
+    assert_eq!(after.result(decision).await, receipt);
+    assert_eq!(
+        settled_report(&mut after, &scope).await["status"],
+        "consistent"
+    );
+    after.result(json!({"op":"quit","approved":[]})).await;
+    assert!(after.child.wait().await.unwrap().success());
+}
+
+#[tokio::test]
 async fn altered_approval_is_hidden_and_refused_before_answer_and_on_reopen() {
     let temp = fixture_for_contract("agsdl-0.7.0", wait_flow(3_600_000));
     let root = temp.path();
