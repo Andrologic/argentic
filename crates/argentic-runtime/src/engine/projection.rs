@@ -119,7 +119,12 @@ fn page(
                 ));
             }
             let offset = cursor.offset as usize;
-            if offset == 0 || !offset.is_multiple_of(PAGE_SIZE) || offset >= total {
+            // An unversioned 0.3 cursor may explicitly re-read page one.
+            // An interruption introduces a snapshot version and invalidates it.
+            let legacy_first = offset == 0 && snapshot_version.is_none();
+            if !legacy_first
+                && (offset == 0 || !offset.is_multiple_of(PAGE_SIZE) || offset >= total)
+            {
                 return Err(failure(
                     "CONFLICT",
                     "continuation",
