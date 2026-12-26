@@ -1329,6 +1329,17 @@ of an account, access to a workspace file and denied writes, private reads
 and network connections. Normal runs still require the account and model
 catalogue checks during preflight.
 
+With the same environment and the complete 0.180.0 package, the following
+test also exercises structured answers, retained context, per-turn usage
+and interruption across three app-server processes. Only this test injects
+a mock Responses provider on the loopback interface. It checks the provider
+and URL before sending a turn and uses no provider credentials.
+
+```sh
+cargo test --locked --lib -- --ignored --exact \
+  engine::executors::codex::protocol_tests::offline::real_offline_codex_resume_usage_and_interrupt
+```
+
 Alternatively, explicitly supply `--codex-auth-file /absolute/ordinary-home/auth.json`
 to the operator, or call `Host::with_codex_auth_file` before preflight/Start.
 Embedding hosts use `HostContext::with_codex_auth_file`. Construction still
